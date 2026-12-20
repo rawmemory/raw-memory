@@ -13,6 +13,7 @@ All automated patrol loops read **structured, privacy-scrubbed JSONL** first bef
 | Local Workbench & UI | `<data_dir>/logs/ai_diagnostics.jsonl` | `GET http://127.0.0.1:8765/api/diagnostics/recent?minutes=15` or `raw-memory-eval diagnostics-tail --minutes 15 --json` |
 | Background Collectors | `<data_dir>/logs/ai_diagnostics.jsonl` + `<data_dir>/logs/collectors.err.log` | `raw-memory-eval diagnostics-tail --minutes 15 --component collectors --json` |
 | Beta User Reports | `rawmemory.app/api/beta-feedback` → Linear (`User Feedback`) & GitHub Issues | Linear `list_issues(team="Record", label="User Feedback")` |
+| Opt-In Experience Program (`REC-269` / `REC-295`) | `rawmemory.app/api/telemetry/daily` (`rm-telemetry/v1`) & `rawmemory.app/api/telemetry/errors` (`rm-telemetry-error/v1`, 90-day retention) | Authenticated `GET https://rawmemory.app/api/telemetry/report?days=14` (grouped `top_errors` by `app_version` + `signature`) |
 | Edge Installer (`rawmemory.app/install`) | Cloudflare Worker logs (`rawmemory-installer-edge`) | Non-PII stage failure codes / HTTP 5xx |
 
 ### Required Log Invariants
@@ -21,7 +22,8 @@ All automated patrol loops read **structured, privacy-scrubbed JSONL** first bef
 - **Two-tier privacy policy (fail-closed by default)**:
   - **Default for all users (`local_verbose: false`)**: every diagnostic line passes `context_hub.diagnostics_log.scrub_diagnostic_text` before hitting disk. Zero raw L0 content, memories, chat transcripts, browser URLs, resource IDs, query parameter values, request bodies, usernames, emails, IPs, or Vault secrets are written.
   - **Explicit local-only owner opt-in (`<data_dir>/diagnostics_config.json` with `{"local_verbose": true}`, mode `0o600`, or `RAWMEMORY_DIAGNOSTICS_FULL=1`)**: allows richer **local-only** forensic context (`raw_path`, non-secret `q_params`, exact local paths & full non-secret details) strictly on that machine's `0o600` log file. Malformed config fails closed to `false` with a `.corrupt-*` backup.
-  - **Unconditional invariants even under `local_verbose: true`**: hard secrets (tokens, Bearer headers, passwords) and `/api/vault/*` routes are ALWAYS strictly redacted; outbound feedback exports (`/api/feedback/diagnostics`, `scripts/diagnostics.sh`) ALWAYS strip `raw_path`/`q_params` and run full privacy scrubbing before leaving the machine.
+  - **Unconditional invariants even under `local_verbose: true`**: hard secrets (tokens, Bearer headers, passwords) and `/api/vault/*` routes are ALWAYS strictly redacted; all outbound diagnostics exports (`/api/feedback/diagnostics`, `scripts/diagnostics.sh`) and opt-in auto error reports (`rm-telemetry-error/v1` via `/api/telemetry/errors`) ALWAYS strip `raw_path`/`q_params`, home paths, usernames, emails, tokens/KV secrets, non-loopback IPs, external URLs, memory/chat prose, Vault data, and third-party connector/plugin names (normalized to `connector`) before leaving the machine.
+  - **Opt-in Experience Improvement Program (`REC-269` / `REC-295`)**: strictly disabled by default (`enabled: false`, **0 outbound requests** on fresh install or under `DO_NOT_TRACK=1`, `RAWMEMORY_TELEMETRY_DISABLED=1`, or `PYTEST_CURRENT_TEST`). Only after explicit user opt-in may the desktop client transmit (1) at most 1 daily `rm-telemetry/v1` anonymous usage count heartbeat (`usage_stats`) and (2) deduplicated (per `signature` per 24h), rate-limited (`<= 10` per batch, `<= 20` unique signatures/day, `<= 16 KiB` payload), strictly scrubbed `rm-telemetry-error/v1` bug/crash stacks (`auto_error_reports`), with independent sub-toggles and one-click random UUIDv4 rotation.
 
 ---
 
@@ -33,7 +35,7 @@ An on-call or scheduled patrol agent **MUST NEVER**:
    - Do not redesign workflows, rename public CLI flags/API contracts, or alter user-visible defaults while mitigating an incident.
 2. **Relax any privacy, security, or platform-neutrality boundary.**
    - Never weaken `LocalhostSecurityMiddleware`, MV3 extension endpoint allowlists, `local_only` defaults, Vault T1–T3 encryption/approval gates, diagnostics scrubbing, or core platform neutrality.
-   - Never add silent background telemetry or silent remote error uploads from local desktop clients. Local crash/error reporting MUST remain strictly opt-in / user-confirmed.
+   - Never add silent background telemetry or unconsented remote error uploads from local desktop clients. Both anonymous usage stats (`rm-telemetry/v1`) and automatic scrubbed bug/crash stack uploads (`rm-telemetry-error/v1`) MUST remain strictly fail-closed (`enabled: false` by default, 0 outbound requests when disabled or under `DO_NOT_TRACK=1` / `RAWMEMORY_TELEMETRY_DISABLED=1`) and explicitly user opted-in.
 3. **Modify L0 immutable data or run destructive SQLite migrations.**
    - Never delete/mutate `raw/` files, rewrite `raw_events` history, or drop/recreate SQLite tables in an automated fix.
 4. **Push directly to `main`, force-push, or publish desktop releases automatically.**

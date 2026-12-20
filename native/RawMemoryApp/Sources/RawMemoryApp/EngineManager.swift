@@ -618,9 +618,12 @@ final class EngineManager {
         case .ignore:
             return
         case .circuitOpen(let count):
-            appendSupervisorLog(
-                "workbench.err.log",
-                message: "workbench pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
+            let msg = "workbench exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
+            appendSupervisorLog("workbench.err.log", message: "workbench pid=\(pid) \(msg)")
+            CrashAndFeedbackManager.shared.recordEvent(
+                event: "owned_process_crash",
+                severity: "error",
+                detail: msg
             )
             return
         case .respawn(let delaySec, let attempt):
@@ -687,9 +690,19 @@ final class EngineManager {
         case .ignore:
             return
         case .circuitOpen(let count):
-            appendSupervisorLog(
-                "collectors.err.log",
-                message: "collectors pid=\(pid) exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
+            let msg = "collectors exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
+            appendSupervisorLog("collectors.err.log", message: "collectors pid=\(pid) \(msg)")
+            CrashAndFeedbackManager.shared.recordEvent(
+                event: "owned_process_crash",
+                severity: "error",
+                detail: msg
+            )
+            CrashAndFeedbackManager.shared.reportNativeErrorToLocalTelemetry(
+                event: "macos_crash",
+                severity: "critical",
+                errorType: "CollectorsCircuitOpen",
+                message: msg,
+                route: "native/collectors_supervisor"
             )
             return
         case .respawn(let delaySec, let attempt):

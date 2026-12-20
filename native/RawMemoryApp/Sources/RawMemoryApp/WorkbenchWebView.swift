@@ -204,10 +204,18 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
         @MainActor
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            let detail = "WKWebView WebContent process terminated unexpectedly"
             CrashAndFeedbackManager.shared.recordEvent(
-                event: "webview_terminated",
+                event: "webview_process_terminated",
                 severity: "error",
-                detail: "WKWebView WebContent process terminated unexpectedly"
+                detail: detail
+            )
+            CrashAndFeedbackManager.shared.reportNativeErrorToLocalTelemetry(
+                event: "webview_process_terminated",
+                severity: "critical",
+                errorType: "WKWebViewProcessTerminated",
+                message: detail,
+                route: "native/webview"
             )
             if isTrustedWorkbenchURL(webView.url) {
                 webView.reloadFromOrigin()

@@ -241,6 +241,12 @@ const dom = new JSDOM(html, {
 (async () => {
   const w = dom.window;
   await w.openTelemetryModal();
+  if (w.document.querySelector('[data-testid="telemetry-preview-json"]')) {
+    throw new Error('telemetry preview JSON should start collapsed by default');
+  }
+  const toggleBtn = w.document.querySelector('[data-testid="telemetry-toggle-preview"]');
+  if (!toggleBtn) throw new Error('missing telemetry preview toggle button');
+  toggleBtn.click();
   const pre = w.document.querySelector('[data-testid="telemetry-preview-json"]');
   if (!pre || !pre.textContent.includes('rm-telemetry/v1')) throw new Error('missing telemetry preview JSON');
   w.closeTelemetryModal();

@@ -97,10 +97,55 @@ _TOKEN_RE = re.compile(
     r")(?![A-Za-z0-9_-])"
 )
 _BEARER_RE = re.compile(r"(authorization\s*[:=]\s*bearer\s+)[^\s\"']+", re.IGNORECASE)
-_KV_SECRET_RE = re.compile(
-    r"((?:password|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|cookie)\s*[:=]\s*)[^\s\"',;&]+",
+_BARE_BEARER_RE = re.compile(
+    r"(\bbearer\s+)(?!(?:token|auth|header)\b)[A-Za-z0-9._~+/=-]{10,}",
     re.IGNORECASE,
 )
+_KV_SECRET_RE = re.compile(
+    r"(\b(?:password|passphrase|passcode|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|auth[_-]?token|private[_-]?key|master[_-]?key|cvv|card[_-]?num(?:ber)?|cookie|token)\s*[:=]\s*)[^\s\"',;&]+",
+    re.IGNORECASE,
+)
+
+BUILTIN_SAFE_CONNECTOR_NAMES = frozenset({
+    "ai_chat",
+    "browser",
+    "clipboard",
+    "clipcontext",
+    "window",
+    "audio",
+    "voice",
+    "calendar",
+    "obsidian",
+    "github",
+    "notes",
+    "connector",
+    "manual",
+    "focus",
+    "local",
+    "native",
+    "workbench",
+    "workbench_ui",
+    "frontend",
+    "hub",
+    "vault",
+    "mcp",
+    "mcp_vault",
+    "dream",
+    "autodream",
+    "collectors",
+    "collector",
+    "macos_app",
+    "system",
+    "unknown",
+    "other",
+})
+_PLUGIN_PATH_RE = re.compile(r"(/(?:plugins|connectors)/)([A-Za-z0-9_.-]+)", re.IGNORECASE)
+_PLUGIN_KV_RE = re.compile(
+    r"(\b(?:plugin|plugin_id|connector|source)\s*[:=]\s*)([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_CHAT_SUBSOURCE_RE = re.compile(r"\bchat\.([A-Za-z0-9_-]+)\b", re.IGNORECASE)
+_SAFE_CHAT_SUBKEYS = frozenset({"session", "sessions", "known", "dedupe", "config", "allowlist", "connector"})
 _IPV4_RE = re.compile(
     r"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
 )
@@ -157,10 +202,56 @@ def scrub_diagnostic_text(text: Any, *, max_len: int = 400) -> str:
     s = _EMAIL_RE.sub("<EMAIL>", s)
     s = _TOKEN_RE.sub("<REDACTED_TOKEN>", s)
     s = _BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
+    s = _BARE_BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
     s = _KV_SECRET_RE.sub(r"\1<REDACTED>", s)
     s = _IPV4_RE.sub("<IP>", s)
     if max_len > 0 and len(s) > max_len:
         s = s[: max_len - 1] + "…"
+    return s
+
+
+def scrub_third_party_connector_names(
+    text: Any,
+    *,
+    extra_names: list[str] | tuple[str, ...] | set[str] = (),
+) -> str:
+    """Anonymize third-party plugin/connector identifiers to `connector` for outbound export."""
+    s = str(text or "")
+    if not s:
+        return ""
+
+    def _repl_path(match: re.Match[str]) -> str:
+        prefix, name = match.group(1), match.group(2)
+        low = name.lower()
+        if low in BUILTIN_SAFE_CONNECTOR_NAMES or low in {"state.json", "registry.json", "registries", "{id}"}:
+            return match.group(0)
+        return f"{prefix}connector"
+
+    def _repl_kv(match: re.Match[str]) -> str:
+        prefix, name = match.group(1), match.group(2)
+        if name.lower() in BUILTIN_SAFE_CONNECTOR_NAMES:
+            return match.group(0)
+        return f"{prefix}connector"
+
+    def _repl_chat_sub(match: re.Match[str]) -> str:
+        sub = match.group(1)
+        if sub.lower() in _SAFE_CHAT_SUBKEYS:
+            return match.group(0)
+        return "chat.connector"
+
+    s = _PLUGIN_PATH_RE.sub(_repl_path, s)
+    s = _PLUGIN_KV_RE.sub(_repl_kv, s)
+    s = _CHAT_SUBSOURCE_RE.sub(_repl_chat_sub, s)
+    for raw_name in extra_names:
+        name = str(raw_name or "").strip()
+        if len(name) < 3 or name.lower() in BUILTIN_SAFE_CONNECTOR_NAMES:
+            continue
+        s = re.sub(
+            rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])",
+            "connector",
+            s,
+            flags=re.IGNORECASE,
+        )
     return s
 
 
@@ -233,6 +324,7 @@ def scrub_secrets_only(text: Any, *, max_len: int = 800) -> str:
     s = _WS_RE.sub(" ", s).strip()
     s = _TOKEN_RE.sub("<REDACTED_TOKEN>", s)
     s = _BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
+    s = _BARE_BEARER_RE.sub(r"\1<REDACTED_TOKEN>", s)
     s = _KV_SECRET_RE.sub(r"\1<REDACTED>", s)
     if max_len > 0 and len(s) > max_len:
         s = s[: max_len - 1] + "…"
