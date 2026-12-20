@@ -78,6 +78,7 @@ from .evidence_visibility import eligible_voice
 from .mobile_sync import sync_if_enabled
 from .models import now_ms
 from .speaker_review import (
+    MAX_VOICE_REVIEW_RETRIES,
     _intentional,
     apply_reviews,
     automatic,
@@ -112,10 +113,13 @@ _STATE_INT_FIELDS = (
 _FAILURE_STATUSES = frozenset(
     {
         "failed",
+        "runner_failed",
         "timeout",
         "auth_required",
         "rate_limited",
         "invalid_output",
+        "invalid_config",
+        "parse_error",
         "no_verdicts_applied",
         "stale_voice_input",
         "runner_missing",
@@ -233,7 +237,7 @@ def _find_pending_voice_candidates(
     *,
     now: int,
     lookback_hours: int,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], dict[str, int], int]:
     """Return all eligible unreviewed automatic voice clips within lookback_hours."""
     since_ms = now - max(1, int(lookback_hours)) * 3_600_000
     # Bound r.t_start so SQLite range-scans idx_raw_source_time(source, t_start DESC)
@@ -241,6 +245,8 @@ def _find_pending_voice_candidates(
     t_start_floor_ms = since_ms - 86_400_000
     candidates: list[dict[str, Any]] = []
     retries: dict[str, int] = {}
+    attempts_map: dict[str, int] = {}
+    exhausted_count = 0
     with store._tx(False) as conn:
         has_queue = not store.read_only or bool(
             conn.execute(
@@ -268,13 +274,28 @@ def _find_pending_voice_candidates(
         ).fetchall()
         if has_queue and rows:
             ids = [str(r["id"]) for r in rows]
-            retries = dict(
-                conn.execute(
-                    """SELECT raw_id, seq FROM voice_review_retries
+            has_attempts = any(
+                col[1] == "attempts"
+                for col in conn.execute("PRAGMA table_info(voice_review_retries)").fetchall()
+            )
+            if has_attempts:
+                for raw_id, seq, attempts in conn.execute(
+                    """SELECT raw_id, seq, attempts FROM voice_review_retries
                        WHERE raw_id IN (SELECT value FROM json_each(?))""",
                     (json.dumps(ids),),
-                ).fetchall()
-            )
+                ).fetchall():
+                    key = str(raw_id)
+                    retries[key] = int(seq or 0)
+                    attempts_map[key] = int(attempts or 0)
+            else:
+                retries = {
+                    str(raw_id): int(seq or 0)
+                    for raw_id, seq in conn.execute(
+                        """SELECT raw_id, seq FROM voice_review_retries
+                           WHERE raw_id IN (SELECT value FROM json_each(?))""",
+                        (json.dumps(ids),),
+                    ).fetchall()
+                }
         for row in rows:
             try:
                 payload = json.loads(row["event_json"] or "{}")
@@ -285,28 +306,32 @@ def _find_pending_voice_candidates(
                 continue
             if eligible_voice(row, purpose="review") is None:
                 continue
+            raw_id = str(row["id"])
+            if attempts_map.get(raw_id, 0) >= MAX_VOICE_REVIEW_RETRIES:
+                exhausted_count += 1
+                continue
             t_start = int(row["t_start"] or row["created_at"] or 0)
             t_end = int(row["t_end"] or t_start or row["created_at"] or 0)
             candidates.append(
                 {
                     "row": row,
-                    "id": str(row["id"]),
+                    "id": raw_id,
                     "episode_id": str(row["resolved_episode_id"] or ""),
                     "t_start": t_start,
                     "t_end": t_end,
                     "rowid": int(row["_rowid"] or 0),
                     "intentional": _intentional(ctx),
                     "day_ordinal": _local_day_ordinal(t_end or t_start),
-                    "retry_seq": int(retries.get(str(row["id"]), 0)),
+                    "retry_seq": int(retries.get(raw_id, 0)),
                 }
             )
-    return candidates, retries
+    return candidates, retries, exhausted_count
 
 
 def _effective_backoff_seconds(failure_backoff_seconds: int, consecutive_failures: int) -> int:
     if failure_backoff_seconds <= 0:
         return 0
-    exponent = min(max(0, int(consecutive_failures) - 1), 4)
+    exponent = min(max(0, int(consecutive_failures) - 1), 5)
     return min(int(failure_backoff_seconds) * (2**exponent), MAX_FAILURE_BACKOFF_SECONDS)
 
 
@@ -355,14 +380,20 @@ def _evaluate_fast_path_gate(
     ):
         return "locked", [], {"reason": "voice_fast_path_lock_active"}
 
+    last_status = str(state.get("last_status") or "")
+    last_fail = int(state.get("last_failure_at_ms") or 0)
+    last_ok = int(state.get("last_success_at_ms") or 0)
+    last_attempt = int(state.get("last_attempt_at_ms") or 0)
+    consec_fail = int(state.get("consecutive_failures") or 0)
+    eff_backoff_s = _effective_backoff_seconds(failure_backoff_seconds, consec_fail)
+
     if not force:
-        last_status = str(state.get("last_status") or "")
-        last_fail = int(state.get("last_failure_at_ms") or 0)
-        last_ok = int(state.get("last_success_at_ms") or 0)
-        last_attempt = int(state.get("last_attempt_at_ms") or 0)
-        consec_fail = int(state.get("consecutive_failures") or 0)
-        eff_backoff_s = _effective_backoff_seconds(failure_backoff_seconds, consec_fail)
-        if eff_backoff_s > 0 and last_status in _FAILURE_STATUSES and last_fail > 0:
+        if (
+            eff_backoff_s > 0
+            and last_status in _FAILURE_STATUSES
+            and not (last_status == "no_verdicts_applied" and consec_fail <= 1)
+            and last_fail > 0
+        ):
             elapsed_ms = now - last_fail
             if elapsed_ms < eff_backoff_s * 1000:
                 return (
@@ -379,9 +410,11 @@ def _evaluate_fast_path_gate(
                     {"interval_remaining_s": max(0, int((min_interval_seconds * 1000 - (now - recent_ref)) / 1000))},
                 )
 
-    candidates, _ = _find_pending_voice_candidates(store, now=now, lookback_hours=lookback_hours)
+    candidates, _, exhausted_count = _find_pending_voice_candidates(
+        store, now=now, lookback_hours=lookback_hours
+    )
     if not candidates:
-        return "skipped_empty", [], {"pending_clips": 0}
+        return "skipped_empty", [], {"pending_clips": 0, "exhausted_clips": exhausted_count}
 
     unseen = [c for c in candidates if c["retry_seq"] == 0]
     gate_pool = unseen if unseen else candidates
@@ -395,14 +428,27 @@ def _evaluate_fast_path_gate(
     diag = {
         "pending_clips": len(candidates),
         "unseen_clips": len(unseen),
+        "exhausted_clips": exhausted_count,
         "idle_seconds": int(idle_ms / 1000),
         "oldest_wait_seconds": int(wait_ms / 1000),
     }
 
     if not force:
         if not unseen:
+            if eff_backoff_s > 0 and last_status == "no_verdicts_applied" and last_fail > 0:
+                elapsed_ms = now - last_fail
+                if elapsed_ms < eff_backoff_s * 1000:
+                    return (
+                        "skipped_backoff",
+                        candidates,
+                        {
+                            **diag,
+                            "cooldown_remaining_s": max(
+                                0, int((eff_backoff_s * 1000 - elapsed_ms) / 1000)
+                            ),
+                        },
+                    )
             retry_interval_s = max(failure_backoff_seconds, DEFAULT_RETRY_ONLY_INTERVAL_SECONDS)
-            last_attempt = int(state.get("last_attempt_at_ms") or 0)
             if last_attempt > 0 and (now - last_attempt) < retry_interval_s * 1000:
                 return (
                     "skipped_backoff",
@@ -417,7 +463,7 @@ def _evaluate_fast_path_gate(
         if idle_ms < idle_threshold_ms and wait_ms < max_wait_ms:
             return "skipped_waiting", candidates, diag
         settle_cutoff = now - max(0, int(min_clip_settle_seconds)) * 1000
-        settled = [c for c in candidates if c["t_end"] <= settle_cutoff]
+        settled = [c for c in gate_pool if c["t_end"] <= settle_cutoff]
         if not settled:
             return "skipped_waiting", candidates, diag
 
@@ -554,7 +600,7 @@ def _prepare_voice_fast_path_brief(
         "3. Emit ONE `audio_attributions` entry for EVERY `ev_...` listed below. Copy `evidence_id` verbatim. "
         "Obey the `verdict ∈ ...` and `turns=...` constraints shown in each clip's review hint:\n"
         "   - For `dialogue`: `scene=\"exchange\"`, `audience=\"participants\"`, `verdict=\"dialogue\"`, "
-        "and adjacent different-speaker integers `quote_turn` < `reply_turn`.\n"
+        "and a valid different-speaker pair `quote_turn` < `reply_turn` (use one of `valid_pairs` when shown in the hint).\n"
         "   - For `personal_note`: only when allowed by the hint (`marked=1`, single speaker); "
         "`scene=\"private_task\"`, `audience=\"self\"`, `verdict=\"personal_note\"`, `quote_turn` (no `reply_turn`).\n"
         "   - For `ambient_media`: `scene` in `performance|lesson|promotion|program`, `audience=\"public\"`, "
@@ -563,7 +609,10 @@ def _prepare_voice_fast_path_brief(
         "4. For every `dialogue` or `personal_note` clip, emit an `audio_moments` entry whose `verbatim_quote` is an "
         "EXACT verbatim contiguous substring of the reviewed turn in that clip (matching numbers, punctuation, and case). "
         "Keep `headline` <= 16 chars, `scene_title` <= 36 chars, `summary` 1-2 crisp sentences with zero AI filler.\n"
-        "5. Never emit `audio_moments` for `ambient_media` or `uncertain` clips.\n\n"
+        "5. Never emit `audio_moments` for `ambient_media` or `uncertain` clips.\n"
+        "6. Optionally emit concise `nightly_closings` (0 or 1 item per day, `<= 120` chars) grounded strictly in "
+        "accepted `dialogue`/`personal_note` `evidence_ids` from this batch; do not invent dates or deadlines not "
+        "present in the cited clips (leave `[]` if no clips were accepted).\n\n"
         f"## Voice Curation Rules (`audio-narrative`)\n{skill_md}\n\n"
         "REQUIRED JSON SCHEMA:\n"
         "{\n"
@@ -577,7 +626,9 @@ def _prepare_voice_fast_path_brief(
         '  "audio_moments": [\n'
         '    {"evidence_id": "ev_...", "scene_title": "...", "headline": "...", "summary": "...", "verbatim_quote": "..."}\n'
         "  ],\n"
-        '  "nightly_closings": []\n'
+        '  "nightly_closings": [\n'
+        '    {"evidence_ids": ["ev_..."], "text": "Optional concise grounded closing for the day (or leave empty [])"}\n'
+        "  ]\n"
         "}\n\n"
         f"## Pending Automatic Voice Clips ({len(valid_ids)} clips)\n"
         f"{voice_block}\n"
@@ -664,6 +715,7 @@ def _commit_voice_fast_path(
             _, moment_ev, updated_revisions = apply_reviews(conn, brief, parsed)
 
             personal_note_ids: list[str] = []
+            dialogue_ids: list[str] = []
             for row in conn.execute(
                 "SELECT id, event_json FROM raw_events WHERE id IN (SELECT value FROM json_each(?))",
                 (json.dumps(selected_ids),),
@@ -677,6 +729,8 @@ def _commit_voice_fast_path(
                     verdicts_count[str(verdict)] += 1
                     if verdict == "personal_note":
                         personal_note_ids.append(str(row["id"]))
+                    elif verdict == "dialogue":
+                        dialogue_ids.append(str(row["id"]))
                 else:
                     clips_retried += 1
 
@@ -688,6 +742,16 @@ def _commit_voice_fast_path(
                        SET event_json = json_set(event_json, '$.context.voice_fast_path_l3_pending', json('true'))
                        WHERE id IN (SELECT value FROM json_each(?)) AND source = 'voice'""",
                     (json.dumps(personal_note_ids),),
+                )
+
+            # Tag newly-attributed `dialogue` clips separately so Slow-Track Nightly AutoDream
+            # can distill tentative facts without preventing pure-voice episode closure.
+            if dialogue_ids:
+                conn.execute(
+                    """UPDATE raw_events
+                       SET event_json = json_set(event_json, '$.context.voice_dialogue_l3_pending', json('true'))
+                       WHERE id IN (SELECT value FROM json_each(?)) AND source = 'voice'""",
+                    (json.dumps(dialogue_ids),),
                 )
 
             finish_voice_reviews(conn, brief, curator_agent)

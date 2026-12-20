@@ -67,9 +67,13 @@ def eligible_voice(row: sqlite3.Row | dict[str, Any], *, purpose: str = "memory"
 
 
 def _voice_allowed(event_json: str | None, text: str | None, tier: str) -> int:
-    return int(eligible_voice({
-        "event_json": event_json, "body_text": text, "privacy_tier": tier,
-    }) is not None)
+    row = {"event_json": event_json, "body_text": text, "privacy_tier": tier}
+    if eligible_voice(row) is not None:
+        return 2
+    ctx = eligible_voice(row, purpose="moment")
+    if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
+        return 1
+    return 0
 
 
 def _voice_in_index(event_json: str | None, text: str | None, tier: str) -> int:
@@ -111,9 +115,26 @@ class Withheld(IntEnum):
     RESTRICTED = 4
 
 
-def citation_reason_sql(at_ms: int, *, for_index: bool = False) -> str:
+def citation_reason_sql(
+    at_ms: int, *, for_index: bool = False, dialogue_fact_owner: str | None = None
+) -> str:
     """Requires a LEFT JOIN on raw_events AS premise. Missing is restricted."""
-    check = "rm_voice_in_index" if for_index else "rm_voice_allowed"
+    if for_index:
+        voice_ok = "rm_voice_in_index(premise.event_json,premise.body_text,premise.privacy_tier)"
+    elif dialogue_fact_owner:
+        if not dialogue_fact_owner.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        # rm_voice_allowed returns 2 for full memory eligibility, 1 for verified dialogue facts, 0 otherwise.
+        # Only base-DDL columns (`kind`, `needs_review`, `origin`, `curated_by`) are referenced so
+        # legacy pre-migration read-only databases remain queryable.
+        voice_ok = (
+            "rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)>="
+            f"(CASE WHEN {dialogue_fact_owner}.kind='fact' AND {dialogue_fact_owner}.needs_review=0 "
+            f"AND {dialogue_fact_owner}.origin='manual' "
+            f"AND LOWER(COALESCE({dialogue_fact_owner}.curated_by,''))='owner' THEN 1 ELSE 2 END)"
+        )
+    else:
+        voice_ok = "rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)>=2"
     return f"""CASE
         WHEN premise.id IS NULL OR COALESCE(premise.deleted,1)!=0
              OR COALESCE(premise.privacy_tier,'') NOT IN ('shareable','redacted')
@@ -125,7 +146,7 @@ def citation_reason_sql(at_ms: int, *, for_index: bool = False) -> str:
              THEN {int(Withheld.RESTRICTED)}
         WHEN premise.valid_until<={int(at_ms)} THEN {int(Withheld.EXPIRED)}
         WHEN premise.source='voice' THEN CASE
-             WHEN {check}(premise.event_json,premise.body_text,premise.privacy_tier)
+             WHEN {voice_ok}
              THEN 0 ELSE {int(Withheld.VOICE)} END
         ELSE 0 END"""
 
@@ -164,11 +185,16 @@ def evidence_sql(
     # Keep the active predicate on the LEFT JOIN. This lets SQLite seek the
     # small metadata index while a tombstone still counts as a missing source
     # and blocks the entire artifact. Older read-only stores use the ID index.
+    reason_sql = citation_reason_sql(
+        now,
+        for_index=for_index,
+        dialogue_fact_owner=owner if (kind == "memory" and not for_index) else None,
+    )
     return f"""({retained} AND EXISTS (SELECT 1 FROM {links} citation WHERE {link})
         AND NOT EXISTS (
             SELECT 1 FROM {links} citation
             LEFT JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0
-            WHERE {link} AND ({citation_reason_sql(now, for_index=for_index)})!=0
+            WHERE {link} AND ({reason_sql})!=0
         ))"""
 
 
@@ -192,7 +218,9 @@ def hide_withheld_successors(conn: sqlite3.Connection, items: list[dict[str, Any
             item["superseded_by"] = None
 
 
-def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
+def has_private_evidence(
+    conn: sqlite3.Connection, ev_ids: list[str], *, allow_dialogue_fact: bool = False
+) -> bool:
     """Reject the entire derivative if a citation is absent, expired, private, noisy or revoked."""
     if (
         not isinstance(ev_ids, list)
@@ -201,10 +229,14 @@ def has_private_evidence(conn: sqlite3.Connection, ev_ids: list[str]) -> bool:
     ):
         return True
     refs = set(ev_ids)
-    return not refs.issubset(_visible_evidence_ids(conn, refs))
+    return not refs.issubset(
+        _visible_evidence_ids(conn, refs, allow_dialogue_fact=allow_dialogue_fact)
+    )
 
 
-def _visible_evidence_ids(conn: sqlite3.Connection, ids: set[str]) -> set[str]:
+def _visible_evidence_ids(
+    conn: sqlite3.Connection, ids: set[str], *, allow_dialogue_fact: bool = False
+) -> set[str]:
     source = sorted(ids)
     allowed: set[str] = set()
     for start in range(0, len(source), 250):
@@ -222,9 +254,13 @@ def _visible_evidence_ids(conn: sqlite3.Connection, ids: set[str]) -> set[str]:
                  AND (r.valid_until IS NULL OR r.valid_until>?)""",
             (json.dumps(chunk), now_ms()),
         ).fetchall()
-        allowed.update(
-            row["id"] for row in rows if row["source"] != "voice" or eligible_voice(row) is not None
-        )
+        for row in rows:
+            if (
+                row["source"] != "voice"
+                or _voice_allowed(row["event_json"], row["body_text"], row["privacy_tier"])
+                >= (1 if allow_dialogue_fact else 2)
+            ):
+                allowed.add(row["id"])
     return allowed
 
 

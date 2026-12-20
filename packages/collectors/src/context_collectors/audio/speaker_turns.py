@@ -61,7 +61,7 @@ class AnonymousTurns:
         self._centers: list[list[float]] = []
 
     def identify(self, samples: Any, sample_rate: int) -> int | None:
-        if not self._extractor or sample_rate != 16_000 or len(samples) < sample_rate * 1.2:
+        if not self._extractor or sample_rate != 16_000 or len(samples) < sample_rate * 0.8:
             return None
         try:
             stream = self._extractor.create_stream()

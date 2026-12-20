@@ -49,7 +49,7 @@ def curation_funnel(
     ))
     rows = conn.execute(
         f"""SELECT parent.id, {usage} AS uses, premise.source,
-                   {citation_reason_sql(now)} AS reason
+                   {citation_reason_sql(now, dialogue_fact_owner="parent" if kind == "memory" else None)} AS reason
             FROM {table} parent
             LEFT JOIN {kind}_evidence citation ON citation.{kind}_id=parent.id
             LEFT JOIN raw_events premise ON premise.id=citation.raw_id

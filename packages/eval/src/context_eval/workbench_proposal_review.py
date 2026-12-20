@@ -95,7 +95,7 @@ def _snapshot(
             blocked, message="有原文已删除，不能恢复这条旧记忆。可移除它或稍后处理。"
         )
     if (
-        has_private_evidence(conn, ids)
+        has_private_evidence(conn, ids, allow_dialogue_fact=proposal["kind"] == "fact")
         or store._evaluate_evidence_trust(conn, ids)[1]
         or proposal["decayed"]
         or (proposal["expires_at"] is not None and proposal["expires_at"] <= now_ms())

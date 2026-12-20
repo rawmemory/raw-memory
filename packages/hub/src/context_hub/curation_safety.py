@@ -120,8 +120,19 @@ def failed_ids(episodes: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def _is_owner_dialogue_fact(row: sqlite3.Row | None) -> bool:
+    if row is None:
+        return False
+    return (
+        str(row["kind"] or "") == "fact"
+        and str(row["origin"] or "") == "manual"
+        and str(row["curated_by"] or "").strip().casefold() == "owner"
+    )
+
+
 def derivative_allowed(conn: sqlite3.Connection, kind: str, key: str) -> bool:
     """Check *all* citations, even if an older parent row has a stale privacy tier."""
+    allow_dialogue_fact = False
     if kind == "decision":
         row = conn.execute(
             """SELECT 1 FROM decisions WHERE id=? AND status='active'
@@ -131,16 +142,17 @@ def derivative_allowed(conn: sqlite3.Connection, kind: str, key: str) -> bool:
         sql = "SELECT raw_id FROM decision_evidence WHERE decision_id=?"
     elif kind == "memory":
         row = conn.execute(
-            """SELECT 1 FROM memories WHERE id=? AND deleted=0 AND needs_review=0
+            """SELECT kind, origin, curated_by FROM memories WHERE id=? AND deleted=0 AND needs_review=0
                AND privacy_tier IN ('redacted','shareable') AND COALESCE(decayed,0)=0
                AND (expires_at IS NULL OR expires_at>?)""",
             (key, now_ms()),
         ).fetchone()
+        allow_dialogue_fact = _is_owner_dialogue_fact(row)
         sql = "SELECT raw_id FROM memory_evidence WHERE memory_id=?"
     else:
         return False
     return row is not None and not has_private_evidence(
-        conn, [x[0] for x in conn.execute(sql, (key,))]
+        conn, [x[0] for x in conn.execute(sql, (key,))], allow_dialogue_fact=allow_dialogue_fact
     )
 
 
@@ -165,7 +177,16 @@ def eligible_annotations(store: Any, limit: int) -> list[dict[str, Any]]:
                 ids = json.loads(row["evidence_ids_json"])
             except (TypeError, ValueError):
                 continue
-            if not isinstance(ids, list) or (ids and has_private_evidence(conn, ids)):
+            allow_dialogue_fact = False
+            if row["target_kind"] == "memory":
+                mrow = conn.execute(
+                    "SELECT kind, origin, curated_by FROM memories WHERE id=? AND deleted=0",
+                    (row["target_id"],),
+                ).fetchone()
+                allow_dialogue_fact = _is_owner_dialogue_fact(mrow)
+            if not isinstance(ids, list) or (
+                ids and has_private_evidence(conn, ids, allow_dialogue_fact=allow_dialogue_fact)
+            ):
                 continue
             note = dict(row)
             note.pop("evidence_ids_json")

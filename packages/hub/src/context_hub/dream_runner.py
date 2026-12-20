@@ -84,7 +84,7 @@ from .dream_backfill import (
     run_historical_dream_backfill as run_historical_dream_backfill,
 )
 from .dream_checkpoints import digest
-from .evidence_visibility import curation_rows
+from .evidence_visibility import curation_rows, eligible_voice
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -100,6 +100,7 @@ from .privacy import redact_sensitive_text
 from .project_resolver import normalize_project_slug
 from .speaker_review import (
     DAILY_REVIEW_LIMIT,
+    MAX_VOICE_REVIEW_RETRIES,
     apply_reviews,
     daily_audio_batch,
     finish_voice_episodes,
@@ -110,7 +111,7 @@ from .speaker_review import (
     unconfirmed_words,
 )
 from .store import HubStore
-from .voice_calendar import draft_date_conflicts
+from .voice_calendar import date_conflicts, draft_date_conflicts
 
 HEADLESS_DREAM_SENTINEL = "<raw_memory_headless_dream>"
 DREAM_CONFIG_FILENAME = "dream_config.json"
@@ -1056,13 +1057,21 @@ def prepare_daily_dream_brief(
                 reverse=True,
             )
         retries: dict[str, int] = {}
+        exhausted_retries: set[str] = set()
         if has_queue and ep_rows:
             # Loading only IDs for this window also bounds work on large archives.
-            retries = dict(conn.execute(
-                """SELECT raw_id,seq FROM voice_review_retries
-                   WHERE episode_id IN (SELECT value FROM json_each(?))""",
+            vrr_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(voice_review_retries)").fetchall()
+            }
+            q_cols = "raw_id, seq, attempts" if "attempts" in vrr_cols else "raw_id, seq, 1 AS attempts"
+            for r_id, seq_val, att_val in conn.execute(
+                f"""SELECT {q_cols} FROM voice_review_retries
+                    WHERE episode_id IN (SELECT value FROM json_each(?))""",
                 (json.dumps([ep["id"] for ep in ep_rows]),),
-            ))
+            ).fetchall():
+                retries[r_id] = seq_val
+                if int(att_val or 0) >= MAX_VOICE_REVIEW_RETRIES:
+                    exhausted_retries.add(str(r_id))
             if retries and "voice" in groups:
                 groups["voice"].sort(key=lambda ep: ep["src_rn"])
         ordered_sources = sorted(
@@ -1096,7 +1105,9 @@ def prepare_daily_dream_brief(
                 ).fetchone():
                     continue
                 raw_rows = curation_rows(conn, ep["id"], allow_local_only=allow_local_only, review_voice=True)
-                regular, pending_audio, deferred = daily_audio_batch(raw_rows, audio_remaining, retries)
+                regular, pending_audio, deferred = daily_audio_batch(
+                    raw_rows, audio_remaining, retries, exhausted=exhausted_retries
+                )
                 if deferred:
                     audio_deferred[ep["id"]] = deferred
                 is_voice_or_im = str(ep["primary_source"] or "").lower() not in {
@@ -1109,7 +1120,19 @@ def prepare_daily_dream_brief(
                     "calendar.local",
                     "location",
                 } and not str(ep["primary_source"] or "").lower().startswith(("dev.", "notes."))
+                fast_path_l3_ids: set[str] = set()
+                for r in regular:
+                    if r["source"] != "voice" or not r["event_json"]:
+                        continue
+                    with contextlib.suppress(ValueError, TypeError):
+                        ctx = json.loads(r["event_json"]).get("context") or {}
+                        if isinstance(ctx, dict) and ctx.get("voice_fast_path_l3_pending") is True:
+                            fast_path_l3_ids.add(str(r["id"]))
                 samples, outcome = daily_samples(regular, extended=is_voice_or_im)
+                if fast_path_l3_ids:
+                    for sp in samples:
+                        if sp["id"] in fast_path_l3_ids:
+                            sp["voice_fast_path_l3_pending"] = True
                 if pending_audio:
                     extra, _ = pack_episode_samples(
                         pending_audio, max_samples=len(pending_audio), max_snippet_len=420,
@@ -1193,6 +1216,129 @@ def prepare_daily_dream_brief(
                             break
                         if cursors[src] < len(groups[src]) and _try_pack_next_from_source(src):
                             progressed_overflow = True
+
+        # Pack recent curated (or already-open pending) voice episodes holding verified
+        # `dialogue` clips tagged `voice_dialogue_l3_pending=true` by Voice Fast-Path so
+        # Slow-Track AutoDream can propose tentative `kind='fact'` candidates (up to 4/run).
+        dialogue_l3_evidence_ids: set[str] = set()
+        dialogue_ep_cap = 4
+        dlg_idle_clause = (
+            "AND COALESCE(e.t_end, e.created_at) <= ?"
+            if idle_cutoff_ms is not None
+            else ""
+        )
+        dlg_ep_params: list[Any] = [window_start_ms, window_end_ms, now]
+        if idle_cutoff_ms is not None:
+            dlg_ep_params.append(idle_cutoff_ms)
+        dlg_ep_rows = conn.execute(
+            f"""SELECT e.*
+                FROM episodes e
+                WHERE e.primary_source = 'voice'
+                  AND e.status IN ('curated', 'pending_curation')
+                  AND e.privacy_tier IN ('shareable', 'redacted')
+                  AND COALESCE(e.t_end, e.created_at) >= ?
+                  AND COALESCE(e.t_end, e.created_at) <= ?
+                  AND EXISTS (
+                      SELECT 1 FROM raw_events r
+                      WHERE r.episode_id = e.id
+                        AND r.source = 'voice'
+                        AND r.deleted = 0
+                        AND +r.privacy_tier IN ('shareable', 'redacted')
+                        AND (r.valid_until IS NULL OR r.valid_until > ?)
+                        AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                  )
+                  {dlg_idle_clause}
+                ORDER BY COALESCE(e.t_end, e.created_at) DESC
+                LIMIT ?""",
+            (*dlg_ep_params, dialogue_ep_cap * 3),
+        ).fetchall()
+        packed_ep_map = {ep["id"]: ep for ep in episodes_packed}
+        added_dialogue_eps = 0
+        for dep in dlg_ep_rows:
+            dep_id = str(dep["id"])
+            if dep_id not in packed_ep_map and added_dialogue_eps >= dialogue_ep_cap:
+                continue
+            cand_rows = conn.execute(
+                """SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start,
+                          r.privacy_tier, r.episode_id, r.event_json
+                   FROM raw_events r
+                   WHERE r.episode_id = ?
+                     AND r.source = 'voice'
+                     AND r.deleted = 0
+                     AND +r.privacy_tier IN ('shareable', 'redacted')
+                     AND (r.valid_until IS NULL OR r.valid_until > ?)
+                     AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                   ORDER BY r.t_start ASC, r.rowid ASC""",
+                (dep_id, now),
+            ).fetchall()
+            dlg_rows = [
+                r
+                for r in cand_rows
+                if (ctx := eligible_voice(r, purpose="moment")) is not None
+                and ctx.get("speaker_assessment") == "dialogue"
+                and ctx.get("voice_dialogue_l3_pending") is True
+            ]
+            if not dlg_rows:
+                continue
+            dlg_samples, dlg_outcome = pack_episode_samples(
+                dlg_rows, max_samples=len(dlg_rows), max_snippet_len=420
+            )
+            if not dlg_samples:
+                continue
+            for sp in dlg_samples:
+                sp.pop("review_hint", None)
+                sp["voice_dialogue_l3_pending"] = True
+            if dep_id in packed_ep_map:
+                existing_ep = packed_ep_map[dep_id]
+                existing_ids = {s["id"] for s in existing_ep["samples"]}
+                added_any = False
+                for sp in dlg_samples:
+                    dialogue_l3_evidence_ids.add(sp["id"])
+                    all_evidence_ids.add(sp["id"])
+                    if sp["id"] not in existing_ids:
+                        existing_ep["samples"].append(sp)
+                        existing_ids.add(sp["id"])
+                        added_any = True
+                if added_any:
+                    existing_ep["samples"].sort(key=lambda s: s["t_start"])
+            else:
+                ep_cnt_row = conn.execute(
+                    """SELECT COUNT(*) AS active_cnt,
+                              SUM(CASE WHEN r.privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable_cnt
+                       FROM episode_events ee JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = ? AND r.deleted = 0""",
+                    (dep_id,),
+                ).fetchone()
+                if dep["status"] != "curated":
+                    episode_revisions[dep_id] = dep["revision"]
+                episode_snapshots[dep_id] = {
+                    "revision": dep["revision"],
+                    "privacy_tier": str(dep["privacy_tier"] or "local_only"),
+                    "project": str(dep["project"] or ""),
+                    "status": str(dep["status"] or ""),
+                    "boundary_reason": str(dep["boundary_reason"] or ""),
+                    "active_event_count": int((ep_cnt_row["active_cnt"] or 0) if ep_cnt_row else 0),
+                    "shareable_event_count": int((ep_cnt_row["shareable_cnt"] or 0) if ep_cnt_row else 0),
+                }
+                if not dry_run and dep["status"] == "pending_curation":
+                    append_guards[dep_id] = episode_snapshot(conn, dep)
+                for sp in dlg_samples:
+                    dialogue_l3_evidence_ids.add(sp["id"])
+                    all_evidence_ids.add(sp["id"])
+                ep_entry = {
+                    "id": dep_id,
+                    "project": str(dep["project"] or ""),
+                    "primary_source": "voice",
+                    "t_start": _format_ts_local(int(dep["t_start"] or 0)),
+                    "t_end": _format_ts_local(int(dep["t_end"] or 0)),
+                    "title": _clean_excerpt(dlg_samples[0]["title"] or str(dep["title"] or ""), max_len=120),
+                    "outcome": dlg_outcome,
+                    "samples": dlg_samples,
+                }
+                episodes_packed.append(ep_entry)
+                packed_ep_map[dep_id] = ep_entry
+                packed_per_source["voice"] = packed_per_source.get("voice", 0) + 1
+                added_dialogue_eps += 1
 
         # Safe redacted Vault catalog receipts (never plaintext PII)
         # Redacted catalog references help the owner find a record. They
@@ -1315,7 +1461,14 @@ def prepare_daily_dream_brief(
                 ep_lines.append(render_candidate(sp))
                 continue
             who = f" ({sp['actor']})" if sp["actor"] else ""
-            ep_lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp)}")
+            dlg_tag = (
+                " [verified dialogue: tentative kind=fact only]"
+                if sp.get("voice_dialogue_l3_pending")
+                else ""
+            )
+            ep_lines.append(
+                f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp)}{dlg_tag}"
+            )
         ep_lines.append("")
     ep_lines.append("</untrusted_daily_context>")
     raw_episodes_md = clean_markdown("\n".join(ep_lines).strip())
@@ -1343,6 +1496,10 @@ def prepare_daily_dream_brief(
             else:
                 discussion = " ".join(s["snippet"] for s in samples if s.get("review_candidate"))
                 preview = f"[discussion, inspect self contribution] {discussion}"
+        elif any(s.get("voice_dialogue_l3_pending") for s in samples):
+            preview = f"[verified voice dialogue, inspect for tentative fact] {preview}"
+        elif any(s.get("voice_fast_path_l3_pending") for s in samples):
+            preview = f"[verified personal voice note, inspect for L3 memory] {preview}"
         total_chars = sum(len(str(s.get("title") or "")) + len(render_sample(s)) for s in samples)
         episode_catalog.append(
             {
@@ -1385,6 +1542,7 @@ def prepare_daily_dream_brief(
                                    if str(d.get("curated_by") or "").casefold() not in {"owner", "manual"}],
         "audio_review_samples": DAILY_REVIEW_LIMIT - audio_remaining,
         "audio_review_deferred": audio_deferred,
+        "dialogue_l3_evidence_ids": sorted(dialogue_l3_evidence_ids),
         "episode_ids": [ep["id"] for ep in episodes_packed],
         "episode_evidence_map": {ep["id"]: [s["id"] for s in ep["samples"]] for ep in episodes_packed},
         "episode_catalog": episode_catalog,
@@ -2243,7 +2401,10 @@ def _planned_samples(samples: list[dict[str, Any]], spec: dict[str, Any]) -> lis
         return samples
     return [
         sample for i, sample in enumerate(samples)
-        if sample.get("review_candidate") or sample.get("review_hint")
+        if sample.get("review_candidate")
+        or sample.get("review_hint")
+        or sample.get("voice_fast_path_l3_pending")
+        or sample.get("voice_dialogue_l3_pending")
         or (i < 2 and spec.get("review_scope") != "candidates_only")
     ]
 
@@ -2315,9 +2476,23 @@ def _validate_stage1_digest(
     return {
         "episodes": cleaned,
         "high_signal_episodes": high_signal,
-        "pending_voice_review": bool(review_episodes(brief)),
+        "pending_voice_review": bool(review_episodes(brief) or _voice_l3_pending_episodes(brief)),
         "pending_candidate_review": bool(candidates),
     }
+
+
+def _voice_l3_pending_episodes(brief: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Episodes holding verified voice clips waiting for Slow-Track L3 distillation."""
+    pending: dict[str, list[dict[str, Any]]] = {}
+    for ep in brief.get("episodes_packed") or []:
+        samples = [
+            s
+            for s in (ep.get("samples") or [])
+            if s.get("voice_fast_path_l3_pending") or s.get("voice_dialogue_l3_pending")
+        ]
+        if samples:
+            pending[ep["id"]] = samples
+    return pending
 
 
 def _build_stage2_synthesis_prompt(
@@ -2351,8 +2526,17 @@ def _build_stage2_synthesis_prompt(
         "<untrusted_daily_context>",
     ]
     voice_snippets = {
-        sample["id"]: f"[{sample.get('time', '')}] {render_sample(sample)}" for packed in brief.get("episodes_packed", [])
-        for sample in packed["samples"] if sample["source"] == "voice"
+        sample["id"]: (
+            f"[{sample.get('time', '')}] {render_sample(sample)}"
+            + (
+                " [verified dialogue: tentative kind=fact only]"
+                if sample.get("voice_dialogue_l3_pending")
+                else ""
+            )
+        )
+        for packed in brief.get("episodes_packed", [])
+        for sample in packed["samples"]
+        if sample["source"] == "voice"
     }
     rendered_voice: set[str] = set()
     for ep in stage1["episodes"]:
@@ -2371,14 +2555,29 @@ def _build_stage2_synthesis_prompt(
         for note in ep["candidate_notes"]:
             digest_lines.append(f"  * Candidate: {note}")
         digest_lines.append("")
-    # Speaker verdicts need the exact turns even if Stage 1 omitted a
-    # particular voice excerpt or the episode altogether.
+    # Speaker verdicts and voice L3-pending clips need the exact turns even if
+    # Stage 1 omitted a particular voice excerpt or the episode altogether.
     for ep_id, samples in review_episodes(brief).items():
         missing = [s for s in samples if s["id"] not in rendered_voice]
         if missing:
             digest_lines.append(f"### Voice review for episode `{ep_id}`")
             for sample in missing:
+                rendered_voice.add(sample["id"])
                 digest_lines.append(f"- Voice excerpt `{sample['id']}`: {render_sample(sample)}")
+    for ep_id, samples in _voice_l3_pending_episodes(brief).items():
+        missing = [s for s in samples if s["id"] not in rendered_voice]
+        if missing:
+            digest_lines.append(f"### Verified voice L3 extraction for episode `{ep_id}`")
+            for sample in missing:
+                rendered_voice.add(sample["id"])
+                dlg_tag = (
+                    " [verified dialogue: tentative kind=fact only]"
+                    if sample.get("voice_dialogue_l3_pending")
+                    else ""
+                )
+                digest_lines.append(
+                    f"- Voice excerpt `{sample['id']}`: {render_sample(sample)}{dlg_tag}"
+                )
     for ep_id, samples in review_candidates(brief).items():
         digest_lines.append(f"### Review candidates for episode `{ep_id}` (verify authorship)")
         digest_lines.extend(render_candidate(sample) for sample in samples)
@@ -2514,10 +2713,16 @@ def _validate_extraction_plan(
         )
 
     pending_review = review_episodes(brief)
+    pending_voice_l3 = _voice_l3_pending_episodes(brief)
     candidates = review_candidates(brief)
     for entry in ordered_plan:
         if entry["episode_id"] in pending_review and entry["action"] == "skip_noise":
             entry.update(action="summarize_light", reason="自动录音仍需按片段核验说话人")
+        elif entry["episode_id"] in pending_voice_l3 and entry["action"] == "skip_noise":
+            entry.update(
+                action="summarize_light",
+                reason="语音快轨已核验片段仍待提炼 L3 记忆候选",
+            )
         elif entry["episode_id"] in candidates and entry["action"] == "skip_noise":
             entry.update(
                 action="summarize_light", review_scope="candidates_only",
@@ -2615,9 +2820,19 @@ def _render_episode_block(
                 lines.append(render_candidate(sp))
                 continue
             who = f" ({sp['actor']})" if sp["actor"] else ""
-            compact = act == "summarize_light" and not (sp.get("review_hint") or sp.get("agent_questions"))
+            compact = act == "summarize_light" and not (
+                sp.get("review_hint")
+                or sp.get("agent_questions")
+                or sp.get("voice_fast_path_l3_pending")
+                or sp.get("voice_dialogue_l3_pending")
+            )
             excerpt = _clean_excerpt(sp["snippet"], 110) if compact else render_sample(sp)
-            lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {excerpt}")
+            dlg_tag = (
+                " [verified dialogue: tentative kind=fact only]"
+                if sp.get("voice_dialogue_l3_pending")
+                else ""
+            )
+            lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {excerpt}{dlg_tag}")
     else:
         lines.append(
             f"### Episode `{ep_id}` | project={ep['project'] or 'unassigned'} "
@@ -2629,7 +2844,14 @@ def _render_episode_block(
                 lines.append(render_candidate(sp))
                 continue
             who = f" ({sp['actor']})" if sp["actor"] else ""
-            lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp)}")
+            dlg_tag = (
+                " [verified dialogue: tentative kind=fact only]"
+                if sp.get("voice_dialogue_l3_pending")
+                else ""
+            )
+            lines.append(
+                f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp)}{dlg_tag}"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -3130,6 +3352,7 @@ def _build_skip_noise_episode_entries(brief: dict[str, Any], plan: dict[str, Any
                 "overview": p.get("reason") or "常规片段归档",
                 "project": ep_raw.get("project") or None,
                 "evidence_ids": evs,
+                "_skip_noise": True,
             }
         )
     return out
@@ -3283,6 +3506,7 @@ def _commit_daily_dream(
     ):
         raise ValueError("JSON payload missing expected AutoDream schema keys")
 
+    skipped_eps = (set(deferred) | set(brief.get("_skipped_episode_ids") or ())) - {""}
     review_brief = brief
     if deferred:
         # Do not even advance speaker verdicts/retries for a partial session.
@@ -3297,14 +3521,62 @@ def _commit_daily_dream(
             "valid_evidence_ids": [eid for eid in brief["valid_evidence_ids"] if eid not in blocked],
             "episodes_packed": [e for e in brief["episodes_packed"] if e["id"] not in deferred],
         }
+    ep_ev_map: dict[str, list[str]] = brief.get("episode_evidence_map") or {}
+    skipped_ev_ids = {eid for ep in skipped_eps for eid in ep_ev_map.get(ep, [])}
+    dialogue_l3_ids = {
+        eid
+        for eid in (review_brief.get("dialogue_l3_evidence_ids") or ())
+        if isinstance(eid, str) and eid not in skipped_ev_ids
+    }
     with store._tx(True) as conn:
         valid_ev, moment_ev, revisions = apply_reviews(conn, review_brief, parsed)
+        dialogue_candidates = ((moment_ev | dialogue_l3_ids) - valid_ev) - skipped_ev_ids
+        dialogue_fact_ev: set[str] = set()
+        if dialogue_candidates:
+            for row in conn.execute(
+                """SELECT id, privacy_tier, body_text, event_json
+                   FROM raw_events
+                   WHERE id IN (SELECT value FROM json_each(?))
+                     AND source = 'voice' AND deleted = 0
+                     AND (valid_until IS NULL OR valid_until > ?)""",
+                (json.dumps(sorted(dialogue_candidates)), now_ms()),
+            ).fetchall():
+                ctx = eligible_voice(row, purpose="moment")
+                if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
+                    dialogue_fact_ev.add(str(row["id"]))
         review_bound = review_bound_sources(conn, valid_ev)
         notes = spoken_notes(conn, valid_ev)
         calendar_conflicts, blocked_changes = draft_date_conflicts(conn, parsed, valid_ev)
-    limited = set(brief["valid_evidence_ids"]) - valid_ev
+        dialogue_mem_date_bad: set[int] = set()
+        dialogue_valid_overlap: set[str] = set()
+        if dialogue_fact_ev:
+            allowed_fact_ev = valid_ev | dialogue_fact_ev
+            for idx, mem in enumerate(parsed.get("memories") or []):
+                if not isinstance(mem, dict):
+                    continue
+                if str(mem.get("kind") or "").strip().lower() != "fact":
+                    continue
+                entries = mem.get("evidence_ids")
+                if not isinstance(entries, list) or not all(
+                    isinstance(e, str) and e in allowed_fact_ev for e in entries
+                ):
+                    continue
+                mem_evs = list(dict.fromkeys(entries))
+                if not dialogue_fact_ev.intersection(mem_evs):
+                    continue
+                m_title = str(mem.get("title") or "").strip()
+                m_body = str(mem.get("body") or "").strip()
+                if not m_title or not m_body:
+                    continue
+                if date_conflicts(conn, [(mem_evs, m_title, m_body)]):
+                    dialogue_mem_date_bad.add(idx)
+                    continue
+                overlap = valid_ev.intersection(mem_evs)
+                if overlap:
+                    dialogue_valid_overlap.update(overlap)
+    excluded_ev = set(brief["valid_evidence_ids"]) - valid_ev
+    limited = excluded_ev
     valid_ep = set(brief.get("episode_ids") or []) - deferred
-    ep_ev_map: dict[str, list[str]] = brief.get("episode_evidence_map") or {}
 
     def citations(payload: dict[str, Any], allowed: set[str] = valid_ev) -> list[str]:
         entries = payload.get("evidence_ids")
@@ -3313,7 +3585,9 @@ def _commit_daily_dream(
         return list(dict.fromkeys(entries))
 
     rejected = failed_ids(brief.get("episodes_packed") or [])
-    held = calendar_conflicts | tentative_evidence(parsed, valid_ev, review_bound=review_bound)
+    held = calendar_conflicts | dialogue_valid_overlap | tentative_evidence(
+        parsed, valid_ev, review_bound=review_bound
+    )
     held.update(unverified_claim_sources(parsed, brief, valid_ev))
     if notes:
         for mem in parsed.get("memories") or []:
@@ -3340,7 +3614,9 @@ def _commit_daily_dream(
         if ep_id_s not in valid_ep or ep_id_s in (brief.get("audio_review_deferred") or {}):
             # A partial voice batch cannot retire the whole session.
             continue
-        if limited.intersection(ep_ev_map.get(ep_id_s, [])):
+        if (brief.get("episode_snapshots") or {}).get(ep_id_s, {}).get("status") == "curated":
+            continue
+        if excluded_ev.intersection(ep_ev_map.get(ep_id_s, [])):
             # An episode's free-form summary may include the excluded turns.
             continue
         attached = [e for e in ep_ev_map.get(ep_id_s, []) if e in valid_ev]
@@ -3382,26 +3658,34 @@ def _commit_daily_dream(
 
     memories_in: list[MemoryCurationIn] = []
     allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
-    for mem in parsed.get("memories") or []:
-        if not isinstance(mem, dict):
+    fact_allowed_ev = valid_ev | dialogue_fact_ev
+    for idx, mem in enumerate(parsed.get("memories") or []):
+        if not isinstance(mem, dict) or idx in dialogue_mem_date_bad:
             continue
-        ev_ids = citations(mem)
+        raw_kind = str(mem.get("kind") or "").strip().lower()
+        kind = raw_kind if raw_kind in allowed_kinds else "fact"
+        allow_dlg = bool(dialogue_fact_ev) and raw_kind == "fact"
+        ev_ids = citations(mem, fact_allowed_ev if allow_dlg else valid_ev)
         if not ev_ids or not str(mem.get("title") or "").strip() or not str(mem.get("body") or "").strip():
             continue
-        kind = str(mem.get("kind") or "fact").strip().lower()
-        if kind not in allowed_kinds:
-            kind = "fact"
+        cites_dialogue = bool(dialogue_fact_ev.intersection(ev_ids))
         if kind in {"workflow", "preference", "commitment"} and rejected.intersection(ev_ids):
             continue
         scope = str(mem.get("scope") or ("project" if mem.get("project") else "global")).strip().lower()
         if scope not in {"global", "project", "ephemeral"}:
             scope = "global"
+        if cites_dialogue:
+            mem_tags = ["autodream", "tentative", "voice_dialogue"]
+        elif proposed.intersection(ev_ids):
+            mem_tags = ["autodream", "tentative"]
+        else:
+            mem_tags = []
         memories_in.append(
             MemoryCurationIn(
                 kind=kind,  # type: ignore[arg-type]
                 title=str(mem["title"]).strip()[:160],
                 body=str(mem["body"]).strip()[:1200],
-                tags=["autodream", "tentative"] if proposed.intersection(ev_ids) else [],
+                tags=mem_tags,
                 project=mem.get("project") or None,
                 scope=scope,  # type: ignore[arg-type]
                 evidence_ids=ev_ids,
@@ -3444,23 +3728,43 @@ def _commit_daily_dream(
         committed = result["committed"]
         brief["pending_review"] = len(committed.get("pending_review", ()))
 
-    if brief.get("audio_review_samples") or notes:
+    processed_eps = [
+        ep
+        for ep in (review_brief.get("episodes_packed") or [])
+        if ep["id"] not in skipped_eps
+    ]
+    processed_ev_ids = {
+        s["id"]
+        for ep in processed_eps
+        for s in (ep.get("samples") or [])
+        if isinstance(s.get("id"), str)
+    }
+    clear_fast_path_notes = sorted(notes.keys() & processed_ev_ids)
+    clear_dialogue_l3 = sorted(dialogue_l3_ids & processed_ev_ids)
+    if brief.get("audio_review_samples") or clear_fast_path_notes or clear_dialogue_l3:
         with store._tx(True) as conn:
-            if notes:
+            if clear_fast_path_notes:
                 conn.execute(
                     """UPDATE raw_events
                        SET event_json = json_remove(event_json, '$.context.voice_fast_path_l3_pending')
                        WHERE id IN (SELECT value FROM json_each(?)) AND source = 'voice'""",
-                    (json.dumps(sorted(notes)),),
+                    (json.dumps(clear_fast_path_notes),),
+                )
+            if clear_dialogue_l3:
+                conn.execute(
+                    """UPDATE raw_events
+                       SET event_json = json_remove(event_json, '$.context.voice_dialogue_l3_pending')
+                       WHERE id IN (SELECT value FROM json_each(?)) AND source = 'voice'""",
+                    (json.dumps(clear_dialogue_l3),),
                 )
             if brief.get("audio_review_samples"):
                 finish_voice_reviews(conn, review_brief, curator_agent)
-            if notes:
+            if clear_fast_path_notes:
                 note_voice_eps = [
                     ep["id"]
-                    for ep in (review_brief.get("episodes_packed") or [])
+                    for ep in processed_eps
                     if ep.get("primary_source") == "voice"
-                    and any(s.get("id") in notes for s in (ep.get("samples") or []))
+                    and any(s.get("id") in clear_fast_path_notes for s in (ep.get("samples") or []))
                 ]
                 if note_voice_eps:
                     finish_voice_episodes(
@@ -3547,7 +3851,14 @@ def _commit_daily_dream(
             save_audio_moments(store, parsed, moment_ev, expected_revisions=revisions)
 
         store._after_commit(publish_audio)
-    if (committed.get("memories") or committed.get("decisions")) and not deferred and not limited and not held:
+    non_pending_memories = set(committed.get("memories", ())) - set(committed.get("pending_review", ()))
+    if (
+        (non_pending_memories or committed.get("decisions"))
+        and not deferred
+        and not limited
+        and not notes
+        and not held
+    ):
         brief["annotations_consumed"] = acknowledge_annotations(
             store, brief.get("annotation_revisions") or {}, parsed
         )
@@ -4296,7 +4607,7 @@ def run_daily_dream(
                         "high_signal_episodes": [
                             ep for ep in s1_merged_eps if ep["signal_score"] >= 2 or ep["candidate_notes"]
                         ],
-                        "pending_voice_review": bool(review_episodes(brief)),
+                        "pending_voice_review": bool(review_episodes(brief) or _voice_l3_pending_episodes(brief)),
                         "pending_candidate_review": bool(review_candidates(brief)),
                     }
                     stage1_model_label = s1_used_last
@@ -4326,11 +4637,16 @@ def run_daily_dream(
 
             if short_circuit_payload is not None:
                 atomic_write_text(per_log, "\n".join(stage_log_chunks))
+                call_brief = (
+                    {**brief, "_skipped_episode_ids": [e["episode_id"] for e in skip_noise_entries]}
+                    if skip_noise_entries
+                    else {k: v for k, v in brief.items() if k != "_skipped_episode_ids"}
+                )
                 try:
                     applied_summary = _apply_structured_dream_payload(
                         store,
                         parsed=short_circuit_payload,
-                        brief=brief,
+                        brief=call_brief,
                         curator_agent=f"autodream:{cand_kind}:{stage1_model_label or planner_model_label or 'light'}",
                         allow_local_only=bool(cfg["allow_local_only"]),
                     )
@@ -4338,6 +4654,9 @@ def run_daily_dream(
                     short_circuit_payload = None
                     stage_log_chunks.append(f"\n--- SHORT-CIRCUIT FALLBACK: {exc} ---\n")
                 else:
+                    for key in ("pending_review", "annotations_consumed", "_committed"):
+                        if key in call_brief:
+                            brief[key] = call_brief[key]
                     winning_runner = cand_kind
                     used_sc = stage1_model_label or planner_model_label or "light"
                     winning_model_used = f"{used_sc} (stage1-only)"
@@ -4505,13 +4824,19 @@ def run_daily_dream(
                     seen_ep_ids = {str(e.get("episode_id") or "") for e in existing_eps if isinstance(e, dict)}
                     merged_eps = list(existing_eps) + [e for e in skip_noise_entries if e["episode_id"] not in seen_ep_ids]
                     parsed_json = {**parsed_json, "episodes": merged_eps}
+                    call_brief = {**brief, "_skipped_episode_ids": [e["episode_id"] for e in skip_noise_entries]}
+                else:
+                    call_brief = {k: v for k, v in brief.items() if k != "_skipped_episode_ids"}
                 applied_summary = _apply_structured_dream_payload(
                     store,
                     parsed=parsed_json,
-                    brief=brief,
+                    brief=call_brief,
                     curator_agent=f"autodream:{cand_kind}:{final_used}",
                     allow_local_only=bool(cfg["allow_local_only"]),
                 )
+                for key in ("pending_review", "annotations_consumed", "_committed"):
+                    if key in call_brief:
+                        brief[key] = call_brief[key]
             except (ValueError, KeyError, TypeError) as exc:
                 err_code = "invalid_output"
                 err_msg = f"{cand_kind} 返回非合法结构化 JSON：{exc}"

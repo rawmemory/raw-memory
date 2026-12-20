@@ -217,7 +217,8 @@ CREATE TABLE IF NOT EXISTS voice_capture_aliases (
 CREATE TABLE IF NOT EXISTS voice_review_retries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     raw_id TEXT NOT NULL UNIQUE REFERENCES raw_events(id) ON DELETE CASCADE,
-    episode_id TEXT NOT NULL
+    episode_id TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_voice_retries_episode ON voice_review_retries(episode_id, seq);
 CREATE TRIGGER IF NOT EXISTS clear_voice_retry
@@ -963,6 +964,9 @@ class HubStore:
                 conn.execute("ALTER TABLE dream_runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0")
             if "thinking_tokens" not in dr_cols:
                 conn.execute("ALTER TABLE dream_runs ADD COLUMN thinking_tokens INTEGER NOT NULL DEFAULT 0")
+        vrr_cols = {row[1] for row in conn.execute("PRAGMA table_info(voice_review_retries)").fetchall()}
+        if vrr_cols and "attempts" not in vrr_cols:
+            conn.execute("ALTER TABLE voice_review_retries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
         conn.execute("DROP INDEX IF EXISTS idx_raw_project_del_priv_time")
         # PRIMARY KEY(entity, item_kind, item_id) already covers (entity) & (entity, item_kind)
         had_redundant_ee_idx = (
@@ -1343,6 +1347,8 @@ class HubStore:
             # A transport cannot decide that a review happened on this Hub.
             context.pop("speaker_assessment", None)
             context.pop("speaker_evidence", None)
+            context.pop("voice_fast_path_l3_pending", None)
+            context.pop("voice_dialogue_l3_pending", None)
             if automatic(context):
                 for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
                     context.pop(key, None)
@@ -1354,10 +1360,11 @@ class HubStore:
             event.pop("project", None)
 
         with self._tx(True) as conn:
-            # Cross-channel project attribution fallback: if unattributed (e.g. clipboard / voice),
+            # Cross-channel project attribution fallback: if unattributed (e.g. clipboard),
             # inherit project from a strongly attributed event within ±10 min on the same device.
-            # Exclude scheduled `calendar.local` events whose `t_start` reflects meeting time, not active coding.
-            if not project and event.get("device_id") and event.get("source") != "calendar.local":
+            # Exclude scheduled `calendar.local` and ambient/spoken `voice` events whose timestamps
+            # do not imply active desktop coding on whatever project happens to be open.
+            if not project and event.get("device_id") and event.get("source") not in {"calendar.local", "voice"}:
                 nearby_proj = conn.execute(
                     """SELECT project FROM raw_events
                        WHERE deleted=0 AND project IS NOT NULL AND device_id=?
@@ -2296,10 +2303,10 @@ class HubStore:
         # Privacy & voice isolation predicates for automatic episode matching:
         # 1. Never auto-merge `local_only` events into `shareable`/`redacted` episodes (or vice
         #    versa), preventing ambient local-only notifications from tainting shareable sessions.
-        # 2. Keep unattributed (`project IS NULL`) `voice` recordings isolated in
-        #    `primary_source='voice'` episodes so ambient/life spoken transcripts are never
-        #    swallowed into unrelated concurrent desktop/chat episodes (while allowing explicitly
-        #    same-project voice + chat events to group naturally).
+        # 2. Unconditionally isolate `automatic` (`always_on`/`scheduled`/`rolling_buffer`) voice
+        #    inside pure `primary_source='voice'` episodes regardless of project or privacy tier,
+        #    and prevent non-automatic events from merging into any episode containing automatic
+        #    voice. Intentional manual voice with an explicit project still co-clusters cleanly.
         priv_match_sql = (
             "e.privacy_tier = 'local_only'"
             if tier == "local_only"
@@ -2313,16 +2320,48 @@ class HubStore:
         priv_match_sql += " AND e.primary_source!='vault' AND e.primary_source NOT LIKE 'vault.%'"
         priv_match_plain_sql += " AND primary_source!='vault' AND primary_source NOT LIKE 'vault.%'"
         ev_source = str(event.get("source") or "")
+        ev_ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+        is_auto_voice = ev_source == "voice" and automatic(ev_ctx)
+        _auto_voice_exists_e = (
+            "EXISTS (SELECT 1 FROM episode_events ee_v JOIN raw_events r_v ON r_v.id = ee_v.raw_id "
+            "WHERE ee_v.episode_id = e.id AND r_v.deleted = 0 AND r_v.source = 'voice' "
+            "AND LOWER(REPLACE(REPLACE(COALESCE(json_extract(r_v.event_json, '$.context.capture_mode'), ''), '_', ''), '-', '')) "
+            "IN ('alwayson', 'scheduled', 'rollingbuffer'))"
+        )
+        _auto_voice_exists_plain = (
+            "EXISTS (SELECT 1 FROM episode_events ee_v JOIN raw_events r_v ON r_v.id = ee_v.raw_id "
+            "WHERE ee_v.episode_id = episodes.id AND r_v.deleted = 0 AND r_v.source = 'voice' "
+            "AND LOWER(REPLACE(REPLACE(COALESCE(json_extract(r_v.event_json, '$.context.capture_mode'), ''), '_', ''), '-', '')) "
+            "IN ('alwayson', 'scheduled', 'rollingbuffer'))"
+        )
+        _non_voice_exists_e = (
+            "EXISTS (SELECT 1 FROM episode_events ee_nv JOIN raw_events r_nv ON r_nv.id = ee_nv.raw_id "
+            "WHERE ee_nv.episode_id = e.id AND r_nv.deleted = 0 AND r_nv.source != 'voice')"
+        )
+        _non_voice_exists_plain = (
+            "EXISTS (SELECT 1 FROM episode_events ee_nv JOIN raw_events r_nv ON r_nv.id = ee_nv.raw_id "
+            "WHERE ee_nv.episode_id = episodes.id AND r_nv.deleted = 0 AND r_nv.source != 'voice')"
+        )
         src_match_sql = ""
         src_match_params: list[Any] = []
-        if ev_source not in _DESKTOP_AMBIENT_SOURCES and (tier == "local_only" or not project):
-            # Keep unattributed (`project is None`) or `local_only` plugin/voice events
-            # strictly isolated to their own `primary_source` so Obsidian / GitHub / Calendar / IM
-            # events are never swallowed into ambient `window` / `browser` episodes.
+        if is_auto_voice:
+            priv_match_sql += f" AND e.primary_source = 'voice' AND NOT {_non_voice_exists_e}"
+            priv_match_plain_sql += f" AND NOT {_non_voice_exists_plain}"
             src_match_sql = " AND primary_source = ?"
-            src_match_params.append(ev_source)
-        elif not project:
-            src_match_sql = " AND primary_source IN ('ai_chat', 'browser', 'clipboard', 'window')"
+            src_match_params.append("voice")
+        else:
+            priv_match_sql += f" AND NOT {_auto_voice_exists_e}"
+            priv_match_plain_sql += f" AND NOT {_auto_voice_exists_plain}"
+            if ev_source not in _DESKTOP_AMBIENT_SOURCES and (tier == "local_only" or not project):
+                # Keep unattributed (`project is None`) or `local_only` plugin events
+                # strictly isolated to their own `primary_source` so Obsidian / GitHub / Calendar / IM / voice
+                # events are never swallowed into ambient `window` / `browser` episodes.
+                if ev_source == "voice":
+                    priv_match_sql += " AND e.primary_source = 'voice'"
+                src_match_sql = " AND primary_source = ?"
+                src_match_params.append(ev_source)
+            elif not project:
+                src_match_sql = " AND primary_source IN ('ai_chat', 'browser', 'clipboard', 'window')"
 
         # Session-aware matching (REC-184): prioritize an active/recent open episode with the
         # same (source, session_id) within the session window so mid-session cwd/project
@@ -2522,9 +2561,14 @@ class HubStore:
                      )"""
             ).fetchall()
 
-            # 2. Non-voice episodes that swallowed unattributed or different-project voice events
+            _auto_mode_sql = (
+                "LOWER(REPLACE(REPLACE(COALESCE(json_extract(r.event_json, '$.context.capture_mode'), ''), '_', ''), '-', '')) "
+                "IN ('alwayson', 'scheduled', 'rollingbuffer')"
+            )
+            # 2. Non-voice episodes that swallowed automatic, inferred-project, unattributed,
+            #    or project-mismatched canonical voice events
             voice_mix_rows = conn.execute(
-                """SELECT e.id, e.project, e.primary_source, e.title
+                f"""SELECT e.id, e.project, e.primary_source, e.title
                    FROM episodes e
                    WHERE e.primary_source != 'voice'
                      AND e.status!='manual'
@@ -2533,7 +2577,32 @@ class HubStore:
                        JOIN raw_events r ON r.id = ee.raw_id
                        WHERE ee.episode_id = e.id AND r.deleted = 0 AND r.source = 'voice'
                          AND r.privacy_tier!='local_only' AND r.episode_id=e.id
-                         AND (r.project IS NULL OR e.project IS NULL OR r.project != e.project)
+                         AND (
+                           {_auto_mode_sql}
+                           OR json_extract(r.event_json, '$.context.project_inferred') = 1
+                           OR r.project IS NULL
+                           OR COALESCE(r.project, '') != COALESCE(e.project, '')
+                         )
+                     )"""
+            ).fetchall()
+
+            # 3. Voice episodes containing automatic voice that also swallowed canonical non-voice events
+            auto_voice_mixed_rows = conn.execute(
+                f"""SELECT e.id, e.project, e.primary_source, e.title
+                   FROM episodes e
+                   WHERE e.primary_source = 'voice'
+                     AND e.status!='manual'
+                     AND EXISTS (
+                       SELECT 1 FROM episode_events ee
+                       JOIN raw_events r ON r.id = ee.raw_id
+                       WHERE ee.episode_id = e.id AND r.deleted = 0 AND r.source = 'voice'
+                         AND {_auto_mode_sql}
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM episode_events ee2
+                       JOIN raw_events r2 ON r2.id = ee2.raw_id
+                       WHERE ee2.episode_id = e.id AND r2.deleted = 0 AND r2.source != 'voice'
+                         AND r2.privacy_tier!='local_only' AND r2.episode_id=e.id
                      )"""
             ).fetchall()
 
@@ -2541,7 +2610,8 @@ class HubStore:
             target_eps: list[sqlite3.Row] = []
             tainted_ids = {str(r["id"]) for r in tainted_rows}
             voice_mix_ids = {str(r["id"]) for r in voice_mix_rows}
-            for r in [*tainted_rows, *voice_mix_rows]:
+            auto_voice_mixed_ids = {str(r["id"]) for r in auto_voice_mixed_rows}
+            for r in [*tainted_rows, *voice_mix_rows, *auto_voice_mixed_rows]:
                 eid = str(r["id"])
                 if eid not in seen_eps:
                     seen_eps.add(eid)
@@ -2551,13 +2621,15 @@ class HubStore:
                 ep_id = str(ep["id"])
                 is_tainted = ep_id in tainted_ids
                 has_swallowed_voice = ep_id in voice_mix_ids
+                has_auto_voice_mix = ep_id in auto_voice_mixed_ids
                 if is_tainted:
                     tainted_ep_count += 1
-                if has_swallowed_voice:
+                if has_swallowed_voice or has_auto_voice_mix:
                     voice_swallowed_ep_count += 1
 
                 ev_rows = conn.execute(
-                    """SELECT r.id, r.source, r.project, r.privacy_tier, r.t_start, r.t_end, r.title, r.episode_id
+                    """SELECT r.id, r.source, r.project, r.privacy_tier, r.t_start, r.t_end,
+                              r.title, r.episode_id, r.event_json
                        FROM episode_events ee
                        JOIN raw_events r ON r.id = ee.raw_id
                        WHERE ee.episode_id = ? AND r.deleted = 0
@@ -2568,23 +2640,38 @@ class HubStore:
                     continue
 
                 # Partition out:
-                # - swallowed `voice` events from non-voice episodes (grouped by privacy_tier)
+                # - swallowed risky `voice` events from non-voice episodes
+                # - swallowed non-voice events from automatic-voice episodes
                 # - non-`local_only` events from `local_only` episodes (grouped by source & project)
                 split_groups: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
                 remain_count = 0
+                ep_proj = str(ep["project"] or "")
                 for r in ev_rows:
                     r_src = str(r["source"] or "")
                     r_tier = str(r["privacy_tier"] or "shareable")
                     r_proj = str(r["project"] or "")
+                    r_ctx: dict[str, Any] = {}
+                    try:
+                        parsed_ev = json.loads(r["event_json"] or "{}")
+                        if isinstance(parsed_ev, dict) and isinstance(parsed_ev.get("context"), dict):
+                            r_ctx = parsed_ev["context"]
+                    except Exception:
+                        r_ctx = {}
                     # Reorganize only canonical, shareable sources. A reference
                     # from another summary cannot change the original grouping.
                     if r_tier == "local_only" or r["episode_id"] != ep_id:
                         remain_count += 1
-                    elif has_swallowed_voice and r_src == "voice":
-                        key = ("voice", r_tier, r_proj)
+                    elif has_swallowed_voice and r_src == "voice" and (
+                        automatic(r_ctx)
+                        or bool(r_ctx.get("project_inferred"))
+                        or not r_proj
+                        or (ep_proj and r_proj != ep_proj)
+                    ):
+                        voice_grp_proj = "" if r_ctx.get("project_inferred") else r_proj
+                        key = ("voice", r_tier, voice_grp_proj)
                         split_groups.setdefault(key, []).append(r)
                         rescued_voice_events += 1
-                    elif is_tainted and r_tier != "local_only":
+                    elif (has_auto_voice_mix and r_src != "voice") or (is_tainted and r_tier != "local_only"):
                         key = (r_src, r_tier, r_proj)
                         split_groups.setdefault(key, []).append(r)
                         rescued_shareable_events += 1
@@ -4748,7 +4835,12 @@ class HubStore:
             }
 
     def _verify_evidence_ids(
-        self, conn: sqlite3.Connection, evidence_ids: list[str], *, allow_local_only: bool
+        self,
+        conn: sqlite3.Connection,
+        evidence_ids: list[str],
+        *,
+        allow_local_only: bool,
+        allow_dialogue_fact: bool = False,
     ) -> tuple[list[str], PrivacyTier]:
         unique_ids = list(dict.fromkeys(evidence_ids))
         if not unique_ids:
@@ -4777,8 +4869,15 @@ class HubStore:
             str(row["source"]).partition(".")[0].casefold() == "vault" for row in rows
         ):
             raise HubStoreError("Vault catalog references cannot support general curation", 403)
-        if any(row["source"] == "voice" and row["privacy_tier"] != "local_only"
-               and eligible_voice(row) is None for row in rows):
+        for row in rows:
+            if row["source"] != "voice" or row["privacy_tier"] == "local_only":
+                continue
+            if eligible_voice(row) is not None:
+                continue
+            if allow_dialogue_fact:
+                ctx = eligible_voice(row, purpose="moment")
+                if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
+                    continue
             raise HubStoreError("Voice evidence is low-signal or lacks grounded attribution", 403)
         return unique_ids, strictest_tier(list(found.values()))
 
@@ -5119,15 +5218,28 @@ class HubStore:
         allow_local_only: bool,
         now: int,
         reviewed_proposal: bool = False,
+        allow_dialogue_fact: bool | None = None,
     ) -> str:
+        tentative = any(tag.strip().casefold() == "tentative" for tag in mem_in.tags)
+        if allow_dialogue_fact is None:
+            is_owner_manual = origin == "manual" and (
+                reviewed_proposal or str(curated_by or "").strip().casefold() == "owner"
+            )
+            effective_dialogue_fact = mem_in.kind == "fact" and (
+                (origin != "manual" and tentative) or is_owner_manual
+            )
+        else:
+            effective_dialogue_fact = mem_in.kind == "fact" and bool(allow_dialogue_fact)
         ev_ids, tier = self._verify_evidence_ids(
-            conn, mem_in.evidence_ids, allow_local_only=allow_local_only
+            conn,
+            mem_in.evidence_ids,
+            allow_local_only=allow_local_only,
+            allow_dialogue_fact=effective_dialogue_fact,
         )
         inferred_trust, injected = self._evaluate_evidence_trust(
             conn, ev_ids, f"{mem_in.title}\n{mem_in.body}"
         )
         trust_level = mem_in.trust_level or inferred_trust
-        tentative = any(tag.strip().casefold() == "tentative" for tag in mem_in.tags)
         quarantine = int(origin != "manual" and (injected or tentative))
         tags_json = json.dumps(
             list(dict.fromkeys(t.strip() for t in mem_in.tags if t.strip())),
@@ -5447,7 +5559,12 @@ class HubStore:
                 with self._tx(False) as conn:
                     if spoken_notes(conn, set(ev_ids)):
                         raise HubStoreError("Replacing a memory from automatic voice requires owner confirmation", 409)
-            saved = self.save_manual_memory(mem, author=author, allow_local_only=allow_local_only)
+            saved = self.save_manual_memory(
+                mem,
+                author=author,
+                allow_local_only=allow_local_only,
+                allow_dialogue_fact=False,
+            )
 
             if replace_memory_id and replace_memory_id != saved["id"]:
                 self.delete_memory(replace_memory_id)
@@ -5476,6 +5593,7 @@ class HubStore:
         author: str = "owner",
         allow_local_only: bool = True,
         sync_md: bool = True,
+        allow_dialogue_fact: bool | None = None,
     ) -> dict[str, Any]:
         model = mem_in if isinstance(mem_in, MemoryCurationIn) else MemoryCurationIn.model_validate(mem_in)
         now = now_ms()
@@ -5495,6 +5613,7 @@ class HubStore:
                 curated_by=author,
                 allow_local_only=allow_local_only,
                 now=now,
+                allow_dialogue_fact=allow_dialogue_fact,
             )
             row = conn.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone()
             result = self._memory_dict(conn, row)

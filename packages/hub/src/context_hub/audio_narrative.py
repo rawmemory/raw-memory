@@ -14,6 +14,7 @@ Enforces three non-negotiable quality contracts for Record for Agent 2.0 always-
 from __future__ import annotations
 
 import datetime
+import math
 import re
 import unicodedata
 from typing import Any
@@ -80,6 +81,22 @@ def classify_ambient_media_signal(event: dict[str, Any]) -> dict[str, Any]:
         and not has_markers
     ):
         return {"is_low_signal": True, "reason": "low_speech_ratio", "category": "silence"}
+    speech_seconds = ctx.get("speech_seconds")
+    duration_seconds = ctx.get("duration_seconds")
+    if (
+        isinstance(speech_seconds, (int, float))
+        and not isinstance(speech_seconds, bool)
+        and isinstance(duration_seconds, (int, float))
+        and not isinstance(duration_seconds, bool)
+        and math.isfinite(float(speech_seconds))
+        and math.isfinite(float(duration_seconds))
+        and float(speech_seconds) >= 0
+        and float(duration_seconds) > 0
+        and float(speech_seconds) / float(duration_seconds) < 0.05
+        and not has_markers
+        and len(normalize_for_quote_match(text)) < 30
+    ):
+        return {"is_low_signal": True, "reason": "low_vad_speech_ratio", "category": "silence"}
     if (
         ctx.get("ambient_media") is True
         or str(ctx.get("speaker_classification") or "") == "ambient_media"

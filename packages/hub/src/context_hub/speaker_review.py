@@ -7,13 +7,22 @@ recorder. No enrollment, vector or free-form model justification is stored.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from collections import defaultdict
 from itertools import pairwise
 from typing import Any
 
-from .audio_highlights import marked_turns, offsets, reviewed_words
+from .audio_highlights import (
+    MAX_INTERVENING_GAP_ALNUM,
+    MAX_INTERVENING_GAP_SECONDS,
+    MAX_INTERVENING_UNSLOTTED_SPANS,
+    marked_turns,
+    offsets,
+    pair_gap_ok,
+    reviewed_words,
+)
 from .audio_narrative import classify_ambient_media_signal
 from .models import now_ms
 from .spoken_intent import personal_evidence, supports_use
@@ -84,10 +93,44 @@ _PUBLIC_ADDRESS = re.compile(
 # At 10 minutes per file a ten-hour day has 60 segments. This cap is shared
 # across episodes, independently of the text sampler or paid model tier.
 DAILY_REVIEW_LIMIT = 64
+MAX_VOICE_REVIEW_RETRIES = 3
+
+_MAX_INTERVENING_UNSLOTTED_SPANS = MAX_INTERVENING_UNSLOTTED_SPANS
+_MAX_INTERVENING_GAP_ALNUM = MAX_INTERVENING_GAP_ALNUM
+_MAX_INTERVENING_GAP_SECONDS = MAX_INTERVENING_GAP_SECONDS
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _pair_gap_ok(
+    spans: list[Any],
+    left_idx: int,
+    right_idx: int,
+    original: str,
+    left_end: int,
+    right_start: int,
+) -> bool:
+    return pair_gap_ok(
+        spans,
+        left_idx,
+        right_idx,
+        original,
+        left_end,
+        right_start,
+        max_unslotted=_MAX_INTERVENING_UNSLOTTED_SPANS,
+        max_gap_alnum=_MAX_INTERVENING_GAP_ALNUM,
+        max_gap_seconds=_MAX_INTERVENING_GAP_SECONDS,
+    )
 
 
 def daily_audio_batch(
-    rows: list[sqlite3.Row], available: int, retry_order: dict[str, int]
+    rows: list[sqlite3.Row],
+    available: int,
+    retry_order: dict[str, int],
+    *,
+    exhausted: set[str] | None = None,
 ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], int]:
     """Separate unreviewed automatic voice from the regular text sampler.
 
@@ -97,16 +140,24 @@ def daily_audio_batch(
     """
     pending: list[tuple[int, bool, int]] = []
     other = []
+    exhausted_ids = exhausted or set()
     for index, row in enumerate(rows):
         if row["source"] == "voice":
             ctx = json.loads(row["event_json"]).get("context") or {}
             if automatic(ctx):
                 if not ctx.get("speaker_assessment"):
-                    pending.append((retry_order.get(row["id"], 0), not _intentional(ctx), index))
+                    if str(row["id"]) not in exhausted_ids:
+                        pending.append((retry_order.get(row["id"], 0), not _intentional(ctx), index))
                     continue
                 if not (
-                    ctx.get("speaker_assessment") == "personal_note"
-                    and ctx.get("voice_fast_path_l3_pending") is True
+                    (
+                        ctx.get("speaker_assessment") == "personal_note"
+                        and ctx.get("voice_fast_path_l3_pending") is True
+                    )
+                    or (
+                        ctx.get("speaker_assessment") == "dialogue"
+                        and ctx.get("voice_dialogue_l3_pending") is True
+                    )
                 ):
                     continue
         other.append(index)
@@ -244,41 +295,65 @@ def supported_assessment(payload: dict[str, Any], original: str, *, purpose: str
 
 
 def _valid_pair(payload: dict[str, Any], original: str, selected: tuple[str, ...]) -> bool:
-    """Confirm that the two saved utterances still belong to adjacent, different speakers."""
+    """Confirm that the two saved utterances still belong to adjacent, different speakers.
+
+    Allows bounded intervening unattributed (`speaker_slot is None`) spans via `_pair_gap_ok`.
+    """
+    if len(selected) != 2:
+        return False
     first, reply = selected
-    a, b = original.index(first), original.index(reply)
+    a, b = original.find(first), original.find(reply)
+    if a < 0 or b < 0:
+        return False
     content = payload.get("content")
     spans = content.get("spans") if isinstance(content, dict) else None
     if not isinstance(spans, list):
         return False
-    for left, right in pairwise(spans):
-        if not isinstance(left, dict) or not isinstance(right, dict):
+    n = len(spans)
+    max_step = _MAX_INTERVENING_UNSLOTTED_SPANS + 2
+    for left_idx in range(n):
+        left = spans[left_idx]
+        if not isinstance(left, dict):
             continue
-        one, two = left.get("speaker_slot"), right.get("speaker_slot")
-        if not (
-            type(one) is int
-            and type(two) is int
-            and 1 <= one <= 16
-            and 1 <= two <= 16
-            and one != two
-        ):
-            continue
-        before, after = left.get("text"), right.get("text")
+        one = left.get("speaker_slot")
+        before = left.get("text")
         if (
-            not isinstance(before, str)
-            or not isinstance(after, str)
+            type(one) is not int
+            or not 1 <= one <= 16
+            or not isinstance(before, str)
             or first not in before
-            or reply not in after
         ):
             continue
-        start, end = original.find(before), original.find(after)
-        if (
-            0 <= start <= a
-            and a + len(first) <= start + len(before) <= end <= b
-            and b + len(reply) <= end + len(after)
-            and not any(ch.isalnum() for ch in original[start + len(before) : end])
-        ):
-            return True
+        for right_idx in range(left_idx + 1, min(n, left_idx + max_step)):
+            right = spans[right_idx]
+            if not isinstance(right, dict):
+                continue
+            two = right.get("speaker_slot")
+            after = right.get("text")
+            if (
+                type(two) is not int
+                or not 1 <= two <= 16
+                or one == two
+                or not isinstance(after, str)
+                or reply not in after
+            ):
+                continue
+            start_search = max(0, a - len(before) + len(first))
+            start = original.find(before, start_search)
+            while start != -1 and start <= a:
+                left_end = start + len(before)
+                if a + len(first) <= left_end:
+                    end_search = max(left_end, b - len(after) + len(reply))
+                    end = original.find(after, end_search)
+                    while end != -1 and end <= b:
+                        if (
+                            left_end <= end
+                            and b + len(reply) <= end + len(after)
+                            and _pair_gap_ok(spans, left_idx, right_idx, original, left_end, end)
+                        ):
+                            return True
+                        end = original.find(after, end + 1)
+                start = original.find(before, start + 1)
     return False
 
 
@@ -288,31 +363,56 @@ def _has_exchange(payload: dict[str, Any], original: str) -> bool:
     spans = content.get("spans") if isinstance(content, dict) else None
     if not isinstance(spans, list):
         return False
-    last_slot = None
+    last_idx: int | None = None
+    last_slot: int | None = None
+    last_end = 0
     cursor = 0
-    for span in spans:
-        slot = span.get("speaker_slot") if isinstance(span, dict) else None
-        text = span.get("text") if isinstance(span, dict) else None
+    for idx, span in enumerate(spans):
+        if not isinstance(span, dict):
+            last_idx = None
+            last_slot = None
+            continue
+        slot = span.get("speaker_slot")
+        text = span.get("text")
+        if slot is None:
+            if not isinstance(text, str):
+                last_idx = None
+                last_slot = None
+                continue
+            clean = text.strip()
+            if clean:
+                pos = original.find(clean, cursor)
+                if pos < 0 or any(ch.isalnum() for ch in original[cursor:pos]):
+                    last_idx = None
+                    last_slot = None
+                    continue
+                cursor = pos + len(clean)
+            continue
         if (
             type(slot) is not int
             or not 1 <= slot <= 16
             or not isinstance(text, str)
             or not text.strip()
         ):
+            last_idx = None
             last_slot = None
             continue
         start = original.find(text, cursor)
         if start < 0:
+            last_idx = None
             last_slot = None
             continue
         if (
-            last_slot is not None
+            last_idx is not None
+            and last_slot is not None
             and slot != last_slot
-            and not any(ch.isalnum() for ch in original[cursor:start])
+            and _pair_gap_ok(spans, last_idx, idx, original, last_end, start)
         ):
             return True
-        cursor = start + len(text)
+        last_idx = idx
         last_slot = slot
+        last_end = start + len(text)
+        cursor = last_end
     return False
 
 
@@ -344,6 +444,28 @@ def _turns(payload: dict[str, Any], excerpt: str) -> list[tuple[int, int, int]]:
     return turns
 
 
+def _valid_dialogue_turn_pairs(
+    payload: dict[str, Any], excerpt: str, original: str
+) -> list[tuple[int, int]]:
+    """Return 1-based `(i, i+1)` turn pairs from `_turns` accepted by `_valid_pair` and `_locate`."""
+    turns = _turns(payload, excerpt)
+    pairs: list[tuple[int, int]] = []
+    for idx, ((a, b, one), (c, d, two)) in enumerate(pairwise(turns), start=1):
+        if one == two:
+            continue
+        first = _locate(excerpt[a:b], excerpt, original)
+        reply = _locate(excerpt[c:d], excerpt, original)
+        if not first or not reply or reply[0] < first[1]:
+            continue
+        if _valid_pair(
+            payload,
+            original,
+            (excerpt[first[0] : first[1]], excerpt[reply[0] : reply[1]]),
+        ):
+            pairs.append((idx, idx + 1))
+    return pairs
+
+
 def review_hint(row: Any, excerpt: str) -> str:
     """Return only system-generated slot numbers and code point offsets, never a second transcript."""
     if "event_json" not in set(row.keys()):
@@ -363,18 +485,37 @@ def review_hint(row: Any, excerpt: str) -> str:
     exchange = ""
     original = row["body_text"] if "body_text" in set(row.keys()) else excerpt
     marked = _supports_note(payload, original)
+    valid_pairs = _valid_dialogue_turn_pairs(payload, excerpt, original)
     if _PUBLIC_ADDRESS.search(original):
         valid.reverse()
-    elif len({slot for _, _, slot in spans}) > 1:
+    elif valid_pairs:
         valid = ["dialogue", "uncertain", "ambient_media"]
         exchange = "; exchange: audience=participants, verdict=dialogue, quote_turn < reply_turn"
         if len(spans) == 2:
             exchange += "; reply_turn must be 2 if present"
+        else:
+            pair_list = ",".join(f"#{i}->#{j}" for i, j in valid_pairs[:8])
+            exchange += f"; valid_pairs={pair_list}"
     elif marked and _single_voice(payload) and personal_evidence(excerpt):
         valid.insert(0, "personal_note")
+    telemetry: list[str] = []
+    snr = ctx.get("snr_db")
+    if _is_finite_number(snr):
+        telemetry.append(f"snr={float(snr):.1f}dB")
+    speech_s = ctx.get("speech_seconds")
+    dur_s = ctx.get("duration_seconds")
+    if (
+        _is_finite_number(speech_s)
+        and _is_finite_number(dur_s)
+        and float(speech_s) >= 0.0
+        and float(dur_s) > 0.0
+    ):
+        vad = max(0.0, min(1.0, float(speech_s) / float(dur_s)))
+        telemetry.append(f"vad={vad:.2f}")
+    telemetry_suffix = f"; {', '.join(telemetry)}" if telemetry else ""
     return (
         f"auto audio, marked={int(marked)}, turns={turns or 'unavailable'}, "
-        f"verdict ∈ {' / '.join(valid)}{exchange}"
+        f"verdict ∈ {' / '.join(valid)}{exchange}{telemetry_suffix}"
     )
 
 
@@ -491,7 +632,6 @@ def _judge(
             one != two
             and a <= first[0] < first[1] <= b
             and c <= reply[0] < reply[1] <= d
-            and not any(ch.isalnum() for ch in excerpt[b:c])
         ):
             if not _valid_pair(
                 payload, original, (excerpt[first[0] : first[1]], excerpt[reply[0] : reply[1]])
@@ -539,6 +679,7 @@ def apply_reviews(
            FROM json_each(?) ids CROSS JOIN raw_events r WHERE r.id=ids.value AND r.source='voice'""",
         (json.dumps(sorted(ids)),),
     ).fetchall()
+    has_retry_attempts: bool | None = None
     for row in rows:
         key = row["id"]
         if row["privacy_tier"] not in ("shareable", "redacted"):
@@ -567,10 +708,25 @@ def apply_reviews(
         if key in presented and not ctx.get("speaker_assessment"):
             # Only an applied brief advances the queue. Never manufacture a
             # verdict for malformed, conflicting or missing model responses.
-            conn.execute(
-                "INSERT OR REPLACE INTO voice_review_retries(raw_id, episode_id) VALUES(?,?)",
-                (key, presented[key]),
-            )
+            if has_retry_attempts is None:
+                has_retry_attempts = any(
+                    col[1] == "attempts"
+                    for col in conn.execute("PRAGMA table_info(voice_review_retries)").fetchall()
+                )
+            if has_retry_attempts:
+                conn.execute(
+                    """INSERT INTO voice_review_retries(raw_id, episode_id, attempts) VALUES(?, ?, 1)
+                       ON CONFLICT(raw_id) DO UPDATE SET
+                           seq = COALESCE((SELECT MAX(seq) FROM voice_review_retries), 0) + 1,
+                           episode_id = excluded.episode_id,
+                           attempts = voice_review_retries.attempts + 1""",
+                    (key, presented[key]),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO voice_review_retries(raw_id, episode_id) VALUES(?,?)",
+                    (key, presented[key]),
+                )
         if not supported_assessment(payload, row["body_text"] or "", purpose="moment"):
             moments.discard(key)
         if not supported_assessment(payload, row["body_text"] or "", purpose="memory"):

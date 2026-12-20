@@ -9286,8 +9286,12 @@ def build_channels_and_vault_router(
         if row["source_review"]:
             raise HTTPException(409, "原文已变更或删除，请依据新证据重新记录决策。")
 
-    def _check_visibility(conn: sqlite3.Connection, tier: str, ids: list[str]) -> None:
-        if tier != "local_only" and has_private_evidence(conn, ids):
+    def _check_visibility(
+        conn: sqlite3.Connection, tier: str, ids: list[str], *, allow_dialogue_fact: bool = False
+    ) -> None:
+        if tier != "local_only" and has_private_evidence(
+            conn, ids, allow_dialogue_fact=allow_dialogue_fact
+        ):
             raise HTTPException(403, "原文仅本机可见、已过期或缺失，不能开启 Agent 读取。")
 
     @router.post("/api/timeline/memory/feedback")
@@ -9427,7 +9431,7 @@ def build_channels_and_vault_router(
                     ids = [r[0] for r in conn.execute(
                         "SELECT raw_id FROM memory_evidence WHERE memory_id=?", (payload.target_id,)
                     )]
-                    _check_visibility(conn, new_tier, ids)
+                    _check_visibility(conn, new_tier, ids, allow_dialogue_fact=(new_kind == "fact"))
                 new_trust = payload.trust_level or "user_direct"
                 new_needs_review = int(payload.needs_review) if payload.needs_review is not None else 0
                 if payload.expires_in_days is not None:

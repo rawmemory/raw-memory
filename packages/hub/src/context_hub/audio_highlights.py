@@ -5,9 +5,80 @@ from __future__ import annotations
 import math
 from typing import Any
 
+MAX_INTERVENING_UNSLOTTED_SPANS = 3
+MAX_INTERVENING_GAP_ALNUM = 48
+MAX_INTERVENING_GAP_SECONDS = 12.0
+
 
 def _seconds(value: Any) -> bool:
     return type(value) in (int, float) and 0 <= value <= 86_400 and math.isfinite(value)
+
+
+def pair_gap_ok(
+    spans: list[Any],
+    left_idx: int,
+    right_idx: int,
+    original: str,
+    left_end: int,
+    right_start: int,
+    *,
+    max_unslotted: int = MAX_INTERVENING_UNSLOTTED_SPANS,
+    max_gap_alnum: int = MAX_INTERVENING_GAP_ALNUM,
+    max_gap_seconds: float = MAX_INTERVENING_GAP_SECONDS,
+) -> bool:
+    """Validate the gap between two attributed spans in `spans`.
+
+    Adjacent spans allow only non-alphanumeric separator characters.
+    Bounded intervening spans (`1..max_unslotted`) are allowed ONLY when every
+    intervening span has `speaker_slot is None`, total gap alnum <= `max_gap_alnum`,
+    every alphanumeric char in the gap is accounted for sequentially by those
+    intervening spans, and numeric timestamps (when present) satisfy
+    `0 <= right.start - left.end <= max_gap_seconds`.
+    """
+    if (
+        not isinstance(spans, list)
+        or not (0 <= left_idx < right_idx < len(spans))
+        or not (0 <= left_end <= right_start <= len(original))
+    ):
+        return False
+    gap = original[left_end:right_start]
+    intervening = right_idx - left_idx - 1
+    if intervening == 0:
+        return not any(ch.isalnum() for ch in gap)
+    if intervening > max_unslotted:
+        return False
+    if sum(ch.isalnum() for ch in gap) > max_gap_alnum:
+        return False
+    left_span = spans[left_idx]
+    right_span = spans[right_idx]
+    if not isinstance(left_span, dict) or not isinstance(right_span, dict):
+        return False
+    left_end_t = left_span.get("end")
+    right_start_t = right_span.get("start")
+    if left_end_t is not None or right_start_t is not None:
+        if not (_seconds(left_end_t) and _seconds(right_start_t)):
+            return False
+        delta = float(right_start_t) - float(left_end_t)
+        if not (0.0 <= delta <= max_gap_seconds):
+            return False
+    gap_cursor = 0
+    for k in range(left_idx + 1, right_idx):
+        mid = spans[k]
+        if not isinstance(mid, dict) or mid.get("speaker_slot") is not None:
+            return False
+        mid_text = mid.get("text")
+        if not isinstance(mid_text, str):
+            return False
+        mid_clean = mid_text.strip()
+        if not mid_clean:
+            continue
+        pos = gap.find(mid_clean, gap_cursor)
+        if pos < 0:
+            return False
+        if any(ch.isalnum() for ch in gap[gap_cursor:pos]):
+            return False
+        gap_cursor = pos + len(mid_clean)
+    return not any(ch.isalnum() for ch in gap[gap_cursor:])
 
 
 def offsets(context: dict[str, Any]) -> list[float]:
@@ -85,6 +156,98 @@ def reviewed_words(context: dict[str, Any], original: str) -> tuple[str, ...] | 
     return tuple(words)
 
 
+def _late_exchange_excerpt(spans: Any, body: str, limit: int) -> str | None:
+    if len(body) <= limit or limit <= 0 or not isinstance(spans, list):
+        return None
+    has_usable_prefix_pair = False
+    first_pair: tuple[int, int] | None = None
+    first_usable_pair: tuple[int, int] | None = None
+    first_usable_pair_any: tuple[int, int] | None = None
+    last_idx: int | None = None
+    last_slot: int | None = None
+    last_start = 0
+    last_end = 0
+    last_text = ""
+    cursor = 0
+    for idx, span in enumerate(spans):
+        if not isinstance(span, dict):
+            last_idx = None
+            last_slot = None
+            continue
+        slot = span.get("speaker_slot")
+        text = span.get("text")
+        if slot is None:
+            if not isinstance(text, str):
+                last_idx = None
+                last_slot = None
+                continue
+            clean = text.strip()
+            if clean:
+                pos = body.find(clean, cursor)
+                if pos < 0 or any(ch.isalnum() for ch in body[cursor:pos]):
+                    last_idx = None
+                    last_slot = None
+                    continue
+                cursor = pos + len(clean)
+            continue
+        if (
+            type(slot) is not int
+            or not 1 <= slot <= 16
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            last_idx = None
+            last_slot = None
+            continue
+        start = body.find(text, cursor)
+        if start < 0:
+            last_idx = None
+            last_slot = None
+            continue
+        end = start + len(text)
+        if (
+            last_idx is not None
+            and last_slot is not None
+            and slot != last_slot
+            and pair_gap_ok(spans, last_idx, idx, body, last_end, start)
+        ):
+            is_usable = (
+                sum(ch.isalnum() for ch in last_text.strip()) >= 3
+                and sum(ch.isalnum() for ch in text.strip()) >= 3
+                and body.count(last_text.strip()) == 1
+                and body.count(text.strip()) == 1
+            )
+            if end <= limit and is_usable:
+                has_usable_prefix_pair = True
+            if first_pair is None:
+                first_pair = (last_start, end)
+            if first_usable_pair_any is None and is_usable:
+                first_usable_pair_any = (last_start, end)
+            if first_usable_pair is None and is_usable and end - last_start <= limit:
+                first_usable_pair = (last_start, end)
+        last_idx = idx
+        last_slot = slot
+        last_start = start
+        last_end = end
+        last_text = text
+        cursor = end
+    if has_usable_prefix_pair:
+        return None
+    chosen = first_usable_pair or first_usable_pair_any or first_pair
+    if chosen is None:
+        return None
+    left_start, right_end = chosen
+    if right_end - left_start <= limit:
+        pad = (limit - (right_end - left_start)) // 2
+        win_start = max(0, left_start - pad)
+    else:
+        mid = (left_start + right_end) // 2
+        win_start = max(0, mid - limit // 2)
+    win_end = min(len(body), win_start + limit)
+    win_start = max(0, win_end - limit)
+    return body[win_start:win_end]
+
+
 def highlighted_excerpt(payload: dict[str, Any], body: str, limit: int) -> str | None:
     """Keep adjacent speakers for dialogue, but never truncate away the highlighted turn."""
     context = payload.get("context")
@@ -97,7 +260,7 @@ def highlighted_excerpt(payload: dict[str, Any], body: str, limit: int) -> str |
     spans = content.get("spans")
     matches = marked_turns(context, spans, body)
     if not matches:
-        return None
+        return _late_exchange_excerpt(spans, body, limit)
     hit = matches[0]
     index = spans.index(hit)
     pos = body.index(hit["text"])

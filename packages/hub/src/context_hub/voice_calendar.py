@@ -89,8 +89,30 @@ def moment_dates_match(event: dict[str, Any], fields: dict[str, Any]) -> bool:
     return not claims or claims <= supported_dates(event)
 
 
+_CLOSING_SAME_DAY_PERIODS = frozenset(
+    {
+        "today",
+        "今天",
+        "tonight",
+        "今晚",
+        "凌晨",
+        "早上",
+        "上午",
+        "中午",
+        "下午",
+        "傍晚",
+        "晚上",
+        "morning",
+        "afternoon",
+        "evening",
+        "noon",
+        "midnight",
+    }
+)
+
+
 def closing_dates_match(text: str, events: Iterable[dict[str, Any]]) -> bool:
-    claims = _tokens(text) - {"today", "今天", "tonight", "今晚"}
+    claims = _tokens(text) - _CLOSING_SAME_DAY_PERIODS
     for event in events:
         if not claims:
             break
