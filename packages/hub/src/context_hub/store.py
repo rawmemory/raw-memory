@@ -5,9 +5,11 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import random
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
@@ -1033,12 +1035,13 @@ class HubStore:
             conn = sqlite3.connect(
                 f"file:{self.db_path}?mode=ro",
                 uri=True,
-                timeout=20,
+                timeout=30,
                 isolation_level=None,
             )
             conn.row_factory = sqlite3.Row
             register_evidence_policy(conn)
             try:
+                conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("BEGIN")
@@ -1050,15 +1053,19 @@ class HubStore:
             finally:
                 conn.close()
             return
-        conn = sqlite3.connect(str(self.db_path), timeout=30 if batch else 20, isolation_level=None)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         register_evidence_policy(conn)
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
             if batch:
-                conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if write:
+                self._begin_with_retry(conn, budget_s=45.0)
+            else:
+                conn.execute("BEGIN")
+            conn.execute("PRAGMA busy_timeout=30000")
             yield conn
             conn.commit()
         except BaseException:
@@ -1066,6 +1073,35 @@ class HubStore:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    @classmethod
+    def _begin_with_retry(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        budget_s: float = 45.0,
+        max_attempts: int = 12,
+    ) -> None:
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        for attempt in range(max(1, int(max_attempts))):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - time.monotonic()
+                if (
+                    not cls._is_sqlite_lock_error(exc)
+                    or attempt + 1 >= max_attempts
+                    or remaining <= 0
+                ):
+                    raise
+                delay = min(1.5, 0.12 * (2**attempt)) + random.uniform(0.01, 0.08)
+                time.sleep(min(delay, remaining))
 
     def _seed_default_privacy_rules(self, conn: sqlite3.Connection) -> None:
         # Always INSERT OR IGNORE missing defaults so upgraded DBs receive new built-in
@@ -2367,6 +2403,8 @@ class HubStore:
         # same (source, session_id) within the session window so mid-session cwd/project
         # transitions (None <-> concrete project) keep one unified Episode and preserve project
         # attribution for earlier turns.
+        # Query `$.context.session_id` first so SQLite uses `idx_raw_source_session` directly
+        # instead of scanning multi-GB `event_json` blobs across a 2.5h window.
         session_id = self._extract_event_session_id(event)
         if session_id:
             session_candidate = conn.execute(
@@ -2374,31 +2412,61 @@ class HubStore:
                    FROM raw_events r
                    JOIN episodes e ON e.id = r.episode_id
                    WHERE r.source = ?
+                     AND json_extract(r.event_json, '$.context.session_id') = ?
+                     AND r.t_end >= ?
                      AND r.deleted = 0
                      AND r.episode_id IS NOT NULL
                      AND {priv_match_sql}
-                     AND r.t_start >= ?
-                     AND r.t_start <= ?
+                     AND +r.t_start >= ?
+                     AND +r.t_start <= ?
                      AND e.t_end >= ?
                      AND e.t_start <= ?
-                     AND (
-                       json_extract(r.event_json, '$.context.session_id') = ?
-                       OR json_extract(r.event_json, '$.meta.session_id') = ?
-                       OR json_extract(r.event_json, '$.session_id') = ?
-                     )
                    ORDER BY e.t_end DESC
                    LIMIT 1""",
                 (
                     event["source"],
+                    session_id,
+                    event["t_start"] - EPISODE_GAP_MS * 4,
                     event["t_start"] - EPISODE_GAP_MS * 4,
                     event["t_end"] + EPISODE_GAP_MS,
                     event["t_start"] - EPISODE_GAP_MS,
                     event["t_end"] + EPISODE_GAP_MS,
-                    session_id,
-                    session_id,
-                    session_id,
                 ),
             ).fetchone()
+            ctx_sid = (
+                (event.get("context") or {}).get("session_id")
+                if isinstance(event.get("context"), dict)
+                else None
+            )
+            if session_candidate is None and not (isinstance(ctx_sid, str) and ctx_sid.strip()):
+                session_candidate = conn.execute(
+                    f"""SELECT e.id, e.project
+                       FROM raw_events r
+                       JOIN episodes e ON e.id = r.episode_id
+                       WHERE r.source = ?
+                         AND r.deleted = 0
+                         AND r.episode_id IS NOT NULL
+                         AND {priv_match_sql}
+                         AND r.t_start >= ?
+                         AND r.t_start <= ?
+                         AND e.t_end >= ?
+                         AND e.t_start <= ?
+                         AND (
+                           json_extract(r.event_json, '$.meta.session_id') = ?
+                           OR json_extract(r.event_json, '$.session_id') = ?
+                         )
+                       ORDER BY e.t_end DESC
+                       LIMIT 1""",
+                    (
+                        event["source"],
+                        event["t_start"] - EPISODE_GAP_MS * 4,
+                        event["t_end"] + EPISODE_GAP_MS,
+                        event["t_start"] - EPISODE_GAP_MS,
+                        event["t_end"] + EPISODE_GAP_MS,
+                        session_id,
+                        session_id,
+                    ),
+                ).fetchone()
             if session_candidate is not None:
                 if session_candidate["project"] is None and project:
                     self._promote_episode_project(conn, session_candidate["id"], project, now)

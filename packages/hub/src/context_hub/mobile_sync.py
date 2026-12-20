@@ -133,10 +133,10 @@ def export_mobile_snapshot_with_retry(
     retry_delay_s: float = 0.25,
     pre_attempt: Callable[[], bool] | None = None,
 ) -> dict[str, Any] | None:
-    """Retry transient 409 optimistic-concurrency conflicts while preserving strict snapshot consistency.
+    """Retry transient 409 optimistic-concurrency conflicts and SQLite lock/busy errors while preserving snapshot consistency.
 
     Returns ``None`` if ``pre_attempt()`` reports settings changed or privacy paused before a retry.
-    Non-409 errors fail closed immediately without retrying.
+    All other errors fail closed immediately without retrying.
     """
     attempts = max(1, int(max_attempts))
     for attempt in range(attempts):
@@ -150,6 +150,13 @@ def export_mobile_snapshot_with_retry(
                 raise
             if retry_delay_s > 0:
                 time.sleep(retry_delay_s)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            is_lock = "locked" in msg or "busy" in msg
+            if not is_lock or attempt + 1 >= attempts:
+                raise
+            if retry_delay_s > 0:
+                time.sleep(retry_delay_s * (attempt + 1))
     return None
 
 
