@@ -17,6 +17,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -39,6 +40,8 @@ from context_hub.diagnostics_log import (
     scrub_stack_text,
     summarize_recent_incidents,
 )
+
+from .telemetry import maybe_send_error_telemetry
 
 DEFAULT_SLOW_API_MS = 500.0
 CRITICAL_SLOW_API_MS = 5000.0
@@ -75,7 +78,8 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
 
     def __init__(self, app: Any, *, data_dir: Path, slow_ms: float | None = None) -> None:
         super().__init__(app)
-        self.logger = DiagnosticsLogger(data_dir, component="workbench")
+        self.data_dir = Path(data_dir).expanduser()
+        self.logger = DiagnosticsLogger(self.data_dir, component="workbench")
         self.slow_ms = slow_ms if slow_ms is not None else _configured_slow_ms()
 
     async def dispatch(self, request: Request, call_next) -> Response:  # type: ignore[override]
@@ -85,6 +89,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
 
         # Avoid self-amplification when the UI posts client errors or queries recent diagnostics.
         is_diag_endpoint = path.startswith("/api/diagnostics/")
+        is_telemetry_endpoint = path.startswith("/api/v1/telemetry/")
         is_vault_endpoint = path.startswith("/api/vault/") or path.startswith("/api/v2/vault/")
         verbose = (not is_vault_endpoint) and self.logger.is_verbose()
         t0 = time.perf_counter()
@@ -122,6 +127,15 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
                     "q_params": query_params or None,
                 },
             )
+            if not is_telemetry_endpoint:
+                host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
+                with contextlib.suppress(Exception):
+                    maybe_send_error_telemetry(
+                        self.data_dir,
+                        host_mode=host_mode,
+                        non_blocking=True,
+                        bypass_cooldown=True,
+                    )
             raise
 
         dur_ms = (time.perf_counter() - t0) * 1000.0
@@ -206,6 +220,15 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
                 "q_params": query_params or None,
             },
         )
+        if status >= 500 and not is_telemetry_endpoint:
+            host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
+            with contextlib.suppress(Exception):
+                maybe_send_error_telemetry(
+                    self.data_dir,
+                    host_mode=host_mode,
+                    non_blocking=True,
+                    bypass_cooldown=True,
+                )
         return response
 
 
@@ -249,6 +272,15 @@ def build_diagnostics_router(data_dir: Path) -> APIRouter:
                 "stack": stack_head or None,
             },
         )
+        if sev == "error":
+            host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
+            with contextlib.suppress(Exception):
+                maybe_send_error_telemetry(
+                    data_dir,
+                    host_mode=host_mode,
+                    non_blocking=True,
+                    bypass_cooldown=True,
+                )
         return {"ok": True, "recorded": recorded is not None, "sig": sig}
 
     @router.get("/api/diagnostics/recent")

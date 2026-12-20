@@ -3518,6 +3518,53 @@
   .ob-tel-sub { font-size: 11.5px; color: var(--muted); line-height: 1.5; margin-top: 3px; max-width: 560px; }
   .ob-tel-inline-sub { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
   .ob-tel-choices { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .tel-modal-body { display: flex; flex-direction: column; gap: 12px; }
+  .tel-lead { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--fg-2); }
+  .tel-cap-list {
+    display: flex; flex-direction: column; gap: 0;
+    border: 1px solid var(--md-sys-color-card-border);
+    border-radius: var(--md-sys-shape-corner-md);
+    background: var(--md-sys-color-surface-card);
+    box-shadow: var(--md-sys-card-highlight);
+    overflow: hidden;
+  }
+  .tel-cap-item,
+  .tel-toggle-row {
+    padding: 11px 14px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .tel-toggle-row {
+    flex-direction: row; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .tel-cap-item + .tel-cap-item,
+  .tel-toggle-row + .tel-toggle-row {
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .tel-toggle-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+  .tel-cap-title { font-size: 12.5px; font-weight: 620; color: var(--fg); line-height: 1.4; }
+  .tel-cap-desc { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+  .tel-status-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap;
+  }
+  .tel-status-meta { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+  .tel-env-banner { display: flex; align-items: center; gap: 8px; }
+  .tel-promise {
+    font-size: 11.5px; color: var(--muted); line-height: 1.55;
+    padding: 9px 12px; border-radius: var(--md-sys-shape-corner-sm);
+    background: var(--md-sys-color-surface-container);
+  }
+  .tel-promise strong { color: var(--fg); font-weight: 600; }
+  .tel-preview-wrap { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+  .tel-preview-toggle { padding: 0; font-size: 12px; }
+  .tel-preview-panel { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+  .tel-preview-seg { align-self: flex-start; }
+  .tel-preview-hint { font-size: 11px; color: var(--muted); line-height: 1.45; }
+  .tel-actions { padding-top: 4px; }
+  .tel-actions-left,
+  .tel-actions-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tel-policy-link { font-size: 11.5px; color: var(--muted); text-decoration: none; }
+  .tel-policy-link:hover { color: var(--fg); text-decoration: underline; }
   .sb-foot-btns { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
   /* ==================== Release Update Modal (REC-212) ==================== */

@@ -27,6 +27,9 @@ const ONBOARDING_STATE = {
   previewMemories: [],
   telemetryChoice: null, // null | true | false
   telemetryPreviewJson: "",
+  telemetryErrorPreviewJson: "",
+  telemetryErrorPreviewIsSample: true,
+  telemetryPreviewTab: "usage",
   telemetryShowPreview: false,
   telemetryEnvDisabled: false,
 };
@@ -342,11 +345,13 @@ function closeOnboardingOverlay(markDismissed = false) {
 
 async function _obLoadTelemetryPreview() {
   try {
-    const res = await fetch("/api/v1/telemetry/status");
+    const res = await fetch("/api/v1/telemetry/status?preview=1");
     if (!res.ok) return;
     const data = await res.json();
     if (data && data.ok) {
       ONBOARDING_STATE.telemetryPreviewJson = String(data.preview_json || "");
+      ONBOARDING_STATE.telemetryErrorPreviewJson = String(data.error_preview_json || "");
+      ONBOARDING_STATE.telemetryErrorPreviewIsSample = data.error_preview_is_sample !== false;
       ONBOARDING_STATE.telemetryEnvDisabled = Boolean(data.env_disabled);
       if (data.decided && ONBOARDING_STATE.telemetryChoice === null) {
         ONBOARDING_STATE.telemetryChoice = Boolean(data.configured_enabled);
@@ -358,11 +363,16 @@ async function _obLoadTelemetryPreview() {
 
 async function finishOnboardingFlow() {
   if (typeof ONBOARDING_STATE.telemetryChoice === "boolean") {
+    const chosen = ONBOARDING_STATE.telemetryChoice;
     try {
       const r = await fetch("/api/v1/telemetry/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: ONBOARDING_STATE.telemetryChoice }),
+        body: JSON.stringify({
+          enabled: chosen,
+          usage_stats: chosen,
+          auto_error_reports: chosen,
+        }),
       });
       if (r.ok && typeof STATE !== "undefined" && STATE) {
         const d = await r.json().catch(() => null);
@@ -622,6 +632,9 @@ function _bindOnboardingEvents(host) {
       } else if (act === "toggle-telemetry-preview") {
         ONBOARDING_STATE.telemetryShowPreview = !ONBOARDING_STATE.telemetryShowPreview;
         if (!ONBOARDING_STATE.telemetryPreviewJson) _obLoadTelemetryPreview();
+        renderOnboardingOverlay();
+      } else if (act === "set-telemetry-preview-tab") {
+        ONBOARDING_STATE.telemetryPreviewTab = btn.dataset.tab === "error" ? "error" : "usage";
         renderOnboardingOverlay();
       }
     });
@@ -907,24 +920,33 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     </div>
   ` : "";
 
+  const obTelTab = ONBOARDING_STATE.telemetryPreviewTab === "error" ? "error" : "usage";
   const telemetryHtml = `
     <div class="ob-telemetry-box is-compact" data-testid="onboarding-telemetry-card">
       <div class="ob-tel-compact-row">
         <div class="ob-tel-copy">
-          <strong>可选 · 匿名体验改进统计</strong>
-          <span class="ob-tel-inline-sub">默认关闭；开启后每天最多 1 条纯版本与计数心跳，绝不含记忆文本或路径。</span>
+          <strong>可选 · 用户体验改进计划</strong>
+          <span class="ob-tel-inline-sub">默认关闭；加入后自动上报匿名使用统计与脱敏 Bug/崩溃堆栈，帮我们第一时间定位修复问题，绝不含记忆、对话、路径或加密资料。</span>
         </div>
-        <button type="button" class="skc-text-link" data-ob-action="toggle-telemetry-preview">${ONBOARDING_STATE.telemetryShowPreview ? "收起示例" : "查看上报示例"}</button>
+        <button type="button" class="skc-text-link" data-ob-action="toggle-telemetry-preview">${ONBOARDING_STATE.telemetryShowPreview ? "收起示例" : "查看将发送的数据示例"}</button>
       </div>
       <div class="ob-tel-choices">
         ${ONBOARDING_STATE.telemetryEnvDisabled ? `
-          <span class="chip">已通过环境变量强制关闭匿名统计</span>
+          <span class="chip">已通过环境变量强制关闭体验改进计划</span>
         ` : `
-          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes">${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入匿名改进（推荐）</button>
-          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no">${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}保持纯离线</button>
+          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === true ? "md-btn--filled" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="yes">${ONBOARDING_STATE.telemetryChoice === true ? "✓ " : ""}加入体验改进计划（推荐）</button>
+          <button type="button" class="md-btn ${ONBOARDING_STATE.telemetryChoice === false ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ob-action="set-telemetry-choice" data-choice="no">${ONBOARDING_STATE.telemetryChoice === false ? "✓ " : ""}暂不参与（保持纯离线）</button>
         `}
       </div>
-      ${ONBOARDING_STATE.telemetryShowPreview ? `<pre class="fb-diag-pre" style="margin-top:8px;">${esc(ONBOARDING_STATE.telemetryPreviewJson || "正在生成本机示例…")}</pre>` : ""}
+      ${ONBOARDING_STATE.telemetryShowPreview ? `
+        <div class="tel-preview-panel" style="margin-top:8px;">
+          <div class="md-seg tel-preview-seg" role="tablist" aria-label="引导上报示例切换">
+            <button type="button" class="md-seg-btn ${obTelTab === "usage" ? "on" : ""}" data-ob-action="set-telemetry-preview-tab" data-tab="usage">使用统计示例</button>
+            <button type="button" class="md-seg-btn ${obTelTab === "error" ? "on" : ""}" data-ob-action="set-telemetry-preview-tab" data-tab="error">脱敏报错堆栈示例</button>
+          </div>
+          <pre class="fb-diag-pre">${esc(obTelTab === "error" ? (ONBOARDING_STATE.telemetryErrorPreviewJson || "正在生成脱敏报错示例…") : (ONBOARDING_STATE.telemetryPreviewJson || "正在生成本机示例…"))}</pre>
+        </div>
+      ` : ""}
     </div>
   `;
 

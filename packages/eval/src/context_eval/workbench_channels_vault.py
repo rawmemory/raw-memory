@@ -110,7 +110,7 @@ from .plugin_manager import (
     list_builtin_modules_state,
     set_builtin_module_config,
 )
-from .telemetry import maybe_send_daily_telemetry
+from .telemetry import maybe_send_daily_telemetry, maybe_send_error_telemetry
 from .workbench_decision_versions import restore_version
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
@@ -4523,6 +4523,12 @@ def build_channels_and_vault_router(
                 host_mode=host_mode,
                 non_blocking=True,
                 store=store,
+            )
+        with contextlib.suppress(Exception):
+            maybe_send_error_telemetry(
+                root,
+                host_mode=host_mode,
+                non_blocking=True,
             )
 
         return {

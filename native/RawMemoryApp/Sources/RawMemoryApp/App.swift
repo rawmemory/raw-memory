@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        CrashAndFeedbackManager.shared.install(dataDir: appState.engine.dataDir)
+        CrashAndFeedbackManager.shared.install(dataDir: appState.engine.dataDir, port: appState.engine.port)
         let shouldAutoOpen = appState.shouldAutoOpenWorkbenchOnLaunch()
         NSApp.setActivationPolicy(shouldAutoOpen ? .regular : .accessory)
         installStandardEditMenuIfNeeded()
