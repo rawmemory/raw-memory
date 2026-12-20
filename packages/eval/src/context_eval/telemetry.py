@@ -156,7 +156,7 @@ _UPLOADABLE_DIAG_EVENTS = frozenset({
 _FILE_URI_RE = re.compile(r"file://[^\s\"'<>)\]]+", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.IGNORECASE)
 _PROSE_KV_RE = re.compile(
-    r"(\b(?:query|quote|text|content|body|title|memory|transcript|prompt|message_text|snippet|vault_value|field_value)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)",
+    r"([\"']?\b(?:query|quote|text|content|body|title|memory|transcript|prompt|message_text|snippet|vault_value|field_value)\b[\"']?\s*[:=]\s*)(?!<REDACTED(?:_TEXT)?>)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s\"',;&}\]]+)",
     re.IGNORECASE,
 )
 _LONG_QUOTED_RE = re.compile(r"([\"'])([^\"'\n]{48,})\1")
@@ -205,6 +205,7 @@ class TelemetryClientErrorIn(BaseModel):
     lineno: int | None = None
     colno: int | None = None
     tab: str = Field(default="", max_length=64)
+    already_recorded: bool = False
 
 
 def telemetry_config_path(data_dir: Path) -> Path:
@@ -1135,20 +1136,21 @@ def collect_scrubbed_error_candidates(
         if norm is not None:
             _merge(norm)
 
-    with contextlib.suppress(Exception):
-        for cr in collect_recent_macos_crash_reports(
-            max_reports=3,
-            max_age_hours=float(max(1, int(since_hours))),
-            reports_dir=crash_reports_dir,
-        ):
-            _merge(
-                _normalize_crash_report_to_telemetry_error(
-                    cr,
-                    data_dir=root,
-                    installed_plugins=installed_plugins,
-                    now_iso=now_iso,
+    if crash_reports_dir is not None or not os.environ.get("PYTEST_CURRENT_TEST"):
+        with contextlib.suppress(Exception):
+            for cr in collect_recent_macos_crash_reports(
+                max_reports=3,
+                max_age_hours=float(max(1, int(since_hours))),
+                reports_dir=crash_reports_dir,
+            ):
+                _merge(
+                    _normalize_crash_report_to_telemetry_error(
+                        cr,
+                        data_dir=root,
+                        installed_plugins=installed_plugins,
+                        now_iso=now_iso,
+                    )
                 )
-            )
 
     items = list(grouped.values())
     items.sort(
@@ -1464,7 +1466,8 @@ def _send_errors_sync(
     url = resolve_telemetry_errors_url(endpoint_url)
     ok, status_label = _post_telemetry_json(url, payload, timeout_s=timeout_s)
 
-    # Re-check config under lock so opting out or rotating ID mid-flight never resurrects state.
+    # Re-check config under lock AND update error ledger inside `_CONFIG_LOCK` (matching lock order
+    # of `update_telemetry_config`) so opting out or rotating ID mid-flight can never resurrect a ledger file.
     with _CONFIG_LOCK:
         latest = load_telemetry_config(root)
         if (
@@ -1481,29 +1484,29 @@ def _send_errors_sync(
         with contextlib.suppress(OSError):
             save_telemetry_config(root, latest)
 
-    with _ERROR_LEDGER_LOCK:
-        fresh_ledger = load_telemetry_error_ledger(root)
-        if ok:
-            today = _utc_today_str()
-            sent_list = payload.get("errors") or []
-            for err_item in sent_list:
-                sig = str(err_item.get("signature") or "")
-                if sig:
-                    fresh_ledger["signatures"][sig] = {
-                        "sent_at_ms": done_ms,
-                        "day": today,
-                        "count": int(err_item.get("count") or 1),
-                    }
-            fresh_ledger["sent_today"] = int(fresh_ledger.get("sent_today") or 0) + len(sent_list)
-            fresh_ledger["consecutive_failures"] = 0
-            fresh_ledger["backoff_until_ms"] = 0
-        else:
-            fails = int(fresh_ledger.get("consecutive_failures") or 0) + 1
-            delay_s = min(1800, 60 * (2 ** min(5, fails - 1)))
-            fresh_ledger["consecutive_failures"] = fails
-            fresh_ledger["backoff_until_ms"] = done_ms + delay_s * 1000
-        with contextlib.suppress(OSError):
-            save_telemetry_error_ledger(root, fresh_ledger)
+        with _ERROR_LEDGER_LOCK:
+            fresh_ledger = load_telemetry_error_ledger(root)
+            if ok:
+                today = _utc_today_str()
+                sent_list = payload.get("errors") or []
+                for err_item in sent_list:
+                    sig = str(err_item.get("signature") or "")
+                    if sig:
+                        fresh_ledger["signatures"][sig] = {
+                            "sent_at_ms": done_ms,
+                            "day": today,
+                            "count": int(err_item.get("count") or 1),
+                        }
+                fresh_ledger["sent_today"] = int(fresh_ledger.get("sent_today") or 0) + len(sent_list)
+                fresh_ledger["consecutive_failures"] = 0
+                fresh_ledger["backoff_until_ms"] = 0
+            else:
+                fails = int(fresh_ledger.get("consecutive_failures") or 0) + 1
+                delay_s = min(1800, 60 * (2 ** min(5, fails - 1)))
+                fresh_ledger["consecutive_failures"] = fails
+                fresh_ledger["backoff_until_ms"] = done_ms + delay_s * 1000
+            with contextlib.suppress(OSError):
+                save_telemetry_error_ledger(root, fresh_ledger)
     return ok
 
 
@@ -1764,29 +1767,32 @@ def build_telemetry_router(*, root: Path, store: Any = None) -> APIRouter:
             message=message,
         )
 
-        # Always record scrubbed diagnostic locally; only queue outbound upload when explicitly opted in.
-        diag_comp = "macos_app" if component == "native" else ("workbench_ui" if component == "frontend" else component)
-        diag_logger = _get_diag_logger(diag_comp)
-        recorded = diag_logger.emit_deduped(
-            signature,
-            event,
-            cooldown_seconds=15.0,
-            severity="error",
-            signature=signature,
-            detail=message,
-            force_strict_scrub=True,
-            extra={
-                "path": route or None,
-                "exc": error_type,
-                "status": status_val or None,
-                "stack": stack or None,
-                "source": source_clean or None,
-                "lineno": body.lineno,
-                "colno": body.colno,
-                "tab": scrub_diagnostic_text(body.tab, max_len=48) or None,
-                "crit": True if body.severity == "critical" else None,
-            },
-        )
+        # Record scrubbed diagnostic locally unless the caller already wrote the canonical JSONL record
+        # (e.g. native macOS `CrashAndFeedbackManager.recordEvent` before loopback handoff).
+        recorded: dict[str, Any] | None = None
+        if not body.already_recorded:
+            diag_comp = "macos_app" if component == "native" else ("workbench_ui" if component == "frontend" else component)
+            diag_logger = _get_diag_logger(diag_comp)
+            recorded = diag_logger.emit_deduped(
+                signature,
+                event,
+                cooldown_seconds=15.0,
+                severity="error",
+                signature=signature,
+                detail=message,
+                force_strict_scrub=True,
+                extra={
+                    "path": route or None,
+                    "exc": error_type,
+                    "status": status_val or None,
+                    "stack": stack or None,
+                    "source": source_clean or None,
+                    "lineno": body.lineno,
+                    "colno": body.colno,
+                    "tab": scrub_diagnostic_text(body.tab, max_len=48) or None,
+                    "crit": True if body.severity == "critical" else None,
+                },
+            )
 
         cfg = load_telemetry_config(root)
         can_upload = bool(cfg["enabled"] and cfg["auto_error_reports"] and not is_telemetry_env_disabled())

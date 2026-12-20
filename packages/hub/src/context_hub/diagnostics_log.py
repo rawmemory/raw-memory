@@ -102,7 +102,11 @@ _BARE_BEARER_RE = re.compile(
     re.IGNORECASE,
 )
 _KV_SECRET_RE = re.compile(
-    r"(\b(?:password|passphrase|passcode|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|auth[_-]?token|private[_-]?key|master[_-]?key|cvv|card[_-]?num(?:ber)?|cookie|token)\s*[:=]\s*)[^\s\"',;&]+",
+    r"((?:"
+    r"[\"']?\b(?:password|passphrase|passcode|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|auth[_-]?token|private[_-]?key|master[_-]?key|cvv|card[_-]?num(?:ber)?|cookie)\b[\"']?\s*[:=]\s*"
+    r"|[\"']\btoken\b[\"']\s*[:=]\s*"
+    r"|\btoken\s*=\s*"
+    r"))(?!<REDACTED(?:_TOKEN)?>)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s\"',;&}\]]+)",
     re.IGNORECASE,
 )
 

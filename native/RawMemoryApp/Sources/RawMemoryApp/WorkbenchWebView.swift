@@ -208,14 +208,18 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             CrashAndFeedbackManager.shared.recordEvent(
                 event: "webview_process_terminated",
                 severity: "error",
-                detail: detail
+                detail: detail,
+                route: "native/webview",
+                errorType: "WKWebViewProcessTerminated",
+                critical: true
             )
             CrashAndFeedbackManager.shared.reportNativeErrorToLocalTelemetry(
                 event: "webview_process_terminated",
                 severity: "critical",
                 errorType: "WKWebViewProcessTerminated",
                 message: detail,
-                route: "native/webview"
+                route: "native/webview",
+                alreadyRecorded: true
             )
             if isTrustedWorkbenchURL(webView.url) {
                 webView.reloadFromOrigin()

@@ -46,7 +46,10 @@ final class CrashAndFeedbackManager {
         event: String,
         severity: String = "error",
         detail: String,
-        frames: [String] = []
+        frames: [String] = [],
+        route: String = "",
+        errorType: String = "",
+        critical: Bool = false
     ) {
         lock.lock()
         let root = dataDir
@@ -68,6 +71,15 @@ final class CrashAndFeedbackManager {
             "sig": "macos_app|\(Self.scrubText(event, maxLen: 60))",
             "detail": Self.scrubText(detail, maxLen: 400),
         ]
+        if !route.isEmpty {
+            rec["path"] = Self.scrubText(route, maxLen: 120)
+        }
+        if !errorType.isEmpty {
+            rec["exc"] = Self.scrubText(errorType, maxLen: 64)
+        }
+        if critical {
+            rec["crit"] = true
+        }
         if !frames.isEmpty {
             rec["frames"] = frames.prefix(20).map { Self.scrubText($0, maxLen: 220) }
         }
@@ -129,7 +141,8 @@ final class CrashAndFeedbackManager {
         errorType: String,
         message: String,
         route: String = "native/app",
-        frames: [String] = []
+        frames: [String] = [],
+        alreadyRecorded: Bool = false
     ) {
         guard isAutoErrorTelemetryOptedIn() else { return }
         lock.lock()
@@ -154,6 +167,7 @@ final class CrashAndFeedbackManager {
             "message": cleanMsg.isEmpty ? "Native runtime error" : cleanMsg,
             "route": cleanRoute.isEmpty ? "native/app" : cleanRoute,
             "stack": boundedStack,
+            "already_recorded": alreadyRecorded,
         ]
         guard let url = URL(string: "http://127.0.0.1:\(port)/api/v1/telemetry/client-error"),
               let body = try? JSONSerialization.data(withJSONObject: payload)
@@ -192,7 +206,8 @@ final class CrashAndFeedbackManager {
             (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
             (#"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,})\b"#, "<REDACTED_TOKEN>"),
             (#"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s"']+"#, "$1<REDACTED_TOKEN>"),
-            (#"(?i)((?:password|passphrase|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|cookie)\s*[:=]\s*)[^\s"',;&]+"#, "$1<REDACTED>"),
+            (#"(?i)(\bbearer\s+)(?!(?:token|auth|header)\b)[A-Za-z0-9._~+/=-]{10,}"#, "$1<REDACTED_TOKEN>"),
+            (#"(?i)((?:["']?\b(?:password|passphrase|passcode|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|auth[_-]?token|cookie)\b["']?\s*[:=]\s*|["']\btoken\b["']\s*[:=]\s*|\btoken\s*=\s*))(?!<REDACTED(?:_TOKEN)?>)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}\]]+)"#, "$1<REDACTED>"),
             (#"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"#, "<IP>"),
         ]
         for (pat, rep) in patterns {

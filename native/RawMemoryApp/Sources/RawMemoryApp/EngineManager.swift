@@ -621,9 +621,12 @@ final class EngineManager {
             let msg = "workbench exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
             appendSupervisorLog("workbench.err.log", message: "workbench pid=\(pid) \(msg)")
             CrashAndFeedbackManager.shared.recordEvent(
-                event: "owned_process_crash",
+                event: "macos_crash",
                 severity: "error",
-                detail: msg
+                detail: msg,
+                route: "native/workbench_supervisor",
+                errorType: "WorkbenchCircuitOpen",
+                critical: true
             )
             return
         case .respawn(let delaySec, let attempt):
@@ -693,16 +696,20 @@ final class EngineManager {
             let msg = "collectors exited unexpectedly (status=\(status), reason=\(reasonRaw)); circuit breaker open (\(count) restarts within \(Int(Self.supervisorWindowSec))s)"
             appendSupervisorLog("collectors.err.log", message: "collectors pid=\(pid) \(msg)")
             CrashAndFeedbackManager.shared.recordEvent(
-                event: "owned_process_crash",
+                event: "macos_crash",
                 severity: "error",
-                detail: msg
+                detail: msg,
+                route: "native/collectors_supervisor",
+                errorType: "CollectorsCircuitOpen",
+                critical: true
             )
             CrashAndFeedbackManager.shared.reportNativeErrorToLocalTelemetry(
                 event: "macos_crash",
                 severity: "critical",
                 errorType: "CollectorsCircuitOpen",
                 message: msg,
-                route: "native/collectors_supervisor"
+                route: "native/collectors_supervisor",
+                alreadyRecorded: true
             )
             return
         case .respawn(let delaySec, let attempt):

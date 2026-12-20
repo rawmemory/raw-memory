@@ -476,16 +476,23 @@ function reportClientDiagnostic(entry) {
     if (_CLIENT_DIAG_LAST_SENT[dedupKey] && now - _CLIENT_DIAG_LAST_SENT[dedupKey] < 15000) return;
     _CLIENT_DIAG_LAST_SENT[dedupKey] = now;
 
-    const rawFetch = (typeof window !== "undefined" && window.__rmOrigFetch) || (typeof fetch === "function" ? fetch : null);
-    if (typeof rawFetch === "function") {
-      rawFetch("/api/diagnostics/client-error", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }).catch(() => {});
-    }
-    if (kind === "window_error" || kind === "unhandled_rejection") {
+    const telErrorsEnabled = Boolean(
+      typeof STATE !== "undefined" && STATE && STATE.telemetry && STATE.telemetry.effective_error_reports_enabled
+    );
+    const useTelemetryIntake = telErrorsEnabled && (kind === "window_error" || kind === "unhandled_rejection");
+    if (useTelemetryIntake) {
+      // Single-write path when opted in: `/api/v1/telemetry/client-error` writes the local
+      // scrubbed JSONL entry AND triggers background error telemetry without 2x count inflation.
       reportTelemetryClientError(payload);
+    } else {
+      const rawFetch = (typeof window !== "undefined" && window.__rmOrigFetch) || (typeof fetch === "function" ? fetch : null);
+      if (typeof rawFetch === "function") {
+        rawFetch("/api/diagnostics/client-error", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+      }
     }
     if (kind === "window_error" || kind === "unhandled_rejection" || (kind === "fetch_error" && (payload.status || 0) >= 500)) {
       _maybeShowSilentBugPrompt(dedupKey, message);

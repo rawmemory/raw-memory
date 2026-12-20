@@ -472,7 +472,9 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path) 
             "RuntimeError reading /Users/alice/Documents/diary.md /home/bob/key.txt C:\\Users\\carol\\id.txt "
             "owner=alice.private@example.com sk-proj-secret1234567890abcdef ghp_1234567890abcdefghij "
             "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk12345 "
-            "password=SuperSecret99 cvv=842 ip=203.0.113.42 https://private.corp.example/doc?tok=xyz "
+            "password=SuperSecret99 password=\"MyTopSecret99\" secret='PrivateValue123' "
+            '{"password": "JsonPassword77", "api_key": "raw-key-value-abc", "token": "JsonTok88", "query": "my private diary"} '
+            "cvv=842 ip=203.0.113.42 https://private.corp.example/doc?tok=xyz "
             'query="my private salary negotiation notes" '
             '"This is a very long personal memory diary sentence that must never leave the device at all"'
         ),
@@ -538,6 +540,12 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path) 
         "ghp_1234567890abcdefghij",
         "eyJhbGciOiJIUzI1NiJ9",
         "SuperSecret99",
+        "MyTopSecret99",
+        "PrivateValue123",
+        "JsonPassword77",
+        "raw-key-value-abc",
+        "JsonTok88",
+        "my private diary",
         "842",
         "203.0.113.42",
         "private.corp.example",
@@ -554,6 +562,11 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path) 
     for blob_name, blob in (("outbound_error_payload", dumped), ("status_preview", status_dumped)):
         for secret in forbidden_literals:
             assert secret not in blob, f"Privacy leak in {blob_name}: found forbidden literal {secret!r}"
+
+    # Verify benign JS/JSON syntax prose (`unexpected token: EOF`) is preserved intact while secrets are redacted
+    from context_eval.telemetry import scrub_error_telemetry_text
+
+    assert scrub_error_telemetry_text("SyntaxError: unexpected token: EOF") == "SyntaxError: unexpected token: EOF"
 
 
 def test_client_error_rate_limit_and_native_swift_hook_guards(tmp_path: Path) -> None:
@@ -582,9 +595,96 @@ def test_client_error_rate_limit_and_native_swift_hook_guards(tmp_path: Path) ->
     assert "reportNativeErrorToLocalTelemetry(" in crash_swift
     assert "/api/v1/telemetry/client-error" in crash_swift
     assert "connectionProxyDictionary = [:]" in crash_swift
+    assert '"already_recorded": alreadyRecorded' in crash_swift
     assert "webview_process_terminated" in wb_swift
-    assert "reportNativeErrorToLocalTelemetry(" in wb_swift
-    assert "reportNativeErrorToLocalTelemetry(" in eng_swift
+    assert "alreadyRecorded: true" in wb_swift
+    assert "alreadyRecorded: true" in eng_swift
+
+
+def test_single_write_no_split_signatures_and_pytest_host_crash_isolation(tmp_path: Path, monkeypatch) -> None:
+    """1 frontend error + 1 webview crash + 1 collectors crash must produce exactly 3 candidates with count == 1."""
+    hub_dir = tmp_path / "hub_single_write"
+    HubStore(hub_dir)
+    app = create_workbench_app(hub_dir, enable_plugin_scheduler=False)
+    client = TestClient(app)
+
+    # Ensure host ~/Library/Logs/DiagnosticReports is NEVER scanned when crash_reports_dir is None under pytest
+    host_called = {"n": 0}
+    monkeypatch.setattr(
+        tel_mod,
+        "collect_recent_macos_crash_reports",
+        lambda *_a, **_kw: (host_called.__setitem__("n", host_called["n"] + 1) or []),
+    )
+
+    # 1. Opted-in frontend error hits ONLY /api/v1/telemetry/client-error (already_recorded=False)
+    r1 = client.post(
+        "/api/v1/telemetry/client-error",
+        json={
+            "component": "frontend",
+            "event": "js_uncaught_error",
+            "severity": "error",
+            "error_type": "TypeError",
+            "message": "TypeError: single frontend failure",
+            "route": "/#today",
+            "stack": "TypeError: x\n    at render (http://127.0.0.1:8765/assets/core.js:10:2)",
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r1.status_code == 200 and r1.json()["recorded"] is True
+
+    # 2. Native WebView termination: local CrashAndFeedbackManager.recordEvent + already_recorded=True handoff
+    DiagnosticsLogger(hub_dir, component="macos_app").emit(
+        "webview_process_terminated",
+        severity="error",
+        detail="WKWebView WebContent process terminated unexpectedly",
+        extra={"path": "native/webview", "exc": "WKWebViewProcessTerminated", "crit": True},
+    )
+    r2 = client.post(
+        "/api/v1/telemetry/client-error",
+        json={
+            "component": "native",
+            "event": "webview_process_terminated",
+            "severity": "critical",
+            "error_type": "WKWebViewProcessTerminated",
+            "message": "WKWebView WebContent process terminated unexpectedly",
+            "route": "native/webview",
+            "already_recorded": True,
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r2.status_code == 200 and r2.json()["recorded"] is False
+
+    # 3. Native collectors circuit-open: local recordEvent + already_recorded=True handoff
+    DiagnosticsLogger(hub_dir, component="macos_app").emit(
+        "macos_crash",
+        severity="error",
+        detail="collectors exited unexpectedly (status=1, reason=1); circuit breaker open",
+        extra={"path": "native/collectors_supervisor", "exc": "CollectorsCircuitOpen", "crit": True},
+    )
+    r3 = client.post(
+        "/api/v1/telemetry/client-error",
+        json={
+            "component": "native",
+            "event": "macos_crash",
+            "severity": "critical",
+            "error_type": "CollectorsCircuitOpen",
+            "message": "collectors exited unexpectedly (status=1, reason=1); circuit breaker open",
+            "route": "native/collectors_supervisor",
+            "already_recorded": True,
+        },
+        headers={"Origin": "http://127.0.0.1:8765"},
+    )
+    assert r3.status_code == 200 and r3.json()["recorded"] is False
+
+    cands = collect_scrubbed_error_candidates(hub_dir)
+    assert host_called["n"] == 0, "pytest must not scan host ~/Library/Logs/DiagnosticReports when crash_reports_dir is None"
+    assert len(cands) == 3, f"expected 3 candidates (no split signatures), got {len(cands)}: {cands}"
+    assert all(c["count"] == 1 for c in cands), f"expected count == 1 for every single error, got {[c['count'] for c in cands]}"
+    assert {(c["component"], c["event"], c["error_type"], c["route"]) for c in cands} == {
+        ("frontend", "js_uncaught_error", "TypeError", "/"),
+        ("native", "webview_process_terminated", "WKWebViewProcessTerminated", "native/webview"),
+        ("native", "macos_crash", "CollectorsCircuitOpen", "native/collectors_supervisor"),
+    }
 
 
 def test_rec295_modal_onboarding_and_frontend_error_listener_jsdom(tmp_path: Path) -> None:
@@ -609,6 +709,7 @@ const html = fs.readFileSync(process.argv[1], 'utf8');
 const errs = [];
 const configPosts = [];
 const clientErrPosts = [];
+const diagErrPosts = [];
 const telState = {
   ok: true,
   enabled: false,
@@ -639,6 +740,10 @@ const dom = new JSDOM(html, {
       if (u.includes('/api/v1/telemetry/client-error')) {
         clientErrPosts.push(JSON.parse(init.body || '{}'));
         return { ok: true, status: 200, json: async () => ({ ok: true, recorded: true, queued_for_upload: true }) };
+      }
+      if (u.includes('/api/diagnostics/client-error')) {
+        diagErrPosts.push(JSON.parse(init.body || '{}'));
+        return { ok: true, status: 200, json: async () => ({ ok: true, recorded: true }) };
       }
       if (u.includes('/api/v1/telemetry/config')) {
         const body = JSON.parse(init.body || '{}');
@@ -718,7 +823,8 @@ const dom = new JSDOM(html, {
     throw new Error('modal should close after joining');
   }
 
-  // 6. Frontend error + unhandledrejection listeners NOW post scrubbed errors when effective_error_reports_enabled === true
+  // 6. Frontend error + unhandledrejection listeners NOW post scrubbed errors ONLY to /api/v1/telemetry/client-error (no 2x diag double-post!)
+  const diagCountBefore = diagErrPosts.length;
   w.dispatchEvent(new w.ErrorEvent('error', {
     message: 'ReferenceError: boom for /Users/alice/secret.js alice@example.com',
     filename: 'http://127.0.0.1:8765/assets/core.js?token=abc',
@@ -729,6 +835,7 @@ const dom = new JSDOM(html, {
   w.dispatchEvent(rejEnabled);
   await new Promise((r) => setTimeout(r, 30));
   if (clientErrPosts.length !== 2) throw new Error('expected 2 telemetry client-error posts when opted in, got ' + clientErrPosts.length);
+  if (diagErrPosts.length !== diagCountBefore) throw new Error('opted-in frontend error double-posted to /api/diagnostics/client-error!');
   if (clientErrPosts[0].message.includes('/Users/alice') || clientErrPosts[0].message.includes('alice@example.com')) {
     throw new Error('client error payload leaked PII before send');
   }
