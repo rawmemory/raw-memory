@@ -19,7 +19,7 @@ import re
 import unicodedata
 from typing import Any
 
-from .audio_highlights import marked_turns, offsets, reviewed_words
+from .audio_highlights import find_benign_substring, marked_turns, offsets, reviewed_words
 from .privacy import redact_sensitive_text
 from .recording_calendar import recording_zone
 from .scene_location import scene_label
@@ -45,6 +45,9 @@ def verify_moment_quote_in_l0(quote: str, l0_transcript: str) -> tuple[bool, str
     """Verify whether `quote` appears verbatim inside `l0_transcript`.
 
     Returns ``(ok, reason)``. Empty quotes are treated as valid (optional field).
+    Preserves strict fidelity (zero hallucinated words, exact numeric signs, decimal
+    points, punctuation kind, and case) while allowing benign whitespace collapsing,
+    trailing ellipsis, and full/half-width `, . ? ! :` equivalents.
     """
     clean_q = (quote or "").strip().strip("“”\"'「」『』")
     if not clean_q:
@@ -55,8 +58,7 @@ def verify_moment_quote_in_l0(quote: str, l0_transcript: str) -> tuple[bool, str
     norm_l0 = normalize_for_quote_match(l0_transcript or "")
     if not norm_l0:
         return False, "missing_l0_transcript"
-    # Normalizing punctuation can turn "-10" into "10" and "1.0" into "10".
-    if clean_q in l0_transcript:
+    if find_benign_substring(clean_q, l0_transcript) is not None:
         return True, "exact_normalized_substring"
     return False, "quote_not_found_in_l0"
 
@@ -155,9 +157,23 @@ def validate_and_filter_timeline_day(
             verified_quote: str | None = None
             if raw_quote:
                 ok, reason = verify_moment_quote_in_l0(raw_quote, l0_text)
+                matched = (
+                    find_benign_substring(raw_quote, l0_text)
+                    if ok and reason != "empty_optional"
+                    else None
+                )
                 redacted_q, _ = redact_sensitive_text(raw_quote)
-                if ok and reason != "empty_optional" and redacted_q == raw_quote:
-                    verified_quote = raw_quote
+                redacted_matched, _ = (
+                    redact_sensitive_text(matched) if matched is not None else ("", [])
+                )
+                if (
+                    ok
+                    and reason != "empty_optional"
+                    and matched is not None
+                    and redacted_q == raw_quote
+                    and redacted_matched == matched
+                ):
+                    verified_quote = matched
                     stats["quotes_verified"] += 1
                 else:
                     stats["quotes_stripped_unfaithful"] += 1

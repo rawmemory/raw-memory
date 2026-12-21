@@ -18,6 +18,7 @@ from .audio_highlights import (
     MAX_INTERVENING_GAP_ALNUM,
     MAX_INTERVENING_GAP_SECONDS,
     MAX_INTERVENING_UNSLOTTED_SPANS,
+    dialogue_pair_lengths_ok,
     marked_turns,
     offsets,
     pair_gap_ok,
@@ -79,7 +80,7 @@ _PUBLIC_ADDRESS = re.compile(
     r"(?:嘉宾|主持人)(?:席|朋友|刚才|刚开始|做客|发言|最喜欢|请|您)|"
     r"(?:欢迎|有请|采访|提问|这位|各位|做客|现场的|问问).{0,8}(?:嘉宾|选手|主持人)|"
     r"(?:本场|本轮|今天|本期|直播|节目).{0,12}(?:采访|最佳球员|嘉宾|热线|听众来信)|"
-    r"(?:给|跟|带|教|为)大家.{0,10}(?:演示|展示|介绍|讲|试穿|示范|看一看)|"
+    r"(?:给|跟|带|教|为)大家.{0,10}(?:试穿|开箱|种草|拔草|上链接)|"
     r"(?:视频|屏幕|画面)(?:下方|右侧|左侧|上方|中的箭头)|"
     r"\b(?:from (?:a |our |the )?(?:listeners?|viewers?|audience)|on (?:the |our )?show|"
     r"(?:my|our|today's) (?:special )?guests?|studio audience|before we take a break)\b|"
@@ -453,15 +454,15 @@ def _valid_dialogue_turn_pairs(
     for idx, ((a, b, one), (c, d, two)) in enumerate(pairwise(turns), start=1):
         if one == two:
             continue
-        first = _locate(excerpt[a:b], excerpt, original)
-        reply = _locate(excerpt[c:d], excerpt, original)
+        first = _locate(excerpt[a:b], excerpt, original, allow_two_char_cjk=True)
+        reply = _locate(excerpt[c:d], excerpt, original, allow_two_char_cjk=True)
         if not first or not reply or reply[0] < first[1]:
             continue
-        if _valid_pair(
-            payload,
-            original,
-            (excerpt[first[0] : first[1]], excerpt[reply[0] : reply[1]]),
-        ):
+        first_text = excerpt[first[0] : first[1]]
+        reply_text = excerpt[reply[0] : reply[1]]
+        if not dialogue_pair_lengths_ok(first_text, reply_text):
+            continue
+        if _valid_pair(payload, original, (first_text, reply_text)):
             pairs.append((idx, idx + 1))
     return pairs
 
@@ -529,15 +530,21 @@ def render_sample(sample: dict[str, Any], snippet: str | None = None) -> str:
     return f"{text}\n  ({hint})" if hint else text
 
 
-def _locate(quote: Any, excerpt: str, original: str) -> tuple[int, int] | None:
+def _locate(
+    quote: Any,
+    excerpt: str,
+    original: str,
+    *,
+    allow_two_char_cjk: bool = False,
+) -> tuple[int, int] | None:
     if not isinstance(quote, str) or len(quote) > 420:
         return None
     quote = quote.strip()
-    if (
-        sum(ch.isalnum() for ch in quote) < 3
-        or excerpt.count(quote) != 1
-        or original.count(quote) != 1
-    ):
+    alnum = sum(ch.isalnum() for ch in quote)
+    enough_len = alnum >= 3 or (
+        allow_two_char_cjk and sum(1 for ch in quote if "\u4e00" <= ch <= "\u9fff") >= 2
+    )
+    if not enough_len or excerpt.count(quote) != 1 or original.count(quote) != 1:
         return None
     start = excerpt.index(quote)
     return start, start + len(quote)
@@ -550,6 +557,7 @@ def _resolve_quote(
     original: str,
     *,
     reply: bool = False,
+    allow_two_char_cjk: bool = False,
 ) -> tuple[int, int] | None:
     """Accept an exact quote or an unambiguous turn number in this excerpt only.
 
@@ -559,14 +567,14 @@ def _resolve_quote(
     field = "reply_turn" if reply else "quote_turn"
     text = j.get("reply_quote" if reply else "quote")
     if field not in j:
-        return _locate(text, excerpt, original)
+        return _locate(text, excerpt, original, allow_two_char_cjk=allow_two_char_cjk)
     index = j[field]
     if type(index) is not int or not 1 <= index <= len(turns):
         return None
     start, end, _ = turns[index - 1]
     if text in (None, ""):
         text = excerpt[start:end]
-    located = _locate(text, excerpt, original)
+    located = _locate(text, excerpt, original, allow_two_char_cjk=allow_two_char_cjk)
     if located and start <= located[0] < located[1] <= end:
         return located
     return None
@@ -590,7 +598,9 @@ def _judge(
     if verdict == "uncertain":
         return verdict
     turns = _turns(payload, excerpt)
-    first = _resolve_quote(j, turns, excerpt, original)
+    first = _resolve_quote(
+        j, turns, excerpt, original, allow_two_char_cjk=(verdict == "dialogue")
+    )
     public = bool(_PUBLIC_ADDRESS.search(original))
     if verdict == "ambient_media":
         return "ambient_media" if first else "uncertain"
@@ -624,8 +634,14 @@ def _judge(
         return None
     if verdict != "dialogue":
         return None
-    reply = _resolve_quote(j, turns, excerpt, original, reply=True)
+    reply = _resolve_quote(
+        j, turns, excerpt, original, reply=True, allow_two_char_cjk=True
+    )
     if not reply or reply[0] < first[1]:
+        return None
+    first_text = excerpt[first[0] : first[1]]
+    reply_text = excerpt[reply[0] : reply[1]]
+    if not dialogue_pair_lengths_ok(first_text, reply_text):
         return None
     for (a, b, one), (c, d, two) in pairwise(turns):
         if (
@@ -633,9 +649,7 @@ def _judge(
             and a <= first[0] < first[1] <= b
             and c <= reply[0] < reply[1] <= d
         ):
-            if not _valid_pair(
-                payload, original, (excerpt[first[0] : first[1]], excerpt[reply[0] : reply[1]])
-            ):
+            if not _valid_pair(payload, original, (first_text, reply_text)):
                 return None
             bind(first)
             bind(reply)

@@ -606,9 +606,11 @@ def _prepare_voice_fast_path_brief(
         "   - For `ambient_media`: `scene` in `performance|lesson|promotion|program`, `audience=\"public\"`, "
         "`verdict=\"ambient_media\"`, and `quote_turn` (or exact `quote` if turns unavailable).\n"
         "   - If unsure: `scene=\"unclear\"`, `audience=\"unknown\"`, `verdict=\"uncertain\"`.\n"
-        "4. For every `dialogue` or `personal_note` clip, emit an `audio_moments` entry whose `verbatim_quote` is an "
-        "EXACT verbatim contiguous substring of the reviewed turn in that clip (matching numbers, punctuation, and case). "
-        "Keep `headline` <= 16 chars, `scene_title` <= 36 chars, `summary` 1-2 crisp sentences with zero AI filler.\n"
+        "4. For every `dialogue` or `personal_note` clip, emit an `audio_moments` entry whose `verbatim_quote` is "
+        "copied verbatim from **strictly ONE** of the reviewed turns (`quote_turn` OR `reply_turn` for `dialogue`; "
+        "`quote_turn` for `personal_note`) — NEVER spanning across both turns and NEVER taken from another unreviewed "
+        "turn (preserve numbers, signs, punctuation, and case). Always supply a crisp, concrete `scene_title` "
+        "(<= 36 chars, never leave empty), `headline` <= 16 chars, and `summary` 1-2 crisp sentences with zero AI filler.\n"
         "5. Never emit `audio_moments` for `ambient_media` or `uncertain` clips.\n"
         "6. Optionally emit concise `nightly_closings` (0 or 1 item per day, `<= 120` chars) grounded strictly in "
         "accepted `dialogue`/`personal_note` `evidence_ids` from this batch; do not invent dates or deadlines not "
@@ -765,11 +767,13 @@ def _commit_voice_fast_path(
                     if before_ep_status.get(eid) == "pending_curation" and row["status"] != "pending_curation":
                         episodes_finished += 1
 
+    moment_drop_reasons: dict[str, int] = {}
     moments_saved = save_audio_moments(
         store,
         parsed,
         moment_ev,
         expected_revisions=updated_revisions,
+        drop_reasons=moment_drop_reasons,
     )
     clips_reviewed = sum(verdicts_count.values())
 
@@ -783,6 +787,7 @@ def _commit_voice_fast_path(
         "clips_retried": clips_retried,
         "verdicts": dict(verdicts_count),
         "moments_saved": moments_saved,
+        "moment_drop_reasons": moment_drop_reasons,
         "episodes_finished": episodes_finished,
         "mobile_sync": mobile_res,
     }

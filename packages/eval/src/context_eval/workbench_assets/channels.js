@@ -5423,7 +5423,7 @@ function _whHumanizeAlert(sourceObj) {
   }
   const cjkCnt = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
   const asciiCnt = (raw.match(/[A-Za-z]/g) || []).length;
-  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|icloud_downloads_requested|icloud_audio_evicted|icloud_wait_state|icloud_unverified|audio_unverified)\s*=\s*[A-Za-z0-9_]+/i.test(raw)
+  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|icloud_historical_pending|icloud_downloads_requested|icloud_audio_evicted|icloud_wait_state|icloud_unverified|audio_unverified)\s*=\s*[A-Za-z0-9_]+/i.test(raw)
     || /\b(?:traceback|errno|error|failed)\b|exception:/i.test(raw);
   if (hasDebugNoise || (cjkCnt < 3 && asciiCnt >= 8)) {
     return "最近一次同步出现异常，点击查看配置与排查引导";

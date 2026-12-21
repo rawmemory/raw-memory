@@ -43,8 +43,11 @@ def _timeline(root: Path) -> list:
 
 
 def test_literal_quote_keeps_numeric_signs_punctuation_and_case() -> None:
-    for bad in ("目标10分", "目标1.0分", "目标-1.0分!", "plan"):
+    for bad in ("目标10分", "目标1.0分", "目标-1.0分？", "plan"):
         assert not verify_moment_quote_in_l0(bad, "目标-1.0分！Plan")[0]
+    # Full-width vs half-width equivalent punctuation and trailing ellipsis are benign
+    assert verify_moment_quote_in_l0("目标-1.0分!", "目标-1.0分！Plan")[0]
+    assert verify_moment_quote_in_l0("目标-1.0分！...", "目标-1.0分！Plan")[0]
 
 
 def test_brief_to_moments_to_mobile_with_edited_skill_and_revocation(tmp_path: Path) -> None:

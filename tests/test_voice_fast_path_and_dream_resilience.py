@@ -1143,3 +1143,141 @@ def test_h4_zero_verdict_enters_backoff_and_h5_h6_m1_m2_m5_m7_guards(tmp_path: P
         store.close()
 
 
+def test_is_scheduled_dream_retry_due_detects_curated_voice_dialogue_l3_pending(
+    tmp_path: Path,
+) -> None:
+    import datetime
+
+    store = HubStore(tmp_path / "hub")
+    try:
+        save_dream_config(
+            store.data_dir,
+            {
+                "enabled": True,
+                "runner_mode": "auto",
+                "schedule_hour": 0,
+                "schedule_minute": 0,
+            },
+        )
+        ev = _dialogue_clip(
+            store,
+            sid="v-retry-dlg",
+            turn1="我们先把本地检索和语音管线彻底稳定下来。",
+            turn2="好的。",
+            age_minutes=30,
+        )
+        clip_id = ev["event"]["id"]
+        ep_id = ev["episode_id"]
+
+        # Voice Fast-Path closes pure-voice episode to `curated` and sets `voice_dialogue_l3_pending=true`
+        vf = run_voice_fast_path(
+            store,
+            force=True,
+            runner_fn=lambda _b, _p: {
+                "audio_attributions": [
+                    {
+                        "scene": "exchange",
+                        "audience": "participants",
+                        "verdict": "dialogue",
+                        "evidence_id": clip_id,
+                        "quote_turn": 1,
+                        "reply_turn": 2,
+                    }
+                ],
+                "audio_moments": [],
+            },
+        )
+        assert vf["ok"] is True
+        with store._tx(False) as conn:
+            assert conn.execute("SELECT status FROM episodes WHERE id=?", (ep_id,)).fetchone()[0] == "curated"
+
+        now = now_ms()
+        dt_now = datetime.datetime.fromtimestamp(now / 1000.0).astimezone()
+        if dt_now.hour == 0 and dt_now.minute < 3:
+            dt_now = dt_now.replace(hour=12, minute=0)
+            now = int(dt_now.timestamp() * 1000)
+
+        # Curated voice episode with voice_dialogue_l3_pending=1 MUST trigger scheduled catch-up!
+        assert is_scheduled_dream_retry_due(store, now_ts_ms=now) is True
+
+        # Also works when linked only through episode_events (raw_events.episode_id cleared)
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET episode_id='' WHERE id=?", (clip_id,))
+        assert is_scheduled_dream_retry_due(store, now_ts_ms=now) is True
+
+        # Ineligible clip (speaker_evidence corrupted -> rm_voice_allowed == 0) MUST NOT spin-loop retry_due!
+        with store._tx(True) as conn:
+            orig_ej = conn.execute("SELECT event_json FROM raw_events WHERE id=?", (clip_id,)).fetchone()[0]
+            conn.execute(
+                "UPDATE raw_events SET event_json = json_set(event_json, '$.context.speaker_evidence', json('[[0,1]]')) WHERE id=?",
+                (clip_id,),
+            )
+        assert is_scheduled_dream_retry_due(store, now_ts_ms=now) is False
+
+        # Restore valid event_json, then clearing voice_dialogue_l3_pending stops retry_due cleanly
+        with store._tx(True) as conn:
+            conn.execute(
+                "UPDATE raw_events SET event_json = json_remove(?, '$.context.voice_dialogue_l3_pending') WHERE id=?",
+                (orig_ej, clip_id),
+            )
+        assert is_scheduled_dream_retry_due(store, now_ts_ms=now) is False
+    finally:
+        store.close()
+
+
+def test_voice_fast_path_prompt_single_turn_quote_and_drop_reasons_telemetry(
+    tmp_path: Path,
+) -> None:
+    store = HubStore(tmp_path / "hub")
+    try:
+        t1 = "先把语音采集和叙事卡片的漏斗问题修完，再看下一步。"
+        t2 = "可以。"
+        ev = _dialogue_clip(
+            store,
+            sid="v-drop-telemetry",
+            turn1=t1,
+            turn2=t2,
+            age_minutes=25,
+        )
+        clip_id = ev["event"]["id"]
+        seen_prompts: list[str] = []
+
+        # Cross-turn quote fails -> surfaced in moment_drop_reasons telemetry
+        res_drop = run_voice_fast_path(
+            store,
+            force=True,
+            runner_fn=lambda _b, prompt: (
+                seen_prompts.append(prompt)
+                or {
+                    "audio_attributions": [
+                        {
+                            "scene": "exchange",
+                            "audience": "participants",
+                            "verdict": "dialogue",
+                            "evidence_id": clip_id,
+                            "quote_turn": 1,
+                            "reply_turn": 2,
+                        }
+                    ],
+                    "audio_moments": [
+                        {
+                            "evidence_id": clip_id,
+                            "scene_title": "语音漏斗修复",
+                            "headline": "先修漏斗",
+                            "summary": "聊了一点漏斗修复计划。",
+                            "verbatim_quote": "再看下一步。 可以。",
+                        }
+                    ],
+                }
+            ),
+        )
+        assert res_drop["ok"] is True
+        assert res_drop["verdicts"] == {"dialogue": 1}
+        assert res_drop["moments_saved"] == 0
+        assert res_drop["moment_drop_reasons"] == {"quote_not_in_reviewed_turn": 1}
+        assert "strictly ONE" in seen_prompts[0]
+        assert "never leave empty" in seen_prompts[0]
+    finally:
+        store.close()
+
+

@@ -548,8 +548,11 @@ def test_voice_calendar_closing_allows_same_day_periods_while_rejecting_dates_an
     assert closing_dates_match("下午14:00开会。", [ev]) is False
     assert closing_dates_match("凌晨三点完成。", [ev]) is False
 
-    # moment_dates_match and date_conflicts MUST NOT be weakened
-    assert moment_dates_match(ev, {"headline": "凌晨修完管线", "summary": "凌晨推进。"}) is False
+    # moment_dates_match allows same-day periods (aligned with closing_dates_match),
+    # while still rejecting ungrounded dates/clocks; date_conflicts MUST NOT be weakened
+    assert moment_dates_match(ev, {"headline": "凌晨修完管线", "summary": "凌晨推进。"}) is True
+    assert moment_dates_match(ev, {"headline": "凌晨三点完成", "summary": "凌晨三点完成。"}) is False
+    assert moment_dates_match(ev, {"headline": "明天修完管线", "summary": "周四推进。"}) is False
 
     store = HubStore(tmp_path / "hub")
     try:

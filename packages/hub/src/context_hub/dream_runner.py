@@ -1227,7 +1227,7 @@ def prepare_daily_dream_brief(
             if idle_cutoff_ms is not None
             else ""
         )
-        dlg_ep_params: list[Any] = [window_start_ms, window_end_ms, now]
+        dlg_ep_params: list[Any] = [window_start_ms, window_end_ms, now, now]
         if idle_cutoff_ms is not None:
             dlg_ep_params.append(idle_cutoff_ms)
         dlg_ep_rows = conn.execute(
@@ -1238,14 +1238,26 @@ def prepare_daily_dream_brief(
                   AND e.privacy_tier IN ('shareable', 'redacted')
                   AND COALESCE(e.t_end, e.created_at) >= ?
                   AND COALESCE(e.t_end, e.created_at) <= ?
-                  AND EXISTS (
-                      SELECT 1 FROM raw_events r
-                      WHERE r.episode_id = e.id
-                        AND r.source = 'voice'
-                        AND r.deleted = 0
-                        AND +r.privacy_tier IN ('shareable', 'redacted')
-                        AND (r.valid_until IS NULL OR r.valid_until > ?)
-                        AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM episode_events ee
+                          JOIN raw_events r ON r.id = ee.raw_id
+                          WHERE ee.episode_id = e.id
+                            AND r.source = 'voice'
+                            AND r.deleted = 0
+                            AND +r.privacy_tier IN ('shareable', 'redacted')
+                            AND (r.valid_until IS NULL OR r.valid_until > ?)
+                            AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM raw_events r
+                          WHERE r.episode_id = e.id
+                            AND r.source = 'voice'
+                            AND r.deleted = 0
+                            AND +r.privacy_tier IN ('shareable', 'redacted')
+                            AND (r.valid_until IS NULL OR r.valid_until > ?)
+                            AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                      )
                   )
                   {dlg_idle_clause}
                 ORDER BY COALESCE(e.t_end, e.created_at) DESC
@@ -1262,19 +1274,31 @@ def prepare_daily_dream_brief(
                 """SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start,
                           r.privacy_tier, r.episode_id, r.event_json
                    FROM raw_events r
-                   WHERE r.episode_id = ?
+                   WHERE r.id IN (
+                       SELECT ee.raw_id FROM episode_events ee WHERE ee.episode_id = ?
+                       UNION
+                       SELECT r2.id FROM raw_events r2 WHERE r2.episode_id = ?
+                   )
                      AND r.source = 'voice'
                      AND r.deleted = 0
                      AND +r.privacy_tier IN ('shareable', 'redacted')
                      AND (r.valid_until IS NULL OR r.valid_until > ?)
                      AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
                    ORDER BY r.t_start ASC, r.rowid ASC""",
-                (dep_id, now),
+                (dep_id, dep_id, now),
             ).fetchall()
+            packed_elsewhere = {
+                s["id"]
+                for ep_k, ep_v in packed_ep_map.items()
+                if ep_k != dep_id
+                for s in (ep_v.get("samples") or [])
+            }
             dlg_rows = [
                 r
                 for r in cand_rows
-                if (ctx := eligible_voice(r, purpose="moment")) is not None
+                if str(r["id"]) not in dialogue_l3_evidence_ids
+                and str(r["id"]) not in packed_elsewhere
+                and (ctx := eligible_voice(r, purpose="moment")) is not None
                 and ctx.get("speaker_assessment") == "dialogue"
                 and ctx.get("voice_dialogue_l3_pending") is True
             ]
@@ -1290,15 +1314,17 @@ def prepare_daily_dream_brief(
                 sp["voice_dialogue_l3_pending"] = True
             if dep_id in packed_ep_map:
                 existing_ep = packed_ep_map[dep_id]
-                existing_ids = {s["id"] for s in existing_ep["samples"]}
+                existing_by_id = {s["id"]: s for s in existing_ep["samples"]}
                 added_any = False
                 for sp in dlg_samples:
                     dialogue_l3_evidence_ids.add(sp["id"])
                     all_evidence_ids.add(sp["id"])
-                    if sp["id"] not in existing_ids:
+                    if sp["id"] not in existing_by_id:
                         existing_ep["samples"].append(sp)
-                        existing_ids.add(sp["id"])
+                        existing_by_id[sp["id"]] = sp
                         added_any = True
+                    else:
+                        existing_by_id[sp["id"]]["voice_dialogue_l3_pending"] = True
                 if added_any:
                     existing_ep["samples"].sort(key=lambda s: s["t_start"])
             else:
@@ -1585,6 +1611,7 @@ def _build_headless_dream_prompt(*, run_key: str, brief_md: str, today_str: str)
         "only the episode's own IDs in episode summaries. Separate durable criteria or routines from local revisions. A pasted quotation is not endorsement.\n"
         "Keep a one-off reaction or cancellation in its episode. Never infer a motive, permanent rule or unrelated second decision. "
         "A note, forwarded status or copied text alone cannot confirm adoption. Inspect embedded workflows and criteria separately, citing the exact turn. Keep unclear authorship in the episode for review.\n"
+        "For voice excerpts tagged `[verified dialogue: tentative kind=fact only]`, distill concrete reusable facts, plans, or conclusions discussed into `memories` with ONLY `kind='fact'` and `confidence='tentative'` (never emit decisions, profiles, or non-fact memories from them; the engine safely queues them in `needs_review=1` for owner confirmation).\n"
         "8. For every high-signal episode you reviewed in Section 5, include a concise entry in `episodes` so it graduates from pending to curated. If an episode has no durable memory/decision, still summarize it in `episodes` and leave `memories`/`decisions` selective (at most 5 new memories and 3 new decisions per run).\n\n"
         "REQUIRED JSON SCHEMA:\n"
         "{\n"
@@ -1826,6 +1853,43 @@ def is_scheduled_dream_retry_due(
             (lookback_start_ms, future_cal_end_ms, idle_cutoff_ms),
         ).fetchone()
         if has_ep:
+            return True
+        has_dlg_ep = conn.execute(
+            """SELECT 1 FROM episodes e
+               WHERE e.primary_source = 'voice'
+                 AND e.status = 'curated'
+                 AND e.privacy_tier IN ('shareable', 'redacted')
+                 AND COALESCE(e.t_end, e.created_at) >= ?
+                 AND COALESCE(e.t_end, e.created_at) <= ?
+                 AND (
+                     EXISTS (
+                         SELECT 1 FROM episode_events ee
+                         JOIN raw_events r ON r.id = ee.raw_id
+                         WHERE ee.episode_id = e.id
+                           AND r.source = 'voice'
+                           AND r.deleted = 0
+                           AND +r.privacy_tier IN ('shareable', 'redacted')
+                           AND (r.valid_until IS NULL OR r.valid_until > ?)
+                           AND json_extract(r.event_json, '$.context.speaker_assessment') = 'dialogue'
+                           AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                           AND rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM raw_events r
+                         WHERE r.episode_id = e.id
+                           AND r.source = 'voice'
+                           AND r.deleted = 0
+                           AND +r.privacy_tier IN ('shareable', 'redacted')
+                           AND (r.valid_until IS NULL OR r.valid_until > ?)
+                           AND json_extract(r.event_json, '$.context.speaker_assessment') = 'dialogue'
+                           AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
+                           AND rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1
+                     )
+                 )
+               LIMIT 1""",
+            (lookback_start_ms, idle_cutoff_ms, now, now),
+        ).fetchone()
+        if has_dlg_ep:
             return True
         has_ann = conn.execute(
             "SELECT 1 FROM dream_diffs WHERE status = 'annotated' AND TRIM(COALESCE(user_annotation, '')) != '' LIMIT 1"
@@ -3575,6 +3639,11 @@ def _commit_daily_dream(
                 if overlap:
                     dialogue_valid_overlap.update(overlap)
     excluded_ev = set(brief["valid_evidence_ids"]) - valid_ev
+    # Keep `limited = excluded_ev` fail-closed whenever anonymous automatic audio
+    # (including `dialogue_l3_ids`) is in the prompt so lower-trust third-party
+    # dialogue never gets higher privileges than higher-trust `personal_note`
+    # (`notes`) for uncited `delete_memory_ids`, `retract_decision_ids`,
+    # `supersedes_decision_id`, `acknowledge_annotations`, or free-form summary.
     limited = excluded_ev
     valid_ep = set(brief.get("episode_ids") or []) - deferred
 

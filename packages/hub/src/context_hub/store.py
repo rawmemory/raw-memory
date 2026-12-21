@@ -740,6 +740,13 @@ class _WriteBatch(threading.local):
         self.manual_quotes: list[dict[str, Any]] = []
 
 
+class _ReadSnapshot(threading.local):
+    """A thread-local DEFERRED read-only SQLite snapshot reused across nested `_tx(False)` calls."""
+
+    def __init__(self) -> None:
+        self.conn: sqlite3.Connection | None = None
+
+
 class HubStore:
     """Unified L0-L3 storage engine for Context Hub v2."""
 
@@ -751,6 +758,7 @@ class HubStore:
         self.read_only = read_only
         self._mem_conn: sqlite3.Connection | None = None
         self._batch = _WriteBatch()
+        self._read_snapshot = _ReadSnapshot()
         self._withdrawal_pending: set[sqlite3.Connection] = set()
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
@@ -788,6 +796,13 @@ class HubStore:
             withdrawal.flush_updates(self)
 
     def close(self) -> None:
+        if self._read_snapshot.conn is not None and self._read_snapshot.conn is not self._mem_conn:
+            with suppress(Exception):
+                if self._read_snapshot.conn.in_transaction:
+                    self._read_snapshot.conn.rollback()
+            with suppress(Exception):
+                self._read_snapshot.conn.close()
+            self._read_snapshot.conn = None
         if self._batch.conn is not None and self._batch.conn is not self._mem_conn:
             with suppress(Exception):
                 self._batch.conn.close()
@@ -798,10 +813,67 @@ class HubStore:
             self._mem_conn = None
 
     @contextmanager
+    def read_snapshot(self):
+        """Bind a single DEFERRED read-only SQLite snapshot reused by nested `_tx(False)` calls."""
+        if self._batch.conn is not None:
+            yield self._batch.conn
+            return
+        if self._read_snapshot.conn is not None:
+            yield self._read_snapshot.conn
+            return
+        if self._mem_conn is not None:
+            conn = self._mem_conn
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                self._read_snapshot.conn = conn
+                yield conn
+            finally:
+                self._read_snapshot.conn = None
+                with suppress(Exception):
+                    if conn.in_transaction:
+                        conn.rollback()
+                with suppress(Exception):
+                    conn.execute("PRAGMA query_only=OFF")
+            return
+        if self.read_only:
+            conn = sqlite3.connect(
+                f"{self.db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=30,
+                isolation_level=None,
+            )
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            register_evidence_policy(conn)
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            self._read_snapshot.conn = conn
+            yield conn
+        finally:
+            self._read_snapshot.conn = None
+            with suppress(Exception):
+                if conn.in_transaction:
+                    conn.rollback()
+            with suppress(Exception):
+                conn.close()
+
+    @contextmanager
     def batch_write(self):
         """Reuse a single SQLite connection & transaction across high-volume batch writes."""
         if self.read_only:
             raise HubStoreError("HubStore is open in read-only mode", status=403)
+        if self._mem_conn is not None and self._read_snapshot.conn is not None:
+            raise HubStoreError(
+                "Cannot start write batch inside an active in-memory read_snapshot()",
+                status=409,
+            )
         if self._batch.conn is not None:
             yield self
             return
@@ -1005,6 +1077,15 @@ class HubStore:
         if self._batch.conn is not None:
             yield self._batch.conn
             return
+        if self._read_snapshot.conn is not None:
+            if not write:
+                yield self._read_snapshot.conn
+                return
+            if self._mem_conn is not None:
+                raise HubStoreError(
+                    "Cannot start write transaction inside an active in-memory read_snapshot()",
+                    status=409,
+                )
         with self._transaction(write, batch=batch) as conn:
             try:
                 yield conn
@@ -9115,7 +9196,7 @@ class HubStore:
             elif change_type == "updated" and before_snap:
                 with self._tx(True) as conn:
                     conn.execute(
-                        "UPDATE memories SET body = ?, manual_edited = 1, updated_at = ? WHERE id = ?",
+                        "UPDATE memories SET body = ?, manual_edited = 1, revision = revision + 1, updated_at = ? WHERE id = ?",
                         (before_snap, ts, target_id),
                     )
                 action_taken = "restored_previous_memory_body"

@@ -774,3 +774,162 @@ def test_mentioning_a_notebook_or_transcript_is_not_a_request_to_preload(hub, te
     )
     assert hub.list_memories(agent=True)
     assert "资料归还" not in hub.render_hot_memory_index()
+
+
+@pytest.mark.parametrize("reply", ["好的。", "可以。", "收到。", "行啊。", "对的。", "嗯嗯。", "是的。", "没空。"])
+def test_two_char_chinese_reply_accepted_with_substantive_partner(hub, tmp_path, reply):
+    question = "明天把接口文档和压测结果发群里吗？"
+    key = add(hub, name=f"reply-{reply}", question=question, answer=reply)["id"]
+    pack = brief(hub)
+    sample = next(s for ep in pack["episodes_packed"] for s in ep["samples"] if s["id"] == key)
+    assert "dialogue" in sample["review_hint"]
+    assert "#1" in sample["review_hint"] and "#2" in sample["review_hint"]
+    apply(
+        hub,
+        pack,
+        dict(
+            summary="核验短回复对话",
+            audio_attributions=[
+                dict(
+                    scene="exchange",
+                    audience="participants",
+                    verdict="dialogue",
+                    evidence_id=key,
+                    quote_turn=1,
+                    reply_turn=2,
+                )
+            ],
+            audio_moments=[
+                dict(
+                    evidence_id=key,
+                    scene_title="接口文档同步",
+                    headline="同步压测结果",
+                    summary="确认把接口文档和压测结果发到群里。",
+                    verbatim_quote=question,
+                )
+            ],
+        ),
+    )
+    assert hub.get_raw(key)["context"]["speaker_assessment"] == "dialogue"
+    assert question in exported(hub, tmp_path)
+
+
+def test_two_char_chinese_opener_allowed_and_thin_or_one_char_pairs_still_rejected():
+    from context_hub.speaker_review import _judge, _valid_dialogue_turn_pairs
+
+    # 2-char CJK opener paired with >=4-alnum reply -> accepted
+    q_short = "行吗？"
+    a_long = "完全没问题，我下午整理完发你。"
+    body = f"{q_short} {a_long}"
+    payload = {
+        "context": {"capture_mode": "always_on"},
+        "content": {
+            "spans": [
+                {"text": q_short, "speaker_slot": 1, "start": 0.0, "end": 1.0},
+                {"text": a_long, "speaker_slot": 2, "start": 1.5, "end": 5.0},
+            ]
+        },
+    }
+    assert _valid_dialogue_turn_pairs(payload, body, body) == [(1, 2)]
+    assert (
+        _judge(
+            {
+                "scene": "exchange",
+                "audience": "participants",
+                "verdict": "dialogue",
+                "quote_turn": 1,
+                "reply_turn": 2,
+            },
+            payload,
+            body,
+            body,
+        )
+        == "dialogue"
+    )
+
+    # Reject: 1-char grunts ("嗯"/"哦"), two 2-char turns together ("好的"+"可以"), and 2-char ASCII ("ok")
+    for left, right in (
+        ("明天下午三点开会吗？", "嗯。"),
+        ("明天下午三点开会吗？", "哦"),
+        ("好的", "可以"),
+        ("Can we ship this patch?", "ok"),
+    ):
+        b = f"{left} {right}"
+        p = {
+            "context": {"capture_mode": "always_on"},
+            "content": {
+                "spans": [
+                    {"text": left, "speaker_slot": 1, "start": 0.0, "end": 2.0},
+                    {"text": right, "speaker_slot": 2, "start": 2.5, "end": 3.5},
+                ]
+            },
+        }
+        assert _valid_dialogue_turn_pairs(p, b, b) == []
+        assert (
+            _judge(
+                {
+                    "scene": "exchange",
+                    "audience": "participants",
+                    "verdict": "dialogue",
+                    "quote_turn": 1,
+                    "reply_turn": 2,
+                },
+                p,
+                b,
+                b,
+            )
+            is None
+        )
+
+
+def test_private_work_meeting_demo_allowed_while_livestream_still_blocked(hub, tmp_path):
+    q_work = "下午评审我先给大家演示一下新版语音管线，顺便给大家介绍一下改动。"
+    a_work = "好的。"
+    key_work = add(hub, name="work-demo", question=q_work, answer=a_work)["id"]
+    pack = brief(hub)
+    sample = next(s for ep in pack["episodes_packed"] for s in ep["samples"] if s["id"] == key_work)
+    assert "dialogue" in sample["review_hint"]
+    apply(
+        hub,
+        pack,
+        dict(
+            summary="工作评审演示",
+            audio_attributions=[
+                dict(
+                    scene="exchange",
+                    audience="participants",
+                    verdict="dialogue",
+                    evidence_id=key_work,
+                    quote_turn=1,
+                    reply_turn=2,
+                )
+            ],
+            audio_moments=[
+                dict(
+                    evidence_id=key_work,
+                    scene_title="新版管线评审",
+                    headline="演示语音管线改动",
+                    summary="下午评审演示新版语音管线并介绍改动。",
+                    verbatim_quote=q_work,
+                )
+            ],
+        ),
+    )
+    assert hub.get_raw(key_work)["context"]["speaker_assessment"] == "dialogue"
+    assert q_work in exported(hub, tmp_path)
+
+    # Livestream / e-commerce try-on remains blocked by _PUBLIC_ADDRESS
+    q_live = "今天给大家试穿一下新款风衣，版型非常显瘦。"
+    a_live = "看起来很不错。"
+    key_live = add(hub, name="live-tryon", question=q_live, answer=a_live)["id"]
+    pack_live = brief(hub)
+    sample_live = next(
+        s for ep in pack_live["episodes_packed"] for s in ep["samples"] if s["id"] == key_live
+    )
+    assert "dialogue" not in sample_live["review_hint"]
+    apply(
+        hub,
+        pack_live,
+        propose(key_live, review(key_live, quote=q_live, reply_quote=a_live)),
+    )
+    assert hub.get_raw(key_live)["context"].get("speaker_assessment") != "dialogue"

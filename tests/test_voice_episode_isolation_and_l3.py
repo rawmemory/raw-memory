@@ -781,7 +781,7 @@ def test_ingest_strips_voice_l3_pending_flags_and_preserves_manual_voice_coclust
     assert new_desk_ep in {e["id"] for e in hub.list_episodes(agent=True)}
 
 
-def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_append(
+def test_dialogue_mixed_run_preserves_trust_hierarchy_omitted_kind_and_curated_append(
     hub: HubStore,
 ) -> None:
     from context_eval.workbench_proposal_review import _snapshot
@@ -801,16 +801,22 @@ def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_a
         text="基线决策与记忆证据。",
     )
     base_ev = base_desk["event"]["id"]
-    seed = hub.commit_curation_batch(
+    seed_curated = hub.commit_curation_batch(
         CurationBatchIn(
-            curator_agent="owner",
+            curator_agent="autodream:prev",
             decisions=[
                 DecisionCurationIn(
                     project="guard-proj",
-                    topic="检索架构",
-                    statement="坚持本地 SQLite FTS5 单机方案。",
+                    topic="旧缓存策略",
+                    statement="临时关闭缓存预热。",
                     evidence_ids=[base_ev],
-                )
+                ),
+                DecisionCurationIn(
+                    project="guard-proj",
+                    topic="日志级别",
+                    statement="线上默认 DEBUG 日志。",
+                    evidence_ids=[base_ev],
+                ),
             ],
             memories=[
                 MemoryCurationIn(
@@ -820,14 +826,47 @@ def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_a
                     project="guard-proj",
                     scope="project",
                     evidence_ids=[base_ev],
-                )
+                ),
+                MemoryCurationIn(
+                    kind="fact",
+                    title="过时缓存备注",
+                    body="缓存预热暂时不可用。",
+                    project="guard-proj",
+                    scope="project",
+                    evidence_ids=[base_ev],
+                ),
             ],
         )
     )
-    existing_mem_id = seed["committed"]["memories"][0]
-    existing_dec_id = seed["committed"]["decisions"][0]
+    keep_mem_id, obsolete_mem_id = seed_curated["committed"]["memories"]
+    superseded_dec_id, retracted_dec_id = seed_curated["committed"]["decisions"]
 
-    # Add a fresh desktop episode + verified dialogue episode
+    # Seed a pending user annotation on keep_mem_id so we verify it stays fail-closed under `limited`
+    pruned_seed = hub.prune_and_reindex(curator_agent="autodream:prev", summary="seed")
+    diff_id = next(
+        (d["id"] for d in pruned_seed["dream_diffs"] if d["target_id"] == keep_mem_id),
+        None,
+    )
+    if diff_id is None:
+        with hub._tx(True) as conn:
+            diff_id = "diff_01TESTANN00000000000000001"
+            conn.execute(
+                """INSERT INTO dream_diffs(id, run_id, target_kind, target_id, change_type, title,
+                       summary, evidence_ids_json, status, user_annotation, annotated_at, created_at)
+                   VALUES (?, ?, 'memory', ?, 'created', '基线事实', 'seed', ?, 'annotated',
+                           '补充确认本地单机模式', ?, ?)""",
+                (diff_id, "run_seed", keep_mem_id, json.dumps([base_ev]), now_ms(), now_ms()),
+            )
+    else:
+        with hub._tx(True) as conn:
+            conn.execute(
+                "UPDATE dream_diffs SET status='annotated', user_annotation='补充确认本地单机模式', annotated_at=? WHERE id=?",
+                (now_ms(), diff_id),
+            )
+
+    # Mark base desktop episode curated, then add a fresh desktop episode + verified dialogue episode
+    with hub._tx(True) as conn:
+        conn.execute("UPDATE episodes SET status='curated' WHERE id=?", (base_desk["episode_id"],))
     desk = _ingest_desktop(
         hub,
         source="ai_chat",
@@ -835,9 +874,10 @@ def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_a
         t_start=t0,
         session_id="fresh-desk",
         source_id="fresh-desk-ev",
-        text="继续排查索引锁竞争问题。",
+        text="继续排查索引锁竞争问题，确认恢复缓存预热并关闭线上 DEBUG 日志。",
     )
     desk_ev = desk["event"]["id"]
+    desk_ep = desk["episode_id"]
     dlg = _ingest_dialogue_voice(
         hub,
         t_start=t0 + 60_000,
@@ -892,25 +932,50 @@ def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_a
         episode_id=dlg_ep,
     )
 
-    _apply_structured_dream_payload(
+    summary_out = _apply_structured_dream_payload(
         hub,
         brief=brief,
         curator_agent="autodream:test",
         allow_local_only=False,
         parsed={
-            "summary": "尝试越权删改并注入缺省 kind。",
-            "delete_memory_ids": [existing_mem_id],
-            "retract_decision_ids": [existing_dec_id],
-            "decisions": [
+            "summary": "自由摘要不得绕过语音核验门禁。",
+            "applied_annotation_ids": [diff_id],
+            "delete_memory_ids": [obsolete_mem_id],
+            "retract_decision_ids": [retracted_dec_id],
+            "episodes": [
                 {
+                    "episode_id": desk_ep,
+                    "title": "索引锁竞争排查",
+                    "summary": "排查索引锁竞争并确认恢复缓存预热。",
                     "project": "guard-proj",
-                    "topic": "检索架构",
-                    "statement": "试图通过混合轮次覆盖既有决策。",
-                    "supersedes_decision_id": existing_dec_id,
                     "evidence_ids": [desk_ev],
                 }
             ],
+            "decisions": [
+                {
+                    "project": "guard-proj",
+                    "topic": "缓存策略",
+                    "statement": "试图在含匿名语音的混合轮次覆盖既有决策。",
+                    "supersedes_decision_id": superseded_dec_id,
+                    "evidence_ids": [desk_ev],
+                },
+                {
+                    "project": "guard-proj",
+                    "topic": "索引监控",
+                    "statement": "为索引锁等待增加慢查询采样。",
+                    "evidence_ids": [desk_ev],
+                },
+            ],
             "memories": [
+                {
+                    "kind": "fact",
+                    "confidence": "confirmed",
+                    "title": "恢复缓存预热并关闭 DEBUG 日志",
+                    "body": "在索引排查中确认恢复缓存预热并关闭线上 DEBUG 日志。",
+                    "project": "guard-proj",
+                    "scope": "project",
+                    "evidence_ids": [desk_ev],
+                },
                 {
                     # Omitted kind + hallucinated date: MUST NOT default to fact and slip through!
                     "title": "缺省类型编造日期",
@@ -927,13 +992,24 @@ def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_a
         },
     )
 
-    # Existing memory & decision MUST remain untouched (not deleted, retracted, or superseded)!
-    assert any(m["id"] == existing_mem_id for m in hub.list_memories())
-    active_decs = [d for d in hub.list_decisions() if d["id"] == existing_dec_id]
-    assert len(active_decs) == 1 and active_decs[0]["status"] == "active"
+    # Trust-hierarchy invariant: anonymous third-party dialogue MUST stay fail-closed under `limited`
+    # (never enjoying more privileges than higher-trust `personal_note`)!
+    # Uncited delete, retract, supersede, annotation ack, and free-form summary MUST stay blocked!
+    assert summary_out == "已逐条核验语音依据，单独保留可溯源的片段。"
+    assert any(m["id"] == obsolete_mem_id for m in hub.list_memories())
+    all_decs = {d["id"]: d for d in hub.list_decisions()}
+    assert all_decs[retracted_dec_id]["status"] == "active"
+    assert all_decs[superseded_dec_id]["status"] == "active"
+    assert not brief.get("annotations_consumed")
+    with hub._tx(False) as conn:
+        assert conn.execute("SELECT status FROM dream_diffs WHERE id=?", (diff_id,)).fetchone()[0] == "annotated"
+        # Desktop episode, non-superseding desktop decision, and confirmed desktop memory STILL commit!
+        assert conn.execute("SELECT status FROM episodes WHERE id=?", (desk_ep,)).fetchone()[0] == "curated"
+    assert any(d["topic"] == "索引监控" and d["status"] == "active" for d in hub.list_decisions())
+    assert any(m["title"] == "恢复缓存预热并关闭 DEBUG 日志" for m in hub.list_memories(agent=True))
 
     # Only the explicit valid kind='fact' dialogue candidate was created (omitted kind blocked!)
-    dlg_mems = [m for m in hub.list_memories() if m["id"] != existing_mem_id]
+    dlg_mems = [m for m in hub.list_memories() if "voice_dialogue" in (m.get("tags") or [])]
     assert len(dlg_mems) == 1
     cand = dlg_mems[0]
     assert cand["title"] == "拆分 SQLite WAL 分片逻辑"
@@ -969,6 +1045,91 @@ def test_dialogue_mixed_run_blocks_unscoped_deletions_omitted_kind_and_curated_a
         assert derivative_allowed(conn, "memory", cand["id"]) is True
         mem_cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
         funnel = curation_funnel(conn, "memory", now=now_ms(), memory_columns=mem_cols)
-        assert funnel.visible == 2
+        assert funnel.visible == 4
         assert funnel.by_source["voice"] == 1
         assert not funnel.withheld
+
+
+def test_autodream_prompt_skill_alignment_and_episode_events_dialogue_linkage(hub: HubStore) -> None:
+    from context_hub.curation_rules import get_skill_entry
+
+    skill = get_skill_entry("audio-narrative", hub.data_dir)
+    assert skill is not None
+    body_md = str(skill.get("body_markdown") or "")
+    assert "双方的发言都不作为机主的长期事实" not in body_md
+    assert "needs_review=1" in body_md
+    assert 'kind="fact"' in body_md
+
+    t0 = now_ms() - 40 * 60_000
+    dlg = _ingest_dialogue_voice(
+        hub,
+        t_start=t0,
+        session_id="ee-link-sess",
+        source_id="ee-link-1",
+    )
+    dlg_ev = dlg["event"]["id"]
+    dlg_ep = dlg["episode_id"]
+
+    # Create a second curated voice episode and cross-link dlg_ev into it via episode_events
+    dlg2 = _ingest_dialogue_voice(
+        hub,
+        t_start=t0 + 60_000,
+        turn1="另一段已整理完的语音对话。",
+        turn2="收到，没有待提炼项。",
+        session_id="ee-link-sess-2",
+        source_id="ee-link-2",
+    )
+    dlg2_ep = dlg2["episode_id"]
+
+    vf = run_voice_fast_path(
+        hub,
+        force=True,
+        runner_fn=lambda _b, _p: {
+            "audio_attributions": [
+                {
+                    "scene": "exchange",
+                    "audience": "participants",
+                    "verdict": "dialogue",
+                    "evidence_id": dlg_ev,
+                    "quote_turn": 1,
+                    "reply_turn": 2,
+                },
+                {
+                    "scene": "exchange",
+                    "audience": "participants",
+                    "verdict": "dialogue",
+                    "evidence_id": dlg2["event"]["id"],
+                    "quote_turn": 1,
+                    "reply_turn": 2,
+                },
+            ],
+            "audio_moments": [],
+        },
+    )
+    assert vf["ok"] is True
+
+    # Simulate legacy/cross-linked clip linked ONLY via episode_events AND cross-linked to dlg2_ep
+    with hub._tx(True) as conn:
+        conn.execute("UPDATE raw_events SET episode_id = '' WHERE id = ?", (dlg_ev,))
+        conn.execute(
+            "UPDATE raw_events SET event_json = json_remove(event_json, '$.context.voice_dialogue_l3_pending') WHERE id = ?",
+            (dlg2["event"]["id"],),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
+            (dlg2_ep, dlg_ev),
+        )
+
+    brief = prepare_daily_dream_brief(hub, auto_triage_noise=False, expand_on_empty=False)
+    assert dlg_ev in brief["dialogue_l3_evidence_ids"]
+    # Cross-linked clip MUST be packed strictly ONCE across all episodes_packed!
+    packed_occurrences = [
+        ep["id"]
+        for ep in brief["episodes_packed"]
+        for sp in (ep.get("samples") or [])
+        if sp["id"] == dlg_ev
+    ]
+    assert len(packed_occurrences) == 1
+    assert packed_occurrences[0] in {dlg_ep, dlg2_ep}
+    assert "[verified dialogue: tentative kind=fact only]" in brief["prompt_text"]
+    assert "kind='fact'" in brief["prompt_text"] and "confidence='tentative'" in brief["prompt_text"]

@@ -407,10 +407,37 @@ def evict_ingested_icloud_audio(
     return succeeded
 
 
+def is_day_in_recent_window(
+    day_name: str,
+    recent_window_days: int | None,
+    *,
+    today: datetime.date | None = None,
+) -> bool:
+    """Return True when `day_name` (`YYYY-MM-DD`) lies inside `recent_window_days`.
+
+    - `None`: every valid `YYYY-MM-DD` folder is considered recent.
+    - `<= 0`: no folder is considered recent.
+    - `> 0`: `day_date >= ref_day - timedelta(days=win_days)`.
+    """
+    if not _DAY_DIR_RE.match(day_name):
+        return False
+    try:
+        day_date = datetime.date.fromisoformat(day_name)
+    except ValueError:
+        return False
+    if recent_window_days is None:
+        return True
+    win_days = int(recent_window_days)
+    if win_days <= 0:
+        return False
+    ref_day = today or datetime.date.today()
+    return day_date >= ref_day - datetime.timedelta(days=win_days)
+
+
 def recording_inventory(
     root: Path,
     *,
-    recent_window_days: int = 7,
+    recent_window_days: int | None = 7,
     today: datetime.date | None = None,
     terminal_source_keys: set[str] | None = None,
 ) -> tuple[list[Path], dict[str, int]]:
@@ -439,8 +466,6 @@ def recording_inventory(
     if root.is_symlink() or not root.is_dir():
         return [], dict(counts)
     ref_day = today or datetime.date.today()
-    win_days = max(1, int(recent_window_days))
-    cutoff = ref_day - datetime.timedelta(days=win_days)
     try:
         folders = sorted(root.iterdir(), reverse=True)
     except OSError:
@@ -450,12 +475,7 @@ def recording_inventory(
         if day.name.startswith(".") or day.is_symlink() or not day.is_dir():
             continue
         counts["day_folders"] += 1
-        is_recent = False
-        if _DAY_DIR_RE.match(day.name):
-            try:
-                is_recent = datetime.date.fromisoformat(day.name) >= cutoff
-            except ValueError:
-                is_recent = False
+        is_recent = is_day_in_recent_window(day.name, recent_window_days, today=ref_day)
         try:
             paths = sorted(day.iterdir())
         except OSError:

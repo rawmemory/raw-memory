@@ -1099,4 +1099,638 @@ def test_mobile_publish_handles_icloud_dataless_owned_files_safely(
         mobile_publish._materialize_owned_cloud_file(sym_file, timeout_seconds=1.0)
 
 
+def test_hubstore_read_snapshot_mvcc_isolation_and_modes(tmp_path: Path) -> None:
+    import pytest
+
+    # 1. File-backed writable store: single pinned MVCC snapshot + query_only + nested reuse
+    store = HubStore(tmp_path / "hub")
+    try:
+        store.ingest_event(
+            RawEventIn(
+                source="window",
+                kind="focus",
+                t_start=now_ms() - 5_000,
+                t_end=now_ms() - 4_000,
+                actor="self",
+                content={"title": "Initial Focus", "text": "Initial window focus"},
+                provenance=Provenance(connector="test.focus", source_id="win-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        with store.read_snapshot() as snap_conn:
+            assert snap_conn.execute("PRAGMA query_only").fetchone()[0] == 1
+            with store._tx(False) as nested_conn:
+                assert nested_conn is snap_conn
+                before_cnt = nested_conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]
+                assert before_cnt == 1
+            with pytest.raises(sqlite3.OperationalError):
+                snap_conn.execute("DELETE FROM raw_events")
+
+            # Concurrent write on a separate connection commits while read_snapshot is open
+            store.ingest_event(
+                RawEventIn(
+                    source="window",
+                    kind="focus",
+                    t_start=now_ms() - 2_000,
+                    t_end=now_ms() - 1_000,
+                    actor="self",
+                    content={"title": "Live Focus", "text": "Concurrent focus write"},
+                    provenance=Provenance(connector="test.focus", source_id="win-2"),
+                    privacy=Privacy(tier="shareable"),
+                )
+            )
+            # MVCC read snapshot still sees the exact pre-write count (zero torn reads)
+            with store._tx(False) as nested_conn2:
+                assert nested_conn2 is snap_conn
+                assert nested_conn2.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 1
+
+        # After exiting read_snapshot, fresh read sees the committed row
+        with store._tx(False) as after_conn:
+            assert after_conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 2
+    finally:
+        store.close()
+
+    # 2. read_only=True store
+    ro_store = HubStore(tmp_path / "hub", read_only=True)
+    try:
+        with ro_store.read_snapshot() as ro_conn, ro_store._tx(False) as ro_nested:
+            assert ro_nested is ro_conn
+            assert ro_nested.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 2
+    finally:
+        ro_store.close()
+
+    # 3. in_memory=True store: query_only=ON inside snapshot, write re-entrancy raises 409,
+    # and query_only is restored to OFF after exit
+    from context_hub.store import HubStoreError
+
+    mem_store = HubStore(tmp_path / "mem", in_memory=True)
+    try:
+        with mem_store.read_snapshot() as mem_conn:
+            assert mem_conn.execute("PRAGMA query_only").fetchone()[0] == 1
+            with mem_store._tx(False) as mem_nested:
+                assert mem_nested is mem_conn
+                assert mem_nested.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 0
+            with pytest.raises(HubStoreError, match="read_snapshot") as exc_tx, mem_store._tx(True):
+                pass
+            assert exc_tx.value.status == 409
+            with (
+                pytest.raises(HubStoreError, match="read_snapshot") as exc_batch,
+                mem_store.batch_write(),
+            ):
+                pass
+            assert exc_batch.value.status == 409
+        # Subsequent write succeeds once snapshot exits
+        mem_store.ingest_event(
+            RawEventIn(
+                source="window",
+                kind="focus",
+                t_start=now_ms(),
+                t_end=now_ms() + 1000,
+                actor="self",
+                content={"title": "After Snapshot", "text": "Writable again"},
+                provenance=Provenance(connector="test.focus", source_id="mem-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        with mem_store._tx(False) as check_conn:
+            assert check_conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == 1
+    finally:
+        mem_store.close()
+
+
+def test_mobile_export_tolerates_benign_live_collector_writes_and_appends(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Live window/browser/clipboard/ai_chat appends & collector status writes MUST NOT trigger false 409."""
+    from context_hub import mobile_export
+    from context_hub.models import CollectorStatusIn
+
+    store = HubStore(tmp_path / "hub")
+    out = tmp_path / "RawMemory"
+    try:
+        ids = _seed_store(store)
+        now = now_ms()
+        # Seed an open pending_curation shareable window episode that will be exported in mobile_fts
+        ep_res = store.ingest_event(
+            RawEventIn(
+                source="window",
+                kind="focus",
+                t_start=now - 60_000,
+                t_end=now - 50_000,
+                actor="self",
+                project="raw-memory",
+                content={"title": "Working on Raw Memory", "text": "Editing mobile_export.py"},
+                context={"session_id": "win-sess-1"},
+                provenance=Provenance(connector="focus.native", source_id="win-ep-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        ep_id = ep_res["event"]["episode_id"]
+        assert ep_id
+        # Also seed user_profile & project_profile so all profile guard paths run
+        store.upsert_user_profile(
+            {
+                "profile_key": "self",
+                "static_traits": ["Local-first architecture"],
+                "dynamic_focus": [{"text": "Polish mobile sync", "project": "raw-memory"}],
+                "evidence_ids": [ids["ev_pub"]],
+                "updated_by": "owner",
+            }
+        )
+        store.upsert_project_profile(
+            {
+                "project": "raw-memory",
+                "display_name": "Raw Memory",
+                "summary": "Local-first personal memory engine",
+                "evidence_ids": [ids["ev_pub"]],
+                "updated_by": "owner",
+            }
+        )
+
+        real_render = mobile_export._render_snapshot
+
+        def _render_with_concurrent_benign_writes(*args, **kwargs):
+            res = real_render(*args, **kwargs)
+            # 1. Benign shareable append to the ALREADY-EXPORTED open pending_curation episode
+            appended = store.ingest_event(
+                RawEventIn(
+                    source="window",
+                    kind="focus",
+                    t_start=now - 20_000,
+                    t_end=now - 10_000,
+                    actor="self",
+                    project="raw-memory",
+                    content={"title": "Still working", "text": "Running pytest"},
+                    context={"session_id": "win-sess-1"},
+                    provenance=Provenance(connector="focus.native", source_id="win-ep-2"),
+                    privacy=Privacy(tier="shareable"),
+                )
+            )
+            assert appended["event"]["episode_id"] == ep_id
+            # 2. Brand-new browser, clipboard, and ai_chat events creating new episodes
+            for src, sid in (("browser", "br-live-1"), ("clipboard", "cb-live-1"), ("ai_chat", "ai-live-1")):
+                store.ingest_event(
+                    RawEventIn(
+                        source=src,
+                        kind="capture",
+                        t_start=now - 5_000,
+                        t_end=now - 4_000,
+                        actor="self",
+                        content={"title": f"Live {src}", "text": f"Live benign {src} text"},
+                        provenance=Provenance(connector=f"test.{src}", source_id=sid),
+                        privacy=Privacy(tier="shareable"),
+                    )
+                )
+            # 3. Collector status & checkpoint writes
+            store.update_collector_status(
+                CollectorStatusIn(
+                    collector="browser",
+                    source="browser",
+                    status="ok",
+                    items_synced=1,
+                    message="synced",
+                )
+            )
+            store.set_collector_checkpoint(
+                "browser", "chrome:default", cursor={"last_ts": now}
+            )
+            return res
+
+        monkeypatch.setattr(mobile_export, "_render_snapshot", _render_with_concurrent_benign_writes)
+        exported = export_mobile_snapshot(store, out)
+        assert exported["ok"] is True
+        assert "_snapshot_guard" not in exported
+        assert (out / "snapshot_manifest.json").is_file()
+    finally:
+        store.close()
+
+
+def test_mobile_export_fails_closed_409_on_taint_mutation_and_sidecar_changes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Any privacy taint, episode edit, curated mutation, voice_private_windows, or sidecar change MUST raise 409."""
+    import pytest
+
+    from context_hub import mobile_export
+    from context_hub.audio_curation import save_audio_moments
+    from context_hub.store import HubStoreError
+
+    def _run_case(mutate_fn, *, setup_narrative: bool = False, setup_kc: bool = False, strip_guard: bool = False):
+        case_dir = tmp_path / f"case_{mutate_fn.__name__}_{strip_guard}"
+        store = HubStore(case_dir / "hub")
+        out = case_dir / "RawMemory"
+        try:
+            ids = _seed_store(store)
+            now = now_ms()
+            ep_res = store.ingest_event(
+                RawEventIn(
+                    source="window",
+                    kind="focus",
+                    t_start=now - 60_000,
+                    t_end=now - 50_000,
+                    actor="self",
+                    project="raw-memory",
+                    content={"title": "Open Episode", "text": "Active focus"},
+                    context={"session_id": "ep-taint-sess"},
+                    provenance=Provenance(connector="focus.native", source_id="win-taint-1"),
+                    privacy=Privacy(tier="shareable"),
+                )
+            )
+            ids["ep_open"] = ep_res["event"]["episode_id"]
+            if setup_narrative:
+                save_audio_moments(
+                    store,
+                    {
+                        "audio_moments": [
+                            {
+                                "evidence_id": ids["ev_pub"],
+                                "headline": "内测计划",
+                                "summary": "下周五发内测",
+                                "verbatim_quote": "下周五发内测",
+                            }
+                        ]
+                    },
+                    {ids["ev_pub"]},
+                )
+            if setup_kc:
+                kc_path = store.data_dir / "knowledge_cards.sqlite3"
+                kc_conn = sqlite3.connect(str(kc_path))
+                kc_conn.execute(
+                    """CREATE TABLE knowledge_cards (
+                        id TEXT PRIMARY KEY, title TEXT, summary TEXT, project TEXT,
+                        privacy_tier TEXT, status TEXT, sources_json TEXT, updated_at INTEGER
+                    )"""
+                )
+                kc_conn.execute(
+                    """CREATE TABLE knowledge_items (
+                        id TEXT PRIMARY KEY, card_id TEXT, state TEXT, source_type TEXT, evidence_ids_json TEXT
+                    )"""
+                )
+                kc_conn.execute(
+                    "INSERT INTO knowledge_cards VALUES ('kc_1','Card','Summary','raw-memory','shareable','archived','[\"voice\"]',?)",
+                    (now,),
+                )
+                kc_conn.execute(
+                    "INSERT INTO knowledge_items VALUES ('ki_1','kc_1','accepted','voice',?)",
+                    (json.dumps([ids["ev_pub"]]),),
+                )
+                kc_conn.commit()
+                kc_conn.close()
+
+            real_render = mobile_export._render_snapshot
+
+            def _wrapped(*args, **kwargs):
+                res = real_render(*args, **kwargs)
+                if strip_guard:
+                    res.pop("_snapshot_guard", None)
+                mutate_fn(store, ids)
+                return res
+
+            monkeypatch.setattr(mobile_export, "_render_snapshot", _wrapped)
+            with pytest.raises(HubStoreError, match="changed") as exc_info:
+                export_mobile_snapshot(store, out)
+            assert exc_info.value.status == 409
+            assert not (out / "snapshot_manifest.json").exists()
+        finally:
+            monkeypatch.setattr(mobile_export, "_render_snapshot", real_render)
+            store.close()
+
+    def taint_open_episode_local_only(store: HubStore, ids: dict[str, str]) -> None:
+        # Append a shareable event to ep_open, then downgrade THAT newly appended member
+        # to local_only (so original cited raw rows didn't change, yet ep_open is now tainted!)
+        now = now_ms()
+        appended = store.ingest_event(
+            RawEventIn(
+                source="window",
+                kind="focus",
+                t_start=now - 10_000,
+                t_end=now - 5_000,
+                actor="self",
+                project="raw-memory",
+                content={"title": "Newly Appended Focus", "text": "About to turn local_only"},
+                context={"session_id": "ep-taint-sess"},
+                provenance=Provenance(connector="focus.native", source_id="win-taint-priv"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        assert appended["event"]["episode_id"] == ids["ep_open"]
+        store.update_raw_privacy(appended["event"]["id"], "local_only")
+
+    def taint_open_episode_direct_link(store: HubStore, ids: dict[str, str]) -> None:
+        # Directly link an existing local_only raw_event into episode_events without updating
+        # episodes.privacy_tier — proves evidence_sql("episode", at_ms=publish_now) catches it!
+        with store._tx(True) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
+                (ids["ep_open"], ids["ev_priv"]),
+            )
+
+    def edit_episode_title(store: HubStore, ids: dict[str, str]) -> None:
+        with store._tx(True) as conn:
+            conn.execute("UPDATE episodes SET title='Mutated Title' WHERE id=?", (ids["ep_open"],))
+
+    def edit_voice_transcript(store: HubStore, ids: dict[str, str]) -> None:
+        store.verify_voice_transcript(ids["ev_pub"], verified=True, verified_text="修正后的转写文本。")
+
+    def decay_memory(store: HubStore, ids: dict[str, str]) -> None:
+        with store._tx(True) as conn:
+            conn.execute("UPDATE memories SET decayed=1 WHERE id=?", (ids["m_commit"],))
+
+    def add_private_voice_window(store: HubStore, _ids: dict[str, str]) -> None:
+        now = now_ms()
+        with store._tx(True) as conn:
+            conn.execute(
+                "INSERT INTO voice_private_windows(source_id, t_start, t_end) VALUES (?, ?, ?)",
+                ("priv-win-1", now - 5000, now),
+            )
+
+    def modify_narrative_file(store: HubStore, _ids: dict[str, str]) -> None:
+        narr = next((store.data_dir / "mobile_narratives").glob("*.json"))
+        narr.write_text(narr.read_text(encoding="utf-8") + " ", encoding="utf-8")
+
+    def modify_knowledge_cards_db(store: HubStore, _ids: dict[str, str]) -> None:
+        kc_conn = sqlite3.connect(str(store.data_dir / "knowledge_cards.sqlite3"))
+        kc_conn.execute("UPDATE knowledge_cards SET privacy_tier='local_only' WHERE id='kc_1'")
+        kc_conn.commit()
+        kc_conn.close()
+
+    def fallback_data_version_write(store: HubStore, _ids: dict[str, str]) -> None:
+        store.ingest_event(
+            RawEventIn(
+                source="window",
+                kind="focus",
+                t_start=now_ms(),
+                t_end=now_ms() + 1000,
+                actor="self",
+                content={"title": "Any Write", "text": "Triggers data_version"},
+                provenance=Provenance(connector="focus.native", source_id="win-dv-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+
+    _run_case(taint_open_episode_local_only)
+    _run_case(taint_open_episode_direct_link)
+    _run_case(edit_episode_title)
+    _run_case(edit_voice_transcript)
+    _run_case(decay_memory)
+    _run_case(add_private_voice_window)
+    _run_case(modify_narrative_file, setup_narrative=True)
+    _run_case(modify_knowledge_cards_db, setup_kc=True)
+    _run_case(fallback_data_version_write, strip_guard=True)
+
+
+def test_mobile_export_per_moment_narrative_overlay_preserves_valid_moments(tmp_path: Path) -> None:
+    """Task 2: 1 revoked/stale/unfaithful moment in mobile_narratives/<day>.json must NOT drop valid sibling moments."""
+    from context_hub.audio_curation import transcript_hash
+
+    store = HubStore(tmp_path / "hub")
+    out = tmp_path / "RawMemory"
+    try:
+        # Pin all 3 clips on the exact same UTC day cleanly (midday UTC)
+        import datetime
+
+        today_noon = int(
+            datetime.datetime.now(datetime.UTC)
+            .replace(hour=12, minute=0, second=0, microsecond=0)
+            .timestamp()
+            * 1000
+        )
+        day_key = datetime.datetime.fromtimestamp(today_noon / 1000.0, tz=datetime.UTC).strftime(
+            "%Y-%m-%d"
+        )
+
+        def _add_voice(sid: str, offset_min: int, text: str) -> str:
+            t0 = today_noon + offset_min * 60_000
+            return store.ingest_event(
+                RawEventIn(
+                    source="voice",
+                    kind="transcript_segment",
+                    t_start=t0,
+                    t_end=t0 + 60_000,
+                    actor="self",
+                    content={"title": text, "text": text},
+                    context={"time_zone": "UTC", "source_device": "iphone"},
+                    provenance=Provenance(connector="record-for-agent/icloud-drive", source_id=sid),
+                    privacy=Privacy(tier="shareable"),
+                )
+            )["event"]["id"]
+
+        t1 = "早上和团队敲定了移动端离线索引的发布节奏。"
+        t2 = "下午确认了新版音频压缩参数与省电方案。"
+        t3 = "傍晚顺便记了一笔私人备忘内容。"
+        ev1 = _add_voice("seg-keep-1", 0, t1)
+        ev2 = _add_voice("seg-keep-2", 5, t2)
+        ev3 = _add_voice("seg-drop-3", 10, t3)
+
+        narr_dir = store.data_dir / "mobile_narratives"
+        narr_dir.mkdir(parents=True, exist_ok=True)
+        narr_path = narr_dir / f"{day_key}.json"
+
+        def _write_narrative(*, closing_refs=None, m3_override=None):
+            m3 = {
+                "evidence_id": ev3,
+                "transcript_hash": transcript_hash(t3),
+                "headline": "私人备忘标题",
+                "summary": "私人备忘摘要",
+                "scene_title": "傍晚私密",
+                "verbatim_quote": "私人备忘内容",
+            }
+            if m3_override:
+                m3.update(m3_override)
+            doc = {
+                "schema_version": 1,
+                "date": day_key,
+                "nightly_closing": "今天推进了离线索引和音频压缩两件事。",
+                "scenes": [
+                    {
+                        "moments": [
+                            {
+                                "evidence_id": ev1,
+                                "transcript_hash": transcript_hash(t1),
+                                "headline": "敲定发布节奏",
+                                "summary": "与团队对齐了离线索引发布计划。",
+                                "scene_title": "研发进度",
+                                "verbatim_quote": "离线索引的发布节奏",
+                            },
+                            {
+                                "evidence_id": ev2,
+                                "transcript_hash": transcript_hash(t2),
+                                "headline": "确定压缩参数",
+                                "summary": "拍板了音频压缩与省电方案。",
+                                "scene_title": "研发进度",
+                                "verbatim_quote": "音频压缩参数与省电方案",
+                            },
+                            m3,
+                        ]
+                    }
+                ],
+            }
+            if closing_refs is not None:
+                doc["nightly_closing_evidence_ids"] = closing_refs
+            narr_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+        def _read_day():
+            day = json.loads((out / "timeline" / f"{day_key}.json").read_text(encoding="utf-8"))
+            by_ev = {m["evidence_id"]: m for sc in day["scenes"] for m in sc["moments"]}
+            return day, by_ev
+
+        # Case A: 1 moment has an unfaithful quote -> ev1 & ev2 KEEP curated overlay; ev3 falls back; closing fails closed
+        _write_narrative(m3_override={"verbatim_quote": "完全编造的幻觉句子"})
+        res_a = export_mobile_snapshot(store, out)
+        day_a, by_ev_a = _read_day()
+        assert res_a["quote_fidelity"]["quotes_stripped_unfaithful"] == 1
+        assert by_ev_a[ev1]["headline"] == "敲定发布节奏"
+        assert by_ev_a[ev2]["headline"] == "确定压缩参数"
+        assert by_ev_a[ev3]["headline"] != "私人备忘标题"
+        assert "完全编造的幻觉句子" not in json.dumps(day_a, ensure_ascii=False)
+        assert day_a["nightly_closing"] is None
+
+        # Case B: 1 moment has a stale transcript_hash -> ev1 & ev2 KEEP curated overlay; ev3 falls back
+        _write_narrative(m3_override={"transcript_hash": "0" * 64})
+        export_mobile_snapshot(store, out)
+        day_b, by_ev_b = _read_day()
+        assert by_ev_b[ev1]["headline"] == "敲定发布节奏"
+        assert by_ev_b[ev2]["headline"] == "确定压缩参数"
+        assert by_ev_b[ev3]["headline"] != "私人备忘标题"
+        assert day_b["nightly_closing"] is None
+
+        # Case C: ev3 downgraded to local_only (legacy narrative without nightly_closing_evidence_ids)
+        # -> ev1 & ev2 KEEP curated overlay; ev3 absent; nightly_closing fails closed!
+        _write_narrative()
+        store.update_raw_privacy(ev3, "local_only")
+        res_c = export_mobile_snapshot(store, out)
+        day_c, by_ev_c = _read_day()
+        assert res_c["quote_fidelity"]["moments_dropped_private_or_missing"] == 1
+        assert set(by_ev_c) == {ev1, ev2}
+        assert by_ev_c[ev1]["headline"] == "敲定发布节奏"
+        assert by_ev_c[ev2]["headline"] == "确定压缩参数"
+        assert day_c["scenes"][0]["title"] == "研发进度"
+        assert day_c["nightly_closing"] is None
+        assert "私人备忘" not in json.dumps(day_c, ensure_ascii=False)
+
+        # Case D1: explicit nightly_closing_evidence_ids citing ONLY valid moments -> closing preserved!
+        _write_narrative(closing_refs=[ev1, ev2])
+        export_mobile_snapshot(store, out)
+        day_d1, by_ev_d1 = _read_day()
+        assert set(by_ev_d1) == {ev1, ev2}
+        assert day_d1["nightly_closing"] == "今天推进了离线索引和音频压缩两件事。"
+
+        # Case D2: explicit nightly_closing_evidence_ids citing revoked ev3 -> closing fails closed!
+        _write_narrative(closing_refs=[ev1, ev3])
+        export_mobile_snapshot(store, out)
+        day_d2, by_ev_d2 = _read_day()
+        assert set(by_ev_d2) == {ev1, ev2}
+        assert by_ev_d2[ev1]["headline"] == "敲定发布节奏"
+        assert day_d2["nightly_closing"] is None
+    finally:
+        store.close()
+
+
+def test_mobile_export_409_on_same_ms_profile_edit_and_revert_dream_diff(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Same-ms user_profile/project_profile edits and revert_dream_diff(updated) MUST raise 409."""
+    import pytest
+
+    from context_hub import mobile_export
+    from context_hub import store as store_mod
+    from context_hub.store import HubStoreError
+
+    # 1. Same-millisecond upsert_user_profile edit during staging -> 409
+    store1 = HubStore(tmp_path / "hub_profile")
+    out1 = tmp_path / "out_profile"
+    try:
+        ids1 = _seed_store(store1)
+        pinned_ms = now_ms()
+        monkeypatch.setattr(store_mod, "now_ms", lambda: pinned_ms)
+        store1.upsert_user_profile(
+            {
+                "profile_key": "self",
+                "static_traits": ["Original trait"],
+                "dynamic_focus": [],
+                "evidence_ids": [ids1["ev_pub"]],
+                "updated_by": "owner",
+            }
+        )
+        real_render = mobile_export._render_snapshot
+
+        def _edit_profile_same_ms(*args, **kwargs):
+            res = real_render(*args, **kwargs)
+            store1.upsert_user_profile(
+                {
+                    "profile_key": "self",
+                    "static_traits": ["Mutated same-ms trait"],
+                    "dynamic_focus": [],
+                    "evidence_ids": [ids1["ev_pub"]],
+                    "updated_by": "owner",
+                }
+            )
+            return res
+
+        monkeypatch.setattr(mobile_export, "_render_snapshot", _edit_profile_same_ms)
+        with pytest.raises(HubStoreError, match="changed") as exc1:
+            export_mobile_snapshot(store1, out1)
+        assert exc1.value.status == 409
+        assert not (out1 / "snapshot_manifest.json").exists()
+    finally:
+        monkeypatch.undo()
+        store1.close()
+
+    # 2. Concurrent revert_dream_diff(change_type="updated") during staging -> 409 + revision bump
+    store2 = HubStore(tmp_path / "hub_revert")
+    out2 = tmp_path / "out_revert"
+    try:
+        ids2 = _seed_store(store2)
+        with store2._tx(True) as conn:
+            rev_before = conn.execute(
+                "SELECT revision FROM memories WHERE id=?", (ids2["m_commit"],)
+            ).fetchone()[0]
+            conn.execute(
+                """INSERT INTO dream_diffs
+                   (id, dream_run_key, target_kind, target_id, change_type, title, summary,
+                    before_snapshot, after_snapshot, evidence_ids_json, status, created_at)
+                   VALUES ('diff_upd_1', 'run_1', 'memory', ?, 'updated', 'Title', 'Summary',
+                           '回退后的旧记忆正文', '新记忆正文', ?, 'active', ?)""",
+                (ids2["m_commit"], json.dumps([ids2["ev_pub"]]), now_ms()),
+            )
+        real_render2 = mobile_export._render_snapshot
+
+        def _revert_during_render(*args, **kwargs):
+            res = real_render2(*args, **kwargs)
+            reverted = store2.revert_dream_diff("diff_upd_1")
+            assert reverted["action_taken"] == "restored_previous_memory_body"
+            return res
+
+        monkeypatch.setattr(mobile_export, "_render_snapshot", _revert_during_render)
+        with pytest.raises(HubStoreError, match="changed") as exc2:
+            export_mobile_snapshot(store2, out2)
+        assert exc2.value.status == 409
+        assert not (out2 / "snapshot_manifest.json").exists()
+        with store2._tx(False) as conn:
+            row = conn.execute(
+                "SELECT body, revision FROM memories WHERE id=?", (ids2["m_commit"],)
+            ).fetchone()
+            assert row["body"] == "回退后的旧记忆正文"
+            assert row["revision"] == rev_before + 1
+
+        # 3. Direct in-place memories.body edit with identical revision & updated_at -> caught by digest!
+        def _edit_body_without_rev_bump(*args, **kwargs):
+            res = real_render2(*args, **kwargs)
+            with store2._tx(True) as conn:
+                conn.execute(
+                    "UPDATE memories SET body='静默改写正文' WHERE id=?", (ids2["m_commit"],)
+                )
+            return res
+
+        monkeypatch.setattr(mobile_export, "_render_snapshot", _edit_body_without_rev_bump)
+        with pytest.raises(HubStoreError, match="changed") as exc3:
+            export_mobile_snapshot(store2, out2)
+        assert exc3.value.status == 409
+    finally:
+        monkeypatch.undo()
+        store2.close()
+
+
+
+
 

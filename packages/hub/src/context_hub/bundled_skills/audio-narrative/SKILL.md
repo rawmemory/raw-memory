@@ -55,13 +55,13 @@ model_policy:
   - 这些场景一律使用 `"audience":"public","verdict":"ambient_media"`，引用最能说明性质的那一轮。没有公众称呼也可能是表演或节目。
 - 排除节目后再判断日常生活中的参与者。先看现场的人在一起处理什么事。两种真实场景的 scene 只能选 private_task 或 exchange。
   - `private_task` 要求有标记的单人片段、明确第一人称和可核对的现实个人安排、备忘、决定或承诺。例如约定明天把设备交给同事。向某个同事交付一份材料，记下个人物品的位置，处理拍摄分工，也属于这一类。例句 “I will send the script to Mei tonight.”反问、假设、别人的转述、空泛感想、过去式的评论都不够。返回 `{"scene":"private_task","audience":"self","verdict":"personal_note","evidence_id":"ev_…","quote_turn":1}`，不写回复字段。
-  - `exchange` 要求现实中双方正在处理共同事务，例如协商时间、分工、借东西、当面交易、请人帮忙并得到回应。双方只对彼此说话。例句“换个座位行么？好，我往里面挪一个。”“Did we get any milk? Yes, I put it in the fridge.”谈论节目或采访的日常工作与正在播放的节目要分开。返回 `{"scene":"exchange","audience":"participants","verdict":"dialogue","evidence_id":"ev_…","quote_turn":1,"reply_turn":2}`。只能选相邻、声学编号不同的两轮，先开口在前。只生成当日微事件，双方的发言都不作为机主的长期事实。
+  - `exchange` 要求现实中双方正在处理共同事务，例如协商时间、分工、借东西、当面交易、请人帮忙并得到回应。双方只对彼此说话。例句“换个座位行么？好，我往里面挪一个。”“Did we get any milk? Yes, I put it in the fridge.”谈论节目或采访的日常工作与正在播放的节目要分开。返回 `{"scene":"exchange","audience":"participants","verdict":"dialogue","evidence_id":"ev_…","quote_turn":1,"reply_turn":2}`。只能选相邻、声学编号不同的两轮，先开口在前。除生成当日微事件外，已核验的真实对话在 AutoDream（标记为 `[verified dialogue: tentative kind=fact only]`）中若包含具体可复用的事实、计划或明确结论，可提炼为 `kind="fact"`、`confidence="tentative"` 的候选记忆（安全进入 `needs_review=1` 待机主确认，不直接写入 `MEMORY.md`，也不得据此生成决策、档案或非 `fact` 记忆）。
   - 无法分辨真实场景、说话人或意图时返回 `{"scene":"unclear","audience":"unknown","verdict":"uncertain","evidence_id":"ev_…"}`。存疑和外放都不生成微事件、记忆、画像或决策。未展示的录音留到下一次核验。
 - `S1[0:9]#1` 表示第一位匿名说话人的第 1 轮发言，位于本段第 0 至 9 个字符（不含末端）。S1 和 #1 都不是证据编号。`quote_turn` 和 `reply_turn` 是整数。没有轮次时才逐字引用 `quote`。不编造轮次，编号和原话同时提交时必须一致。
 
-- `audio_moments` 每条都包含一段本轮语音的 `evidence_id`、`headline`、`summary` 和 `verbatim_quote`。标题在 16 字内，叙述用一两句，保留重要分歧和实际结论。引语必须是原文中连续的一句话，连数字、符号和大小写都要一致。无法核实的片段跳过。
+- `audio_moments` 每条都包含一段本轮语音的 `evidence_id`、`scene_title`、`headline`、`summary` 和 `verbatim_quote`。标题在 16 字内，叙述用一两句，保留重要分歧和实际结论。`verbatim_quote` **必须严格逐字取自单一已核验轮次**（`dialogue` 只能取 `quote_turn` 或 `reply_turn` 两者之一的连续原文，切勿跨两轮拼接，也不要摘取其他未核验轮次的句子；`personal_note` 只能取 `quote_turn` 内的连续原文），连数字、正负号、标点语义和大小写都要一致。无法核实的片段跳过。
 - `nightly_closings` 每天至多一条，用 `text` 和 `evidence_ids` 标记依据。仅引用同一天已选中的语音。回顾用一两句说清今天的变化，不作评价。
-- 可以给同一话题的连续片段加上相同的 `scene_title`，话题变化时换一个简短标题。引擎会在 25 分钟间隔或粗位置切换处断开。
+- 每条微事件尽量填写简短具体的 `scene_title`（36 字以内，不要留空）；同一话题的连续片段可共用相同 `scene_title`，话题变化时换一个简短标题。引擎会在 25 分钟间隔或粗位置切换处断开。
 - 有明确归属的口头约定与长期人物事实，分别进入 `memories` 中的 `commitment` 和 `person`，附原始证据 ID。只听到别人的发言或设备声时，不要归为机主的决定或意愿。说话人不确定时保留不确定性。
 
 - 录音没有说哪天就不填期限。标题、正文、微事件和收束都要与引语的日期、钟点和完成状态一致。只有录音时区可核实且日期明确时，才在标题注明换算后的 `YYYY-MM-DD`。保留“下周”这样的范围。遇到 `UTC fallback` 或改期未定，请保留原话并交本人确认。

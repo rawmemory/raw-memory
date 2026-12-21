@@ -1185,3 +1185,51 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["readiness"]["waiting"] is True
     assert out["readiness"]["statusLabel"] == "待下载"
     assert "22 份录音清单待下载" in out["readiness"]["hint"]
+
+
+def test_rec294_historical_only_pending_never_degrades_audio_sync_and_debug_kv_sanitized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Historical-only stubs keep AudioCollector status='ok' with informational counter, sanitized in UI."""
+    from context_eval.workbench_channels_vault import _WH_DEBUG_KV_RE, _humanize_warehouse_alert
+
+    today = datetime.date.today()
+    rec_root = tmp_path / "Recordings"
+    day_old = rec_root / (today - datetime.timedelta(days=15)).isoformat()
+    m_old, a_old = _write_sidecar(
+        day_old, "08-00-00_old", rec_id="old-only-1", transcript="", audio_bytes=b"old-bytes"
+    )
+    assert a_old is not None
+
+    store = HubStore(tmp_path)
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    dataless = {m_old, a_old}
+    orig_stat = Path.stat
+
+    def _fake_stat(path: Path, **kwargs: Any) -> Any:
+        val = orig_stat(path, **kwargs)
+        return _DatalessStat(val) if path in dataless else val
+
+    col = AudioCollector(
+        AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[rec_root]),
+        asr_mode="existing_only",
+        auto_download_icloud=True,
+        icloud_auto_download_days=7,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", _fake_stat)
+        rep = col.sync(sink, cp)
+        assert rep.status == "ok"
+        assert "icloud_historical_pending=1" in rep.message
+        assert "icloud_pending_download=" not in rep.message
+        assert rep.watermark is not None and "icloud_wait_state=" not in rep.watermark
+
+    assert _WH_DEBUG_KV_RE.search("icloud_historical_pending=18") is not None
+    _lbl, humanized = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "Audio synced (sensevoice-small): created=0, existing=0, skipped_errors=0, icloud_historical_pending=18",
+    )
+    assert "icloud_historical_pending" not in humanized
+

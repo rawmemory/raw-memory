@@ -57,6 +57,7 @@ from .icloud import (
     default_audio_icloud_config_path,
     evict_ingested_icloud_audio,
     has_pending_sibling_audio,
+    is_day_in_recent_window,
     is_macos_icloud_path,
     load_audio_icloud_config,
     pending_download_groups,
@@ -1084,9 +1085,7 @@ class AudioCollector:
         )
         icloud_info = []
         policy = self._effective_icloud_policy()
-        win_days = int(
-            policy["recent_window_days"] or self.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS
-        )
+        win_days: int | None = policy["recent_window_days"]
         for ic_dir in self.paths.icloud_recordings_dirs:
             if ic_dir.is_dir():
                 _, inventory = recording_inventory(
@@ -1599,17 +1598,24 @@ class AudioCollector:
             return
 
         eff_policy = policy or self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
-        win_days = int(
-            eff_policy["recent_window_days"] or self.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS
+        win_days: int | None = eff_policy["recent_window_days"]
+        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
+        terminal_keys = (
+            {sk for sk, cp_val in known.items() if self._is_segment_terminal_checkpoint(cp_val)}
+            if known is not None
+            else None
         )
-        sidecars, inventory = recording_inventory(recordings_dir, recent_window_days=win_days)
-        pending = inventory["metadata_pending_download"]
-        report.sources_scanned += pending
-        stats["icloud_pending_download"] = stats.get("icloud_pending_download", 0) + pending
+        sidecars, inventory = recording_inventory(
+            recordings_dir,
+            recent_window_days=win_days,
+            terminal_source_keys=terminal_keys,
+        )
+        recent_meta = inventory.get("recent_metadata_pending_download", 0)
+        recent_audio = inventory.get("recent_audio_pending_download", 0)
+        report.sources_scanned += recent_meta
+        stats["icloud_pending_download"] = stats.get("icloud_pending_download", 0) + recent_meta
         stats["icloud_local_metadata"] = stats.get("icloud_local_metadata", 0) + len(sidecars)
-        stats["icloud_audio_pending"] = (
-            stats.get("icloud_audio_pending", 0) + inventory["audio_pending_download"]
-        )
+        stats["icloud_audio_pending"] = stats.get("icloud_audio_pending", 0) + recent_audio
         stats["icloud_recent_pending"] = (
             stats.get("icloud_recent_pending", 0) + inventory.get("recent_pending_download", 0)
         )
@@ -1618,12 +1624,13 @@ class AudioCollector:
             + inventory.get("historical_pending_download", 0)
         )
         report.skipped_errors += inventory.get("unreadable", 0)
-        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
 
-        if inventory.get("recent_metadata_pending_download", 0) > 0:
+        if recent_meta > 0:
             recent_groups = pending_download_groups(recordings_dir, max_day_age_days=win_days)
             uncp_recent_meta = 0
             for canonical_meta, placeholders in recent_groups:
+                if not is_day_in_recent_window(canonical_meta.parent.name, win_days):
+                    continue
                 has_meta_stub = any(
                     p.name.removesuffix(".icloud").lower().endswith(".json") for p in placeholders
                 )
@@ -1645,14 +1652,14 @@ class AudioCollector:
 
         if (
             self._should_auto_download_icloud(recordings_dir, eff_policy)
-            and (pending > 0 or inventory["audio_pending_download"] > 0)
+            and (recent_meta > 0 or recent_audio > 0)
         ):
             self._request_pending_icloud_downloads(
                 recordings_dir,
                 known,
                 checkpoints,
                 stats,
-                max_day_age_days=eff_policy["recent_window_days"],
+                max_day_age_days=win_days,
                 max_segments=eff_policy["max_downloads_per_sync"],
                 max_bytes=eff_policy["max_download_bytes_per_sync"],
                 use_configured_window=False,
@@ -1866,21 +1873,28 @@ class AudioCollector:
                 staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "icloud-drive")
                 if not text.strip() and not ran_asr:
                     prior_cursor = (cp or {}).get("cursor") or {}
+                    terminal_cp = self._is_segment_terminal_checkpoint(cp)
                     already_done = bool(
                         cp
-                        and int(cp.get("inode") or 0) == st.st_ino
-                        and int(cp.get("file_size") or 0) == st.st_size
-                        and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+                        and terminal_cp
                         and (
-                            prior_cursor.get("has_transcript") in (True, False)
-                            or prior_cursor.get("skipped") == "silence_vad"
-                            or prior_cursor.get("dedup_superseded_by")
+                            (
+                                int(cp.get("inode") or 0) == st.st_ino
+                                and int(cp.get("file_size") or 0) == st.st_size
+                                and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+                            )
+                            or (audio_file is None and prior_cursor.get("recording_id") == rid)
                         )
                     )
                     if already_done:
                         report.sources_unchanged += 1
                     elif audio_file is None and has_pending_sibling_audio(meta_path):
-                        stats["icloud_audio_waiting"] = stats.get("icloud_audio_waiting", 0) + 1
+                        if is_day_in_recent_window(meta_path.parent.name, win_days):
+                            stats["icloud_audio_waiting"] = stats.get("icloud_audio_waiting", 0) + 1
+                        else:
+                            stats["icloud_historical_audio_waiting"] = (
+                                stats.get("icloud_historical_audio_waiting", 0) + 1
+                            )
                     continue
 
                 handled += 1
@@ -2107,6 +2121,7 @@ class AudioCollector:
                 "icloud_pending_download",
                 "icloud_audio_pending",
                 "icloud_audio_waiting",
+                "icloud_historical_pending",
                 "icloud_downloads_requested",
                 "icloud_audio_evicted",
                 "icloud_unverified",
@@ -2116,8 +2131,8 @@ class AudioCollector:
                     extras.append(f"{label}={stats[label]}")
             extra_str = (", " + ", ".join(extras)) if extras else ""
             waiting_meta = bool(
-                (stats.get("icloud_pending_download") and not stats.get("icloud_local_metadata"))
-                or (stats.get("icloud_recent_meta_waiting") and report.created == 0)
+                stats.get("icloud_recent_meta_waiting")
+                and (not stats.get("icloud_local_metadata") or report.created == 0)
             )
             waiting_audio = bool(stats.get("icloud_audio_waiting") and report.created == 0)
             waiting = waiting_meta or waiting_audio

@@ -27,8 +27,10 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 from contextlib import closing, nullcontext
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -37,8 +39,15 @@ from .atomic_io import atomic_write_json, atomic_write_text, ensure_valid_tempdi
 from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
-from .cloud_files import local_file_stat, safe_directory
-from .evidence_visibility import evidence_sql, lookup_only_ids, safe_text, voice_event
+from .cloud_files import is_placeholder, local_file_stat, safe_directory
+from .evidence_visibility import (
+    evidence_sql,
+    lookup_only_ids,
+    safe_text,
+    visible_profiles,
+    voice_event,
+    withheld_project_refs,
+)
 from .evidence_visibility import has_private_evidence as _has_private_evidence
 from .markdown_sync import cap_markdown_index
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
@@ -52,6 +61,383 @@ from .voice_calendar import closing_dates_match, moment_dates_match
 
 MOBILE_SNAPSHOT_SCHEMA_VERSION = 1
 _SLUG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+", re.UNICODE)
+_CONFLICT_MSG = "Raw Memory changed while preparing mobile snapshot. Retry sync."
+
+
+def _stat_token(path: Path) -> tuple[Any, ...]:
+    """Fail-closed stat fingerprint distinguishing absent, regular local, and unavailable files."""
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return ("missing",)
+    except OSError:
+        return ("error",)
+    if not stat.S_ISREG(info.st_mode) or is_placeholder(path, info):
+        return ("unavailable",)
+    return ("file", info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _hash_event_json(event_json: str | None) -> str:
+    return hashlib.sha256((event_json or "").encode("utf-8")).hexdigest()
+
+
+def _fetch_raw_guard_rows(
+    conn: sqlite3.Connection, raw_ids: set[str]
+) -> dict[str, tuple[sqlite3.Row, tuple[Any, ...]]]:
+    fetched: dict[str, tuple[sqlite3.Row, tuple[Any, ...]]] = {}
+    ordered = sorted(raw_ids)
+    for start in range(0, len(ordered), 250):
+        chunk = ordered[start : start + 250]
+        rows = conn.execute(
+            """SELECT r.id, r.source, r.source_id, r.t_start, r.t_end, r.body_text,
+                      r.deleted, r.privacy_tier, r.valid_until, r.revision,
+                      r.content_hash, r.updated_at,
+                      CASE WHEN r.source='voice' THEN r.event_json END AS event_json
+               FROM json_each(?) refs
+               CROSS JOIN raw_events r ON r.id = refs.value""",
+            (json.dumps(chunk),),
+        ).fetchall()
+        for row in rows:
+            rid = str(row["id"])
+            sig = (
+                int(row["deleted"]),
+                str(row["privacy_tier"] or ""),
+                row["valid_until"],
+                int(row["revision"]),
+                row["content_hash"],
+                int(row["updated_at"]),
+                _hash_event_json(row["event_json"]) if row["source"] == "voice" else None,
+            )
+            fetched[rid] = (row, sig)
+    return fetched
+
+
+def _hash_rows(rows: list[tuple[Any, ...]]) -> str:
+    payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _memory_rows_digest(rows: list[sqlite3.Row]) -> str:
+    ordered = sorted(
+        (
+            (
+                str(r["id"]),
+                str(r["title"] or ""),
+                str(r["body"] or ""),
+                str(r["tags_json"] or ""),
+                int(r["revision"]),
+                int(r["updated_at"]),
+            )
+            for r in rows
+        ),
+        key=lambda item: item[0],
+    )
+    return _hash_rows(ordered)
+
+
+def _curated_table_fingerprints(
+    conn: sqlite3.Connection, store: HubStore
+) -> dict[str, tuple[Any, ...] | None]:
+    tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    out: dict[str, tuple[Any, ...] | None] = {}
+
+    if "memories" in tables:
+        m_cols = store._memory_columns(conn)
+        decayed_expr = "COALESCE(SUM(COALESCE(decayed, 0)), 0)" if "decayed" in m_cols else "0"
+        expires_expr = (
+            "COALESCE(SUM(COALESCE(expires_at, 0)), 0)" if "expires_at" in m_cols else "0"
+        )
+        out["memories"] = tuple(
+            conn.execute(
+                f"""SELECT COUNT(*),
+                           COALESCE(SUM(CASE WHEN deleted != 0 THEN 1 ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN privacy_tier IN ('shareable','redacted') THEN 1 ELSE 0 END), 0),
+                           COALESCE(SUM(revision), 0),
+                           COALESCE(MAX(updated_at), 0),
+                           COALESCE(SUM(updated_at), 0),
+                           COALESCE(SUM(CASE WHEN needs_review != 0 THEN 1 ELSE 0 END), 0),
+                           {decayed_expr},
+                           {expires_expr},
+                           COALESCE(SUM(rowid), 0)
+                    FROM memories"""
+            ).fetchone()
+        )
+    else:
+        out["memories"] = None
+
+    if "memory_evidence" in tables:
+        out["memory_evidence"] = tuple(
+            conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(rowid), 0), COALESCE(MAX(rowid), 0) FROM memory_evidence"
+            ).fetchone()
+        )
+    else:
+        out["memory_evidence"] = None
+
+    if "decisions" in tables:
+        out["decisions"] = tuple(
+            conn.execute(
+                """SELECT COUNT(*),
+                          COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN status = 'retracted' THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(CASE WHEN privacy_tier IN ('shareable','redacted') THEN 1 ELSE 0 END), 0),
+                          COALESCE(SUM(revision), 0),
+                          COALESCE(MAX(updated_at), 0),
+                          COALESCE(SUM(rowid), 0)
+                   FROM decisions"""
+            ).fetchone()
+        )
+    else:
+        out["decisions"] = None
+
+    if "decision_evidence" in tables:
+        out["decision_evidence"] = tuple(
+            conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(rowid), 0), COALESCE(MAX(rowid), 0) FROM decision_evidence"
+            ).fetchone()
+        )
+    else:
+        out["decision_evidence"] = None
+
+    if "project_profiles" in tables:
+        pp_cols = {r[1] for r in conn.execute("PRAGMA table_info(project_profiles)").fetchall()}
+        pp_parent = "parent_project" if "parent_project" in pp_cols else "NULL"
+        pp_nr = "COALESCE(needs_review, 0)" if "needs_review" in pp_cols else "0"
+        pp_rows = [
+            tuple(r)
+            for r in conn.execute(
+                f"""SELECT project, display_name, {pp_parent}, summary, repos_json, domains_json,
+                           status_pointers_json, tech_notes_json, evidence_ids_json,
+                           updated_by, {pp_nr}, updated_at
+                    FROM project_profiles
+                    ORDER BY project ASC"""
+            ).fetchall()
+        ]
+        out["project_profiles"] = (len(pp_rows), _hash_rows(pp_rows))
+    else:
+        out["project_profiles"] = None
+
+    if "user_profiles" in tables:
+        up_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_profiles)").fetchall()}
+        up_nr = "COALESCE(needs_review, 0)" if "needs_review" in up_cols else "0"
+        up_rows = [
+            tuple(r)
+            for r in conn.execute(
+                f"""SELECT profile_key, static_traits_json, dynamic_focus_json,
+                           evidence_ids_json, updated_by, {up_nr}, updated_at
+                    FROM user_profiles
+                    ORDER BY profile_key ASC"""
+            ).fetchall()
+        ]
+        out["user_profiles"] = (len(up_rows), _hash_rows(up_rows))
+    else:
+        out["user_profiles"] = None
+
+    if "mobile_commitment_heads" in tables:
+        out["mobile_commitment_heads"] = tuple(
+            conn.execute(
+                """SELECT COUNT(*),
+                          COALESCE(SUM(base_revision), 0),
+                          COALESCE(SUM(last_revision), 0),
+                          COALESCE(SUM(rowid), 0)
+                   FROM mobile_commitment_heads"""
+            ).fetchone()
+        )
+    else:
+        out["mobile_commitment_heads"] = None
+
+    if "mobile_receipts" in tables:
+        out["mobile_receipts"] = tuple(
+            conn.execute(
+                """SELECT COUNT(*),
+                          COALESCE(MAX(sent_at_ms), 0),
+                          COALESCE(SUM(sent_at_ms), 0),
+                          COALESCE(SUM(rowid), 0)
+                   FROM mobile_receipts"""
+            ).fetchone()
+        )
+    else:
+        out["mobile_receipts"] = None
+
+    if "voice_private_windows" in tables:
+        out["voice_private_windows"] = tuple(
+            conn.execute(
+                """SELECT COUNT(*),
+                          COALESCE(MAX(t_end), 0),
+                          COALESCE(SUM(t_start), 0),
+                          COALESCE(SUM(t_end), 0),
+                          COALESCE(SUM(rowid), 0)
+                   FROM voice_private_windows"""
+            ).fetchone()
+        )
+    else:
+        out["voice_private_windows"] = None
+
+    return out
+
+
+@dataclass(frozen=True)
+class _SnapshotGuard:
+    """Compact MVCC consistency guard verified under HubStore's publish transaction.
+
+    Tolerates unrelated live collector writes (e.g. shareable `window`/`browser`/`ai_chat`/
+    `clipboard` appends to open `pending_curation` episodes or checkpoint/status updates)
+    while failing closed with HTTP 409 on any privacy downgrade, deletion, expiry, edit,
+    curated table mutation, episode taint, project withholding, or sidecar file change.
+    """
+
+    cited_raw_state: dict[str, tuple[Any, ...]]
+    exported_voice_ids: frozenset[str]
+    curated_fingerprints: dict[str, tuple[Any, ...] | None]
+    exported_memory_ids: frozenset[str]
+    exported_memories_digest: str
+    exported_decision_ids: frozenset[str]
+    exported_commitment_versions: dict[str, dict[str, Any]]
+    exported_episodes: dict[str, tuple[Any, ...]]
+    exported_user_profile_keys: frozenset[str]
+    exported_profile_project_slugs: frozenset[str]
+    exported_project_slugs_non_withheld: frozenset[str]
+    watched_file_stats: dict[Path, tuple[Any, ...]]
+    missing_cited_at_capture: bool = False
+
+    def verify(self, conn: sqlite3.Connection, store: HubStore) -> None:
+        publish_now = now_ms()
+        if self.missing_cited_at_capture:
+            raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if self.cited_raw_state:
+            actual_raw = _fetch_raw_guard_rows(conn, set(self.cited_raw_state))
+            if len(actual_raw) != len(self.cited_raw_state):
+                raise HubStoreError(_CONFLICT_MSG, 409)
+            for rid, expected_sig in self.cited_raw_state.items():
+                entry = actual_raw.get(rid)
+                if entry is None:
+                    raise HubStoreError(_CONFLICT_MSG, 409)
+                row, actual_sig = entry
+                if actual_sig != expected_sig:
+                    raise HubStoreError(_CONFLICT_MSG, 409)
+                if (
+                    int(row["deleted"]) != 0
+                    or str(row["privacy_tier"] or "") not in ("shareable", "redacted")
+                    or (row["valid_until"] is not None and int(row["valid_until"]) <= publish_now)
+                ):
+                    raise HubStoreError(_CONFLICT_MSG, 409)
+                if rid in self.exported_voice_ids and voice_event(row) is None:
+                    raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if _curated_table_fingerprints(conn, store) != self.curated_fingerprints:
+            raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if self.exported_memory_ids:
+            m_cols = store._memory_columns(conn)
+            mem_where = [
+                "m.deleted=0",
+                "m.needs_review=0",
+                "m.privacy_tier IN ('shareable', 'redacted')",
+            ]
+            mem_params: list[Any] = []
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(m.decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+                mem_params.append(publish_now)
+            mem_where.append(evidence_sql("memory", "m", at_ms=publish_now))
+            mem_rows: list[sqlite3.Row] = []
+            mem_ids = sorted(self.exported_memory_ids)
+            for start in range(0, len(mem_ids), 250):
+                chunk = mem_ids[start : start + 250]
+                mem_rows.extend(
+                    conn.execute(
+                        f"""SELECT m.* FROM json_each(?) refs
+                            CROSS JOIN memories m ON m.id = refs.value
+                            WHERE {' AND '.join(mem_where)}""",
+                        [json.dumps(chunk), *mem_params],
+                    ).fetchall()
+                )
+            if len(mem_rows) != len(self.exported_memory_ids):
+                raise HubStoreError(_CONFLICT_MSG, 409)
+            if _memory_rows_digest(mem_rows) != self.exported_memories_digest:
+                raise HubStoreError(_CONFLICT_MSG, 409)
+            reloaded_commitments = [
+                store._memory_dict(conn, r) for r in mem_rows if r["kind"] == "commitment"
+            ]
+            actual_cv = {
+                k: v.export() for k, v in commitment_versions(conn, reloaded_commitments).items()
+            }
+            if actual_cv != self.exported_commitment_versions:
+                raise HubStoreError(_CONFLICT_MSG, 409)
+        elif self.exported_commitment_versions:
+            raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if self.exported_user_profile_keys:
+            up_keys = sorted(self.exported_user_profile_keys)
+            up_rows = conn.execute(
+                """SELECT u.* FROM json_each(?) refs
+                   CROSS JOIN user_profiles u ON u.profile_key = refs.value""",
+                (json.dumps(up_keys),),
+            ).fetchall()
+            if len(up_rows) != len(up_keys) or len(visible_profiles(conn, up_rows)) != len(up_keys):
+                raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if self.exported_decision_ids:
+            dec_count = 0
+            dec_ids = sorted(self.exported_decision_ids)
+            for start in range(0, len(dec_ids), 250):
+                chunk = dec_ids[start : start + 250]
+                dec_count += int(
+                    conn.execute(
+                        f"""SELECT COUNT(*) FROM json_each(?) refs
+                            CROSS JOIN decisions d ON d.id = refs.value
+                            WHERE d.status='active'
+                              AND d.privacy_tier IN ('shareable', 'redacted')
+                              AND {evidence_sql("decision", "d", at_ms=publish_now)}""",
+                        (json.dumps(chunk),),
+                    ).fetchone()[0]
+                )
+            if dec_count != len(self.exported_decision_ids):
+                raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if self.exported_episodes:
+            actual_eps: dict[str, tuple[Any, ...]] = {}
+            ep_ids = sorted(self.exported_episodes)
+            for start in range(0, len(ep_ids), 250):
+                chunk = ep_ids[start : start + 250]
+                rows = conn.execute(
+                    f"""SELECT e.id, e.title, e.summary, e.overview, e.project,
+                               e.primary_source, e.privacy_tier, e.boundary_reason
+                        FROM json_each(?) refs
+                        CROSS JOIN episodes e ON e.id = refs.value
+                        WHERE {evidence_sql("episode", "e", at_ms=publish_now)}""",
+                    (json.dumps(chunk),),
+                ).fetchall()
+                for r in rows:
+                    actual_eps[str(r["id"])] = (
+                        r["title"],
+                        r["summary"],
+                        r["overview"],
+                        r["project"],
+                        r["primary_source"],
+                        r["privacy_tier"],
+                        r["boundary_reason"],
+                    )
+            if actual_eps != self.exported_episodes:
+                raise HubStoreError(_CONFLICT_MSG, 409)
+
+        if self.exported_profile_project_slugs and withheld_project_refs(
+            conn, set(self.exported_profile_project_slugs)
+        ):
+            raise HubStoreError(_CONFLICT_MSG, 409)
+        if self.exported_project_slugs_non_withheld and withheld_project_refs(
+            conn, set(self.exported_project_slugs_non_withheld)
+        ):
+            raise HubStoreError(_CONFLICT_MSG, 409)
+
+        for path, expected_stat in self.watched_file_stats.items():
+            if _stat_token(path) != expected_stat:
+                raise HubStoreError(_CONFLICT_MSG, 409)
 
 
 def _anchor_and_split_scenes(day: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> None:
@@ -131,6 +517,8 @@ def _load_shareable_knowledge_cards(
     data_dir: Path,
     hub_conn: sqlite3.Connection,
     limit: int = 120,
+    *,
+    all_evidence_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Fail-closed reader for `knowledge_cards.sqlite3` excluding `local_only`, `vault`, and tainted evidence."""
     kc_db = data_dir / "knowledge_cards.sqlite3"
@@ -231,6 +619,8 @@ def _load_shareable_knowledge_cards(
                 )
                 if not title and not summary:
                     continue
+                if all_evidence_ids is not None:
+                    all_evidence_ids.update(card_ev_ids)
                 cards.append(
                     {
                         "id": card_id,
@@ -381,12 +771,13 @@ def export_mobile_snapshot(
         version = watcher.execute("PRAGMA data_version").fetchone()[0] if watcher else None
         stage = Path(tmp).resolve()
         result = _render_snapshot(store, stage, max_days=max_days)
+        snapshot_guard = result.pop("_snapshot_guard", None)
         prewarm_owned_cloud_files(store.data_dir, stage, resolved_out)
-        with store._tx(not store.read_only):
-            if watcher and version != watcher.execute("PRAGMA data_version").fetchone()[0]:
-                raise HubStoreError(
-                    "Raw Memory changed while preparing mobile snapshot. Retry sync.", 409
-                )
+        with store._tx(not store.read_only) as conn:
+            if isinstance(snapshot_guard, _SnapshotGuard):
+                snapshot_guard.verify(conn, store)
+            elif watcher and version != watcher.execute("PRAGMA data_version").fetchone()[0]:
+                raise HubStoreError(_CONFLICT_MSG, 409)
             result.update(publish_snapshot(store.data_dir, stage, resolved_out, allow_hydrate=False))
         return result
 
@@ -403,17 +794,29 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
     now = now_ms()
     fts_docs: list[dict[str, Any]] = []
     exported_files: list[Path] = []
+    quote_fidelity_stats = {
+        "moments_in": 0,
+        "moments_kept": 0,
+        "moments_dropped_private_or_missing": 0,
+        "quotes_verified": 0,
+        "quotes_stripped_unfaithful": 0,
+    }
+    watched_file_stats: dict[Path, tuple[Any, ...]] = {}
+    people_files_to_write: list[tuple[Path, str]] = []
 
-    shareable_projects = [
-        p
-        for p in store.list_projects(agent=True)
-        if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
-    ]
-    shareable_proj_names = {str(p["project"]) for p in shareable_projects}
-    raw_project_profiles = store.list_project_profiles(agent=True)
-    raw_user_profile = store.get_user_profile(agent=True)
+    # Pin ONE read-only SQLite WAL MVCC snapshot across every query, narrative overlay,
+    # snapshot_index, and _SnapshotGuard capture so torn reads across tables are impossible,
+    # then release the read snapshot before staging files or prewarming iCloud files.
+    with store.read_snapshot() as conn:
+        shareable_projects = [
+            p
+            for p in store.list_projects(agent=True)
+            if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
+        ]
+        shareable_proj_names = {str(p["project"]) for p in shareable_projects}
+        raw_project_profiles = store.list_project_profiles(agent=True)
+        raw_user_profile = store.get_user_profile(agent=True)
 
-    with store._tx(False) as conn:
         m_cols = store._memory_columns(conn)
         mem_where = ["deleted=0", "needs_review=0", "privacy_tier IN ('shareable', 'redacted')"]
         mem_params: list[Any] = []
@@ -426,14 +829,13 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         # Evaluate original links in this read transaction, before trimming
         # history. Revoked or unreviewed items must not consume a visible slot.
         mem_where.append(evidence_sql("memory", at_ms=now))
-        safe_memories = [
-            store._memory_dict(conn, r)
-            for r in conn.execute(
-                f"""SELECT * FROM memories WHERE {' AND '.join(mem_where)}
-                    ORDER BY updated_at DESC, id LIMIT 600""",
-                mem_params,
-            )
-        ]
+        mem_rows = conn.execute(
+            f"""SELECT * FROM memories WHERE {' AND '.join(mem_where)}
+                ORDER BY updated_at DESC, id LIMIT 600""",
+            mem_params,
+        ).fetchall()
+        safe_memories = [store._memory_dict(conn, r) for r in mem_rows]
+        exported_memories_digest = _memory_rows_digest(mem_rows)
         task_versions = commitment_versions(conn, safe_memories)
         safe_decisions = [
             store._decision_dict(conn, r)
@@ -445,21 +847,40 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             )
         ]
         lookup_only = lookup_only_ids(conn, safe_memories + safe_decisions)
-        safe_episodes = [
-            store._episode_dict(conn, r, agent=True)
-            for r in conn.execute(
-                f"""SELECT * FROM episodes
-                    WHERE {evidence_sql("episode", at_ms=now)}
-                      AND (trim(title)!='' OR trim(summary)!='' OR trim(overview)!='')
-                    ORDER BY t_end DESC, id LIMIT 150"""
+        ep_rows = conn.execute(
+            f"""SELECT * FROM episodes
+                WHERE {evidence_sql("episode", at_ms=now)}
+                  AND (trim(title)!='' OR trim(summary)!='' OR trim(overview)!='')
+                ORDER BY t_end DESC, id LIMIT 150"""
+        ).fetchall()
+        safe_episodes = [store._episode_dict(conn, r, agent=True) for r in ep_rows]
+        exported_episodes_guard = {
+            str(r["id"]): (
+                r["title"],
+                r["summary"],
+                r["overview"],
+                r["project"],
+                r["primary_source"],
+                r["privacy_tier"],
+                r["boundary_reason"],
             )
-        ]
+            for r in ep_rows
+        }
+
+        cited_raw_ids: set[str] = set()
+        exported_profile_project_slugs: set[str] = set()
+        all_exported_project_slugs: set[str] = set()
 
         # Filter user_profile & project_profiles under the same fail-closed evidence gate
         profile_traits: list[dict[str, Any]] = []
+        exported_user_profile_keys: set[str] = set()
         if isinstance(raw_user_profile, dict) and not _has_private_evidence(
             conn, list(raw_user_profile.get("evidence_ids") or [])
         ):
+            exported_user_profile_keys.add(str(raw_user_profile.get("profile_key") or "self"))
+            cited_raw_ids.update(
+                str(eid) for eid in (raw_user_profile.get("evidence_ids") or []) if eid
+            )
             for trait_text in list(raw_user_profile.get("static_traits") or []):
                 val, _ = redact_sensitive_text(str(trait_text or "").strip())
                 if val:
@@ -479,6 +900,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     ).strip()
                 )
                 if val:
+                    if proj:
+                        exported_profile_project_slugs.add(proj)
+                        all_exported_project_slugs.add(proj)
                     profile_traits.append(
                         {"category": "focus", "project": safe_text(proj) or None, "summary": val}
                     )
@@ -490,6 +914,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 continue
             if _has_private_evidence(conn, list(pp.get("evidence_ids") or [])):
                 continue
+            cited_raw_ids.update(str(eid) for eid in (pp.get("evidence_ids") or []) if eid)
+            exported_profile_project_slugs.add(pname)
+            all_exported_project_slugs.add(pname)
             disp, _ = redact_sensitive_text(str(pp.get("display_name") or pname).strip())
             summary, _ = redact_sensitive_text(str(pp.get("summary") or "").strip())
             project_profiles.append(
@@ -503,232 +930,351 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
 
         # Fetch newest shareable voice L0 records first (DESC -> reversed to ASC) so today is never truncated
         cutoff_ms = now - max(1, max_days) * 86_400_000
-        with closing(conn.execute(
-            """SELECT id, source, source_id, t_start, t_end, title, body_text, event_json, privacy_tier
-               FROM raw_events
-               WHERE deleted=0 AND source='voice'
-                 AND privacy_tier IN ('shareable', 'redacted')
-                 AND (valid_until IS NULL OR valid_until > ?)
-                 AND t_start >= ?
-               ORDER BY t_start DESC, id""",
-            (now, cutoff_ms),
-        )) as cursor:
+        with closing(
+            conn.execute(
+                """SELECT id, source, source_id, t_start, t_end, title, body_text, event_json, privacy_tier
+                   FROM raw_events
+                   WHERE deleted=0 AND source='voice'
+                     AND privacy_tier IN ('shareable', 'redacted')
+                     AND (valid_until IS NULL OR valid_until > ?)
+                     AND t_start >= ?
+                   ORDER BY t_start DESC, id""",
+                (now, cutoff_ms),
+            )
+        ) as cursor:
             reviewed = (event for row in cursor if (event := voice_event(row)))
             voice_events = list(islice(reviewed, 10_000))
         voice_events.reverse()
 
-        knowledge_cards = _load_shareable_knowledge_cards(store.data_dir, conn)
+        kc_db = store.data_dir / "knowledge_cards.sqlite3"
+        kc_wal = Path(f"{kc_db}-wal")
+        watched_file_stats[kc_db] = _stat_token(kc_db)
+        watched_file_stats[kc_wal] = _stat_token(kc_wal)
+        kc_all_ev_ids: set[str] = set()
+        knowledge_cards = _load_shareable_knowledge_cards(
+            store.data_dir, conn, all_evidence_ids=kc_all_ev_ids
+        )
+        cited_raw_ids.update(kc_all_ev_ids)
 
-    l0_voice_texts = {e["id"]: e["body_text"] for e in voice_events}
+        l0_voice_texts = {e["id"]: e["body_text"] for e in voice_events}
+        exported_voice_ids = frozenset(l0_voice_texts)
+        cited_raw_ids.update(exported_voice_ids)
 
-    # 1. Build & validate timeline/YYYY-MM-DD.json (strict YYYY-MM-DD filename allowlist + prune stale days)
-    fallback_days = build_fallback_timeline_days(voice_events, max_days=max_days)
-    narratives_dir = store.data_dir / "mobile_narratives"
-    quote_fidelity_stats = {
-        "moments_in": 0,
-        "moments_kept": 0,
-        "moments_dropped_private_or_missing": 0,
-        "quotes_verified": 0,
-        "quotes_stripped_unfaithful": 0,
-    }
-    by_id = {e["id"]: e for e in voice_events}
-    merged_days = fallback_days
-    if safe_directory(narratives_dir):
-        for day_key, day in merged_days.items():
-            p = narratives_dir / f"{day_key}.json"
-            if not local_file_stat(p):
-                continue
-            try:
-                raw_doc = json.loads(p.read_text(encoding="utf-8"))
-                if not isinstance(raw_doc, dict) or raw_doc.get("date") != day_key:
+        # 1. Build & validate timeline/YYYY-MM-DD.json (per-moment overlay; never reject a whole day for 1 stale/revoked moment)
+        fallback_days = build_fallback_timeline_days(voice_events, max_days=max_days)
+        narratives_dir = store.data_dir / "mobile_narratives"
+        by_id = {e["id"]: e for e in voice_events}
+        merged_days = fallback_days
+        if safe_directory(narratives_dir):
+            for day_key, day in merged_days.items():
+                p = narratives_dir / f"{day_key}.json"
+                if not local_file_stat(p):
                     continue
-                validated, stats = validate_and_filter_timeline_day(raw_doc, l0_voice_texts)
-                for key in quote_fidelity_stats:
-                    quote_fidelity_stats[key] += stats[key]
-                # Never use a stale scene title or closing after a citation went
-                # private, changed day, expired or had its transcript corrected.
-                current = {m["evidence_id"] for sc in day["scenes"] for m in sc["moments"]}
-                prior = {m["evidence_id"]: m for sc in raw_doc["scenes"] for m in sc["moments"]}
-                if (
-                    not prior
-                    or stats["moments_dropped_private_or_missing"]
-                    or stats["quotes_stripped_unfaithful"]
-                    or not set(prior) <= current
-                    or any(
-                        m.get("transcript_hash") != transcript_hash(l0_voice_texts[eid])
-                        or not matches_reviewed_turn(by_id[eid], str(m.get("verbatim_quote") or ""))
-                        or not moment_dates_match(by_id[eid], m)
-                        for eid, m in prior.items()
+                watched_file_stats[p] = _stat_token(p)
+                try:
+                    raw_doc = json.loads(p.read_text(encoding="utf-8"))
+                    if not isinstance(raw_doc, dict) or raw_doc.get("date") != day_key:
+                        continue
+                    validated, stats = validate_and_filter_timeline_day(raw_doc, l0_voice_texts)
+                    for key in quote_fidelity_stats:
+                        quote_fidelity_stats[key] += stats[key]
+
+                    current = {m["evidence_id"] for sc in day["scenes"] for m in sc["moments"]}
+                    raw_scenes = raw_doc.get("scenes")
+                    if not isinstance(raw_scenes, list):
+                        continue
+                    prior: dict[str, dict[str, Any]] = {}
+                    duplicate_eids: set[str] = set()
+                    had_invalid_moment = bool(
+                        stats["moments_dropped_private_or_missing"]
+                        or stats["quotes_stripped_unfaithful"]
                     )
-                ):
-                    continue
-                descriptions = {
-                    m["evidence_id"]: m for sc in validated["scenes"] for m in sc["moments"]
-                }
-                # Leave later, uncurated recordings in place. Model supplied paths,
-                # timestamps, record IDs and unverified quotes are never copied.
-                for scene in day["scenes"]:
-                    for moment in scene["moments"]:
-                        eid = moment["evidence_id"]
-                        if (desc := descriptions.get(eid)) and desc["verbatim_quote"]:
-                            moment.update(
-                                {k: desc[k] for k in ("headline", "summary", "verbatim_quote")}
+                    for sc in raw_scenes:
+                        if not isinstance(sc, dict) or not isinstance(sc.get("moments"), list):
+                            had_invalid_moment = True
+                            continue
+                        for m in sc["moments"]:
+                            if not isinstance(m, dict):
+                                had_invalid_moment = True
+                                continue
+                            eid = str(m.get("evidence_id") or "").strip()
+                            if not eid:
+                                had_invalid_moment = True
+                                continue
+                            if eid in prior:
+                                duplicate_eids.add(eid)
+                                had_invalid_moment = True
+                                continue
+                            prior[eid] = m
+                    if not prior:
+                        continue
+
+                    descriptions = {
+                        m["evidence_id"]: m for sc in validated["scenes"] for m in sc["moments"]
+                    }
+                    valid_eids: set[str] = set()
+                    for eid, raw_m in prior.items():
+                        if eid in duplicate_eids or eid not in current:
+                            had_invalid_moment = True
+                            continue
+                        desc = descriptions.get(eid)
+                        quote = str((desc or {}).get("verbatim_quote") or "")
+                        if (
+                            not desc
+                            or not quote
+                            or raw_m.get("transcript_hash")
+                            != transcript_hash(l0_voice_texts[eid])
+                            or not matches_reviewed_turn(by_id[eid], quote)
+                            or not moment_dates_match(by_id[eid], raw_m)
+                            or not moment_dates_match(by_id[eid], desc)
+                        ):
+                            had_invalid_moment = True
+                            continue
+                        valid_eids.add(eid)
+
+                    # Overlay ONLY individually verified moments. Leave invalid, revoked,
+                    # stale-hash, or uncurated recordings on their clean L0 fallback.
+                    if valid_eids:
+                        for scene in day["scenes"]:
+                            for moment in scene["moments"]:
+                                eid = moment["evidence_id"]
+                                if eid in valid_eids:
+                                    desc = descriptions[eid]
+                                    moment.update(
+                                        {
+                                            k: desc[k]
+                                            for k in ("headline", "summary", "verbatim_quote")
+                                        }
+                                    )
+                                    moment["scene_title"] = safe_text(
+                                        prior[eid].get("scene_title")
+                                    )[:36]
+
+                    # Fail closed on nightly_closing:
+                    # - When explicit `nightly_closing_evidence_ids` are recorded, require every
+                    #   cited ID to remain valid on this day.
+                    # - Otherwise (legacy files without closing citations), require zero invalid,
+                    #   revoked, or stale moments in the file so revoked content never leaks.
+                    closing_text = validated["nightly_closing"]
+                    if closing_text:
+                        closing_refs = raw_doc.get("nightly_closing_evidence_ids")
+                        if closing_refs is not None:
+                            closing_ok = (
+                                isinstance(closing_refs, list)
+                                and bool(closing_refs)
+                                and all(isinstance(i, str) and i in valid_eids for i in closing_refs)
+                                and closing_dates_match(
+                                    closing_text, (by_id[i] for i in closing_refs)
+                                )
                             )
-                            moment["scene_title"] = safe_text(prior[eid].get("scene_title"))[:36]
-                closing_text = validated["nightly_closing"]
-                if closing_text and closing_dates_match(closing_text, (by_id[i] for i in prior)):
-                    day["nightly_closing"] = closing_text
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                        else:
+                            closing_ok = (
+                                not had_invalid_moment
+                                and bool(valid_eids)
+                                and valid_eids == set(prior)
+                                and closing_dates_match(
+                                    closing_text, (by_id[i] for i in valid_eids)
+                                )
+                            )
+                        if closing_ok:
+                            day["nightly_closing"] = closing_text
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    continue
+        for day in merged_days.values():
+            _anchor_and_split_scenes(day, by_id)
+        selected_day_keys = sorted(merged_days.keys(), reverse=True)[: max(1, max_days)]
+        for day_key in selected_day_keys:
+            day_doc = merged_days[day_key]
+            for scene in day_doc["scenes"]:
+                for moment in scene["moments"]:
+                    fts_docs.append(
+                        {
+                            "id": moment["moment_id"],
+                            "doc_type": "voice_moment",
+                            "source": "voice",
+                            "title": moment["headline"],
+                            "body": moment["summary"],
+                            "evidence_ids": [moment["evidence_id"]],
+                            "updated_at": scene["started_at_ms"],
+                        }
+                    )
+
+        # 2. Classify Memory v2 sections + people/*.md (with collision disambiguation + stale prune)
+        about_me: list[dict[str, Any]] = []
+        people: list[dict[str, Any]] = []
+        commitments: list[dict[str, Any]] = []
+        general_memories: list[dict[str, Any]] = []
+        used_person_slugs: set[str] = set()
+
+        for mem in safe_memories:
+            raw_proj = str(mem.get("project") or "").strip()
+            if raw_proj:
+                all_exported_project_slugs.add(raw_proj)
+            ev_ids = list(mem.get("evidence_ids") or [])
+            cited_raw_ids.update(str(eid) for eid in ev_ids if eid)
+            title, _ = redact_sensitive_text(str(mem.get("title") or "").strip())
+            body, _ = redact_sensitive_text(str(mem.get("body") or "").strip())
+            item = {
+                "id": str(mem["id"]),
+                "title": title,
+                "body": body,
+                "kind": str(mem.get("kind") or "fact"),
+                "project": safe_text(mem.get("project")) or None,
+                "tags": [
+                    safe_text(t) for t in mem.get("tags") or [] if not t.startswith("mobile_req:")
+                ],
+                "evidence_ids": ev_ids,
+                "updated_at": int(mem.get("updated_at") or 0),
+            }
+            kind = item["kind"]
+            if kind == "person":
+                base_slug = _slug(title)
+                slug = (
+                    base_slug
+                    if base_slug not in used_person_slugs
+                    else f"{base_slug}-{item['id'][-6:].lower()}"
+                )
+                used_person_slugs.add(slug)
+                fname = f"{slug}.md"
+                person_md_rel = f"people/{fname}"
+                person_path = people_dir / fname
+                md_text = (
+                    f"---\nid: {item['id']}\nkind: person\nupdated_at: {item['updated_at']}\n---\n\n"
+                    f"# {title}\n\n{body}\n"
+                )
+                people_files_to_write.append((person_path, md_text))
+                people.append({**item, "markdown_path": person_md_rel})
+            elif kind == "commitment":
+                completed = "completed" in {t.lower() for t in item["tags"]}
+                commitments.append(
+                    {**item, "completed": completed, **task_versions[item["id"]].export()}
+                )
+            elif kind in {"preference", "procedure", "workflow"} and not item["project"]:
+                about_me.append(item)
+            else:
+                general_memories.append(item)
+
+            fts_docs.append(
+                {
+                    "id": item["id"],
+                    "doc_type": f"memory:{kind}",
+                    "title": title,
+                    "body": body,
+                    "project": item["project"],
+                    "source": "memory",
+                    "evidence_ids": item["evidence_ids"],
+                    "updated_at": item["updated_at"],
+                }
+            )
+
+        decisions_out: list[dict[str, Any]] = []
+        for dec in safe_decisions:
+            raw_proj = str(dec.get("project") or "").strip()
+            if raw_proj:
+                all_exported_project_slugs.add(raw_proj)
+            ev_ids = list(dec.get("evidence_ids") or [])
+            cited_raw_ids.update(str(eid) for eid in ev_ids if eid)
+            topic, _ = redact_sensitive_text(str(dec.get("topic") or "").strip())
+            stmt, _ = redact_sensitive_text(str(dec.get("statement") or "").strip())
+            d_item = {
+                "id": str(dec["id"]),
+                "project": safe_text(dec.get("project")),
+                "topic": topic,
+                "statement": stmt,
+                "evidence_ids": ev_ids,
+                "updated_at": int(dec.get("updated_at") or 0),
+            }
+            decisions_out.append(d_item)
+            fts_docs.append(
+                {
+                    "id": d_item["id"],
+                    "doc_type": "decision",
+                    "title": f"[{d_item['project']}] {topic}",
+                    "body": stmt,
+                    "project": d_item["project"],
+                    "source": "decision",
+                    "evidence_ids": d_item["evidence_ids"],
+                    "updated_at": d_item["updated_at"],
+                }
+            )
+
+        for ep in safe_episodes:
+            raw_proj = str(ep.get("project") or "").strip()
+            if raw_proj:
+                all_exported_project_slugs.add(raw_proj)
+            ep_ev_ids = list(ep.get("event_ids") or ep.get("evidence_ids") or [])
+            cited_raw_ids.update(str(eid) for eid in ep_ev_ids if eid)
+            ep_title, _ = redact_sensitive_text(str(ep.get("title") or "").strip())
+            ep_sum, _ = redact_sensitive_text(
+                str(ep.get("summary") or ep.get("overview") or "").strip()[:500]
+            )
+            if not ep_title and not ep_sum:
                 continue
-    for day in merged_days.values():
-        _anchor_and_split_scenes(day, by_id)
-    selected_day_keys = sorted(merged_days.keys(), reverse=True)[: max(1, max_days)]
+            fts_docs.append(
+                {
+                    "id": str(ep["id"]),
+                    "doc_type": "episode",
+                    "title": ep_title,
+                    "body": ep_sum,
+                    "project": safe_text(ep.get("project")) or None,
+                    "source": str(ep.get("primary_source") or "episode"),
+                    "evidence_ids": ep_ev_ids[:16],
+                    "updated_at": int(ep.get("t_end") or ep.get("updated_at") or 0),
+                }
+            )
+
+        for kc in knowledge_cards:
+            fts_docs.append(
+                {
+                    "id": kc["id"] or f"kc_{len(fts_docs)}",
+                    "doc_type": "knowledge_card",
+                    "title": kc["title"],
+                    "body": kc["summary"],
+                    "project": kc.get("topic"),
+                    "source": "knowledge",
+                    "evidence_ids": list(kc.get("evidence_ids") or []),
+                    "updated_at": kc.get("updated_at") or 0,
+                }
+            )
+
+        index = snapshot_index(conn, {d["id"]: d for d in fts_docs if d.get("id")}.values())
+
+        raw_fetched = _fetch_raw_guard_rows(conn, cited_raw_ids) if cited_raw_ids else {}
+        initial_withheld_projects = (
+            withheld_project_refs(conn, all_exported_project_slugs)
+            if all_exported_project_slugs
+            else set()
+        )
+        snapshot_guard = _SnapshotGuard(
+            cited_raw_state={rid: entry[1] for rid, entry in raw_fetched.items()},
+            exported_voice_ids=exported_voice_ids,
+            curated_fingerprints=_curated_table_fingerprints(conn, store),
+            exported_memory_ids=frozenset(str(m["id"]) for m in safe_memories),
+            exported_memories_digest=exported_memories_digest,
+            exported_decision_ids=frozenset(str(d["id"]) for d in safe_decisions),
+            exported_commitment_versions={k: v.export() for k, v in task_versions.items()},
+            exported_episodes=exported_episodes_guard,
+            exported_user_profile_keys=frozenset(exported_user_profile_keys),
+            exported_profile_project_slugs=frozenset(exported_profile_project_slugs),
+            exported_project_slugs_non_withheld=frozenset(
+                all_exported_project_slugs - initial_withheld_projects
+            ),
+            watched_file_stats=watched_file_stats,
+            missing_cited_at_capture=len(raw_fetched) != len(cited_raw_ids),
+        )
+
+    # All SQLite reads complete and WAL read snapshot released; materialize staged files.
     for day_key in selected_day_keys:
         fname = f"{day_key}.json"
         day_path = timeline_dir / fname
         _assert_not_symlink(day_path)
-        day_doc = merged_days[day_key]
-        atomic_write_json(day_path, day_doc)
-        for scene in day_doc["scenes"]:
-            for moment in scene["moments"]:
-                fts_docs.append(
-                    {
-                        "id": moment["moment_id"],
-                        "doc_type": "voice_moment",
-                        "source": "voice",
-                        "title": moment["headline"],
-                        "body": moment["summary"],
-                        "evidence_ids": [moment["evidence_id"]],
-                        "updated_at": scene["started_at_ms"],
-                    }
-                )
+        atomic_write_json(day_path, merged_days[day_key])
         exported_files.append(day_path)
 
-    # 2. Classify Memory v2 sections + people/*.md (with collision disambiguation + stale prune)
-    about_me: list[dict[str, Any]] = []
-    people: list[dict[str, Any]] = []
-    commitments: list[dict[str, Any]] = []
-    general_memories: list[dict[str, Any]] = []
-    used_person_slugs: set[str] = set()
-
-    for mem in safe_memories:
-        title, _ = redact_sensitive_text(str(mem.get("title") or "").strip())
-        body, _ = redact_sensitive_text(str(mem.get("body") or "").strip())
-        item = {
-            "id": str(mem["id"]),
-            "title": title,
-            "body": body,
-            "kind": str(mem.get("kind") or "fact"),
-            "project": safe_text(mem.get("project")) or None,
-            "tags": [
-                safe_text(t) for t in mem.get("tags") or [] if not t.startswith("mobile_req:")
-            ],
-            "evidence_ids": list(mem.get("evidence_ids") or []),
-            "updated_at": int(mem.get("updated_at") or 0),
-        }
-        kind = item["kind"]
-        if kind == "person":
-            base_slug = _slug(title)
-            slug = (
-                base_slug
-                if base_slug not in used_person_slugs
-                else f"{base_slug}-{item['id'][-6:].lower()}"
-            )
-            used_person_slugs.add(slug)
-            fname = f"{slug}.md"
-            person_md_rel = f"people/{fname}"
-            person_path = people_dir / fname
-            _assert_not_symlink(person_path)
-            md_text = (
-                f"---\nid: {item['id']}\nkind: person\nupdated_at: {item['updated_at']}\n---\n\n"
-                f"# {title}\n\n{body}\n"
-            )
-            atomic_write_text(person_path, md_text)
-            exported_files.append(person_path)
-            people.append({**item, "markdown_path": person_md_rel})
-        elif kind == "commitment":
-            completed = "completed" in {t.lower() for t in item["tags"]}
-            commitments.append(
-                {**item, "completed": completed, **task_versions[item["id"]].export()}
-            )
-        elif kind in {"preference", "procedure", "workflow"} and not item["project"]:
-            about_me.append(item)
-        else:
-            general_memories.append(item)
-
-        fts_docs.append(
-            {
-                "id": item["id"],
-                "doc_type": f"memory:{kind}",
-                "title": title,
-                "body": body,
-                "project": item["project"],
-                "source": "memory",
-                "evidence_ids": item["evidence_ids"],
-                "updated_at": item["updated_at"],
-            }
-        )
-
-    decisions_out: list[dict[str, Any]] = []
-    for dec in safe_decisions:
-        topic, _ = redact_sensitive_text(str(dec.get("topic") or "").strip())
-        stmt, _ = redact_sensitive_text(str(dec.get("statement") or "").strip())
-        d_item = {
-            "id": str(dec["id"]),
-            "project": safe_text(dec.get("project")),
-            "topic": topic,
-            "statement": stmt,
-            "evidence_ids": list(dec.get("evidence_ids") or []),
-            "updated_at": int(dec.get("updated_at") or 0),
-        }
-        decisions_out.append(d_item)
-        fts_docs.append(
-            {
-                "id": d_item["id"],
-                "doc_type": "decision",
-                "title": f"[{d_item['project']}] {topic}",
-                "body": stmt,
-                "project": d_item["project"],
-                "source": "decision",
-                "evidence_ids": d_item["evidence_ids"],
-                "updated_at": d_item["updated_at"],
-            }
-        )
-
-    for ep in safe_episodes:
-        ep_title, _ = redact_sensitive_text(str(ep.get("title") or "").strip())
-        ep_sum, _ = redact_sensitive_text(
-            str(ep.get("summary") or ep.get("overview") or "").strip()[:500]
-        )
-        if not ep_title and not ep_sum:
-            continue
-        ep_ev_ids = list(ep.get("event_ids") or ep.get("evidence_ids") or [])
-        fts_docs.append(
-            {
-                "id": str(ep["id"]),
-                "doc_type": "episode",
-                "title": ep_title,
-                "body": ep_sum,
-                "project": safe_text(ep.get("project")) or None,
-                "source": str(ep.get("primary_source") or "episode"),
-                "evidence_ids": ep_ev_ids[:16],
-                "updated_at": int(ep.get("t_end") or ep.get("updated_at") or 0),
-            }
-        )
-
-    for kc in knowledge_cards:
-        fts_docs.append(
-            {
-                "id": kc["id"] or f"kc_{len(fts_docs)}",
-                "doc_type": "knowledge_card",
-                "title": kc["title"],
-                "body": kc["summary"],
-                "project": kc.get("topic"),
-                "source": "knowledge",
-                "evidence_ids": list(kc.get("evidence_ids") or []),
-                "updated_at": kc.get("updated_at") or 0,
-            }
-        )
+    for person_path, md_text in people_files_to_write:
+        _assert_not_symlink(person_path)
+        atomic_write_text(person_path, md_text)
+        exported_files.append(person_path)
 
     # 3. Always render MEMORY.md freshly from strictly verified safe_* objects (never copy raw disk MEMORY.md)
     md_lines = ["# Raw Memory · Personal Memory Index (Mobile Redacted Snapshot)", ""]
@@ -806,8 +1352,6 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
 
     # 5. Write read-only mobile_fts.sqlite
     fts_path = out / "mobile_fts.sqlite"
-    with store._tx(False) as conn:
-        index = snapshot_index(conn, {d["id"]: d for d in fts_docs if d.get("id")}.values())
     _build_mobile_fts_sqlite(fts_path, fts_docs, index)
     exported_files.append(fts_path)
 
@@ -840,4 +1384,5 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         "files_exported": len(manifest_entries),
         "stats": memory_v2["stats"],
         "quote_fidelity": quote_fidelity_stats,
+        "_snapshot_guard": snapshot_guard,
     }

@@ -885,8 +885,8 @@ _WH_ASCII_WORD_RE = re.compile(r"[A-Za-z]")
 _WH_DEBUG_KV_RE = re.compile(
     r"\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|"
     r"silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|"
-    r"icloud_downloads_requested|icloud_audio_evicted|icloud_wait_state|icloud_unverified|"
-    r"audio_unverified)\s*=\s*[A-Za-z0-9_]+",
+    r"icloud_historical_pending|icloud_downloads_requested|icloud_audio_evicted|"
+    r"icloud_wait_state|icloud_unverified|audio_unverified)\s*=\s*[A-Za-z0-9_]+",
     re.IGNORECASE,
 )
 _WH_ICLOUD_KEY_PATTERNS = (

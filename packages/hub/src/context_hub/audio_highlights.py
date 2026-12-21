@@ -3,11 +3,121 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 MAX_INTERVENING_UNSLOTTED_SPANS = 3
 MAX_INTERVENING_GAP_ALNUM = 48
 MAX_INTERVENING_GAP_SECONDS = 12.0
+
+_BENIGN_PUNCT_TABLE = str.maketrans(
+    {
+        "，": ",",
+        "？": "?",
+        "！": "!",
+        "：": ":",
+    }
+)
+_BENIGN_PUNCT_CHARS = frozenset(",。?!:")
+_BENIGN_CJK_SPACE_AFTER = frozenset(",?!:")
+_TRAILING_ELLIPSIS_RE = re.compile(r"(?:…|\.{3,}|。{3,})+$")
+
+
+def _is_cjk(ch: str) -> bool:
+    return "\u4e00" <= ch <= "\u9fff"
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def dialogue_pair_lengths_ok(first_text: str, reply_text: str) -> bool:
+    """Allow a 2-char CJK turn (e.g. 好的/可以/收到) when paired with a >=4-alnum partner turn."""
+    a = sum(ch.isalnum() for ch in first_text)
+    b = sum(ch.isalnum() for ch in reply_text)
+    if a >= 3 and b >= 3:
+        return True
+    if a >= 4 and sum(1 for ch in reply_text if _is_cjk(ch)) >= 2:
+        return True
+    return b >= 4 and sum(1 for ch in first_text if _is_cjk(ch)) >= 2
+
+
+def _benign_normalize_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Normalize whitespace runs and full/half-width `, . ? ! :`, tracking original spans.
+
+    Preserves case, numeric signs (`-`), decimal dots (`\\d\\.\\d` never conflated with `。`),
+    and punctuation identity (`?` vs `!`).
+    """
+    chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            start = i
+            while i < n and text[i].isspace():
+                i += 1
+            chars.append(" ")
+            spans.append((start, i))
+        else:
+            if ch == ".":
+                is_decimal = (
+                    0 < i < n - 1
+                    and _is_ascii_digit(text[i - 1])
+                    and _is_ascii_digit(text[i + 1])
+                )
+                chars.append("." if is_decimal else "。")
+            else:
+                chars.append(ch.translate(_BENIGN_PUNCT_TABLE))
+            spans.append((i, i + 1))
+            i += 1
+    out_chars: list[str] = []
+    out_spans: list[tuple[int, int]] = []
+    m = len(chars)
+    for idx, ch in enumerate(chars):
+        if ch == " ":
+            prev_ch = chars[idx - 1] if idx > 0 else ""
+            next_ch = chars[idx + 1] if idx + 1 < m else ""
+            prev2_ch = chars[idx - 2] if idx > 1 else ""
+            if (
+                (prev_ch in _BENIGN_PUNCT_CHARS and _is_cjk(next_ch))
+                or (_is_cjk(prev_ch) and next_ch in _BENIGN_PUNCT_CHARS)
+                or (prev_ch in _BENIGN_CJK_SPACE_AFTER and _is_cjk(prev2_ch))
+            ):
+                continue
+        out_chars.append(ch)
+        out_spans.append(spans[idx])
+    while out_chars and out_chars[0] == " ":
+        out_chars.pop(0)
+        out_spans.pop(0)
+    while out_chars and out_chars[-1] == " ":
+        out_chars.pop()
+        out_spans.pop()
+    return "".join(out_chars), out_spans
+
+
+def find_benign_substring(quote: str, target: str) -> str | None:
+    """Return the exact literal substring of `target` matching `quote` under benign normalization."""
+    if not quote or not target:
+        return None
+    clean_q = quote.strip()
+    clean_q = _TRAILING_ELLIPSIS_RE.sub("", clean_q).strip().strip("“”\"'「」『』").strip()
+    clean_q = _TRAILING_ELLIPSIS_RE.sub("", clean_q).strip()
+    if not clean_q:
+        return None
+    if clean_q in target:
+        return clean_q
+    norm_q, _ = _benign_normalize_with_spans(clean_q)
+    if not norm_q:
+        return None
+    norm_target, spans = _benign_normalize_with_spans(target)
+    pos = norm_target.find(norm_q)
+    if pos < 0:
+        return None
+    orig_start = spans[pos][0]
+    orig_end = spans[pos + len(norm_q) - 1][1]
+    return target[orig_start:orig_end]
 
 
 def _seconds(value: Any) -> bool:
@@ -212,8 +322,7 @@ def _late_exchange_excerpt(spans: Any, body: str, limit: int) -> str | None:
             and pair_gap_ok(spans, last_idx, idx, body, last_end, start)
         ):
             is_usable = (
-                sum(ch.isalnum() for ch in last_text.strip()) >= 3
-                and sum(ch.isalnum() for ch in text.strip()) >= 3
+                dialogue_pair_lengths_ok(last_text.strip(), text.strip())
                 and body.count(last_text.strip()) == 1
                 and body.count(text.strip()) == 1
             )
@@ -293,10 +402,14 @@ def matches_reviewed_turn(event: dict[str, Any], quote: str) -> bool:
     context = event["context"]
     reviewed = reviewed_words(context, event["body_text"])
     if reviewed is not None:
-        return bool(quote) and any(quote in words for words in reviewed)
+        return bool(quote) and any(
+            find_benign_substring(quote, words) is not None for words in reviewed
+        )
     if context.get("speaker_assessment") != "personal_note":
         return True
     if context.get("transcript_status") == "human_verified" and context.get("verified_at_ms"):
         return True
     turns = marked_turns(context, event.get("spans"), event["body_text"])
-    return bool(quote) and any(quote in hit["text"] for hit in turns)
+    return bool(quote) and any(
+        find_benign_substring(quote, hit["text"]) is not None for hit in turns
+    )

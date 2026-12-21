@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -39,7 +40,7 @@ def _rig(tmp_path):
     paths = AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[root])
     store = HubStore(tmp_path / "store")
     return (
-        root / "2026-12-11",
+        root / datetime.date.today().isoformat(),
         AudioCollector(paths, asr_mode="existing_only"),
         DirectHubSink(store),
         HubCheckpointStore(store),
@@ -587,6 +588,133 @@ def test_icloud_evicted_done_audio_malformed_ts_empty_txt_and_non_date_folders(t
         "Audio waiting for iCloud audio (sensevoice-small): created=0, icloud_pending_download=500, icloud_audio_pending=501, icloud_audio_waiting=2",
     )
     assert lbl == "待下载" and "2" in msg and "501" not in msg and "音频" in msg
+
+
+def test_icloud_historical_evicted_stubs_stay_ok_and_skip_download_scan(tmp_path, monkeypatch):
+    """Task 3: Historical (>recent_window_days) stubs & evicted audio MUST NOT degrade audio collector."""
+    from context_collectors.audio.icloud import recording_inventory
+
+    root = tmp_path / "Recordings"
+    today = datetime.date.today()
+    day_old = root / (today - datetime.timedelta(days=20)).isoformat()
+    day_archive = root / "archive"
+
+    # 1. Historical dataless metadata + audio
+    hist_meta = _sidecar(day_old, "08-00-00_001_hist", id="hist-1", transcript="")
+    hist_audio = day_old / "08-00-00_001_hist.m4a"
+    hist_audio.write_bytes(b"hist-audio-1")
+    # 2. Historical local sidecar (no transcript) with evicted dataless audio
+    _sidecar(day_old, "08-10-00_002_hist_local", id="hist-2", transcript="", speechRatio=0.35)
+    hist_audio2 = day_old / "08-10-00_002_hist_local.m4a"
+    hist_audio2.write_bytes(b"hist-audio-2")
+    # 3. Non-date folder
+    arch_meta = _sidecar(day_archive, "01-00-00_arch", id="arch-1", transcript="")
+
+    dataless_set = {hist_meta, hist_audio, hist_audio2, arch_meta}
+    orig_stat = Path.stat
+
+    class Dataless:
+        st_flags = 0x40000060
+
+        def __init__(self, info):
+            self.info = info
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+
+    def fake_stat(path, **kwargs):
+        val = orig_stat(path, **kwargs)
+        return Dataless(val) if path in dataless_set else val
+
+    download_calls: list[list[Path]] = []
+    store = HubStore(tmp_path / "store")
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    collector = AudioCollector(
+        AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[root]),
+        asr_mode="existing_only",
+        auto_download_icloud=True,
+        icloud_auto_download_days=7,
+        download_requester=lambda paths, _: (download_calls.append(list(paths)), len(paths))[1],
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fake_stat)
+        # Verify recording_inventory recent_window_days=None vs <=0 vs >0
+        _, inv_all = recording_inventory(root, recent_window_days=None, today=today)
+        assert inv_all["recent_pending_download"] == 2
+        assert inv_all["historical_pending_download"] == 1  # archive/ is non-date
+
+        _, inv_zero = recording_inventory(root, recent_window_days=0, today=today)
+        assert inv_zero["recent_pending_download"] == 0
+        assert inv_zero["historical_pending_download"] == 3
+
+        # Collector sync with ONLY historical stubs MUST stay status="ok" and NOT call download requester
+        res = collector.sync(sink, cp)
+        assert res.status == "ok"
+        assert "Audio synced" in res.message
+        assert "icloud_historical_pending=3" in res.message
+        assert "icloud_pending_download=" not in res.message
+        assert "icloud_audio_waiting=" not in res.message
+        assert res.watermark is not None and "icloud_wait_state=" not in res.watermark
+        assert download_calls == []
+
+
+def test_icloud_terminal_checkpoint_evicted_audio_survives_sidecar_stat_drift(tmp_path, monkeypatch):
+    """Task 3: Already-checkpointed segment with evicted audio stays ok even if sidecar stat drifts."""
+    root = tmp_path / "Recordings"
+    today = datetime.date.today()
+    day_today = root / today.isoformat()
+
+    sidecar = _sidecar(day_today, "10-00-00_001_done", id="done-drift-1", transcript="", speechRatio=0.4)
+    audio = day_today / "10-00-00_001_done.m4a"
+    audio.write_bytes(b"already-ingested")
+
+    store = HubStore(tmp_path / "store")
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    # Seed terminal checkpoint with a DIFFERENT inode/size/mtime (simulating iCloud sidecar resync drift)
+    cp.put(
+        "audio",
+        f"icloud:{root}/{day_today.name}/{sidecar.name}",
+        inode=999999999,
+        file_size=12,
+        mtime_ns=12345,
+        cursor={"recording_id": "done-drift-1", "has_transcript": True, "assets": {".m4a": [1, 1, 1]}},
+    )
+
+    orig_stat = Path.stat
+
+    class Dataless:
+        st_flags = 0x40000060
+
+        def __init__(self, info):
+            self.info = info
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+
+    def fake_stat(path, **kwargs):
+        val = orig_stat(path, **kwargs)
+        return Dataless(val) if path == audio else val
+
+    dl_calls: list[list[Path]] = []
+    collector = AudioCollector(
+        AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[root]),
+        asr_mode="existing_only",
+        auto_download_icloud=True,
+        icloud_auto_download_days=7,
+        download_requester=lambda paths, _: (dl_calls.append(list(paths)), len(paths))[1],
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fake_stat)
+        res = collector.sync(sink, cp)
+        assert res.status == "ok"
+        assert "icloud_audio_waiting=" not in res.message
+        assert "icloud_pending_download=" not in res.message
+        assert dl_calls == []
+
 
 
 
