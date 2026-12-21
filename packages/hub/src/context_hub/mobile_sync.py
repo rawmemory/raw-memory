@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -160,6 +161,18 @@ def export_mobile_snapshot_with_retry(
     return None
 
 
+def _manifest_stat_for_freshness(path: Path) -> os.stat_result | None:
+    """Return regular non-symlink stat (tolerating macOS SF_DATALESS) for the 5-min freshness check."""
+    assert_no_symlink(path)
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if path.name.endswith(".icloud") or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    return info
+
+
 def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str, Any] | None:
     """Service tasks every collector tick. Refresh snapshots on writes or at least every 5 min."""
     lock = DreamRunLock(store.data_dir, run_key="mobile", max_stale_seconds=900)
@@ -221,7 +234,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             if response.get("skipped"):
                 return {**report, "skipped": response["skipped"]}
             force_export |= bool(response.get("withdrawn") or response.get("completed"))
-        manifest = local_file_stat(out / "snapshot_manifest.json")
+        manifest = _manifest_stat_for_freshness(out / "snapshot_manifest.json")
         if force_export or not manifest or now_ms() - int(manifest.st_mtime * 1000) >= 300_000:
             snapshot = export_mobile_snapshot_with_retry(
                 store,

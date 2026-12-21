@@ -1731,6 +1731,95 @@ def test_mobile_export_409_on_same_ms_profile_edit_and_revert_dream_diff(
         store2.close()
 
 
+def test_mobile_sync_dataless_manifest_does_not_thrash_and_prewarm_kicks_parallel(
+    tmp_path: Path, monkeypatch
+):
+    """Fresh SF_DATALESS snapshot_manifest.json must satisfy the 5-min freshness timer without
+    re-exporting every 60s, and prewarm_owned_cloud_files must kick brctl download for all changed
+    owned dataless files up front before waiting."""
+    import subprocess
+
+    from context_hub import cloud_files, mobile_publish, mobile_sync
+    from context_hub.mobile_sync import configure_mobile_sync, sync_if_enabled
+
+    fake_icloud = tmp_path / "Mobile Documents"
+    out = fake_icloud / "iCloud~test~app" / "Documents" / "RawMemory"
+    out.mkdir(parents=True)
+    store = HubStore(tmp_path / "hub")
+    try:
+        _seed_store(store)
+        configure_mobile_sync(store, out)
+        first = sync_if_enabled(store, force_export=True)
+        assert first and first["ok"] is True
+
+        manifest_path = out / "snapshot_manifest.json"
+        mv2_path = out / "memory_v2.json"
+        fts_path = out / "mobile_fts.sqlite"
+        assert manifest_path.is_file() and mv2_path.is_file() and fts_path.is_file()
+
+        # Simulate macOS Optimize Mac Storage evicting all 3 files to SF_DATALESS right after export
+        dataless = {manifest_path, mv2_path, fts_path}
+        real_is_ph = cloud_files.is_placeholder
+        real_lfs = cloud_files.local_file_stat
+        monkeypatch.setattr(mobile_publish, "_icloud_drive_root", lambda: fake_icloud.resolve())
+        monkeypatch.setattr(
+            mobile_publish,
+            "is_placeholder",
+            lambda p, info=None: p in dataless or real_is_ph(p, info),
+        )
+        monkeypatch.setattr(
+            mobile_publish,
+            "local_file_stat",
+            lambda p: None if p in dataless else real_lfs(p),
+        )
+
+        # 1. Fresh (< 5 min) SF_DATALESS manifest must NOT trigger a redundant export!
+        export_calls: list[int] = []
+        real_export = mobile_sync.export_mobile_snapshot_with_retry
+        monkeypatch.setattr(
+            mobile_sync,
+            "export_mobile_snapshot_with_retry",
+            lambda *a, **kw: export_calls.append(1) or real_export(*a, **kw),
+        )
+        tick = sync_if_enabled(store, force_export=False)
+        assert tick == {"ok": True}
+        assert export_calls == []
+
+        # 2. When a new memory is added and force_export=True runs, prewarm issues brctl download
+        # for ALL 3 changed files up front before polling (parallel kick), then completes publish!
+        store.ingest_event(
+            RawEventIn(
+                source="notes.manual",
+                kind="note",
+                t_start=now_ms(),
+                t_end=now_ms(),
+                actor="self",
+                content={"title": "Parallel Prewarm Note", "text": "Triggers FTS and memory_v2 change."},
+                context={},
+                provenance=Provenance(connector="manual", source_id="prewarm-note-1"),
+                privacy=Privacy(tier="shareable"),
+            )
+        )
+        monkeypatch.setattr(mobile_publish, "_resolve_brctl", lambda: "/usr/bin/brctl")
+        kick_order: list[str] = []
+
+        def _fake_brctl(argv, **_kwargs):
+            target_p = Path(argv[-1])
+            kick_order.append(target_p.name)
+            # Only materialize once ALL 3 brctl download calls have been issued up front!
+            if len(kick_order) >= 3:
+                dataless.clear()
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(mobile_publish.subprocess, "run", _fake_brctl)
+        forced = sync_if_enabled(store, force_export=True)
+        assert forced and forced["ok"] is True
+        assert sorted(kick_order) == ["memory_v2.json", "mobile_fts.sqlite", "snapshot_manifest.json"]
+    finally:
+        store.close()
+
+
+
 
 
 

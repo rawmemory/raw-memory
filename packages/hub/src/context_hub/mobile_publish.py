@@ -89,38 +89,48 @@ def _resolve_brctl() -> str | None:
     return shutil.which("brctl")
 
 
-def _materialize_owned_cloud_file(
-    path: Path,
-    *,
-    timeout_seconds: float = 5.0,
-    deadline: float | None = None,
-) -> os.stat_result | None:
-    """Boundedly hydrate an owned SF_DATALESS file in macOS iCloud Drive under a shared deadline."""
+def _kick_brctl_download(brctl: str, path: Path, timeout_seconds: float) -> bool:
+    """Issue a single bounded `brctl download` call for a validated iCloud Drive target."""
     assert_no_symlink(path)
-    if not _is_icloud_drive_path(path):
-        return None
-    brctl = _resolve_brctl()
-    if not brctl:
-        return None
     resolved_target = path.parent.resolve() / path.name
-    effective_deadline = (
-        float(deadline) if deadline is not None else (time.monotonic() + max(0.5, float(timeout_seconds)))
-    )
-    remaining = effective_deadline - time.monotonic()
-    if remaining <= 0:
-        return local_file_stat(path)
     try:
         proc = subprocess.run(
             [brctl, "download", "--", str(resolved_target)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=max(0.5, remaining),
+            timeout=max(0.5, timeout_seconds),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _materialize_owned_cloud_file(
+    path: Path,
+    *,
+    timeout_seconds: float = 5.0,
+    deadline: float | None = None,
+    already_requested: bool = False,
+) -> os.stat_result | None:
+    """Boundedly hydrate an owned SF_DATALESS file in macOS iCloud Drive under a shared deadline."""
+    assert_no_symlink(path)
+    if not _is_icloud_drive_path(path):
         return None
-    if proc.returncode != 0:
+    existing = local_file_stat(path)
+    if existing is not None:
+        return existing
+    brctl = _resolve_brctl()
+    if not brctl:
+        return None
+    effective_deadline = (
+        float(deadline) if deadline is not None else (time.monotonic() + max(0.5, float(timeout_seconds)))
+    )
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        return local_file_stat(path)
+    if not already_requested and not _kick_brctl_download(brctl, path, remaining):
         assert_no_symlink(path)
         return local_file_stat(path)
     while True:
@@ -131,6 +141,9 @@ def _materialize_owned_cloud_file(
         if time.monotonic() >= effective_deadline:
             return None
         time.sleep(min(0.1, max(0.01, effective_deadline - time.monotonic())))
+
+
+_DEFAULT_MATERIALIZE_OWNED_CLOUD_FILE = _materialize_owned_cloud_file
 
 
 def _load_receipt_and_plan(
@@ -181,19 +194,16 @@ def prewarm_owned_cloud_files(
     stage: Path,
     out: Path,
     *,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = 15.0,
 ) -> int:
-    """Hydrate changed/stale owned SF_DATALESS files BEFORE acquiring HubStore's SQLite write lock."""
+    """Hydrate changed/stale owned SF_DATALESS files in parallel BEFORE acquiring HubStore's write lock."""
     if not _is_icloud_drive_path(out / _MANIFEST):
         return 0
     _, prior, current, current_bytes = _load_receipt_and_plan(data_dir, stage, out)
     if not prior:
         return 0
-    deadline = time.monotonic() + max(0.5, float(timeout_seconds))
-    warmed = 0
+    targets: list[Path] = []
     for name in sorted(set(prior) | set(current)):
-        if time.monotonic() >= deadline:
-            break
         if name not in prior or not _OUTPUT.fullmatch(name):
             continue
         dest = out / name
@@ -211,7 +221,36 @@ def prewarm_owned_cloud_files(
             continue
         if _can_skip_unchanged_dataless(dest, raw_info, name, prior, current, current_bytes):
             continue
-        if _materialize_owned_cloud_file(dest, deadline=deadline) is not None:
+        targets.append(dest)
+    if not targets:
+        return 0
+
+    deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+    use_parallel_kick = (
+        len(targets) > 1 and _materialize_owned_cloud_file is _DEFAULT_MATERIALIZE_OWNED_CLOUD_FILE
+    )
+    kicked: set[Path] = set()
+    if use_parallel_kick:
+        brctl = _resolve_brctl()
+        if brctl:
+            for dest in targets:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if _kick_brctl_download(brctl, dest, min(2.0, rem)):
+                    kicked.add(dest)
+
+    warmed = 0
+    for dest in targets:
+        if time.monotonic() >= deadline:
+            break
+        if use_parallel_kick:
+            info = _materialize_owned_cloud_file(
+                dest, deadline=deadline, already_requested=(dest in kicked)
+            )
+        else:
+            info = _materialize_owned_cloud_file(dest, deadline=deadline)
+        if info is not None:
             warmed += 1
     return warmed
 
