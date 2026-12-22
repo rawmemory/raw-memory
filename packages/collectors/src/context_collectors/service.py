@@ -424,10 +424,29 @@ def install_macos_services(
     runtime_info: dict[str, Any] | None = None
     runtime_bin_dir: Path | None = None
     ext_dist_dir: str | None = None
+    existing_iso_bin = resolved_data / "runtime" / "bin"
     if should_isolate:
-        runtime_info = install_isolated_runtime(data_dir=resolved_data)
-        runtime_bin_dir = Path(runtime_info["bin_dir"])
-        ext_dist_dir = runtime_info.get("staged_ext_dist")
+        if _find_repo_root() is None and (existing_iso_bin / "raw-memory-eval").is_file():
+            runtime_bin_dir = existing_iso_bin
+            staged_ext = resolved_data / "extensions" / "browser" / "dist"
+            ext_dist_dir = str(staged_ext) if staged_ext.is_dir() else None
+            runtime_info = {
+                "runtime_dir": str(resolved_data / "runtime"),
+                "bin_dir": str(existing_iso_bin),
+                "install_target": "existing_runtime",
+                "staged_ext_dist": ext_dist_dir,
+                "asr_requested": False,
+                "asr_installed": importlib.util.find_spec("sherpa_onnx") is not None,
+                "asr_install_error": None,
+            }
+        else:
+            runtime_info = install_isolated_runtime(data_dir=resolved_data)
+            runtime_bin_dir = Path(runtime_info["bin_dir"])
+            ext_dist_dir = runtime_info.get("staged_ext_dist")
+    elif (existing_iso_bin / "raw-memory-eval").is_file() and Path(sys.prefix).resolve() == (resolved_data / "runtime").resolve():
+        runtime_bin_dir = existing_iso_bin
+        staged_ext = resolved_data / "extensions" / "browser" / "dist"
+        ext_dist_dir = str(staged_ext) if staged_ext.is_dir() else None
 
     wb_argv = _resolve_script_argv(
         "raw-memory-eval",
@@ -491,6 +510,10 @@ def install_macos_services(
 
     for label, stem, plist_obj in specs:
         plist_path = resolved_agents / f"{label}.plist"
+        if app_owned_live:
+            # Keep plist refreshed for manual/headless fallback, but prevent launchd from
+            # auto-starting a conflicting process on next login while Raw Memory.app owns :8765.
+            plist_obj = {**plist_obj, "RunAtLoad": False}
         with plist_path.open("wb") as fh:
             plistlib.dump(plist_obj, fh, fmt=plistlib.FMT_XML)
         entry: dict[str, Any] = {
@@ -507,8 +530,9 @@ def install_macos_services(
             _run_launchctl(["bootout", f"{domain}/{label}"])
             if app_owned_live:
                 # Raw Memory.app currently owns Workbench & Collectors as direct children for macOS TCC attribution.
-                # Keep plist updated for headless fallback, but do not bootstrap a conflicting LaunchAgent.
+                # Keep plist non-auto-loading for headless fallback, and do not bootstrap a conflicting LaunchAgent.
                 entry["managed_by"] = "RawMemoryApp"
+                entry["conflict_avoided"] = True
                 installed.append(entry)
                 continue
             # `launchctl bootout` tears down running jobs asynchronously; wait briefly before bootstrap

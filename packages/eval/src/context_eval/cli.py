@@ -80,6 +80,44 @@ def _parse_baselines(raw: str | None) -> list[BaselineName]:
     return chosen
 
 
+def _format_workbench_startup_banner(
+    host: str,
+    port: int,
+    data_dir: Path,
+    *,
+    system: str | None = None,
+    is_tty: bool | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Format friendly Workbench startup output (and macOS background-service tip on interactive TTY)."""
+    import os
+    import platform
+
+    lines = [f"Raw Memory Workbench running at http://{host}:{port} (data={data_dir})"]
+    eff_sys = system if system is not None else platform.system()
+    eff_tty = is_tty if is_tty is not None else bool(getattr(sys.stdout, "isatty", lambda: False)())
+    eff_env = env if env is not None else dict(os.environ)
+    host_mode = str(eff_env.get("RAW_MEMORY_HOST_MODE") or "").strip().lower()
+    xpc_name = str(eff_env.get("XPC_SERVICE_NAME") or "").strip()
+    is_launchd_service = xpc_name.startswith("app.rawmemory.")
+    if eff_sys == "Darwin" and eff_tty and host_mode != "app-owned" and not is_launchd_service:
+        lines.append(
+            "Tip: No need to keep a terminal open every day — open Raw Memory.app (Apple Silicon) "
+            f"or run `raw-collectors service install --port {port}` to run persistently in the background on login."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _run_workbench_command(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    app = create_workbench_app(args.data_dir, results_dir=args.results_dir)
+    sys.stdout.write(_format_workbench_startup_banner(args.host, args.port, args.data_dir))
+    sys.stdout.flush()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ensure_valid_tempdir()
     parser = argparse.ArgumentParser(
@@ -743,15 +781,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     if args.command == "workbench":
-        import uvicorn
-
-        app = create_workbench_app(args.data_dir, results_dir=args.results_dir)
-        sys.stdout.write(
-            f"Raw Memory Debug Workbench running at http://{args.host}:{args.port} (data={args.data_dir})\n"
-        )
-        sys.stdout.flush()
-        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
-        return 0
+        return _run_workbench_command(args)
 
     if args.command == "debug-summary":
         summary = summarize_adjudications(args.data_dir)

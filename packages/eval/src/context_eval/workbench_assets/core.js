@@ -67,12 +67,58 @@ async function refreshNativeHostStatus() {
     if (typeof PERM_PRIMER_STATE !== "undefined" && PERM_PRIMER_STATE.open) {
       _syncPermissionPrimerWithFreshStatus(res.permissions || {});
     }
-    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && res.permissions) {
-      ONBOARDING_STATE.nativePerms = res.permissions;
-      if (typeof renderOnboardingOverlay === "function") renderOnboardingOverlay();
+    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE) {
+      ONBOARDING_STATE.nativeHost = Boolean(res.nativeHost);
+      if (typeof res.launchAtLogin === "boolean") {
+        ONBOARDING_STATE.nativeLaunchAtLogin = res.launchAtLogin;
+      }
+      if (typeof res.launchAtLoginStatus === "string") {
+        ONBOARDING_STATE.nativeLaunchAtLoginStatus = res.launchAtLoginStatus;
+      }
+      if (ONBOARDING_STATE.open) {
+        if (res.permissions) ONBOARDING_STATE.nativePerms = res.permissions;
+        if (typeof renderOnboardingOverlay === "function") renderOnboardingOverlay();
+      }
+    }
+    if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+    if (STATE.settingsModalOpen && typeof renderSettingsModal === "function") renderSettingsModal();
+  }
+  return res;
+}
+
+async function setNativeLaunchAtLogin(enabled) {
+  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable" };
+  const res = await callNativeAction("setLaunchAtLogin", { enabled: Boolean(enabled) }, 5000);
+  if (res && res.ok) {
+    const nextEnabled = Boolean(res.launchAtLogin);
+    const nextStatus = String(res.launchAtLoginStatus || (nextEnabled ? "enabled" : "notRegistered"));
+    STATE.nativeStatus = {
+      ...(STATE.nativeStatus || { ok: true, nativeHost: true }),
+      nativeHost: true,
+      launchAtLogin: nextEnabled,
+      launchAtLoginStatus: nextStatus,
+    };
+    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE) {
+      ONBOARDING_STATE.nativeHost = true;
+      ONBOARDING_STATE.nativeLaunchAtLogin = nextEnabled;
+      ONBOARDING_STATE.nativeLaunchAtLoginStatus = nextStatus;
+      ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote || "");
+    }
+    if (nextEnabled) {
+      try { localStorage.setItem("rm_autostart_hint_dismissed", "1"); } catch (_) {}
+    }
+    if (typeof renderSidebar === "function") renderSidebar();
+    if (STATE.settingsModalOpen && typeof renderSettingsModal === "function") renderSettingsModal();
+    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && typeof renderOnboardingOverlay === "function") {
+      renderOnboardingOverlay();
     }
   }
   return res;
+}
+
+function dismissAutostartPillNow() {
+  try { localStorage.setItem("rm_autostart_hint_dismissed", "1"); } catch (_) {}
+  renderSidebar();
 }
 
 async function openNativeSystemSettings(pane) {
@@ -2726,6 +2772,16 @@ function _bindSidebarEvents() {
       openTelemetryModal();
     } else if (act === "dismiss-telemetry-invite") {
       dismissTelemetryInviteNow();
+    } else if (act === "enable-autostart") {
+      setNativeLaunchAtLogin(true).then((res) => {
+        if (res && res.statusNote) {
+          showToast(res.statusNote);
+        } else if (res && res.launchAtLogin) {
+          showToast("已开启登录时自动启动，重启后自动后台守护");
+        }
+      });
+    } else if (act === "dismiss-autostart-pill") {
+      dismissAutostartPillNow();
     } else if (act === "open-update") {
       openUpdateModal();
     } else if (act === "dismiss-update") {
@@ -2955,6 +3011,30 @@ function renderSidebar() {
     </div>
   ` : "";
 
+  let autostartDismissed = false;
+  try { autostartDismissed = localStorage.getItem("rm_autostart_hint_dismissed") === "1"; } catch (_) {}
+  const nativeSt = STATE.nativeStatus || null;
+  const showAutostartPill = Boolean(
+    !showUpdPill
+    && !showTelInvite
+    && !autostartDismissed
+    && hasNativeActionBridge()
+    && nativeSt
+    && nativeSt.nativeHost === true
+    && nativeSt.launchAtLogin === false
+  );
+  const autostartPillHtml = showAutostartPill ? `
+    <div class="sb-update-pill" data-testid="sidebar-autostart-pill">
+      <button type="button" class="sb-update-main" data-sb-action="enable-autostart" title="开启后重启电脑自动后台守护工作台与采集服务，无需手动运行终端命令">
+        <span class="sb-update-label">开机自动启动 · 未开启</span>
+      </button>
+      <button type="button" class="sb-update-act" data-sb-action="enable-autostart">开启</button>
+      <button type="button" class="sb-update-dismiss" data-sb-action="dismiss-autostart-pill" title="暂不提示" aria-label="暂不提示">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+  ` : "";
+
   footEl.innerHTML = `
     <select id="projectSel" class="hidden" aria-hidden="true" tabindex="-1">
       <option value="" ${STATE.project === "" ? "selected" : ""}>全部项目</option>
@@ -2962,6 +3042,7 @@ function renderSidebar() {
     </select>
     ${updPillHtml}
     ${telInviteHtml}
+    ${autostartPillHtml}
     <div class="sb-foot-row">
       <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}"><span class="sb-engine-dot" aria-hidden="true"></span><span>${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</span></button>
       <div class="sb-foot-btns">
@@ -3384,6 +3465,15 @@ function _bindSettingsModalEvents() {
     } else if (act === "open-onboarding") {
       closeSettingsModal();
       if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
+    } else if (act === "toggle-launch-at-login") {
+      const nextEnabled = btn.dataset.enabled === "1";
+      setNativeLaunchAtLogin(nextEnabled).then((res) => {
+        if (res && res.statusNote) {
+          showToast(res.statusNote);
+        } else if (res && res.ok) {
+          showToast(res.launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动");
+        }
+      });
     } else if (act === "open-telemetry") {
       closeSettingsModal();
       openTelemetryModal();
@@ -3410,6 +3500,7 @@ function openSettingsModal() {
   renderSettingsModal();
   modal.classList.remove("hidden");
   renderSidebar();
+  if (hasNativeActionBridge()) refreshNativeHostStatus();
 }
 
 function closeSettingsModal() {
@@ -3459,6 +3550,24 @@ function renderSettingsModal() {
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-onboarding">打开引导</button>
       </div>
+      ${hasNativeActionBridge() ? (() => {
+        const ns = STATE.nativeStatus || {};
+        const loginOn = Boolean(ns.launchAtLogin);
+        const loginSt = String(ns.launchAtLoginStatus || "");
+        const loginSub = loginOn
+          ? "已开启 · 电脑重启后自动在后台守护工作台与采集服务"
+          : (loginSt === "requiresApproval"
+            ? "待系统允许 · 请在「系统设置 → 通用 → 登录项」中允许 Raw Memory"
+            : "未开启 · 开启后重启电脑自动恢复后台运行，无需手动开终端");
+        return `
+      <div class="settings-row" data-testid="settings-autostart-row">
+        <div>
+          <div class="settings-row-t">开机自动启动</div>
+          <div class="settings-row-s">${esc(loginSub)}</div>
+        </div>
+        <button type="button" class="md-btn ${loginOn ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-settings-action="toggle-launch-at-login" data-enabled="${loginOn ? "0" : "1"}">${loginOn ? "✓ 已开启" : "开启开机自启"}</button>
+      </div>`;
+      })() : ""}
       <div class="settings-row">
         <div>
           <div class="settings-row-t">用户体验改进计划</div>

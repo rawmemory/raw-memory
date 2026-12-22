@@ -843,6 +843,20 @@ final class EngineManager {
         _ = await runLaunchctl(["bootout", "\(launchctlDomain())/\(label)"])
     }
 
+    /// Prevent port :8765 / collector double-start races on macOS login when Raw Memory.app
+    /// manages login auto-start via SMAppService.mainApp (keeps nightly AutoDream plist intact).
+    func disableConflictingBackgroundLaunchAgents() async {
+        let agentsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        for label in [Self.workbenchAgentLabel, Self.collectorsAgentLabel] {
+            await bootoutLaunchAgent(label)
+            let plistURL = agentsDir.appendingPathComponent("\(label).plist")
+            if FileManager.default.fileExists(atPath: plistURL.path) {
+                try? FileManager.default.removeItem(at: plistURL)
+            }
+        }
+    }
+
     private func waitUntilPortReleased(maxAttempts: Int) async -> Bool {
         for _ in 0..<maxAttempts {
             if !(await checkHealth()) {

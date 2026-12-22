@@ -968,6 +968,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    func launchAtLoginStatusString() -> String {
+        switch SMAppService.mainApp.status {
+        case .enabled: return "enabled"
+        case .requiresApproval: return "requiresApproval"
+        case .notRegistered: return "notRegistered"
+        case .notFound: return "notFound"
+        @unknown default: return "unknown"
+        }
+    }
+
     func toggleLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -975,8 +985,25 @@ final class AppState: ObservableObject {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-            statusNote = launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动"
+            let status = SMAppService.mainApp.status
+            launchAtLogin = status == .enabled
+            if enabled {
+                if status == .enabled {
+                    statusNote = "已开启登录时自动启动"
+                    Task { [weak self] in
+                        await self?.engine.disableConflictingBackgroundLaunchAgents()
+                    }
+                } else if status == .requiresApproval {
+                    statusNote = "请在「系统设置 → 通用 → 登录项」中允许 Raw Memory"
+                    Task { [weak self] in
+                        await self?.engine.disableConflictingBackgroundLaunchAgents()
+                    }
+                } else {
+                    statusNote = "开机自启需将 Raw Memory.app 放入 /Applications"
+                }
+            } else {
+                statusNote = launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动"
+            }
         } catch {
             launchAtLogin = SMAppService.mainApp.status == .enabled
             statusNote = "开机自启需将 Raw Memory.app 放入 /Applications"
@@ -1049,6 +1076,9 @@ final class AppState: ObservableObject {
             "engineHostMode": engineHostMode,
             "isAppOwned": isAppOwnedEngine,
             "privacyPaused": isPrivacyPaused,
+            "launchAtLogin": launchAtLogin,
+            "launchAtLoginStatus": launchAtLoginStatusString(),
+            "canManageLaunchAtLogin": true,
             "vaultApprovalWatcher": [
                 "active": isVaultApprovalWatcherActive,
                 "watching": vaultApprovals.isWatching,
@@ -1059,6 +1089,7 @@ final class AppState: ObservableObject {
     }
 
     func nativeStatusPayloadFresh() async -> [String: Any] {
+        refreshLoginState()
         _ = await refreshPermissionsAsync()
         return nativeStatusPayload()
     }
