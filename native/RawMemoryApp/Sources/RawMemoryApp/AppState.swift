@@ -404,9 +404,9 @@ final class AppState: ObservableObject {
     func refreshLoginState() {
         let wasEnabled = launchAtLogin
         launchAtLogin = SMAppService.mainApp.status == .enabled
-        // If user just approved Login Items in System Settings (or booted with it enabled while app-owned),
-        // clear conflicting LaunchAgents so macOS login never races Raw Memory.app on :8765.
-        if launchAtLogin && (!wasEnabled || isAppOwnedEngine) {
+        // Only clean up conflicting LaunchAgents on a fresh transition to .enabled or when a conflicting
+        // plist actually exists on disk (avoids spawning launchctl on steady-state menu/settings refreshes).
+        if launchAtLogin && isAppOwnedEngine && (!wasEnabled || engine.hasConflictingBackgroundLaunchAgentPlists()) {
             Task { [weak self] in
                 guard let self, self.isAppOwnedEngine else { return }
                 await self.engine.disableConflictingBackgroundLaunchAgents()

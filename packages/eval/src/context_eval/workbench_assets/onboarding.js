@@ -158,13 +158,13 @@ async function _persistOnboardingState(patch) {
 
 async function _refreshOnboardingNativePerms() {
   if (typeof hasNativeActionBridge !== "function" || !hasNativeActionBridge()) return;
+  const prevLogin = ONBOARDING_STATE.nativeLaunchAtLogin;
+  const prevStatus = ONBOARDING_STATE.nativeLaunchAtLoginStatus;
   try {
     const res = typeof refreshNativeHostStatus === "function"
       ? await refreshNativeHostStatus()
       : await callNativeAction("getStatus", {}, 3000);
     if (res && res.ok) {
-      const prevLogin = ONBOARDING_STATE.nativeLaunchAtLogin;
-      const prevStatus = ONBOARDING_STATE.nativeLaunchAtLoginStatus;
       ONBOARDING_STATE.nativeHost = Boolean(res.nativeHost);
       if (typeof res.launchAtLogin === "boolean") {
         ONBOARDING_STATE.nativeLaunchAtLogin = res.launchAtLogin;

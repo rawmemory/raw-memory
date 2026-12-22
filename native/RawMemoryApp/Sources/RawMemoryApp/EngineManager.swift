@@ -843,6 +843,22 @@ final class EngineManager {
         _ = await runLaunchctl(["bootout", "\(launchctlDomain())/\(label)"])
     }
 
+    /// Fast check for leftover conflicting Workbench/Collectors LaunchAgent plists so steady-state
+    /// refreshes do not spawn `launchctl` subprocesses when no conflict exists.
+    func hasConflictingBackgroundLaunchAgentPlists() -> Bool {
+        let agentsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        for label in [Self.workbenchAgentLabel, Self.collectorsAgentLabel] {
+            let plistURL = agentsDir.appendingPathComponent("\(label).plist")
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: plistURL.path),
+               (attrs[.type] as? FileAttributeType) == .typeRegular
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Prevent port :8765 / collector double-start races on macOS login when Raw Memory.app
     /// manages login auto-start via SMAppService.mainApp (keeps nightly AutoDream plist intact).
     func disableConflictingBackgroundLaunchAgents() async {

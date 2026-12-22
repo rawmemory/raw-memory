@@ -549,8 +549,8 @@ function buildCtx(withNativeBridge) {
     throw new Error("settings row must reflect enabled state");
   }
 
-  // External disable (e.g. macOS Menu Bar / System Settings) -> _refreshOnboardingNativePerms must sync true -> false
-  mockLoginState = { launchAtLogin: false, launchAtLoginStatus: "requiresApproval" };
+  // External disable to notRegistered (e.g. unchecking in macOS Menu Bar) -> must clear stale enabled note too
+  mockLoginState = { launchAtLogin: false, launchAtLoginStatus: "notRegistered" };
   await macCtx._refreshOnboardingNativePerms();
   if (macCtx.STATE.nativeStatus.launchAtLogin !== false) {
     throw new Error("STATE.nativeStatus must update when externally disabled");
@@ -558,6 +558,13 @@ function buildCtx(withNativeBridge) {
   if (!byId.onboardingOverlay.innerHTML.includes("一键开启开机自启")) {
     throw new Error("onboarding Step 4 must revert to enable CTA when externally disabled (no stale || true)");
   }
+  if (byId.onboardingOverlay.innerHTML.includes("已开启登录时自动启动")) {
+    throw new Error("stale enabled note must be cleared when externally disabled to notRegistered");
+  }
+
+  // External transition to requiresApproval -> shows Login Items guidance
+  mockLoginState = { launchAtLogin: false, launchAtLoginStatus: "requiresApproval" };
+  await macCtx._refreshOnboardingNativePerms();
   if (!byId.onboardingOverlay.innerHTML.includes("登录项")) {
     throw new Error("requiresApproval guidance must render in onboarding Step 4");
   }

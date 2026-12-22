@@ -68,12 +68,20 @@ async function refreshNativeHostStatus() {
       _syncPermissionPrimerWithFreshStatus(res.permissions || {});
     }
     if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE) {
+      const prevLogin = ONBOARDING_STATE.nativeLaunchAtLogin;
+      const prevStatus = ONBOARDING_STATE.nativeLaunchAtLoginStatus;
       ONBOARDING_STATE.nativeHost = Boolean(res.nativeHost);
       if (typeof res.launchAtLogin === "boolean") {
         ONBOARDING_STATE.nativeLaunchAtLogin = res.launchAtLogin;
       }
       if (typeof res.launchAtLoginStatus === "string") {
         ONBOARDING_STATE.nativeLaunchAtLoginStatus = res.launchAtLoginStatus;
+      }
+      if (
+        (typeof prevLogin === "boolean" && prevLogin !== ONBOARDING_STATE.nativeLaunchAtLogin)
+        || (prevStatus && prevStatus !== ONBOARDING_STATE.nativeLaunchAtLoginStatus)
+      ) {
+        ONBOARDING_STATE.nativeLaunchAtLoginNote = "";
       }
       if (ONBOARDING_STATE.open) {
         if (res.permissions) ONBOARDING_STATE.nativePerms = res.permissions;
