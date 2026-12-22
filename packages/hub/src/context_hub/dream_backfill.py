@@ -297,6 +297,160 @@ def _dedupe_norm(text: str) -> str:
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())[:120]
 
 
+def _memory_dedupe_norm(text: str) -> str:
+    """Unicode-aware normalizer preserving programming tokens (+/#), non-Latin scripts, and boundaries."""
+    return re.sub(r"[^\w+#]+", " ", (text or "").casefold()).strip()[:160]
+
+
+def _dedupe_incoming_memories(
+    conn: sqlite3.Connection,
+    incoming: list[MemoryCurationIn],
+    *,
+    excluded_ids: set[str],
+    now_t: int,
+    allow_local_only: bool,
+    held: set[str],
+    review_bound: set[str],
+) -> tuple[list[MemoryCurationIn], int]:
+    """Filter incoming memories against active evidence-backed retained rows and intra-batch clones.
+
+    - Confirmed, non-bound entries are checked first so tentative/dismissed entries never shadow them.
+    - Retained `local_only` rows never suppress incoming `shareable`/`redacted` memories.
+    - Same-project title matches deduplicate unconditionally; cross-project title matches deduplicate
+      only when evidence overlaps or normalized bodies match.
+    - Tentative / review-bound proposals are never suppressed by an active title (allowing owner review)
+      and deduplicate only intra-batch on `(project, norm_title, evidence_ids)`.
+    """
+    if not incoming:
+        return [], 0
+
+    local_ev_ids: set[str] = set()
+    if allow_local_only:
+        all_in_evs = list({eid for m in incoming for eid in m.evidence_ids})
+        for i in range(0, len(all_in_evs), 500):
+            ch = all_in_evs[i : i + 500]
+            ph = ",".join("?" for _ in ch)
+            for (rid,) in conn.execute(
+                f"SELECT id FROM raw_events WHERE id IN ({ph}) AND privacy_tier = 'local_only'",
+                ch,
+            ).fetchall():
+                local_ev_ids.add(str(rid))
+
+    if allow_local_only:
+        retained_rows = conn.execute(
+            """SELECT id, title, body, project, privacy_tier FROM memories
+               WHERE deleted = 0 AND COALESCE(needs_review, 0) = 0
+                 AND COALESCE(decayed, 0) = 0
+                 AND (expires_at IS NULL OR expires_at > ?)
+                 AND EXISTS (SELECT 1 FROM memory_evidence me WHERE me.memory_id = memories.id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM memory_evidence me
+                     LEFT JOIN raw_events r ON r.id = me.raw_id AND r.deleted = 0
+                     WHERE me.memory_id = memories.id
+                       AND (r.id IS NULL OR (r.valid_until IS NOT NULL AND r.valid_until <= ?))
+                 )""",
+            (now_t, now_t),
+        ).fetchall()
+    else:
+        retained_rows = conn.execute(
+            f"SELECT id, title, body, project, privacy_tier FROM memories WHERE {_current_memory_sql(now_t)}"
+        ).fetchall()
+
+    retained_active = [r for r in retained_rows if str(r["id"]) not in excluded_ids]
+    retained_ev_map: dict[str, set[str]] = defaultdict(set)
+    ret_ids = [str(r["id"]) for r in retained_active]
+    for i in range(0, len(ret_ids), 500):
+        ch = ret_ids[i : i + 500]
+        ph = ",".join("?" for _ in ch)
+        for mid, rid in conn.execute(
+            f"SELECT memory_id, raw_id FROM memory_evidence WHERE memory_id IN ({ph})",
+            ch,
+        ).fetchall():
+            retained_ev_map[str(mid)].add(str(rid))
+
+    # Each bucket maps norm_title -> list of (norm_project, norm_body, evidence_id_set)
+    shareable_index: dict[str, list[tuple[str, str, set[str]]]] = defaultdict(list)
+    local_index: dict[str, list[tuple[str, str, set[str]]]] = defaultdict(list)
+    for row in retained_active:
+        t_norm = _memory_dedupe_norm(str(row["title"] or ""))
+        if not t_norm:
+            continue
+        entry = (
+            str(row["project"] or "global").strip().lower(),
+            _memory_dedupe_norm(str(row["body"] or "")),
+            retained_ev_map.get(str(row["id"]), set()),
+        )
+        if str(row["privacy_tier"] or "") == "local_only":
+            local_index[t_norm].append(entry)
+        else:
+            shareable_index[t_norm].append(entry)
+
+    def _matches(
+        m_in: MemoryCurationIn,
+        buckets: tuple[dict[str, list[tuple[str, str, set[str]]]], ...],
+    ) -> bool:
+        t_norm = _memory_dedupe_norm(m_in.title)
+        if not t_norm:
+            return False
+        proj = str(m_in.project or "global").strip().lower()
+        body_norm = _memory_dedupe_norm(m_in.body)
+        evs = set(m_in.evidence_ids)
+        for bucket in buckets:
+            for ex_proj, ex_body, ex_evs in bucket.get(t_norm, ()):
+                if ex_proj == proj:
+                    return True
+                if (evs and ex_evs and not evs.isdisjoint(ex_evs)) or (body_norm and body_norm == ex_body):
+                    return True
+        return False
+
+    def _is_tentative_or_bound(m_in: MemoryCurationIn) -> bool:
+        return (
+            bool(held.intersection(m_in.evidence_ids))
+            or bool(review_bound.intersection(m_in.evidence_ids))
+            or any(t.strip().casefold() == "tentative" for t in m_in.tags)
+        )
+
+    confirmed_kept: list[tuple[int, MemoryCurationIn]] = []
+    tentative_candidates: list[tuple[int, MemoryCurationIn]] = []
+    skipped = 0
+
+    for idx, m_in in enumerate(incoming):
+        if _is_tentative_or_bound(m_in):
+            tentative_candidates.append((idx, m_in))
+            continue
+        is_local = allow_local_only and bool(local_ev_ids.intersection(m_in.evidence_ids))
+        buckets = (shareable_index, local_index) if is_local else (shareable_index,)
+        if _matches(m_in, buckets):
+            skipped += 1
+            continue
+        t_norm = _memory_dedupe_norm(m_in.title)
+        if t_norm:
+            entry = (
+                str(m_in.project or "global").strip().lower(),
+                _memory_dedupe_norm(m_in.body),
+                set(m_in.evidence_ids),
+            )
+            (local_index if is_local else shareable_index)[t_norm].append(entry)
+        confirmed_kept.append((idx, m_in))
+
+    seen_tentative: set[tuple[str, str, frozenset[str]]] = set()
+    tentative_kept: list[tuple[int, MemoryCurationIn]] = []
+    for idx, m_in in tentative_candidates:
+        key = (
+            str(m_in.project or "global").strip().lower(),
+            _memory_dedupe_norm(m_in.title),
+            frozenset(m_in.evidence_ids),
+        )
+        if key in seen_tentative:
+            skipped += 1
+            continue
+        seen_tentative.add(key)
+        tentative_kept.append((idx, m_in))
+
+    merged = [m_in for _, m_in in sorted([*confirmed_kept, *tentative_kept], key=lambda item: item[0])]
+    return merged, skipped
+
+
 def _safe_filename_slug(text: str, max_len: int = 48) -> str:
     s = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", (text or "").lower()).strip("_")
     return (s[:max_len].strip("_")) or "item"
@@ -3247,6 +3401,7 @@ def run_historical_dream_backfill(
             # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
             replaced_memories_n = 0
             replaced_profiles_n = 0
+            old_mem_ids: list[str] = []
             # A rebuild with unconfirmed suggestions cannot infer that omitted
             # inventory has become obsolete. Only insert independent findings.
             if full_replacement and not partial_synthesis:
@@ -3255,7 +3410,7 @@ def run_historical_dream_backfill(
                         # Never prune a row the model could not see (e.g. beyond
                         # the inventory limit) or one that changed while it worked.
                         old_mem_ids = [
-                            r["id"] for r in conn.execute(
+                            str(r["id"]) for r in conn.execute(
                                 """SELECT id, revision FROM memories
                                    WHERE deleted=0 AND privacy_tier!='local_only'
                                      AND COALESCE(manual_edited,0)=0 AND COALESCE(origin,'curated')!='manual'"""
@@ -3269,6 +3424,22 @@ def run_historical_dream_backfill(
                                 "SELECT id FROM memories WHERE deleted = 0 AND privacy_tier != 'local_only'"
                             ).fetchall()
                         ]
+
+            # Deduplicate incoming memories against retained active rows (excluding `old_mem_ids`
+            # slated for replacement) BEFORE deleting `old_mem_ids`, so dedup shrinking to empty
+            # can never wipe existing memories without replacements.
+            with store._tx(False) as conn:
+                final_memories_in, skipped_duplicate_memories = _dedupe_incoming_memories(
+                    conn,
+                    final_memories_in,
+                    excluded_ids=set(old_mem_ids),
+                    now_t=now_t,
+                    allow_local_only=allow_local_only,
+                    held=held,
+                    review_bound=review_bound,
+                )
+
+            if full_replacement and not partial_synthesis:
                 for mid in old_mem_ids if final_memories_in else []:
                     store.delete_memory(mid, sync_md=False)
                     replaced_memories_n += 1
@@ -3285,25 +3456,70 @@ def run_historical_dream_backfill(
                                 replaced_profiles_n += 1
 
             episode_hold = held | review_bound | notes.keys()
-            all_episode_curations: list[EpisodeCurationIn] = []
-            seen_ep_commit: set[str] = set()
+            cand_episodes: list[dict[str, Any]] = []
+            seen_cand_ep: set[str] = set()
             for c_map in shard_by_cluster.values():
                 for idx_k in sorted(c_map):
                     for ep in c_map[idx_k].get("episodes") or []:
                         eid = str(ep["episode_id"])
-                        if ep.get("preview_only") or eid in seen_ep_commit or episode_hold.intersection(ep["evidence_ids"]):
+                        if ep.get("preview_only") or eid in seen_cand_ep or episode_hold.intersection(ep["evidence_ids"]):
                             continue
-                        seen_ep_commit.add(eid)
-                        all_episode_curations.append(
-                            EpisodeCurationIn(
-                                episode_id=eid,
-                                title=str(ep["title"])[:160],
-                                summary=str(ep["summary"])[:600],
-                                overview=str(ep.get("overview") or "")[:1200],
-                                project=ep.get("project") or None,
-                                evidence_ids=list(ep["evidence_ids"]),
-                            )
-                        )
+                        seen_cand_ep.add(eid)
+                        cand_episodes.append(ep)
+
+            existing_ep_meta: dict[str, dict[str, Any]] = {}
+            cand_ep_ids = [str(ep["episode_id"]) for ep in cand_episodes]
+            if cand_ep_ids:
+                with store._tx(False) as conn:
+                    for i in range(0, len(cand_ep_ids), 500):
+                        ch = cand_ep_ids[i : i + 500]
+                        ph = ",".join("?" for _ in ch)
+                        for row in conn.execute(
+                            f"""SELECT id, status, privacy_tier, curated_by, summary, overview
+                                FROM episodes WHERE id IN ({ph})""",
+                            ch,
+                        ).fetchall():
+                            existing_ep_meta[str(row["id"])] = dict(row)
+
+            # Only preserve already-`curated` episodes (never copy stale text onto `pending_curation`
+            # rows reopened by appends or Stage-0 privacy splits). Because `reset_episode()` clears
+            # `summary`/`overview`/`curated_by`, a `status='curated'` row with non-empty `curated_by`
+            # and `summary` was curated after any withdrawal even if `boundary_reason` stayed set.
+            all_episode_curations: list[EpisodeCurationIn] = []
+            episodes_preserved_richer = 0
+            for ep in cand_episodes:
+                eid = str(ep["episode_id"])
+                cand_title = str(ep["title"])[:160]
+                cand_summary = str(ep["summary"])[:600]
+                cand_overview = str(ep.get("overview") or "")[:1200]
+                cand_project = ep.get("project") or None
+                prev = existing_ep_meta.get(eid)
+                if (
+                    prev is not None
+                    and prev.get("status") == "curated"
+                    and (allow_local_only or str(prev.get("privacy_tier") or "") != "local_only")
+                    and bool(str(prev.get("curated_by") or "").strip())
+                ):
+                    prev_summary = str(prev.get("summary") or "").strip()
+                    prev_overview = str(prev.get("overview") or "").strip()
+                    cand_richness = len(cand_summary.strip()) + len(cand_overview.strip())
+                    prev_richer = bool(prev_summary) and (
+                        (bool(prev_overview) and not cand_overview.strip())
+                        or (len(prev_summary) + len(prev_overview) > int(cand_richness * 1.25))
+                    )
+                    if prev_richer:
+                        episodes_preserved_richer += 1
+                        continue
+                all_episode_curations.append(
+                    EpisodeCurationIn(
+                        episode_id=eid,
+                        title=cand_title,
+                        summary=cand_summary,
+                        overview=cand_overview,
+                        project=cand_project,
+                        evidence_ids=list(ep["evidence_ids"]),
+                    )
+                )
 
             sys.stderr.write(
                 f"[backfill-v3] Stage 4 candidates before review: {len(all_episode_curations)} episodes, "
@@ -3464,7 +3680,9 @@ def run_historical_dream_backfill(
             "committed": {
                 "episodes": episodes_committed,
                 "episodes_unchanged": len(all_planned_eps) - episodes_committed,
+                "episodes_preserved_richer": episodes_preserved_richer,
                 "memories": active_insertions,
+                "skipped_duplicate_memories": skipped_duplicate_memories,
                 "pending_review": pending_review,
                 "decisions": decisions_committed_n,
                 "project_profiles": len(final_project_profiles),
@@ -3528,7 +3746,9 @@ def _render_backfill_report_md(
         f"- Token Usage: `{json.dumps(report['usage'])}`",
         "",
         f"- New memories held for owner review · {report['committed']['pending_review']}",
-        f"- With no verified replacement, kept {report['committed']['episodes_unchanged']} episode summaries and statuses unchanged.",
+        f"- Skipped duplicate memories already retained · {report['committed'].get('skipped_duplicate_memories', 0)}",
+        f"- Preserved richer existing curated episodes · {report['committed'].get('episodes_preserved_richer', 0)}",
+        f"- Remaining unchanged episodes (no verified replacement or held) · {max(0, report['committed']['episodes_unchanged'] - report['committed'].get('episodes_preserved_richer', 0))}",
         "",
         "## Before vs After Summary",
         "",
