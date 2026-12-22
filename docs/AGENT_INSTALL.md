@@ -73,7 +73,7 @@ curl -fsSL https://rawmemory.app/install | bash
      After=network.target
 
      [Service]
-     ExecStart=$HOME/raw-memory/.venv/bin/raw-memory-eval workbench --host 127.0.0.1 --port 8765
+     ExecStart="$HOME/raw-memory/.venv/bin/raw-memory-eval" workbench --host 127.0.0.1 --port 8765
      Restart=on-failure
      RestartSec=5
 
@@ -86,7 +86,8 @@ curl -fsSL https://rawmemory.app/install | bash
      After=raw-memory-workbench.service
 
      [Service]
-     ExecStart=$HOME/raw-memory/.venv/bin/raw-collectors watch --collector ai_chat,browser,clipcontext,audio --interval 60
+     Environment=RAW_MEMORY_WORKBENCH_URL=http://127.0.0.1:8765
+     ExecStart="$HOME/raw-memory/.venv/bin/raw-collectors" watch --collector ai_chat,browser,clipcontext,audio --interval 60
      Restart=on-failure
      RestartSec=10
 

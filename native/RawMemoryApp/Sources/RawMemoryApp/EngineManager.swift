@@ -851,7 +851,9 @@ final class EngineManager {
         for label in [Self.workbenchAgentLabel, Self.collectorsAgentLabel] {
             await bootoutLaunchAgent(label)
             let plistURL = agentsDir.appendingPathComponent("\(label).plist")
-            if FileManager.default.fileExists(atPath: plistURL.path) {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: plistURL.path),
+               (attrs[.type] as? FileAttributeType) == .typeRegular
+            {
                 try? FileManager.default.removeItem(at: plistURL)
             }
         }

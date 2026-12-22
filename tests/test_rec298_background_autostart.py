@@ -35,6 +35,7 @@ def test_workbench_startup_banner_removes_debug_and_hints_background_on_macos_tt
 
     # Suppress interactive terminal tip when owned by Raw Memory.app, launchd, non-TTY, or Linux
     for system, is_tty, env in (
+        ("Darwin", True, {"RAW_MEMORY_NATIVE_HOST": "1"}),
         ("Darwin", True, {"RAW_MEMORY_HOST_MODE": "app-owned"}),
         ("Darwin", True, {"XPC_SERVICE_NAME": "app.rawmemory.workbench"}),
         ("Darwin", False, {}),
@@ -103,7 +104,9 @@ def test_install_macos_services_avoids_8765_conflict_when_app_owned_and_reuses_e
     wb_plist_app = plistlib.loads((agents_dir / f"{service_mod.WORKBENCH_LABEL}.plist").read_bytes())
     col_plist_app = plistlib.loads((agents_dir / f"{service_mod.COLLECTORS_LABEL}.plist").read_bytes())
     assert wb_plist_app["RunAtLoad"] is False
+    assert wb_plist_app["KeepAlive"] is False
     assert col_plist_app["RunAtLoad"] is False
+    assert col_plist_app["KeepAlive"] is False
     # Never bootstrapped workbench/collectors while app-owned (only dream may bootstrap)
     bootstrapped_plists = [c[-1] for c in launchctl_calls if c and c[0] == "bootstrap"]
     assert all(service_mod.WORKBENCH_LABEL not in p and service_mod.COLLECTORS_LABEL not in p for p in bootstrapped_plists)
@@ -236,6 +239,39 @@ esac""",
     assert "Start Workbench via" not in res.stdout
     assert "LaunchAgent" in res.stdout or "后台常驻服务" in res.stdout
 
+    # --no-launch on Intel Mac must skip service install completely (zero system side effects)
+    (root / "collector_calls.log").unlink()
+    (root / "health_calls.log").unlink()
+    res_nolaunch = subprocess.run(
+        [
+            "bash",
+            str(INSTALL_SCRIPT),
+            "--tag",
+            "v1.2.3-beta.4",
+            "--no-launch",
+            "--skip-clip",
+            "--skip-skill",
+            "--bin-dir",
+            str(bin_dir),
+            "--local-dir",
+            str(assets),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=45,
+    )
+    assert res_nolaunch.returncode == 0, res_nolaunch.stderr
+    nolaunch_calls = (
+        (root / "collector_calls.log").read_text(encoding="utf-8")
+        if (root / "collector_calls.log").exists()
+        else ""
+    )
+    assert "service install" not in nolaunch_calls
+    assert not (root / "health_calls.log").exists()
+    assert "raw-collectors service install --port 8765" in res_nolaunch.stdout
+    assert "后台常驻服务已自动启动" not in res_nolaunch.stdout
+
 
 def test_agent_install_doc_uses_persistent_background_services_not_foreground_workbench() -> None:
     text = AGENT_INSTALL_DOC.read_text(encoding="utf-8")
@@ -260,10 +296,15 @@ def test_swift_native_launch_at_login_bridge_and_conflict_guard() -> None:
     assert "func disableConflictingBackgroundLaunchAgents()" in engine_mgr
     # Must only remove conflicting workbench & collectors plists, never dream
     idx = engine_mgr.index("func disableConflictingBackgroundLaunchAgents()")
-    block = engine_mgr[idx : idx + 600]
+    block = engine_mgr[idx : idx + 700]
     assert "workbenchAgentLabel" in block and "collectorsAgentLabel" in block
+    assert ".typeRegular" in block
     assert "dream" not in block.lower()
     assert 'case "setLaunchAtLogin":' in webview
+    # RequiresApproval must not delete fallback plists prematurely
+    req_idx = app_state.index("else if status == .requiresApproval")
+    req_block = app_state[req_idx : req_idx + 280]
+    assert "disableConflictingBackgroundLaunchAgents" not in req_block
 
 
 def test_onboarding_settings_and_sidebar_launch_at_login_ui_jsdom() -> None:
@@ -426,7 +467,33 @@ function buildCtx(withNativeBridge) {
 
   // 2. macOS Raw Memory.app native host: shows Onboarding Step 4 card, Settings row, and dismissible sidebar pill
   delete store.rm_autostart_hint_dismissed;
+  let mockLoginState = { launchAtLogin: false, launchAtLoginStatus: "notRegistered" };
   const macCtx = buildCtx(true);
+  macCtx.window.webkit.messageHandlers.nativeAction.postMessage = (msg) => {
+    posted.push(msg);
+    if (msg.action === "getStatus") {
+      macCtx.window.__onNativeActionResult({
+        requestId: msg.requestId,
+        ok: true,
+        nativeHost: true,
+        launchAtLogin: mockLoginState.launchAtLogin,
+        launchAtLoginStatus: mockLoginState.launchAtLoginStatus,
+        permissions: {},
+      });
+    } else if (msg.action === "setLaunchAtLogin") {
+      mockLoginState = {
+        launchAtLogin: Boolean(msg.enabled),
+        launchAtLoginStatus: msg.enabled ? "enabled" : "notRegistered",
+      };
+      macCtx.window.__onNativeActionResult({
+        requestId: msg.requestId,
+        ok: true,
+        launchAtLogin: mockLoginState.launchAtLogin,
+        launchAtLoginStatus: mockLoginState.launchAtLoginStatus,
+        statusNote: msg.enabled ? "已开启登录时自动启动" : "已关闭登录时自动启动",
+      });
+    }
+  };
   await macCtx.refreshNativeHostStatus();
   macCtx.renderSidebar();
   macCtx.openSettingsModal();
@@ -437,6 +504,25 @@ function buildCtx(withNativeBridge) {
   if (!byId.sidebarFoot.innerHTML.includes('data-testid="sidebar-autostart-pill"')) {
     throw new Error("native host with launchAtLogin=false should render sidebar-autostart-pill");
   }
+  // Single-slot priority: update pill or telemetry invite suppresses autostart pill
+  macCtx.STATE.telemetry = { should_show_upgrade_invite: true };
+  macCtx.renderSidebar();
+  if (byId.sidebarFoot.innerHTML.includes("sidebar-autostart-pill")) {
+    throw new Error("telemetry invite must take single-slot priority over sidebar-autostart-pill");
+  }
+  macCtx.STATE.telemetry = { should_show_upgrade_invite: false };
+  macCtx.renderSidebar();
+  if (!byId.sidebarFoot.innerHTML.includes('data-testid="sidebar-autostart-pill"')) {
+    throw new Error("sidebar-autostart-pill should return when higher-priority pills are absent");
+  }
+  // Dismissing the pill hides it permanently in localStorage
+  macCtx.dismissAutostartPillNow();
+  if (byId.sidebarFoot.innerHTML.includes("sidebar-autostart-pill")) {
+    throw new Error("dismissAutostartPillNow must hide sidebar-autostart-pill");
+  }
+  delete store.rm_autostart_hint_dismissed;
+  macCtx.renderSidebar();
+
   if (!byId.settingsModalBody.innerHTML.includes('data-testid="settings-autostart-row"')) {
     throw new Error("native host should render settings-autostart-row");
   }
@@ -461,6 +547,19 @@ function buildCtx(withNativeBridge) {
   }
   if (!byId.settingsModalBody.innerHTML.includes("✓ 已开启")) {
     throw new Error("settings row must reflect enabled state");
+  }
+
+  // External disable (e.g. macOS Menu Bar / System Settings) -> _refreshOnboardingNativePerms must sync true -> false
+  mockLoginState = { launchAtLogin: false, launchAtLoginStatus: "requiresApproval" };
+  await macCtx._refreshOnboardingNativePerms();
+  if (macCtx.STATE.nativeStatus.launchAtLogin !== false) {
+    throw new Error("STATE.nativeStatus must update when externally disabled");
+  }
+  if (!byId.onboardingOverlay.innerHTML.includes("一键开启开机自启")) {
+    throw new Error("onboarding Step 4 must revert to enable CTA when externally disabled (no stale || true)");
+  }
+  if (!byId.onboardingOverlay.innerHTML.includes("登录项")) {
+    throw new Error("requiresApproval guidance must render in onboarding Step 4");
   }
   console.log("REC298_UI_OK");
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -87,33 +87,41 @@ async function refreshNativeHostStatus() {
 }
 
 async function setNativeLaunchAtLogin(enabled) {
-  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable" };
-  const res = await callNativeAction("setLaunchAtLogin", { enabled: Boolean(enabled) }, 5000);
-  if (res && res.ok) {
-    const nextEnabled = Boolean(res.launchAtLogin);
-    const nextStatus = String(res.launchAtLoginStatus || (nextEnabled ? "enabled" : "notRegistered"));
-    STATE.nativeStatus = {
-      ...(STATE.nativeStatus || { ok: true, nativeHost: true }),
-      nativeHost: true,
-      launchAtLogin: nextEnabled,
-      launchAtLoginStatus: nextStatus,
-    };
-    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE) {
-      ONBOARDING_STATE.nativeHost = true;
-      ONBOARDING_STATE.nativeLaunchAtLogin = nextEnabled;
-      ONBOARDING_STATE.nativeLaunchAtLoginStatus = nextStatus;
-      ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote || "");
+  if (!hasNativeActionBridge()) return { ok: false, status: "unavailable", note: "仅在 macOS 原生应用内支持开机自启" };
+  if (STATE.nativeLaunchAtLoginBusy) return { ok: false, status: "busy" };
+  STATE.nativeLaunchAtLoginBusy = true;
+  if (typeof renderSidebar === "function") renderSidebar();
+  if (STATE.settingsModalOpen && typeof renderSettingsModal === "function") renderSettingsModal();
+  try {
+    const res = await callNativeAction("setLaunchAtLogin", { enabled: Boolean(enabled) }, 5000);
+    if (res && res.ok) {
+      const nextEnabled = Boolean(res.launchAtLogin);
+      const nextStatus = String(res.launchAtLoginStatus || (nextEnabled ? "enabled" : "notRegistered"));
+      STATE.nativeStatus = {
+        ...(STATE.nativeStatus || { ok: true, nativeHost: true }),
+        nativeHost: true,
+        launchAtLogin: nextEnabled,
+        launchAtLoginStatus: nextStatus,
+      };
+      if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE) {
+        ONBOARDING_STATE.nativeHost = true;
+        ONBOARDING_STATE.nativeLaunchAtLogin = nextEnabled;
+        ONBOARDING_STATE.nativeLaunchAtLoginStatus = nextStatus;
+        ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote || "");
+      }
+      if (nextEnabled) {
+        try { localStorage.setItem("rm_autostart_hint_dismissed", "1"); } catch (_) {}
+      }
     }
-    if (nextEnabled) {
-      try { localStorage.setItem("rm_autostart_hint_dismissed", "1"); } catch (_) {}
-    }
+    return res;
+  } finally {
+    STATE.nativeLaunchAtLoginBusy = false;
     if (typeof renderSidebar === "function") renderSidebar();
     if (STATE.settingsModalOpen && typeof renderSettingsModal === "function") renderSettingsModal();
     if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && typeof renderOnboardingOverlay === "function") {
       renderOnboardingOverlay();
     }
   }
-  return res;
 }
 
 function dismissAutostartPillNow() {
@@ -2774,11 +2782,9 @@ function _bindSidebarEvents() {
       dismissTelemetryInviteNow();
     } else if (act === "enable-autostart") {
       setNativeLaunchAtLogin(true).then((res) => {
-        if (res && res.statusNote) {
-          showToast(res.statusNote);
-        } else if (res && res.launchAtLogin) {
-          showToast("已开启登录时自动启动，重启后自动后台守护");
-        }
+        if (!res || res.status === "busy") return;
+        const msg = res.statusNote || (!res.ok ? (res.note || "开启开机自启失败，请稍后重试") : (res.launchAtLogin ? "已开启登录时自动启动，重启后自动后台守护" : ""));
+        if (msg) showToast(msg);
       });
     } else if (act === "dismiss-autostart-pill") {
       dismissAutostartPillNow();
@@ -3025,10 +3031,10 @@ function renderSidebar() {
   );
   const autostartPillHtml = showAutostartPill ? `
     <div class="sb-update-pill" data-testid="sidebar-autostart-pill">
-      <button type="button" class="sb-update-main" data-sb-action="enable-autostart" title="开启后重启电脑自动后台守护工作台与采集服务，无需手动运行终端命令">
+      <button type="button" class="sb-update-main" data-sb-action="enable-autostart" ${STATE.nativeLaunchAtLoginBusy ? "disabled" : ""} title="开启后重启电脑自动后台守护工作台与采集服务，无需手动运行终端命令">
         <span class="sb-update-label">开机自动启动 · 未开启</span>
       </button>
-      <button type="button" class="sb-update-act" data-sb-action="enable-autostart">开启</button>
+      <button type="button" class="sb-update-act" data-sb-action="enable-autostart" ${STATE.nativeLaunchAtLoginBusy ? "disabled" : ""}>${STATE.nativeLaunchAtLoginBusy ? "开启中…" : "开启"}</button>
       <button type="button" class="sb-update-dismiss" data-sb-action="dismiss-autostart-pill" title="暂不提示" aria-label="暂不提示">
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
@@ -3468,11 +3474,9 @@ function _bindSettingsModalEvents() {
     } else if (act === "toggle-launch-at-login") {
       const nextEnabled = btn.dataset.enabled === "1";
       setNativeLaunchAtLogin(nextEnabled).then((res) => {
-        if (res && res.statusNote) {
-          showToast(res.statusNote);
-        } else if (res && res.ok) {
-          showToast(res.launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动");
-        }
+        if (!res || res.status === "busy") return;
+        const msg = res.statusNote || (!res.ok ? (res.note || "切换开机自启失败，请稍后重试") : (res.launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动"));
+        if (msg) showToast(msg);
       });
     } else if (act === "open-telemetry") {
       closeSettingsModal();
@@ -3565,7 +3569,7 @@ function renderSettingsModal() {
           <div class="settings-row-t">开机自动启动</div>
           <div class="settings-row-s">${esc(loginSub)}</div>
         </div>
-        <button type="button" class="md-btn ${loginOn ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-settings-action="toggle-launch-at-login" data-enabled="${loginOn ? "0" : "1"}">${loginOn ? "✓ 已开启" : "开启开机自启"}</button>
+        <button type="button" class="md-btn ${loginOn ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-settings-action="toggle-launch-at-login" data-enabled="${loginOn ? "0" : "1"}" ${STATE.nativeLaunchAtLoginBusy ? "disabled" : ""}>${STATE.nativeLaunchAtLoginBusy ? "处理中…" : (loginOn ? "✓ 已开启" : "开启开机自启")}</button>
       </div>`;
       })() : ""}
       <div class="settings-row">

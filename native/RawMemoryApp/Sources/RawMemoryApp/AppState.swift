@@ -402,7 +402,16 @@ final class AppState: ObservableObject {
     }
 
     func refreshLoginState() {
+        let wasEnabled = launchAtLogin
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        // If user just approved Login Items in System Settings (or booted with it enabled while app-owned),
+        // clear conflicting LaunchAgents so macOS login never races Raw Memory.app on :8765.
+        if launchAtLogin && (!wasEnabled || isAppOwnedEngine) {
+            Task { [weak self] in
+                guard let self, self.isAppOwnedEngine else { return }
+                await self.engine.disableConflictingBackgroundLaunchAgents()
+            }
+        }
     }
 
     private func applyPulsePayload(_ p: MenuBarPulse, mode: String, epoch: Int) {
@@ -991,13 +1000,18 @@ final class AppState: ObservableObject {
                 if status == .enabled {
                     statusNote = "已开启登录时自动启动"
                     Task { [weak self] in
-                        await self?.engine.disableConflictingBackgroundLaunchAgents()
+                        guard let self else { return }
+                        let wasAppOwned = self.engine.isAppOwned
+                        await self.engine.disableConflictingBackgroundLaunchAgents()
+                        if !wasAppOwned {
+                            let ok = await self.engine.ensureRunning(preferAppOwned: true)
+                            self.engineOnline = ok
+                            self.engineHostMode = self.engine.hostMode
+                        }
                     }
                 } else if status == .requiresApproval {
+                    // Do not delete fallback LaunchAgents before System Settings approval completes.
                     statusNote = "请在「系统设置 → 通用 → 登录项」中允许 Raw Memory"
-                    Task { [weak self] in
-                        await self?.engine.disableConflictingBackgroundLaunchAgents()
-                    }
                 } else {
                     statusNote = "开机自启需将 Raw Memory.app 放入 /Applications"
                 }
@@ -1006,7 +1020,9 @@ final class AppState: ObservableObject {
             }
         } catch {
             launchAtLogin = SMAppService.mainApp.status == .enabled
-            statusNote = "开机自启需将 Raw Memory.app 放入 /Applications"
+            statusNote = enabled
+                ? "开机自启需将 Raw Memory.app 放入 /Applications"
+                : "关闭开机自启失败，请稍后重试"
         }
     }
 

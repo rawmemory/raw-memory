@@ -511,9 +511,9 @@ def install_macos_services(
     for label, stem, plist_obj in specs:
         plist_path = resolved_agents / f"{label}.plist"
         if app_owned_live:
-            # Keep plist refreshed for manual/headless fallback, but prevent launchd from
-            # auto-starting a conflicting process on next login while Raw Memory.app owns :8765.
-            plist_obj = {**plist_obj, "RunAtLoad": False}
+            # launchd.plist(5): KeepAlive (including SuccessfulExit) implicitly implies RunAtLoad=true.
+            # Disable both so macOS login never races Raw Memory.app on :8765 while keeping the plist refreshed.
+            plist_obj = {**plist_obj, "RunAtLoad": False, "KeepAlive": False}
         with plist_path.open("wb") as fh:
             plistlib.dump(plist_obj, fh, fmt=plistlib.FMT_XML)
         entry: dict[str, Any] = {

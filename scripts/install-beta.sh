@@ -644,11 +644,11 @@ if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory
 elif [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" != "arm64" ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
   log "Installing & starting persistent macOS background services (app.rawmemory.workbench + app.rawmemory.collectors)..."
   if "$RUNTIME_DIR/bin/raw-collectors" --data-dir "$DATA_DIR" service install --port 8765 >/dev/null 2>&1; then
-    LAUNCHAGENT_LIVE=1
     sleep 1
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
       if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
         WORKBENCH_LIVE=1
+        LAUNCHAGENT_LIVE=1
         break
       fi
       sleep 0.5
@@ -672,7 +672,7 @@ echo ""
 echo "  👉 只需要做 1 步即可开始使用："
 if [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$APP_LAUNCHED" -eq 1 ]; then
 echo "     在刚刚弹出的 Raw Memory 窗口里（或浏览器访问 http://127.0.0.1:8765/），"
-elif [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
+elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
 echo "     后台常驻服务已自动启动，直接在浏览器访问 http://127.0.0.1:8765/ ，"
 else
 echo "     浏览器打开 http://127.0.0.1:8765/#agents （或点右上角菜单栏 Raw Memory 图标），"
@@ -682,7 +682,7 @@ echo ""
 if [ "$ARCH" = "arm64" ]; then
 echo "  💡 以后随时可从 Mac 右上角菜单栏的 Raw Memory 图标打开工作台。"
 echo "     建议在首次引导或菜单栏中开启「登录时自动启动」，重启电脑后自动后台守护，无需终端命令。"
-elif [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
+elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
 echo "  💡 已配置 macOS 后台常驻服务（LaunchAgent），关闭终端与重启电脑后均会自动保持运行。"
 else
 echo "  💡 如需免终端后台常驻与开机自启，请执行：${BIN_DIR}/raw-collectors service install --port 8765"

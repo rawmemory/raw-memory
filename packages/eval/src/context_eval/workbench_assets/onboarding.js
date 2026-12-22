@@ -9,7 +9,7 @@ const ONBOARDING_STATE = {
   summary: {},
   nativePerms: null,
   nativeHost: false,
-  nativeLaunchAtLogin: false,
+  nativeLaunchAtLogin: null,
   nativeLaunchAtLoginStatus: "",
   nativeLaunchAtLoginBusy: false,
   nativeLaunchAtLoginNote: "",
@@ -159,8 +159,12 @@ async function _persistOnboardingState(patch) {
 async function _refreshOnboardingNativePerms() {
   if (typeof hasNativeActionBridge !== "function" || !hasNativeActionBridge()) return;
   try {
-    const res = await callNativeAction("getStatus", {}, 3000);
+    const res = typeof refreshNativeHostStatus === "function"
+      ? await refreshNativeHostStatus()
+      : await callNativeAction("getStatus", {}, 3000);
     if (res && res.ok) {
+      const prevLogin = ONBOARDING_STATE.nativeLaunchAtLogin;
+      const prevStatus = ONBOARDING_STATE.nativeLaunchAtLoginStatus;
       ONBOARDING_STATE.nativeHost = Boolean(res.nativeHost);
       if (typeof res.launchAtLogin === "boolean") {
         ONBOARDING_STATE.nativeLaunchAtLogin = res.launchAtLogin;
@@ -168,8 +172,17 @@ async function _refreshOnboardingNativePerms() {
       if (typeof res.launchAtLoginStatus === "string") {
         ONBOARDING_STATE.nativeLaunchAtLoginStatus = res.launchAtLoginStatus;
       }
+      if (
+        (typeof prevLogin === "boolean" && prevLogin !== ONBOARDING_STATE.nativeLaunchAtLogin)
+        || (prevStatus && prevStatus !== ONBOARDING_STATE.nativeLaunchAtLoginStatus)
+      ) {
+        ONBOARDING_STATE.nativeLaunchAtLoginNote = "";
+      }
       if (res.permissions) {
         ONBOARDING_STATE.nativePerms = res.permissions;
+      }
+      if (typeof STATE !== "undefined" && STATE) {
+        STATE.nativeStatus = res;
       }
       if (ONBOARDING_STATE.open && (ONBOARDING_STATE.step === 2 || ONBOARDING_STATE.step === 4)) {
         renderOnboardingOverlay();
@@ -185,11 +198,16 @@ async function _obToggleLaunchAtLogin(enabled) {
   renderOnboardingOverlay();
   try {
     const res = await setNativeLaunchAtLogin(Boolean(enabled));
+    if (res && res.status === "busy") return;
     if (res && res.statusNote) {
       ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote);
       if (typeof showToast === "function") showToast(res.statusNote);
     } else if (res && res.ok) {
       const msg = res.launchAtLogin ? "已开启开机自动启动，重启后自动后台守护" : "已关闭开机自动启动";
+      ONBOARDING_STATE.nativeLaunchAtLoginNote = msg;
+      if (typeof showToast === "function") showToast(msg);
+    } else if (res && !res.ok) {
+      const msg = String(res.note || "切换开机自启失败，请稍后重试");
       ONBOARDING_STATE.nativeLaunchAtLoginNote = msg;
       if (typeof showToast === "function") showToast(msg);
     }
@@ -962,10 +980,9 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     || (typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.nativeHost)
     || (typeof hasNativeActionBridge === "function" && hasNativeActionBridge())
   );
-  const loginEnabled = Boolean(
-    ONBOARDING_STATE.nativeLaunchAtLogin
-    || (typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.launchAtLogin)
-  );
+  const loginEnabled = typeof ONBOARDING_STATE.nativeLaunchAtLogin === "boolean"
+    ? ONBOARDING_STATE.nativeLaunchAtLogin
+    : Boolean(typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.launchAtLogin);
   const loginStatus = String(
     ONBOARDING_STATE.nativeLaunchAtLoginStatus
     || (typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.launchAtLoginStatus)

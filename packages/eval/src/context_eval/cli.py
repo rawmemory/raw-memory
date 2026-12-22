@@ -97,10 +97,13 @@ def _format_workbench_startup_banner(
     eff_sys = system if system is not None else platform.system()
     eff_tty = is_tty if is_tty is not None else bool(getattr(sys.stdout, "isatty", lambda: False)())
     eff_env = env if env is not None else dict(os.environ)
-    host_mode = str(eff_env.get("RAW_MEMORY_HOST_MODE") or "").strip().lower()
+    is_app_owned = (
+        str(eff_env.get("RAW_MEMORY_NATIVE_HOST") or "").strip() == "1"
+        or str(eff_env.get("RAW_MEMORY_HOST_MODE") or "").strip().lower() == "app-owned"
+    )
     xpc_name = str(eff_env.get("XPC_SERVICE_NAME") or "").strip()
     is_launchd_service = xpc_name.startswith("app.rawmemory.")
-    if eff_sys == "Darwin" and eff_tty and host_mode != "app-owned" and not is_launchd_service:
+    if eff_sys == "Darwin" and eff_tty and not is_app_owned and not is_launchd_service:
         lines.append(
             "Tip: No need to keep a terminal open every day — open Raw Memory.app (Apple Silicon) "
             f"or run `raw-collectors service install --port {port}` to run persistently in the background on login."
