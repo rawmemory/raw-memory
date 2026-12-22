@@ -498,7 +498,7 @@ if [ "$ARCH" = "arm64" ]; then
   codesign --verify --deep --strict "$APPS_DIR/Raw Memory.app"
   ok "Installed & verified: $APPS_DIR/Raw Memory.app"
 else
-  warn "Skipping Raw Memory.app (Apple Silicon only). Start Workbench via ${BIN_DIR}/raw-memory-eval workbench"
+  log "Skipping Raw Memory.app (Apple Silicon only); will configure persistent macOS background LaunchAgents (app.rawmemory.workbench + app.rawmemory.collectors)."
 fi
 
 # 5. Install Clip for Agent.app (optional companion, enabled by default)
@@ -616,9 +616,10 @@ if [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-h
   fi
 fi
 
-# 9. Launch Raw Memory.app (auto-opens native Workbench window), wait up to 20s for cold-start Workbench
+# 9. Launch Raw Memory.app (Apple Silicon) or install persistent LaunchAgents (Intel Mac), wait up to 20s for :8765
 WORKBENCH_LIVE=0
 APP_LAUNCHED=0
+LAUNCHAGENT_LIVE=0
 if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
   log "Launching Raw Memory.app (first-time cold start may take 5-15s)..."
   if open -a "$APPS_DIR/Raw Memory.app" --args --open-workbench 2>/dev/null; then
@@ -626,7 +627,7 @@ if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory
   fi
   sleep 1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-    if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
       WORKBENCH_LIVE=1
       break
     fi
@@ -640,6 +641,27 @@ if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory
   else
     warn "Raw Memory.app is still starting (:8765). If no window appeared, click the Raw Memory icon in the top-right menu bar -> Open Workbench."
   fi
+elif [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" != "arm64" ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
+  log "Installing & starting persistent macOS background services (app.rawmemory.workbench + app.rawmemory.collectors)..."
+  if "$RUNTIME_DIR/bin/raw-collectors" --data-dir "$DATA_DIR" service install --port 8765 >/dev/null 2>&1; then
+    sleep 1
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+      if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+        WORKBENCH_LIVE=1
+        LAUNCHAGENT_LIVE=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$WORKBENCH_LIVE" -eq 1 ]; then
+      ok "Persistent macOS background services are LIVE at http://127.0.0.1:8765/ (auto-starts on login)"
+      open "http://127.0.0.1:8765/#agents" 2>/dev/null || true
+    else
+      warn "Background LaunchAgents installed, waiting for :8765 to come up. Check ${DATA_DIR}/logs/workbench.err.log if needed."
+    fi
+  else
+    warn "Could not auto-register macOS LaunchAgents. Run: ${BIN_DIR}/raw-collectors service install --port 8765"
+  fi
 fi
 
 echo ""
@@ -650,12 +672,21 @@ echo ""
 echo "  👉 只需要做 1 步即可开始使用："
 if [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$APP_LAUNCHED" -eq 1 ]; then
 echo "     在刚刚弹出的 Raw Memory 窗口里（或浏览器访问 http://127.0.0.1:8765/），"
+elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
+echo "     后台常驻服务已自动启动，直接在浏览器访问 http://127.0.0.1:8765/ ，"
 else
 echo "     浏览器打开 http://127.0.0.1:8765/#agents （或点右上角菜单栏 Raw Memory 图标），"
 fi
 echo "     找到你常用的 AI（Claude Code / Cursor / Codex 等），点一下「一键接入」即可！"
 echo ""
+if [ "$ARCH" = "arm64" ]; then
 echo "  💡 以后随时可从 Mac 右上角菜单栏的 Raw Memory 图标打开工作台。"
+echo "     建议在首次引导或菜单栏中开启「登录时自动启动」，重启电脑后自动后台守护，无需终端命令。"
+elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
+echo "  💡 已配置 macOS 后台常驻服务（LaunchAgent），关闭终端与重启电脑后均会自动保持运行。"
+else
+echo "  💡 如需免终端后台常驻与开机自启，请执行：${BIN_DIR}/raw-collectors service install --port 8765"
+fi
 echo ""
 echo "  ── 以下均为可选增强，用顺手后再按需开启（现在完全不用管）──"
 echo "  · 浏览器阅读插件目录：${EXT_DST}"

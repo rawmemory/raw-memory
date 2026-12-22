@@ -44,19 +44,60 @@ curl -fsSL https://rawmemory.app/install | bash
 
 - Set `RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"` for all subsequent steps.
 - If the user asked to skip the clipboard companion app, append `-s -- --skip-clip`.
+- `Raw Memory.app` owns both Workbench (`:8765`) and background collectors automatically — **never ask the user to run a foreground `raw-memory-eval workbench` terminal command**. Remind the user in Step 6 / Step 9 to enable **Launch at Login (开机自动启动)** in Onboarding Step 4 or the top-right Raw Memory menu bar icon so it restarts silently after every reboot.
 
-### Path B · Linux, Intel Mac, or Source Install Fallback
+### Path B · Intel Mac (`Darwin` + `x86_64`), Linux, or Source Install Fallback
 
-If `uname -s` is `Linux`, or `uname -m` is not `arm64`, or the user explicitly wants a source checkout:
+- **Prefer Path A on macOS Apple Silicon (`Darwin` + `arm64`)** so the user gets `Raw Memory.app`.
+- On **Intel Mac** (`Darwin` + `x86_64`), running `curl -fsSL https://rawmemory.app/install | bash` automatically installs the isolated runtime and registers persistent macOS LaunchAgents (`app.rawmemory.workbench` + `app.rawmemory.collectors`) with `RunAtLoad=true` & `KeepAlive` — no foreground terminal required.
+- If using a **source checkout** (or **Linux**):
 
 1. Ensure `uv` is installed (`command -v uv`; if missing, install from `https://docs.astral.sh/uv/`).
 2. Clone the repository only if not already present (default target: `$HOME/raw-memory`, or a path specified by the user):
    ```bash
-   git clone https://github.com/rawmemory/context-instrumentality-project.git "$HOME/raw-memory"
+   git clone https://github.com/rawmemory/raw-memory.git "$HOME/raw-memory"
    cd "$HOME/raw-memory"
    uv sync
    ```
-3. In Path B, replace `"$RM_BIN/raw-memory"` and the other runtime paths below with `uv run --directory "$HOME/raw-memory" raw-memory`, `uv run --directory "$HOME/raw-memory" raw-collectors` or `uv run --directory "$HOME/raw-memory" python` as appropriate.
+3. **Register persistent background services (CRITICAL — do NOT tell users to manually run foreground `workbench` every day!)**:
+   - **macOS (Intel Mac or source checkout)**: Run `service install` once to install and start persistent `launchd` LaunchAgents (`app.rawmemory.workbench` + `app.rawmemory.collectors` + `app.rawmemory.dream`) that survive closing Terminal and macOS reboots (automatically skips conflicting LaunchAgents if `Raw Memory.app` is already running in `app-owned` mode):
+     ```bash
+     uv run --directory "$HOME/raw-memory" raw-collectors service install --port 8765
+     ```
+   - **Linux (`systemd --user` persistent background service)**: Install user-level systemd units so `:8765` and collectors auto-start on login without an open terminal:
+     ```bash
+     mkdir -p "$HOME/.config/systemd/user"
+     cat > "$HOME/.config/systemd/user/raw-memory-workbench.service" <<EOF
+     [Unit]
+     Description=Raw Memory Local Workbench
+     After=network.target
+
+     [Service]
+     ExecStart="$HOME/raw-memory/.venv/bin/raw-memory-eval" workbench --host 127.0.0.1 --port 8765
+     Restart=on-failure
+     RestartSec=5
+
+     [Install]
+     WantedBy=default.target
+     EOF
+     cat > "$HOME/.config/systemd/user/raw-memory-collectors.service" <<EOF
+     [Unit]
+     Description=Raw Memory Background Collectors
+     After=raw-memory-workbench.service
+
+     [Service]
+     Environment=RAW_MEMORY_WORKBENCH_URL=http://127.0.0.1:8765
+     ExecStart="$HOME/raw-memory/.venv/bin/raw-collectors" watch --collector ai_chat,browser,clipcontext,audio --interval 60
+     Restart=on-failure
+     RestartSec=10
+
+     [Install]
+     WantedBy=default.target
+     EOF
+     systemctl --user daemon-reload && systemctl --user enable --now raw-memory-workbench.service raw-memory-collectors.service
+     ```
+     *(If `systemd --user` is unavailable, e.g. inside a container, start it detached or continue with the headless CLI; never make a blocking foreground terminal command the daily workflow.)*
+4. In source-checkout Path B, replace `"$RM_BIN/raw-memory"` and the other runtime paths below with `uv run --directory "$HOME/raw-memory" raw-memory`, `uv run --directory "$HOME/raw-memory" raw-collectors` or `uv run --directory "$HOME/raw-memory" python` as appropriate.
 
 ---
 
@@ -73,11 +114,12 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 Check whether the local Workbench is reachable (confirm `"status": "ok"`):
 
 ```bash
-curl -fsS --max-time 3 http://127.0.0.1:8765/api/v2/health
+curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8765/api/v2/health
 ```
 
-- **macOS (`Darwin arm64`)**: If `:8765` is not up yet, wait 3 seconds or run `open -a "Raw Memory" --args --open-workbench` and re-check `http://127.0.0.1:8765/api/v2/health` (up to ~15 seconds on first cold start).
-- **Linux / Intel source mode**: If `:8765` is not running, continue via the headless CLI & Python helpers below, and tell the user they can open the Workbench anytime with `uv run raw-memory-eval workbench --port 8765`.
+- **macOS Apple Silicon (`Darwin arm64`)**: If `:8765` is not up yet, wait 3 seconds or run `open -a "Raw Memory" --args --open-workbench` and re-check `http://127.0.0.1:8765/api/v2/health` (up to ~15 seconds on first cold start).
+- **Intel Mac / macOS source install**: If `:8765` is not up yet, run `"$RM_BIN/raw-collectors" service install --port 8765` (or `uv run --directory "$HOME/raw-memory" raw-collectors service install --port 8765`) and re-check `http://127.0.0.1:8765/api/v2/health` — verify it is running via background LaunchAgent so closing Terminal or rebooting never stops Workbench.
+- **Linux**: If `:8765` is not up yet, start the `systemd --user` service above (or check `systemctl --user status raw-memory-workbench.service`), and continue via the headless CLI & Python helpers if running in a headless container without systemd.
 
 ---
 
@@ -329,10 +371,11 @@ Finish with a crisp, welcoming handoff in the user's language:
 2. **2 Fun First Questions to Try Immediately**:
    - *"What projects have I been focusing on recently, and what habits should you keep in mind?"* / *"我最近主要在忙哪些项目？你平时和我协作要注意哪些习惯？"*
    - *"Remember that I prefer concise replies and always verify changes with tests."* / *"记住：以后回复尽量简洁直接，改完代码前都要先跑测试验证。"*
-3. **Workbench Quick Links**:
+3. **Workbench Quick Links & Auto-Start**:
    - Daily overview & review: `http://127.0.0.1:8765/#today`
    - Personal & project memory: `http://127.0.0.1:8765/#memory`
-   - Menu bar shortcut on macOS: top-right **Raw Memory** icon.
+   - **macOS Apple Silicon**: open from the top-right **Raw Memory** menu bar icon anytime, and turn on **Launch at Login (开机自动启动)** in Onboarding Step 4 or the menu bar so it restarts automatically after reboot (no terminal needed).
+   - **Intel Mac / Source Install**: `app.rawmemory.workbench` + `app.rawmemory.collectors` LaunchAgents keep `:8765` running silently in the background across terminal closes and reboots.
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
    - **Browser Reader (`Read for Agent` MV3)**: Load unpacked from `~/.local/share/context-hub-v2/extensions/browser/dist` in Chrome / Arc / Edge / Brave.

@@ -8,6 +8,11 @@ const ONBOARDING_STATE = {
   shouldAutoShow: false,
   summary: {},
   nativePerms: null,
+  nativeHost: false,
+  nativeLaunchAtLogin: null,
+  nativeLaunchAtLoginStatus: "",
+  nativeLaunchAtLoginBusy: false,
+  nativeLaunchAtLoginNote: "",
   syncingAiChat: false,
   installingClientId: "",
   showAllClients: false,
@@ -153,15 +158,63 @@ async function _persistOnboardingState(patch) {
 
 async function _refreshOnboardingNativePerms() {
   if (typeof hasNativeActionBridge !== "function" || !hasNativeActionBridge()) return;
+  const prevLogin = ONBOARDING_STATE.nativeLaunchAtLogin;
+  const prevStatus = ONBOARDING_STATE.nativeLaunchAtLoginStatus;
   try {
-    const res = await callNativeAction("getStatus", {}, 3000);
-    if (res && res.permissions) {
-      ONBOARDING_STATE.nativePerms = res.permissions;
-      if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 2) {
+    const res = typeof refreshNativeHostStatus === "function"
+      ? await refreshNativeHostStatus()
+      : await callNativeAction("getStatus", {}, 3000);
+    if (res && res.ok) {
+      ONBOARDING_STATE.nativeHost = Boolean(res.nativeHost);
+      if (typeof res.launchAtLogin === "boolean") {
+        ONBOARDING_STATE.nativeLaunchAtLogin = res.launchAtLogin;
+      }
+      if (typeof res.launchAtLoginStatus === "string") {
+        ONBOARDING_STATE.nativeLaunchAtLoginStatus = res.launchAtLoginStatus;
+      }
+      if (
+        (typeof prevLogin === "boolean" && prevLogin !== ONBOARDING_STATE.nativeLaunchAtLogin)
+        || (prevStatus && prevStatus !== ONBOARDING_STATE.nativeLaunchAtLoginStatus)
+      ) {
+        ONBOARDING_STATE.nativeLaunchAtLoginNote = "";
+      }
+      if (res.permissions) {
+        ONBOARDING_STATE.nativePerms = res.permissions;
+      }
+      if (typeof STATE !== "undefined" && STATE) {
+        STATE.nativeStatus = res;
+      }
+      if (ONBOARDING_STATE.open && (ONBOARDING_STATE.step === 2 || ONBOARDING_STATE.step === 4)) {
         renderOnboardingOverlay();
       }
     }
   } catch (_) {}
+}
+
+async function _obToggleLaunchAtLogin(enabled) {
+  if (ONBOARDING_STATE.nativeLaunchAtLoginBusy) return;
+  if (typeof setNativeLaunchAtLogin !== "function") return;
+  ONBOARDING_STATE.nativeLaunchAtLoginBusy = true;
+  renderOnboardingOverlay();
+  try {
+    const res = await setNativeLaunchAtLogin(Boolean(enabled));
+    if (res && res.status === "busy") return;
+    if (res && res.statusNote) {
+      ONBOARDING_STATE.nativeLaunchAtLoginNote = String(res.statusNote);
+      if (typeof showToast === "function") showToast(res.statusNote);
+    } else if (res && res.ok) {
+      const msg = res.launchAtLogin ? "已开启开机自动启动，重启后自动后台守护" : "已关闭开机自动启动";
+      ONBOARDING_STATE.nativeLaunchAtLoginNote = msg;
+      if (typeof showToast === "function") showToast(msg);
+    } else if (res && !res.ok) {
+      const msg = String(res.note || "切换开机自启失败，请稍后重试");
+      ONBOARDING_STATE.nativeLaunchAtLoginNote = msg;
+      if (typeof showToast === "function") showToast(msg);
+    }
+  } finally {
+    ONBOARDING_STATE.nativeLaunchAtLoginBusy = false;
+    if (ONBOARDING_STATE.open) renderOnboardingOverlay();
+  }
 }
 
 async function _obDiscoverAgentMemories(force = false) {
@@ -400,7 +453,7 @@ function setOnboardingStep(nextStep) {
   if (!ONBOARDING_STATE.completed) {
     _persistOnboardingState({ current_step: clamped });
   }
-  if (clamped === 2) _refreshOnboardingNativePerms();
+  if (clamped === 2 || clamped === 4) _refreshOnboardingNativePerms();
   if (clamped === 3 && typeof loadAgents === "function") {
     Promise.resolve(loadAgents()).then(() => {
       if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 3) renderOnboardingOverlay();
@@ -636,6 +689,8 @@ function _bindOnboardingEvents(host) {
       } else if (act === "set-telemetry-preview-tab") {
         ONBOARDING_STATE.telemetryPreviewTab = btn.dataset.tab === "error" ? "error" : "usage";
         renderOnboardingOverlay();
+      } else if (act === "set-launch-at-login") {
+        _obToggleLaunchAtLogin(btn.dataset.enabled === "1");
       }
     });
   }
@@ -668,7 +723,7 @@ function _bindOnboardingEvents(host) {
       }
     });
     window.addEventListener("focus", () => {
-      if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 2) {
+      if (ONBOARDING_STATE.open && (ONBOARDING_STATE.step === 2 || ONBOARDING_STATE.step === 4)) {
         _refreshOnboardingNativePerms();
       }
     });
@@ -920,6 +975,40 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     </div>
   ` : "";
 
+  const isNativeHost = Boolean(
+    ONBOARDING_STATE.nativeHost
+    || (typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.nativeHost)
+    || (typeof hasNativeActionBridge === "function" && hasNativeActionBridge())
+  );
+  const loginEnabled = typeof ONBOARDING_STATE.nativeLaunchAtLogin === "boolean"
+    ? ONBOARDING_STATE.nativeLaunchAtLogin
+    : Boolean(typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.launchAtLogin);
+  const loginStatus = String(
+    ONBOARDING_STATE.nativeLaunchAtLoginStatus
+    || (typeof STATE !== "undefined" && STATE && STATE.nativeStatus && STATE.nativeStatus.launchAtLoginStatus)
+    || ""
+  );
+  const autostartHtml = isNativeHost ? `
+    <div class="ob-telemetry-box is-compact" data-testid="onboarding-autostart-card">
+      <div class="ob-tel-compact-row">
+        <div class="ob-tel-copy">
+          <strong>开机自动启动 Raw Memory（推荐）</strong>
+          <span class="ob-tel-inline-sub">电脑重启后自动在后台静默守护工作台与采集服务，无需再打开终端手动运行命令。</span>
+        </div>
+        ${loginEnabled ? `<span class="chip ok">✓ 已开启</span>` : ""}
+      </div>
+      <div class="ob-tel-choices">
+        ${loginEnabled ? `
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ob-action="set-launch-at-login" data-enabled="0" ${ONBOARDING_STATE.nativeLaunchAtLoginBusy ? "disabled" : ""}>✓ 已开启开机自启（点击关闭）</button>
+        ` : `
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ob-action="set-launch-at-login" data-enabled="1" ${ONBOARDING_STATE.nativeLaunchAtLoginBusy ? "disabled" : ""}>${ONBOARDING_STATE.nativeLaunchAtLoginBusy ? "开启中…" : "一键开启开机自启"}</button>
+        `}
+        ${loginStatus === "requiresApproval" ? `<span class="ob-status-txt">请在「系统设置 → 通用 → 登录项」中允许 Raw Memory</span>` : ""}
+        ${ONBOARDING_STATE.nativeLaunchAtLoginNote && loginStatus !== "requiresApproval" ? `<span class="ob-status-txt">${esc(ONBOARDING_STATE.nativeLaunchAtLoginNote)}</span>` : ""}
+      </div>
+    </div>
+  ` : "";
+
   const obTelTab = ONBOARDING_STATE.telemetryPreviewTab === "error" ? "error" : "usage";
   const telemetryHtml = `
     <div class="ob-telemetry-box is-compact" data-testid="onboarding-telemetry-card">
@@ -960,6 +1049,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
       <p class="ob-lead">${isBlankEnvironment ? "不用填写任何自我介绍表单。连上 AI 后正常对话，记忆会在后台自然积累。" : "无需手动填写自我介绍——直接导入其他 AI 已有记忆，或一键从本机历史记录自动提炼。"}</p>
       ${mainFlowHtml}
       ${previewHtml}
+      ${autostartHtml}
       ${telemetryHtml}
     `,
     footHtml: `

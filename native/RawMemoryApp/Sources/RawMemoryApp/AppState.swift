@@ -402,7 +402,16 @@ final class AppState: ObservableObject {
     }
 
     func refreshLoginState() {
+        let wasEnabled = launchAtLogin
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        // Only clean up conflicting LaunchAgents on a fresh transition to .enabled or when a conflicting
+        // plist actually exists on disk (avoids spawning launchctl on steady-state menu/settings refreshes).
+        if launchAtLogin && isAppOwnedEngine && (!wasEnabled || engine.hasConflictingBackgroundLaunchAgentPlists()) {
+            Task { [weak self] in
+                guard let self, self.isAppOwnedEngine else { return }
+                await self.engine.disableConflictingBackgroundLaunchAgents()
+            }
+        }
     }
 
     private func applyPulsePayload(_ p: MenuBarPulse, mode: String, epoch: Int) {
@@ -968,6 +977,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    func launchAtLoginStatusString() -> String {
+        switch SMAppService.mainApp.status {
+        case .enabled: return "enabled"
+        case .requiresApproval: return "requiresApproval"
+        case .notRegistered: return "notRegistered"
+        case .notFound: return "notFound"
+        @unknown default: return "unknown"
+        }
+    }
+
     func toggleLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -975,11 +994,35 @@ final class AppState: ObservableObject {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-            statusNote = launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动"
+            let status = SMAppService.mainApp.status
+            launchAtLogin = status == .enabled
+            if enabled {
+                if status == .enabled {
+                    statusNote = "已开启登录时自动启动"
+                    Task { [weak self] in
+                        guard let self else { return }
+                        let wasAppOwned = self.engine.isAppOwned
+                        await self.engine.disableConflictingBackgroundLaunchAgents()
+                        if !wasAppOwned {
+                            let ok = await self.engine.ensureRunning(preferAppOwned: true)
+                            self.engineOnline = ok
+                            self.engineHostMode = self.engine.hostMode
+                        }
+                    }
+                } else if status == .requiresApproval {
+                    // Do not delete fallback LaunchAgents before System Settings approval completes.
+                    statusNote = "请在「系统设置 → 通用 → 登录项」中允许 Raw Memory"
+                } else {
+                    statusNote = "开机自启需将 Raw Memory.app 放入 /Applications"
+                }
+            } else {
+                statusNote = launchAtLogin ? "已开启登录时自动启动" : "已关闭登录时自动启动"
+            }
         } catch {
             launchAtLogin = SMAppService.mainApp.status == .enabled
-            statusNote = "开机自启需将 Raw Memory.app 放入 /Applications"
+            statusNote = enabled
+                ? "开机自启需将 Raw Memory.app 放入 /Applications"
+                : "关闭开机自启失败，请稍后重试"
         }
     }
 
@@ -1049,6 +1092,9 @@ final class AppState: ObservableObject {
             "engineHostMode": engineHostMode,
             "isAppOwned": isAppOwnedEngine,
             "privacyPaused": isPrivacyPaused,
+            "launchAtLogin": launchAtLogin,
+            "launchAtLoginStatus": launchAtLoginStatusString(),
+            "canManageLaunchAtLogin": true,
             "vaultApprovalWatcher": [
                 "active": isVaultApprovalWatcherActive,
                 "watching": vaultApprovals.isWatching,
@@ -1059,6 +1105,7 @@ final class AppState: ObservableObject {
     }
 
     func nativeStatusPayloadFresh() async -> [String: Any] {
+        refreshLoginState()
         _ = await refreshPermissionsAsync()
         return nativeStatusPayload()
     }

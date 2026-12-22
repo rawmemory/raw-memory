@@ -459,6 +459,17 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 let ok = state.launchInstallerUpdateInTerminal()
                 deliverNativeResult(["requestId": requestId, "ok": ok])
 
+            case "setLaunchAtLogin":
+                let enabled = (body["enabled"] as? Bool) ?? true
+                state.toggleLaunchAtLogin(enabled)
+                deliverNativeResult([
+                    "requestId": requestId,
+                    "ok": true,
+                    "launchAtLogin": state.launchAtLogin,
+                    "launchAtLoginStatus": state.launchAtLoginStatusString(),
+                    "statusNote": state.statusNote,
+                ])
+
             case "vaultNativeStatus":
                 deliverNativeResult([
                     "requestId": requestId,
