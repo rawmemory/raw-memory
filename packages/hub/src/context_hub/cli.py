@@ -1198,6 +1198,27 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip read-only L0 DB evidence verification",
     )
 
+    clean_leg = sub.add_parser(
+        "cleanup-legacy",
+        help="Safely back up and remove deprecated dual-projection markdown/ and empty knowledge_cards.sqlite3 after memory-lint passes",
+    )
+    clean_leg.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    clean_leg.add_argument(
+        "--yes",
+        action="store_true",
+        help="Actually move legacy artifacts into backups/ (default: dry-run preview only)",
+    )
+    clean_leg.add_argument(
+        "--no-l0",
+        action="store_true",
+        help="Skip L0 DB verification during pre-cleanup memory-lint",
+    )
+
     exp_mob = sub.add_parser(
         "export-mobile",
         help="Export strictly redacted read-only mobile snapshot (MEMORY.md, memory_v2.json, timeline, mobile_fts.sqlite)",
@@ -2086,11 +2107,26 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         db_path = None if args.no_l0 else Path(args.data_dir).expanduser() / "hub.sqlite3"
         try:
             result = MarkdownMemoryStore(mem_dir).lint(l0_db_path=db_path)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(json.dumps({"ok": False, "errors": [str(exc)], "warnings": []}, ensure_ascii=False, indent=2))
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
+
+    if args.command == "cleanup-legacy":
+        from .md_memory import cleanup_legacy_artifacts
+
+        try:
+            res = cleanup_legacy_artifacts(
+                args.data_dir,
+                dry_run=not bool(args.yes),
+                check_l0=not bool(args.no_l0),
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.command == "dream":
         from .dream_backfill import triage_chat_conversations

@@ -49,7 +49,6 @@ from .security import LocalhostSecurityMiddleware
 from .telemetry import build_telemetry_router
 from .ui_nudges import build_ui_nudges_router
 from .workbench_channels_vault import build_channels_and_vault_router
-from .workbench_daily_review import build_daily_review_router
 from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnostics_router
 from .workbench_dream import build_dream_router
 from .workbench_feed_diffs import build_feed_diffs_router
@@ -325,7 +324,6 @@ def create_workbench_app(
     app.state.vault_broker = getattr(ch_vault_router, "vault_broker", None)
     app.include_router(ch_vault_router)
     app.include_router(build_feed_diffs_router(store))
-    app.include_router(build_daily_review_router(root, store))
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
     app.include_router(knowledge_router)
@@ -362,8 +360,6 @@ def create_workbench_app(
         safe = Path(filename).name
         if safe != filename or safe not in {
             "workbench.css",
-            "daily_review.css",
-            "daily_review.js",
             *_WORKBENCH_JS_MODULES,
         }:
             raise HTTPException(status_code=404, detail="Asset not found")

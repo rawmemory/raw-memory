@@ -768,9 +768,14 @@ class HubStore:
         self.db_path = self.data_dir / "hub.sqlite3"
         if read_only and not self.db_path.is_file():
             raise FileNotFoundError(f"Hub SQLite database not found: {self.db_path}")
+        from .md_memory_bridge import is_markdown_memory_active
+
         self.raw_log = RawLog(self.data_dir / "raw", create=not read_only)
         self.blobs = BlobStore(self.data_dir / "blobs", create=not read_only)
-        self.markdown = MarkdownSync(self.data_dir / "markdown", create=not read_only)
+        self.markdown = MarkdownSync(
+            self.data_dir / "markdown",
+            create=not read_only and not is_markdown_memory_active(self.data_dir),
+        )
         self.project_resolver = ProjectResolver(self.data_dir / "project_aliases.json")
         if in_memory:
             mem = sqlite3.connect(":memory:", timeout=20, isolation_level=None)
@@ -7016,7 +7021,15 @@ class HubStore:
     # ------------------------------------------------------------------
     # L2 Markdown Sync Helpers
     # ------------------------------------------------------------------
-    def sync_markdown_for_episode(self, episode_id: str) -> str | None:
+    def sync_markdown_for_episode(
+        self, episode_id: str, *, allow_legacy_scrub: bool = False
+    ) -> str | None:
+        if self.read_only or self.in_memory:
+            return None
+        from .md_memory_bridge import is_markdown_memory_active
+
+        if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
+            return None
         stale_restricted = False
         stale_rel = ""
         with self._tx(False) as conn:
@@ -7069,7 +7082,15 @@ class HubStore:
             )
         return rel_path
 
-    def sync_markdown_for_project(self, project: str) -> str | None:
+    def sync_markdown_for_project(
+        self, project: str, *, allow_legacy_scrub: bool = False
+    ) -> str | None:
+        if self.read_only or self.in_memory:
+            return None
+        from .md_memory_bridge import is_markdown_memory_active
+
+        if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
+            return None
         all_profiles = self.list_project_profiles(agent=True)
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
         profile = next((p for p in all_profiles if p["project"] == slug), None)
@@ -7110,7 +7131,15 @@ class HubStore:
             children_profiles=children_profiles,
         )
 
-    def sync_markdown_for_day(self, date_str: str) -> str | None:
+    def sync_markdown_for_day(
+        self, date_str: str, *, allow_legacy_scrub: bool = False
+    ) -> str | None:
+        if self.read_only or self.in_memory:
+            return None
+        from .md_memory_bridge import is_markdown_memory_active
+
+        if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
+            return None
         dt = datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=datetime.UTC)
         start_ms = int(dt.timestamp() * 1000)
         end_ms = start_ms + 86_400_000 - 1
@@ -7133,8 +7162,31 @@ class HubStore:
             hide_withheld_successors(conn, decisions)
         return self.markdown.write_daily(date_str, episodes, decisions)
 
-    def sync_markdown_memory_layer(self, *, refresh_projects: bool = False, existing_only: bool = False) -> list[str]:
-        """Materialize `markdown/MEMORY.md` (<=200 lines), `markdown/memories/*.md`, and missing `markdown/projects/*.md` views."""
+    def sync_markdown_memory_layer(
+        self,
+        *,
+        refresh_projects: bool = False,
+        existing_only: bool = False,
+        allow_legacy_scrub: bool = False,
+    ) -> list[str]:
+        """Reindex `memory/MEMORY.md` in Markdown-First mode, or fall back to legacy `markdown/` views."""
+        if self.read_only or self.in_memory:
+            return []
+        from .md_memory import MarkdownMemoryStore
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
+            try:
+                MarkdownMemoryStore(memory_root_dir(self.data_dir)).reindex_toc()
+            except (ValueError, OSError) as exc:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Skipping Markdown memory TOC reindex due to fail-closed error: %s", exc
+                )
+                return []
+            return ["MEMORY.md"]
+
         from .markdown_sync import _slug as _md_slug
 
         projects = self.list_projects(agent=True)
