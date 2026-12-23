@@ -655,3 +655,428 @@ def test_cli_recall_and_expand_use_read_only_under_active_sqlite_writer(tmp_path
     finally:
         writer.execute("ROLLBACK")
         writer.close()
+
+
+def test_markdown_only_memory_ui_renders_markdown_and_internal_links_jsdom(tmp_path: Path):
+    """When memory/ is enabled, Memory tab renders pure Markdown-only UI with rich prose & safe internal links."""
+    import os
+    import shutil
+    import subprocess
+
+    from context_eval.workbench import _render_workbench_html
+
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required for JSDOM UI test"
+    repo_root = Path(__file__).resolve().parents[1]
+    jsdom_dir = repo_root / "extensions" / "browser" / "node_modules"
+    if not (jsdom_dir / "jsdom").exists():
+        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=repo_root, text=True).strip()
+        common_p = Path(common) if Path(common).is_absolute() else (repo_root / common).resolve()
+        jsdom_dir = common_p.parent / "extensions" / "browser" / "node_modules"
+    assert (jsdom_dir / "jsdom").exists(), "jsdom required for Markdown UI test"
+
+    payload_path = tmp_path / "md_only_ui_payload.json"
+    payload_path.write_text(json.dumps({"html": _render_workbench_html()}), encoding="utf-8")
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const payload = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+const calls = [];
+let approvedPut = null;
+
+const mdIndexPayload = {
+  enabled: true,
+  layout: 'plan-d-shallow',
+  root: '/virtual/memory',
+  memory_md_lines: 14,
+  memory_md_cap: 50,
+  memory_md: [
+    '---',
+    'type: memory_index',
+    'layout: plan-d-shallow',
+    'as_of: "2026-12-23"',
+    '---',
+    '',
+    '# Memory',
+    '',
+    '> Pure Markdown index.',
+    '',
+    '## Projects',
+    '- [Raw Memory](projects/raw-memory/README.md) — **Core engine** note',
+    '- [EvilJS](javascript:alert(1)) — blocked',
+    '- [Escape](../../secret.md) — blocked traversal',
+    '- [FileScheme](file:///etc/passwd.md) — blocked scheme',
+    '- [NonMemoryDoc](AGENTS.md) — non-memory doc stays non-clickable',
+    '- [DocsSubdir](docs/code-standards.md) — outside memory root',
+    '- [HiddenDot](user/.hidden.md) — dotfile blocked',
+    '',
+    '## User & Rules',
+    '- [Review Card](user/review-card.md) — Pending check',
+  ].join('\n'),
+  groups: {
+    projects: [
+      { id: 'proj_raw-memory', rel_path: 'projects/raw-memory/README.md', title: 'Raw Memory', summary: 'Core engine', kind: 'project', project: 'raw-memory', status: 'active', as_of: '2026-12-23', tags: ['core'], sha256: 'aaa111' },
+    ],
+    user: [
+      { id: 'mem_rev1', rel_path: 'user/review-card.md', title: 'Review Card', summary: 'Pending check', kind: 'preference', project: null, status: 'needs_review', as_of: '2026-12-23', tags: [], sha256: 'bbb222' },
+    ],
+    decisions: [],
+    archive: [],
+  },
+  counts: { active: 1, archived: 0, pending_review: 1, projects: 1 },
+};
+
+const cardDetails = {
+  'projects/raw-memory/README.md': {
+    card: {
+      id: 'proj_raw-memory',
+      rel_path: 'projects/raw-memory/README.md',
+      title: 'Raw Memory',
+      kind: 'project',
+      project: 'raw-memory',
+      status: 'active',
+      as_of: '2026-12-23',
+      sha256: 'aaa111',
+      body: '# Raw Memory\n\n## Active Decisions\n\n- **markdown_first**: Use `plan-d-shallow` files.\n\n```python\nprint("ok")\n```\n\nSee [Review Card](user/review-card.md).\n',
+    },
+    markdown_raw: '---\nid: proj_raw-memory\n---\n\n# Raw Memory\n\n## Active Decisions\n',
+    evidence: [],
+  },
+  'user/review-card.md': {
+    card: {
+      id: 'mem_rev1',
+      rel_path: 'user/review-card.md',
+      title: 'Review Card',
+      kind: 'preference',
+      project: null,
+      status: 'needs_review',
+      as_of: '2026-12-23',
+      sha256: 'bbb222',
+      body: 'Always render **Markdown** properly instead of raw `<pre>`.',
+    },
+    markdown_raw: '---\nid: mem_rev1\n---\n\nAlways render **Markdown** properly.',
+    evidence: [],
+  },
+};
+
+const dom = new JSDOM(payload.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(w) {
+    w.__errs = [];
+    w.addEventListener('error', (e) => w.__errs.push(String(e.message || e.error || 'error')));
+    w.addEventListener('unhandledrejection', (e) => w.__errs.push(String(e.reason || 'rejection')));
+    w.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0);
+    w.cancelAnimationFrame = (id) => clearTimeout(id);
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    w.fetch = async (url, init) => {
+      const u = String(url || '');
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      calls.push(`${method} ${u}`);
+      const ok = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+      if (u.startsWith('/api/v2/md-memory/index')) return ok(mdIndexPayload);
+      if (u.startsWith('/api/v2/md-memory/cards') && method === 'GET') {
+        const q = (new URL('http://127.0.0.1:8765' + u).searchParams.get('q') || '').toLowerCase();
+        const items = q.includes('obsidian_secret_needle')
+          ? [mdIndexPayload.groups.user[0]]
+          : [];
+        return ok({ items });
+      }
+      if (u.startsWith('/api/v2/md-memory/card') && method === 'GET') {
+        const p = new URL('http://127.0.0.1:8765' + u).searchParams.get('path');
+        return ok(cardDetails[p] || { error: 'not found' });
+      }
+      if (u.startsWith('/api/v2/md-memory/card') && method === 'PUT') {
+        const bodyObj = JSON.parse(init.body || '{}');
+        if (bodyObj.title === 'Trigger 409') {
+          return { ok: false, status: 409, json: async () => ({ detail: 'conflict' }), text: async () => '{"detail":"conflict"}' };
+        }
+        approvedPut = bodyObj;
+        if (bodyObj.rel_path === 'user/review-card.md' && bodyObj.status === 'active') {
+          mdIndexPayload.groups.user[0].status = 'active';
+          mdIndexPayload.counts.pending_review = 0;
+          mdIndexPayload.counts.active = 2;
+          cardDetails['user/review-card.md'].card.status = 'active';
+        }
+        return ok({ ok: true, card: { ...cardDetails['user/review-card.md'].card, status: 'active' } });
+      }
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  const w = dom.window;
+  const doc = w.document;
+  await new Promise((r) => setTimeout(r, 220));
+  const tab = doc.getElementById('tab-memory');
+
+  // 1. Pure Markdown-Only UI: NO legacy lens tabs, NO /api/memory/atlas fetch!
+  const hasMdOnlyShell = Boolean(tab.querySelector('.mdm-only-shell'));
+  const legacyTabCount = tab.querySelectorAll('.mv2-lens-seg .md-seg-btn').length;
+  const fetchedLegacyAtlas = calls.some((c) => c.includes('/api/memory/atlas'));
+
+  // 2. MEMORY.md is rendered as rich Markdown prose (NOT raw <pre>) with safe clickable internal links
+  const tocProse = tab.querySelector('article.mdm-prose');
+  const tocHasPre = Boolean(tab.querySelector('.mdm-pre'));
+  const tocHasRawFrontmatter = Boolean(tocProse && tocProse.textContent.includes('type: memory_index'));
+  const tocH2s = Array.from(tab.querySelectorAll('article.mdm-prose h2')).map((h) => h.textContent.trim());
+  const internalLinks = Array.from(tab.querySelectorAll('article.mdm-prose a.md-internal-link')).map((a) => ({
+    text: a.textContent.trim(),
+    path: a.dataset.path,
+  }));
+  const hasJavascriptHref = Boolean(tab.querySelector('a[href^="javascript:"]'));
+  const hasTraversalLink = internalLinks.some((l) => l.path.includes('..') || l.path.includes('file:'));
+
+  // 3. Click internal link in MEMORY.md -> opens projects/raw-memory/README.md rendered as prose!
+  tab.querySelector('article.mdm-prose a.md-internal-link[data-path="projects/raw-memory/README.md"]').click();
+  await new Promise((r) => setTimeout(r, 120));
+  const cardProse = tab.querySelector('article.mdm-prose');
+  const cardH1Count = tab.querySelectorAll('article.mdm-prose h1').length; // duplicate leading H1 stripped!
+  const cardH2s = Array.from(tab.querySelectorAll('article.mdm-prose h2')).map((h) => h.textContent.trim());
+  const cardHasCodeBlock = Boolean(tab.querySelector('article.mdm-prose .md-code-block'));
+  const cardHasStrong = Boolean(tab.querySelector('article.mdm-prose strong'));
+
+  // 4. Switch to 源码 mode -> shows <pre class="mdm-pre">; back to 阅读 -> shows article.mdm-prose
+  tab.querySelector('[data-ma-action="md-set-read-mode"][data-value="source"]').click();
+  const sourceHasPre = Boolean(tab.querySelector('.mdm-pre'));
+  tab.querySelector('[data-ma-action="md-set-read-mode"][data-value="rendered"]').click();
+  const backToProse = Boolean(tab.querySelector('article.mdm-prose'));
+
+  // 5. Enter 编辑 mode & toggle 预览 -> preserves draft, disables clickable internal links in preview, handles 409 conflict
+  tab.querySelector('[data-ma-action="md-start-edit"]').click();
+  const titleInp = doc.getElementById('ma_md_ed_title');
+  const bodyArea = doc.getElementById('ma_md_ed_body');
+  titleInp.value = 'Trigger 409';
+  titleInp.dispatchEvent(new w.Event('input', { bubbles: true }));
+  bodyArea.value = '## Preview Heading\n\nLive **bold** text with [Review Card](user/review-card.md).';
+  bodyArea.dispatchEvent(new w.Event('input', { bubbles: true }));
+  tab.querySelector('[data-ma-action="md-set-edit-tab"][data-value="preview"]').click();
+  const editPreviewH2 = tab.querySelector('article.mdm-prose h2')?.textContent.trim() || '';
+  const editPreviewLinkCount = tab.querySelectorAll('article.mdm-prose a.md-internal-link').length;
+  // Save while server returns 409 -> shows conflict banner and preserves edited draft!
+  tab.querySelector('[data-ma-action="md-save-edit"]').click();
+  await new Promise((r) => setTimeout(r, 120));
+  const conflictShown = Boolean(tab.querySelector('.mdm-conflict'));
+  const conflictPreservedBody = doc.getElementById('ma_md_ed_body')?.value || '';
+  tab.querySelector('[data-ma-action="md-cancel-edit"]').click();
+
+  // 6. Toggle 待核对 filter chip -> auto-selects pending card & approves LAST pending card -> filter auto-resets, MEMORY.md returns!
+  tab.querySelector('[data-ma-action="md-toggle-pending-filter"]').click();
+  await new Promise((r) => setTimeout(r, 120));
+  const pendingSelectedTitle = tab.querySelector('.mdm-doc-title')?.textContent.trim() || '';
+  const approveBtn = tab.querySelector('[data-ma-action="md-approve-card"]');
+  if (approveBtn) approveBtn.click();
+  await new Promise((r) => setTimeout(r, 160));
+  const railHasTocAfterLastApprove = Boolean(tab.querySelector('.mdm-item--toc'));
+  const railItemCountAfterLastApprove = tab.querySelectorAll('.mdm-item').length;
+
+  // 7. Debounced body search finds hidden body needle, preserves focus, and backspacing to 1 char clears stale hits immediately!
+  const searchInp1 = doc.getElementById('maSearchInput');
+  searchInp1.focus();
+  searchInp1.value = 'obsidian_secret_needle';
+  searchInp1.dispatchEvent(new w.Event('input', { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 260));
+  const bodySearchMatchedReview = Boolean(tab.querySelector('.mdm-item[data-path="user/review-card.md"]'));
+  const searchFocusPreserved = Boolean(doc.activeElement && doc.activeElement.id === 'maSearchInput');
+  const searchInp2 = doc.getElementById('maSearchInput');
+  searchInp2.value = 'z';
+  searchInp2.dispatchEvent(new w.Event('input', { bubbles: true }));
+  const staleHitClearedOnBackspace = !tab.querySelector('.mdm-item[data-path="user/review-card.md"]');
+  tab.querySelector('[data-ma-action="clear-search"]').click();
+
+  // 8. Create form preserves <select> kind across 编辑 -> 预览 -> 编辑 and strips duplicate H1
+  tab.querySelector('[data-ma-action="md-open-create"]').click();
+  const kindSel = doc.getElementById('ma_md_new_kind');
+  const newTitle = doc.getElementById('ma_md_new_title');
+  const newBody = doc.getElementById('ma_md_new_body');
+  kindSel.value = 'decision';
+  kindSel.dispatchEvent(new w.Event('change', { bubbles: true }));
+  newTitle.value = 'C# Guide';
+  newTitle.dispatchEvent(new w.Event('input', { bubbles: true }));
+  newBody.value = '# C# Guide\n\nBody text.';
+  newBody.dispatchEvent(new w.Event('input', { bubbles: true }));
+  tab.querySelector('[data-ma-action="md-set-create-tab"][data-value="preview"]').click();
+  const createPreviewH1Count = tab.querySelectorAll('article.mdm-prose h1').length;
+  tab.querySelector('[data-ma-action="md-set-create-tab"][data-value="edit"]').click();
+  const preservedKind = doc.getElementById('ma_md_new_kind')?.value || '';
+  tab.querySelector('[data-ma-action="md-cancel-create"]').click();
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    hasMdOnlyShell,
+    legacyTabCount,
+    fetchedLegacyAtlas,
+    tocProsePresent: Boolean(tocProse),
+    tocHasPre,
+    tocHasRawFrontmatter,
+    tocH2s,
+    internalLinks,
+    hasJavascriptHref,
+    hasTraversalLink,
+    cardProsePresent: Boolean(cardProse),
+    cardH1Count,
+    cardH2s,
+    cardHasCodeBlock,
+    cardHasStrong,
+    sourceHasPre,
+    backToProse,
+    editPreviewH2,
+    editPreviewLinkCount,
+    conflictShown,
+    conflictPreservedBody,
+    pendingSelectedTitle,
+    approvedStatus: approvedPut ? approvedPut.status : null,
+    railHasTocAfterLastApprove,
+    railItemCountAfterLastApprove,
+    bodySearchMatchedReview,
+    searchFocusPreserved,
+    staleHitClearedOnBackspace,
+    createPreviewH1Count,
+    preservedKind,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"JSDOM failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    out = json.loads([ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1])
+    assert out["errs"] == []
+    assert out["hasMdOnlyShell"] is True
+    assert out["legacyTabCount"] == 0
+    assert out["fetchedLegacyAtlas"] is False
+    assert out["tocProsePresent"] is True and out["tocHasPre"] is False
+    assert out["tocHasRawFrontmatter"] is False
+    assert out["tocH2s"] == ["Projects", "User & Rules"]
+    assert out["internalLinks"] == [
+        {"text": "Raw Memory", "path": "projects/raw-memory/README.md"},
+        {"text": "Review Card", "path": "user/review-card.md"},
+    ]
+    assert out["hasJavascriptHref"] is False
+    assert out["hasTraversalLink"] is False
+    assert out["cardProsePresent"] is True
+    assert out["cardH1Count"] == 0
+    assert out["cardH2s"] == ["Active Decisions"]
+    assert out["cardHasCodeBlock"] is True
+    assert out["cardHasStrong"] is True
+    assert out["sourceHasPre"] is True
+    assert out["backToProse"] is True
+    assert out["editPreviewH2"] == "Preview Heading"
+    assert out["editPreviewLinkCount"] == 0
+    assert out["conflictShown"] is True
+    assert "Preview Heading" in out["conflictPreservedBody"]
+    assert out["pendingSelectedTitle"] == "Review Card"
+    assert out["approvedStatus"] == "active"
+    assert out["railHasTocAfterLastApprove"] is True
+    assert out["railItemCountAfterLastApprove"] == 3
+    assert out["bodySearchMatchedReview"] is True
+    assert out["searchFocusPreserved"] is True
+    assert out["staleHitClearedOnBackspace"] is True
+    assert out["createPreviewH1Count"] == 1
+    assert out["preservedKind"] == "decision"
+
+
+def test_markdown_disabled_falls_back_to_legacy_atlas_jsdom(tmp_path: Path):
+    """When /api/v2/md-memory/index returns enabled: false, Memory tab cleanly falls back to legacy SQLite atlas."""
+    import os
+    import shutil
+    import subprocess
+
+    from context_eval.workbench import _render_workbench_html
+
+    node_bin = shutil.which("node")
+    assert node_bin
+    repo_root = Path(__file__).resolve().parents[1]
+    jsdom_dir = repo_root / "extensions" / "browser" / "node_modules"
+    if not (jsdom_dir / "jsdom").exists():
+        common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=repo_root, text=True).strip()
+        common_p = Path(common) if Path(common).is_absolute() else (repo_root / common).resolve()
+        jsdom_dir = common_p.parent / "extensions" / "browser" / "node_modules"
+    assert (jsdom_dir / "jsdom").exists()
+
+    payload_path = tmp_path / "md_disabled_ui_payload.json"
+    payload_path.write_text(json.dumps({"html": _render_workbench_html()}), encoding="utf-8")
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const payload = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+const calls = [];
+const dom = new JSDOM(payload.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(w) {
+    w.__errs = [];
+    w.addEventListener('error', (e) => w.__errs.push(String(e.message || e.error || 'error')));
+    w.addEventListener('unhandledrejection', (e) => w.__errs.push(String(e.reason || 'rejection')));
+    w.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0);
+    w.cancelAnimationFrame = (id) => clearTimeout(id);
+    w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    w.fetch = async (url) => {
+      const u = String(url || '');
+      calls.push(u);
+      const ok = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+      if (u.startsWith('/api/v2/md-memory/index')) return ok({ enabled: false });
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          summary: { active_memories: 1, active_decisions: 0 },
+          memories: [{ id: 'mem_legacy1', title: 'Legacy Card', body: 'From SQLite', kind: 'preference', scope: 'global', status: 'active', updated_at: Date.now() }],
+          decisions: [],
+          project_profiles: {},
+        });
+      }
+      return ok({});
+    };
+  },
+});
+
+async function run() {
+  await new Promise((r) => setTimeout(r, 220));
+  const w = dom.window;
+  const tab = w.document.getElementById('tab-memory');
+  const mdProbeCountBefore = calls.filter((c) => c.startsWith('/api/v2/md-memory/index')).length;
+  // Second legacy reload must NOT re-probe /api/v2/md-memory/index
+  w.loadMemoryLibrary({ silent: true });
+  await new Promise((r) => setTimeout(r, 80));
+  const mdProbeCountAfter = calls.filter((c) => c.startsWith('/api/v2/md-memory/index')).length;
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    hasMdOnlyShell: Boolean(tab.querySelector('.mdm-only-shell')),
+    legacyLensTabs: tab.querySelectorAll('.mv2-lens-seg .md-seg-btn').length,
+    atlasCalls: calls.filter((c) => c.startsWith('/api/memory/atlas')).length,
+    mdProbeCountBefore,
+    mdProbeCountAfter,
+  }));
+  process.exit(0);
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"""
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(jsdom_dir)
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(payload_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"JSDOM failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    out = json.loads([ln for ln in proc.stdout.strip().splitlines() if ln.strip()][-1])
+    assert out["errs"] == []
+    assert out["hasMdOnlyShell"] is False
+    assert out["legacyLensTabs"] >= 3
+    assert out["atlasCalls"] >= 2
+    assert out["mdProbeCountAfter"] == out["mdProbeCountBefore"]
