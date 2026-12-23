@@ -25,7 +25,17 @@ from typing import Any
 
 import pytest
 
-from context_eval.daily_review import EXTRACTED_VERDICTS
+EXTRACTED_VERDICTS: frozenset[str] = frozenset(
+    {
+        "accurate",
+        "over_extrapolated",
+        "incomplete_citation",
+        "wrong_supersession",
+        "stale",
+        "wrong_scope",
+        "noise",
+    }
+)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SEED_PATH = _REPO_ROOT / "benchmarks" / "suites" / "rawmemory_v2_seed.json"
@@ -334,7 +344,7 @@ def test_seed_suite_schema_and_balanced_coverage() -> None:
 
         for trap in rubric["negative_traps"]:
             assert trap["expected_verdict"] in EXTRACTED_VERDICTS, (
-                f"Trap verdict {trap['expected_verdict']!r} not aligned with daily_review.EXTRACTED_VERDICTS"
+                f"Trap verdict {trap['expected_verdict']!r} not aligned with EXTRACTED_VERDICTS"
             )
             assert trap["candidate_text"].strip()
             assert trap["why_bad"].strip()

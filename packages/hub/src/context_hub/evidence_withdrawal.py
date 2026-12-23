@@ -118,7 +118,8 @@ def plan_updates(
     # Queue atomic Markdown-First withdrawal whenever L0 evidence is deleted, corrected, or restricted.
     from .md_memory_bridge import is_markdown_memory_active
 
-    if is_markdown_memory_active(store.data_dir):
+    md_active = is_markdown_memory_active(store.data_dir)
+    if md_active:
         if withdraw_md is True:
             updates.update(("md_memory", rid) for rid in ids)
         elif withdraw_md is None:
@@ -185,7 +186,11 @@ def plan_updates(
 def plan_memory_updates(
     store: HubStore, conn: sqlite3.Connection, projects: set[str | None], now: int,
 ) -> None:
-    """Refresh only existing generated pages for the affected projects and index."""
+    """Refresh only existing generated pages for the affected projects and index (legacy mode only)."""
+    from .md_memory_bridge import is_markdown_memory_active
+
+    if is_markdown_memory_active(store.data_dir):
+        return
     root = store.markdown.root
     if not root.is_dir() or root.is_symlink() or not any(root.iterdir()):
         return
@@ -197,7 +202,11 @@ def plan_memory_updates(
 def plan_decision_updates(
     store: HubStore, conn: sqlite3.Connection, decision_id: str, now: int,
 ) -> None:
-    """Refresh generated pages listing a decision without withdrawing its raw events."""
+    """Refresh generated pages listing a decision without withdrawing its raw events (legacy mode only)."""
+    from .md_memory_bridge import is_markdown_memory_active
+
+    if is_markdown_memory_active(store.data_dir):
+        return
     root = store.markdown.root
     if not root.is_dir() or root.is_symlink() or not any(root.iterdir()):
         return
@@ -251,25 +260,25 @@ def flush_updates(store: HubStore) -> None:
             if r["item"] not in recorded:
                 store.raw_log.record_tombstone(r["item"], r["changed_at"])
     md = store.markdown
-    if not md.root.is_symlink():
+    if not md.root.is_symlink() and md.root.is_dir():
         for kind, key in sorted(pending):
             if kind == "episode":
                 with store._tx(False) as conn:
                     row = conn.execute("SELECT markdown_path FROM episodes WHERE id=?", (key,)).fetchone()
                 if row and row[0] and md.matches_generated(Path(row[0]), "episode", id=key):
-                    store.sync_markdown_for_episode(key)
+                    store.sync_markdown_for_episode(key, allow_legacy_scrub=True)
             elif kind == "day" and md.matches_generated(Path("daily") / f"{key}.md", "daily", date=key):
-                store.sync_markdown_for_day(key)
+                store.sync_markdown_for_day(key, allow_legacy_scrub=True)
             elif kind == "project" and md.matches_generated(
                 Path("projects") / f"{_slug(key, 64)}.md", "project", project=key
             ):
-                store.sync_markdown_for_project(key)
+                store.sync_markdown_for_project(key, allow_legacy_scrub=True)
         if ("index", "memory") in pending and (
             md.matches_generated(Path("MEMORY.md"), "memory_index")
             or any(md.matches_generated(Path("memories") / f"{name}.md", "memory_view")
                    for name in ("facts", "preferences", "manual", "workflows"))
         ):
-            store.sync_markdown_memory_layer(existing_only=True)
+            store.sync_markdown_memory_layer(existing_only=True, allow_legacy_scrub=True)
     md_withdraw_ids = {key for kind, key in pending if kind == "md_memory"}
     if md_withdraw_ids:
         from .md_memory import MarkdownMemoryStore

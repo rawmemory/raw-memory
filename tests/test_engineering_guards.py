@@ -171,9 +171,6 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     forbidden = re.compile(r"(?:wechat|微信|com\.tencent\.|feishu|飞书|\blark\b|telegram)", re.IGNORECASE)
     files_to_check: list[Path] = [
         _REPO_ROOT / "packages/eval/src/context_eval/workbench.py",
-        _REPO_ROOT / "packages/eval/src/context_eval/daily_review.py",
-        _REPO_ROOT / "packages/eval/src/context_eval/shadow_compare.py",
-        _REPO_ROOT / "packages/eval/src/context_eval/workbench_daily_review.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_channels_vault.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_diagnostics.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_knowledge.py",
@@ -273,9 +270,9 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
 
 
 def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:
-    # 1. Every modular JS asset (including standalone /daily-review UI) MUST pass `node --check`
+    # 1. Every modular JS asset MUST pass `node --check`
     if shutil.which("node"):
-        for name in (*_WORKBENCH_JS_MODULES, "daily_review.js"):
+        for name in _WORKBENCH_JS_MODULES:
             asset = _ASSETS_DIR / name
             assert asset.is_file(), f"Missing workbench JS module: {name}"
             subprocess.run(["node", "--check", str(asset)], check=True, timeout=10.0)
@@ -285,12 +282,12 @@ def test_workbench_modular_assets_syntax_and_serving(tmp_path: Path) -> None:
     HubStore(hub_dir)
     client = TestClient(create_workbench_app(hub_dir))
 
-    for css_name in ("workbench.css", "daily_review.css"):
+    for css_name in ("workbench.css",):
         r_css = client.get(f"/assets/{css_name}")
         assert r_css.status_code == 200
         assert "text/css" in r_css.headers["content-type"]
 
-    for name in (*_WORKBENCH_JS_MODULES, "daily_review.js"):
+    for name in _WORKBENCH_JS_MODULES:
         r_js = client.get(f"/assets/{name}")
         assert r_js.status_code == 200
         assert "javascript" in r_js.headers["content-type"]

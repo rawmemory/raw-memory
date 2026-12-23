@@ -13,7 +13,7 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 | **Scheduled Headless AutoDream Engine** | `packages/hub/src/context_hub/dream_runner.py`<br>`packages/hub/src/context_hub/voice_fast_path.py`<br>`packages/hub/src/context_hub/wiki_v6.py`<br>`packages/collectors/src/context_collectors/service.py` | Zero bundled paid LLM keys: pluggable local Agent CLI sandboxes (`claude`, `codex`, `gemini`, `agy`) + optional user-configured local/OpenAI-compatible endpoint (env-var key ref only), deterministic Stage-1 redacted daily brief + low-signal episode auto-triage, deterministic Phase-5 memory lifecycle sweep (TTL expiry, forgetting-curve decay, conflict detection, strict multi-day/multi-evidence Procedural Memory promotion with fail-closed `local_only` boundary), anti-echo sentinel, atomic PID lock, `dream_runs` audit ledger, macOS `StartCalendarInterval` (`app.rawmemory.dream`) wake catch-up, **Dual-Track Curation** (high-frequency isolated `voice_fast_path` via `raw-memory dream voice-fast` + non-blocking `raw-collectors watch` trigger on 10m post-speech idle / 30m max-wait, plus scheduled Slow-Track 15m active-session idle guard & 30m `stale_inventory` auto-retry). | `uv run pytest tests/test_daily_autodream.py tests/test_voice_fast_path_and_dream_resilience.py tests/test_phase5_lifecycle_and_procedural.py tests/test_wiki_v6_pipeline.py` |
 | **Encrypted Vault for Agent** | `packages/vault/src/context_vault/`<br>`native/RawMemoryApp/Sources/RawMemoryApp/VaultApprovalManager.swift` | Per-record AES-256-GCM encryption in isolated SQLite vault; 3-tier local consumption (`agent_readable` T1 projection, `approval_required` T2 owner-authenticated single-use release, `blind_only` T3 hard-blocked from plaintext — consumed strictly via redacted `blind_exec`, `blind_copy` concealed clipboard with TTL auto-clear, `blind_http` strict `allowed_hosts` HTTPS proxy with optional multipart attachment upload, or origin-bound single-use `blind_grant` / MV3 pull); encrypted document/ID image attachments (`JPEG`/`PNG`/`WebP`/`HEIC`/`PDF`, strict magic-bytes validation, 20 MiB cap, semantic slots, atomic `0o600` `.enc` writes, never `agent_readable`, owner-approved `scoped_file` `0o700`/`0o400` TTL delivery with copy-only watermarking & immediate wipe on lock/startup); native macOS Touch ID (`touchIDAuthenticationAllowableReuseDuration = 0`, non-synchronizable Keychain) & concealed clipboard copy (`ConcealedType` / `TransientType`). | `uv run pytest tests/test_new_channels_and_vault.py tests/test_vault_tiered_consumption.py tests/test_vault_delivery_and_http_proxy.py tests/test_vault_attachments_e2e.py` |
 | **Native macOS Desktop Shell (`Raw Memory.app`)** | `native/RawMemoryApp/Sources/RawMemoryApp/`<br>`native/RawMemoryApp/scripts/build_app.sh` | Neutral menu-bar shell (`LSUIElement`), 0ms event-driven focus sensor, dual-layer AppKit drag (`TitlebarDragNSView` + `windowDrag` JS bridge), explicit Edit menu & `⌘R` reload, clean ad-hoc signing (`SIGN_IDENTITY="-"`) for public releases. | `make app` |
-| **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/daily_review.py`<br>`packages/eval/src/context_eval/shadow_compare.py`<br>`packages/eval/src/context_eval/workbench_daily_review.py`<br>`packages/eval/src/context_eval/workbench_assets/daily_review.{html,css,js}`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks, Claim-to-Evidence fidelity checks, standalone `/daily-review` Precision + Recall daily evaluation studio (single active production version per day, atomic ledger, opt-in live sync, 7/30d failure analytics, Golden Extraction Eval Set export, human-confirmed `SKILL.md` calibration proposals), and offline isolated shadow version comparator (`raw-memory-eval daily-review --compare`) for Agent-driven multi-version A/B testing without polluting live `hub.sqlite3`. | `uv run pytest tests/test_standard_benchmarks_and_workbench.py tests/test_daily_memory_review.py tests/test_shadow_version_compare.py` |
+| **Meta Eval & Benchmarks** | `packages/eval/src/context_eval/fidelity.py`<br>`packages/eval/src/context_eval/frozen_bench.py`<br>`packages/eval/src/context_eval/standard_benchmarks.py` | Reproducible LoCoMo / LongMemEval / RFC-0003 benchmarks and Claim-to-Evidence fidelity checks. (Legacy `/daily-review` and `shadow_compare.py` retired in `REC-307`.) | `uv run pytest tests/test_standard_benchmarks_and_workbench.py` |
 
 ### Local retrieval benchmarks
 
@@ -184,24 +184,6 @@ Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test
 
 Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily_autodream.py tests/test_cloud_lightweight_model_tier.py tests/test_voice_dream_pipeline.py tests/test_daily_extraction_review.py`.
 
-### Daily review recovery
-
-- Under `eval/daily_reviews`, the dated `reviews` file contains final verdicts and day notes.
-  `daily_reviews.jsonl` preserves successive item ratings. `snapshots` holds the review
-  context. Golden exports omit safe-to-skip controls and cannot restore the ledger.
-- Item and day saves keep a private, atomic `recovery/YYYY-MM-DD.json` copy under the
-  same lock. Before each save, verify both copies where present and check the
-  latest logged rating for every item on the date against the day file. A rollback
-  by even a complete line can lose an edit. Reject redirected ledger files.
-  These writes span multiple files. An interrupted write can require reconciliation.
-- On a mismatch, stop writes. Preserve both files, the ledger, snapshots, index and
-  `eval/human_adjudications.jsonl` before recovery. Compare the latest rating for each
-  date and item key with each copy, including edits. Check day notes separately.
-  Restore matching copies from verified data while writers are stopped. Never replay
-  the live annotate or revert action. Keep independent backups outside the data directory.
-
-Verify with `uv run pytest tests/test_daily_memory_review.py`.
-
 ### Project recall and memory corrections
 
 - `project_resolver.py` preserves explicit filters. A project miss cannot substitute global
@@ -347,3 +329,14 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   provides the `Markdown` lens for browsing/editing `.md` files with `expected_sha256` `409` guards
   and one-click Finder / external-editor launch.
 - Verify with `uv run pytest tests/test_md_memory_consumers.py tests/test_md_memory_core.py tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_engineering_guards.py`.
+
+### Legacy Dual-Projection Cutover & Cleanup (`REC-307`)
+
+- Once `<data_dir>/memory/` (`plan-d-shallow`) is active, `HubStore.sync_markdown_*` and
+  `evidence_withdrawal` stop emitting legacy `markdown/` dual-projection writes and maintain
+  `memory/MEMORY.md` directly.
+- Retired legacy `/daily-review` & `shadow_compare` studio (~7,500 LOC removed).
+- `raw-memory cleanup-legacy [--yes]` verifies `memory/` passes strict `memory-lint` before
+  backing up and removing deprecated `markdown/` and empty `knowledge_cards.sqlite3` into
+  `<data_dir>/backups/legacy-cleanup-<timestamp>/`.
+- Verify with `uv run pytest tests/test_md_memory_phase3_cleanup.py tests/test_engineering_guards.py`.

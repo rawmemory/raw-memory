@@ -1580,69 +1580,74 @@ class MarkdownMemoryStore:
             # 5. Optional L0 SQLite provenance & privacy check (fail-closed if path explicitly passed)
             if l0_db_path is not None:
                 db_file = Path(l0_db_path).expanduser()
-                if not db_file.is_file():
+                if db_file.is_symlink():
+                    errors.append(f"Forbidden symlink L0 database for provenance check: {db_file}")
+                elif not db_file.is_file():
                     errors.append(f"Missing L0 database for provenance check: {db_file}")
                 else:
                     uri = f"{db_file.resolve().as_uri()}?mode=ro"
-                    con = sqlite3.connect(uri, uri=True, timeout=15)
                     try:
-                        now_t = now_ms()
-                        active_ev_refs: set[str] = set()
-                        all_ev_refs: set[str] = set()
-                        for rel, ent in (manifest.get("entries") or {}).items():
-                            if not isinstance(ent, dict):
-                                continue
-                            is_live = not rel.startswith(f"{ARCHIVE_DIR}/") and (
-                                str(ent.get("status") or "active") in {"active", "needs_review"}
-                            )
-                            for eid in ent.get("evidence_ids") or []:
-                                if isinstance(eid, str) and eid.strip():
-                                    s_eid = eid.strip()
-                                    all_ev_refs.add(s_eid)
-                                    if is_live:
-                                        active_ev_refs.add(s_eid)
-                        ref_list = sorted(all_ev_refs)
-                        if ref_list:
-                            found_map: dict[str, tuple[str, str, int, int | None]] = {}
-                            for i in range(0, len(ref_list), 500):
-                                ch = ref_list[i : i + 500]
-                                ph = ",".join("?" for _ in ch)
-                                for rid, src, tier, deleted, valid_until in con.execute(
-                                    f"SELECT id, source, privacy_tier, deleted, valid_until "
-                                    f"FROM raw_events WHERE id IN ({ph})",
-                                    ch,
-                                ).fetchall():
-                                    found_map[str(rid)] = (
-                                        str(src or ""),
-                                        str(tier or ""),
-                                        int(deleted or 0),
-                                        valid_until,
-                                    )
-                            for eid in ref_list:
-                                row = found_map.get(eid)
-                                if row is None:
-                                    if eid in active_ev_refs:
-                                        errors.append(f"Missing L0 evidence_id in manifest: {eid}")
-                                else:
-                                    src, tier, deleted, valid_until = row
-                                    if not ordinary_source(src):
-                                        errors.append(
-                                            f"Privacy leak: reserved vault source in manifest: {eid}"
+                        con = sqlite3.connect(uri, uri=True, timeout=15)
+                        try:
+                            now_t = now_ms()
+                            active_ev_refs: set[str] = set()
+                            all_ev_refs: set[str] = set()
+                            for rel, ent in (manifest.get("entries") or {}).items():
+                                if not isinstance(ent, dict):
+                                    continue
+                                is_live = not rel.startswith(f"{ARCHIVE_DIR}/") and (
+                                    str(ent.get("status") or "active") in {"active", "needs_review"}
+                                )
+                                for eid in ent.get("evidence_ids") or []:
+                                    if isinstance(eid, str) and eid.strip():
+                                        s_eid = eid.strip()
+                                        all_ev_refs.add(s_eid)
+                                        if is_live:
+                                            active_ev_refs.add(s_eid)
+                            ref_list = sorted(all_ev_refs)
+                            if ref_list:
+                                found_map: dict[str, tuple[str, str, int, int | None]] = {}
+                                for i in range(0, len(ref_list), 500):
+                                    ch = ref_list[i : i + 500]
+                                    ph = ",".join("?" for _ in ch)
+                                    for rid, src, tier, deleted, valid_until in con.execute(
+                                        f"SELECT id, source, privacy_tier, deleted, valid_until "
+                                        f"FROM raw_events WHERE id IN ({ph})",
+                                        ch,
+                                    ).fetchall():
+                                        found_map[str(rid)] = (
+                                            str(src or ""),
+                                            str(tier or ""),
+                                            int(deleted or 0),
+                                            valid_until,
                                         )
-                                    elif tier not in {"shareable", "redacted"}:
-                                        errors.append(
-                                            f"Privacy leak: non-shareable ({tier}) evidence_id in manifest: {eid}"
-                                        )
-                                    elif eid in active_ev_refs and deleted != 0:
-                                        errors.append(f"Deleted L0 evidence_id still cited: {eid}")
-                                    elif (
-                                        eid in active_ev_refs
-                                        and valid_until is not None
-                                        and int(valid_until) <= now_t
-                                    ):
-                                        errors.append(f"Expired L0 evidence_id still cited: {eid}")
-                    finally:
-                        con.close()
+                                for eid in ref_list:
+                                    row = found_map.get(eid)
+                                    if row is None:
+                                        if eid in active_ev_refs:
+                                            errors.append(f"Missing L0 evidence_id in manifest: {eid}")
+                                    else:
+                                        src, tier, deleted, valid_until = row
+                                        if not ordinary_source(src):
+                                            errors.append(
+                                                f"Privacy leak: reserved vault source in manifest: {eid}"
+                                            )
+                                        elif tier not in {"shareable", "redacted"}:
+                                            errors.append(
+                                                f"Privacy leak: non-shareable ({tier}) evidence_id in manifest: {eid}"
+                                            )
+                                        elif eid in active_ev_refs and deleted != 0:
+                                            errors.append(f"Deleted L0 evidence_id still cited: {eid}")
+                                        elif (
+                                            eid in active_ev_refs
+                                            and valid_until is not None
+                                            and int(valid_until) <= now_t
+                                        ):
+                                            errors.append(f"Expired L0 evidence_id still cited: {eid}")
+                        finally:
+                            con.close()
+                    except sqlite3.Error as exc:
+                        errors.append(f"Unable to read L0 database for provenance check: {exc}")
 
         return {
             "ok": not errors,
@@ -2268,3 +2273,309 @@ def migrate_sqlite_to_markdown_memory(
         "counts": counts,
         "lint": lint_res,
     }
+
+
+def _path_size_bytes(path: Path) -> tuple[int, int]:
+    """Return `(file_count, total_bytes)` without following symlinks."""
+    if path.is_symlink():
+        return 0, 0
+    if path.is_file():
+        try:
+            return 1, path.stat().st_size
+        except OSError:
+            return 1, 0
+    if not path.is_dir():
+        return 0, 0
+    files = 0
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_symlink() or not p.is_file():
+            continue
+        files += 1
+        with contextlib.suppress(OSError):
+            total += p.stat().st_size
+    return files, total
+
+
+_KC_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
+_KC_EMPTY_TABLES = ("knowledge_cards", "knowledge_items", "knowledge_links")
+
+
+def _kc_tables_are_empty(con: sqlite3.Connection) -> bool:
+    """Return True strictly when `knowledge_cards` exists and all knowledge tables have 0 rows."""
+    tables = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    if "knowledge_cards" not in tables:
+        return False
+    for tbl in _KC_EMPTY_TABLES:
+        if tbl in tables and int(con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]) > 0:
+            return False
+    return True
+
+
+def _inspect_empty_knowledge_cards_db_ro(db_path: Path) -> tuple[bool, str]:
+    """Read-only check for dry-run cleanup: fail closed on active WAL/SHM/journal or non-empty tables."""
+    journal_p = db_path.parent / f"{db_path.name}-journal"
+    wal_p = db_path.parent / f"{db_path.name}-wal"
+    shm_p = db_path.parent / f"{db_path.name}-shm"
+    if journal_p.exists() or shm_p.exists():
+        return False, "active_wal_or_journal"
+    if wal_p.exists():
+        try:
+            if wal_p.stat().st_size > 0:
+                return False, "active_wal_or_journal"
+        except OSError:
+            return False, "active_wal_or_journal"
+    uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        try:
+            if not _kc_tables_are_empty(con):
+                return False, "non_empty_or_unreadable"
+            return True, "empty"
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False, "non_empty_or_unreadable"
+
+
+def _lock_empty_knowledge_cards_db(db_path: Path) -> tuple[sqlite3.Connection | None, str]:
+    """Checkpoint WAL, acquire EXCLUSIVE lock, and re-verify 0 rows across all knowledge tables.
+
+    Caller owns closing the returned connection when non-None.
+    """
+    journal_p = db_path.parent / f"{db_path.name}-journal"
+    wal_p = db_path.parent / f"{db_path.name}-wal"
+    if journal_p.exists():
+        return None, "active_wal_or_journal"
+    uri = f"{db_path.resolve().as_uri()}?mode=rw"
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.5, isolation_level=None)
+        chk = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if chk is not None and int(chk[0]) != 0:
+            con.close()
+            return None, "db_busy_or_active_wal"
+        con.execute("BEGIN EXCLUSIVE")
+        if journal_p.exists():
+            con.execute("ROLLBACK")
+            con.close()
+            return None, "active_wal_or_journal"
+        if wal_p.exists():
+            try:
+                if wal_p.stat().st_size > 0:
+                    con.execute("ROLLBACK")
+                    con.close()
+                    return None, "db_busy_or_active_wal"
+            except OSError:
+                con.execute("ROLLBACK")
+                con.close()
+                return None, "db_busy_or_active_wal"
+        if not _kc_tables_are_empty(con):
+            con.execute("ROLLBACK")
+            con.close()
+            return None, "non_empty_or_unreadable"
+        return con, "empty"
+    except sqlite3.OperationalError:
+        if con is not None:
+            with contextlib.suppress(sqlite3.Error):
+                con.execute("ROLLBACK")
+            with contextlib.suppress(sqlite3.Error):
+                con.close()
+        return None, "db_busy_or_active_wal"
+    except sqlite3.Error:
+        if con is not None:
+            with contextlib.suppress(sqlite3.Error):
+                con.execute("ROLLBACK")
+            with contextlib.suppress(sqlite3.Error):
+                con.close()
+        return None, "non_empty_or_unreadable"
+
+
+def _close_kc_lock(con: sqlite3.Connection | None) -> None:
+    if con is None:
+        return
+    with contextlib.suppress(sqlite3.Error):
+        con.execute("ROLLBACK")
+    with contextlib.suppress(sqlite3.Error):
+        con.close()
+
+
+def cleanup_legacy_artifacts(
+    data_dir: Path | str,
+    *,
+    dry_run: bool = True,
+    check_l0: bool = True,
+) -> dict[str, Any]:
+    """Safely archive & remove deprecated dual-projection `markdown/` and empty `knowledge_cards.sqlite3`.
+
+    Fail-closed prerequisites:
+    - `<data_dir>` and `<data_dir>/memory/` MUST exist (non-symlink) and pass strict `lint()`.
+    - When `check_l0=True`, `<data_dir>/hub.sqlite3` MUST exist (non-symlink) and pass L0 provenance lint.
+    - Never touches `hub.sqlite3`, `raw/`, `blobs/`, `vault/`, `memory/`, or non-empty/busy `knowledge_cards.sqlite3`.
+    - Moves removed artifacts into `<data_dir>/backups/legacy-cleanup-<timestamp>/` with rollback on partial failure.
+    """
+    root = Path(data_dir).expanduser()
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"Invalid Hub data directory: {root}")
+    mem_dir = root / "memory"
+    if mem_dir.is_symlink() or not mem_dir.is_dir():
+        raise ValueError(f"Markdown-First memory directory is not initialized: {mem_dir}")
+
+    ms = MarkdownMemoryStore(mem_dir)
+    db_path = root / "hub.sqlite3"
+    if check_l0:
+        if db_path.is_symlink():
+            raise ValueError(f"Symlinked L0 database is forbidden: {db_path}")
+        l0_check: Path | None = db_path
+    else:
+        l0_check = None
+    lint_res = ms.lint(l0_db_path=l0_check)
+    if not lint_res["ok"]:
+        raise RuntimeError(
+            f"Refusing legacy cleanup because memory/ failed lint: {lint_res['errors']}"
+        )
+
+    candidates: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    legacy_md = root / "markdown"
+    if legacy_md.is_symlink():
+        skipped.append({"path": str(legacy_md), "reason": "symlink_refused"})
+    elif legacy_md.is_dir():
+        f_cnt, b_cnt = _path_size_bytes(legacy_md)
+        candidates.append(
+            {
+                "kind": "legacy_markdown_projection",
+                "path": str(legacy_md),
+                "files": f_cnt,
+                "bytes": b_cnt,
+            }
+        )
+
+    kc_db = root / "knowledge_cards.sqlite3"
+    kc_sidecars = [root / f"knowledge_cards.sqlite3{s}" for s in _KC_SIDECAR_SUFFIXES]
+    kc_con: sqlite3.Connection | None = None
+    try:
+        if any(p.is_symlink() for p in kc_sidecars):
+            skipped.append({"path": str(kc_db), "reason": "symlink_refused"})
+        elif kc_db.is_file():
+            if dry_run:
+                is_empty, reason = _inspect_empty_knowledge_cards_db_ro(kc_db)
+            else:
+                kc_con, reason = _lock_empty_knowledge_cards_db(kc_db)
+                is_empty = kc_con is not None
+            if is_empty:
+                for suffix in ("", "-wal", "-shm"):
+                    p = root / f"knowledge_cards.sqlite3{suffix}"
+                    if p.is_file() and not p.is_symlink():
+                        f_cnt, b_cnt = _path_size_bytes(p)
+                        candidates.append(
+                            {
+                                "kind": "empty_knowledge_cards_db",
+                                "path": str(p),
+                                "files": f_cnt,
+                                "bytes": b_cnt,
+                            }
+                        )
+            else:
+                skipped.append({"path": str(kc_db), "reason": reason})
+
+        total_bytes = sum(int(c["bytes"]) for c in candidates)
+        total_files = sum(int(c["files"]) for c in candidates)
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "backup_dir": None,
+                "candidates": candidates,
+                "skipped": skipped,
+                "reclaimable_files": total_files,
+                "reclaimable_bytes": total_bytes,
+                "lint": lint_res,
+            }
+
+        if not candidates:
+            return {
+                "ok": True,
+                "dry_run": False,
+                "backup_dir": None,
+                "moved": [],
+                "skipped": skipped,
+                "reclaimed_files": 0,
+                "reclaimed_bytes": 0,
+                "lint": lint_res,
+            }
+
+        b_root = root / "backups"
+        if b_root.is_symlink():
+            raise ValueError(f"Symlinked backups directory is forbidden: {b_root}")
+        if b_root.exists() and not b_root.is_dir():
+            raise ValueError(f"Backups path exists and is not a directory: {b_root}")
+        b_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup_dir: Path | None = None
+        for n in range(1, 1000):
+            suffix = "" if n == 1 else f"-{n}"
+            cand = b_root / f"legacy-cleanup-{stamp}{suffix}"
+            if cand.is_symlink():
+                continue
+            try:
+                cand.mkdir(parents=False, exist_ok=False, mode=0o700)
+                backup_dir = cand
+                break
+            except FileExistsError:
+                continue
+        if backup_dir is None:
+            raise RuntimeError("Unable to allocate unique legacy cleanup backup directory")
+
+        moved: list[dict[str, Any]] = []
+        moved_pairs: list[tuple[Path, Path]] = []
+        try:
+            for item in candidates:
+                src = Path(item["path"])
+                if src.is_symlink() or not src.exists():
+                    continue
+                dst = backup_dir / src.name
+                shutil.move(str(src), str(dst))
+                moved_pairs.append((src, dst))
+                moved.append({**item, "backup_path": str(dst)})
+                # Release EXCLUSIVE lock right after moving the main SQLite file so
+                # sidecar cleanup runs against the detached file descriptor.
+                if kc_con is not None and src == kc_db:
+                    _close_kc_lock(kc_con)
+                    kc_con = None
+        except Exception:
+            _close_kc_lock(kc_con)
+            kc_con = None
+            for src, dst in reversed(moved_pairs):
+                if dst.exists() and not src.exists():
+                    with contextlib.suppress(Exception):
+                        shutil.move(str(dst), str(src))
+            with contextlib.suppress(OSError):
+                backup_dir.rmdir()
+            raise
+
+        if not moved:
+            with contextlib.suppress(OSError):
+                backup_dir.rmdir()
+            backup_dir = None
+
+        return {
+            "ok": True,
+            "dry_run": False,
+            "backup_dir": str(backup_dir) if backup_dir else None,
+            "moved": moved,
+            "skipped": skipped,
+            "reclaimed_files": sum(int(m["files"]) for m in moved),
+            "reclaimed_bytes": sum(int(m["bytes"]) for m in moved),
+            "lint": lint_res,
+        }
+    finally:
+        _close_kc_lock(kc_con)
