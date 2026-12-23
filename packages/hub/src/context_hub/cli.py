@@ -268,6 +268,27 @@ def _format_recall_plain(
         if lc_lines:
             sections.append(("Live Context", lc_lines))
 
+    md_mem = payload.get("markdown_memory")
+    md_cards = (md_mem.get("cards") or []) if isinstance(md_mem, dict) else []
+    if md_cards:
+        md_lines: list[str] = []
+        seen_ids = set(hit_ids)
+        for item in md_cards:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or item.get("rel_path") or "")
+            if not cid or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            hit_ids.append(cid)
+            kind_s = str(item.get("kind") or "memory")
+            proj_s = f"/{item['project']}" if item.get("project") else ""
+            title = _compact_snip(item.get("title") or item.get("rel_path") or "", 70)
+            snip = _compact_snip(item.get("summary") or item.get("body") or "", snip_cap)
+            md_lines.append(f"- [{cid}] ({kind_s}{proj_s}) {title}: {snip}")
+        if md_lines:
+            sections.insert(0, ("Markdown Memory", md_lines))
+
     kv = payload.get("knowledge_vault")
     kv_entries = (kv.get("hits") or kv.get("items") or []) if isinstance(kv, dict) else []
     if kv_entries:
@@ -401,15 +422,20 @@ def _format_expand_plain(payload: dict[str, Any], *, budget: int = 800) -> tuple
                 ev_vtag = _voice_status_tag(ev)
                 lines.append(f"- [{ev.get('id', '')}] ({ev.get('source', '')}{ev_vtag}) {ev.get('title', '')}: {ev_txt}")
 
-    evidence = rec.get("evidence")
+    evidence = rec.get("evidence") if isinstance(rec.get("evidence"), list) else payload.get("evidence")
     if isinstance(evidence, list) and evidence:
         lines.append("")
         lines.append("## Provenance Evidence")
-        for ev in evidence:
-            if isinstance(ev, dict):
-                ev_txt = _compact_snip(ev.get("body_text") or ev.get("snippet") or "", 320)
-                ev_vtag = _voice_status_tag(ev)
-                lines.append(f"- [{ev.get('id', '')}] ({ev.get('source', '')}{ev_vtag}) {ev_txt}")
+        for raw_ev in evidence:
+            if not isinstance(raw_ev, dict):
+                continue
+            ev = raw_ev.get("record") if isinstance(raw_ev.get("record"), dict) else raw_ev
+            ev_txt = _compact_snip(
+                ev.get("body_text") or ev.get("snippet") or ev.get("body") or "",
+                320,
+            )
+            ev_vtag = _voice_status_tag(ev)
+            lines.append(f"- [{ev.get('id', '')}] ({ev.get('source', '')}{ev_vtag}) {ev_txt}")
 
     win = payload.get("exchange_window")
     if isinstance(win, dict):
@@ -561,25 +587,38 @@ def _render_hook_context_output(
     if is_agent_injection_paused(root):
         return "{}" if fmt in {"claude", "antigravity"} else ""
 
-    db_path = root / "hub.sqlite3"
+    from .md_memory_bridge import is_markdown_memory_active, render_markdown_hook_context
+
     hot_md = ""
-    if db_path.is_file():
-        store = HubStore(root)
-        try:
-            eff_project = (project or "").strip() or None
-            if eff_project is None and (cwd is not None or auto_project):
-                target_cwd = Path(cwd) if cwd is not None else Path.cwd()
-                eff_project = _infer_project_from_cwd(store, target_cwd)
-            hot_md = store.render_hot_memory_index(
-                max_lines=max_lines,
-                max_bytes=max_bytes,
-                agent=True,
-                include_dream_hint=include_dream_hint,
-                project=eff_project,
-                max_tokens=max_tokens,
-            )
-        finally:
-            store.close()
+    if is_markdown_memory_active(root):
+        hot_md = render_markdown_hook_context(
+            root,
+            max_lines=max_lines,
+            max_bytes=max_bytes,
+            project=project,
+            cwd=cwd,
+            auto_project=auto_project,
+            max_tokens=max_tokens,
+        )
+    else:
+        db_path = root / "hub.sqlite3"
+        if db_path.is_file():
+            store = HubStore(root)
+            try:
+                eff_project = (project or "").strip() or None
+                if eff_project is None and (cwd is not None or auto_project):
+                    target_cwd = Path(cwd) if cwd is not None else Path.cwd()
+                    eff_project = _infer_project_from_cwd(store, target_cwd)
+                hot_md = store.render_hot_memory_index(
+                    max_lines=max_lines,
+                    max_bytes=max_bytes,
+                    agent=True,
+                    include_dream_hint=include_dream_hint,
+                    project=eff_project,
+                    max_tokens=max_tokens,
+                )
+            finally:
+                store.close()
 
     if fmt == "claude":
         if not hot_md.strip():
@@ -1480,11 +1519,39 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "recall":
+        from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
+
         root = Path(args.data_dir).expanduser()
         db_path = root / "hub.sqlite3"
         query_str = " ".join(args.query).strip() if args.query else ""
         budget = max(60, min(int(args.budget or 600), 4000))
         if not db_path.is_file():
+            if is_markdown_memory_active(root):
+                md_pack = recall_markdown_memory(
+                    root,
+                    query=query_str or None,
+                    project=args.project,
+                    scope=args.scope,
+                    limit=8,
+                    max_tokens=budget,
+                )
+                payload = {
+                    "active_decisions": [],
+                    "memories": [],
+                    "episodes": [],
+                    "raw_evidence": [],
+                    "markdown_memory": md_pack,
+                }
+                if args.as_json:
+                    out_obj = {"ok": True, "budget": budget, **payload}
+                    out_obj["estimated_tokens"] = estimate_text_tokens(
+                        json.dumps(out_obj, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+                else:
+                    rendered, _, _ = _format_recall_plain(payload, budget=budget, brief=bool(args.brief))
+                    print(rendered)
+                return 0
             empty_payload = {
                 "ok": True,
                 "empty": True,
@@ -1533,17 +1600,43 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "expand":
+        from .md_memory_bridge import expand_markdown_card, is_markdown_memory_active
+
         root = Path(args.data_dir).expanduser()
         db_path = root / "hub.sqlite3"
+        budget = max(60, min(int(args.budget or 800), 8000))
+        eff_limit = min(max(100, int(args.limit or 4000)), max(200, budget * 4))
         if not db_path.is_file():
+            if is_markdown_memory_active(root):
+                try:
+                    md_payload = expand_markdown_card(
+                        None,
+                        args.id,
+                        data_dir=root,
+                        limit=eff_limit,
+                        context_before=0,
+                        context_after=0,
+                    )
+                except HubStoreError as exc:
+                    exit_code = 2 if exc.status == 403 else 1
+                    if args.as_json:
+                        print(json.dumps({"ok": False, "error": str(exc), "id": args.id}, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"Error: {exc}", file=sys.stderr)
+                    return exit_code
+                if md_payload is not None:
+                    if args.as_json:
+                        print(json.dumps({"ok": True, **md_payload}, ensure_ascii=False, indent=2))
+                    else:
+                        rendered, _ = _format_expand_plain(md_payload, budget=budget)
+                        print(rendered)
+                    return 0
             msg = f"Record not found (database does not exist at {db_path})"
             if args.as_json:
                 print(json.dumps({"ok": False, "error": "not_found", "message": msg, "id": args.id}, ensure_ascii=False, indent=2))
             else:
                 print(f"Error: {msg}", file=sys.stderr)
             return 1
-        budget = max(60, min(int(args.budget or 800), 8000))
-        eff_limit = min(max(100, int(args.limit or 4000)), max(200, budget * 4))
         store = HubStore(root)
         try:
             if _check_privacy_blocked(store, args.id, kind=args.kind):
@@ -1618,9 +1711,49 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 print(f"Error: {err}", file=sys.stderr)
             return 1
 
+        from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
         store = HubStore(root)
         try:
-            if args.dry_run:
+            if is_markdown_memory_active(root):
+                if args.dry_run:
+                    preview = {
+                        "ok": True,
+                        **remember_to_markdown(
+                            store,
+                            title=title,
+                            body=body,
+                            kind=args.kind,
+                            project=args.project,
+                            tags=args.tags,
+                            evidence_ids=ev_ids or None,
+                            source_quote=quote,
+                            replace_memory_id=args.replace_memory_id,
+                            author="agent-cli",
+                            dry_run=True,
+                        ),
+                    }
+                    if args.as_json:
+                        print(json.dumps(preview, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"[dry-run] Would save ({args.kind}) {title}: {_compact_snip(body, 140)}")
+                        for s in preview.get("similar_existing") or []:
+                            print(f"    - [{s.get('id', '')}] {s.get('title', '')}")
+                    return 0
+
+                res = remember_to_markdown(
+                    store,
+                    title=title,
+                    body=body,
+                    kind=args.kind,
+                    project=args.project,
+                    tags=args.tags,
+                    evidence_ids=ev_ids or None,
+                    source_quote=quote,
+                    replace_memory_id=args.replace_memory_id,
+                    author="agent-cli",
+                )
+            elif args.dry_run:
                 norm_project, scope, expires_at = store.memory_target(args.project, args.replace_memory_id)
                 for eid in ev_ids:
                     store.get_raw(eid, agent=True)
@@ -1664,19 +1797,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                         for s in similar:
                             print(f"    - [{s.get('id', '')}] {s.get('title', '')}")
                 return 0
-
-            res = store.remember_from_agent(
-                title=title,
-                body=body,
-                kind=args.kind,
-                project=args.project,
-                tags=args.tags,
-                evidence_ids=ev_ids or None,
-                source_quote=quote,
-                replace_memory_id=args.replace_memory_id,
-                author="agent-cli",
-                allow_local_only=False,
-            )
+            else:
+                res = store.remember_from_agent(
+                    title=title,
+                    body=body,
+                    kind=args.kind,
+                    project=args.project,
+                    tags=args.tags,
+                    evidence_ids=ev_ids or None,
+                    source_quote=quote,
+                    replace_memory_id=args.replace_memory_id,
+                    author="agent-cli",
+                    allow_local_only=False,
+                )
         except HubStoreError as exc:
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:

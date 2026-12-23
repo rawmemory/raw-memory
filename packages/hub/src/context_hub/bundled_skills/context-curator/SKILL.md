@@ -112,12 +112,12 @@ model_policy:
 - 逐组检查 `duplicate_memory_candidates`：保留信息更完整、证据更充分的一条，记录待清理的冗余 `memory_id`。
 - 检查冲突决策：过时决策走 `consolidate_memory(action="correct_decision", ...)` 形成取代链，纯噪音决策列入 `retract_decision_ids`。
 
-### Phase 4 · Prune & Re-index（修剪与重压 ≤200 行热目录）
+### Phase 4 · Prune & Re-index（修剪与重压热目录）
 - 调用 `consolidate_memory(action="finish_dream", curator_agent=..., delete_memory_ids=[...], retract_decision_ids=[...], notes="...")`：
-  - 原子清理冗余与过期条目
-  - 重新生成严格 ≤200 行的 `MEMORY.md` 热目录
+  - 原子清理冗余与过期条目（同步归档至 `~/.local/share/context-hub-v2/memory/archive/`）
+  - 重新生成 `plan-d-shallow` 纯 Markdown 热目录 `~/.local/share/context-hub-v2/memory/MEMORY.md`（硬上限 `<= 50` 行）
   - 重置 AutoDream 巩固计时器
-- 可选运行 `raw-memory-eval inspect-fidelity` 复核 Claim Support 接近 `100%` 且零 Anti-Noise 告警。
+- 调用 `consolidate_memory(action="lint")` 或 `raw-memory memory-lint` 复核链接、隐私、密钥与 L0 溯源 100% 通过。
 
 ## Wiki-First v6 极简卡片与多源融合规范（Claude 极简前台 + 全通道 L0 幕后）
 

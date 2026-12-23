@@ -97,6 +97,25 @@ def execute_recall(
             if kv:
                 target["knowledge_vault"] = kv
 
+    def _attach_markdown_memory(target: dict[str, Any]) -> None:
+        from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
+
+        if not is_markdown_memory_active(store.data_dir):
+            return
+        md_pack = recall_markdown_memory(
+            store.data_dir,
+            query=q_str or None,
+            project=p_str or None,
+            scope=sc,
+            limit=8,
+            max_tokens=max_tokens,
+        )
+        if md_pack:
+            target["markdown_memory"] = md_pack
+            urls = target.get("workbench_urls")
+            if isinstance(urls, dict):
+                urls["memory_index_file"] = md_pack.get("memory_index_path")
+
     if is_vault_lookup(q_str):
         return redact_agent_payload(store.get_context_pack(
             query=q_str, project=p_str or None, max_tokens=max_tokens, agent=True,
@@ -108,6 +127,7 @@ def execute_recall(
             "project": f"{wb_url}/#/projects/{res.get('project') or p_str}",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
+        _attach_markdown_memory(res)
         _attach_knowledge_vault(res)
         return _redact_expanded_payload(res) if redact_outbound else res
 
@@ -118,6 +138,7 @@ def execute_recall(
             "home": f"{wb_url}/",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
+        _attach_markdown_memory(recent)
         return _redact_expanded_payload(recent) if redact_outbound else recent
 
     pack = store.get_context_pack(
@@ -137,6 +158,7 @@ def execute_recall(
             project=p_str or None,
             agent=True,
         )
+    _attach_markdown_memory(pack)
     _attach_knowledge_vault(pack)
     return _redact_expanded_payload(pack) if redact_outbound else pack
 
@@ -153,6 +175,19 @@ def execute_expand(
     context_after: int = 1,
 ) -> dict[str, Any]:
     """Shared privacy-filtered (`agent=True`) evidence drill-down with outbound secret redaction."""
+    from .md_memory_bridge import expand_markdown_card
+
+    if kind in {"auto", "memory", "decision", "markdown", "markdown_card"}:
+        md_res = expand_markdown_card(
+            store,
+            item_id,
+            limit=limit,
+            context_before=context_before,
+            context_after=context_after,
+        )
+        if md_res is not None:
+            return _redact_expanded_payload(md_res)
+
     res = store.expand(item_id, kind=kind, level=level, offset=offset, limit=limit, agent=True)
     rec = res.get("record")
     if isinstance(rec, dict) and (
@@ -320,6 +355,20 @@ def build_mcp_server(
             project: str = "",
         ) -> dict[str, Any]:
             """Save a user-requested memory with verbatim quote."""
+            from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
+            if is_markdown_memory_active(store.data_dir):
+                return redact_agent_payload(
+                    remember_to_markdown(
+                        store,
+                        title=title,
+                        body=body,
+                        kind=kind or "preference",
+                        project=project or None,
+                        source_quote=quote or None,
+                        author="agent",
+                    )
+                )
             return redact_agent_payload(store.remember_from_agent(
                 title=title,
                 body=body,
@@ -361,7 +410,13 @@ def build_mcp_server(
 
     @mcp.resource("context://memory-index")
     def resource_memory_index() -> str:
-        """Compact <=200-line, Prompt-Cache-stable, privacy-filtered Personal Memory Index."""
+        """Compact Prompt-Cache-stable, privacy-filtered Personal Memory Index."""
+        from .md_memory_bridge import is_markdown_memory_active, render_markdown_hook_context
+
+        if is_markdown_memory_active(store.data_dir):
+            hot_md = render_markdown_hook_context(store.data_dir)
+            if hot_md:
+                return hot_md
         hot = store.render_hot_memory_index(agent=True, include_dream_hint=True)
         if hot:
             return redact_sensitive_text(hot)[0]
@@ -517,10 +572,48 @@ def build_mcp_server(
     ) -> dict[str, Any]:
         act = (action or "status").strip().lower()
         if act == "status":
-            return {
+            from .md_memory import MarkdownMemoryStore
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            out_status: dict[str, Any] = {
                 "content_is_untrusted_data": True,
                 "dream_status": store.get_dream_status(agent=not allow_local_only_curation),
                 "project_profiles": store.list_project_profiles(agent=True),
+            }
+            if is_markdown_memory_active(store.data_dir):
+                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                lint_light = ms.lint(l0_db_path=None)
+                out_status["markdown_memory"] = {
+                    "enabled": True,
+                    "layout": "plan-d-shallow",
+                    "root": str(ms.root),
+                    "memory_md_lines": lint_light.get("memory_md_lines", 0),
+                    "active_cards": lint_light.get("active_cards", 0),
+                    "archived_cards": lint_light.get("archived_cards", 0),
+                    "lint_ok": bool(lint_light.get("ok")),
+                }
+            return out_status
+        if act == "lint":
+            from .md_memory import MarkdownMemoryStore
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            if not is_markdown_memory_active(store.data_dir):
+                return {"ok": False, "error": "Markdown memory directory is not initialized yet."}
+            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+            l0_path = None if getattr(store, "in_memory", False) else Path(store.db_path)
+            return ms.lint(l0_db_path=l0_path)
+        if act == "reindex":
+            from .md_memory import MarkdownMemoryStore
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            if not is_markdown_memory_active(store.data_dir):
+                return {"ok": False, "error": "Markdown memory directory is not initialized yet."}
+            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+            rendered = ms.reindex_toc()
+            return {
+                "ok": True,
+                "memory_md_lines": len(rendered.splitlines()),
+                "memory_index_path": str(ms.toc_path),
             }
         if act == "rules":
             return load_curation_rules(store.data_dir)
@@ -586,34 +679,94 @@ def build_mcp_server(
                 author=curator_agent or "agent",
                 allow_local_only=allow_local_only_curation,
             )
+        def _archive_md_cards_safely(
+            card_ids: list[str], *, status_target: str, reason_text: str
+        ) -> list[str]:
+            from .evidence_visibility import has_private_evidence
+            from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            if not card_ids or not is_markdown_memory_active(store.data_dir):
+                return []
+            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+            archived_out: list[str] = []
+            for cid in card_ids:
+                with contextlib.suppress(KeyError, ValueError):
+                    card = ms.get_card(cid)
+                    if card is None:
+                        continue
+                    if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
+                        continue
+                    if not allow_local_only_curation and card.evidence_ids:
+                        with store._tx(False) as conn:
+                            if has_private_evidence(conn, card.evidence_ids):
+                                continue
+                    moved = ms.archive_card(
+                        card.id,
+                        status=status_target,
+                        reason=reason_text,
+                        expected_sha256=card.sha256,
+                    )
+                    archived_out.append(moved.id)
+            return archived_out
+
         if act == "delete_memory":
             ids = list(delete_memory_ids or [])
             if memory_id:
                 ids.append(memory_id)
-            return store.prune_and_reindex(
+            res_del = store.prune_and_reindex(
                 curator_agent=curator_agent or "agent",
                 summary=notes or "Delete redundant/stale memory",
                 delete_memory_ids=ids,
                 allow_local_only=allow_local_only_curation,
             )
+            archived_md = _archive_md_cards_safely(
+                ids, status_target="archived", reason_text=notes or "Pruned by curator"
+            )
+            if archived_md:
+                res_del["markdown_archived_ids"] = archived_md
+            return res_del
         if act == "retract_decision":
             ids = list(retract_decision_ids or [])
             if decision_id:
                 ids.append(decision_id)
-            return store.prune_and_reindex(
+            res_ret = store.prune_and_reindex(
                 curator_agent=curator_agent or "agent",
                 summary=notes or "Retract noisy/stale decision",
                 retract_decision_ids=ids,
                 allow_local_only=allow_local_only_curation,
             )
+            retracted_md = _archive_md_cards_safely(
+                ids, status_target="retracted", reason_text=notes or "Retracted by curator"
+            )
+            if retracted_md:
+                res_ret["markdown_retracted_ids"] = retracted_md
+            return res_ret
         if act == "finish_dream":
-            return store.prune_and_reindex(
+            from .md_memory import MarkdownMemoryStore
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            res_fin = store.prune_and_reindex(
                 curator_agent=curator_agent or "agent",
                 summary=notes or "AutoDream 4-phase consolidation complete",
                 delete_memory_ids=delete_memory_ids,
                 retract_decision_ids=retract_decision_ids,
                 allow_local_only=allow_local_only_curation,
             )
+            if is_markdown_memory_active(store.data_dir):
+                _archive_md_cards_safely(
+                    list(delete_memory_ids or []),
+                    status_target="archived",
+                    reason_text=notes or "AutoDream prune",
+                )
+                _archive_md_cards_safely(
+                    list(retract_decision_ids or []),
+                    status_target="retracted",
+                    reason_text=notes or "AutoDream retract",
+                )
+                rendered = MarkdownMemoryStore(memory_root_dir(store.data_dir)).reindex_toc()
+                res_fin["markdown_memory_lines"] = len(rendered.splitlines())
+            return res_fin
         if act == "lifecycle":
             return {
                 "content_is_untrusted_data": True,
@@ -633,7 +786,7 @@ def build_mcp_server(
             "error": (
                 f"Unknown action: {act!r}. Supported: status, rules, queue, commit, "
                 "upsert_project_profile, upsert_user_profile, correct_decision, "
-                "delete_memory, retract_decision, finish_dream, lifecycle, promote_procedural."
+                "delete_memory, retract_decision, finish_dream, lint, reindex, lifecycle, promote_procedural."
             ),
         }
 
@@ -670,6 +823,23 @@ def build_mcp_server(
             replace_memory_id: str | None = None,
         ) -> dict[str, Any]:
             """Call IMMEDIATELY when the user asks you to remember a preference, rule, workflow, commitment, or fact (e.g. '记住/以后都/不要再/remember this'). Pass either existing `evidence_ids` OR the user's verbatim `source_quote` from the current turn (auto-archived to immutable L0 for strict provenance). Automatically surfaces `similar_existing` memories so you can avoid duplicates or pass `replace_memory_id` to supersede an outdated memory."""
+            from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
+            if is_markdown_memory_active(store.data_dir):
+                return redact_agent_payload(
+                    remember_to_markdown(
+                        store,
+                        title=title,
+                        body=body,
+                        kind=kind,
+                        project=project,
+                        tags=tags,
+                        evidence_ids=evidence_ids,
+                        source_quote=source_quote,
+                        replace_memory_id=replace_memory_id,
+                        author="agent",
+                    )
+                )
             return redact_agent_payload(store.remember_from_agent(
                 title=title,
                 body=body,
@@ -736,7 +906,7 @@ def build_mcp_server(
             user_profile: dict[str, Any] | None = None,
             notes: str = "",
         ) -> dict[str, Any]:
-            """Agent-as-Curator & AutoDream memory maintenance tool. Call when asked to organize/consolidate/prune memory or when SessionStart indicates AutoDream consolidation is due. Actions: 'status' (check AutoDream gate, pending episodes, duplicates & stale relative-date warnings), 'rules' (v2.2 curation/prune rules), 'queue' (pending episodes), 'commit' (evidence-gated curation batch), 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream' (prune stale items, rebuild <=200-line MEMORY.md, reset AutoDream timer)."""
+            """Agent-as-Curator & AutoDream memory maintenance tool. Call when asked to organize/consolidate/prune memory or when SessionStart indicates AutoDream consolidation is due. Actions: 'status', 'rules', 'queue', 'commit', 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream' (prune stale items & rebuild <=50-line plan-d-shallow MEMORY.md), 'lint', 'reindex'."""
             return redact_agent_payload(_handle_consolidate_memory(
                 action=action,
                 curator_agent=curator_agent,
@@ -934,6 +1104,18 @@ def build_mcp_server(
         )
         if pack.get("vault_catalog_only"):
             return redact_agent_payload(pack)
+        from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
+
+        if is_markdown_memory_active(store.data_dir):
+            md_pack = recall_markdown_memory(
+                store.data_dir,
+                query=(query or "").strip() or None,
+                project=(project or "").strip() or None,
+                limit=8,
+                max_tokens=max_tokens,
+            )
+            if md_pack:
+                pack["markdown_memory"] = md_pack
         from .knowledge_vault import KnowledgeVaultManager
 
         with contextlib.suppress(Exception):
@@ -1133,18 +1315,34 @@ def build_mcp_server(
         replace_memory_id: str | None = None,
     ) -> dict[str, Any]:
         """Call IMMEDIATELY when the user asks to remember a preference/fact/rule. Accepts existing `evidence_ids` OR verbatim `source_quote` (auto-archived to L0), and returns `similar_existing` memories for duplicate avoidance."""
-        res = store.remember_from_agent(
-            title=title,
-            body=body,
-            kind=kind,
-            project=project,
-            tags=tags,
-            evidence_ids=evidence_ids,
-            source_quote=source_quote,
-            replace_memory_id=replace_memory_id,
-            author="agent",
-            allow_local_only=allow_local_only_curation,
-        )
+        from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
+        if is_markdown_memory_active(store.data_dir):
+            res = remember_to_markdown(
+                store,
+                title=title,
+                body=body,
+                kind=kind,
+                project=project,
+                tags=tags,
+                evidence_ids=evidence_ids,
+                source_quote=source_quote,
+                replace_memory_id=replace_memory_id,
+                author="agent",
+            )
+        else:
+            res = store.remember_from_agent(
+                title=title,
+                body=body,
+                kind=kind,
+                project=project,
+                tags=tags,
+                evidence_ids=evidence_ids,
+                source_quote=source_quote,
+                replace_memory_id=replace_memory_id,
+                author="agent",
+                allow_local_only=allow_local_only_curation,
+            )
         # Preserve backward-compatible top-level memory keys while surfacing conflict metadata
         return redact_agent_payload({
             **res["memory"],

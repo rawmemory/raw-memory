@@ -179,6 +179,8 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_knowledge.py",
         _REPO_ROOT / "packages/hub/src/context_hub/knowledge_cards.py",
         _REPO_ROOT / "packages/hub/src/context_hub/md_memory.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/md_memory_bridge.py",
+        _REPO_ROOT / "packages/eval/src/context_eval/workbench_md_memory.py",
         _REPO_ROOT / "packages/eval/src/context_eval/security.py",
         _REPO_ROOT / "packages/eval/src/context_eval/plugin_manager.py",
         *_ASSETS_DIR.iterdir(),

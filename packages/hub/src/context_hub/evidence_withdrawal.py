@@ -96,7 +96,15 @@ def _date(ts: int) -> str:
     return datetime.datetime.fromtimestamp(max(0, ts)/1000, tz=datetime.UTC).date().isoformat()
 
 
-def plan_updates(store: HubStore, conn: sqlite3.Connection, ids: list[str], now: int, *, tombstone: bool) -> None:
+def plan_updates(
+    store: HubStore,
+    conn: sqlite3.Connection,
+    ids: list[str],
+    now: int,
+    *,
+    tombstone: bool,
+    withdraw_md: bool | None = None,
+) -> None:
     """Queue only metadata in the same transaction as the source change.
 
     Capture cross-episode decision links and old project/date references before
@@ -106,6 +114,24 @@ def plan_updates(store: HubStore, conn: sqlite3.Connection, ids: list[str], now:
         return
     root = store.markdown.root
     updates = {("tombstone", rid) for rid in ids} if tombstone else set()
+
+    # Queue atomic Markdown-First withdrawal whenever L0 evidence is deleted, corrected, or restricted.
+    from .md_memory_bridge import is_markdown_memory_active
+
+    if is_markdown_memory_active(store.data_dir):
+        if withdraw_md is True:
+            updates.update(("md_memory", rid) for rid in ids)
+        elif withdraw_md is None:
+            raw_ids_json = json.dumps(ids)
+            restricted_rows = conn.execute(
+                """SELECT id FROM raw_events
+                   WHERE id IN (SELECT value FROM json_each(?))
+                     AND (deleted != 0 OR privacy_tier NOT IN ('shareable', 'redacted')
+                          OR source = 'vault' COLLATE NOCASE OR source LIKE 'vault.%')""",
+                (raw_ids_json,),
+            ).fetchall()
+            updates.update(("md_memory", str(r[0])) for r in restricted_rows)
+
     if root.is_dir() and not root.is_symlink() and any(root.iterdir()):
         raw_ids = json.dumps(ids)
         updates.add(("index", "memory"))
@@ -244,6 +270,14 @@ def flush_updates(store: HubStore) -> None:
                    for name in ("facts", "preferences", "manual", "workflows"))
         ):
             store.sync_markdown_memory_layer(existing_only=True)
+    md_withdraw_ids = {key for kind, key in pending if kind == "md_memory"}
+    if md_withdraw_ids:
+        from .md_memory import MarkdownMemoryStore
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        if is_markdown_memory_active(store.data_dir):
+            MarkdownMemoryStore(memory_root_dir(store.data_dir)).withdraw_evidence(md_withdraw_ids)
+
     with store._tx(True) as conn:
         # Serialize changes to system-generated cards and their backups with publication.
         wiki_projection.withdraw_projections(md.root, {key for kind, key in pending if kind == "wiki"})
@@ -280,7 +314,7 @@ def correct_evidence(
     store: HubStore, conn: sqlite3.Connection, raw_id: str, now: int, *, live_episode: str | None = None
 ) -> None:
     """The same source ID now refers to different words. Keep the provenance, revoke old conclusions."""
-    plan_updates(store, conn, [raw_id], now, tombstone=False)
+    plan_updates(store, conn, [raw_id], now, tombstone=False, withdraw_md=True)
     episodes = conn.execute(
         """SELECT ee.episode_id,e.status FROM episode_events ee JOIN episodes e ON e.id=ee.episode_id
            WHERE ee.raw_id=?""", (raw_id,),

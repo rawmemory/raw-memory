@@ -1,0 +1,514 @@
+"""Workbench Pure-Markdown Memory API Router (Phase 2 · REC-306).
+
+Exposes direct read/write/edit/archive/delete/reindex/reveal endpoints over
+`<data_dir>/memory/` (`plan-d-shallow`) for the Desktop Workbench (`Raw Memory.app`).
+All mutations enforce `expected_sha256` optimistic concurrency (`409`), secret firewall,
+raw `ev_...` hygiene, L0 privacy validation, symlink blocking, and loopback-only security.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import os
+import platform
+import subprocess
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from context_hub.evidence_visibility import has_private_evidence, ordinary_source
+from context_hub.md_memory import (
+    ARCHIVE_DIR,
+    MEMORY_TOC_MAX_LINES,
+    MarkdownConflictError,
+    MarkdownMemoryStore,
+)
+from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
+from context_hub.privacy import redact_sensitive_text
+from context_hub.store import HubStore
+
+
+class MdCardCreateIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    body: str = Field(..., min_length=1, max_length=32_000)
+    kind: str = Field(default="preference", max_length=32)
+    project: str | None = Field(default=None, max_length=120)
+    status: Literal["active", "needs_review"] = "active"
+    summary: str | None = Field(default=None, max_length=240)
+    tags: list[str] = Field(default_factory=list)
+    expires_at: str | None = Field(default=None, max_length=20)
+    evidence_ids: list[str] = Field(default_factory=list)
+    supersedes: str | None = Field(default=None, max_length=120)
+
+
+class MdCardUpdateIn(BaseModel):
+    card_id: str | None = Field(default=None, max_length=120)
+    rel_path: str | None = Field(default=None, max_length=240)
+    title: str = Field(..., min_length=1, max_length=200)
+    body: str = Field(..., min_length=1, max_length=32_000)
+    kind: str | None = Field(default=None, max_length=32)
+    project: str | None = Field(default=None, max_length=120)
+    status: Literal["active", "needs_review", "archived", "superseded", "retracted"] | None = None
+    summary: str | None = Field(default=None, max_length=240)
+    tags: list[str] | None = None
+    expires_at: str | None = Field(default="__unset__", max_length=20)
+    expected_sha256: str | None = Field(default=None, max_length=128)
+
+
+class MdCardArchiveIn(BaseModel):
+    card_id_or_path: str = Field(..., min_length=1, max_length=240)
+    status: Literal["archived", "retracted", "superseded"] = "archived"
+    reason: str | None = Field(default=None, max_length=400)
+    expected_sha256: str | None = Field(default=None, max_length=128)
+
+
+class MdCardDeleteIn(BaseModel):
+    card_id_or_path: str = Field(..., min_length=1, max_length=240)
+    expected_sha256: str | None = Field(default=None, max_length=128)
+
+
+class MdRevealIn(BaseModel):
+    rel_path: str | None = Field(default=None, max_length=240)
+    mode: Literal["finder", "editor"] = "finder"
+
+
+def _validate_iso_date_opt(value: str | None, *, allow_unset: bool = False) -> str | None:
+    if value is None:
+        return None
+    if allow_unset and value == "__unset__":
+        return "__unset__"
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = datetime.date.fromisoformat(cleaned[:10])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid expires_at date {value!r}; expected ISO YYYY-MM-DD",
+        ) from exc
+    if cleaned != parsed.isoformat():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid expires_at date {value!r}; expected ISO YYYY-MM-DD",
+        )
+    return parsed.isoformat()
+
+
+def _resolve_evidence_summaries(store: HubStore, evidence_ids: list[str]) -> list[dict[str, Any]]:
+    if not evidence_ids:
+        return []
+    out: list[dict[str, Any]] = []
+    with store._tx(False) as conn:
+        for eid in evidence_ids[:12]:
+            row = conn.execute(
+                "SELECT id, source, kind, actor, title, body_text, t_start, privacy_tier, project, deleted "
+                "FROM raw_events WHERE id = ?",
+                (eid,),
+            ).fetchone()
+            if row is None:
+                out.append({"id": eid, "missing": True})
+                continue
+            src = str(row["source"] or "")
+            tier = str(row["privacy_tier"] or "local_only")
+            is_deleted = bool(row["deleted"])
+            if is_deleted:
+                out.append({"id": str(row["id"]), "deleted": True})
+                continue
+            if not ordinary_source(src) or tier not in {"shareable", "redacted"}:
+                out.append({"id": str(row["id"]), "restricted": True})
+                continue
+            safe_title, _ = redact_sensitive_text(str(row["title"] or ""))
+            safe_snip_full, _ = redact_sensitive_text(str(row["body_text"] or "")[:1024])
+            safe_snip = safe_snip_full[:280]
+            out.append(
+                {
+                    "id": str(row["id"]),
+                    "source": src,
+                    "kind": str(row["kind"] or ""),
+                    "actor": str(row["actor"] or ""),
+                    "title": safe_title,
+                    "snippet": safe_snip,
+                    "t_start": row["t_start"],
+                    "privacy_tier": tier,
+                    "project": row["project"],
+                    "deleted": False,
+                }
+            )
+    return out
+
+
+def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
+    """Create the Pure-Markdown Memory (`plan-d-shallow`) APIRouter."""
+    router = APIRouter(tags=["md-memory"])
+    root_path = Path(root).expanduser()
+
+    def _store() -> MarkdownMemoryStore:
+        try:
+            return MarkdownMemoryStore(memory_root_dir(root_path))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/v2/md-memory/status")
+    def md_memory_status(check_l0: bool = Query(default=False)) -> dict[str, Any]:
+        ms = _store()
+        enabled = is_markdown_memory_active(root_path)
+        if not enabled:
+            return {
+                "enabled": False,
+                "layout": "plan-d-shallow",
+                "root": str(ms.root),
+                "memory_md_lines": 0,
+                "memory_md_cap": MEMORY_TOC_MAX_LINES,
+                "active_cards": 0,
+                "archived_cards": 0,
+                "pending_review": 0,
+                "lint": None,
+            }
+        l0_path = (
+            Path(store.db_path)
+            if (check_l0 and not getattr(store, "in_memory", False) and Path(store.db_path).is_file())
+            else None
+        )
+        lint_res = ms.lint(l0_db_path=l0_path)
+        pending = len(ms.list_cards(status="needs_review"))
+        return {
+            "enabled": True,
+            "layout": "plan-d-shallow",
+            "root": str(ms.root),
+            "memory_md_lines": lint_res.get("memory_md_lines", 0),
+            "memory_md_cap": MEMORY_TOC_MAX_LINES,
+            "active_cards": lint_res.get("active_cards", 0),
+            "archived_cards": lint_res.get("archived_cards", 0),
+            "pending_review": pending,
+            "lint": lint_res,
+        }
+
+    @router.get("/api/v2/md-memory/index")
+    def md_memory_index(include_archived: bool = Query(default=True)) -> dict[str, Any]:
+        ms = _store()
+        enabled = is_markdown_memory_active(root_path)
+        if not enabled:
+            return {
+                "enabled": False,
+                "root": str(ms.root),
+                "memory_md": "",
+                "memory_md_lines": 0,
+                "groups": {"user": [], "projects": [], "decisions": [], "archive": []},
+                "counts": {"active": 0, "archived": 0, "pending_review": 0, "projects": 0},
+            }
+        toc_text = (
+            ms.toc_path.read_text(encoding="utf-8", errors="replace")
+            if ms.toc_path.is_file() and not ms.toc_path.is_symlink()
+            else ms.render_memory_toc()
+        )
+        try:
+            cards = ms.list_cards(include_archived=include_archived, include_expired=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        groups: dict[str, list[dict[str, Any]]] = {
+            "user": [],
+            "projects": [],
+            "decisions": [],
+            "archive": [],
+        }
+        active_cnt = 0
+        archived_cnt = 0
+        pending_cnt = 0
+        proj_cnt = 0
+        for c in cards:
+            item = {
+                "id": c.id,
+                "rel_path": c.rel_path,
+                "title": c.title,
+                "summary": c.summary,
+                "kind": c.kind,
+                "scope": c.scope,
+                "project": c.project,
+                "status": c.status,
+                "as_of": c.as_of,
+                "updated_at": c.updated_at,
+                "tags": list(c.tags),
+                "author": c.author,
+                "evidence_count": len(c.evidence_ids),
+                "sha256": c.sha256,
+                "has_frontmatter": c.has_frontmatter,
+            }
+            if c.rel_path.startswith(f"{ARCHIVE_DIR}/"):
+                groups["archive"].append(item)
+                archived_cnt += 1
+            elif c.rel_path.startswith("projects/"):
+                groups["projects"].append(item)
+                if c.status == "active":
+                    active_cnt += 1
+                    if c.kind == "project":
+                        proj_cnt += 1
+                elif c.status == "needs_review":
+                    pending_cnt += 1
+            elif c.rel_path.startswith("decisions/"):
+                groups["decisions"].append(item)
+                if c.status == "active":
+                    active_cnt += 1
+                elif c.status == "needs_review":
+                    pending_cnt += 1
+            else:
+                groups["user"].append(item)
+                if c.status == "active":
+                    active_cnt += 1
+                elif c.status == "needs_review":
+                    pending_cnt += 1
+
+        return {
+            "enabled": True,
+            "layout": "plan-d-shallow",
+            "root": str(ms.root),
+            "memory_md": toc_text,
+            "memory_md_lines": len(toc_text.splitlines()),
+            "memory_md_cap": MEMORY_TOC_MAX_LINES,
+            "groups": groups,
+            "counts": {
+                "active": active_cnt,
+                "archived": archived_cnt,
+                "pending_review": pending_cnt,
+                "projects": proj_cnt,
+            },
+        }
+
+    @router.get("/api/v2/md-memory/cards")
+    def md_memory_list_cards(
+        q: str = Query(default=""),
+        project: str | None = Query(default=None),
+        kind: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        include_archived: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        ms = _store()
+        if not is_markdown_memory_active(root_path):
+            return {"enabled": False, "items": [], "total": 0}
+        try:
+            if q.strip():
+                hits = ms.search(
+                    q.strip(),
+                    project=project,
+                    kind=kind,
+                    limit=limit * 2 if status else limit,
+                    include_archived=include_archived
+                    or (status is not None and status.strip().lower() != "active"),
+                )
+                if status:
+                    st_norm = status.strip().lower()
+                    hits = [h for h in hits if h.card.status == st_norm]
+                items = [{**h.card.to_dict(), "score": h.score} for h in hits[:limit]]
+            else:
+                cards = ms.list_cards(
+                    kind=kind,
+                    project=project,
+                    status=status if status is not None else "__default__",
+                    include_archived=include_archived,
+                )
+                items = [c.to_dict() for c in cards[:limit]]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"enabled": True, "items": items, "total": len(items)}
+
+    @router.get("/api/v2/md-memory/card")
+    def md_memory_get_card(
+        path: str | None = Query(default=None),
+        id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        key = (path or id or "").strip()
+        if not key:
+            raise HTTPException(status_code=400, detail="Provide `path` or `id`")
+        ms = _store()
+        try:
+            card = ms.get_card(key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if card is None:
+            raise HTTPException(status_code=404, detail=f"Markdown card not found: {key}")
+        raw_file = ms.root / card.rel_path
+        markdown_raw = (
+            raw_file.read_text(encoding="utf-8", errors="replace")
+            if raw_file.is_file() and not raw_file.is_symlink()
+            else ""
+        )
+        return {
+            "card": card.to_dict(),
+            "markdown_raw": markdown_raw,
+            "abs_path": str(raw_file),
+            "evidence": _resolve_evidence_summaries(store, card.evidence_ids),
+        }
+
+    @router.post("/api/v2/md-memory/cards", status_code=201)
+    def md_memory_create_card(body: MdCardCreateIn) -> dict[str, Any]:
+        ms = _store()
+        valid_exp = _validate_iso_date_opt(body.expires_at, allow_unset=False)
+        clean_evs = [str(e).strip() for e in (body.evidence_ids or []) if str(e).strip()]
+        if clean_evs:
+            with store._tx(False) as conn:
+                if has_private_evidence(conn, clean_evs):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Evidence IDs must reference active shareable non-vault L0 events",
+                    )
+        try:
+            card = ms.upsert_card(
+                title=body.title,
+                body=body.body,
+                kind=body.kind,
+                scope="project" if (body.project or "").strip() else "global",
+                project=body.project,
+                status=body.status,
+                summary=body.summary,
+                tags=body.tags,
+                expires_at=valid_exp,
+                author="owner",
+                evidence_ids=clean_evs,
+                supersedes=body.supersedes,
+                reindex=True,
+            )
+        except MarkdownConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "card": card.to_dict()}
+
+    @router.put("/api/v2/md-memory/card")
+    def md_memory_update_card(body: MdCardUpdateIn) -> dict[str, Any]:
+        if not body.card_id and not body.rel_path:
+            raise HTTPException(status_code=400, detail="Provide `card_id` or `rel_path`")
+        ms = _store()
+        valid_exp = _validate_iso_date_opt(body.expires_at, allow_unset=True)
+        try:
+            existing = ms.get_card(body.card_id or body.rel_path or "")
+            if existing is None:
+                raise HTTPException(status_code=404, detail="Markdown card not found")
+            eff_proj = body.project if body.project is not None else existing.project
+            eff_status = body.status or existing.status
+            # When restoring an archived card to an active status without an explicit non-archive target path,
+            # pass rel_path=None so upsert_card allocates a clean active path outside archive/.
+            if (
+                existing.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                and eff_status in {"active", "needs_review"}
+                and (not body.rel_path or body.rel_path.startswith(f"{ARCHIVE_DIR}/"))
+            ):
+                target_rel = None
+            else:
+                target_rel = body.rel_path or existing.rel_path
+
+            eff_summary = body.summary if body.summary is not None else existing.summary
+            card = ms.upsert_card(
+                card_id=existing.id,
+                rel_path=target_rel,
+                title=body.title,
+                body=body.body,
+                kind=body.kind or existing.kind,
+                scope="project" if (eff_proj or "").strip() else "global",
+                project=eff_proj,
+                status=eff_status,
+                summary=eff_summary,
+                tags=body.tags,
+                expires_at=valid_exp,
+                author="owner",
+                expected_sha256=body.expected_sha256,
+                reindex=True,
+            )
+        except MarkdownConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "card": card.to_dict()}
+
+    @router.post("/api/v2/md-memory/card/archive")
+    def md_memory_archive_card(body: MdCardArchiveIn) -> dict[str, Any]:
+        ms = _store()
+        try:
+            moved = ms.archive_card(
+                body.card_id_or_path,
+                status=body.status,
+                reason=body.reason,
+                expected_sha256=body.expected_sha256,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except MarkdownConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "card": moved.to_dict()}
+
+    @router.delete("/api/v2/md-memory/card")
+    def md_memory_delete_card(body: MdCardDeleteIn) -> dict[str, Any]:
+        ms = _store()
+        try:
+            deleted = ms.delete_card(
+                body.card_id_or_path,
+                expected_sha256=body.expected_sha256,
+            )
+        except MarkdownConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Markdown card not found")
+        return {"ok": True, "deleted": True}
+
+    @router.post("/api/v2/md-memory/reindex")
+    def md_memory_reindex() -> dict[str, Any]:
+        ms = _store()
+        try:
+            rendered = ms.reindex_toc()
+            l0_path = (
+                None if getattr(store, "in_memory", False) or not Path(store.db_path).is_file() else Path(store.db_path)
+            )
+            lint_res = ms.lint(l0_db_path=l0_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "memory_md": rendered,
+            "memory_md_lines": len(rendered.splitlines()),
+            "lint": lint_res,
+        }
+
+    @router.post("/api/v2/md-memory/reveal")
+    def md_memory_reveal(body: MdRevealIn) -> dict[str, Any]:
+        ms = _store()
+        if not ms.root.is_dir():
+            raise HTTPException(status_code=404, detail=f"Memory directory does not exist yet: {ms.root}")
+        target = ms.root
+        if body.rel_path:
+            rel = body.rel_path.strip()
+            if rel == "MEMORY.md":
+                if ms.toc_path.is_symlink() or not ms.toc_path.is_file():
+                    raise HTTPException(status_code=404, detail="MEMORY.md not found")
+                target = ms.toc_path
+            else:
+                try:
+                    _, resolved_file = ms._resolve_safe_rel(rel)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if not resolved_file.is_file():
+                    raise HTTPException(status_code=404, detail=f"File not found: {rel}")
+                target = resolved_file
+
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            if platform.system() == "Darwin":
+                cmd = (
+                    ["open", "-R", str(target)]
+                    if (body.mode == "finder" and target.is_file())
+                    else ["open", str(target)]
+                )
+                with contextlib.suppress(OSError):
+                    subprocess.Popen(cmd)  # noqa: S603
+            elif platform.system() == "Linux":
+                with contextlib.suppress(OSError):
+                    subprocess.Popen(["xdg-open", str(target if target.is_dir() else target.parent)])  # noqa: S603, S607
+        return {"ok": True, "path": str(target), "mode": body.mode}
+
+    return router

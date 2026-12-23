@@ -4059,7 +4059,9 @@ class HubStore:
             }
 
         has_chunks_fts = self._has_raw_chunks_fts(conn)
-        withdrawal.plan_updates(self, conn, active_ids, ts, tombstone=record_tombstones)
+        withdrawal.plan_updates(
+            self, conn, active_ids, ts, tombstone=record_tombstones, withdraw_md=True
+        )
         affected_mems_set: set[str] = set()
         affected_decs_set: set[str] = set()
 
