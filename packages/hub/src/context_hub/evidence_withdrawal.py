@@ -229,6 +229,15 @@ def plan_decision_updates(
     _enqueue(store, conn, updates, now)
 
 
+def plan_privacy_override(
+    store: HubStore, conn: sqlite3.Connection, raw_id: str, now: int,
+) -> None:
+    """Queue a durable L0 `_privacy_overrides.jsonl` append inside the privacy-update transaction."""
+    if not raw_id:
+        return
+    _enqueue(store, conn, {("privacy_override", raw_id)}, now)
+
+
 def _enqueue(
     store: HubStore, conn: sqlite3.Connection, updates: set[tuple[str, str]], now: int,
 ) -> None:
@@ -259,6 +268,42 @@ def flush_updates(store: HubStore) -> None:
         for r in tombstones:
             if r["item"] not in recorded:
                 store.raw_log.record_tombstone(r["item"], r["changed_at"])
+    priv_rows = [r for r in rows if r["kind"] == "privacy_override"]
+    if priv_rows:
+        existing_overrides = store.raw_log.privacy_overrides()
+        to_write: list[tuple[str, str, int, bool | None]] = []
+        with store._tx(False) as conn:
+            for r in priv_rows:
+                rid = str(r["item"])
+                row = conn.execute(
+                    "SELECT privacy_tier, event_json, updated_at, deleted FROM raw_events WHERE id=?",
+                    (rid,),
+                ).fetchone()
+                if row is None or int(row["deleted"] or 0) != 0:
+                    continue
+                tier = str(row["privacy_tier"] or "local_only")
+                upd_ms = int(row["updated_at"] or r["changed_at"])
+                lock_val: bool | None = None
+                try:
+                    ev_obj = json.loads(row["event_json"] or "{}")
+                    priv_obj = ev_obj.get("privacy") if isinstance(ev_obj, dict) else None
+                    if isinstance(priv_obj, dict) and isinstance(priv_obj.get("locked"), bool):
+                        lock_val = priv_obj["locked"]
+                except ValueError:
+                    lock_val = None
+                to_write.append((rid, tier, upd_ms, lock_val))
+        # Append & fsync outside the SQLite read transaction to avoid pinning WAL snapshots.
+        for rid, tier, upd_ms, lock_val in to_write:
+            prev = existing_overrides.get(rid)
+            if (
+                prev is not None
+                and prev.get("tier") == tier
+                and prev.get("updated_at") == upd_ms
+                and prev.get("lock") == lock_val
+            ):
+                continue
+            store.raw_log.record_privacy_override(rid, tier, upd_ms, lock=lock_val)
+            existing_overrides[rid] = {"tier": tier, "updated_at": upd_ms, "lock": lock_val}
     md = store.markdown
     if not md.root.is_symlink() and md.root.is_dir():
         for kind, key in sorted(pending):
