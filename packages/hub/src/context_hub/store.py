@@ -17,8 +17,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import browser_ingest, live_state, voice_privacy
 from . import evidence_withdrawal as withdrawal
-from . import live_state, voice_privacy
 from .agent_catalog import catalog_entries
 from .anchors import (
     canonicalize_url,
@@ -87,6 +87,8 @@ from .privacy import (
     privacy_is_locked,
     redact_sensitive_text,
     resolve_privacy_tier,
+    sanitize_browser_source_id,
+    sanitize_raw_event_urls,
 )
 from .project_resolver import (
     ProjectResolver,
@@ -1423,6 +1425,16 @@ class HubStore:
         sync_md: bool = False,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
+        if model.source == "browser" and write_l0:
+            model = browser_ingest.validate_capture(
+                sanitize_raw_event_urls(model) if model.provenance.connector == "browser-mv3" else model
+            )
+        # Old L0 entries can carry collector labels without a versioned visit key.
+        mv3 = (
+            model.source == "browser" and model.provenance.connector == "browser-mv3"
+            and model.provenance.source_id.startswith("mv3:")
+            and model.context.get("capture_method") == "mv3"
+        )
         event = model.model_dump(exclude_none=True)
         now = now_ms()
         event.setdefault("id", new_ulid("ev_"))
@@ -1562,6 +1574,8 @@ class HubStore:
                     "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
                     (event["source"], prov["connector"], prov["source_id"]),
                 ).fetchone()
+            if mv3 and existing is None:
+                browser_ingest.check_visit(conn, event)
             valid_until = _extract_valid_until(event)
             # An older producer may omit the TTL, even on an edited payload.
             # Missing information cannot extend a previously bounded record.
@@ -1643,7 +1657,13 @@ class HubStore:
                 # A matching text digest says nothing about microphone choice,
                 # verified status, a newly attached playback file or media tags.
                 metadata_changed = signal_changed = False
-                if event["source"] == "voice" and (prov["connector"] in RECORDING_TRANSPORTS
+                older_snapshot = False
+                if mv3:
+                    older_snapshot = browser_ingest.is_older_delivery(old_payload, event)
+                    metadata_changed = not older_snapshot
+                    tier = strictest_tier([existing["privacy_tier"], tier])
+                    event["privacy"]["tier"] = tier
+                elif event["source"] == "voice" and (prov["connector"] in RECORDING_TRANSPORTS
                                                     or automatic(old_ctx) or automatic(context)):
                     if automatic(old_ctx) and not switched_capture:
                         context["capture_mode"] = old_ctx["capture_mode"]
@@ -1707,7 +1727,7 @@ class HubStore:
                         for key in ("pinned", "shelf_boards", "is_saved")
                     )
                 change = live_state.transition(existing, old_ctx, event, valid_until)
-                if change.stale or (
+                if older_snapshot or change.stale or (
                     old_hash == content_hash and not switched_capture and not metadata_changed
                     and not change.membership_change and not change.changed
                 ):
@@ -3215,6 +3235,9 @@ class HubStore:
 
     def delete_raw_by_source(self, source: str, connector: str, source_id: str) -> dict[str, Any]:
         """Soft-delete a raw event by its external provenance key (used for revoked clipboard/chat sync)."""
+        original_source_id = source_id
+        if source == "browser" and connector == "browser-mv3":
+            source_id = sanitize_browser_source_id(source_id)
         with self._tx(True) as conn:
             if source == "voice" and connector in RECORDING_TRANSPORTS:
                 # Native UUIDs are case insensitive across transports. Older stores
@@ -3228,9 +3251,10 @@ class HubStore:
                     (*RECORDING_TRANSPORTS, source_id, source_id),
                 ).fetchall()
             else:
+                # Also find older spools persisted before URL cleanup was applied to clip keys.
                 rows = conn.execute(
-                    "SELECT id FROM raw_events WHERE source=? AND connector=? AND source_id=? AND deleted=0",
-                    (source, connector, source_id),
+                    "SELECT id FROM raw_events WHERE source=? AND connector=? AND source_id IN (?,?) AND deleted=0",
+                    (source, connector, source_id, original_source_id),
                 ).fetchall()
             if not rows:
                 return {"deleted": False, "source_id": source_id}
@@ -3779,6 +3803,10 @@ class HubStore:
             raise HubStoreError("Raw event not found", 404)
         payload = json.loads(row["event_json"])
         privacy = {**(payload.get("privacy") or {}), "tier": new_tier}
+        if row["source"] == "browser" and row["kind"] == "page_activity":
+            if new_tier != "local_only":
+                raise HubStoreError("Browser activity must remain local", 403)
+            lock = True
         if tags:
             privacy["pii_tags"] = list(dict.fromkeys([*(privacy.get("pii_tags") or []), *tags]))
         if new_tier != "local_only" and (

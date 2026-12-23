@@ -327,7 +327,7 @@ def privacy_is_locked(privacy: dict[str, Any]) -> bool:
     tags = {str(tag).casefold() for tag in privacy.get("pii_tags") or []}
     return bool(
         privacy.get("locked") or tags & HARD_SECRET_PII_TAGS
-        or (privacy.get("tier") == "local_only" and tags & {"unlisted_im_chat", "sensitive_domain"})
+        or (privacy.get("tier") == "local_only" and tags & {"unlisted_im_chat", "sensitive_domain", "user_local_only_domain"})
     )
 
 
@@ -535,6 +535,17 @@ def sanitize_http_url(raw_url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
 
 
+def sanitize_browser_source_id(value: str) -> str:
+    """Keep a legacy extension's session/clip key, never an OAuth fragment."""
+    if not value.strip().lower().startswith(("http://", "https://")):
+        return value
+    url, _, suffix = value.partition("#")
+    clean = sanitize_http_url(url)
+    if re.fullmatch(r"[A-Za-z0-9_-]+(?:#(?:ex|clip|pin)-[A-Za-z0-9_-]+)?", suffix) and not detect_secrets(suffix):
+        return f"{clean}#{suffix}"
+    return clean
+
+
 def sanitize_raw_event_urls(ev: RawEventIn) -> RawEventIn:
     """Strip sensitive query params/userinfo/fragments from HTTP(S) URLs across content, context & provenance."""
     content = dict(ev.content)
@@ -556,7 +567,7 @@ def sanitize_raw_event_urls(ev: RawEventIn) -> RawEventIn:
 
     context = dict(ev.context)
     changed_context = False
-    for key in ("url", "url_norm", "source_url"):
+    for key in ("url", "url_norm", "source_url", "markdown_source_url"):
         ctx_url = context.get(key)
         if isinstance(ctx_url, str) and ctx_url.strip().lower().startswith(("http://", "https://")):
             cleaned_ctx = sanitize_http_url(ctx_url)
@@ -565,6 +576,14 @@ def sanitize_raw_event_urls(ev: RawEventIn) -> RawEventIn:
                 changed_context = True
 
     provenance = ev.provenance
+    if ev.source == "browser" and provenance.connector == "browser-mv3":
+        source_id = sanitize_browser_source_id(provenance.source_id)
+        if source_id != provenance.source_id:
+            provenance = provenance.model_copy(update={"source_id": source_id})
+        parent = context.get("parent_source_id")
+        if isinstance(parent, str) and (clean_parent := sanitize_browser_source_id(parent)) != parent:
+            context["parent_source_id"] = clean_parent
+            changed_context = True
     if (
         isinstance(provenance.locator, str)
         and provenance.locator.strip().lower().startswith(("http://", "https://"))
@@ -608,13 +627,20 @@ def resolve_privacy_tier(
         str(event.get("content", {}).get("summary") or ""),
         str(event.get("content", {}).get("title") or ""),
     ]
+    if event.get("source") == "browser":
+        text_parts.append(str(event.get("content", {}).get("note") or ""))
     for ex in event.get("content", {}).get("excerpts") or []:
         if isinstance(ex, dict) and ex.get("text"):
             text_parts.append(str(ex["text"]))
+        if event.get("source") == "browser" and isinstance(ex, dict) and ex.get("context"):
+            text_parts.append(str(ex["context"]))
     combined_text = "\n".join(text_parts)
 
     secret_tags = detect_secrets(combined_text)
     all_tags = list(dict.fromkeys(existing_tags + secret_tags))
+
+    if event.get("source") == "browser" and event.get("kind") == "page_activity":
+        return "local_only", all_tags
 
     # Hard firewall: detected raw credentials are ALWAYS locked to local_only
     if any(tag.casefold() in HARD_SECRET_PII_TAGS for tag in all_tags):

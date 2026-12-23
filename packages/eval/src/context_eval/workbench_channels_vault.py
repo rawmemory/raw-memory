@@ -58,6 +58,8 @@ from context_collectors.registry import get_channel_spec_by_source, list_channel
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.browser_evidence import browser_evidence
+from context_hub.browser_ingest import prepare_events
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import has_private_evidence
@@ -78,7 +80,6 @@ from context_hub.privacy import (
     detect_secrets,
     privacy_is_locked,
     sanitize_http_url,
-    sanitize_raw_event_urls,
 )
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
@@ -499,11 +500,6 @@ _EXT_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://")
 def _sanitize_v2_url(raw_url: str) -> str:
     """Canonicalize HTTP(S) URLs and strip userinfo, fragments, tracking & sensitive auth params."""
     return sanitize_http_url(raw_url)
-
-
-def _sanitize_v2_event(ev: RawEventIn) -> RawEventIn:
-    """Strip sensitive query params/userinfo/fragments from HTTP(S) URLs before storing."""
-    return sanitize_raw_event_urls(ev)
 
 
 class VaultPassphraseIn(BaseModel):
@@ -1383,6 +1379,9 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
         "by_kind": {},
         "by_connector": {},
         "mv3_connected": False,
+        # Compatibility only. The legacy body fields count a length threshold,
+        # not witnessed snapshots. Never present them as a coverage rate.
+        "mv3_seen": False,
         "history_only_visits": 0,
         "body_captured_visits": 0,
     }
@@ -1450,6 +1449,7 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
             }
             if conn_name == "browser-mv3":
                 out["mv3_connected"] = True
+                out["mv3_seen"] = True
     finally:
         if owned_conn:
             active_conn.close()
@@ -4852,15 +4852,14 @@ def build_channels_and_vault_router(
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         event_ids: list[str] = []
-        sanitized_events = [_sanitize_v2_event(raw_item) for raw_item in body.events]
-        # Pre-validate every event before opening chunked write transactions so a malformed
-        # later event fails cleanly before any earlier chunk commits.
-        validated_events: list[RawEventIn] = []
-        for sanitized in sanitized_events:
-            model = sanitized if isinstance(sanitized, RawEventIn) else RawEventIn.model_validate(sanitized)
+        # Validate the whole delivery before opening chunked L0 writes.
+        try:
+            validated_events = prepare_events(body.events, store, request.headers.get("origin", ""))
+        except HubStoreError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        for model in validated_events:
             if model.t_end is not None and model.t_end < model.t_start:
                 raise HTTPException(status_code=400, detail="t_end must be >= t_start")
-            validated_events.append(model)
         chunk_size = 25
         try:
             for start in range(0, len(validated_events), chunk_size):
@@ -6184,7 +6183,31 @@ def build_channels_and_vault_router(
     @router.post("/api/channels/browser/enrich")
     def browser_enrich_bodies(body: BrowserEnrichIn) -> dict[str, Any]:
         """On-demand SSRF-safe public article body enrichment for History-only browser visits."""
+        from context_collectors.browser import attach_public_article
+
         policy = load_browser_config(browser_cfg_path)
+        if policy.get("config_error"):
+            raise HTTPException(status_code=503, detail="Browser policy is unavailable")
+
+        def eligible(row: dict[str, Any]) -> bool:
+            ctx = row.get("context") or {}
+            prov = row.get("provenance") or {}
+            browser = str(ctx.get("browser") or "").casefold()
+            return bool(
+                row.get("kind") == "page_visit"
+                and (row.get("privacy") or {}).get("tier") == "shareable"
+                and not ctx.get("incognito")
+                and ctx.get("capture_method") == "history"
+                and ctx.get("content_source") in ("metadata_only", "public_refetch")
+                # Older history rows did not record whether HTTPS normalization
+                # changed their original URL. Never request an inferred target.
+                and ctx.get("refetch_blocked") is False
+                and browser and browser not in policy["disabled_browsers"]
+                and prov.get("connector") == f"read-for-agent/{browser}"
+                and prov.get("source_id")
+                and (row.get("content") or {}).get("url")
+            )
+
         targets: list[dict[str, Any]] = []
         if body.raw_id:
             try:
@@ -6202,9 +6225,7 @@ def build_channels_and_vault_router(
         else:
             candidates = store.list_raw(sources=["browser"], limit=100, agent=False)
             for row in candidates:
-                if row.get("kind") != "page_visit":
-                    continue
-                if (row.get("privacy") or {}).get("tier") != "shareable":
+                if not eligible(row):
                     continue
                 ctx = row.get("context") or {}
                 if ctx.get("body_enriched") or ctx.get("curation_tier") == "low_signal":
@@ -6224,59 +6245,54 @@ def build_channels_and_vault_router(
             if time.monotonic() > batch_deadline:
                 skipped += 1
                 continue
-            if row.get("kind") != "page_visit" or (row.get("privacy") or {}).get("tier") != "shareable":
+            if not eligible(row) or load_browser_config(browser_cfg_path) != policy:
                 skipped += 1
                 continue
             content = dict(row.get("content") or {})
             ctx = dict(row.get("context") or {})
             prov = dict(row.get("provenance") or {})
-            # Validate original URL before normalized URL so http://, credentials, and ?token= stay blocked
-            raw_url = str(content.get("url") or "").strip()
-            url_norm = str(content.get("url_norm") or "").strip()
-            fetch_url = raw_url or url_norm
-            if not fetch_url or not prov.get("connector") or not prov.get("source_id"):
-                skipped += 1
-                continue
+            fetch_url = str(content["url"]).strip()
             if fetch_url not in url_cache:
                 try:
-                    url_cache[fetch_url] = enrich_public_page_visit(fetch_url, policy=policy)
+                    article = enrich_public_page_visit(fetch_url, policy=policy)
+                    if article:
+                        article["content_observed_at_ms"] = time.time_ns() // 1_000_000
+                    url_cache[fetch_url] = article
                 except Exception:
                     url_cache[fetch_url] = None
-            article = url_cache[fetch_url]
-            if not article or not article.get("markdown"):
+            if not attach_public_article(content, ctx, url_cache[fetch_url]):
                 skipped += 1
                 continue
-            content["text"] = article["markdown"]
-            content.pop("body_blob_sha256", None)
-            if article.get("summary"):
-                content["summary"] = article["summary"]
-            if article.get("title") and len(str(article["title"])) >= 4:
-                content["title"] = str(article["title"])[:240]
-            if article.get("author"):
-                content["author"] = article["author"]
-            if article.get("site"):
-                content["site"] = article["site"]
-            ctx["body_enriched"] = True
-            ctx["extractor"] = article.get("extractor") or "html_body"
-            ctx["word_count"] = int(article.get("word_count") or 0)
             prov.pop("content_hash", None)
             try:
-                store.ingest_event(
-                    {
-                        "source": "browser",
-                        "kind": row["kind"],
-                        "t_start": row["t_start"],
-                        "t_end": row.get("t_end") or row["t_start"],
-                        "actor": row.get("actor") or "self",
-                        "device_id": row.get("device_id") or "local-mac",
-                        "attention": row.get("attention"),
-                        "project": row.get("project"),
-                        "content": content,
-                        "context": ctx,
-                        "provenance": prov,
-                        "privacy": row.get("privacy") or {"tier": "shareable"},
-                    }
-                )
+                # The fetch can take seconds. Revalidate under the writer lock
+                # so a deletion, privacy change or newer edit wins the race.
+                with store.batch_write():
+                    current = store.get_raw(str(row["id"]), agent=False)
+                    if (
+                        current.get("revision") != row.get("revision")
+                        or not eligible(current)
+                        or current["content"].get("url") != fetch_url
+                        or load_browser_config(browser_cfg_path) != policy
+                    ):
+                        skipped += 1
+                        continue
+                    store.ingest_event(
+                        {
+                            "source": "browser",
+                            "kind": row["kind"],
+                            "t_start": row["t_start"],
+                            "t_end": row.get("t_end") or row["t_start"],
+                            "actor": row.get("actor") or "self",
+                            "device_id": row.get("device_id") or "local-mac",
+                            "attention": row.get("attention"),
+                            "project": row.get("project"),
+                            "content": content,
+                            "context": ctx,
+                            "provenance": prov,
+                            "privacy": row["privacy"],
+                        }
+                    )
             except HubStoreError:
                 skipped += 1
                 continue
@@ -6314,6 +6330,7 @@ def build_channels_and_vault_router(
                     "url": content.get("url_norm") or content.get("url") or "",
                     "domain": ctx.get("domain") or "",
                     "browser": ctx.get("browser") or ("mv3" if prov.get("connector") == "browser-mv3" else ""),
+                    "browser_evidence": browser_evidence(r),
                     "connector": prov.get("connector") or "",
                     "dwell_ms": int(ctx.get("dwell_ms") or 0),
                     "curation_tier": ctx.get("curation_tier") or "raw",
@@ -11381,6 +11398,11 @@ def build_channels_and_vault_router(
                 "derived_memory_count": dc["derived_memory_count"] if dc else 0,
                 "derived_decision_count": dc["derived_decision_count"] if dc else 0,
             }
+            if str(r["source"]) == "browser":
+                evidence = browser_evidence(ev)
+                item_out["browser_evidence"] = evidence
+                item_out["dwell_ms"] = evidence["foreground_ms"] or evidence["history_duration_ms"] or 0
+                item_out["duration_seconds"] = item_out["dwell_ms"] / 1000
             if str(r["source"]) == "clipboard":
                 raw_boards = ctx.get("shelf_boards") if isinstance(ctx.get("shelf_boards"), list) else []
                 clean_boards = [str(b).strip() for b in raw_boards if str(b or "").strip()]

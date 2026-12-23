@@ -19,8 +19,9 @@ import {
   isDomainBlocked,
   isSensitiveQueryParam,
   redactInlineSecrets,
+  sanitizeArticleUrl,
 } from './sanitizer';
-import type { ContentFormat, ExtractorKind } from './types';
+import type { ContentFormat, ContentSource, ExtractorKind } from './types';
 
 export type { ContentFormat, ExtractorKind };
 
@@ -33,6 +34,10 @@ export interface ExtractedArticle {
   format: ContentFormat;
   extractor: ExtractorKind;
   wordCount: number;
+  contentSource: Exclude<ContentSource, 'selection' | 'none'>;
+  /** UTF-16 code units of the selected, cleaned extraction before the storage cap. */
+  originalChars: number;
+  truncated: boolean;
   markdownSourceUrl?: string;
 }
 
@@ -166,7 +171,11 @@ interface SpaCandidate {
 }
 
 function isElementHidden(el: Element): boolean {
-  if (el.hasAttribute('hidden')) return true;
+  if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
+  if (el.localName === 'details' && !el.hasAttribute('open')) return true;
+  const editable = el.getAttribute('contenteditable');
+  if (editable != null && editable.trim().toLowerCase() !== 'false') return true;
+  if (/^(?:textbox|searchbox|combobox|spinbutton)$/i.test(el.getAttribute('role')?.trim() || '')) return true;
   const ariaHidden = el.getAttribute('aria-hidden');
   if (ariaHidden && ariaHidden.toLowerCase() === 'true') return true;
   const id = el.id;
@@ -177,15 +186,38 @@ function isElementHidden(el: Element): boolean {
       return true;
     }
   }
+  // Detached parser output has no browsing context. Check the live document
+  // before cloning because readers discard style attributes and class names.
+  const view = el.ownerDocument.defaultView;
+  if (el.isConnected && view) {
+    try {
+      const css = view.getComputedStyle(el);
+      if (css.display === 'none' || css.visibility === 'hidden' || css.visibility === 'collapse' ||
+          css.opacity === '0' || css.contentVisibility === 'hidden') return true;
+    } catch {
+      return true;
+    }
+  }
   return false;
 }
 
-function hasHiddenOrSkippedAncestor(el: Element): boolean {
+// An interaction records only an action kind. Icons inside visible buttons
+// are valid targets, while text extraction continues to skip button labels.
+const INTERACTION_SKIP_TAGS = new Set([
+  'form', 'input', 'select', 'textarea', 'option', 'iframe', 'embed', 'object', 'script', 'template', 'head',
+]);
+
+function hasHiddenOrSkippedAncestor(el: Element, excludedTags = SKIP_TAGS): boolean {
   let cur: Element | null = el;
   while (cur) {
     const tag = cur.tagName.toLowerCase();
-    if (SKIP_TAGS.has(tag) || isElementHidden(cur)) return true;
+    if (excludedTags.has(tag) || isElementHidden(cur)) return true;
+    if (cur.assignedSlot) {
+      cur = cur.assignedSlot;
+      continue;
+    }
     if (cur.parentElement) {
+      if (cur.parentElement.shadowRoot) return true; // Unassigned light child.
       cur = cur.parentElement;
       continue;
     }
@@ -197,6 +229,50 @@ function hasHiddenOrSkippedAncestor(el: Element): boolean {
     break;
   }
   return false;
+}
+
+function isExcludedNode(node: Node | null, excludedTags: Set<string>): boolean {
+  if (!node || !node.isConnected || node.ownerDocument?.designMode?.toLowerCase() === 'on') return true;
+  if (node.nodeType === Node.TEXT_NODE) {
+    const slot = (node as Text).assignedSlot;
+    if (slot) return hasHiddenOrSkippedAncestor(slot, excludedTags);
+    if (node.parentElement?.shadowRoot) return true;
+  }
+  const el = node.nodeType === Node.ELEMENT_NODE
+    ? node as Element
+    : node.parentElement || (node.parentNode as ShadowRoot | null)?.host;
+  return !el || hasHiddenOrSkippedAncestor(el, excludedTags);
+}
+
+export function isExcludedInteractionNode(node: Node | null): boolean {
+  return isExcludedNode(node, INTERACTION_SKIP_TAGS);
+}
+
+export function isExcludedContentNode(node: Node | null): boolean {
+  return isExcludedNode(node, SKIP_TAGS);
+}
+
+export function isExcludedSelection(selection: Selection | null): boolean {
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return true;
+  try {
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      if (isExcludedContentNode(range.startContainer) || isExcludedContentNode(range.endContainer)) return true;
+      const root = range.commonAncestorContainer;
+      if (root.nodeType === Node.TEXT_NODE) continue;
+      // Checking the endpoints alone can capture an entire editor in the middle.
+      const walker = root.ownerDocument!.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+        acceptNode: (node) => range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+      });
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const el = node as Element;
+        if (el.shadowRoot || SKIP_TAGS.has(el.tagName.toLowerCase()) || isElementHidden(el)) return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function looksLikeHtmlDocument(text: string): boolean {
@@ -347,9 +423,7 @@ function resolveSafeUrl(rawHref: string | null, baseUrl: string, opts: { httpsOn
     return null;
   }
   if (!parsed.hostname) return null;
-  parsed.username = '';
-  parsed.password = '';
-  return parsed.href.replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return sanitizeArticleUrl(parsed).replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
 }
 
 function wrapInlineMarker(marker: string, inner: string): string {
@@ -375,6 +449,18 @@ function formatInlineCode(raw: string): string {
   return `${fence}${cleaned}${fence}`;
 }
 
+function renderedChildren(node: Node): Node[] {
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const el = node as Element;
+    if (el.shadowRoot) return Array.from(el.shadowRoot.childNodes);
+    if (el.localName === 'slot' && typeof (el as HTMLSlotElement).assignedNodes === 'function') {
+      const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true });
+      if (assigned.length) return assigned;
+    }
+  }
+  return Array.from(node.childNodes);
+}
+
 function extractRawCodeText(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
     return node.textContent || '';
@@ -389,7 +475,7 @@ function extractRawCodeText(node: Node): string {
     if (SKIP_TAGS.has(tag) || isElementHidden(el)) return '';
   }
   const parts: string[] = [];
-  for (const ch of Array.from(node.childNodes)) {
+  for (const ch of renderedChildren(node)) {
     parts.push(extractRawCodeText(ch));
   }
   return parts.join('');
@@ -502,6 +588,7 @@ function collectDirectTableRows(tableEl: Element): { rows: Element[]; hasTh: boo
   let hasTh = false;
   const visit = (parent: Element): void => {
     for (const ch of Array.from(parent.children)) {
+      if (isElementHidden(ch)) continue;
       const tag = ch.tagName.toLowerCase();
       if (tag === 'tr') {
         rows.push(ch);
@@ -527,8 +614,9 @@ function findLeadingCheckbox(liEl: Element): { checked: boolean; inputEl: Elemen
       if (ch.nodeType !== Node.ELEMENT_NODE) continue;
       const el = ch as Element;
       const tag = el.tagName.toLowerCase();
+      if (isElementHidden(el)) continue;
       if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox') {
-        const checked = el.hasAttribute('checked') || Boolean((el as HTMLInputElement).checked);
+        const checked = el.hasAttribute('checked');
         return { checked, inputEl: el };
       }
       if (tag === 'p' || tag === 'label' || tag === 'span' || tag === 'div') {
@@ -546,6 +634,7 @@ export function extractCleanMarkdownFromRoot(
   opts: { stripBoilerplate?: boolean; baseUrl?: string } = {},
 ): string {
   if (!root) return '';
+  if (root.nodeType === Node.ELEMENT_NODE && hasHiddenOrSkippedAncestor(root as Element)) return '';
   const stripBoilerplate = opts.stripBoilerplate !== false;
   const ownerDoc = root.nodeType === Node.DOCUMENT_NODE ? (root as Document) : root.ownerDocument;
   const baseUrl = resolveDocumentBaseUrl(ownerDoc, opts.baseUrl || '');
@@ -553,7 +642,7 @@ export function extractCleanMarkdownFromRoot(
 
   const walkChildren = (parent: Node): string => {
     const parts: string[] = [];
-    for (const child of Array.from(parent.childNodes)) {
+    for (const child of renderedChildren(parent)) {
       const piece = walk(child);
       if (piece) parts.push(piece);
     }
@@ -574,7 +663,7 @@ export function extractCleanMarkdownFromRoot(
       for (const cell of Array.from(tr.children)) {
         const ctag = cell.tagName.toLowerCase();
         if (ctag !== 'td' && ctag !== 'th') continue;
-        const rawCell = walkChildren(cell);
+        const rawCell = isElementHidden(cell) ? '' : walkChildren(cell);
         const cellLines = rawCell
           .replace(/\r\n?/g, '\n')
           .split('\n')
@@ -620,6 +709,7 @@ export function extractCleanMarkdownFromRoot(
   };
 
   const renderList = (listEl: Element, indent: string): string => {
+    if (isElementHidden(listEl)) return '';
     const ordered = listEl.tagName.toLowerCase() === 'ol';
     const rawStart = ordered ? Number.parseInt(listEl.getAttribute('start') || '', 10) : 1;
     let idx = Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 1;
@@ -705,17 +795,6 @@ export function extractCleanMarkdownFromRoot(
     if (stripBoilerplate && BOILERPLATE_TAGS.has(tag)) return '';
     if (isElementHidden(el)) return '';
 
-    if (tag === 'slot') {
-      const slotEl = el as HTMLSlotElement;
-      const assigned = typeof slotEl.assignedNodes === 'function'
-        ? slotEl.assignedNodes({ flatten: true })
-        : [];
-      if (assigned.length > 0) {
-        return assigned.map(walk).join('');
-      }
-      return walkChildren(el);
-    }
-
     if (tag === 'img') {
       return renderImageElement(el, baseUrl);
     }
@@ -746,20 +825,7 @@ export function extractCleanMarkdownFromRoot(
       return renderList(el, '');
     }
 
-    // If an open ShadowRoot is attached, render it (with <slot> projecting assigned light nodes);
-    // only walk light DOM separately when the ShadowRoot has no <slot> elements.
-    let inner = '';
-    const shadow = (el as HTMLElement).shadowRoot;
-    if (shadow) {
-      inner = walkChildren(shadow);
-      const hasSlot = Boolean(shadow.querySelector('slot'));
-      if (!hasSlot) {
-        const light = walkChildren(el);
-        if (light) inner = inner ? `${inner}\n${light}` : light;
-      }
-    } else {
-      inner = walkChildren(el);
-    }
+    const inner = walkChildren(el);
 
     switch (tag) {
       case 'strong':
@@ -829,7 +895,7 @@ export function extractCleanMarkdownFromRoot(
     }
   };
 
-  return normalizeMarkdown(walk(root));
+  return redactInlineSecrets(normalizeMarkdown(walk(root)));
 }
 
 function restoreDefuddleSemantics(parsedDoc: Document, sourceDoc?: Document): void {
@@ -892,6 +958,28 @@ function countWords(text: string): number {
   const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
   const latin = (text.replace(/[\u4e00-\u9fff]+/g, ' ').match(/[A-Za-z0-9_]+/g) || []).length;
   return cjk + latin;
+}
+
+/** The cap applies to the selected extraction. It says nothing about unread
+ * frames, virtualized content, or text that a reader omitted upstream. */
+function articleBody(raw: string, source: ExtractedArticle['contentSource']) {
+  const clean = redactInlineSecrets(raw).trim();
+  const truncated = clean.length > MAX_EXTRACTED_CHARS;
+  const markdown = truncated
+    ? clean.slice(0, MAX_EXTRACTED_CHARS).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+    : clean;
+  return {
+    markdown,
+    contentSource: markdown ? source : 'empty' as const,
+    originalChars: clean.length,
+    truncated,
+    wordCount: countWords(markdown),
+  };
+}
+
+function articleMeta(title: string, author?: string, site?: string) {
+  const clean = (s: string) => redactInlineSecrets(s).replace(/\s+/g, ' ').trim().slice(0, 220);
+  return { title: clean(title), author: author ? clean(author) : undefined, site: site ? clean(site) : undefined };
 }
 
 function summarize(markdown: string): string {
@@ -962,28 +1050,24 @@ function firstMarkdownHeading(md: string): string {
 function buildNativeMarkdownArticle(
   rawMarkdown: string,
   meta: PageMeta,
-  url: string,
+  source: 'native_document' | 'embedded_markdown' | 'alternate_markdown',
   markdownSourceUrl?: string,
 ): ExtractedArticle | null {
   if (!rawMarkdown || looksLikeHtmlDocument(rawMarkdown)) return null;
   const text = rawMarkdown.replace(/\r\n?/g, '\n');
   const { meta: fm, body } = parseFrontmatter(text);
-  const normalized = normalizeMarkdown(body);
-  const safe = redactInlineSecrets(normalized).slice(0, MAX_EXTRACTED_CHARS).trim();
+  const extracted = articleBody(normalizeMarkdown(body), source);
+  const safe = extracted.markdown;
   if (safe.length < 40 || looksLikeCodeOrScriptLeak(safe)) return null;
 
   const h1Title = firstMarkdownHeading(safe);
-  const title = redactInlineSecrets(fm.title || h1Title || meta.title || url).trim().slice(0, 220);
   const summarySrc = fm.description || fm.summary || meta.description || summarize(safe);
   return {
-    title,
-    markdown: safe,
+    ...articleMeta(fm.title || h1Title || meta.title, fm.author || meta.author, fm.site || fm.site_name || meta.site),
+    ...extracted,
     summary: redactInlineSecrets(summarySrc).replace(/\s+/g, ' ').trim().slice(0, 280),
-    author: fm.author ? redactInlineSecrets(fm.author) : meta.author,
-    site: fm.site || fm.site_name || meta.site,
     format: 'markdown',
     extractor: 'native_markdown',
-    wordCount: countWords(safe),
     ...(markdownSourceUrl ? { markdownSourceUrl } : {}),
   };
 }
@@ -1038,6 +1122,8 @@ function isUrlEligibleForPublicNativeFetch(
   }
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
+  const safe = new URL(sanitizeArticleUrl(parsed));
+  if (parsed.pathname !== safe.pathname || parsed.hash !== safe.hash) return false;
   if (parsed.port && parsed.port !== '443') return false;
   const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
   if (!host || !host.includes('.') || PRIVATE_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
@@ -1070,7 +1156,7 @@ export function findSameOriginMarkdownAlternates(
   const out: string[] = [];
   const links = Array.from(doc.querySelectorAll('link[rel][href]'));
   for (const link of links) {
-    if (link.closest('template, noscript, svg, iframe')) continue;
+    if (!acceptsEmbeddedSource(link)) continue;
     const relTokens = (link.getAttribute('rel') || '')
       .toLowerCase()
       .split(/\s+/)
@@ -1090,7 +1176,7 @@ export function findSameOriginMarkdownAlternates(
     }
     if (resolved.protocol !== 'https:') continue;
     if (resolved.origin !== pageParsed.origin) continue;
-    if (resolved.href === pageParsed.href) continue;
+    if (resolved.hash || resolved.href === pageParsed.href) continue;
     if (!isUrlEligibleForPublicNativeFetch(resolved.href, blockedDomains)) continue;
     if (!out.includes(resolved.href)) {
       out.push(resolved.href);
@@ -1109,6 +1195,12 @@ function isMarkdownDocumentPath(rawUrl: string): boolean {
   }
 }
 
+function acceptsEmbeddedSource(node: Element): boolean {
+  const parent = node.parentElement;
+  return Boolean(parent && (parent.localName === 'head' || !hasHiddenOrSkippedAncestor(parent)) &&
+    !node.hasAttribute('hidden') && !node.hasAttribute('inert') && node.getAttribute('aria-hidden') !== 'true');
+}
+
 function extractSyncNativeMarkdown(doc: Document, url: string, meta: PageMeta): ExtractedArticle | null {
   const ctype = (doc.contentType || '').split(';', 1)[0].trim().toLowerCase();
   const isMdPath = isMarkdownDocumentPath(url);
@@ -1116,39 +1208,40 @@ function extractSyncNativeMarkdown(doc: Document, url: string, meta: PageMeta): 
   // 1. Direct `text/markdown` document or raw `.md` file rendered by browser as single <pre>
   if (MARKDOWN_MEDIA_TYPES.has(ctype) || isMdPath) {
     const bodyChildren = doc.body ? Array.from(doc.body.children) : [];
-    if (bodyChildren.length === 1 && bodyChildren[0].tagName.toLowerCase() === 'pre') {
-      const rawText = bodyChildren[0].textContent || '';
-      const built = buildNativeMarkdownArticle(rawText, meta, url);
+    if (bodyChildren.length === 1 && bodyChildren[0].tagName.toLowerCase() === 'pre' &&
+        !hasHiddenOrSkippedAncestor(bodyChildren[0])) {
+      const built = buildNativeMarkdownArticle(extractRawCodeText(bodyChildren[0]), meta, 'native_document');
       if (built) return built;
     }
-    if (MARKDOWN_MEDIA_TYPES.has(ctype) && doc.body) {
-      const rawText = doc.body.textContent || '';
-      const built = buildNativeMarkdownArticle(rawText, meta, url);
+    if (MARKDOWN_MEDIA_TYPES.has(ctype) && doc.body && !hasHiddenOrSkippedAncestor(doc.body)) {
+      const built = buildNativeMarkdownArticle(extractRawCodeText(doc.body), meta, 'native_document');
       if (built) return built;
     }
   }
 
   // 2. Embedded `<script type="text/markdown">` source
   const mdScript = doc.querySelector('script[type="text/markdown"], script[type="text/x-markdown"]');
-  if (mdScript?.textContent) {
-    const built = buildNativeMarkdownArticle(mdScript.textContent, meta, url);
+  if (mdScript && acceptsEmbeddedSource(mdScript) && mdScript.textContent) {
+    const built = buildNativeMarkdownArticle(mdScript.textContent, meta, 'embedded_markdown');
     if (built) return built;
   }
 
   // 3. Explicit raw Markdown view containers (e.g. GitHub `.md` code-view textarea or data-markdown-source)
   if (isMdPath) {
-    const rawTextarea = doc.querySelector('#read-only-cursor-text-area, textarea[data-testid="read-only-cursor-text-area"]');
-    if (rawTextarea) {
-      const rawVal = (rawTextarea as HTMLTextAreaElement).value || rawTextarea.textContent || '';
-      const built = buildNativeMarkdownArticle(rawVal, meta, url);
+    const rawTextarea = doc.querySelector<HTMLTextAreaElement>(
+      'textarea#read-only-cursor-text-area, textarea[data-testid="read-only-cursor-text-area"]',
+    );
+    if (rawTextarea && !rawTextarea.form && acceptsEmbeddedSource(rawTextarea) && !isElementHidden(rawTextarea)) {
+      // Only the published source. Never read an edited field's current value.
+      const built = buildNativeMarkdownArticle(rawTextarea.defaultValue, meta, 'embedded_markdown');
       if (built) return built;
     }
   }
 
   const rawAttrEl = doc.querySelector('[data-testid="raw-markdown"], [data-markdown-source]');
   if (rawAttrEl && !hasHiddenOrSkippedAncestor(rawAttrEl)) {
-    const rawVal = rawAttrEl.getAttribute('data-markdown-source') || rawAttrEl.textContent || '';
-    const built = buildNativeMarkdownArticle(rawVal, meta, url);
+    const rawVal = rawAttrEl.getAttribute('data-markdown-source') || extractRawCodeText(rawAttrEl);
+    const built = buildNativeMarkdownArticle(rawVal, meta, 'embedded_markdown');
     if (built) return built;
   }
 
@@ -1228,18 +1321,16 @@ function extractRenderedMarkdownContainer(
     if (nodes.length === 0) continue;
     if (sel === '.markdown-body' && nodes.length > 1) continue;
     const md = extractCleanMarkdownFromRoot(nodes[0], { stripBoilerplate: true, baseUrl });
-    const safe = redactInlineSecrets(md).slice(0, MAX_EXTRACTED_CHARS).trim();
+    const extracted = articleBody(md, 'dom');
+    const safe = extracted.markdown;
     if (safe.length >= 80 && !looksLikeCodeOrScriptLeak(safe)) {
       const h1Title = firstMarkdownHeading(safe);
       return {
-        title: (h1Title || meta.title).trim().slice(0, 220),
-        markdown: safe,
+        ...articleMeta(h1Title || meta.title, meta.author, meta.site),
+        ...extracted,
         summary: redactInlineSecrets(meta.description || summarize(safe)).slice(0, 280),
-        author: meta.author,
-        site: meta.site,
         format: 'markdown',
         extractor: 'dom_markdown',
-        wordCount: countWords(safe),
       };
     }
   }
@@ -1249,15 +1340,16 @@ function extractRenderedMarkdownContainer(
 function extractPageMeta(doc: Document, url: string): PageMeta {
   const metaContent = (selectors: string[]): string => {
     for (const sel of selectors) {
-      const val = doc.querySelector(sel)?.getAttribute('content')?.trim();
+      const val = doc.head?.querySelector(sel)?.getAttribute('content')?.trim();
       if (val) return val;
     }
     return '';
   };
-  const h1 = doc.querySelector('h1')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+  const heading = Array.from(doc.querySelectorAll('h1')).find((el) => !hasHiddenOrSkippedAncestor(el));
+  const h1 = heading ? extractRawCodeText(heading).replace(/\s+/g, ' ').trim() : '';
   const ogTitle = metaContent(['meta[property="og:title"]', 'meta[name="twitter:title"]']);
   const docTitle = (doc.title || '').trim();
-  const title = (ogTitle && ogTitle.length >= 4 ? ogTitle : docTitle || h1 || url).slice(0, 220);
+  const title = ogTitle && ogTitle.length >= 4 ? ogTitle : docTitle || h1 || url;
   const description = metaContent([
     'meta[property="og:description"]',
     'meta[name="description"]',
@@ -1265,7 +1357,7 @@ function extractPageMeta(doc: Document, url: string): PageMeta {
   ]);
   const author = metaContent(['meta[name="author"]', 'meta[property="article:author"]']) || undefined;
   const site = metaContent(['meta[property="og:site_name"]']) || undefined;
-  return { title, description, author, site };
+  return { ...articleMeta(title, author, site), description };
 }
 
 function extractJsonLdArticle(doc: Document): JsonLdArticle | null {
@@ -1284,6 +1376,7 @@ function extractJsonLdArticle(doc: Document): JsonLdArticle | null {
     }
   };
   for (const s of scripts) {
+    if (!acceptsEmbeddedSource(s)) continue;
     const raw = (s.textContent || '').trim();
     if (!raw || raw.length > 500_000) continue;
     try {
@@ -1386,8 +1479,31 @@ function extractFromSpaContainers(doc: Document, baseUrl: string): SpaCandidate 
 
 function cloneSanitizedDocument(doc: Document): Document {
   const clone = doc.cloneNode(true) as Document;
-  for (const id of OWN_EXTENSION_IDS) {
-    clone.getElementById?.(id)?.remove();
+  // Readers rewrite DOM attributes and lose stylesheet/slot context. Remove
+  // excluded subtrees before either reader can promote them into an article.
+  // Metadata scripts have their own explicit extraction paths below.
+  const originals = doc.querySelectorAll('*');
+  const copies = clone.querySelectorAll('*');
+  if (originals.length !== copies.length) throw new Error('Inconsistent document clone');
+  for (let i = 0; i < originals.length; i++) {
+    const node = originals[i];
+    const copy = copies[i];
+    if (!copy.isConnected || node === doc.documentElement || node === doc.head) continue;
+    if (node.localName === 'script') {
+      copy.remove();
+      continue;
+    }
+    if (doc.head?.contains(node)) continue;
+    const checkbox = node.localName === 'input' && node.getAttribute('type')?.toLowerCase() === 'checkbox';
+    if ((!checkbox && SKIP_TAGS.has(node.localName)) || isElementHidden(node) || node.shadowRoot) {
+      copy.remove();
+    } else if (checkbox) {
+      // Preserve static task-list markup without values or runtime checkbox state.
+      const marker = clone.createElement('input');
+      marker.type = 'checkbox';
+      marker.defaultChecked = node.hasAttribute('checked');
+      copy.replaceWith(marker);
+    }
   }
 
   // Preserve semantics that Defuddle/Readability attribute sanitizers otherwise strip:
@@ -1422,6 +1538,7 @@ function cloneSanitizedDocument(doc: Document): Document {
 }
 
 export function extractPageArticle(doc: Document, url: string): ExtractedArticle {
+  if (!doc.body || isExcludedContentNode(doc.body)) return emptyArticle();
   const meta = extractPageMeta(doc, url);
   const fallbackTitle = meta.title;
   const baseUrl = resolveDocumentBaseUrl(doc, url);
@@ -1440,7 +1557,8 @@ export function extractPageArticle(doc: Document, url: string): ExtractedArticle
 
   // Pre-compute live-DOM SPA/Shadow-DOM candidate before cloneNode(true) loses ShadowRoots
   const spaCand = extractFromSpaContainers(doc, baseUrl);
-  const spaSafe = spaCand.markdown ? redactInlineSecrets(spaCand.markdown).slice(0, MAX_EXTRACTED_CHARS) : '';
+  const spaBody = articleBody(spaCand.markdown, 'dom');
+  const spaSafe = spaBody.markdown;
 
   // 1. Primary: Defuddle
   try {
@@ -1460,18 +1578,16 @@ export function extractPageArticle(doc: Document, url: string): ExtractedArticle
       const cleaned = looksLikeHtmlFragment
         ? htmlToCleanMarkdown(res.content, baseUrl, doc)
         : normalizeMarkdown(res.content);
-      const safe = redactInlineSecrets(cleaned).slice(0, MAX_EXTRACTED_CHARS);
+      const extracted = articleBody(cleaned, 'dom');
+      const safe = extracted.markdown;
       const severelyTruncated = spaCand.specific && spaSafe.length >= 400 && safe.length < spaSafe.length * 0.35;
       if (safe.length >= 80 && !looksLikeCodeOrScriptLeak(safe) && !severelyTruncated) {
         return {
-          title: (res.title || fallbackTitle).trim().slice(0, 220),
-          markdown: safe,
+          ...articleMeta(res.title || fallbackTitle, res.author || meta.author, res.site || meta.site),
+          ...extracted,
           summary: redactInlineSecrets(res.description || meta.description || summarize(safe)).slice(0, 280),
-          author: res.author || meta.author,
-          site: res.site || meta.site,
           format: 'markdown',
           extractor: 'defuddle',
-          wordCount: countWords(safe),
         };
       }
     }
@@ -1484,21 +1600,16 @@ export function extractPageArticle(doc: Document, url: string): ExtractedArticle
     const clone = cloneSanitizedDocument(doc);
     const article = new Readability(clone).parse();
     if (article && article.content && article.content.trim().length >= 60) {
-      const md = redactInlineSecrets(htmlToCleanMarkdown(article.content, baseUrl, doc)).slice(
-        0,
-        MAX_EXTRACTED_CHARS,
-      );
+      const extracted = articleBody(htmlToCleanMarkdown(article.content, baseUrl, doc), 'dom');
+      const md = extracted.markdown;
       const severelyTruncated = spaCand.specific && spaSafe.length >= 400 && md.length < spaSafe.length * 0.35;
       if (md.length >= 40 && !looksLikeCodeOrScriptLeak(md) && !severelyTruncated) {
         return {
-          title: (article.title || fallbackTitle).trim().slice(0, 220),
-          markdown: md,
+          ...articleMeta(article.title || fallbackTitle, article.byline || meta.author, article.siteName || meta.site),
+          ...extracted,
           summary: redactInlineSecrets(article.excerpt || meta.description || summarize(md)).slice(0, 280),
-          author: article.byline || meta.author,
-          site: article.siteName || meta.site,
           format: 'markdown',
           extractor: 'readability',
-          wordCount: countWords(md),
         };
       }
     }
@@ -1510,29 +1621,25 @@ export function extractPageArticle(doc: Document, url: string): ExtractedArticle
   if (spaSafe.length >= 40) {
     return {
       title: fallbackTitle,
-      markdown: spaSafe,
+      ...spaBody,
       summary: redactInlineSecrets(meta.description || summarize(spaSafe)).slice(0, 280),
       author: meta.author,
       site: meta.site,
       format: 'markdown',
       extractor: 'spa_container',
-      wordCount: countWords(spaSafe),
     };
   }
 
   // 4. Structured JSON-LD articleBody fallback (SSR news/blog/paywall schemas)
   const ld = extractJsonLdArticle(doc);
   if (ld && ld.body && ld.body.length >= 60) {
-    const safe = redactInlineSecrets(ld.body).slice(0, MAX_EXTRACTED_CHARS);
+    const extracted = articleBody(ld.body, 'json_ld');
     return {
-      title: (ld.title || fallbackTitle).trim().slice(0, 220),
-      markdown: safe,
-      summary: redactInlineSecrets(ld.description || meta.description || summarize(safe)).slice(0, 280),
-      author: ld.author || meta.author,
-      site: ld.site || meta.site,
+      ...articleMeta(ld.title || fallbackTitle, ld.author || meta.author, ld.site || meta.site),
+      ...extracted,
+      summary: redactInlineSecrets(ld.description || meta.description || summarize(extracted.markdown)).slice(0, 280),
       format: 'markdown',
       extractor: 'json_ld',
-      wordCount: countWords(safe),
     };
   }
 
@@ -1541,20 +1648,46 @@ export function extractPageArticle(doc: Document, url: string): ExtractedArticle
   if (cleanedBody.length < 40 && doc.body) {
     cleanedBody = extractCleanMarkdownFromRoot(doc.body, { stripBoilerplate: false, baseUrl });
   }
-  if (cleanedBody.length < 40 && meta.description.length >= 40) {
-    cleanedBody = cleanedBody ? `${cleanedBody}\n\n${meta.description}` : meta.description;
-  }
-  const safe = redactInlineSecrets(cleanedBody).slice(0, MAX_EXTRACTED_CHARS);
+  // Never mix publisher descriptions with a short visible shell and present
+  // them together as observed body text.
+  const extracted = cleanedBody.length < 40 && meta.description.length >= 40
+    ? articleBody(meta.description, 'metadata')
+    : articleBody(cleanedBody, 'dom');
   return {
     title: fallbackTitle,
-    markdown: safe,
-    summary: redactInlineSecrets(meta.description || summarize(safe)).slice(0, 280),
+    ...extracted,
+    summary: redactInlineSecrets(meta.description || summarize(extracted.markdown)).slice(0, 280),
     author: meta.author,
     site: meta.site,
     format: 'markdown',
     extractor: 'dom_markdown',
-    wordCount: countWords(safe),
   };
+}
+
+function emptyArticle(): ExtractedArticle {
+  return { ...articleBody('', 'empty'), title: '', summary: '', format: 'markdown', extractor: 'dom_fallback' };
+}
+
+/** Bound the decoded alternate while reading it, even without Content-Length. */
+async function readAlternate(resp: Response): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (text.length <= MAX_ALTERNATE_FETCH_CHARS) {
+      const { value, done } = await reader.read();
+      if (done) {
+        text += decoder.decode();
+        return text.length <= MAX_ALTERNATE_FETCH_CHARS ? text : '';
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    await reader.cancel();
+    return '';
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function extractPageArticleAsync(
@@ -1566,6 +1699,8 @@ export async function extractPageArticleAsync(
     timeoutMs?: number;
   } = {},
 ): Promise<ExtractedArticle> {
+  if (!doc.body || isExcludedContentNode(doc.body)) return emptyArticle();
+  const startUrl = doc.URL;
   const meta = extractPageMeta(doc, url);
 
   // 1. Synchronous native Markdown in DOM (zero network)
@@ -1580,23 +1715,27 @@ export async function extractPageArticleAsync(
     const altUrls = findSameOriginMarkdownAlternates(doc, url, opts.blockedDomains || []);
     const timeoutMs = Math.max(500, Math.min(opts.timeoutMs ?? DEFAULT_ALTERNATE_TIMEOUT_MS, 5_000));
     for (const altUrl of altUrls.slice(0, 2)) {
+      if (doc.URL !== startUrl) return emptyArticle();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
       try {
         const resp = await fetchFn(altUrl, {
           method: 'GET',
           credentials: 'omit',
+          referrerPolicy: 'no-referrer',
           mode: 'same-origin',
           redirect: 'error',
           headers: { Accept: 'text/markdown, text/x-markdown;q=0.9' },
           ...(controller ? { signal: controller.signal } : {}),
         });
-        if (!resp.ok) continue;
+        if (!resp.ok || resp.redirected || (resp.url && resp.url !== altUrl)) continue;
         const ctype = (resp.headers?.get?.('content-type') || '').split(';', 1)[0].trim().toLowerCase();
         if (!MARKDOWN_MEDIA_TYPES.has(ctype)) continue;
-        const rawText = await resp.text();
-        if (!rawText || rawText.length > MAX_ALTERNATE_FETCH_CHARS) continue;
-        const built = buildNativeMarkdownArticle(rawText, meta, url, altUrl);
+        const rawText = await readAlternate(resp);
+        if (!rawText || controller?.signal.aborted) continue;
+        if (doc.URL !== startUrl || isExcludedContentNode(doc.body)) return emptyArticle();
+        if (!findSameOriginMarkdownAlternates(doc, url, opts.blockedDomains).includes(altUrl)) continue;
+        const built = buildNativeMarkdownArticle(rawText, extractPageMeta(doc, url), 'alternate_markdown', altUrl);
         if (built) return built;
       } catch {
         // Cleanly fall through to next alternate or HTML->MD extraction
@@ -1607,5 +1746,6 @@ export async function extractPageArticleAsync(
   }
 
   // 3. Full-fidelity DOM / Defuddle / Readability / SPA / JSON-LD extraction
+  if (doc.URL !== startUrl) return emptyArticle();
   return extractPageArticle(doc, url);
 }

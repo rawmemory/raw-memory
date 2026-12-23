@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .browser_ingest import EXTENSION_ORIGINS, prepare_events
 from .curation_rules import (
     build_curator_prompt,
     load_curation_rules,
@@ -37,7 +38,7 @@ from .models import (
     RawEventIn,
     now_ms,
 )
-from .privacy import redact_agent_payload, sanitize_raw_event_urls
+from .privacy import redact_agent_payload
 from .store import HubStore, HubStoreError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -399,16 +400,20 @@ def create_app(
     @app.post("/api/v2/events", status_code=201)
     def create_event(
         event: RawEventIn,
+        request: Request,
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
-        return store.ingest_event(sanitize_raw_event_urls(event))
+        validated = prepare_events([event], store, request.headers.get("origin", ""))
+        return store.ingest_event(validated[0])
 
     @app.post("/api/v2/events/batch", status_code=201)
     def create_events_batch(
         body: BatchIngestBody,
+        request: Request,
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
-        return store.ingest_batch([sanitize_raw_event_urls(ev) for ev in body.events])
+        validated = prepare_events(body.events, store, request.headers.get("origin", ""))
+        return store.ingest_batch(validated)
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
@@ -426,8 +431,13 @@ def create_app(
     @app.post("/api/v2/events/revoke")
     def revoke_event_by_source(
         body: RevokeSourceBody,
+        request: Request,
         _: str = Depends(require_owner),
     ) -> dict[str, Any]:
+        if request.headers.get("origin", "").strip().lower().startswith(EXTENSION_ORIGINS) and (
+            body.source != "browser" or body.connector != "browser-mv3"
+        ):
+            raise HTTPException(status_code=403, detail="Extension origins can only revoke browser captures")
         return store.delete_raw_by_source(body.source, body.connector, body.source_id)
 
     @app.patch("/api/v2/events/{raw_id}/privacy")

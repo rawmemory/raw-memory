@@ -3,8 +3,7 @@
  * 1. Drives 3-layer effective dwell timer (page visibility ∩ window focus ∩ chrome.idle)
  *    + scroll depth meter.
  * 2. Captures zero-friction implicit highlights (`selectionchange` held > 1.2s) and `copy`
- *    events, emitting append-only `kind="excerpt"` events after initial page capture so
- *    highlights are NEVER dropped by L0 immutability / source_id deduplication.
+ *    events as separate observations, independent of the page capture threshold.
  * 3. Extracts clean Markdown via Defuddle/Readability once dwell >= minDwellMs (or on excerpt /
  *    manual Pin with optional note) and sends to MV3 background worker (with offline spooling).
  * 4. Handles SPA route changes cleanly (history.pushState / replaceState / popstate + fallback)
@@ -13,7 +12,8 @@
 
 import { fillFieldsInDocument } from './blind_fill';
 import { EffectiveDwellTracker } from './dwell';
-import { extractPageArticle, extractPageArticleAsync } from './extractor';
+import { buildActivity, captureContext, controlKind, newVisitId, scrollProgress } from './page_evidence';
+import { extractPageArticle, extractPageArticleAsync, isExcludedContentNode, isExcludedInteractionNode, isExcludedSelection } from './extractor';
 import {
   canonicalizeUrl,
   containsInlineSecret,
@@ -30,7 +30,7 @@ import type {
   Excerpt,
   ExtensionSettings,
   ExtractorKind,
-  PageLiveStatus,
+  PageLiveStatus, PageAction, ContentSource,
   RelatedItem,
 } from './types';
 
@@ -46,10 +46,19 @@ const MAX_UPGRADE_ATTEMPTS = 3;
 
 let settings: ExtensionSettings | null = null;
 let incognito = false;
-let lastWindowFocused = true;
-let lastUserActive = true;
-let tracker = new EffectiveDwellTracker({ pageVisible: document.visibilityState === 'visible' });
-let sessionKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+let lastWindowFocused = false;
+let lastUserActive = false;
+let tracker = new EffectiveDwellTracker({ pageVisible: false, windowFocused: false, userActive: false });
+let sessionKey = newVisitId();
+let captureSeq = 0;
+let highestQuarter = 0;
+let lastForeground = 0;
+let operationCount = 0;
+let lastSource: ContentSource | undefined;
+let wasTruncated = false;
+let pageSpooled = false;
+let pageSeq = 0;
+let deliveredThrough = 0;
 let currentUrl = window.location.href;
 let captured = false;
 let capturedCharCount = 0;
@@ -97,8 +106,13 @@ export function shouldEmitMarkdownUpgrade(params: {
   capturedExtractor?: ExtractorKind;
   nextMarkdown: string;
   nextExtractor: ExtractorKind;
+  capturedSource?: ContentSource;
+  nextSource?: ContentSource;
 }): boolean {
   if (!params.captured) return true;
+  const indirect = (s?: ContentSource) => s === 'metadata' || s === 'json_ld' || s === 'alternate_markdown';
+  if (indirect(params.capturedSource) && params.nextSource === 'dom') return true;
+  if (params.capturedSource === 'dom' && indirect(params.nextSource)) return false;
   const nextHash = stableShortHash(params.nextMarkdown);
   if (nextHash === params.capturedHash) return false;
   const nextLen = params.nextMarkdown.length;
@@ -231,19 +245,54 @@ export class SpaSettlementWatcher {
   }
 }
 
-function updateScrollDepth(): void {
-  const docEl = document.documentElement;
-  const scrollHeight = Math.max(1, docEl.scrollHeight - window.innerHeight);
-  const ratio = Math.min(1, (window.scrollY + window.innerHeight * 0.2) / scrollHeight);
-  tracker.recordScrollDepth(ratio);
+function canObserve(): boolean {
+  return Boolean(settings?.enabled && !incognito && tracker.isAllActive()
+    && document.visibilityState === 'visible'
+    && isSameDocumentAnchorOnlyChange(currentUrl, window.location.href)
+    && !isDomainBlocked(currentUrl, settings!.blockedDomains));
+}
+
+function scrollPosition(): number | null {
+  const root = document.scrollingElement || document.documentElement;
+  return scrollProgress(window.innerHeight, root.scrollHeight, window.scrollY);
+}
+
+function activity(action: PageAction): void {
+  if (!settings?.recordActivity) return;
+  const leaving = action === 'foreground' && tracker.isAllActive() && !incognito && settings.enabled
+    && isSameDocumentAnchorOnlyChange(currentUrl, location.href)
+    && !isDomainBlocked(currentUrl, settings.blockedDomains);
+  if (!leaving && !canObserve()) return;
+  const dwell = tracker.getDwellMs();
+  if (action === 'foreground') {
+    if (dwell - lastForeground < 1000) return;
+    lastForeground = dwell;
+  }
+  const event = buildActivity({
+    visit: sessionKey, seq: ++captureSeq, url: currentUrl, at: Date.now(), action,
+    dwell, depth: tracker.getScrollDepth(), scrollable: scrollPosition() !== null,
+  });
+  operationCount++;
+  void chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => {});
+}
+
+function updateScrollDepth(event?: Event): void {
+  if (!canObserve()) return;
+  const position = scrollPosition();
+  if (position === null) return;
+  tracker.recordScrollDepth(position);
+  const quarter = Math.floor(position * 4);
+  if (event?.isTrusted && quarter > highestQuarter) activity('scroll');
+  highestQuarter = Math.max(highestQuarter, quarter);
 }
 
 function getSelectionContextSnippet(sel: Selection | null): string | undefined {
   if (!sel || sel.rangeCount === 0) return undefined;
   const node = sel.anchorNode;
-  const parentText = (node?.parentElement?.textContent || '').replace(/\s+/g, ' ').trim();
+  if (!node || node.nodeType !== Node.TEXT_NODE || isExcludedSelection(sel)) return undefined;
+  const parentText = (node.textContent || '').replace(/\s+/g, ' ').trim();
   if (parentText.length < 30) return undefined;
-  return redactInlineSecrets(parentText.slice(0, 320));
+  return redactInlineSecrets(parentText).slice(0, 320);
 }
 
 export function buildExcerptEvent(params: {
@@ -251,12 +300,13 @@ export function buildExcerptEvent(params: {
   title: string;
   sessionKey: string;
   excerpt: Excerpt;
+  seq?: number;
   dwellMs: number;
   scrollDepth: number;
   attention: number;
 }): BrowserRawEvent {
   const normUrl = canonicalizeUrl(params.url);
-  const parentSourceId = `${normUrl}#${params.sessionKey}`;
+  const parentSourceId = 'mv3:' + params.sessionKey;
   const exHash = stableShortHash(`${params.excerpt.kind}:${params.excerpt.text}`);
   const body = params.excerpt.context
     ? `> ${params.excerpt.text}\n\n上下文：${params.excerpt.context}`
@@ -269,7 +319,7 @@ export function buildExcerptEvent(params: {
     actor: 'self',
     attention: Math.min(1, Number((params.attention + 0.2).toFixed(3))),
     content: {
-      title: `${params.title} · 划词摘录`.slice(0, 220),
+      title: `${redactInlineSecrets(params.title)} · 划词摘录`.slice(0, 220),
       url: normUrl,
       url_norm: normUrl,
       text: body,
@@ -277,6 +327,9 @@ export function buildExcerptEvent(params: {
       excerpts: [params.excerpt],
     },
     context: {
+      ...captureContext(params.url, params.sessionKey, params.seq ?? 1),
+      content_source: 'selection', content_observed_at_ms: params.excerpt.captured_at,
+      action_source: params.excerpt.kind === 'copy' ? 'trusted_event' : 'selection_observed',
       dwell_ms: Math.round(params.dwellMs),
       scroll_depth: params.scrollDepth,
       curation_tier: 'auto_curated',
@@ -287,7 +340,7 @@ export function buildExcerptEvent(params: {
     },
     provenance: {
       connector: 'browser-mv3',
-      source_id: `${parentSourceId}#ex-${exHash}`,
+      source_id: `${parentSourceId}#ex-${params.seq ?? params.excerpt.captured_at}-${exHash}`,
       locator: normUrl,
     },
   };
@@ -305,6 +358,7 @@ export function buildActiveClipEvent(params: {
   scrollDepth: number;
   privacyTier?: ClipPrivacySetting;
   reclipEpoch?: number;
+  seq?: number;
 }): BrowserRawEvent {
   const normUrl = canonicalizeUrl(params.url);
   const cleanedText = redactInlineSecrets(params.text.trim()).slice(0, MAX_ACTIVE_CLIP_CHARS);
@@ -313,7 +367,7 @@ export function buildActiveClipEvent(params: {
     ? redactInlineSecrets(params.contextSnippet.trim()).slice(0, 320)
     : undefined;
   const capturedAt = params.capturedAt ?? Date.now();
-  const parentSourceId = `${normUrl}#${params.sessionKey}`;
+  const parentSourceId = 'mv3:' + params.sessionKey;
   const exHash = stableShortHash(`active_selection:${cleanedText}`);
   const epochSuffix = params.reclipEpoch && params.reclipEpoch > 0 ? `-r${params.reclipEpoch}` : '';
   const excerpt: Excerpt = {
@@ -338,7 +392,7 @@ export function buildActiveClipEvent(params: {
     actor: 'self',
     attention: 1.0,
     content: {
-      title: `${(params.title || normUrl).trim().slice(0, 180)} · 主动剪藏`.slice(0, 220),
+      title: `${redactInlineSecrets(params.title || normUrl).trim().slice(0, 180)} · 主动剪藏`.slice(0, 220),
       url: normUrl,
       url_norm: normUrl,
       text: parts.join('\n\n'),
@@ -347,6 +401,9 @@ export function buildActiveClipEvent(params: {
       excerpts: [excerpt],
     },
     context: {
+      ...captureContext(params.url, params.sessionKey, params.seq ?? 1),
+      action_source: 'extension_command', content_source: 'selection', content_observed_at_ms: capturedAt,
+      truncated: params.text.trim().length > MAX_ACTIVE_CLIP_CHARS,
       dwell_ms: Math.round(params.dwellMs),
       scroll_depth: params.scrollDepth,
       curation_tier: 'pinned',
@@ -499,7 +556,7 @@ async function refreshSettingsFromBackground(): Promise<boolean> {
     lastUserActive = Boolean(cfg.userActive);
     return true;
   }
-  return Boolean(settings && !incognito);
+  return false;
 }
 
 export async function clipActiveSelection(
@@ -511,6 +568,7 @@ export async function clipActiveSelection(
     handleRouteChange(window.location.href);
   }
   const targetUrl = urlOverride || currentUrl;
+  const requestedSession = sessionKey;
   const ready = await refreshSettingsFromBackground();
   if (incognito) {
     return { ok: false, reason: 'incognito_blocked', error: '无痕模式已禁止采集' };
@@ -525,11 +583,20 @@ export async function clipActiveSelection(
     return { ok: false, reason: 'blocked_domain', error: '当前域名受隐私防火墙保护' };
   }
 
+  if (requestedSession !== sessionKey || (!urlOverride && !isSameDocumentAnchorOnlyChange(targetUrl, location.href))) {
+    return { ok: false, reason: 'url_mismatch', error: '页面已变化，请重新选择' };
+  }
   const domSel = window.getSelection();
+  if (isExcludedContentNode(document.activeElement) || (domSel?.rangeCount && isExcludedSelection(domSel))) {
+    return { ok: false, reason: 'private_selection', error: '不采集表单及隐藏内容' };
+  }
   const rawSelected =
     typeof selectionOverride === 'string' && selectionOverride.trim().length > 0
       ? selectionOverride.trim()
       : (domSel?.toString() || '').trim();
+  if (!urlOverride && selectionOverride && rawSelected !== (domSel?.toString() || '').trim()) {
+    return { ok: false, reason: 'selection_changed', error: '选区已变化，请重新选择' };
+  }
   if (!rawSelected) {
     return { ok: false, reason: 'empty_selection', error: '当前页面没有选中的文本' };
   }
@@ -541,6 +608,7 @@ export async function clipActiveSelection(
     url: targetUrl,
     title: (document.title || targetUrl).trim().slice(0, 180),
     sessionKey,
+    seq: ++captureSeq,
     text: rawSelected,
     contextSnippet: getSelectionContextSnippet(domSel),
     note,
@@ -550,23 +618,12 @@ export async function clipActiveSelection(
     reclipEpoch,
   });
 
-  selectionCount += 1;
-  if (!excerpts.some((e) => e.text === cleanedText)) {
-    excerpts.push({
-      text: cleanedText,
-      kind: 'selection',
-      captured_at: event.t_start,
-      context: event.content.excerpts?.[0]?.context,
-    });
-    if (excerpts.length > 20) {
-      excerpts = excerpts.slice(-20);
-    }
-  }
-
+  // Manual clips have a separate privacy choice and can be undone. Never
+  // copy them into the next automatic page payload.
   try {
     const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
     const ok = Boolean(resp?.ok || resp?.spooled);
-    if (ok) {
+    if (ok && requestedSession === sessionKey) {
       showClipToast({
         sourceId: event.provenance.source_id,
         spooled: Boolean(resp?.spooled),
@@ -591,47 +648,26 @@ export async function clipActiveSelection(
 }
 
 function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
-  if (incognito || !settings || !settings.enabled) return;
-  if (isDomainBlocked(currentUrl, settings.blockedDomains)) return;
-
+  if (!canObserve() || isExcludedSelection(window.getSelection()) ||
+      isExcludedContentNode(document.activeElement)) return;
   const cleaned = redactInlineSecrets(rawText.replace(/\s+/g, ' ').trim());
-  if (cleaned.length < 18 || cleaned.length > 2000) return;
-  if (excerpts.some((e) => e.text === cleaned)) return;
-
+  if (cleaned.length < 18 || cleaned.length > 2000 || containsInlineSecret(rawText)) return;
   if (kind === 'selection') selectionCount += 1;
   if (kind === 'copy') copyCount += 1;
-
   const excerpt: Excerpt = {
-    text: cleaned,
-    kind,
-    captured_at: Date.now(),
-    context: getSelectionContextSnippet(window.getSelection()),
+    text: cleaned, kind, captured_at: Date.now(), context: getSelectionContextSnippet(window.getSelection()),
   };
   excerpts.push(excerpt);
-  if (excerpts.length > 20) {
-    excerpts = excerpts.slice(-20);
-  }
-
-  // If the full page has already been captured, emit an append-only `excerpt` event so it is
-  // never dropped by Hub's immutable `(source, connector, source_id)` deduplication!
-  if (captured) {
-    const exEvent = buildExcerptEvent({
-      url: currentUrl,
-      title: (document.title || currentUrl).trim().slice(0, 180),
-      sessionKey,
-      excerpt,
-      dwellMs: tracker.getDwellMs(),
-      scrollDepth: tracker.getScrollDepth(),
-      attention: tracker.computeAttention(Date.now(), true),
-    });
-    void chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event: exEvent }).catch(() => {});
-    return;
-  }
-
-  // Excerpt or copy before dwell threshold: strong intent signal -> capture page if dwell >= 3s
-  if (tracker.getDwellMs() >= 3_000) {
-    void emitPageEvent({ force: true });
-  }
+  if (excerpts.length > 20) excerpts = excerpts.slice(-20);
+  // Preserve the observation even if the page closes before dwell or extraction fails.
+  const event = buildExcerptEvent({
+    url: currentUrl, title: document.title || currentUrl, sessionKey, seq: ++captureSeq,
+    excerpt, dwellMs: tracker.getDwellMs(), scrollDepth: tracker.getScrollDepth(),
+    attention: tracker.computeAttention(Date.now(), true),
+  });
+  if (settings?.clipPrivacyTier === 'local_only') event.privacy = { tier: 'local_only' };
+  void chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => {});
+  if (!captured && tracker.getDwellMs() >= 3000) void emitPageEvent({ force: true });
 }
 
 async function emitPageEvent(opts: {
@@ -688,6 +724,7 @@ async function emitPageEvent(opts: {
 
   const captureUrl = currentUrl;
   const captureSession = sessionKey;
+  const seq = ++captureSeq;
   inFlightSession = captureSession;
   try {
     const article = syncOnly
@@ -709,9 +746,6 @@ async function emitPageEvent(opts: {
       return { ok: false, reason: lastSkipReason };
     }
 
-    lastExtractor = article.extractor;
-    lastFormat = article.format;
-    lastWordCount = article.wordCount;
     if (article.markdown.length < 40 && excerpts.length === 0 && !note) {
       lastSkipReason = 'content_too_short';
       return {
@@ -723,12 +757,15 @@ async function emitPageEvent(opts: {
       };
     }
 
+    if (!settings.enabled || isDomainBlocked(captureUrl, settings.blockedDomains)) return { ok: false, reason: 'disabled' };
     if (captured && !pinned && allowUpgrade) {
       const shouldUpgrade = shouldEmitMarkdownUpgrade({
         captured,
         capturedCharCount,
         capturedHash,
         capturedExtractor,
+        capturedSource: lastSource,
+        nextSource: article.contentSource,
         nextMarkdown: article.markdown,
         nextExtractor: article.extractor,
       });
@@ -739,12 +776,12 @@ async function emitPageEvent(opts: {
     }
 
     const normUrl = canonicalizeUrl(captureUrl);
-    const bounds = tracker.getBounds();
+    const observedAt = Date.now();
+    const bounds = tracker.getBounds(observedAt);
     const hasExcerpts = excerpts.length > 0;
     const cleanNote = note ? redactInlineSecrets(note.trim()).slice(0, 1000) : undefined;
-    const sourceId = pinned && captured
-      ? `${normUrl}#${captureSession}#pin-${Date.now().toString(36)}`
-      : `${normUrl}#${captureSession}`;
+    const parent = 'mv3:' + captureSession;
+    const sourceId = pinned ? parent + '#pin-' + seq : parent;
 
     const bodyMarkdown = cleanNote
       ? `[用户批注] ${cleanNote}\n\n${article.markdown}`
@@ -758,7 +795,7 @@ async function emitPageEvent(opts: {
       actor: 'self',
       attention: pinned ? 1.0 : tracker.computeAttention(Date.now(), hasExcerpts),
       content: {
-        title: article.title,
+        title: redactInlineSecrets(article.title),
         url: normUrl,
         url_norm: normUrl,
         text: bodyMarkdown,
@@ -767,10 +804,19 @@ async function emitPageEvent(opts: {
         author: article.author,
         site: article.site,
         note: cleanNote,
-        excerpts: hasExcerpts ? [...excerpts] : undefined,
+        // Excerpts are independently revocable observations, never a second copy.
       },
       context: {
-        dwell_ms: Math.round(dwellMs),
+        ...captureContext(captureUrl, captureSession, seq),
+        content_source: article.contentSource,
+        content_observed_at_ms: observedAt,
+        original_chars: article.originalChars,
+        truncated: article.truncated,
+        scrollable: scrollPosition() !== null,
+        capture_trigger: pinned ? 'manual_pin' : force && hasExcerpts
+          ? (excerpts.at(-1)?.kind === 'copy' ? 'implicit_copy' : 'implicit_selection') : 'implicit_dwell',
+        ...(pinned ? { parent_source_id: parent, action_source: 'extension_command' as const } : {}),
+        dwell_ms: Math.round(tracker.getDwellMs(observedAt)),
         scroll_depth: tracker.getScrollDepth(),
         curation_tier: pinned ? 'pinned' : hasExcerpts ? 'auto_curated' : 'raw',
         format: article.format,
@@ -780,7 +826,7 @@ async function emitPageEvent(opts: {
         interactions: {
           selection_count: selectionCount,
           copy_count: copyCount,
-          highlight_count: excerpts.length,
+          highlight_count: selectionCount + copyCount,
         },
       },
       provenance: {
@@ -790,11 +836,20 @@ async function emitPageEvent(opts: {
       },
     };
 
+    if (settings.clipPrivacyTier === 'local_only' && (hasExcerpts || pinned)) event.privacy = { tier: 'local_only' };
     const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
     const ok = Boolean(resp?.ok || resp?.spooled);
-    if (ok && captureSession === sessionKey) {
+    if (ok && captureSession === sessionKey && !pinned) {
+      pageSeq = seq;
+      pageSpooled = Boolean(resp?.spooled) && seq > deliveredThrough;
       captured = true;
-      capturedCharCount = Math.max(capturedCharCount, article.markdown.length);
+      lastSource = article.contentSource;
+      wasTruncated = article.truncated;
+      lastExtractor = article.extractor;
+      lastFormat = article.format;
+      lastWordCount = article.wordCount;
+      capturedCharCount = article.contentSource === 'metadata' || article.contentSource === 'json_ld'
+        ? 0 : article.markdown.length;
       capturedHash = stableShortHash(article.markdown);
       capturedExtractor = article.extractor;
       lastSkipReason = undefined;
@@ -974,13 +1029,15 @@ function mountSidebar(items: RelatedItem[], hubUrl: string): void {
 
 async function refreshSidebarForCurrentUrl(): Promise<void> {
   relatedItems = [];
-  if (incognito || !settings || !settings.sidebarEnabled || isDomainBlocked(currentUrl, settings.blockedDomains)) {
+  if (incognito || !settings || !settings.enabled || !settings.sidebarEnabled || isDomainBlocked(currentUrl, settings.blockedDomains)) {
     removeSidebar();
     return;
   }
+  const sidebarVisit = sessionKey;
   const rel = await chrome.runtime
     .sendMessage({ type: 'GET_RELATED', url: currentUrl })
     .catch(() => null);
+  if (sidebarVisit !== sessionKey || !isSameDocumentAnchorOnlyChange(currentUrl, location.href)) return;
   if (rel?.items?.length) {
     relatedItems = rel.items as RelatedItem[];
     mountSidebar(relatedItems, settings.hubUrl);
@@ -1002,8 +1059,8 @@ function reportActiveTabPresence(opts?: { isUserCopy?: boolean }): void {
     .catch(() => {});
 }
 
-function handleRouteChange(nextUrl: string, flushCurrent = true): void {
-  if (!nextUrl || isSameDocumentAnchorOnlyChange(currentUrl, nextUrl)) return;
+function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false): void {
+  if (!nextUrl || (!reset && isSameDocumentAnchorOnlyChange(currentUrl, nextUrl))) return;
   settlementWatcher?.clearTimers();
   if (selectionTimer !== null) {
     window.clearTimeout(selectionTimer);
@@ -1017,7 +1074,11 @@ function handleRouteChange(nextUrl: string, flushCurrent = true): void {
     void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
   }
   currentUrl = nextUrl;
-  sessionKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  sessionKey = newVisitId();
+  captureSeq = highestQuarter = lastForeground = operationCount = 0;
+  pageSeq = deliveredThrough = 0;
+  lastSource = undefined;
+  wasTruncated = pageSpooled = false;
   captured = false;
   capturedCharCount = 0;
   capturedHash = '';
@@ -1143,19 +1204,26 @@ async function init(): Promise<void> {
   settings = cfg.settings as ExtensionSettings;
   lastWindowFocused = Boolean(cfg.windowFocused);
   lastUserActive = Boolean(cfg.userActive);
-  if (!settings.enabled || isDomainBlocked(currentUrl, settings.blockedDomains)) return;
-
+  // Keep route and signal listeners installed on paused/blocked SPA routes,
+  // but never start an extraction or a timer for them.
+  const allowed = settings.enabled && !isDomainBlocked(currentUrl, settings.blockedDomains);
   tracker = new EffectiveDwellTracker({
     pageVisible: document.visibilityState === 'visible',
     windowFocused: lastWindowFocused,
     userActive: lastUserActive,
   });
 
+  if (!allowed) tracker.update({ pageVisible: false });
   installSpaHooks();
   installHydrationObserver();
 
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') {
+      activity('foreground');
+      if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+    }
     tracker.update({ pageVisible: document.visibilityState === 'visible' });
+    if (document.visibilityState === 'visible') void synchronizeSignals();
     if (document.visibilityState === 'visible') {
       reportActiveTabPresence();
     } else if (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET) {
@@ -1166,9 +1234,16 @@ async function init(): Promise<void> {
   window.addEventListener('scroll', updateScrollDepth, { passive: true });
   updateScrollDepth();
 
-  document.addEventListener('selectionchange', () => {
+  document.addEventListener('selectionchange', (event) => {
     if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+    if (!event.isTrusted || !canObserve()) return;
+    if (!window.getSelection()?.toString().trim()) {
+      lastSelectionText = '';
+      return;
+    }
+    const selectedOn = sessionKey;
     selectionTimer = window.setTimeout(() => {
+      if (selectedOn !== sessionKey || !canObserve() || isExcludedSelection(window.getSelection())) return;
       const sel = window.getSelection()?.toString().trim() || '';
       if (sel && sel !== lastSelectionText && !containsInlineSecret(sel)) {
         lastSelectionText = sel;
@@ -1178,20 +1253,40 @@ async function init(): Promise<void> {
   });
 
   document.addEventListener('copy', (event) => {
-    if (event.isTrusted) {
-      reportActiveTabPresence({ isUserCopy: true });
-    }
+    if (!event.isTrusted || !canObserve() || isExcludedSelection(window.getSelection())
+      || isExcludedContentNode(document.activeElement)) return;
+    reportActiveTabPresence({ isUserCopy: true });
     const sel = window.getSelection()?.toString().trim() || '';
     if (sel && !containsInlineSecret(sel)) {
       captureExcerpt(sel, 'copy');
     }
   });
 
+  document.addEventListener('click', (event) => {
+    if (!settings?.recordActivity || !event.isTrusted || !canObserve()) return;
+    const node = event.composedPath()[0];
+    if (!(node instanceof Element) || isExcludedInteractionNode(node)) return;
+    const kind = controlKind(node);
+    if (kind) activity(kind);
+  }, true);
+  document.addEventListener('submit', (event) => {
+    if (!settings?.recordActivity || !event.isTrusted || !canObserve()) return;
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || isExcludedContentNode(form.parentElement)
+        || form.querySelector('input[type=password],input[autocomplete^="cc-"],input[autocomplete=one-time-code]')) return;
+    // This is an event, not proof that a submission succeeded.
+    activity('submit');
+  }, true);
+
   window.addEventListener('pagehide', () => {
+    activity('foreground');
+    tracker.update({ pageVisible: false });
     if (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET) {
       void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
     }
   });
+
+  window.addEventListener('pageshow', () => { void synchronizeSignals(); });
 
   // Periodic dwell threshold + bounded SPA hydration upgrade check (every 3s)
   window.setInterval(() => {
@@ -1203,7 +1298,8 @@ async function init(): Promise<void> {
       handleRouteChange(window.location.href, false);
       return;
     }
-    if (settings && tracker.getDwellMs() >= settings.minDwellMs) {
+    if (canObserve() && tracker.getDwellMs() - lastForeground >= 30_000) activity('foreground');
+    if (settings && canObserve() && tracker.getDwellMs() >= settings.minDwellMs) {
       if (!captured) {
         void emitPageEvent({ force: false });
       } else if (capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
@@ -1218,25 +1314,70 @@ async function init(): Promise<void> {
   }
 }
 
+let signalGeneration = 0;
+function applySignals(focused: boolean, active: boolean): void {
+  if (!focused || !active) {
+    activity('foreground');
+    if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+  }
+  const allowed = settings?.enabled && !incognito && !isDomainBlocked(currentUrl, settings.blockedDomains);
+  focused = focused && Boolean(allowed);
+  lastWindowFocused = focused;
+  lastUserActive = active;
+  tracker.update({ windowFocused: focused, userActive: active, pageVisible: document.visibilityState === 'visible' });
+}
+async function synchronizeSignals(): Promise<void> {
+  const generation = ++signalGeneration;
+  // Time spent waiting for a response is unknown.
+  tracker.update({ windowFocused: false });
+  const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+  if (generation !== signalGeneration) return;
+  if (!cfg?.settings || cfg.incognito) {
+    applySignals(false, false);
+    return;
+  }
+  settings = cfg.settings;
+  applySignals(cfg.windowFocused === true, cfg.userActive === true);
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.context_hub_settings_v1 || incognito) return;
+    const next = changes.context_hub_settings_v1.newValue as ExtensionSettings | undefined;
+    if (!next || !settings) return;
+    const allowed = (s: ExtensionSettings) => s.enabled && !isDomainBlocked(currentUrl, s.blockedDomains);
+    const changed = allowed(settings) !== allowed(next) || settings.browserLabel !== next.browserLabel;
+    settings = next;
+    if (changed) handleRouteChange(location.href, false, true);
+    else if (!next.sidebarEnabled) removeSidebar();
+    void synchronizeSignals();
+  });
+}
+
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'PAGE_DELIVERED' && msg.visit === sessionKey && Number.isSafeInteger(msg.seq)) {
+      deliveredThrough = Math.max(deliveredThrough, msg.seq);
+      if (pageSeq <= deliveredThrough) pageSpooled = false;
+      sendResponse({ ok: true });
+      return true;
+    }
     if (msg?.type === 'SIGNAL_STATE') {
-      lastWindowFocused = Boolean(msg.windowFocused);
-      lastUserActive = Boolean(msg.userActive);
-      tracker.update({
-        windowFocused: lastWindowFocused,
-        userActive: lastUserActive,
-      });
+      signalGeneration++;
+      applySignals(msg.windowFocused === true, msg.userActive === true);
       sendResponse({ dwellMs: tracker.getDwellMs() });
       return true;
     }
     if (msg?.type === 'SPA_URL_CHANGED' && typeof msg.url === 'string') {
-      handleRouteChange(msg.url, false);
+      handleRouteChange(window.location.href, false);
       sendResponse({ ok: true });
       return true;
     }
     if (msg?.type === 'GET_PAGE_STATUS') {
-      const selPreview = (window.getSelection()?.toString() || '').replace(/\s+/g, ' ').trim();
+      const selection = window.getSelection();
+      const blocked = !settings?.enabled || incognito || isDomainBlocked(location.href, settings.blockedDomains);
+      const selPreview = blocked || isExcludedSelection(selection) || isExcludedContentNode(document.activeElement)
+        ? '' : redactInlineSecrets((selection?.toString() || '').replace(/\s+/g, ' ').trim());
       const status: PageLiveStatus = {
         url: currentUrl,
         domain: extractDomain(currentUrl),
@@ -1244,7 +1385,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         scrollDepth: tracker.getScrollDepth(),
         captured,
         excerptCount: excerpts.length,
-        blocked: Boolean(incognito || (settings && isDomainBlocked(currentUrl, settings.blockedDomains))),
+        blocked,
+        operationCount, copyCount, scrollable: scrollPosition() !== null,
+        contentSource: lastSource, truncated: wasTruncated, spooled: pageSpooled,
         relatedCount: relatedItems.length,
         hasSelection: selPreview.length > 0,
         selectionPreview: selPreview.slice(0, 120),
@@ -1257,6 +1400,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       return true;
     }
     if (msg?.type === 'CLIP_SELECTION') {
+      if (msg.pageUrl && !isSameDocumentAnchorOnlyChange(msg.pageUrl, location.href)) {
+        sendResponse({ ok: false, reason: 'url_mismatch' });
+        return true;
+      }
       void clipActiveSelection(
         typeof msg.selectionText === 'string' ? msg.selectionText : undefined,
         typeof msg.note === 'string' ? msg.note : undefined,
@@ -1264,6 +1411,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       return true;
     }
     if (msg?.type === 'CAPTURE_NOW') {
+      if (msg.pageUrl && !isSameDocumentAnchorOnlyChange(msg.pageUrl, location.href)) {
+        sendResponse({ ok: false, reason: 'url_mismatch' });
+        return true;
+      }
       void emitPageEvent({
         force: true,
         pinned: true,

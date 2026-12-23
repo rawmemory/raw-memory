@@ -1662,8 +1662,14 @@ async function saveBrowserConfig() {
     disabled_browsers: ((STATE.channels || {}).browser_config || {}).disabled_browsers || [],
     sync_bookmarks: Boolean(document.getElementById("brSyncBm")?.checked),
     sync_search_queries: Boolean(document.getElementById("brSyncSearch")?.checked),
-    min_dwell_ms: Number(((STATE.channels || {}).browser_config || {}).min_dwell_ms || 5000),
+    min_dwell_ms: Number(document.getElementById("brMinDwell")?.value
+      ?? STATE.channels?.browser_config?.min_dwell_ms ?? 5000),
   };
+  const duration = document.getElementById("brMinDwell");
+  if (duration && (duration.value === "" || !duration.checkValidity())) {
+    showToast("历史访问最短时长请填 0 到 600000 之间的整数");
+    return;
+  }
   const r = await fetch("/api/channels/browser/config", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
@@ -2209,7 +2215,8 @@ const _RAW_KIND_LABELS = {
   email_thread: "邮件",
   bookmark: "书签",
   page_visit: "浏览历史",
-  page_read: "网页正文",
+  page_read: "页面快照",
+  page_activity: "页面活动",
   page_pin: "收藏页",
   excerpt: "划词摘录",
   search_query: "搜索词",
@@ -3077,7 +3084,7 @@ function renderFirstPartySettingsDrawer(ch) {
     const bBreak = chData.browser_breakdown || {};
     const bKinds = bBreak.by_kind || {};
     const extPath = chData.browser_ext_dist_path || "";
-    const mv3Ok = Boolean(bBreak.mv3_connected);
+    const mv3Ok = Boolean(bBreak.mv3_seen ?? bBreak.mv3_connected);
     return `
       <div class="detail-head">
         <div>
@@ -3090,7 +3097,8 @@ function renderFirstPartySettingsDrawer(ch) {
         <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
           <div class="mini-stats">
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览历史</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">扩展正文与划词</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">页面快照与摘录</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_activity || 0)}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
           </div>
@@ -3100,12 +3108,12 @@ function renderFirstPartySettingsDrawer(ch) {
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                 <div style="display:flex;align-items:center;gap:8px;">
                   <strong style="font-size:13.5px;">浏览器扩展（捕获网页正文、划词高亮与一键收藏）</strong>
-                  <span class="chip ${mv3Ok ? "ok" : "amber"}">${mv3Ok ? "✓ 扩展已连入" : "尚未连入（可选升级）"}</span>
+                  <span class="chip ${mv3Ok ? "ok" : "amber"}">${mv3Ok ? "有扩展记录" : "未见扩展记录"}</span>
                 </div>
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="reload-all">重新检测连通性</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="reload-all">刷新采集记录</button>
               </div>
               <div style="font-size:12px;color:var(--fg-2);line-height:1.65;margin-bottom:14px;">
-                即使不装扩展，Raw Memory 也已自动同步本机浏览器历史、书签与搜索词（共 <strong>${fmtNum((ch.counts || {}).total || 0)}</strong> 条）。安装扩展后，阅读长文（停留 &gt;5 秒）、划词高亮或手动收藏时会自动保存干净正文到本机。
+                历史记录只能确认浏览器留有访问记录。扩展默认在前台活动满 30 秒后尝试保存页面快照，也可以主动收藏。点击、滚动和提交事件需要在扩展里单独开启，仅本机可见。
               </div>
               <div class="setup-steps">
                 <div class="setup-step">
@@ -3132,7 +3140,7 @@ function renderFirstPartySettingsDrawer(ch) {
                   <div class="setup-step-num">3</div>
                   <div class="setup-step-body">
                     <div class="setup-step-title">加载已解压的扩展程序并测试</div>
-                    <div class="setup-step-desc">点击左上角「加载已解压的扩展程序」，选中第 1 步打开的 <code>dist</code> 文件夹（或直接拖进页面）。随后打开任意网页停留几秒，扩展会自动连上本机服务（隐身窗口永不采集）。</div>
+                    <div class="setup-step-desc">点击左上角「加载已解压的扩展程序」，选中第 1 步打开的 <code>dist</code> 文件夹（或直接拖进页面）。打开允许采集的普通网页，点击扩展收藏当前页，再刷新这里核对来源。无痕窗口不采集。</div>
                   </div>
                 </div>
               </div>
@@ -3158,6 +3166,11 @@ function renderFirstPartySettingsDrawer(ch) {
                   <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncSearch" type="checkbox" ${bCfg.sync_search_queries !== false ? "checked" : ""} /> 抽取搜索词</label>
                 </div>
                 <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="save-browser-config">保存规则</button>
+              </div>
+              <div style="margin-top:12px;font-size:12px;color:var(--muted);">
+                <label for="brMinDwell">Chromium 历史访问最短时长（毫秒）</label>
+                <input id="brMinDwell" type="number" min="0" max="600000" step="1" style="width:94px;" value="${esc(String(bCfg.min_dwell_ms ?? 5000))}" />
+                <div style="margin-top:4px;">填 0 可保留短访问。时长未知或累计访问至少 3 次的页面不受此限。仅影响后续历史采集，扩展的前台阈值单独设置。</div>
               </div>
             </div>
           </div>
@@ -3630,6 +3643,36 @@ function renderWindowFocusWorkspace(ch) {
   `;
 }
 
+function browserEvidenceLabel(ev) {
+  if (!ev) return "来源未标注";
+  const body = {
+    dom: "当页 DOM", native_document: "原生文档", embedded_markdown: "页内 Markdown",
+    alternate_markdown: "另取的 Markdown", json_ld: "页面结构化数据", metadata: "页面摘要",
+    metadata_only: "仅元数据", public_refetch: "事后补抓", unknown: "内容来源未标注",
+    empty: "无可用正文", selection: "选区摘录", none: "",
+  };
+  const actions = {
+    link_click: "链接点击", button_click: "按钮点击", control_click: "控件点击",
+    submit: "提交事件", foreground: "前台活动", scroll: "滚动位置变化",
+    copy_event: "复制事件", selection: "选区变化", clip: "主动剪藏", pin: "主动收藏",
+  };
+  const fields = [ev.capture_method === "mv3" ? "扩展" : ev.capture_method === "history" ? "历史库" : "来源未知"];
+  if (ev.browser_source === "user_label") fields.push("用户标注");
+  if (ev.browser === "unknown" && ev.engine === "chromium") fields.push("Chromium 内核");
+  if (ev.profile_ref) fields.push("配置 " + ev.profile_ref.slice(0, 6));
+  if (ev.page_ref) fields.push("页面 " + ev.page_ref.slice(0, 6));
+  if (ev.visit_ref) fields.push("访问 " + ev.visit_ref.slice(0, 6));
+  if (ev.visits?.length) fields.push(ev.visits.length + " 次访问合并");
+  if (ev.synced_visit) fields.push("同步记录");
+  if (body[ev.content_source]) fields.push(body[ev.content_source]);
+  if (ev.content_observed_at_ms) fields.push(new Date(ev.content_observed_at_ms).toLocaleString());
+  if (ev.truncated) fields.push("已截断");
+  if (actions[ev.action]) fields.push(actions[ev.action]);
+  if (ev.foreground_ms != null) fields.push("累计前台 " + Math.round(ev.foreground_ms / 1000) + " 秒");
+  if (ev.history_duration_ms != null) fields.push("历史库时长 " + Math.round(ev.history_duration_ms / 1000) + " 秒");
+  return fields.join(" · ");
+}
+
 function renderBrowserWorkspace(ch) {
   if (STATE.showChatConfig) return _renderFullCanvasSettings(ch);
   const sameSource = STATE.rawStreamSource === "browser";
@@ -3638,7 +3681,7 @@ function renderBrowserWorkspace(ch) {
     ? STATE.rawStreamData
     : { total: (ch.counts || {}).total || 0, shareable: (ch.counts || {}).shareable || 0, local_only: (ch.counts || {}).local_only || 0, by_kind: {}, by_sub: {}, stats: {}, items: [] };
   const chData = STATE.channels || {};
-  const mv3Ok = Boolean((chData.browser_breakdown || {}).mv3_connected);
+  const mv3Ok = Boolean(chData.browser_breakdown?.mv3_seen ?? chData.browser_breakdown?.mv3_connected);
   const byKind = data.by_kind || {};
   const bySub = data.by_sub || {};
   const topDomains = ((data.stats || {}).top_domains || []).slice(0, 6);
@@ -3655,8 +3698,8 @@ function renderBrowserWorkspace(ch) {
           <span class="mid-title">浏览器</span>
           <span class="origin-badge first-party">官方</span>
           ${mv3Ok
-            ? `<span class="chip ok">✓ 浏览器扩展已连接</span>`
-            : `<button type="button" class="md-chip" data-ch-action="open-config">浏览器扩展未连接 · 查看安装向导</button>`}
+            ? `<span class="chip ok">有扩展记录</span>`
+            : `<button type="button" class="md-chip" data-ch-action="open-config">未见扩展记录 · 查看安装向导</button>`}
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <div class="md-seg" role="tablist" aria-label="时间范围">
@@ -3672,6 +3715,7 @@ function renderBrowserWorkspace(ch) {
 
       <div class="conn-scroll">
         <div class="conn-inner">
+          <div style="margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.6;">历史库时长与前台时长分开统计。补抓内容可能已变更，滚动不代表已读，提交事件不代表成功。</div>
           <div class="conn-toolbar">
             <div class="conn-toolbar-left">
               <input id="rawStreamSearchInput" data-source="browser" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索网页标题、域名或关键词…" />
@@ -3717,9 +3761,9 @@ function renderBrowserWorkspace(ch) {
                         const isAllow = it.privacy_tier !== "local_only";
                         const nextTier = isAllow ? "local_only" : "shareable";
                         const dom = it.domain || (() => { try { return it.url ? new URL(it.url).hostname : ""; } catch (_) { return ""; } })();
-                        const hasRichBody = Boolean(it.body_text && it.body_text.length > 130 && it.body_text !== it.title && it.body_text !== it.url);
+                        const hasRichBody = Boolean(it.body_text && it.body_text !== it.title && it.body_text !== it.url && it.kind !== "page_activity");
                         const isExp = Boolean(expMap[it.id]);
-                        const visits = (it.context || {}).visit_count;
+                        const evidenceLabel = browserEvidenceLabel(it.browser_evidence);
                         return `
                           <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                             <span class="feed-time">${esc(fmtClockOnly(it.t_start))}</span>
@@ -3734,19 +3778,21 @@ function renderBrowserWorkspace(ch) {
                               <div class="feed-sub">
                                 ${dom ? `<span class="mono" style="flex:none;">${esc(dom)}</span>` : ""}
                                 ${it.browser ? `<span style="flex:none;">· ${esc(it.browser)}</span>` : ""}
-                                ${visits && Number(visits) > 1 ? `<span style="flex:none;">· 访问 ${visits} 次</span>` : ""}
+
                                 ${it.project ? `<span style="color:var(--accent);flex:none;">· ${esc(it.project)}</span>` : ""}
                               </div>
+                              <div style="color:var(--muted);font-size:11.5px;line-height:1.55;white-space:normal;">${esc(evidenceLabel)}</div>
                             </div>
                             <div class="feed-acts">
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
+                              ${it.kind === "page_activity" ? '<span class="chip">仅本机</span>' : `
                               <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
                               <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
                                 <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
                                 <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="browser"></button>
-                              </label>
+                              </label>`}
                               <button type="button" class="md-btn md-btn--danger md-btn--compact" title="删除记录" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="browser">删除</button>
                             </div>
                           </div>
@@ -6884,4 +6930,3 @@ function renderDebugRawInspector() {
     }
   }
 }
-

@@ -1,3 +1,4 @@
+import { BROWSER_LABELS } from './page_evidence';
 import { extractDomain } from './sanitizer';
 import type { ClipPrivacySetting, ClipSelectionResult, ExtensionSettings, PageLiveStatus } from './types';
 
@@ -72,7 +73,7 @@ async function refresh(): Promise<void> {
     ? `● 在线 (${activeUrl.replace(/^https?:\/\//, '')})`
     : '○ 离线（队列缓冲）';
   statusEl.className = res.online ? 'pill ok' : 'pill warn';
-  spoolEl.textContent = `离线待补传队列：${res.queuedCount} 条 · 已屏蔽 ${settings.blockedDomains.length} 个域名`;
+  spoolEl.textContent = `待补传 ${res.queuedCount} 条${res.lostCount ? ` · 队列满已丢弃 ${res.lostCount} 条` : ''} · 已屏蔽 ${settings.blockedDomains.length} 个域名`;
   hubInput.value = settings.hubUrl;
   tokenInput.value = settings.ownerToken || '';
   minDwellSel.value = String(settings.minDwellMs || 30_000);
@@ -81,6 +82,12 @@ async function refresh(): Promise<void> {
   }
   enabledInput.checked = settings.enabled;
   sidebarInput.checked = settings.sidebarEnabled;
+  const browserLabel = document.getElementById('browserLabel') as HTMLSelectElement;
+  if (browserLabel.options.length === 1) {
+    for (const name of BROWSER_LABELS) browserLabel.add(new Option(name, name));
+  }
+  browserLabel.value = settings.browserLabel || '';
+  (document.getElementById('recordActivity') as HTMLInputElement).checked = settings.recordActivity === true;
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   activeTabUrl = tab?.url || '';
@@ -109,14 +116,19 @@ async function refresh(): Promise<void> {
       const stateTag = pageStatus.blocked
         ? '已屏蔽'
         : pageStatus.captured
-          ? '已采集'
+          ? (pageStatus.spooled ? '已排队，待确认' : '已入库')
           : '监测中';
       const extraDiag = pageStatus.captured && pageStatus.lastWordCount
         ? ` · ${pageStatus.lastWordCount} 字(${pageStatus.lastExtractor || 'md'})`
         : pageStatus.lastSkipReason === 'content_too_short'
           ? ' · 等待正文加载'
           : '';
-      pageMetaEl.textContent = `${stateTag}${extraDiag} · 停留 ${sec}s · 滚动 ${scrollPct}% · 划词 ${pageStatus.excerptCount} · 关联 ${pageStatus.relatedCount}`;
+      const depth = pageStatus.scrollable ? '最深位置 ' + scrollPct + '%' : '不可滚动';
+      const source = pageStatus.contentSource ? ' · ' + pageStatus.contentSource : '';
+      const actions = settings.recordActivity ? ' · 观察到 ' + pageStatus.operationCount + ' 个活动事件' : '';
+      pageMetaEl.textContent = stateTag + source + (pageStatus.truncated ? '（截断）' : '') + extraDiag
+        + ' · 前台 ' + sec + 's · ' + depth + ' · 选区/复制摘录 ' + pageStatus.excerptCount
+        + ' · 复制事件 ' + pageStatus.copyCount + actions + ' · 关联 ' + pageStatus.relatedCount;
       if (selectionBox && selectionPreviewEl) {
         if (pageStatus.hasSelection && !pageStatus.blocked && settings.enabled) {
           selectionPreviewEl.textContent = `已选：「${pageStatus.selectionPreview || ''}」`;
@@ -152,10 +164,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const clipPrivacyTier = ((document.getElementById('clipPrivacyTier') as HTMLSelectElement | null)?.value ||
       'auto') as ClipPrivacySetting;
     const enabled = (document.getElementById('enabled') as HTMLInputElement).checked;
+    const browserLabel = (document.getElementById('browserLabel') as HTMLSelectElement).value;
+    const recordActivity = (document.getElementById('recordActivity') as HTMLInputElement).checked;
     const sidebarEnabled = (document.getElementById('sidebar') as HTMLInputElement).checked;
     await chrome.runtime.sendMessage({
       type: 'SAVE_CONFIG',
-      patch: { hubUrl, ownerToken, minDwellMs, clipPrivacyTier, enabled, sidebarEnabled },
+      patch: { hubUrl, ownerToken, minDwellMs, clipPrivacyTier, enabled, sidebarEnabled, recordActivity, browserLabel },
     });
     setFeedback('设置已保存');
     await refresh();
@@ -180,7 +194,7 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     const res = (await chrome.tabs
-      .sendMessage(tab.id, { type: 'CLIP_SELECTION', note: noteInput.value.trim() })
+      .sendMessage(tab.id, { type: 'CLIP_SELECTION', pageUrl: tab.url, note: noteInput.value.trim() })
       .catch(() => null)) as ClipSelectionResult | null;
     if (res?.ok && res.sourceId) {
       noteInput.value = '';
@@ -226,7 +240,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const noteInput = document.getElementById('pinNote') as HTMLInputElement;
     if (tab?.id !== undefined) {
       const res = await chrome.tabs
-        .sendMessage(tab.id, { type: 'CAPTURE_NOW', note: noteInput.value.trim() })
+        .sendMessage(tab.id, { type: 'CAPTURE_NOW', pageUrl: tab.url, note: noteInput.value.trim() })
         .catch(() => null);
       if (res?.ok) {
         noteInput.value = '';

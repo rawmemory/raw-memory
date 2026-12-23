@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 
+from context_hub.browser_ingest import host_matches_rule
 from context_hub.privacy import EXTRA_SENSITIVE_URL_QUERY_KEYS, SENSITIVE_URL_KEY_RE, detect_secrets
 
 _MAX_EXTRACTED_CHARS = 40_000
@@ -283,7 +284,7 @@ def _origin_tuple_https(url: str) -> tuple[str, str, int] | None:
         return None
     if parsed.scheme.lower() != "https":
         return None
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         return None
     try:
         port = parsed.port
@@ -327,7 +328,7 @@ def _validate_and_resolve_public_url(
 
     if parsed.scheme.lower() != "https":
         return False, "https_only", []
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         return False, "credentials_forbidden", []
     try:
         port = parsed.port
@@ -360,11 +361,7 @@ def _validate_and_resolve_public_url(
         return False, "sensitive_domain", []
 
     def _matches_domain(domain_list: list[str] | tuple[str, ...] | set[str] | None) -> bool:
-        for d in domain_list or ():
-            clean = str(d).strip().lower().lstrip(".")
-            if clean and (host == clean or host.endswith(f".{clean}")):
-                return True
-        return False
+        return any(host_matches_rule(host, d) for d in domain_list or ())
 
     if _matches_domain(blocked_domains):
         return False, "blocked_domain", []
@@ -604,7 +601,8 @@ def extract_native_markdown(
     text = raw_markdown.replace("\r\n", "\n").replace("\r", "\n")
     fm, body = _parse_frontmatter(text)
     normalized = normalize_markdown_text(body)
-    safe_md = redact_inline_secrets(normalized)[:_MAX_EXTRACTED_CHARS].strip()
+    redacted = redact_inline_secrets(normalized)
+    safe_md = redacted[:_MAX_EXTRACTED_CHARS].strip()
     if len(safe_md) < 40:
         return None
 
@@ -622,6 +620,7 @@ def extract_native_markdown(
     return {
         "title": redact_inline_secrets(title)[:220],
         "markdown": safe_md,
+        "truncated": len(redacted) > _MAX_EXTRACTED_CHARS,
         "summary": _summarize_markdown(safe_md, desc),
         "author": redact_inline_secrets(author) if author else None,
         "site": redact_inline_secrets(site) if site else None,
@@ -657,6 +656,7 @@ class _PublicArticleHTMLParser(HTMLParser):
         self._stack: list[tuple[str, _HtmlNode | None, bool]] = [("#root", self.root, False)]
         self._skip_count = 0
         self._node_count = 0
+        self.truncated = False
         self._in_title = False
         self._title_done = False
         self._in_h1 = False
@@ -680,6 +680,7 @@ class _PublicArticleHTMLParser(HTMLParser):
 
     def _push(self, tag: str, node: _HtmlNode | None, is_skip: bool) -> None:
         if len(self._stack) >= _MAX_HTML_DEPTH:
+            self.truncated = True
             return
         self._stack.append((tag, node, is_skip))
         if is_skip:
@@ -1433,7 +1434,8 @@ def _extract_article_from_parsed(parser: _PublicArticleHTMLParser, *, url: str =
     else:
         chosen = primary_md or body_md or meta_desc
 
-    safe_md = redact_inline_secrets(chosen)[:_MAX_EXTRACTED_CHARS].strip()
+    redacted = redact_inline_secrets(chosen)
+    safe_md = redacted[:_MAX_EXTRACTED_CHARS].strip()
     raw_title = (
         (ld["title"] if ld and ld.get("title") and extractor == "json_ld" else "")
         or (og_title if len(og_title) >= 4 else "")
@@ -1447,6 +1449,7 @@ def _extract_article_from_parsed(parser: _PublicArticleHTMLParser, *, url: str =
     return {
         "title": title,
         "markdown": safe_md,
+        "truncated": parser.truncated or parser._node_count >= _MAX_HTML_NODES or len(redacted) > _MAX_EXTRACTED_CHARS,
         "summary": summary,
         "author": redact_inline_secrets(author) if author else None,
         "site": redact_inline_secrets(site) if site else None,
@@ -1534,8 +1537,8 @@ def _safe_bounded_get(
     noise_path_markers: tuple[str, ...] = (),
     opener: Any | None = None,
     dns_resolver: Callable[[str], list[str]] | None = None,
-) -> tuple[str, str, str, str] | None:
-    """Perform an SSRF-safe, IP-pinned, zero-auth bounded GET returning `(final_url, media, ctype, decoded_text)`."""
+) -> tuple[str, str, str, str, bool] | None:
+    """Bounded, IP-pinned GET returning final URL, media, content type, text and byte-limit flag."""
     current = (url or "").strip()
 
     for _ in range(max_redirects + 1):
@@ -1586,14 +1589,15 @@ def _safe_bounded_get(
                 media = ctype.split(";", 1)[0].strip().lower()
                 if media and media not in allowed_media:
                     return None
-                if not media and require_same_origin_of is not None:
+                if not media and allowed_media == _MARKDOWN_CONTENT_TYPES:
                     # Alternate Markdown fetch requires explicit Markdown Content-Type
                     return None
                 raw_bytes = _read_response_bounded(resp, max_bytes=max_bytes, deadline=deadline)
                 if raw_bytes is None:
                     return None
                 text = decode_html_bytes(raw_bytes, ctype)
-                return current, media, ctype, text
+                # At the limit, be conservative without making another read past the budget.
+                return current, media, ctype, text, len(raw_bytes) >= max_bytes
         except urllib.error.HTTPError as exc:
             with contextlib.closing(exc):
                 if 300 <= exc.code < 400:
@@ -1620,6 +1624,7 @@ def fetch_public_article(
     timeout_s: float = _DEFAULT_TIMEOUT_S,
     max_bytes: int = _DEFAULT_MAX_BYTES,
     max_redirects: int = _DEFAULT_MAX_REDIRECTS,
+    same_origin_only: bool = False,
     opener: Any | None = None,
     dns_resolver: Callable[[str], list[str]] | None = None,
 ) -> dict[str, Any] | None:
@@ -1633,6 +1638,7 @@ def fetch_public_article(
         max_bytes=max_bytes,
         max_redirects=max_redirects,
         allowed_media=_ALLOWED_CONTENT_TYPES,
+        require_same_origin_of=url if same_origin_only else None,
         blocked_domains=blocked_domains,
         local_only_domains=local_only_domains,
         sensitive_substrings=sensitive_substrings,
@@ -1644,13 +1650,14 @@ def fetch_public_article(
     )
     if fetched is None:
         return None
-    final_url, media, _ctype, text = fetched
+    final_url, media, _ctype, text, byte_limit = fetched
 
     # 1. Direct native Markdown negotiation response (`text/markdown` / `text/x-markdown`)
     if media in _MARKDOWN_CONTENT_TYPES:
         native = extract_native_markdown(text, url=final_url)
         if native is not None:
             native["final_url"] = final_url
+            native["truncated"] |= byte_limit
             return native
         # Misconfigured server sent HTML under text/markdown -> fall through to HTML extractor
         if not _looks_like_html_document(text):
@@ -1658,12 +1665,14 @@ def fetch_public_article(
 
     # 2. Plain text response
     if media == "text/plain":
-        safe = redact_inline_secrets(text)[:_MAX_EXTRACTED_CHARS].strip()
+        redacted = redact_inline_secrets(text)
+        safe = redacted[:_MAX_EXTRACTED_CHARS].strip()
         if len(safe) < 40:
             return None
         return {
             "title": final_url,
             "markdown": safe,
+            "truncated": byte_limit or len(redacted) > _MAX_EXTRACTED_CHARS,
             "summary": safe.replace("\n", " ")[:280],
             "author": None,
             "site": None,
@@ -1704,7 +1713,7 @@ def fetch_public_article(
         )
         if alt_res is None:
             continue
-        alt_final_url, alt_media, _alt_ctype, alt_text = alt_res
+        alt_final_url, alt_media, _alt_ctype, alt_text, alt_limit = alt_res
         if alt_media not in _MARKDOWN_CONTENT_TYPES:
             continue
         native = extract_native_markdown(
@@ -1718,9 +1727,11 @@ def fetch_public_article(
         if native is not None:
             native["final_url"] = final_url
             native["markdown_source_url"] = alt_final_url
+            native["truncated"] |= alt_limit
             return native
 
     if len(html_article["markdown"]) < 40:
         return None
     html_article["final_url"] = final_url
+    html_article["truncated"] |= byte_limit
     return html_article

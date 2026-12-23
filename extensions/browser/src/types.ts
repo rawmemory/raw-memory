@@ -8,6 +8,9 @@ export type ExtractorKind =
   | 'dom_fallback';
 
 export type ContentFormat = 'markdown' | 'plain_text';
+export type PageAction = 'link_click' | 'button_click' | 'control_click' | 'scroll' | 'submit' | 'foreground';
+export type ContentSource = 'dom' | 'native_document' | 'embedded_markdown' | 'alternate_markdown'
+  | 'json_ld' | 'metadata' | 'empty' | 'selection' | 'none';
 
 export interface Excerpt {
   text: string;
@@ -18,7 +21,7 @@ export interface Excerpt {
 
 export interface BrowserRawEvent {
   source: 'browser';
-  kind: 'page_read' | 'excerpt' | 'page_pin';
+  kind: 'page_read' | 'excerpt' | 'page_pin' | 'page_activity';
   t_start: number;
   t_end: number;
   device_id?: string;
@@ -41,7 +44,26 @@ export interface BrowserRawEvent {
     scroll_depth: number;
     curation_tier: 'raw' | 'auto_curated' | 'pinned';
     format?: ContentFormat;
-    extractor: ExtractorKind;
+    extractor?: ExtractorKind;
+    capture_method?: 'mv3';
+    engine?: 'chromium';
+    browser?: string;
+    browser_source?: 'user_label';
+    profile_ref?: string;
+    tab_ref?: string;
+    window_ref?: string;
+    document_ref?: string;
+    page_ref?: string;
+    visit_id?: string;
+    capture_seq?: number;
+    content_source?: ContentSource;
+    content_observed_at_ms?: number;
+    truncated?: boolean;
+    original_chars?: number;
+    duration_source?: 'foreground' | 'unknown';
+    action?: PageAction;
+    action_source?: 'trusted_event' | 'viewport' | 'focus_gate' | 'extension_command' | 'selection_observed';
+    scrollable?: boolean;
     word_count: number;
     markdown_source_url?: string;
     capture_trigger?: 'implicit_dwell' | 'implicit_selection' | 'implicit_copy' | 'manual_pin' | 'active_selection';
@@ -74,6 +96,8 @@ export interface ExtensionSettings {
   minDwellMs: number;
   blockedDomains: string[];
   clipPrivacyTier?: ClipPrivacySetting;
+  recordActivity?: boolean;
+  browserLabel?: string;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
@@ -82,6 +106,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   vaultExtensionToken: '',
   enabled: true,
   sidebarEnabled: true,
+  recordActivity: false,
   minDwellMs: 30_000,
   blockedDomains: [],
   clipPrivacyTier: 'auto',
@@ -92,6 +117,7 @@ export interface BatchPostResult {
   eventId?: string;
   status?: string;
   activeHubUrl?: string;
+  rejected?: boolean;
 }
 
 export interface ClipSelectionResult {
@@ -145,4 +171,10 @@ export interface PageLiveStatus {
   lastFormat?: ContentFormat;
   lastWordCount?: number;
   lastSkipReason?: string;
+  contentSource?: ContentSource;
+  truncated?: boolean;
+  spooled?: boolean;
+  scrollable?: boolean;
+  operationCount?: number;
+  copyCount?: number;
 }

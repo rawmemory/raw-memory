@@ -27,6 +27,7 @@ import {
   type ExtensionSettings,
   type RelatedResponse,
 } from './types';
+import { attributeTab, captureContext, newVisitId, pageRef } from './page_evidence';
 import { VaultPairingStore } from './vault_pairing';
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
@@ -42,9 +43,10 @@ const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
 const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
 const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:8765';
 
-let windowFocused = true;
+let signalRevision = 0;
+let windowFocused = false;
 let lastFocusedWindowId: number | null = null;
-let userActive = true;
+let userActive = false;
 let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
 let lastActiveTabReportKey = '';
 let lastActiveTabReportAt = 0;
@@ -127,21 +129,28 @@ async function ensureAlarm(): Promise<void> {
   chrome.idle.setDetectionInterval(60);
 }
 
-async function queryLiveSignalState(): Promise<{ windowFocused: boolean; userActive: boolean }> {
+export function focusedTab(tab: chrome.tabs.Tab | undefined, windowId: number | null): boolean {
+  return Boolean(tab?.active && !tab.incognito && windowId !== null && tab.windowId === windowId);
+}
+
+async function queryLiveSignalState(tab?: chrome.tabs.Tab) {
+  const revision = signalRevision;
   try {
     const [win, idleState] = await Promise.all([
-      chrome.windows.getLastFocused().catch(() => null),
-      chrome.idle.queryState(60).catch(() => 'active' as chrome.idle.IdleState),
+      chrome.windows.getLastFocused(), chrome.idle.queryState(60),
     ]);
-    if (win) {
-      windowFocused = Boolean(win.focused);
-      lastFocusedWindowId = win.focused && typeof win.id === 'number' ? win.id : null;
+    if (revision === signalRevision) {
+      lastFocusedWindowId = win?.focused && !win.incognito && typeof win.id === 'number' ? win.id : null;
+      windowFocused = lastFocusedWindowId !== null;
+      userActive = idleState === 'active';
     }
-    userActive = idleState === 'active';
   } catch {
-    // Keep last known booleans
+    if (revision === signalRevision) {
+      lastFocusedWindowId = null;
+      userActive = windowFocused = false;
+    }
   }
-  return { windowFocused, userActive };
+  return { windowFocused: focusedTab(tab, lastFocusedWindowId), userActive };
 }
 
 async function loadSettings(): Promise<ExtensionSettings> {
@@ -322,50 +331,68 @@ export async function reportChromeTabIfEligible(
   );
 }
 
+export function matchesSender(ev: BrowserRawEvent, sender: chrome.runtime.MessageSender): boolean {
+  const tab = sender.tab;
+  if (!tab || tab.incognito || sender.frameId !== 0 || !sender.url || !extractHttpOrigin(sender.url)) return false;
+  try {
+    if (sender.documentLifecycle && sender.documentLifecycle !== 'active') return false;
+    if (ev.content.url !== ev.content.url_norm || ev.content.url !== ev.provenance.locator) return false;
+    // Chromium keeps sender.url at the initial document URL after pushState
+    // and hash navigation. Use the browser's current top-level tab URL only
+    // for a live, identified document on the same origin.
+    const current = tab.url || sender.url;
+    if (pageRef(current) !== pageRef(sender.url) && (!sender.documentId
+        || sender.documentLifecycle !== 'active'
+        || extractHttpOrigin(current) !== extractHttpOrigin(sender.url))) return false;
+    const expected = pageRef(current);
+    const norm = canonicalizeUrl(current);
+    return Boolean(expected
+      && ev.source === 'browser' && ev.provenance.connector === 'browser-mv3'
+      && ev.context.page_ref === expected
+      && ev.content.url === (ev.kind === 'page_activity' ? norm.split('?')[0] : norm));
+  } catch {
+    return false;
+  }
+}
+
+function allowed(settings: ExtensionSettings, ev: BrowserRawEvent) {
+  return settings.enabled === true && !isDomainBlocked(ev.content.url, settings.blockedDomains)
+    && (ev.kind !== 'page_activity' || settings.recordActivity === true);
+}
+
 export async function postBatchToHub(
   settings: ExtensionSettings,
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
 ): Promise<BatchPostResult> {
-  const endpoints = Array.from(
-    new Set([settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS].filter(Boolean)),
-  );
+  const primary = settings.hubUrl.replace(/\/$/, '');
+  if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(primary)) {
+    return { ok: false, rejected: true, status: 'invalid_endpoint' };
+  }
+  const endpoints = FALLBACK_URLS.includes(primary) ? new Set([primary, ...FALLBACK_URLS]) : [primary];
   for (const base of endpoints) {
+    let resp: Response;
     try {
-      const resp = await fetchFn(`${base}/api/v2/events/batch`, {
-        method: 'POST',
-        headers: authHeaders(settings),
-        body: JSON.stringify({ events }),
+      resp = await fetchFn(base + '/api/v2/events/batch', {
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
+        headers: authHeaders(settings), body: JSON.stringify({ events }),
       });
-      if (resp.ok) {
-        const data = (await resp.json().catch(() => ({}))) as {
-          event_id?: string;
-          event_ids?: string[];
-          event?: { id?: string };
-          created?: number;
-          existing?: number;
-          deleted_skipped?: number;
-          status?: string;
-        };
-        const eventId =
-          data.event_id ||
-          (Array.isArray(data.event_ids) && data.event_ids[0]) ||
-          data.event?.id ||
-          undefined;
-        const status =
-          data.status ||
-          (typeof data.created === 'number' && data.created > 0
-            ? 'created'
-            : typeof data.existing === 'number' && data.existing > 0
-              ? 'existing'
-              : typeof data.deleted_skipped === 'number' && data.deleted_skipped > 0
-                ? 'deleted_skipped'
-                : 'ok');
-        return { ok: true, eventId, status, activeHubUrl: base };
-      }
     } catch {
-      // Try next local endpoint
+      continue; // unreachable, never bypass a response from this server
     }
+    if (!resp.ok) {
+      return { ok: false, rejected: [400, 403, 409, 422].includes(resp.status), status: 'http_' + resp.status };
+    }
+    const data = await resp.json().catch(() => null);
+    const counts = ['created', 'updated', 'existing', 'deleted_skipped'].map(k => data?.[k] ?? 0);
+    if (data?.ok === false || data?.error || !counts.every(v => Number.isSafeInteger(v) && v >= 0)
+        || counts.reduce((a, b) => a + b, 0) !== events.length) {
+      return { ok: false, status: 'unconfirmed' };
+    }
+    if (counts[3]) return { ok: false, status: 'deleted_skipped', rejected: true };
+    const eventId = data.event_id || data.event_ids?.[0] || data.event?.id || undefined;
+    const status = counts[0] ? 'created' : counts[1] ? 'updated' : 'existing';
+    return { ok: true, eventId, status, activeHubUrl: base };
   }
   return { ok: false };
 }
@@ -474,7 +501,8 @@ export function buildFallbackActiveClipEvent(params: {
   const cleanedText = redactInlineSecrets(params.selectionText.trim()).slice(0, 12_000);
   const capturedAt = params.capturedAt ?? Date.now();
   const exHash = stableShortHash(`active_selection:${cleanedText}`);
-  const titleBase = (params.title || normUrl).trim().slice(0, 180);
+  const visit = newVisitId();
+  const titleBase = redactInlineSecrets(params.title || normUrl).trim().slice(0, 180);
   const event: BrowserRawEvent = {
     source: 'browser',
     kind: 'excerpt',
@@ -497,6 +525,9 @@ export function buildFallbackActiveClipEvent(params: {
       ],
     },
     context: {
+      ...captureContext(params.url, visit, 1), duration_source: 'unknown',
+      action_source: 'extension_command', content_source: 'selection',
+      content_observed_at_ms: capturedAt,
       dwell_ms: 0,
       scroll_depth: 0,
       curation_tier: 'pinned',
@@ -506,7 +537,7 @@ export function buildFallbackActiveClipEvent(params: {
     },
     provenance: {
       connector: 'browser-mv3',
-      source_id: `${normUrl}#bg#clip-${exHash}`,
+      source_id: `mv3:${visit}#clip-${exHash}`,
       locator: normUrl,
     },
   };
@@ -516,10 +547,33 @@ export function buildFallbackActiveClipEvent(params: {
   return event;
 }
 
+async function confirmPageDeliveries(batch: BrowserRawEvent[]): Promise<void> {
+  const pages = batch.filter(ev => ev.kind === 'page_read' && ev.context.visit_id);
+  if (!pages.length) return;
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id === undefined || tab.incognito || !tab.url || !extractHttpOrigin(tab.url)) continue;
+    const ref = pageRef(tab.url);
+    for (const page of pages) {
+      if (ref !== page.context.page_ref) continue;
+      void chrome.tabs.sendMessage(tab.id, {
+        type: 'PAGE_DELIVERED', visit: page.context.visit_id, seq: page.context.capture_seq,
+      }, { frameId: 0 }).catch(() => {});
+    }
+  }
+}
+
 async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   const settings = await loadSettings();
-  const res = await spool.flush(async (batch) => (await postBatchToHub(settings, batch)).ok);
-  return res;
+  return spool.flush(async (batch) => {
+    const latest = await loadSettings();
+    if (!batch.every(ev => allowed(latest, ev))) return false;
+    const result = await postBatchToHub(latest, batch);
+    if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
+    // Never report a tombstone as a confirmed snapshot.
+    if (result.status === 'deleted_skipped') return 'deleted';
+    return result.rejected ? 'rejected' : result.ok;
+  }, 25, ev => allowed(settings, ev));
 }
 
 function registerContextMenus(): void {
@@ -559,6 +613,7 @@ async function handleActiveSelectionClipCommand(
     .sendMessage(tab.id, {
       type: 'CLIP_SELECTION',
       selectionText: selectionTextOverride,
+      pageUrl: tab.url,
     })
     .catch(() => null);
   if (contentRes && (contentRes.ok || contentRes.reason)) {
@@ -575,7 +630,9 @@ async function handleActiveSelectionClipCommand(
     selectionText: fallbackText,
     privacyTier: settings.clipPrivacyTier || 'auto',
   });
+  await attributeTab(ev, tab, undefined, settings.browserLabel);
   const postRes = await postBatchToHub(settings, [ev]);
+  if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
     await spool.enqueue(ev);
   } else {
@@ -616,14 +673,27 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
   }
 }
 
-async function broadcastSignalState(): Promise<void> {
-  const tabs = await chrome.tabs.query({ active: true });
+// Some browser layouts keep a deactivated tab visible. Send the old tab a
+// negative signal too. After a worker restart, refresh that window once.
+const activeByWindow = new Map<number, number>();
+let broadcastGeneration = 0;
+async function broadcastSignalState(changedWindow?: number): Promise<void> {
+  const generation = ++broadcastGeneration;
+  const previous = changedWindow === undefined ? undefined : activeByWindow.get(changedWindow);
+  const tabs = await chrome.tabs.query(changedWindow !== undefined && previous === undefined
+    ? { windowId: changedWindow } : { active: true });
+  if (previous !== undefined && !tabs.some(t => t.id === previous)) {
+    const old = await chrome.tabs.get(previous).catch(() => null);
+    if (old) tabs.push(old);
+  }
+  if (generation !== broadcastGeneration && changedWindow === undefined) return;
   for (const tab of tabs) {
     if (tab.id !== undefined && !tab.incognito) {
+      if (tab.active) activeByWindow.set(tab.windowId, tab.id);
       chrome.tabs
         .sendMessage(tab.id, {
           type: 'SIGNAL_STATE',
-          windowFocused,
+          windowFocused: focusedTab(tab, lastFocusedWindowId),
           userActive,
         })
         .catch(() => {});
@@ -648,7 +718,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onStartup) {
 
 if (typeof chrome !== 'undefined' && chrome.contextMenus?.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId === CONTEXT_MENU_CLIP_ID) {
+    if (info.menuItemId === CONTEXT_MENU_CLIP_ID && !info.editable && !info.frameId
+        && tab?.url && info.pageUrl === tab.url && extractHttpOrigin(tab.url)) {
       void handleActiveSelectionClipCommand(tab, info.selectionText);
     }
   });
@@ -678,6 +749,7 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
 
 if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
+    signalRevision++;
     windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
     lastFocusedWindowId = windowFocused ? windowId : null;
     void broadcastSignalState();
@@ -693,9 +765,8 @@ if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
 if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
   chrome.tabs.onActivated.addListener((activeInfo) => {
     void (async () => {
-      if (lastFocusedWindowId === null) {
-        await queryLiveSignalState();
-      }
+      await queryLiveSignalState();
+      void broadcastSignalState(activeInfo.windowId);
       if (!windowFocused || (lastFocusedWindowId !== null && activeInfo.windowId !== lastFocusedWindowId)) {
         return;
       }
@@ -722,6 +793,7 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
 
 if (typeof chrome !== 'undefined' && chrome.idle?.onStateChanged) {
   chrome.idle.onStateChanged.addListener((state) => {
+    signalRevision++;
     userActive = state === 'active';
     void broadcastSignalState();
   });
@@ -884,7 +956,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
 
     switch (msg?.type) {
       case 'GET_CONFIG': {
-        const [settings, sig] = await Promise.all([loadSettings(), queryLiveSignalState()]);
+        const [settings, sig] = await Promise.all([loadSettings(), queryLiveSignalState(sender.tab)]);
+        if (sender.tab?.active && sender.tab.id !== undefined) {
+          activeByWindow.set(sender.tab.windowId, sender.tab.id);
+        }
         sendResponse({
           settings,
           windowFocused: sig.windowFocused,
@@ -926,11 +1001,20 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           return;
         }
         const ev = msg.event as BrowserRawEvent;
-        if (isDomainBlocked(ev.content.url, settings.blockedDomains)) {
+        if (!matchesSender(ev, sender)) {
+          sendResponse({ ok: false, reason: 'url_mismatch' });
+          return;
+        }
+        if (!allowed(settings, ev)) {
           sendResponse({ ok: false, reason: 'blocked_domain' });
           return;
         }
+        await attributeTab(ev, sender.tab!, sender.documentId, settings.browserLabel);
         const postRes = await postBatchToHub(settings, [ev]);
+        if (postRes.rejected) {
+          sendResponse({ ok: false, reason: postRes.status });
+          return;
+        }
         if (!postRes.ok) {
           const queued = await spool.enqueue(ev);
           sendResponse({
@@ -992,6 +1076,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           online: activeHubUrl !== null,
           activeHubUrl: activeHubUrl || settings.hubUrl,
           queuedCount: queued.length,
+          lostCount: await spool.lost(),
           settings,
         });
         return;

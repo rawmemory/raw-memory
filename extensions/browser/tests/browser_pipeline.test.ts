@@ -124,7 +124,7 @@ describe('Append-only excerpt events (L0 immutability safe)', () => {
     });
     expect(ev1.kind).toBe('excerpt');
     expect(ev1.content.url_norm).toBe('https://example.com/guide');
-    expect(ev1.context.parent_source_id).toBe('https://example.com/guide#sess-1');
+    expect(ev1.context.parent_source_id).toBe('mv3:sess-1');
     expect(ev1.provenance.source_id).not.toBe(ev1.context.parent_source_id);
     expect(ev1.provenance.source_id).not.toBe(ev2.provenance.source_id);
     expect(ev1.context.curation_tier).toBe('auto_curated');
