@@ -1,3 +1,4 @@
+import { feedProfiles } from './feed_recipe';
 import { BROWSER_LABELS } from './page_evidence';
 import { extractDomain } from './sanitizer';
 import type { ClipPrivacySetting, ClipSelectionResult, ExtensionSettings, PageLiveStatus } from './types';
@@ -73,7 +74,7 @@ async function refresh(): Promise<void> {
     ? `● 在线 (${activeUrl.replace(/^https?:\/\//, '')})`
     : '○ 离线（队列缓冲）';
   statusEl.className = res.online ? 'pill ok' : 'pill warn';
-  spoolEl.textContent = `待补传 ${res.queuedCount} 条${res.lostCount ? ` · 队列满已丢弃 ${res.lostCount} 条` : ''} · 已屏蔽 ${settings.blockedDomains.length} 个域名`;
+  spoolEl.textContent = `待补传 ${res.queuedCount} 条${res.lostCount ? ` · 超出离线队列上限，已丢弃 ${res.lostCount} 条` : ''} · 已屏蔽 ${settings.blockedDomains.length} 个域名`;
   hubInput.value = settings.hubUrl;
   tokenInput.value = settings.ownerToken || '';
   minDwellSel.value = String(settings.minDwellMs || 30_000);
@@ -82,6 +83,14 @@ async function refresh(): Promise<void> {
   }
   enabledInput.checked = settings.enabled;
   sidebarInput.checked = settings.sidebarEnabled;
+  for (const key of ['trackReading', 'trackLinks', 'trackFeed'] as const) {
+    (document.getElementById(key) as HTMLInputElement).checked = settings[key] === true;
+  }
+  if (feedProfiles.length) {
+    document.getElementById('feedSettings')!.hidden = false;
+    document.getElementById('feedSites')!.textContent =
+      '适用范围 ' + feedProfiles.map(p => p.hosts[0]).join('、') + ' 的指定页面。关闭后停止采集这些站点。';
+  }
   const browserLabel = document.getElementById('browserLabel') as HTMLSelectElement;
   if (browserLabel.options.length === 1) {
     for (const name of BROWSER_LABELS) browserLabel.add(new Option(name, name));
@@ -165,11 +174,15 @@ document.addEventListener('DOMContentLoaded', () => {
       'auto') as ClipPrivacySetting;
     const enabled = (document.getElementById('enabled') as HTMLInputElement).checked;
     const browserLabel = (document.getElementById('browserLabel') as HTMLSelectElement).value;
+    const trackReading = (document.getElementById('trackReading') as HTMLInputElement).checked;
+    const trackLinks = (document.getElementById('trackLinks') as HTMLInputElement).checked;
+    const trackFeed = (document.getElementById('trackFeed') as HTMLInputElement).checked;
     const recordActivity = (document.getElementById('recordActivity') as HTMLInputElement).checked;
     const sidebarEnabled = (document.getElementById('sidebar') as HTMLInputElement).checked;
     await chrome.runtime.sendMessage({
       type: 'SAVE_CONFIG',
-      patch: { hubUrl, ownerToken, minDwellMs, clipPrivacyTier, enabled, sidebarEnabled, recordActivity, browserLabel },
+      patch: { hubUrl, ownerToken, minDwellMs, clipPrivacyTier, enabled, sidebarEnabled, recordActivity,
+        trackReading, trackLinks, trackFeed, browserLabel },
     });
     setFeedback('设置已保存');
     await refresh();

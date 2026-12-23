@@ -10,6 +10,12 @@ from .anchors import canonicalize_url
 from .models import PrivacyTier, RawEventIn, strictest_tier
 from .scene_location import agent_voice_record
 
+# These are observations of personal behaviour. A friendly privacy rule,
+# a revision, or a replay of L0 cannot turn them into shareable records.
+PRIVATE_BROWSER_KINDS = frozenset({
+    "page_activity", "reading_progress", "feed_view", "feed_reaction", "link_follow", "bookmark_change",
+})
+
 # High-confidence API key prefix detectors (ordered most-specific first so `sk-ant-`
 # never double-matches generic `sk-`). Used for both secret firewalling and Clip-to-Vault
 # in-memory API key interception (REC-262).
@@ -639,7 +645,7 @@ def resolve_privacy_tier(
     secret_tags = detect_secrets(combined_text)
     all_tags = list(dict.fromkeys(existing_tags + secret_tags))
 
-    if event.get("source") == "browser" and event.get("kind") == "page_activity":
+    if event.get("source") == "browser" and event.get("kind") in PRIVATE_BROWSER_KINDS:
         return "local_only", all_tags
 
     # Hard firewall: detected raw credentials are ALWAYS locked to local_only

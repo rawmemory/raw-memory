@@ -9,6 +9,8 @@ export type ExtractorKind =
 
 export type ContentFormat = 'markdown' | 'plain_text';
 export type PageAction = 'link_click' | 'button_click' | 'control_click' | 'scroll' | 'submit' | 'foreground';
+export type ReadingBoundary = 'checkpoint' | 'hidden' | 'blur' | 'idle' | 'route' | 'pagehide' | 'suspended';
+export type Reaction = 'like' | 'unlike' | 'save' | 'unsave' | 'repost' | 'unrepost';
 export type ContentSource = 'dom' | 'native_document' | 'embedded_markdown' | 'alternate_markdown'
   | 'json_ld' | 'metadata' | 'empty' | 'selection' | 'none';
 
@@ -19,9 +21,17 @@ export interface Excerpt {
   context?: string;
 }
 
+export interface ArticleEstimate {
+  han_chars: number;
+  latin_words: number;
+  truncated: boolean;
+  observed_at_ms: number;
+}
+
 export interface BrowserRawEvent {
   source: 'browser';
-  kind: 'page_read' | 'excerpt' | 'page_pin' | 'page_activity';
+  kind: 'page_read' | 'excerpt' | 'page_pin' | 'page_activity' | 'reading_progress'
+    | 'feed_view' | 'feed_reaction' | 'link_follow';
   t_start: number;
   t_end: number;
   device_id?: string;
@@ -31,6 +41,7 @@ export interface BrowserRawEvent {
     title: string;
     url: string;
     url_norm: string;
+    source_url?: string;
     text: string;
     format?: ContentFormat;
     summary?: string;
@@ -56,6 +67,25 @@ export interface BrowserRawEvent {
     page_ref?: string;
     visit_id?: string;
     capture_seq?: number;
+    boundary?: ReadingBoundary;
+    focus_count?: number;
+    article_estimate?: ArticleEstimate;
+    viewport_coverage?: number;
+    item_ref?: string;
+    view_seq?: number;
+    item_url?: string;
+    item_published_at_ms?: number;
+    item_visible_ms?: number;
+    reaction?: Reaction;
+    reaction_evidence?: 'ui_transition';
+    clicked_at_ms?: number;
+    from_visit?: string;
+    from_page?: string;
+    from_item?: string;
+    navigation_source?: 'same_tab' | 'opener_tab';
+    target_match?: 'href' | 'expanded';
+    han_chars?: number;
+    latin_words?: number;
     content_source?: ContentSource;
     content_observed_at_ms?: number;
     truncated?: boolean;
@@ -97,20 +127,42 @@ export interface ExtensionSettings {
   blockedDomains: string[];
   clipPrivacyTier?: ClipPrivacySetting;
   recordActivity?: boolean;
+  trackReading?: boolean;
+  trackFeed?: boolean;
+  trackLinks?: boolean;
   browserLabel?: string;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   hubUrl: 'http://127.0.0.1:8765',
   ownerToken: '',
+  browserLabel: '',
   vaultExtensionToken: '',
   enabled: true,
-  sidebarEnabled: true,
+  sidebarEnabled: false,
+  trackReading: true,
+  trackFeed: true,
+  trackLinks: true,
   recordActivity: false,
   minDwellMs: 30_000,
   blockedDomains: [],
   clipPrivacyTier: 'auto',
 };
+
+// Missing keys are valid on an upgrade. A damaged opt-out or blocked list is
+// never an instruction to collect with permissive defaults.
+export function parseSettings(value: unknown): ExtensionSettings | null {
+  if (value === undefined) return { ...DEFAULT_SETTINGS };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const next = { ...DEFAULT_SETTINGS, ...value } as ExtensionSettings;
+  if (![next.enabled, next.sidebarEnabled, next.recordActivity, next.trackReading, next.trackFeed, next.trackLinks]
+          .every(v => typeof v === 'boolean') ||
+      !Array.isArray(next.blockedDomains) || !next.blockedDomains.every(v => typeof v === 'string') ||
+      ![next.ownerToken, next.vaultExtensionToken, next.browserLabel, next.hubUrl].every(v => typeof v === 'string') ||
+      !['auto', 'local_only', 'shareable'].includes(next.clipPrivacyTier || '') ||
+      !Number.isSafeInteger(next.minDwellMs) || next.minDwellMs < 0) return null;
+  return next;
+}
 
 export interface BatchPostResult {
   ok: boolean;

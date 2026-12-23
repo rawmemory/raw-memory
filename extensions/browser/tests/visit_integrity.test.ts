@@ -276,6 +276,27 @@ describe('durable event spool under concurrency', () => {
     expect(await spool.lost()).toBe(0);
   });
 
+  it('keeps explicit captures ahead of bulk observations and counts bytes as well as records', async () => {
+    const spool = new EventSpool(storage(), 3, 8000);
+    const view = (n: number) => ({ ...action(n), kind: 'feed_view' as const });
+    await spool.enqueueMany([page(1), view(2), view(3), view(4)]);
+    expect(await spool.list()).toEqual([page(1), view(3), view(4)]);
+    const tooLarge = view(5);
+    tooLarge.content.text = '水'.repeat(3000);
+    await spool.enqueue(tooLarge);
+    expect(await spool.list()).toEqual([page(1), view(3), view(4)]);
+    expect(await spool.lost()).toBe(2);
+  });
+
+  it('bounds requests against a rejecting Hub and keeps unsupported observations for retry', async () => {
+    const spool = new EventSpool(storage());
+    await spool.enqueueMany(Array.from({ length: 100 }, (_, i) => action(i + 1)));
+    const reject = vi.fn(async () => 'rejected' as const);
+    expect(await spool.flush(reject)).toEqual({ sent: 0, remaining: 100 });
+    expect(reject.mock.calls.length).toBeLessThanOrEqual(12);
+    expect(await spool.lost()).toBe(0);
+  });
+
   it('combines overlapping flushes and acknowledges only a delivered revision', async () => {
     const spool = new EventSpool(storage());
     await Promise.all([spool.enqueue(page(1)), spool.enqueue(action(2)), spool.enqueue(action(3))]);

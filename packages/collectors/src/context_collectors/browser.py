@@ -20,6 +20,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -676,21 +677,26 @@ def _parse_chromium_bookmarks(
     local_only_domains: list[str],
     profile_ref: str,
     max_bookmarks: int | None = None,
+    root_names: set[str] | None = None,
+    namespace: str = "",
+    requested: set[str] | None = None,
 ) -> list[RawEventIn]:
     """Parse Chromium `Bookmarks` JSON into high-intent `kind='bookmark'` RawEventIn records."""
     raw = json.loads(bookmarks_path.read_text(encoding="utf-8"))
     roots = raw.get("roots") if isinstance(raw, dict) else None
-    if not isinstance(roots, dict):
-        return []
+    if not isinstance(roots, dict) or not roots:
+        raise ValueError("Incomplete bookmark roots")
 
     items: list[tuple[int, str, str, str, str, str]] = []
 
     def _walk(node: Any, folder_parts: list[str]) -> None:
         if not isinstance(node, dict):
-            return
+            raise ValueError("Invalid bookmark node")
         ntype = node.get("type")
         if ntype == "url":
-            url = str(node.get("url") or "").strip()
+            if not isinstance(node.get("url"), str) or not node["url"].strip():
+                raise ValueError("Incomplete bookmark URL")
+            url = node["url"].strip()
             title = str(node.get("name") or "").strip()
             if not url or _is_noise_url(url, title, blocked_domains=blocked_domains):
                 return
@@ -704,23 +710,30 @@ def _parse_chromium_bookmarks(
                 t_ms = int(bookmarks_path.stat().st_mtime * 1000)
             bm_id = str(node.get("guid") or node.get("id") or "")
             items.append((t_ms, bm_id, title, url, " / ".join(folder_parts), time_source))
-        elif ntype == "folder" or isinstance(node.get("children"), list):
+        elif ntype in {"folder", None} and isinstance(node.get("children"), list):
             name = str(node.get("name") or "").strip()
             next_parts = [*folder_parts, name] if name else folder_parts
-            for child in node.get("children") or []:
+            for child in node["children"]:
                 _walk(child, next_parts)
+        else:
+            raise ValueError("Incomplete bookmark folder")
 
     for root_name, root_node in roots.items():
-        if isinstance(root_node, dict):
-            _walk(root_node, [str(root_node.get("name") or root_name)])
+        if not isinstance(root_node, dict) or not isinstance(root_node.get("children"), list):
+            raise ValueError("Incomplete bookmark root")
+        _walk(root_node, [] if root_node.get("name") else [str(root_name)])
 
+    if root_names is not None:
+        root_names.update(roots)
     # Keep most recently added bookmarks up to cap
     items.sort(key=lambda x: x[0], reverse=True)
     events: list[RawEventIn] = []
     for t_ms, bm_id, title, url, folder, time_source in items[:max_bookmarks]:
         url_norm = canonicalize_url(url)
-        host = (urlparse(url_norm).hostname or "").casefold()
         sid = hashlib.sha256(f"bm:{browser}:{profile}:{bm_id or url_norm}:{url_norm}".encode()).hexdigest()[:24]
+        if requested is not None and _scoped_id(sid, namespace) not in requested:
+            continue
+        host = (urlparse(url_norm).hostname or "").casefold()
         events.append(
             RawEventIn(
                 source="browser",
@@ -936,13 +949,15 @@ _SYNC_READ_CTX: ContextVar[tuple[int | float | None, dict[str, Any] | None]] = C
 )
 
 
+def _scoped_id(source_id: str, namespace: str) -> str:
+    return hashlib.sha256(f"{namespace}:{source_id}".encode()).hexdigest()[:24] if namespace else source_id
+
+
 def _scope_events(events: list[RawEventIn], namespace: str) -> None:
     """Preserve historical IDs for the original profile, scope only collisions."""
     for ev in events:
         if namespace:
-            ev.provenance.source_id = hashlib.sha256(
-                f"{namespace}:{ev.provenance.source_id}".encode()
-            ).hexdigest()[:24]
+            ev.provenance.source_id = _scoped_id(ev.provenance.source_id, namespace)
         # Keep unredacted URLs transient, including in offline spool and plain text.
         normalized = ev.content.get("url_norm")
         if normalized:
@@ -950,6 +965,66 @@ def _scope_events(events: list[RawEventIn], namespace: str) -> None:
             ev.content["url"] = ev.content["url_norm"] = ev.provenance.locator = safe
             if safe != normalized:
                 ev.content["text"] = ev.content["text"].replace(normalized, safe)
+
+
+def _bookmark_digest(*values: Any) -> str:
+    encoded = json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()[:24]
+
+
+def _bookmark_delta(
+    src: BrowserProfileSource, events: list[RawEventIn], before: dict[str, Any] | None, mtime_ns: int,
+) -> tuple[list[RawEventIn], dict[str, list[str]]]:
+    """Compare complete snapshots, never infer a user action from the baseline.
+
+    Checkpoints keep references and fingerprints only. A removal references
+    the original bookmark; it must not resurrect its archived text or URL.
+    """
+    after: dict[str, list[str]] = {}
+    emitted: list[RawEventIn] = []
+    observed = int(time.time() * 1000)
+    for ev in events:
+        key = ev.provenance.source_id
+        ctx = ev.context
+        after[key] = [
+            ctx["page_ref"], _bookmark_digest(ctx["folder"]),
+            _bookmark_digest(ev.content["title"], ev.privacy.tier,
+                             ev.t_start if ctx["time_source"] == "bookmark_date_added" else None),
+        ]
+        if before is None or after[key] != before.get(key):
+            emitted.append(ev)
+    if before is None:
+        return emitted, after
+    for key in sorted(before.keys() | after.keys()):
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        if old is None:
+            change = "added"
+        elif new is None:
+            change = "removed"
+        elif old[1] != new[1]:
+            change = "moved"
+        else:
+            change = "edited"
+        page = (new or old)[0]
+        emitted.append(RawEventIn(
+            source="browser", kind="bookmark_change", t_start=observed, t_end=observed,
+            device_id=default_device_id(), actor="unknown",
+            content={"title": "浏览器书签变化", "text": ""},
+            context={
+                "browser": src.browser, "engine": "chromium", "profile_ref": src.profile_ref,
+                "page_ref": page, "capture_method": "history", "content_source": "metadata_only",
+                "bookmark_ref": key, "bookmark_change": change, "time_source": "snapshot_diff",
+                "curation_tier": "raw",
+            },
+            provenance={
+                "connector": f"read-for-agent/{src.browser}-bookmarks",
+                "source_id": "delta-" + _bookmark_digest(src.profile_ref, key, mtime_ns, old, new),
+            },
+            privacy={"tier": "local_only", "locked": True},
+        ))
+    return emitted, after
 
 
 class BrowserHistoryCollector:
@@ -966,6 +1041,7 @@ class BrowserHistoryCollector:
         since_days: float = 14.0,
         min_dwell_ms: int | None = None,
         max_events_per_source: int = 2000,
+        bookmark_import_limit: int | None = None,
         data_dir: Path | None = None,
         include_bookmarks: bool | None = None,
         include_searches: bool | None = None,
@@ -981,6 +1057,9 @@ class BrowserHistoryCollector:
         self.since_days = since_days
         self.min_dwell_ms = max(0, min_dwell_ms if min_dwell_ms is not None else int(cfg["min_dwell_ms"]))
         self.max_events_per_source = max(1, max_events_per_source)
+        # Only the background watcher pages old bookmark snapshots. An explicit
+        # one-shot sync may finish the import, including a previous watch backlog.
+        self.bookmark_import_limit = None if bookmark_import_limit is None else max(1, bookmark_import_limit)
         self.include_bookmarks = (
             bool(include_bookmarks) if include_bookmarks is not None else bool(cfg["sync_bookmarks"])
         )
@@ -1578,24 +1657,55 @@ class BrowserHistoryCollector:
         namespace: str,
         profile: dict[str, Any],
     ) -> None:
-        if not self.include_bookmarks or not src.bookmarks_path or not src.bookmarks_path.is_file():
+        if not src.bookmarks_path:
+            return
+        bm_key = f"browser_bookmarks:{src.browser}:{src.profile}:{src.bookmarks_path}"
+        cp = checkpoints.get(self.name, bm_key)
+        if not self.include_bookmarks:
+            if cp and (cp.get("cursor") or {}).get("state") is not None:
+                checkpoints.put(self.name, bm_key, cursor={"paused": True})
+            return
+        if not src.bookmarks_path.is_file():
             return
         try:
             bst = src.bookmarks_path.stat()
         except OSError:
             return
-        bm_key = f"browser_bookmarks:{src.browser}:{src.profile}:{src.bookmarks_path}"
-        cp = checkpoints.get(self.name, bm_key)
+        cursor = (cp or {}).get("cursor") or {}
+        signature = _bookmark_digest(policy.get("blocked_domains"), policy.get("local_only_domains"),
+                                     namespace, src.profile_ref)
+        state = cursor.get("state") if cursor.get("scope") == signature else None
+        pending = cursor.get("pending", [])
+        if (not isinstance(state, dict) or len(state) != cursor.get("bookmarks")
+                or not isinstance(pending, list)
+                or not all(isinstance(k, str) and k in state for k in pending)):
+            state = None
+        budget = self.bookmark_import_limit
+        if budget is not None:
+            budget = max(0, budget - sum(p.get("bookmarks_imported", 0) for p in report.profiles))
+        requested = None
         if (
-            cp
+            state is not None and cp
             and cp.get("inode") == bst.st_ino
             and cp.get("file_size") == bst.st_size
             and cp.get("mtime_ns") == bst.st_mtime_ns
         ):
-            return
+            if not pending:
+                return
+            if budget == 0:
+                profile["bookmarks_pending"] = len(pending)
+                if profile["status"] in {"caught_up", "unchanged"}:
+                    profile["status"] = "backlog"
+                return
+            # The source generation is unchanged. Only build events for this page.
+            requested = set(pending[:budget])
+        root_names: set[str] = set()
         try:
             bm_events = _parse_chromium_bookmarks(
                 src.bookmarks_path,
+                root_names=root_names,
+                namespace=namespace,
+                requested=requested,
                 browser=src.browser,
                 profile=src.profile,
                 profile_ref=src.profile_ref,
@@ -1603,12 +1713,54 @@ class BrowserHistoryCollector:
                 blocked_domains=list(policy.get("blocked_domains") or []),
                 local_only_domains=list(policy.get("local_only_domains") or []),
             )
-        except (OSError, ValueError) as exc:
+            latest = src.bookmarks_path.stat()
+            if ((bst.st_ino, bst.st_size, bst.st_mtime_ns) !=
+                    (latest.st_ino, latest.st_size, latest.st_mtime_ns)):
+                raise ValueError("Bookmark file changed while reading")
+        except (OSError, ValueError, RecursionError, TypeError) as exc:
             report.skipped_errors += 1
-            report.errors.append(f"{src.browser}:{src.profile}:bookmarks: {exc}")
+            report.errors.append(f"{src.browser}:{src.profile}:bookmarks: {type(exc).__name__}")
             return
+        # A detached account or partial root set is not a batch of removals.
+        # Use the new snapshot as a baseline when its scope changes.
+        roots_digest = _bookmark_digest(sorted(root_names))
+        if cursor.get("roots") != roots_digest:
+            state = None
+        if state is not None and not all(
+            re.fullmatch(r"[a-f0-9]{24}", k) and isinstance(v, list) and len(v) == 3
+            and all(isinstance(d, str) and re.fullmatch(r"(?:hist-)?[a-f0-9]{24}", d) for d in v)
+            for k, v in state.items()
+        ):
+            state = None
+        _scope_events(bm_events, namespace)
+        snapshots = bm_events
+        if requested is not None:
+            # A partial page must never be compared as a complete snapshot.
+            if state is None or {row.provenance.source_id for row in snapshots} != requested:
+                report.skipped_errors += 1
+                report.errors.append("Bookmark source no longer matches its import checkpoint")
+                return
+            bm_events, after = [], state
+        else:
+            bm_events, after = _bookmark_delta(src, snapshots, state, bst.st_mtime_ns)
+        # Track the complete source separately from what has already reached the
+        # Hub. Changes go first. Re-read pending snapshots from the current file,
+        # never from stale plaintext or a positional offset in a reordered tree.
+        if state is None:
+            pending = list(after)
+            bm_events = []
+        elif pending:
+            pending = [k for k in pending if k in after and after[k] == state[k]]
+        if pending:
+            by_id = {item.provenance.source_id: item for item in snapshots}
+            count = len(pending) if budget is None else min(budget, len(pending))
+            bm_events.extend(by_id[k] for k in pending[:count])
+            pending = pending[count:]
+            profile["bookmarks_imported"] = count
+            profile["bookmarks_pending"] = len(pending)
+            if pending and profile["status"] in {"caught_up", "unchanged"}:
+                profile["status"] = "backlog"
         if bm_events:
-            _scope_events(bm_events, namespace)
             for offset in range(0, len(bm_events), self.max_events_per_source):
                 if self._load_policy() != policy:
                     report.skipped_errors += 1
@@ -1616,6 +1768,11 @@ class BrowserHistoryCollector:
                     return
                 batch = bm_events[offset:offset + self.max_events_per_source]
                 res = sink.emit_batch(self.name, batch)
+                counts = [res.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped", "spooled")]
+                if not all(type(n) is int and n >= 0 for n in counts) or sum(counts) != len(batch):
+                    report.skipped_errors += 1
+                    report.errors.append("Incomplete bookmark delivery receipt. Retry required.")
+                    return
                 report.events_emitted += len(batch)
                 profile["events_emitted"] += len(batch)
                 report.add_receipt(res)
@@ -1625,7 +1782,8 @@ class BrowserHistoryCollector:
             inode=bst.st_ino,
             file_size=bst.st_size,
             mtime_ns=bst.st_mtime_ns,
-            cursor={"bookmarks": len(bm_events)},
+            cursor={"bookmarks": len(after), "scope": signature, "roots": roots_digest,
+                    "state": after, "pending": pending},
         )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> BrowserSyncReport:

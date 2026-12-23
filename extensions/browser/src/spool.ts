@@ -13,6 +13,16 @@ export interface KeyValueStorage {
 
 export const SPOOL_STORAGE_KEY = 'context_hub_event_spool_v1';
 export const MAX_SPOOL_EVENTS = 500;
+// Leave room in chrome.storage.local for settings and other extension data.
+// A count alone cannot bound the queue if an outage includes long articles.
+export const MAX_SPOOL_BYTES = 6 * 1024 * 1024;
+const REJECTION_BUDGET = 12;
+
+function priority(item: BrowserRawEvent) {
+  if (item.kind === 'feed_view' || item.kind === 'reading_progress') return 0;
+  if (item.kind === 'link_follow' || item.kind === 'feed_reaction') return 1;
+  return 2;
+}
 
 // An explicit item rejection must not block unrelated visits. A transport
 // failure stops this run. Tombstones leave the queue without a success count.
@@ -23,7 +33,10 @@ export class EventSpool {
   private readonly storage: KeyValueStorage;
   private readonly maxItems: number;
 
-  constructor(storage: KeyValueStorage, maxItems = MAX_SPOOL_EVENTS) {
+  private readonly deferred = new Map<string, number>();
+
+  constructor(storage: KeyValueStorage, maxItems = MAX_SPOOL_EVENTS,
+              private readonly maxBytes = MAX_SPOOL_BYTES) {
     this.storage = storage;
     this.maxItems = maxItems;
   }
@@ -48,17 +61,47 @@ export class EventSpool {
   }
 
   enqueue(event: BrowserRawEvent): Promise<number> {
-    return this.update(() => this.put(event));
+    return this.enqueueMany([event]);
   }
 
-  private async put(event: BrowserRawEvent): Promise<number> {
+  enqueueMany(events: BrowserRawEvent[]): Promise<number> {
+    return this.update(() => this.put(events));
+  }
+
+  private async put(events: BrowserRawEvent[]): Promise<number> {
     const items = await this.list();
-    const before = items.find(it => it.provenance.source_id === event.provenance.source_id);
-    if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) return items.length;
-    const filtered = items.filter((it) => it.provenance.source_id !== event.provenance.source_id);
-    filtered.push(event);
-    const trimmed =
-      filtered.length > this.maxItems ? filtered.slice(filtered.length - this.maxItems) : filtered;
+    const byId = new Map(items.map(it => [it.provenance.source_id, it]));
+    for (const event of events) {
+      const id = event.provenance.source_id;
+      const before = byId.get(id);
+      if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) continue;
+      byId.delete(id);
+      byId.set(id, event);
+    }
+    const filtered = [...byId.values()];
+    let trimmed = filtered;
+    const encoder = new TextEncoder();
+    // Keep the common (online) path linear. Only rank entries when full.
+    const sizes = filtered.map(e => encoder.encode(JSON.stringify(e)).length + 1);
+    let bytes = 2 + sizes.reduce((a, b) => a + b, 0);
+    if (filtered.length > this.maxItems || bytes > this.maxBytes) {
+      const discard = new Set<number>();
+      for (let i = 0; i < filtered.length; i++) {
+        if (sizes[i] <= this.maxBytes - 2) continue;
+        bytes -= sizes[i];
+        discard.add(i);
+      }
+      for (let rank = 0; rank <= 2; rank++) {
+        for (let i = 0; i < filtered.length; i++) {
+          if (filtered.length - discard.size <= this.maxItems && bytes <= this.maxBytes) break;
+          if (priority(filtered[i]) !== rank) continue;
+          if (discard.has(i)) continue;
+          bytes -= sizes[i];
+          discard.add(i);
+        }
+      }
+      trimmed = filtered.filter((_e, i) => !discard.has(i));
+    }
     if (filtered.length > trimmed.length) {
       await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + filtered.length - trimmed.length);
     }
@@ -98,9 +141,14 @@ export class EventSpool {
     batchSize: number,
     eligible: (event: BrowserRawEvent) => boolean,
   ) {
-    const items = (await this.list()).filter(eligible);
-    let sent = 0;
+    const revision = (ev: BrowserRawEvent) => ev.provenance.source_id + ':' + ev.context.capture_seq;
+    const now = Date.now();
+    for (const [id, until] of this.deferred) if (until <= now) this.deferred.delete(id);
+    const items = (await this.list()).filter(ev => !this.deferred.has(revision(ev)) && eligible(ev));
+    let sent = 0, rejected = 0;
     const deliver = async (batch: BrowserRawEvent[]): Promise<boolean> => {
+      // A policy failure or an older Hub must not cause a retry storm.
+      if (rejected >= REJECTION_BUDGET) return false;
       const wanted = new Set(batch.map(item => item.provenance.source_id));
       const current = new Set((await this.list())
         .filter(item => wanted.has(item.provenance.source_id)).map(item => JSON.stringify(item)));
@@ -109,11 +157,16 @@ export class EventSpool {
       const result = await sender(chunk);
       if (result === false) return false;
       if (result === 'rejected' || result === 'deleted') {
+        if (result === 'rejected') rejected++;
         if (chunk.length > 1) {
           const mid = Math.floor(chunk.length / 2);
           return await deliver(chunk.slice(0, mid)) && await deliver(chunk.slice(mid));
         }
-        if (result === 'rejected') return true;
+        if (result === 'rejected') {
+          this.deferred.set(revision(chunk[0]), Date.now() + 60_000);
+          if (this.deferred.size > this.maxItems) this.deferred.delete(this.deferred.keys().next().value!);
+          return true;
+        }
       } else {
         sent += chunk.length;
       }

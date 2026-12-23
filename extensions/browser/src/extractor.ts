@@ -13,6 +13,8 @@
  */
 
 import Defuddle from 'defuddle';
+import { readingLength } from './reading';
+import type { ArticleEstimate } from './types';
 import { Readability } from '@mozilla/readability';
 import {
   containsInlineSecret,
@@ -242,6 +244,44 @@ function isExcludedNode(node: Node | null, excludedTags: Set<string>): boolean {
     ? node as Element
     : node.parentElement || (node.parentNode as ShadowRoot | null)?.host;
   return !el || hasHiddenOrSkippedAncestor(el, excludedTags);
+}
+
+// A short visit may end before full article extraction. Only count a single,
+// explicit article, in a bounded idle pass. Do not retain text or fetch a URL.
+export function estimateArticle(doc: Document): ArticleEstimate | undefined {
+  const articles = doc.getElementsByTagName('article');
+  if (articles.length > 1) return;
+  const root = articles[0] || doc.querySelector('[itemprop=articleBody]');
+  if (!root || isExcludedContentNode(root) || root.shadowRoot) return;
+  const observed_at_ms = Date.now();
+  const until = performance.now() + 5;
+  const cap = 64_000;
+  const pieces: string[] = [];
+  let size = 0, nodes = 0, truncated = false;
+  // Iterative traversal, skipping hidden, non-content and editable subtrees.
+  let node: Node | null = root.firstChild;
+  while (node) {
+    if (size >= cap || ++nodes > 1200 || (nodes % 8 === 0 && performance.now() > until)) {
+      truncated = true;
+      break;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const part = (node as Text).substringData(0, cap - size);
+      if ((node as Text).length > part.length) truncated = true;
+      pieces.push(part);
+      size += part.length;
+    } else if (node instanceof Element && node.firstChild && !node.shadowRoot
+        && !SKIP_TAGS.has(node.localName) && !BOILERPLATE_TAGS.has(node.localName)
+        && !isElementHidden(node)) {
+      node = node.firstChild;
+      continue;
+    }
+    while (node && node !== root && !node.nextSibling) node = node.parentNode;
+    if (!node || node === root) break;
+    node = node.nextSibling;
+  }
+  const counts = readingLength(pieces.join(' '));
+  return counts.han_chars || counts.latin_words ? { ...counts, observed_at_ms, truncated } : undefined;
 }
 
 export function isExcludedInteractionNode(node: Node | null): boolean {

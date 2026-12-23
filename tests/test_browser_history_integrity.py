@@ -18,6 +18,7 @@ from context_collectors import browser, web_reader
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore
 from context_eval import workbench_channels_vault
 from context_eval.workbench import create_workbench_app
+from context_hub.browser_evidence import browser_evidence
 from context_hub.store import HubStore
 
 _ENGINES = {
@@ -398,3 +399,177 @@ def test_short_visit_filter_receipt_and_zero_override(tmp_path: Path, threshold:
     assert profile["filtered_short"] == expected
     assert profile["rows_scanned"] == 2
     assert len(store.list_raw()) == 2 - expected
+
+
+def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub)
+    base = {"id": "1", "type": "url", "url": _PAGE, "name": "First sample"}
+    new = {"id": "2", "type": "url", "url": _PAGE + "-second", "name": "Second sample"}
+
+    def write(nodes):
+        src.bookmarks_path.write_text(json.dumps({
+            "roots": {"bar": {"type": "folder", "name": "Toolbar", "children": nodes}}
+        }))
+        return _sync(store, collector)
+
+    def changes():
+        return [r for r in store.list_raw(sources=["browser"], agent=False) if r["kind"] == "bookmark_change"]
+
+    assert write([base]).created == 1 and not changes()
+    assert write([base]).events_emitted == 0
+    assert write([base, new]).events_emitted == 2
+    assert write([base, {**new, "name": "Rename"}]).events_emitted == 2
+    moved = {"name": "Reference", "type": "folder", "children": [{**new, "name": "Rename"}]}
+    assert write([base, moved]).events_emitted == 2
+    assert _sync(store, collector).events_emitted == 0
+    active = [r for r in store.list_raw(agent=False) if r["kind"] == "bookmark" and r["content"]["title"] == "Rename"]
+    assert len(active) == 1
+    assert active[0]["context"]["folder"] == "Toolbar / Reference"
+    # Native snapshots cannot establish an action at the time of the change.
+    for broken in ("{", "{}", '{"roots":{"bar":{}}}', '{"roots":{"bar":{"children":[null]}}}'):
+        src.bookmarks_path.write_text(broken)
+        assert _sync(store, collector).skipped_errors == 1
+        assert len(changes()) == 3
+    assert write([base]).events_emitted == 1
+    assert write([base]).events_emitted == 0
+    assert {c["context"]["bookmark_change"] for c in changes()} == {"added", "edited", "moved", "removed"}
+    assert len(changes()) == 4
+    for row in changes():
+        assert row["privacy"]["tier"] == "local_only" and row["privacy"]["locked"]
+        assert row["actor"] == "unknown" and row["context"]["time_source"] == "snapshot_diff"
+        assert not row["content"].get("url") and not row["content"].get("text")
+        assert browser_evidence(row)["bookmark_ref"] == browser_evidence(active[0])["bookmark_ref"]
+    assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=True))
+    client = TestClient(create_workbench_app(hub))
+    url = "/api/channels/source/browser/events?kind=bookmark_change"
+    linked = client.get(url).json()["items"]
+    assert len(linked) == 4 and all(r["title"] == "Rename" for r in linked)
+    store.delete_raw(active[0]["id"])
+    assert "Rename" not in json.dumps(client.get(url).json()["items"])
+
+
+def test_bookmark_pause_or_policy_change_never_creates_a_fake_removal(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub)
+    cfg = hub / "browser_config.json"
+    leaf = {"id": "1", "type": "url", "url": _PAGE, "name": "Example"}
+
+    def write(nodes):
+        src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": nodes}}}))
+        return _sync(store, collector)
+
+    assert write([leaf]).created == 1
+    src.bookmarks_path.write_text(json.dumps({"roots": {"different": {"children": []}}}))
+    assert _sync(store, collector).events_emitted == 0
+    write([leaf])
+    browser.save_browser_config(cfg, {"blocked_domains": ["example.org"]})
+    assert write([leaf]).events_emitted == 0
+    browser.save_browser_config(cfg, {"blocked_domains": []})
+    write([leaf])
+    browser.save_browser_config(cfg, {"sync_bookmarks": False})
+    assert write([]).events_emitted == 0
+    browser.save_browser_config(cfg, {"sync_bookmarks": True})
+    assert write([]).events_emitted == 0
+    assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=False))
+
+
+def test_watch_bookmark_bootstrap_prioritizes_changes_and_resumes_without_plaintext(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    store = HubStore(tmp_path / "data")
+
+    def tick(limit=2):
+        # Recreate the collector every time, as after a service restart.
+        return _sync(store, browser.BrowserHistoryCollector(
+            data_dir=store.data_dir, sources=[src], bookmark_import_limit=limit,
+        ))
+
+    def write(items):
+        src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": items}}}))
+
+    def leaf(i):
+        return {"type": "url", "id": str(i), "url": f"{_PAGE}-{i}", "name": f"Fixture {i}",
+                "date_added": str(13414000000000000 + i*1000000)}
+
+    write([leaf(i) for i in range(9)])
+    boot = tick()
+    assert boot.events_emitted == boot.created == 2
+    assert boot.profiles[0]["status"] == "backlog"
+    assert boot.profiles[0]["bookmarks_pending"] == 7
+    saved = json.dumps(HubCheckpointStore(store).get_all("browser"))
+    assert "Fixture" not in saved and _PAGE not in saved
+    assert {e["content"]["title"] for e in store.list_raw(agent=False)} == {"Fixture 7", "Fixture 8"}
+
+    # Change one still-pending bookmark, remove another, add one, reorder the rest.
+    write([leaf(9), leaf(8), leaf(7), {**leaf(6), "name": "Edited"}, *[leaf(i) for i in (0, 3, 2, 1, 4)]])
+    next_page = tick()
+    assert next_page.created == 7  # Two new snapshots, three changes, two backfilled.
+    assert next_page.profiles[0]["bookmarks_pending"] == 3
+    raws = store.list_raw(agent=False)
+    assert {r["context"]["bookmark_change"] for r in raws if r["kind"] == "bookmark_change"} == {
+        "added", "removed", "edited",
+    }
+    assert {r["content"]["title"] for r in raws if r["kind"] == "bookmark"} == {
+        "Edited", "Fixture 3", "Fixture 4", "Fixture 7", "Fixture 8", "Fixture 9",
+    }
+    src.bookmarks_path.write_text("{")
+    assert tick().skipped_errors == 1
+    write([leaf(9), leaf(8), leaf(7), {**leaf(6), "name": "Edited"}, *[leaf(i) for i in range(5)]])
+    # A one-shot sync can finish a watch import even after a broken file.
+    assert tick(None).created == 3
+    assert tick().events_emitted == 0
+    assert {r["content"]["title"] for r in store.list_raw(agent=False) if r["kind"] == "bookmark"} == {
+        "Edited", *(f"Fixture {i}" for i in (0, 1, 2, 3, 4, 7, 8, 9)),
+    }
+
+
+def test_watch_snapshot_import_budget_is_shared_across_profiles(tmp_path: Path) -> None:
+    from context_collectors.cli import _build_collectors
+
+    hub = tmp_path / "store"
+    store = HubStore(hub)
+    bg, = _build_collectors("browser", background=True, data_dir=hub)
+    sync, = _build_collectors("browser", data_dir=hub)
+    assert bg.bookmark_import_limit == 96 and sync.bookmark_import_limit is None
+    sources = [_source(tmp_path / name) for name in ("one", "two")]
+    for src in sources:
+        items = [{"type": "url", "id": str(j), "name": "Test", "url": f"{_PAGE}-{j}"} for j in range(5)]
+        src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": items}}}))
+    bg = browser.BrowserHistoryCollector(sources=sources, data_dir=hub, bookmark_import_limit=2)
+    for pending in (8, 6, 4, 2, 0):
+        report = _sync(store, bg)
+        assert report.created == report.events_emitted == 2
+        assert sum(p.get("bookmarks_pending", 0) for p in report.profiles) == pending
+    assert _sync(store, bg).events_emitted == 0
+    assert len(store.list_raw(agent=False)) == 10
+
+
+def test_pending_bookmark_page_retries_only_after_durable_delivery(tmp_path: Path) -> None:
+    src = _source(tmp_path)
+    hub = HubStore(tmp_path / "store")
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub.data_dir, bookmark_import_limit=2)
+    cp = HubCheckpointStore(hub)
+    src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": [
+        {"type": "url", "id": str(i), "name": "Test", "url": f"{_PAGE}-{i}"} for i in range(5)
+    ]}}}))
+    assert _sync(hub, collector).created == 2
+
+    class PartialSink(DirectHubSink):
+        def emit_batch(self, collector, events):
+            assert len(events) == 2
+            return super().emit_batch(collector, events[:1])
+
+    key = next(k for k in cp.get_all(collector.name) if k.startswith("browser_bookmarks:"))
+    before = cp.get(collector.name, key)
+    failure = collector.sync(PartialSink(hub), cp)
+    assert failure.skipped_errors == 1
+    assert cp.get(collector.name, key) == before
+    recovered = _sync(hub, collector)
+    assert recovered.created == recovered.existing == 1
+    assert _sync(hub, collector).created == 1
+    assert _sync(hub, collector).events_emitted == 0
+    assert len(hub.list_raw(agent=False)) == 5

@@ -2217,6 +2217,11 @@ const _RAW_KIND_LABELS = {
   page_visit: "浏览历史",
   page_read: "页面快照",
   page_activity: "页面活动",
+  reading_progress: "阅读进度",
+  feed_view: "信息流条目",
+  feed_reaction: "互动状态",
+  bookmark_change: "书签变化",
+  link_follow: "链接跳转",
   page_pin: "收藏页",
   excerpt: "划词摘录",
   search_query: "搜索词",
@@ -3098,7 +3103,7 @@ function renderFirstPartySettingsDrawer(ch) {
           <div class="mini-stats">
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览历史</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">页面快照与摘录</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_activity || 0)}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_activity || 0) + (bKinds.reading_progress || 0) + (bKinds.feed_view || 0) + (bKinds.feed_reaction || 0) + (bKinds.link_follow || 0) + (bKinds.bookmark_change || 0))}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
           </div>
@@ -3643,7 +3648,7 @@ function renderWindowFocusWorkspace(ch) {
   `;
 }
 
-function browserEvidenceLabel(ev) {
+function browserEvidenceDetails(ev, visit, folder) {
   if (!ev) return "来源未标注";
   const body = {
     dom: "当页 DOM", native_document: "原生文档", embedded_markdown: "页内 Markdown",
@@ -3656,21 +3661,69 @@ function browserEvidenceLabel(ev) {
     submit: "提交事件", foreground: "前台活动", scroll: "滚动位置变化",
     copy_event: "复制事件", selection: "选区变化", clip: "主动剪藏", pin: "主动收藏",
   };
-  const fields = [ev.capture_method === "mv3" ? "扩展" : ev.capture_method === "history" ? "历史库" : "来源未知"];
-  if (ev.browser_source === "user_label") fields.push("用户标注");
-  if (ev.browser === "unknown" && ev.engine === "chromium") fields.push("Chromium 内核");
-  if (ev.profile_ref) fields.push("配置 " + ev.profile_ref.slice(0, 6));
-  if (ev.page_ref) fields.push("页面 " + ev.page_ref.slice(0, 6));
-  if (ev.visit_ref) fields.push("访问 " + ev.visit_ref.slice(0, 6));
+  const reactions = {
+    like: "已点赞", unlike: "取消点赞", save: "已收藏", unsave: "取消收藏",
+    repost: "已转发", unrepost: "取消转发",
+  };
+  const changes = { added: "新增", removed: "移除", moved: "移动", edited: "编辑" };
+  const progress = visit?.progress || ev;
+  const incoming = visit?.incoming || ev;
+  const fields = [];
+  const refs = [ev.capture_method === "mv3" ? "扩展" : ev.capture_method === "history" ? "历史库" : "来源未知"];
+  if (ev.browser_source === "user_label") refs.push("用户标注");
+  if (ev.browser === "unknown" && ev.engine === "chromium") refs.push("Chromium 内核");
+  if (ev.profile_ref) refs.push("配置 " + ev.profile_ref.slice(0, 6));
+  if (ev.page_ref) refs.push("页面 " + ev.page_ref.slice(0, 6));
+  if (ev.visit_ref) refs.push("访问 " + ev.visit_ref.slice(0, 6));
   if (ev.visits?.length) fields.push(ev.visits.length + " 次访问合并");
   if (ev.synced_visit) fields.push("同步记录");
-  if (body[ev.content_source]) fields.push(body[ev.content_source]);
-  if (ev.content_observed_at_ms) fields.push(new Date(ev.content_observed_at_ms).toLocaleString());
+  if (ev.content_source === "dom") refs.push(body.dom);
+  else if (body[ev.content_source]) fields.push(body[ev.content_source]);
+  if (ev.content_observed_at_ms) refs.push("采集于 " + new Date(ev.content_observed_at_ms).toLocaleString());
   if (ev.truncated) fields.push("已截断");
   if (actions[ev.action]) fields.push(actions[ev.action]);
-  if (ev.foreground_ms != null) fields.push("累计前台 " + Math.round(ev.foreground_ms / 1000) + " 秒");
+  const size = ev.article_estimate || ev;
+  if (size.han_chars || size.latin_words) {
+    const label = ev.article_estimate ? (size.truncated ? "文章局部估算 " : "文章区域约 ") : "提取到 ";
+    fields.push(label + [size.han_chars && size.han_chars + " 个汉字", size.latin_words && size.latin_words + " 个拉丁词或数字"].filter(Boolean).join("，"));
+  }
+  if (ev.item_ref) refs.push("条目 " + ev.item_ref.slice(0, 6));
+  if (ev.item_published_at_ms) refs.push("发布于 " + new Date(ev.item_published_at_ms).toLocaleString());
+  if (ev.item_visible_ms != null) {
+    fields.push("前台可见 " + (ev.item_visible_ms / 1000).toFixed(1) + " 秒");
+  } else if (progress.foreground_ms != null && !ev.item_ref && !ev.target_match) {
+    fields.push((progress.boundary ? "累计前台 " : "记录时前台 ") + (progress.foreground_ms / 1000).toFixed(1) + " 秒");
+    if (progress.focus_count > 1) fields.push("分 " + progress.focus_count + " 段停留");
+    if (progress.scroll_depth != null) fields.push("最深滚动 " + Math.round(100 * progress.scroll_depth) + "%");
+    if (progress.viewport_coverage != null) fields.push("停留区域约 " + Math.round(100 * progress.viewport_coverage) + "%");
+  }
+  if (reactions[ev.action]) fields.push("页面状态变为「" + reactions[ev.action] + "」");
+  if (ev.bookmark_ref) refs.push("书签 " + ev.bookmark_ref.slice(0, 6));
+  if (folder) fields.push("收藏夹 " + folder);
+  if (visit?.bookmark?.folder) fields.push("最近快照在 " + visit.bookmark.folder);
+  if (changes[ev.bookmark_change]) fields.push("对比书签文件发现" + changes[ev.bookmark_change]);
+  if (incoming.from_visit_ref) {
+    fields.push(incoming.navigation_source === "opener_tab" ? "新标签打开" : "同标签跳转");
+    refs.push("来源访问 " + incoming.from_visit_ref.slice(0, 6));
+    if (incoming.from_item_ref) refs.push("来源条目 " + incoming.from_item_ref.slice(0, 6));
+    if (incoming.source_url) {
+      try { fields.push(new URL(incoming.source_url).hostname); } catch (_) {}
+    }
+  }
   if (ev.history_duration_ms != null) fields.push("历史库时长 " + Math.round(ev.history_duration_ms / 1000) + " 秒");
-  return fields.join(" · ");
+  return `<details class="browser-proof">
+    <summary>${esc(fields.join(" · "))} <span>采集详情</span></summary>
+    <div>${esc(refs.join(" · "))}</div>
+  </details>`;
+}
+
+function browserSourceLink(it) {
+  if (it.kind !== "page_read" && it.kind !== "link_follow") return "";
+  const item = it.local_visit?.item;
+  const url = safeExternalUrl(item?.url || it.local_visit?.incoming?.source_url);
+  if (!url) return "";
+  const label = item?.title || (item ? "来源条目" : "来源网页");
+  return `<div class="browser-origin">来源 · <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a></div>`;
 }
 
 function renderBrowserWorkspace(ch) {
@@ -3715,11 +3768,11 @@ function renderBrowserWorkspace(ch) {
 
       <div class="conn-scroll">
         <div class="conn-inner">
-          <div style="margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.6;">历史库时长与前台时长分开统计。补抓内容可能已变更，滚动不代表已读，提交事件不代表成功。</div>
+          <div style="margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.6;">前台计时排除失焦、隐藏和检测到的空闲时间。多条内容可同时可见，可见不代表已读。互动依据页面状态变化，书签变化来自文件对比。历史库时长单列，补抓内容可能已变更。</div>
           <div class="conn-toolbar">
             <div class="conn-toolbar-left">
               <input id="rawStreamSearchInput" data-source="browser" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索网页标题、域名或关键词…" />
-              <div class="md-seg" role="tablist" aria-label="记录类型">
+              <div class="md-seg" role="tablist" aria-label="记录类型" style="flex-wrap:wrap;height:auto">
                 <button type="button" class="md-seg-btn ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="browser" data-kind="all">全部 ${fmtCompact(data.total || 0)}</button>
                 ${Object.entries(byKind).map(([k, cnt]) => `<button type="button" class="md-seg-btn ${STATE.rawStreamKind === k ? "on" : ""}" data-ch-action="set-raw-kind" data-source="browser" data-kind="${esc(k)}">${esc(_rawKindLabel(k))} ${fmtCompact(cnt)}</button>`).join("")}
               </div>
@@ -3748,7 +3801,7 @@ function renderBrowserWorkspace(ch) {
             </div>
           ` : ""}
 
-          <div class="list" style="margin-bottom:0;">
+          <div class="list browser-stream" style="margin-bottom:0;">
             ${STATE.rawStreamLoading && !items.length
               ? `<div class="empty">加载浏览器记录中…</div>`
               : (grouped.length
@@ -3763,7 +3816,6 @@ function renderBrowserWorkspace(ch) {
                         const dom = it.domain || (() => { try { return it.url ? new URL(it.url).hostname : ""; } catch (_) { return ""; } })();
                         const hasRichBody = Boolean(it.body_text && it.body_text !== it.title && it.body_text !== it.url && it.kind !== "page_activity");
                         const isExp = Boolean(expMap[it.id]);
-                        const evidenceLabel = browserEvidenceLabel(it.browser_evidence);
                         return `
                           <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                             <span class="feed-time">${esc(fmtClockOnly(it.t_start))}</span>
@@ -3781,13 +3833,14 @@ function renderBrowserWorkspace(ch) {
 
                                 ${it.project ? `<span style="color:var(--accent);flex:none;">· ${esc(it.project)}</span>` : ""}
                               </div>
-                              <div style="color:var(--muted);font-size:11.5px;line-height:1.55;white-space:normal;">${esc(evidenceLabel)}</div>
+                              ${browserSourceLink(it)}
+                              ${browserEvidenceDetails(it.browser_evidence, it.local_visit, it.bookmark_folder)}
                             </div>
                             <div class="feed-acts">
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
-                              ${it.kind === "page_activity" ? '<span class="chip">仅本机</span>' : `
+                              ${["page_activity", "reading_progress", "feed_view", "feed_reaction", "bookmark_change", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
                               <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
                               <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
                                 <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>

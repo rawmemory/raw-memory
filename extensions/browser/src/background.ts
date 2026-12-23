@@ -20,6 +20,7 @@ import {
 import { chromeLocalStorageAdapter, EventSpool } from './spool';
 import {
   DEFAULT_SETTINGS,
+  parseSettings,
   type ActiveTabReport,
   type BatchPostResult,
   type BrowserRawEvent,
@@ -29,6 +30,8 @@ import {
 } from './types';
 import { attributeTab, captureContext, newVisitId, pageRef } from './page_evidence';
 import { VaultPairingStore } from './vault_pairing';
+import { feedSite } from './feed_recipe';
+import { admissible, forgetTab, invalidateLeads, mayDeliver, noteLink, registerDocument, validateObservations } from './observations';
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
 const FLUSH_ALARM = 'context_hub_spool_flush';
@@ -155,11 +158,19 @@ async function queryLiveSignalState(tab?: chrome.tabs.Tab) {
 
 async function loadSettings(): Promise<ExtensionSettings> {
   const res = await chrome.storage.local.get(SETTINGS_KEY);
-  return { ...DEFAULT_SETTINGS, ...(res[SETTINGS_KEY] || {}) };
+  return parseSettings(res[SETTINGS_KEY]) ?? { ...DEFAULT_SETTINGS, enabled: false };
 }
 
 async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
-  const next = { ...(await loadSettings()), ...patch };
+  const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY];
+  const current = parseSettings(stored);
+  const next = parseSettings({ ...(current ?? { ...DEFAULT_SETTINGS, enabled: false }), ...patch });
+  if (!next) throw new Error('Invalid browser capture settings');
+  if (!current) {
+    // Back up only before an explicit repair, never overwrite malformed data on read.
+    await chrome.storage.local.set({ [SETTINGS_KEY + '.corrupt-' + Date.now()]: stored });
+  }
+  invalidateLeads();
   await chrome.storage.local.set({ [SETTINGS_KEY]: next });
   return next;
 }
@@ -222,6 +233,9 @@ export async function reportActiveTabToHub(
   const nowVal = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   if (!opts.bypassCooldown && nowVal < activeTabOfflineUntil) {
     return { ok: false, skipped: true, reason: 'offline_cooldown' };
+  }
+  if (!admissible(tabInfo.url, settings) || feedSite(tabInfo.url)) {
+    return { ok: false, skipped: true, reason: 'blocked_or_invalid' };
   }
   const payload = sanitizeActiveTabPayload(tabInfo, settings.blockedDomains);
   if (!payload) {
@@ -349,15 +363,15 @@ export function matchesSender(ev: BrowserRawEvent, sender: chrome.runtime.Messag
     return Boolean(expected
       && ev.source === 'browser' && ev.provenance.connector === 'browser-mv3'
       && ev.context.page_ref === expected
-      && ev.content.url === (ev.kind === 'page_activity' ? norm.split('?')[0] : norm));
+      && ev.content.url === (['page_activity', 'reading_progress', 'feed_view', 'feed_reaction'].includes(ev.kind)
+        ? norm.split('?')[0] : norm));
   } catch {
     return false;
   }
 }
 
 function allowed(settings: ExtensionSettings, ev: BrowserRawEvent) {
-  return settings.enabled === true && !isDomainBlocked(ev.content.url, settings.blockedDomains)
-    && (ev.kind !== 'page_activity' || settings.recordActivity === true);
+  return settings.enabled === true && mayDeliver(ev, settings);
 }
 
 export async function postBatchToHub(
@@ -576,6 +590,27 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   }, 25, ev => allowed(settings, ev));
 }
 
+// Small content-free summaries and page-scoped observations can outlive a tab.
+// Persist the batch before replying, coalesce retries and avoid polling a down Hub.
+let drainingObservations = false;
+let needDrain = false;
+let retryAfter = 0;
+async function queueObservations(events: BrowserRawEvent[]) {
+  await spool.enqueueMany(events);
+  needDrain = true;
+  if (drainingObservations || Date.now() < retryAfter) return;
+  drainingObservations = true;
+  void (async () => {
+    try {
+      do {
+        needDrain = false;
+        const result = await flushSpool();
+        if (result.remaining && !result.sent && !needDrain) retryAfter = Date.now() + 15_000;
+      } while (needDrain && Date.now() >= retryAfter);
+    } finally { drainingObservations = false; }
+  })().catch(() => {});
+}
+
 function registerContextMenus(): void {
   if (typeof chrome === 'undefined' || !chrome.contextMenus) return;
   chrome.contextMenus.removeAll(() => {
@@ -623,7 +658,7 @@ async function handleActiveSelectionClipCommand(
   const fallbackText = (selectionTextOverride || '').trim();
   if (!fallbackText || !tab.url) return;
   const settings = await loadSettings();
-  if (!settings.enabled || isDomainBlocked(tab.url, settings.blockedDomains)) return;
+  if (!settings.enabled || isDomainBlocked(tab.url, settings.blockedDomains) || feedSite(tab.url)) return;
   const ev = buildFallbackActiveClipEvent({
     url: tab.url,
     title: tab.title,
@@ -643,7 +678,7 @@ async function handleActiveSelectionClipCommand(
 
 async function fetchRelated(url: string, tabId?: number): Promise<RelatedResponse> {
   const settings = await loadSettings();
-  if (isDomainBlocked(url, settings.blockedDomains)) {
+  if (!admissible(url, settings) || feedSite(url)) {
     return { items: [], hubOnline: true };
   }
   const activeUrl = await resolveActiveHubUrl(settings);
@@ -776,6 +811,11 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
       }
     })();
   });
+}
+
+if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener(forgetTab);
+  chrome.windows.onRemoved.addListener(id => activeByWindow.delete(id));
 }
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
@@ -948,20 +988,44 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   });
 }
 
+let ensuredAlarm = false;
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   void (async () => {
-    void ensureAlarm();
+    if (!ensuredAlarm) {
+      ensuredAlarm = true;
+      void ensureAlarm().catch(() => { ensuredAlarm = false; });
+    }
     const isIncognito = Boolean(sender.tab?.incognito);
 
     switch (msg?.type) {
+      case 'NOTE_LINK': {
+        sendResponse({ ok: noteLink(msg, sender, await loadSettings()) });
+        return;
+      }
+      case 'OBSERVATIONS': {
+        const ok = await validateObservations(msg.events, sender, await loadSettings(), matchesSender);
+        if (ok) await queueObservations(msg.events);
+        sendResponse({ ok });
+        return;
+      }
+      case 'BEGIN_VISIT': {
+        const follow = await registerDocument(msg.visit, msg.page, sender, await loadSettings());
+        if (follow) await queueObservations([follow]);
+        sendResponse({ ok: true });
+        return;
+      }
       case 'GET_CONFIG': {
         const [settings, sig] = await Promise.all([loadSettings(), queryLiveSignalState(sender.tab)]);
         if (sender.tab?.active && sender.tab.id !== undefined) {
           activeByWindow.set(sender.tab.windowId, sender.tab.id);
         }
+        if (msg.visit && msg.page) {
+          const follow = await registerDocument(msg.visit, msg.page, sender, settings);
+          if (follow) await queueObservations([follow]);
+        }
         sendResponse({
-          settings,
+          settings: sender.tab ? { ...settings, ownerToken: '', vaultExtensionToken: '' } : settings,
           windowFocused: sig.windowFocused,
           userActive: sig.userActive,
           incognito: isIncognito,
@@ -1280,7 +1344,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       default:
         sendResponse({ ok: false, error: 'unknown_message' });
     }
-  })();
+  })().catch(() => sendResponse({ ok: false, error: 'delivery_failed' }));
   return true;
 });
 }

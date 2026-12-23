@@ -244,6 +244,7 @@ def _build_collectors(
     max_files_per_provider: int | None = None,
     data_dir: Path | None = None,
     workbench_url: str | None = None,
+    background: bool = False,
 ) -> list[Collector]:
     names = _parse_collector_selection(selected)
     mapping: dict[str, Collector] = {
@@ -255,6 +256,7 @@ def _build_collectors(
         "audio": AudioCollector(asr_mode=asr_mode, data_dir=data_dir),
         "browser": BrowserHistoryCollector(
             since_days=since_days if since_days is not None else 14.0,
+            bookmark_import_limit=96 if background else None,
             data_dir=data_dir,
         ),
         "window": WindowFocusCollector(),
@@ -684,6 +686,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "watch":
         cols = _build_collectors(
             args.collector,
+            background=True,
             asr_mode=args.asr_mode,
             since_days=args.since_days,
             max_files_per_provider=args.max_files,

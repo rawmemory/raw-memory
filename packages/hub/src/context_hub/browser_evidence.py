@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from typing import Any
 
 _BROWSERS = {
@@ -81,8 +82,14 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         elif kind == "page_activity":
             source = "none"
             action = _choice(ctx.get("action"), _ACTIONS)
+        elif kind in ("reading_progress", "feed_view", "feed_reaction", "link_follow"):
+            source = _choice(ctx.get("content_source"), {"dom", "none"}) if kind == "feed_view" else "none"
+            if kind == "feed_reaction":
+                action = _choice(ctx.get("reaction"), {"like", "unlike", "save", "unsave", "repost", "unrepost"})
+            if kind == "link_follow":
+                action = "link_follow"
     elif history:
-        if kind in ("bookmark", "search_query"):
+        if kind in ("bookmark", "bookmark_change", "search_query"):
             source = "metadata_only"
         elif kind == "page_visit":
             source = _choice(ctx.get("content_source"), {"metadata_only", "public_refetch"})
@@ -132,7 +139,50 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         if extension and ctx.get("browser_source") == "user_label"
         else "unknown"
     )
+    details: dict[str, Any] = {}
+    if extension and kind in ("page_read", "page_pin", "feed_view"):
+        for key in ("word_count", "han_chars", "latin_words", "original_chars"):
+            if (n := _number(ctx.get(key))) is not None:
+                details[key] = n
+    if extension and kind == "reading_progress":
+        details["boundary"] = _choice(ctx.get("boundary"), {
+            "checkpoint", "hidden", "idle", "blur", "route", "pagehide", "suspended",
+        })
+        details["focus_count"] = _number(ctx.get("focus_count"))
+        size = ctx.get("article_estimate")
+        if isinstance(size, dict):
+            details["article_estimate"] = {
+                "han_chars": _number(size.get("han_chars")),
+                "latin_words": _number(size.get("latin_words")),
+                "observed_at_ms": _number(size.get("observed_at_ms")),
+                "truncated": size.get("truncated") is True,
+            }
+        coverage = ctx.get("viewport_coverage")
+        if ctx.get("scrollable") is True and type(coverage) in (int, float) and 0 <= coverage <= 1:
+            details["viewport_coverage"] = coverage
+    if extension and kind in ("feed_view", "feed_reaction"):
+        details["item_ref"] = opaque("item_ref")
+        if kind == "feed_view":
+            details["item_visible_ms"] = _number(ctx.get("item_visible_ms"))
+            details["item_published_at_ms"] = _number(ctx.get("item_published_at_ms"))
+        else:
+            details["reaction_evidence"] = _choice(ctx.get("reaction_evidence"), {"ui_transition"})
+    if extension and kind == "link_follow":
+        details["target_match"] = _choice(ctx.get("target_match"), {"href", "expanded"})
+        details["navigation_source"] = _choice(ctx.get("navigation_source"), {"same_tab", "opener_tab"})
+        if ctx.get("from_visit") and ctx.get("from_page"):
+            from_page = digest("browser-v1", namespace, "page_ref", ctx["from_page"])
+            details["from_visit_ref"] = digest("visit-v1", namespace, from_page, ctx["from_visit"], None)
+        if ctx.get("from_item"):
+            details["from_item_ref"] = digest("browser-v1", namespace, "item_ref", ctx["from_item"])
+    if history and kind in ("bookmark", "bookmark_change"):
+        key = prov.get("source_id") if kind == "bookmark" else ctx.get("bookmark_ref")
+        if key:
+            details["bookmark_ref"] = digest("bookmark-v1", namespace, key)
+        if kind == "bookmark_change":
+            details["bookmark_change"] = _choice(ctx.get("bookmark_change"), {"added", "removed", "moved", "edited"})
     return {
+        **details,
         "capture_method": method,
         "browser": name if identity != "unknown" else "unknown",
         "browser_source": identity if name != "unknown" else "unknown",
@@ -178,3 +228,145 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         and 0 <= depth <= 1
         else None,
     }
+
+def _owner_records(conn: sqlite3.Connection, connector: str, keys: list[str]):
+    if not keys:
+        return
+    for row in conn.execute(
+        f"""SELECT id, source_id, event_json, privacy_tier FROM raw_events
+            WHERE source='browser' AND connector=? AND deleted=0
+            AND source_id IN ({','.join('?' for _ in keys)})""",
+        [connector, *keys],
+    ):
+        if connector == "browser-mv3" and row[3] != "local_only":
+            continue
+        try:
+            rec = json.loads(row[2])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(rec, dict):
+            yield row[0], row[1], rec
+
+
+def owner_visit_details(
+    conn: sqlite3.Connection, records: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Local UI only. Bounded indexed lookups for siblings across list pages.
+
+    Never feed this projection back into a raw event, export or agent response.
+    Match the opaque, scoped visit, never URL or time proximity.
+    """
+    parents: dict[str, dict[str, Any]] = {}
+    result: dict[str, dict[str, Any]] = {}
+    views: dict[str, list[tuple[str, str, str]]] = {}
+    bookmarks: dict[str, dict[str, list[tuple[str, str]]]] = {}
+
+    def want_item(sid: str, rec: dict[str, Any], ev: dict[str, Any]) -> None:
+        ctx = rec.get("context") or {}
+        seq = _number(ctx.get("view_seq"))
+        item = ev.get("from_item_ref") or ev.get("item_ref")
+        visit = ev.get("from_visit_ref") or ev.get("visit_ref")
+        key = ctx.get("from_visit") or ctx.get("visit_id")
+        if ev.get("profile_ref") and seq and item and visit and isinstance(key, str):
+            views.setdefault(f"mv3:{key}#view-{seq}", []).append((sid, item, visit))
+
+    for rec in records:
+        prov = rec.get("provenance") or {}
+        sid = prov.get("source_id")
+        connector = prov.get("connector")
+        if not isinstance(sid, str) or not isinstance(connector, str):
+            continue
+        if rec.get("kind") == "bookmark_change" and connector.startswith("read-for-agent/"):
+            key = (rec.get("context") or {}).get("bookmark_ref")
+            ref = browser_evidence(rec).get("bookmark_ref")
+            if isinstance(key, str) and ref:
+                bookmarks.setdefault(connector, {}).setdefault(key, []).append((sid, ref))
+        if connector != "browser-mv3" or not sid.startswith("mv3:"):
+            continue
+        if rec.get("kind") in ("feed_reaction", "link_follow"):
+            if rec["kind"] == "link_follow":
+                result.setdefault(sid, {})["incoming"] = {
+                    **browser_evidence(rec), "source_url": (rec.get("content") or {}).get("source_url"),
+                }
+            want_item(sid, rec, browser_evidence(rec))
+        elif rec.get("kind") == "page_read" and "#" not in sid:
+            ev = browser_evidence(rec)
+            if ev["visit_ref"] and ev["profile_ref"]:
+                parents[sid] = ev
+
+    keys = [sid + suffix for sid in parents for suffix in ("#reading", "#follow")]
+    for rid, sid, sibling in _owner_records(conn, "browser-mv3", keys):
+        ev = browser_evidence(sibling)
+        parent = sid.partition("#")[0]
+        original = parents[parent]
+        if ev["visit_ref"] != original["visit_ref"] or any(
+            original.get(k) and original[k] != ev.get(k) for k in ("document_ref", "tab_ref")
+        ):
+            continue
+        if sibling["kind"] == "reading_progress":
+            # A very recent page upgrade may be newer than the last checkpoint.
+            if (ev["foreground_ms"] or 0) < (original["foreground_ms"] or 0):
+                continue
+            progress = {k: ev[k] for k in (
+                "foreground_ms", "scroll_depth", "boundary", "focus_count", "viewport_coverage"
+            ) if k in ev}
+            result.setdefault(parent, {})["progress"] = {**progress, "id": rid}
+        elif sibling["kind"] == "link_follow":
+            info = {k: ev[k] for k in ("from_visit_ref", "from_item_ref", "target_match", "navigation_source") if k in ev}
+            result.setdefault(parent, {})["incoming"] = {
+                **info, "id": rid, "source_url": sibling["content"].get("source_url"),
+            }
+            want_item(parent, sibling, ev)
+
+    # Titles live in the original record only. Withdrawing the item removes the
+    # preview from all reactions and follows, including those on a different page.
+    for rid, key, rec in _owner_records(conn, "browser-mv3", list(views)):
+        ev = browser_evidence(rec)
+        if rec.get("kind") != "feed_view":
+            continue
+        content = rec.get("content") or {}
+        for sid, item, visit in views[key]:
+            if ev.get("item_ref") == item and ev["visit_ref"] == visit:
+                result.setdefault(sid, {})["item"] = {
+                    "id": rid, "url": rec["context"].get("item_url"),
+                    "title": " · ".join(filter(None, [
+                        str(content.get("author") or "")[:96], str(content.get("text") or "")[:80],
+                    ])),
+                }
+    for connector, refs in bookmarks.items():
+        for rid, key, rec in _owner_records(conn, connector, list(refs)):
+            if rec.get("kind") != "bookmark":
+                continue
+            ref = browser_evidence(rec).get("bookmark_ref")
+            for sid, expected in refs[key]:
+                if ref == expected:
+                    result.setdefault(sid, {})["bookmark"] = {
+                        "id": rid, "title": rec["content"].get("title"), "url": rec["content"].get("url_norm"),
+                        "folder": rec["context"].get("folder"),
+                    }
+    return result
+
+
+def owner_browser_target(
+    kind: str, content: dict[str, Any], ctx: dict[str, Any], details: dict[str, Any], title: str, url: str,
+) -> tuple[str, str]:
+    """Resolve the display target of an owner-visible record without rewriting L0."""
+    if kind in ("feed_view", "feed_reaction") and ctx.get("item_url"):
+        label = (details.get("item") or {}).get("title") or " · ".join(filter(None, [
+            str(content.get("author") or "")[:96], str(content.get("text") or "")[:80],
+        ]))
+        return label or "信息流条目", ctx["item_url"]
+    if kind in ("link_follow", "reading_progress"):
+        return url, url
+    if kind == "bookmark_change" and (bookmark := details.get("bookmark")):
+        return bookmark.get("title") or title, bookmark.get("url") or url
+    return title, url
+
+
+def display_dwell(evidence: dict[str, Any], details: dict[str, Any]) -> int:
+    if evidence.get("reaction_evidence"):
+        return 0
+    if "item_visible_ms" in evidence:
+        return evidence["item_visible_ms"] or 0
+    progress = details.get("progress") or {}
+    return progress.get("foreground_ms") or evidence["foreground_ms"] or evidence["history_duration_ms"] or 0

@@ -83,6 +83,7 @@ from .models import (
 from .privacy import (
     DEFAULT_CHANNEL_POLICIES,
     HARD_SECRET_PII_TAGS,
+    PRIVATE_BROWSER_KINDS,
     detect_secrets,
     privacy_is_locked,
     redact_sensitive_text,
@@ -1481,8 +1482,14 @@ class HubStore:
             ):
                 context.pop("project", None)
 
-        # Extract deterministic anchors early so ProjectResolver can use repo/path/url signals
-        anchors = extract_anchors(event)
+        # Repeated timeline URLs and foreground checkpoints are not topic
+        # evidence. Keep their raw text searchable by the owner, without
+        # generating an episode, project guess or links to neighbouring posts.
+        observation = browser_ingest.observation_only(model.source, model.kind)
+        if observation:
+            event.pop("episode_id", None)
+            context.pop("project", None)
+        anchors = [] if observation else extract_anchors(event)
         if event["source"] == "calendar.local" and anchors:
             anchors = [
                 a
@@ -1504,7 +1511,7 @@ class HubStore:
             if automatic(context):
                 for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
                     context.pop(key, None)
-        project = self.project_resolver.resolve(event, anchors)
+        project = None if observation else self.project_resolver.resolve(event, anchors)
         if project:
             event["project"] = project
             context["project"] = project
@@ -1516,7 +1523,8 @@ class HubStore:
             # inherit project from a strongly attributed event within ±10 min on the same device.
             # Exclude scheduled `calendar.local` and ambient/spoken `voice` events whose timestamps
             # do not imply active desktop coding on whatever project happens to be open.
-            if not project and event.get("device_id") and event.get("source") not in {"calendar.local", "voice"}:
+            if (not observation and not project and event.get("device_id")
+                    and event.get("source") not in {"calendar.local", "voice"}):
                 nearby_proj = conn.execute(
                     """SELECT project FROM raw_events
                        WHERE deleted=0 AND project IS NOT NULL AND device_id=?
@@ -1912,8 +1920,9 @@ class HubStore:
                 if changed_claim:
                     conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
                     withdrawal.correct_evidence(self, conn, raw_id, now, live_episode=episode_id if is_pure_live else None)
-                    self._insert_explicit_links(conn, event, now)
-                    self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
+                    if not observation:
+                        self._insert_explicit_links(conn, event, now)
+                        self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
 
                 row = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
                 hydrated = self._hydrate_raw(conn, row)
@@ -1952,7 +1961,7 @@ class HubStore:
                 db_event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
 
-            episode_id = self._assign_episode(
+            episode_id = None if observation else self._assign_episode(
                 conn,
                 event=event,
                 title=title,
@@ -2001,22 +2010,20 @@ class HubStore:
                 conn, event, title=title, full_body=full_body, tier=tier,
                 has_blob=body_blob_sha256 is not None,
             )
-            conn.execute(
-                "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
-                (episode_id, event["id"]),
-            )
-
-            # Update episode time bounds & strictest privacy tier
-            self._recompute_episode_envelope(conn, episode_id, now)
-
-            # Insert explicit links from event + run deterministic cross-channel linker
-            self._insert_explicit_links(conn, event, now)
-            new_links = self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
+            new_links = 0
+            if episode_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
+                    (episode_id, event["id"]),
+                )
+                self._recompute_episode_envelope(conn, episode_id, now)
+                self._insert_explicit_links(conn, event, now)
+                new_links = self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
 
             row = conn.execute("SELECT * FROM raw_events WHERE id=?", (event["id"],)).fetchone()
             hydrated = self._hydrate_raw(conn, row)
 
-        if sync_md:
+        if sync_md and episode_id:
             self.sync_markdown_for_episode(episode_id)
 
         return {
@@ -3809,7 +3816,7 @@ class HubStore:
             raise HubStoreError("Raw event not found", 404)
         payload = json.loads(row["event_json"])
         privacy = {**(payload.get("privacy") or {}), "tier": new_tier}
-        if row["source"] == "browser" and row["kind"] == "page_activity":
+        if row["source"] == "browser" and row["kind"] in PRIVATE_BROWSER_KINDS:
             if new_tier != "local_only":
                 raise HubStoreError("Browser activity must remain local", 403)
             lock = True

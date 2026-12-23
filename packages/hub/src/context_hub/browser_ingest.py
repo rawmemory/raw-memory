@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .atomic_io import backup_corrupt_file, read_json_dict_safe
 from .models import RawEventIn
-from .privacy import sanitize_raw_event_urls
+from .privacy import sanitize_http_url, sanitize_raw_event_urls
 
 if TYPE_CHECKING:
     from .store import HubStore
@@ -21,7 +21,17 @@ if TYPE_CHECKING:
 EXTENSION_ORIGINS = ("chrome-extension://", "moz-extension://")
 _TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 _SUFFIX = {"page_read": "", "page_pin": r"#pin-[\w-]+", "excerpt": r"#(?:ex|clip)-[\w-]+", "page_activity": r"#act-[\w-]+"}
+_OBSERVATIONS = {
+    "reading_progress": r"#reading", "feed_view": r"#view-[1-9]\d{0,15}",
+    "feed_reaction": r"#reaction-[1-9]\d{0,15}", "link_follow": r"#follow",
+}
+_SUFFIX.update(_OBSERVATIONS)
 _ACTIONS = frozenset({"link_click", "button_click", "control_click", "scroll", "submit", "foreground"})
+
+
+def observation_only(source: str, kind: str) -> bool:
+    """No topic, project or episode can be inferred from these local signals."""
+    return source == "browser" and (kind in _OBSERVATIONS or kind == "bookmark_change")
 
 
 def load_domain_policy(path: Path | None) -> dict[str, Any]:
@@ -118,7 +128,7 @@ def _activity(ev: RawEventIn) -> RawEventIn:
     if ctx.get("action_source", expected_source) != expected_source:
         _reject("Inconsistent browser action source")
     allowed = {
-        "capture_method", "engine", "browser", "browser_source", "profile_ref", "tab_ref", "window_ref",
+        "capture_method", "engine", "browser", "browser_source", "domain", "profile_ref", "tab_ref", "window_ref",
         "document_ref", "page_ref", "visit_id", "capture_seq", "duration_source", "action",
         "action_source", "dwell_ms", "scroll_depth", "scrollable", "parent_source_id",
         "word_count", "curation_tier", "content_source",
@@ -134,18 +144,110 @@ def _activity(ev: RawEventIn) -> RawEventIn:
     })
 
 
+def _observation(ev: RawEventIn) -> RawEventIn:
+    """Small, typed, permanently local payloads. Reject arbitrary DOM fields."""
+    ctx = ev.context
+    allowed = {
+        "capture_method", "engine", "browser", "browser_source", "domain", "profile_ref", "tab_ref", "window_ref",
+        "document_ref", "page_ref", "visit_id", "capture_seq", "duration_source", "dwell_ms",
+        "scroll_depth", "parent_source_id", "word_count", "curation_tier", "content_source",
+    }
+    url = ev.content["url"].partition("?")[0]
+    content = {"url": url, "url_norm": url, "title": "", "text": ""}
+    if (ev.t_end is None or ev.t_start < 0 or ev.t_end < ev.t_start
+            or ctx.get("parent_source_id") != "mv3:" + ctx["visit_id"]
+            or ctx.get("curation_tier") != "raw" or "dwell_ms" not in ctx
+            or ctx.get("engine") != "chromium" or len(url) > 8192
+            or len(str(ctx.get("browser", ""))) > 64):
+        _reject("Invalid observation metadata")
+    if ev.kind != "feed_view" and (ev.content.get("text") or ev.content.get("title")
+                                  or ctx.get("content_source") != "none"):
+        _reject("Unexpected browser observation content")
+    if ev.kind != "link_follow" and ctx.get("duration_source") != "foreground":
+        _reject("Expected a foreground observation")
+    if ev.kind == "reading_progress":
+        allowed.update(("boundary", "focus_count", "viewport_coverage", "scrollable", "article_estimate"))
+        if "article_estimate" in ctx:
+            size = ctx["article_estimate"]
+            if (not isinstance(size, dict)
+                    or size.keys() != {"han_chars", "latin_words", "truncated", "observed_at_ms"}
+                    or type(size["truncated"]) is not bool
+                    or any(type(size[k]) is not int or not 0 <= size[k] <= 64_000 for k in ("han_chars", "latin_words"))
+                    or type(size["observed_at_ms"]) is not int
+                    or not ev.t_start <= size["observed_at_ms"] <= ev.t_end):
+                _reject("Invalid article size estimate")
+        if (ctx.get("boundary") not in ("checkpoint", "hidden", "idle", "blur", "route", "pagehide", "suspended")
+                or type(ctx.get("focus_count")) is not int or not 1 <= ctx["focus_count"] <= 2**31
+                or not isinstance(ctx.get("scrollable"), bool)
+                or ctx["dwell_ms"] > ev.t_end - ev.t_start + 1):
+            _reject("Invalid reading interval")
+        if "viewport_coverage" in ctx and (not ctx["scrollable"]
+                or type(ctx["viewport_coverage"]) not in (int, float) or not 0 <= ctx["viewport_coverage"] <= 1):
+            _reject("Invalid reading coverage")
+    elif ev.kind == "link_follow":
+        allowed.update(("from_visit", "from_page", "from_item", "navigation_source", "clicked_at_ms", "target_match"))
+        source_url = ev.content.get("source_url")
+        _http_host(source_url)
+        if (any(not isinstance(ctx.get(k), str) or not _TOKEN.fullmatch(ctx[k])
+                for k in ("from_visit", "from_page", "from_item") if k != "from_item" or k in ctx)
+                or ctx["from_visit"] == ctx["visit_id"] or ctx["from_page"] == ctx["page_ref"]
+                or ctx.get("navigation_source") not in ("same_tab", "opener_tab")
+                or ctx.get("target_match") not in ("href", "expanded")
+                or ctx.get("duration_source") != "unknown" or ctx["dwell_ms"] != 0
+                or type(ctx.get("clicked_at_ms")) is not int
+                or not 0 <= ev.t_start - ctx["clicked_at_ms"] <= 12_000):
+            _reject("Invalid navigation observation")
+        content["source_url"] = sanitize_http_url(source_url).partition("?")[0]
+    else:
+        allowed.update(("item_ref", "item_url"))
+        item_url = ctx.get("item_url")
+        if (_http_host(item_url) != _http_host(url) or len(item_url) > 2048
+                or not isinstance(ctx.get("item_ref"), str) or not re.fullmatch(r"[0-9a-f]{16}", ctx["item_ref"])
+                or item_url != sanitize_http_url(item_url).partition("?")[0]):
+            _reject("Invalid item reference")
+        if ev.kind == "feed_reaction":
+            allowed.update(("reaction", "reaction_evidence"))
+            if (ctx.get("reaction") not in ("like", "unlike", "save", "unsave", "repost", "unrepost")
+                    or ctx.get("reaction_evidence") != "ui_transition" or ev.t_end - ev.t_start > 5000):
+                _reject("Invalid interaction transition")
+        else:
+            allowed.update(("item_visible_ms", "item_published_at_ms", "content_observed_at_ms",
+                            "han_chars", "latin_words", "truncated"))
+            text, author = ev.content.get("text"), ev.content.get("author", "")
+            if (not isinstance(text, str) or len(text) > 4096 or not isinstance(author, str)
+                    or len(author) > 96 or ev.content.get("title") or ctx.get("content_source") not in ("dom", "none")
+                    or type(ctx.get("item_visible_ms")) is not int or ctx["item_visible_ms"] <= 0
+                    or ctx["item_visible_ms"] != ev.t_end - ev.t_start
+                    or ctx["item_visible_ms"] > ctx["dwell_ms"] + 1):
+                _reject("Invalid item observation")
+            content.update(text=text, author=author)
+    if "view_seq" in ctx:
+        if (ev.kind not in ("feed_reaction", "link_follow")
+                or not (ctx.get("from_item") or ctx.get("item_ref"))
+                or type(ctx["view_seq"]) is not int or not 1 <= ctx["view_seq"] <= 2**53 - 1):
+            _reject("Invalid feed view reference")
+        allowed.add("view_seq")
+    if ctx.keys() - allowed or ev.content.keys() - content.keys():
+        _reject("Unexpected observation fields")
+    return ev.model_copy(update={
+        "content": content,
+        "provenance": ev.provenance.model_copy(update={"locator": url}),
+        "privacy": ev.privacy.model_copy(update={"tier": "local_only", "locked": True}),
+    })
+
+
 def validate_capture(ev: RawEventIn) -> RawEventIn:
     """Validate the versioned transport. Accept previous extension spools as legacy."""
     ctx = ev.context
     prov = ev.provenance
     if not _is_capture(ev):
-        if ev.source == "browser" and (ev.kind == "page_activity" or ctx.get("capture_method") == "mv3"):
+        if ev.source == "browser" and (ev.kind == "page_activity" or ev.kind in _OBSERVATIONS or ctx.get("capture_method") == "mv3"):
             _reject("Invalid browser capture source")
         return ev
     excerpts = ev.content.get("excerpts", [])
     if not isinstance(excerpts, list) or not all(isinstance(item, dict) for item in excerpts):
         _reject("Invalid browser excerpts")
-    if not (prov.source_id.startswith("mv3:") or ev.kind == "page_activity"
+    if not (prov.source_id.startswith("mv3:") or ev.kind == "page_activity" or ev.kind in _OBSERVATIONS
             or "capture_method" in ctx or "capture_seq" in ctx or "page_ref" in ctx):
         return ev
     visit = ctx.get("visit_id")
@@ -159,13 +261,18 @@ def validate_capture(ev: RawEventIn) -> RawEventIn:
             or ctx.get("parent_source_id", parent) != parent):
         _reject("Browser event does not belong to the declared visit")
     url = ev.content.get("url")
-    _http_host(url)
+    # Owner filters must resolve to the measured URL, never a sender label.
+    host = _http_host(url).lower().rstrip(".")
+    if ctx.get("domain") != host:
+        ctx = {**ctx, "domain": host}
+        ev = ev.model_copy(update={"context": ctx})
     if ev.content.get("url_norm") != url or (prov.locator and prov.locator != url):
         _reject("Inconsistent browser page URL")
     for key in ("profile_ref", "tab_ref", "window_ref", "document_ref"):
         if key in ctx and (not isinstance(ctx[key], str) or not _TOKEN.fullmatch(ctx[key])):
             _reject("Invalid browser reference")
-    for key in ("word_count", "dwell_ms", "original_chars", "content_observed_at_ms"):
+    for key in ("word_count", "dwell_ms", "original_chars", "content_observed_at_ms",
+                "han_chars", "latin_words", "item_published_at_ms"):
         if key in ctx and (type(ctx[key]) is not int or not 0 <= ctx[key] <= 2**53 - 1):
             _reject("Invalid browser observation")
     if "scroll_depth" in ctx and (type(ctx["scroll_depth"]) not in (int, float) or not 0 <= ctx["scroll_depth"] <= 1):
@@ -178,6 +285,8 @@ def validate_capture(ev: RawEventIn) -> RawEventIn:
         _reject("Invalid browser label source")
     if ev.kind == "page_activity":
         return _activity(ev)
+    if ev.kind in _OBSERVATIONS:
+        return _observation(ev)
     if "action" in ctx:
         _reject("Only browser activity events can carry actions")
     return ev
@@ -270,5 +379,22 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
             or any(previous[key] != current[key] for key in ("profile_ref", "tab_ref", "document_ref")
                    if key in previous and key in current)):
         _reject("Browser capture identity conflict", 409)
-    # Only a page snapshot evolves. Pins, excerpts and actions are individual observations.
+    if event["kind"] in ("feed_view", "reading_progress"):
+        if (old["t_start"] != event["t_start"]
+                or any(previous.get(k) != current.get(k) for k in ("item_ref", "item_url"))):
+            _reject("Observation identity conflict", 409)
+        if current["capture_seq"] > previous["capture_seq"] and (
+            event["t_end"] < old["t_end"] or current["dwell_ms"] < previous["dwell_ms"]
+            or current.get("focus_count", 0) < previous.get("focus_count", 0)
+        ):
+            _reject("Regressing browser observation", 409)
+        return current["capture_seq"] <= previous["capture_seq"]
+    if event["kind"] in ("feed_reaction", "link_follow") and any(
+        previous.get(k) != current.get(k) for k in (
+            "item_ref", "item_url", "view_seq", "reaction", "from_visit", "from_page", "from_item",
+            "navigation_source", "target_match", "clicked_at_ms",
+        )
+    ):
+        _reject("Immutable browser observation conflict", 409)
+    # Pins, excerpts, navigations and interactions are immutable observations.
     return event["kind"] != "page_read" or current["capture_seq"] <= previous["capture_seq"]

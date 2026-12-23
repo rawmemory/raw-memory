@@ -11,9 +11,12 @@
  */
 
 import { fillFieldsInDocument } from './blind_fill';
+import { ReadingProgress, readingLength } from './reading';
+import { FeedObserver, isFeedSelection } from './feed';
+import { feedAllowed, feedSite } from './feed_recipe';
 import { EffectiveDwellTracker } from './dwell';
-import { buildActivity, captureContext, controlKind, newVisitId, scrollProgress } from './page_evidence';
-import { extractPageArticle, extractPageArticleAsync, isExcludedContentNode, isExcludedInteractionNode, isExcludedSelection } from './extractor';
+import { buildActivity, captureContext, controlKind, newVisitId, pageRef, scrollProgress } from './page_evidence';
+import { estimateArticle, extractPageArticle, extractPageArticleAsync, isExcludedContentNode, isExcludedInteractionNode, isExcludedSelection } from './extractor';
 import {
   canonicalizeUrl,
   containsInlineSecret,
@@ -22,6 +25,7 @@ import {
   redactInlineSecrets,
   stableShortHash,
 } from './sanitizer';
+import { parseSettings } from './types';
 import type {
   BrowserRawEvent,
   ClipPrivacySetting,
@@ -30,7 +34,7 @@ import type {
   Excerpt,
   ExtensionSettings,
   ExtractorKind,
-  PageLiveStatus, PageAction, ContentSource,
+  PageLiveStatus, PageAction, ContentSource, ReadingBoundary,
   RelatedItem,
 } from './types';
 
@@ -245,6 +249,154 @@ export class SpaSettlementWatcher {
   }
 }
 
+let progress = new ReadingProgress();
+let observer: FeedObserver | undefined;
+let observationTimer: number | undefined;
+let coverageTimer: number | undefined;
+let tickTimer: number | undefined;
+let lastTick = 0;
+let estimateTimer: number | undefined;
+let estimateIdle: number | undefined;
+let estimateAttempted = false;
+let lastScrollable = false;
+const observations: BrowserRawEvent[] = [];
+
+function permitted(s: ExtensionSettings | null = settings, url = currentUrl) {
+  if (!s?.enabled || incognito || isDomainBlocked(url, s.blockedDomains)) return false;
+  const site = feedSite(url);
+  return !site || (s.trackFeed !== false && feedAllowed(url, site));
+}
+
+function deliver() {
+  window.clearTimeout(observationTimer);
+  observationTimer = undefined;
+  while (observations.length) {
+    const events = observations.splice(0, 20);
+    void chrome.runtime.sendMessage({ type: 'OBSERVATIONS', events }).catch(() => {});
+  }
+}
+
+function collect(event: BrowserRawEvent) {
+  observations.push(event);
+  if (observations.length >= 16) deliver();
+  else if (event.kind === 'feed_reaction') deliver();
+  else if (observationTimer === undefined) observationTimer = window.setTimeout(deliver, 3500);
+}
+
+function measureViewport() {
+  coverageTimer = undefined;
+  if (!canObserve() || !settings?.trackReading || observer) return;
+  const root = document.scrollingElement || document.documentElement;
+  progress.sample(Date.now(), innerHeight, root.scrollHeight, scrollY);
+}
+
+function recordProgress(reason: ReadingBoundary, at: number) {
+  if (!permitted() || settings?.trackReading === false) return;
+  if (reason === 'checkpoint' && !progress.checkpointDue(tracker.getDwellMs(at))) return;
+  const ev = progress.observe({ tracker, url: currentUrl, visit: sessionKey, nextSeq: () => ++captureSeq,
+    at, reason, scrollable: lastScrollable && !observer });
+  if (ev) collect(ev);
+}
+
+function pause(reason: ReadingBoundary, at = Date.now(), discard = false) {
+  window.clearTimeout(tickTimer);
+  window.clearTimeout(estimateTimer);
+  if (estimateIdle !== undefined) window.cancelIdleCallback(estimateIdle);
+  estimateIdle = undefined;
+  window.clearTimeout(coverageTimer);
+  settlementWatcher?.disconnect();
+  if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+  if (tracker.isAllActive() && !discard) {
+    if (at - lastTick > 15_000) { at = lastTick; reason = 'suspended'; }
+    recordProgress(reason, at);
+  }
+  tracker.update({ windowFocused: false }, at);
+  observer?.close(at);
+  observer = undefined;
+  if (discard) observations.length = 0;
+  deliver();
+}
+
+function resume() {
+  if (!canObserve()) return;
+  lastTick = Date.now();
+  progress.resume(lastTick);
+  const site = feedSite(currentUrl);
+  if (site && typeof IntersectionObserver !== 'undefined' && document.body) {
+    observer = new FeedObserver(site, {
+      url: currentUrl, visit: sessionKey, seq: () => ++captureSeq,
+      dwell: () => tracker.getDwellMs(), active: canObserve, emit: collect,
+    });
+  }
+  if (!site && !estimateAttempted && settings?.trackReading && !captured) {
+    const sample = () => {
+      estimateIdle = undefined;
+      if (!canObserve() || captured || estimateAttempted) return;
+      estimateAttempted = true;
+      progress.estimate = estimateArticle(document);
+    };
+    estimateTimer = window.setTimeout(() => {
+      if (window.requestIdleCallback) estimateIdle = window.requestIdleCallback(sample, { timeout: 1200 });
+      else sample();
+    }, 1200);
+  }
+  updateScrollDepth();
+  tickTimer = window.setTimeout(tick, 3000);
+}
+
+let failedExtractions = 0;
+function tick() {
+  if (!isSameDocumentAnchorOnlyChange(currentUrl, location.href)) {
+    handleRouteChange(location.href, false);
+    return;
+  }
+  if (!canObserve()) return;
+  const now = Date.now();
+  if (now - lastTick > 15_000 || now < lastTick) {
+    // The renderer or machine slept. Do not bill that gap to this page.
+    pause('suspended', lastTick);
+    void synchronizeSignals();
+    return;
+  }
+  lastTick = now;
+  if (tracker.getDwellMs(now) - lastForeground >= 30_000) activity('foreground');
+  recordProgress('checkpoint', now);
+  observer?.checkpoint(now);
+  if (!feedSite(currentUrl) && settings && tracker.getDwellMs(now) >= settings.minDwellMs) {
+    if (!captured && failedExtractions < 3 && inFlightSession !== sessionKey) {
+      // Install only after the reading gate, during the bounded extraction window.
+      if (!failedExtractions) installHydrationObserver();
+      failedExtractions++;
+      void emitPageEvent({ force: false });
+      if (failedExtractions >= 3) settlementWatcher?.disconnect();
+    } else if (captured && capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
+      void emitPageEvent({ force: false, allowUpgrade: true });
+    }
+  }
+  tickTimer = window.setTimeout(tick, 3000);
+}
+
+function observeLinkOrReaction(event: MouseEvent) {
+  if (!event.isTrusted || !canObserve() || (event.button !== 0 && event.button !== 1)) return;
+  const target = event.composedPath()[0];
+  if (!(target instanceof Element)) return;
+  const anchor = target.closest('a[href]');
+  if (!observer && !anchor) return;
+  // Decorative SVGs can be aria-hidden inside an otherwise visible control.
+  const control = target.closest('a[href],button,[role=button],[role=link]') ?? target;
+  if (target.closest('form,[contenteditable],[role=textbox]') || isExcludedInteractionNode(control)) return;
+  const item = event.button === 0 || anchor ? observer?.intent(control, true) : undefined;
+  if (observer && !item) return;
+  if (!(anchor instanceof HTMLAnchorElement) || anchor.hasAttribute('download') || settings?.trackLinks === false) return;
+  if (isDomainBlocked(anchor.href, settings?.blockedDomains)) return;
+  const expanded = item && /^https?:[/][/]/.test(anchor.title) &&
+    !isDomainBlocked(anchor.title, settings?.blockedDomains) ? pageRef(anchor.title) : undefined;
+  void chrome.runtime.sendMessage({
+    type: 'NOTE_LINK', visit: sessionKey, page: pageRef(currentUrl), target: pageRef(anchor.href),
+    item: item?.ref, viewSeq: item?.seq, expanded,
+  }).catch(() => {});
+}
+
 function canObserve(): boolean {
   return Boolean(settings?.enabled && !incognito && tracker.isAllActive()
     && document.visibilityState === 'visible'
@@ -277,9 +429,15 @@ function activity(action: PageAction): void {
 }
 
 function updateScrollDepth(event?: Event): void {
-  if (!canObserve()) return;
+  if (!canObserve() || (observer && !settings?.recordActivity)) return;
   const position = scrollPosition();
+  lastScrollable = position !== null;
   if (position === null) return;
+  if (!observer && settings?.trackReading !== false) {
+    progress.moved(Date.now());
+    window.clearTimeout(coverageTimer);
+    coverageTimer = window.setTimeout(measureViewport, 650);
+  }
   tracker.recordScrollDepth(position);
   const quarter = Math.floor(position * 4);
   if (event?.isTrusted && quarter > highestQuarter) activity('scroll');
@@ -579,7 +737,7 @@ export async function clipActiveSelection(
   if (!settings.enabled) {
     return { ok: false, reason: 'disabled', error: '采集已暂停' };
   }
-  if (isDomainBlocked(targetUrl, settings.blockedDomains)) {
+  if (!permitted(settings, targetUrl)) {
     return { ok: false, reason: 'blocked_domain', error: '当前域名受隐私防火墙保护' };
   }
 
@@ -587,6 +745,11 @@ export async function clipActiveSelection(
     return { ok: false, reason: 'url_mismatch', error: '页面已变化，请重新选择' };
   }
   const domSel = window.getSelection();
+  const site = feedSite(targetUrl);
+  if (site && (!isFeedSelection(domSel, site) ||
+      (selectionOverride && domSel?.toString().trim() !== selectionOverride.trim()))) {
+    return { ok: false, reason: 'private_selection', error: '此站点仅采集单条信息流正文内的选区' };
+  }
   if (isExcludedContentNode(document.activeElement) || (domSel?.rangeCount && isExcludedSelection(domSel))) {
     return { ok: false, reason: 'private_selection', error: '不采集表单及隐藏内容' };
   }
@@ -614,7 +777,7 @@ export async function clipActiveSelection(
     note,
     dwellMs: tracker.getDwellMs(),
     scrollDepth: tracker.getScrollDepth(),
-    privacyTier: settings.clipPrivacyTier || 'auto',
+    privacyTier: feedSite(targetUrl) ? 'local_only' : settings.clipPrivacyTier || 'auto',
     reclipEpoch,
   });
 
@@ -650,6 +813,8 @@ export async function clipActiveSelection(
 function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
   if (!canObserve() || isExcludedSelection(window.getSelection()) ||
       isExcludedContentNode(document.activeElement)) return;
+  const site = feedSite(currentUrl);
+  if (site && !isFeedSelection(window.getSelection(), site)) return;
   const cleaned = redactInlineSecrets(rawText.replace(/\s+/g, ' ').trim());
   if (cleaned.length < 18 || cleaned.length > 2000 || containsInlineSecret(rawText)) return;
   if (kind === 'selection') selectionCount += 1;
@@ -665,7 +830,7 @@ function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
     excerpt, dwellMs: tracker.getDwellMs(), scrollDepth: tracker.getScrollDepth(),
     attention: tracker.computeAttention(Date.now(), true),
   });
-  if (settings?.clipPrivacyTier === 'local_only') event.privacy = { tier: 'local_only' };
+  if (settings?.clipPrivacyTier === 'local_only' || feedSite(currentUrl)) event.privacy = { tier: 'local_only' };
   void chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => {});
   if (!captured && tracker.getDwellMs() >= 3000) void emitPageEvent({ force: true });
 }
@@ -685,6 +850,9 @@ async function emitPageEvent(opts: {
   reason?: string;
 }> {
   const { force = false, pinned = false, note, allowUpgrade = false, syncOnly = false } = opts;
+  // Timeline views use individual, local-only items. Never archive the whole
+  // scroll buffer (including preloaded posts or private panes) as an article.
+  if (feedSite(currentUrl)) return { ok: false, reason: 'scoped_feed' };
   if (incognito || !settings || !settings.enabled) {
     lastSkipReason = incognito ? 'incognito' : 'disabled';
     return { ok: false, reason: lastSkipReason };
@@ -822,6 +990,7 @@ async function emitPageEvent(opts: {
         format: article.format,
         extractor: article.extractor,
         word_count: article.wordCount,
+        ...readingLength(article.markdown),
         ...(article.markdownSourceUrl ? { markdown_source_url: article.markdownSourceUrl } : {}),
         interactions: {
           selection_count: selectionCount,
@@ -1029,7 +1198,7 @@ function mountSidebar(items: RelatedItem[], hubUrl: string): void {
 
 async function refreshSidebarForCurrentUrl(): Promise<void> {
   relatedItems = [];
-  if (incognito || !settings || !settings.enabled || !settings.sidebarEnabled || isDomainBlocked(currentUrl, settings.blockedDomains)) {
+  if (!settings?.sidebarEnabled || !permitted() || feedSite(currentUrl)) {
     removeSidebar();
     return;
   }
@@ -1073,10 +1242,15 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
   ) {
     void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
   }
+  pause('route', Date.now(), reset && !permitted());
   currentUrl = nextUrl;
   sessionKey = newVisitId();
   captureSeq = highestQuarter = lastForeground = operationCount = 0;
   pageSeq = deliveredThrough = 0;
+  progress = new ReadingProgress();
+  estimateAttempted = false;
+  failedExtractions = 0;
+  lastScrollable = false;
   lastSource = undefined;
   wasTruncated = pageSpooled = false;
   captured = false;
@@ -1100,7 +1274,11 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
     userActive: lastUserActive,
   });
   removeSidebar();
-  installHydrationObserver();
+  if (!permitted()) tracker.update({ windowFocused: false });
+  else {
+    void chrome.runtime.sendMessage({ type: 'BEGIN_VISIT', visit: sessionKey, page: pageRef(currentUrl) }).catch(() => {});
+    resume();
+  }
   void refreshSidebarForCurrentUrl();
   reportActiveTabPresence();
 }
@@ -1162,13 +1340,15 @@ function installHydrationObserver(): void {
     isComplete: () =>
       Boolean(
         (captured && capturedCharCount >= SPA_SETTLEMENT_CHAR_TARGET) ||
-        upgradeAttempts >= MAX_UPGRADE_ATTEMPTS,
+        (!captured && failedExtractions >= 3) || upgradeAttempts >= MAX_UPGRADE_ATTEMPTS,
       ),
     onUrlChanged: (nextUrl) => handleRouteChange(nextUrl, false),
     onSettle: () => {
-      if (!captured) {
+      if (!canObserve()) return;
+      if (!captured && failedExtractions < 3 && inFlightSession !== sessionKey) {
+        failedExtractions++;
         void emitPageEvent({ force: false });
-      } else if (capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
+      } else if (captured && capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
         void emitPageEvent({ force: false, allowUpgrade: true });
       }
     },
@@ -1187,7 +1367,9 @@ async function fetchConfigWithRetry(): Promise<{
     if (ms > 0) {
       await new Promise((resolve) => window.setTimeout(resolve, ms));
     }
-    const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+    const cfg = await chrome.runtime.sendMessage({
+      type: 'GET_CONFIG', visit: sessionKey, page: pageRef(currentUrl),
+    }).catch(() => null);
     if (cfg?.settings) {
       return cfg;
     }
@@ -1206,7 +1388,7 @@ async function init(): Promise<void> {
   lastUserActive = Boolean(cfg.userActive);
   // Keep route and signal listeners installed on paused/blocked SPA routes,
   // but never start an extraction or a timer for them.
-  const allowed = settings.enabled && !isDomainBlocked(currentUrl, settings.blockedDomains);
+  const allowed = permitted();
   tracker = new EffectiveDwellTracker({
     pageVisible: document.visibilityState === 'visible',
     windowFocused: lastWindowFocused,
@@ -1215,16 +1397,18 @@ async function init(): Promise<void> {
 
   if (!allowed) tracker.update({ pageVisible: false });
   installSpaHooks();
-  installHydrationObserver();
+  // Some SPAs replace their bootstrap URL before the worker returns settings.
+  if (!isSameDocumentAnchorOnlyChange(currentUrl, location.href)) handleRouteChange(location.href, false);
+  else resume();
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') {
       activity('foreground');
-      if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+      pause('hidden');
     }
-    tracker.update({ pageVisible: document.visibilityState === 'visible' });
-    if (document.visibilityState === 'visible') void synchronizeSignals();
+    if (document.visibilityState !== 'visible') tracker.update({ pageVisible: false });
     if (document.visibilityState === 'visible') {
+      void synchronizeSignals();
       reportActiveTabPresence();
     } else if (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET) {
       void emitPageEvent({ force: false, allowUpgrade: captured });
@@ -1232,7 +1416,8 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener('scroll', updateScrollDepth, { passive: true });
-  updateScrollDepth();
+  document.addEventListener('click', observeLinkOrReaction, true);
+  document.addEventListener('auxclick', observeLinkOrReaction, true);
 
   document.addEventListener('selectionchange', (event) => {
     if (selectionTimer !== null) window.clearTimeout(selectionTimer);
@@ -1280,6 +1465,7 @@ async function init(): Promise<void> {
 
   window.addEventListener('pagehide', () => {
     activity('foreground');
+    pause('pagehide');
     tracker.update({ pageVisible: false });
     if (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET) {
       void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
@@ -1287,26 +1473,6 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener('pageshow', () => { void synchronizeSignals(); });
-
-  // Periodic dwell threshold + bounded SPA hydration upgrade check (every 3s)
-  window.setInterval(() => {
-    if (
-      window.location.href !== currentUrl &&
-      !isSameDocumentAnchorOnlyChange(currentUrl, window.location.href)
-    ) {
-      // Main-world SPA already switched URL/DOM; never attribute new DOM to old URL
-      handleRouteChange(window.location.href, false);
-      return;
-    }
-    if (canObserve() && tracker.getDwellMs() - lastForeground >= 30_000) activity('foreground');
-    if (settings && canObserve() && tracker.getDwellMs() >= settings.minDwellMs) {
-      if (!captured) {
-        void emitPageEvent({ force: false });
-      } else if (capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
-        void emitPageEvent({ force: false, allowUpgrade: true });
-      }
-    }
-  }, 3000);
 
   void refreshSidebarForCurrentUrl();
   if (document.visibilityState === 'visible') {
@@ -1316,20 +1482,20 @@ async function init(): Promise<void> {
 
 let signalGeneration = 0;
 function applySignals(focused: boolean, active: boolean): void {
-  if (!focused || !active) {
+  const wasActive = tracker.isAllActive();
+  const visible = document.visibilityState === 'visible';
+  if (wasActive && (!focused || !active || !permitted() || !visible)) {
     activity('foreground');
-    if (selectionTimer !== null) window.clearTimeout(selectionTimer);
+    pause(!active ? 'idle' : visible ? 'blur' : 'hidden');
   }
-  const allowed = settings?.enabled && !incognito && !isDomainBlocked(currentUrl, settings.blockedDomains);
-  focused = focused && Boolean(allowed);
   lastWindowFocused = focused;
   lastUserActive = active;
-  tracker.update({ windowFocused: focused, userActive: active, pageVisible: document.visibilityState === 'visible' });
+  tracker.update({ windowFocused: focused && permitted(), userActive: active, pageVisible: visible });
+  if (!wasActive && tracker.isAllActive()) resume();
 }
 async function synchronizeSignals(): Promise<void> {
   const generation = ++signalGeneration;
-  // Time spent waiting for a response is unknown.
-  tracker.update({ windowFocused: false });
+  // A duplicate pageshow or settings refresh must not split an active interval.
   const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
   if (generation !== signalGeneration) return;
   if (!cfg?.settings || cfg.incognito) {
@@ -1343,10 +1509,11 @@ async function synchronizeSignals(): Promise<void> {
 if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes.context_hub_settings_v1 || incognito) return;
-    const next = changes.context_hub_settings_v1.newValue as ExtensionSettings | undefined;
-    if (!next || !settings) return;
-    const allowed = (s: ExtensionSettings) => s.enabled && !isDomainBlocked(currentUrl, s.blockedDomains);
-    const changed = allowed(settings) !== allowed(next) || settings.browserLabel !== next.browserLabel;
+    if (!settings) return;
+    const parsed = parseSettings(changes.context_hub_settings_v1.newValue ?? null);
+    const next = parsed ? { ...parsed, ownerToken: '', vaultExtensionToken: '' } : { ...settings, enabled: false };
+    const changed = permitted(settings) !== permitted(next) || settings.browserLabel !== next.browserLabel
+      || settings.trackReading !== next.trackReading || settings.trackFeed !== next.trackFeed;
     settings = next;
     if (changed) handleRouteChange(location.href, false, true);
     else if (!next.sidebarEnabled) removeSidebar();
@@ -1375,8 +1542,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     }
     if (msg?.type === 'GET_PAGE_STATUS') {
       const selection = window.getSelection();
-      const blocked = !settings?.enabled || incognito || isDomainBlocked(location.href, settings.blockedDomains);
-      const selPreview = blocked || isExcludedSelection(selection) || isExcludedContentNode(document.activeElement)
+      const blocked = !permitted();
+      const site = feedSite(currentUrl);
+      const selPreview = blocked || (site && !isFeedSelection(selection, site))
+        || isExcludedSelection(selection) || isExcludedContentNode(document.activeElement)
         ? '' : redactInlineSecrets((selection?.toString() || '').replace(/\s+/g, ' ').trim());
       const status: PageLiveStatus = {
         url: currentUrl,

@@ -2627,6 +2627,26 @@
     display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0;
   }
   .feed-sub-clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .browser-stream { container: browser-stream / inline-size; }
+  .browser-stream .feed-time { width: 44px; }
+  .browser-stream .feed-title .chip { flex: none; }
+  .browser-stream .feed-sub { overflow: hidden; }
+  .browser-proof, .browser-origin {
+    margin-top: 3px; font-size: 12px; line-height: 1.55;
+    color: var(--fg-2); overflow-wrap: anywhere;
+  }
+  .browser-proof summary { cursor: pointer; list-style: none; }
+  .browser-proof summary::-webkit-details-marker { display: none; }
+  .browser-proof summary span { color: var(--muted); white-space: nowrap; font-size: 11px; }
+  .browser-proof summary span::after { content: " ▸"; }
+  .browser-proof[open] summary span::after { content: " ▾"; }
+  .browser-proof[open] > div { margin-top: 4px; font-size: 11px; color: var(--muted); }
+  .browser-origin a { color: var(--accent); text-underline-offset: 2px; }
+  @container browser-stream (max-width: 760px) {
+    .browser-stream .feed-row { flex-wrap: wrap; gap: 8px; }
+    .browser-stream .feed-main { flex: 1 1 60%; }
+    .browser-stream .feed-acts { flex: 1 1 100%; justify-content: flex-end; flex-wrap: wrap; }
+  }
   .feed-dur-bar {
     width: 72px; height: 5px; border-radius: 999px; background: var(--pill); overflow: hidden; flex: none;
   }

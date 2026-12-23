@@ -58,7 +58,12 @@ from context_collectors.registry import get_channel_spec_by_source, list_channel
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
-from context_hub.browser_evidence import browser_evidence
+from context_hub.browser_evidence import (
+    browser_evidence,
+    display_dwell,
+    owner_browser_target,
+    owner_visit_details,
+)
 from context_hub.browser_ingest import prepare_events
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
@@ -6312,9 +6317,11 @@ def build_channels_and_vault_router(
         capped = max(1, min(limit, 100))
         rows = store.list_raw(sources=["browser"], limit=capped, agent=False)
         derived_map: dict[str, dict[str, int]] = {}
+        visits: dict[str, dict[str, Any]] = {}
         if rows:
             with store._tx(False) as conn:
                 derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+                visits = owner_visit_details(conn, rows)
         items = []
         for r in rows:
             content = r.get("content") or {}
@@ -6322,17 +6329,24 @@ def build_channels_and_vault_router(
             prov = r.get("provenance") or {}
             rid = str(r["id"])
             dc = derived_map.get(rid)
+            evidence = browser_evidence(r)
+            details = visits.get(prov.get("source_id"), {})
+            target = content.get("url_norm") or content.get("url") or ""
+            title = r.get("title") or content.get("title") or ""
+            title, target = owner_browser_target(r["kind"], content, ctx, details, title, target)
             items.append(
                 {
                     "id": rid,
                     "kind": r["kind"],
-                    "title": r.get("title") or content.get("title") or "",
-                    "url": content.get("url_norm") or content.get("url") or "",
+                    "title": title,
+                    "url": target,
+                    "bookmark_folder": ctx.get("folder") if r["kind"] == "bookmark" else None,
                     "domain": ctx.get("domain") or "",
                     "browser": ctx.get("browser") or ("mv3" if prov.get("connector") == "browser-mv3" else ""),
-                    "browser_evidence": browser_evidence(r),
+                    "browser_evidence": evidence,
+                    "local_visit": details,
                     "connector": prov.get("connector") or "",
-                    "dwell_ms": int(ctx.get("dwell_ms") or 0),
+                    "dwell_ms": display_dwell(evidence, details),
                     "curation_tier": ctx.get("curation_tier") or "raw",
                     "privacy_tier": (r.get("privacy") or {}).get("tier") or "shareable",
                     "project": r.get("project"),
@@ -11330,12 +11344,28 @@ def build_channels_and_vault_router(
                        LIMIT 1""",
                     (clean_focus_eid, source),
                 ).fetchone()
-                if focus_row is not None:
+                if focus_row is not None and (
+                    privacy == "all"
+                    or (privacy == "shareable" and focus_row["privacy_tier"] != "local_only")
+                    or (privacy == "local_only" and focus_row["privacy_tier"] == "local_only")
+                ):
                     if len(rows) >= capped:
                         rows = [focus_row, *rows[: max(0, capped - 1)]]
                     else:
                         rows = [focus_row, *rows]
             derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+            visits = {}
+            if source == "browser" and privacy == "all":
+                pages = []
+                for row in rows:
+                    if row["kind"] in ("page_read", "link_follow", "feed_reaction", "bookmark_change"):
+                        try:
+                            page = json.loads(row["event_json"] or "{}")
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(page, dict):
+                            pages.append(page)
+                visits = owner_visit_details(conn, pages)
         finally:
             conn.close()
 
@@ -11401,7 +11431,14 @@ def build_channels_and_vault_router(
             if str(r["source"]) == "browser":
                 evidence = browser_evidence(ev)
                 item_out["browser_evidence"] = evidence
-                item_out["dwell_ms"] = evidence["foreground_ms"] or evidence["history_duration_ms"] or 0
+                details = visits.get(ev_prov.get("source_id"), {})
+                item_out["local_visit"] = details
+                item_out["title"], item_out["url"] = owner_browser_target(
+                    r["kind"], content, ctx, details, item_out["title"], item_out["url"],
+                )
+                if r["kind"] == "bookmark":
+                    item_out["bookmark_folder"] = ctx.get("folder")
+                item_out["dwell_ms"] = display_dwell(evidence, details)
                 item_out["duration_seconds"] = item_out["dwell_ms"] / 1000
             if str(r["source"]) == "clipboard":
                 raw_boards = ctx.get("shelf_boards") if isinstance(ctx.get("shelf_boards"), list) else []
