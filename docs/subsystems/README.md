@@ -304,3 +304,27 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   `rotation_available` conflicts (`action="rotate"` vs `action="create_new"`). All proposal APIs and
   Vault Workbench UI banners expose masked previews only (e.g. `sk-p...9x2a`).
 - Verify with `uv run pytest tests/test_rec262_apikey_vault.py tests/test_vault*.py tests/test_new_channels_and_vault.py tests/test_phase2_collectors.py tests/test_collector_delivery_integrity.py tests/test_engineering_guards.py` and `cd extensions/browser && npm test && npm run build`.
+
+### Markdown-First Memory Engine (`plan-d-shallow` · REC-304 / REC-305)
+
+- `context_hub/md_memory.py` (`MarkdownMemoryStore`, `migrate_sqlite_to_markdown_memory`) and
+  CLI commands `raw-memory migrate-markdown-first` / `raw-memory memory-lint` implement a
+  zero-SQLite pure-Markdown memory engine using the `plan-d-shallow` directory layout:
+  `memory/MEMORY.md` (hot TOC hard-capped `<= 50` lines, zero raw `ev_...` IDs),
+  `memory/user/`, `memory/projects/<slug>/README.md` (1-hop canonical project hub),
+  `memory/decisions/`, `memory/archive/` (physically isolated superseded/retracted/archived cards),
+  `.raw-memory-manifest.json` (externalized `evidence_ids`, SHA-256, privacy metadata, fail-closed
+  `.corrupt-*` backup on malformed JSON), and `.md_memory.lock` (advisory `fcntl` writer lock).
+- Fail-closed privacy & security: `local_only` writes and unredacted secrets (`detect_outbound_sensitive`)
+  are rejected; path traversal (`..`, absolute paths) and symlinks anywhere under `memory/` are blocked;
+  `withdraw_evidence(raw_ids)` moves affected active cards to `archive/` (`status=retracted`), strips
+  withdrawn raw IDs from the manifest, and removes them from `MEMORY.md`.
+- External-edit friendly: plain Markdown files written directly by external editors or agents
+  (with or without frontmatter) are discovered intact by `list_cards`/`search`/`reindex_toc` without
+  overwriting content; programmatic updates support `expected_sha256` optimistic concurrency (`409`
+  `MarkdownConflictError`).
+- `migrate_sqlite_to_markdown_memory` reads `hub.sqlite3` read-only, excludes all `local_only`,
+  deleted, expired, and evidence-withdrawn items, deduplicates cross-project identical decisions,
+  builds in a private staging directory, enforces strict `lint(l0_db_path=...)`, and backs up any
+  existing non-empty `memory/` directory before `--force` replacement.
+- Verify with `uv run pytest tests/test_md_memory_core.py tests/test_engineering_guards.py`.
