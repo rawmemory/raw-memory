@@ -1105,6 +1105,60 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit the full linter report as JSON",
     )
 
+    migrate_md = sub.add_parser(
+        "migrate-markdown-first",
+        help="Losslessly migrate active shareable SQLite L3 memories/decisions/profiles into plan-d-shallow memory/",
+    )
+    migrate_md.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    migrate_md.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Optional target memory directory (default: <data-dir>/memory)",
+    )
+    migrate_md.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview migration counts without writing any files",
+    )
+    migrate_md.add_argument(
+        "--force",
+        action="store_true",
+        help="Back up existing memory/ directory before rebuilding",
+    )
+    migrate_md.add_argument(
+        "--aggregate-only",
+        action="store_true",
+        help="Emit numeric counts and lint status without paths or titles",
+    )
+
+    md_lint = sub.add_parser(
+        "memory-lint",
+        help="Validate plan-d-shallow pure Markdown memory/ directory structure, links, secrets, and L0 provenance",
+    )
+    md_lint.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    md_lint.add_argument(
+        "--memory-dir",
+        type=Path,
+        default=None,
+        help="Optional memory directory to validate (default: <data-dir>/memory)",
+    )
+    md_lint.add_argument(
+        "--no-l0",
+        action="store_true",
+        help="Skip read-only L0 DB evidence verification",
+    )
+
     exp_mob = sub.add_parser(
         "export-mobile",
         help="Export strictly redacted read-only mobile snapshot (MEMORY.md, memory_v2.json, timeline, mobile_fts.sqlite)",
@@ -1851,6 +1905,58 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(_format_wiki_lint_summary(result, wiki_dir))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "migrate-markdown-first":
+        from .md_memory import migrate_sqlite_to_markdown_memory
+
+        data_dir = Path(args.data_dir).expanduser()
+        try:
+            ro_store = HubStore(data_dir, read_only=True)
+            try:
+                res = migrate_sqlite_to_markdown_memory(
+                    ro_store,
+                    output_dir=args.output_dir,
+                    dry_run=bool(args.dry_run),
+                    force=bool(args.force),
+                )
+            finally:
+                ro_store.close()
+        except (FileExistsError, FileNotFoundError, ValueError, RuntimeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
+        if args.aggregate_only:
+            out_obj = {
+                "ok": bool(res.get("ok")),
+                "dry_run": bool(res.get("dry_run")),
+                "counts": res.get("counts") or {},
+            }
+            if "lint" in res:
+                out_obj["lint"] = {
+                    k: v
+                    for k, v in (res["lint"] or {}).items()
+                    if k in {"ok", "memory_md_lines", "active_cards", "archived_cards"}
+                }
+            print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.command == "memory-lint":
+        from .md_memory import MarkdownMemoryStore
+
+        mem_dir = (
+            Path(args.memory_dir).expanduser()
+            if args.memory_dir
+            else Path(args.data_dir).expanduser() / "memory"
+        )
+        db_path = None if args.no_l0 else Path(args.data_dir).expanduser() / "hub.sqlite3"
+        try:
+            result = MarkdownMemoryStore(mem_dir).lint(l0_db_path=db_path)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "errors": [str(exc)], "warnings": []}, ensure_ascii=False, indent=2))
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
 
     if args.command == "dream":
