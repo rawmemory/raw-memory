@@ -1219,6 +1219,44 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip L0 DB verification during pre-cleanup memory-lint",
     )
 
+    slim_idx = sub.add_parser(
+        "slim-index",
+        help="Compact disposable L1 hub.sqlite3 index (blob tiering, drop raw entity_edges, FTS5 optimize, VACUUM)",
+    )
+    slim_idx.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    slim_idx.add_argument(
+        "--yes",
+        action="store_true",
+        help="Apply compaction and VACUUM in place (default: read-only dry-run preview)",
+    )
+    slim_idx.add_argument(
+        "--keep-graph",
+        action="store_true",
+        help="Preserve item_kind='raw' rows in entity_edges instead of dropping them",
+    )
+    slim_idx.add_argument(
+        "--blob-threshold",
+        type=int,
+        default=1024,
+        help="Tier inline raw_events bodies longer than this many characters into blobs/ (default: 1024)",
+    )
+    slim_idx.add_argument(
+        "--preview-chars",
+        type=int,
+        default=512,
+        help="Retain this many inline preview characters for blob-backed raw_events (default: 512)",
+    )
+    slim_idx.add_argument(
+        "--no-vacuum",
+        action="store_true",
+        help="Skip SQLite VACUUM after compaction",
+    )
+
     exp_mob = sub.add_parser(
         "export-mobile",
         help="Export strictly redacted read-only mobile snapshot (MEMORY.md, memory_v2.json, timeline, mobile_fts.sqlite)",
@@ -2127,6 +2165,32 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             return 1
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
+
+    if args.command == "slim-index":
+        import sqlite3
+
+        is_dry = not bool(args.yes)
+        data_dir = Path(args.data_dir).expanduser()
+        try:
+            slim_store = HubStore(data_dir, read_only=is_dry)
+        except (FileNotFoundError, ValueError, OSError, sqlite3.Error, HubStoreError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
+        try:
+            res = slim_store.compact_l1_index(
+                dry_run=is_dry,
+                slim_graph=not bool(args.keep_graph),
+                blob_threshold=int(args.blob_threshold),
+                preview_chars=int(args.preview_chars),
+                vacuum=not bool(args.no_vacuum),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        except (HubStoreError, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 1
+        finally:
+            slim_store.close()
 
     if args.command == "dream":
         from .dream_backfill import triage_chat_conversations

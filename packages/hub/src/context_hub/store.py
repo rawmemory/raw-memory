@@ -1119,7 +1119,7 @@ class HubStore:
             if write:
                 raise HubStoreError("HubStore is open in read-only mode", status=403)
             conn = sqlite3.connect(
-                f"file:{self.db_path}?mode=ro",
+                f"{self.db_path.resolve().as_uri()}?mode=ro",
                 uri=True,
                 timeout=30,
                 isolation_level=None,
@@ -1264,7 +1264,13 @@ class HubStore:
     # L0 + L1 Ingest, Deterministic Linking, and Episode Segmentation
     # ------------------------------------------------------------------
     def _protect_voice_interval(
-        self, conn: sqlite3.Connection, event: dict[str, Any], now: int, *, metadata_only: bool = False
+        self,
+        conn: sqlite3.Connection,
+        event: dict[str, Any],
+        now: int,
+        *,
+        metadata_only: bool = False,
+        record_override: bool = True,
     ) -> int:
         """No transcript required. Keep only identity and times for VAD-suppressed intervals."""
         start, end = event["t_start"], event["t_end"]
@@ -1297,11 +1303,18 @@ class HubStore:
             )
         ]
         for raw_id in private_ids:
-            self._update_raw_privacy_tx(conn, raw_id, "local_only", now, lock=True)
+            self._update_raw_privacy_tx(
+                conn, raw_id, "local_only", now, lock=True, record_override=record_override
+            )
         return len(private_ids)
 
     def _match_voice_delivery(
-        self, conn: sqlite3.Connection, event: dict[str, Any], now: int,
+        self,
+        conn: sqlite3.Connection,
+        event: dict[str, Any],
+        now: int,
+        *,
+        record_override: bool = True,
     ) -> tuple[sqlite3.Row | None, bool]:
         """Match one stable recording over supported transports; never replay a tombstone.
 
@@ -1316,8 +1329,11 @@ class HubStore:
         if pending:
             event["privacy"].update(tier="local_only", locked=True)
         self._protect_voice_interval(
-            conn, event, now,
+            conn,
+            event,
+            now,
             metadata_only=pending and voice_privacy.valid_interval(event["t_start"], event["t_end"]),
+            record_override=record_override,
         )
         row = conn.execute(
             """SELECT * FROM raw_events WHERE source='voice' AND connector IN (?,?,?)
@@ -1427,7 +1443,9 @@ class HubStore:
                     voice_privacy.remember_coverage(conn, event)
                     if not voice_privacy.withdrawn(conn, event["provenance"]["source_id"]):
                         return {"status": "existing", "restricted": 0}
-                changed = self._protect_voice_interval(conn, event, now, metadata_only=True)
+                changed = self._protect_voice_interval(
+                    conn, event, now, metadata_only=True, record_override=write_l0
+                )
             return {"status": "existing", "restricted": changed}
 
         # Normalize URL if present
@@ -1533,7 +1551,9 @@ class HubStore:
                 if event.get("attention") is None or float(event["attention"]) > 0.12:
                     event["attention"] = 0.12
             if event["source"] == "voice" and prov["connector"] in RECORDING_TRANSPORTS:
-                existing, keep = self._match_voice_delivery(conn, event, now)
+                existing, keep = self._match_voice_delivery(
+                    conn, event, now, record_override=write_l0
+                )
                 if keep:
                     return {"status": "existing", "event": self._hydrate_raw(conn, existing)}
                 tier = event["privacy"]["tier"]
@@ -1582,7 +1602,13 @@ class HubStore:
                         or (privacy_is_locked(privacy) and not privacy_is_locked(old_privacy))
                     ):
                         refreshed = self._update_raw_privacy_tx(
-                            conn, existing["id"], "local_only", now, lock=True, tags=pii_tags
+                            conn,
+                            existing["id"],
+                            "local_only",
+                            now,
+                            lock=True,
+                            tags=pii_tags,
+                            record_override=write_l0,
                         )
                         return {"status": "updated", "event": refreshed, "episode_id": existing["episode_id"],
                                 "links_created": 0}
@@ -1696,8 +1722,13 @@ class HubStore:
                         not old_lock or not set(pii_tags).issubset(old_privacy.get("pii_tags") or [])
                     )):
                         refreshed = self._update_raw_privacy_tx(
-                            conn, existing["id"], restricted, now,
-                            lock=bool(old_lock or event["privacy"].get("locked")), tags=pii_tags,
+                            conn,
+                            existing["id"],
+                            restricted,
+                            now,
+                            lock=bool(old_lock or event["privacy"].get("locked")),
+                            tags=pii_tags,
+                            record_override=write_l0,
                         )
                         return {
                             "status": "updated", "event": refreshed, "episode_id": existing["episode_id"],
@@ -1854,6 +1885,10 @@ class HubStore:
                     )
                 if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
+                if write_l0 and (
+                    old_tier != tier or privacy_is_locked(event.get("privacy")) != old_lock
+                ):
+                    withdrawal.plan_privacy_override(self, conn, raw_id, now)
                 if changed_claim:
                     conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
                     withdrawal.correct_evidence(self, conn, raw_id, now, live_episode=episode_id if is_pure_live else None)
@@ -3735,7 +3770,7 @@ class HubStore:
 
     def _update_raw_privacy_tx(
         self, conn: sqlite3.Connection, raw_id: str, new_tier: PrivacyTier, now: int,
-        *, lock: bool | None = None, tags: list[str] | None = None,
+        *, lock: bool | None = None, tags: list[str] | None = None, record_override: bool = True,
     ) -> dict[str, Any]:
         row = conn.execute(
             "SELECT * FROM raw_events WHERE id=? AND deleted=0", (raw_id,)
@@ -3816,6 +3851,8 @@ class HubStore:
                 privacy_tier=new_tier,
             )
         self._propagate_evidence_privacy(conn, raw_id, now)
+        if record_override:
+            withdrawal.plan_privacy_override(self, conn, raw_id, now)
         updated = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
         return self._hydrate_raw(conn, updated)
 
@@ -3920,6 +3957,7 @@ class HubStore:
             payload["context"] = context
             fingerprint = row["content_hash"]
             tier = str(row["privacy_tier"] or "local_only")
+            old_locked = privacy_is_locked(payload.get("privacy"))
             if text_changed:
                 context["transcript_edited_at_ms"] = now
                 context.pop("speaker_assessment", None)
@@ -3966,6 +4004,11 @@ class HubStore:
                     raw_id,
                 ),
             )
+            if (
+                tier != str(row["privacy_tier"] or "")
+                or privacy_is_locked(payload.get("privacy")) != old_locked
+            ):
+                withdrawal.plan_privacy_override(self, conn, raw_id, now)
 
             if text_changed:
                 header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
@@ -12208,12 +12251,14 @@ class HubStore:
         }
 
     def rebuild_from_l0(self) -> dict[str, Any]:
-        """Replay missing evidence and rebuild derived indexes in one validated transaction."""
-        replayed = restored = 0
+        """Replay missing evidence, tombstones, and L0 privacy overrides in one validated transaction."""
+        replayed = restored = replayed_privacy_overrides = 0
+        # Read & validate append-only L0 ledgers upfront (fail-closed on corruption or symlinks).
+        tombstones = self.raw_log.deleted_ids()
+        privacy_overrides = self.raw_log.privacy_overrides()
         # Share the transaction with ingest_event, including a savepoint in a caller's batch.
         # executescript would implicitly commit before the first DELETE.
         with self._memory_change(), self._tx(True) as conn:
-            tombstones = self.raw_log.deleted_ids()
             self._soft_delete_raw_ids_in_tx(conn, list(tombstones), record_tombstones=False)
 
             # SQLite also owns current revisions, corrected transcripts, privacy overrides and
@@ -12221,11 +12266,17 @@ class HubStore:
             # Freeze only the pre-existing IDs so a missing ID can still replay all its versions.
             conn.execute("CREATE TEMP TABLE rebuild_existing(id TEXT PRIMARY KEY) WITHOUT ROWID")
             conn.execute("INSERT INTO rebuild_existing SELECT id FROM raw_events")
+            replayed_observed_at: dict[str, int] = {}
             for ev in self.raw_log.iter_events(tombstones=tombstones):
                 model = RawEventIn.model_validate(ev)
                 if model.t_end is not None and model.t_end < model.t_start:
                     raise HubStoreError("Invalid event interval in raw log")
                 replayed += 1
+                ev_obs = int(model.t_observed or model.t_start or 0)
+                if model.id:
+                    replayed_observed_at[model.id] = max(
+                        replayed_observed_at.get(model.id, 0), ev_obs
+                    )
                 if conn.execute("SELECT 1 FROM rebuild_existing WHERE id=?", (model.id,)).fetchone():
                     digest = model.content.get("body_blob_sha256")
                     if digest and not self.blobs.has_blob(digest):
@@ -12237,6 +12288,55 @@ class HubStore:
                 if result["status"] == "updated" and result["event"]["id"] != model.id:
                     raise HubStoreError("Conflicting evidence IDs for the same source in raw log")
                 restored += result["status"] == "created"
+
+            # Replay durable L0 privacy overrides so wiped-and-rebuilt L1 caches never revert
+            # local_only / redacted / shareable mutations back to their initial ingest tier.
+            for rid, ov in privacy_overrides.items():
+                row = conn.execute(
+                    "SELECT id, privacy_tier, updated_at, event_json FROM raw_events WHERE id=? AND deleted=0",
+                    (rid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                was_existing = (
+                    conn.execute("SELECT 1 FROM rebuild_existing WHERE id=?", (rid,)).fetchone()
+                    is not None
+                )
+                target_tier = str(ov["tier"])
+                ov_ts = int(ov["updated_at"])
+                ov_lock = ov.get("lock")
+                if was_existing and int(row["updated_at"] or 0) > ov_ts:
+                    continue
+                if not was_existing and replayed_observed_at.get(rid, 0) > ov_ts:
+                    # A newer L0 revision observed after this override takes precedence (fail closed).
+                    continue
+                cur_tier = str(row["privacy_tier"] or "local_only")
+                cur_lock: bool | None = None
+                try:
+                    ev_obj = json.loads(row["event_json"] or "{}")
+                    priv_obj = ev_obj.get("privacy") if isinstance(ev_obj, dict) else None
+                    if isinstance(priv_obj, dict) and isinstance(priv_obj.get("locked"), bool):
+                        cur_lock = priv_obj["locked"]
+                except ValueError:
+                    cur_lock = None
+                if cur_tier == target_tier and (ov_lock is None or cur_lock == ov_lock):
+                    continue
+                try:
+                    self._update_raw_privacy_tx(
+                        conn,
+                        rid,
+                        target_tier,  # type: ignore[arg-type]
+                        ov_ts,
+                        lock=ov_lock,
+                        record_override=False,
+                    )
+                    replayed_privacy_overrides += 1
+                except HubStoreError as exc:
+                    # Fail closed if stricter secret detection now blocks a historical shareable override.
+                    if target_tier != "local_only" and exc.status == 403:
+                        continue
+                    raise
+
             conn.execute("DROP TABLE temp.rebuild_existing")
             indexed = self._rebuild_raw_indexes(conn)
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
@@ -12246,7 +12346,523 @@ class HubStore:
         return {
             "replayed_raw_events": replayed,
             "restored_raw_events": restored,
+            "replayed_privacy_overrides": replayed_privacy_overrides,
             "indexed_raw_events": indexed,
+        }
+
+    def compact_l1_index(
+        self,
+        *,
+        dry_run: bool = True,
+        slim_graph: bool = True,
+        blob_threshold: int = 1024,
+        preview_chars: int = 512,
+        vacuum: bool = True,
+        batch_size: int = 500,
+    ) -> dict[str, Any]:
+        """Shrink the disposable L1 SQLite cache without losing L0 content, search recall, or privacy.
+
+        1. Tiers inline `raw_events.body_text` (> `blob_threshold`) into content-addressed `blobs/`,
+           verifies `blobs.has_blob()`, and trims inline preview + matching duplicated `event_json`
+           fields down to `preview_chars` (preserving `revision` and `updated_at`).
+        2. Guarantees full-body chunk indexing in `raw_chunks_fts` for every tiered non-`local_only`
+           event while purging any stale `local_only` or deleted rows from `raw_chunks_fts`.
+        3. Drops bloated `entity_edges` rows for `item_kind='raw'` when `slim_graph=True`.
+        4. Runs FTS5 `'optimize'` on existing FTS5 indexes, checkpoints WAL, runs `VACUUM` (when
+           free disk space allows), and verifies row/privacy invariants + `PRAGMA quick_check(1)`.
+        """
+        import shutil
+
+        if not dry_run and self.read_only:
+            raise HubStoreError("Cannot compact L1 index in read-only mode", 403)
+        if not dry_run and (self._batch.conn is not None or self._read_snapshot.conn is not None):
+            raise HubStoreError(
+                "Cannot compact L1 index inside an active batch_write() or read_snapshot()", 409
+            )
+        if not self.in_memory and self.db_path.is_symlink():
+            raise ValueError(f"Symlinked Hub database is forbidden: {self.db_path}")
+        if self.blobs.root.is_symlink():
+            raise ValueError(f"Symlinked blobs directory is forbidden: {self.blobs.root}")
+
+        threshold = max(256, int(blob_threshold))
+        preview = max(128, min(int(preview_chars), threshold))
+        bsize = max(50, min(int(batch_size), 5000))
+
+        def _db_disk_bytes() -> int:
+            if self.in_memory:
+                return 0
+            total = 0
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{self.db_path}{suffix}")
+                if p.is_file() and not p.is_symlink():
+                    with suppress(OSError):
+                        total += p.stat().st_size
+            return total
+
+        before_bytes = _db_disk_bytes()
+        with self._tx(False) as conn:
+            before_active_raw = int(
+                conn.execute("SELECT COUNT(*) FROM raw_events WHERE deleted = 0").fetchone()[0]
+            )
+            before_local_only_raw = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND privacy_tier = 'local_only'"
+                ).fetchone()[0]
+            )
+            before_deleted_raw = int(
+                conn.execute("SELECT COUNT(*) FROM raw_events WHERE deleted != 0").fetchone()[0]
+            )
+            before_raw_edges = int(
+                conn.execute("SELECT COUNT(*) FROM entity_edges WHERE item_kind = 'raw'").fetchone()[0]
+            )
+            before_non_raw_edges = int(
+                conn.execute("SELECT COUNT(*) FROM entity_edges WHERE item_kind != 'raw'").fetchone()[0]
+            )
+            has_chunks_fts = self._has_raw_chunks_fts(conn)
+            existing_chunked: set[str] = (
+                {
+                    str(r[0])
+                    for r in conn.execute("SELECT DISTINCT raw_id FROM raw_chunks_fts").fetchall()
+                }
+                if has_chunks_fts
+                else set()
+            )
+            fts_tables = [
+                tbl
+                for tbl in (
+                    "raw_fts",
+                    "raw_chunks_fts",
+                    "episodes_fts",
+                    "decisions_fts",
+                    "memories_fts",
+                )
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                ).fetchone()
+                is not None
+            ]
+
+        tiered_events = 0
+        trimmed_events = 0
+        skipped_missing_blob = 0
+        skipped_concurrent_edits = 0
+        chunked_events = 0
+        purged_stale_chunk_events = 0
+        estimated_inline_saved_bytes = 0
+
+        def _trim_content_fields(
+            ev_json_str: str, *, full_body: str, blob_sha: str
+        ) -> tuple[str, bool]:
+            if not ev_json_str:
+                return ev_json_str, False
+            try:
+                ev_obj = json.loads(ev_json_str)
+            except ValueError:
+                return ev_json_str, False
+            if not isinstance(ev_obj, dict):
+                return ev_json_str, False
+            content = ev_obj.get("content")
+            if not isinstance(content, dict):
+                return ev_json_str, False
+            new_content = {**content}
+            changed = False
+            if new_content.get("body_blob_sha256") != blob_sha:
+                new_content["body_blob_sha256"] = blob_sha
+                changed = True
+            if new_content.get("body_char_len") != len(full_body):
+                new_content["body_char_len"] = len(full_body)
+                changed = True
+            for big_key in ("text", "transcript", "summary"):
+                val = new_content.get(big_key)
+                if not isinstance(val, str) or len(val) <= preview:
+                    continue
+                if full_body.startswith(val):
+                    new_content[big_key] = val[:preview]
+                    changed = True
+                else:
+                    val_stripped = val.strip()
+                    if len(val_stripped) > preview and full_body.startswith(val_stripped):
+                        new_content[big_key] = val_stripped[:preview]
+                        changed = True
+            if not changed:
+                return ev_json_str, False
+            new_ev = {**ev_obj, "content": new_content}
+            return (
+                json.dumps(new_ev, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                True,
+            )
+
+        # Stream active candidate rows by keyset rowid pagination (O(batch_size) RAM).
+        last_rowid = 0
+        while True:
+            with self._tx(False) as conn:
+                rows = conn.execute(
+                    """SELECT rowid, id, revision, title, project, privacy_tier, body_text,
+                              body_blob_sha256, body_char_len, event_json
+                       FROM raw_events
+                       WHERE deleted = 0
+                         AND rowid > ?
+                         AND (
+                             body_blob_sha256 IS NOT NULL
+                             OR LENGTH(COALESCE(body_text, '')) > ?
+                         )
+                       ORDER BY rowid ASC
+                       LIMIT ?""",
+                    (last_rowid, threshold, bsize),
+                ).fetchall()
+            if not rows:
+                break
+            last_rowid = int(rows[-1]["rowid"])
+
+            if dry_run:
+                for r in rows:
+                    rid = str(r["id"])
+                    blob_sha = r["body_blob_sha256"]
+                    inline_body = str(r["body_text"] or "")
+                    ev_json_str = str(r["event_json"] or "")
+                    tier = str(r["privacy_tier"] or "local_only")
+                    if blob_sha:
+                        full_body = self.blobs.verify_blob_text(str(blob_sha))
+                        if full_body is None:
+                            skipped_missing_blob += 1
+                            continue
+                        new_body = full_body[:preview] if len(inline_body) > preview else inline_body
+                        new_json, json_changed = _trim_content_fields(
+                            ev_json_str, full_body=full_body, blob_sha=str(blob_sha)
+                        )
+                        if new_body != inline_body or json_changed:
+                            trimmed_events += 1
+                            estimated_inline_saved_bytes += max(
+                                0, len(inline_body.encode("utf-8")) - len(new_body.encode("utf-8"))
+                            ) + max(
+                                0, len(ev_json_str.encode("utf-8")) - len(new_json.encode("utf-8"))
+                            )
+                        if has_chunks_fts and tier != "local_only" and rid not in existing_chunked:
+                            chunked_events += 1
+                            existing_chunked.add(rid)
+                    elif len(inline_body) > threshold:
+                        tiered_events += 1
+                        new_body = inline_body[:preview]
+                        new_json, _ = _trim_content_fields(
+                            ev_json_str, full_body=inline_body, blob_sha="preview-sha"
+                        )
+                        estimated_inline_saved_bytes += max(
+                            0, len(inline_body.encode("utf-8")) - len(new_body.encode("utf-8"))
+                        ) + max(
+                            0, len(ev_json_str.encode("utf-8")) - len(new_json.encode("utf-8"))
+                        )
+                        if has_chunks_fts and tier != "local_only" and rid not in existing_chunked:
+                            chunked_events += 1
+                            existing_chunked.add(rid)
+                continue
+
+            # Real compaction: persist & verify blobs BEFORE opening SQLite write txn for the batch.
+            prepared: list[dict[str, Any]] = []
+            for r in rows:
+                rid = str(r["id"])
+                rev = int(r["revision"] or 0)
+                blob_sha = r["body_blob_sha256"]
+                inline_body = str(r["body_text"] or "")
+                ev_json_str = str(r["event_json"] or "")
+                tier = str(r["privacy_tier"] or "local_only")
+                if blob_sha:
+                    sha_s = str(blob_sha)
+                    full_body = self.blobs.verify_blob_text(sha_s)
+                    if full_body is None:
+                        skipped_missing_blob += 1
+                        continue
+                    new_body = full_body[:preview] if len(inline_body) > preview else inline_body
+                    new_json, json_changed = _trim_content_fields(
+                        ev_json_str, full_body=full_body, blob_sha=sha_s
+                    )
+                    needs_row_update = new_body != inline_body or json_changed or (
+                        int(r["body_char_len"] or 0) != len(full_body)
+                    )
+                    needs_chunks = (
+                        has_chunks_fts and tier != "local_only" and rid not in existing_chunked
+                    )
+                    if needs_row_update or needs_chunks:
+                        prepared.append(
+                            {
+                                "id": rid,
+                                "revision": rev,
+                                "title": str(r["title"] or ""),
+                                "project": r["project"],
+                                "tier": tier,
+                                "full_body": full_body,
+                                "new_body": new_body,
+                                "blob_sha": sha_s,
+                                "char_len": len(full_body),
+                                "new_json": new_json,
+                                "needs_row_update": needs_row_update,
+                                "needs_chunks": needs_chunks,
+                                "was_tiered": False,
+                                "saved_est": max(
+                                    0, len(inline_body.encode("utf-8")) - len(new_body.encode("utf-8"))
+                                )
+                                + max(
+                                    0, len(ev_json_str.encode("utf-8")) - len(new_json.encode("utf-8"))
+                                ),
+                            }
+                        )
+                elif len(inline_body) > threshold:
+                    full_body = inline_body
+                    new_sha, char_len = self.blobs.put_text(full_body)
+                    if self.blobs.verify_blob_text(new_sha) != full_body:
+                        raise RuntimeError(f"Blob integrity verification failed for raw event {rid}")
+                    new_body = full_body[:preview]
+                    new_json, _ = _trim_content_fields(
+                        ev_json_str, full_body=full_body, blob_sha=new_sha
+                    )
+                    prepared.append(
+                        {
+                            "id": rid,
+                            "revision": rev,
+                            "title": str(r["title"] or ""),
+                            "project": r["project"],
+                            "tier": tier,
+                            "full_body": full_body,
+                            "new_body": new_body,
+                            "blob_sha": new_sha,
+                            "char_len": char_len,
+                            "new_json": new_json,
+                            "needs_row_update": True,
+                            "needs_chunks": (
+                                has_chunks_fts
+                                and tier != "local_only"
+                                and rid not in existing_chunked
+                            ),
+                            "was_tiered": True,
+                            "saved_est": max(
+                                0, len(inline_body.encode("utf-8")) - len(new_body.encode("utf-8"))
+                            )
+                            + max(
+                                0, len(ev_json_str.encode("utf-8")) - len(new_json.encode("utf-8"))
+                            ),
+                        }
+                    )
+
+            if not prepared:
+                continue
+
+            with self._tx(True) as conn:
+                for item in prepared:
+                    if item["needs_row_update"]:
+                        cur = conn.execute(
+                            """UPDATE raw_events
+                               SET body_text=?, body_blob_sha256=?, body_char_len=?, event_json=?
+                               WHERE id=? AND deleted=0 AND revision=?""",
+                            (
+                                item["new_body"],
+                                item["blob_sha"],
+                                item["char_len"],
+                                item["new_json"],
+                                item["id"],
+                                item["revision"],
+                            ),
+                        )
+                        if cur.rowcount != 1:
+                            skipped_concurrent_edits += 1
+                            continue
+                        if item["was_tiered"]:
+                            tiered_events += 1
+                        else:
+                            trimmed_events += 1
+                        estimated_inline_saved_bytes += int(item["saved_est"])
+                    elif item["needs_chunks"]:
+                        live = conn.execute(
+                            "SELECT deleted, privacy_tier, revision FROM raw_events WHERE id=?",
+                            (item["id"],),
+                        ).fetchone()
+                        if (
+                            live is None
+                            or int(live["deleted"] or 0) != 0
+                            or str(live["privacy_tier"] or "") != item["tier"]
+                            or int(live["revision"] or 0) != item["revision"]
+                        ):
+                            skipped_concurrent_edits += 1
+                            continue
+                    if item["needs_chunks"]:
+                        already_tracked = conn.execute(
+                            "SELECT 1 FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts' LIMIT 1",
+                            (item["id"],),
+                        ).fetchone()
+                        if already_tracked is None:
+                            chunk_rows = self._build_raw_chunk_fts_rows(
+                                item["id"],
+                                item["full_body"],
+                                title=item["title"],
+                                project=item["project"],
+                                privacy_tier=item["tier"],
+                                has_blob=True,
+                            )
+                            if chunk_rows:
+                                self._insert_raw_fts_rows(conn, item["id"], [], chunk_rows)
+                                chunked_events += 1
+                        existing_chunked.add(item["id"])
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "before_bytes": before_bytes,
+                "estimated_inline_saved_bytes": estimated_inline_saved_bytes,
+                "would_tier_events": tiered_events,
+                "would_trim_events": trimmed_events,
+                "would_chunk_events": chunked_events,
+                "skipped_missing_blob": skipped_missing_blob,
+                "raw_edges_to_delete": before_raw_edges if slim_graph else 0,
+                "non_raw_edges_preserved": before_non_raw_edges,
+                "fts_tables_to_optimize": fts_tables,
+                "vacuum_planned": bool(vacuum and not self.in_memory),
+                "invariants": {
+                    "active_raw_events": before_active_raw,
+                    "local_only_raw_events": before_local_only_raw,
+                    "deleted_raw_events": before_deleted_raw,
+                },
+            }
+
+        # Purge any stale raw_chunks_fts rows for deleted or local_only records by rowid (O(1) each).
+        if has_chunks_fts:
+            with self._tx(True) as conn:
+                stale_rows = conn.execute(
+                    """SELECT f.rowid, f.raw_id
+                       FROM raw_chunks_fts f
+                       LEFT JOIN raw_events r ON r.id = f.raw_id
+                       WHERE r.id IS NULL OR r.deleted != 0 OR r.privacy_tier = 'local_only'"""
+                ).fetchall()
+                if stale_rows:
+                    stale_rowids = [(int(r[0]),) for r in stale_rows]
+                    stale_raw_ids = sorted({str(r[1]) for r in stale_rows})
+                    conn.executemany("DELETE FROM raw_chunks_fts WHERE rowid=?", stale_rowids)
+                    conn.executemany(
+                        "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts'",
+                        [(sid,) for sid in stale_raw_ids],
+                    )
+                    purged_stale_chunk_events = len(stale_raw_ids)
+
+        # Drop raw entity_edges in bounded batches when slim_graph=True.
+        deleted_raw_edges = 0
+        if slim_graph and before_raw_edges > 0:
+            while True:
+                with self._tx(True) as conn:
+                    cur = conn.execute(
+                        """DELETE FROM entity_edges
+                           WHERE rowid IN (
+                               SELECT rowid FROM entity_edges WHERE item_kind = 'raw' LIMIT 50000
+                           )"""
+                    )
+                    n = int(cur.rowcount or 0)
+                if n <= 0:
+                    break
+                deleted_raw_edges += n
+            self._invalidate_entity_df_cache()
+
+        # Optimize FTS5 b-trees without losing any indexed tokens.
+        fts_optimized: list[str] = []
+        if fts_tables:
+            with self._tx(True) as conn:
+                for tbl in fts_tables:
+                    conn.execute(f"INSERT INTO {tbl}({tbl}) VALUES('optimize')")
+                    fts_optimized.append(tbl)
+
+        # Verify privacy & non-destructive invariants before VACUUM.
+        with self._tx(False) as conn:
+            after_active_raw = int(
+                conn.execute("SELECT COUNT(*) FROM raw_events WHERE deleted = 0").fetchone()[0]
+            )
+            after_local_only_raw = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND privacy_tier = 'local_only'"
+                ).fetchone()[0]
+            )
+            after_deleted_raw = int(
+                conn.execute("SELECT COUNT(*) FROM raw_events WHERE deleted != 0").fetchone()[0]
+            )
+            local_only_chunk_leaks = (
+                int(
+                    conn.execute(
+                        """SELECT COUNT(*)
+                           FROM raw_chunks_fts f
+                           JOIN raw_events r ON r.id = f.raw_id
+                           WHERE r.deleted != 0 OR r.privacy_tier = 'local_only'"""
+                    ).fetchone()[0]
+                )
+                if has_chunks_fts
+                else 0
+            )
+            if (
+                local_only_chunk_leaks != 0
+                or (after_active_raw + after_deleted_raw) < (before_active_raw + before_deleted_raw)
+            ):
+                raise sqlite3.IntegrityError(
+                    "L1 index compaction invariant violation: "
+                    f"total_raw {before_active_raw + before_deleted_raw}->{after_active_raw + after_deleted_raw}, "
+                    f"chunk_leaks={local_only_chunk_leaks}"
+                )
+
+        vacuumed = False
+        vacuum_skipped_reason: str | None = None
+        quick_check = "ok"
+        if not self.in_memory:
+            vconn = sqlite3.connect(str(self.db_path), timeout=60, isolation_level=None)
+            try:
+                chk = vconn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if vacuum:
+                    if chk is not None and int(chk[0]) != 0:
+                        vacuum_skipped_reason = "database_busy"
+                    else:
+                        db_sz = self.db_path.stat().st_size if self.db_path.is_file() else 0
+                        wal_p = Path(f"{self.db_path}-wal")
+                        wal_sz = wal_p.stat().st_size if wal_p.is_file() and not wal_p.is_symlink() else 0
+                        free_bytes = shutil.disk_usage(self.db_path.parent).free
+                        if free_bytes >= max(256 * 1024 * 1024, (db_sz + wal_sz) * 2):
+                            try:
+                                vconn.execute("VACUUM")
+                                vconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                                vacuumed = True
+                            except sqlite3.OperationalError as exc:
+                                msg = str(exc).lower()
+                                if "locked" in msg or "busy" in msg:
+                                    vacuum_skipped_reason = "database_locked"
+                                else:
+                                    raise
+                        else:
+                            vacuum_skipped_reason = "insufficient_disk_space"
+                quick_check = str(vconn.execute("PRAGMA quick_check(1)").fetchone()[0])
+                if quick_check != "ok":
+                    raise sqlite3.IntegrityError(f"PRAGMA quick_check failed after compaction: {quick_check}")
+            finally:
+                vconn.close()
+        elif self._mem_conn is not None:
+            quick_check = str(self._mem_conn.execute("PRAGMA quick_check(1)").fetchone()[0])
+
+        after_bytes = _db_disk_bytes()
+        return {
+            "ok": True,
+            "dry_run": False,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "saved_bytes": max(0, before_bytes - after_bytes),
+            "estimated_inline_saved_bytes": estimated_inline_saved_bytes,
+            "tiered_events": tiered_events,
+            "trimmed_events": trimmed_events,
+            "skipped_missing_blob": skipped_missing_blob,
+            "skipped_concurrent_edits": skipped_concurrent_edits,
+            "chunked_events": chunked_events,
+            "purged_stale_chunk_events": purged_stale_chunk_events,
+            "deleted_raw_edges": deleted_raw_edges,
+            "non_raw_edges_preserved": before_non_raw_edges,
+            "fts_optimized": fts_optimized,
+            "vacuumed": vacuumed,
+            "vacuum_skipped_reason": vacuum_skipped_reason,
+            "quick_check": quick_check,
+            "invariants": {
+                "active_raw_events": after_active_raw,
+                "local_only_raw_events": after_local_only_raw,
+                "deleted_raw_events": after_deleted_raw,
+                "local_only_chunk_leaks": local_only_chunk_leaks,
+            },
         }
 
     def _rebuild_raw_indexes(self, conn: sqlite3.Connection) -> int:

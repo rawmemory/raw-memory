@@ -340,3 +340,31 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   backing up and removing deprecated `markdown/` and empty `knowledge_cards.sqlite3` into
   `<data_dir>/backups/legacy-cleanup-<timestamp>/`.
 - Verify with `uv run pytest tests/test_md_memory_phase3_cleanup.py tests/test_engineering_guards.py`.
+
+### L0 File Authority & Disposable Slim L1 Index (`REC-308`)
+
+- `context_hub/raw_log.py` adds an append-only `raw/_privacy_overrides.jsonl` ledger (`0o600`,
+  `O_NOFOLLOW`, `fchmod`, `fsync`, fail-closed on malformed JSON or symlinked root/log files)
+  alongside `_tombstones.jsonl`.
+- `evidence_withdrawal.plan_privacy_override` + `flush_updates` record privacy tier & lock mutations
+  (`update_raw_privacy`, `ingest_event` update/re-delivery privacy transitions, sibling voice privacy
+  locks, secret-triggered transcript downgrades) into `withdrawal_jobs` inside the same SQLite
+  transaction so rolled-back `batch_write()` transactions never append to `_privacy_overrides.jsonl`,
+  while committed updates replay durably on crash recovery.
+- `HubStore.rebuild_from_l0()` validates and replays both `_tombstones.jsonl` and
+  `_privacy_overrides.jsonl` before rebuilding derived FTS/graph/anchor indexes (guarding against
+  older overrides downgrading/promoting newer L0 `t_observed` revisions), guaranteeing that deleting
+  and rebuilding `hub.sqlite3` from `raw/` never reverts `local_only` or `redacted` mutations.
+- `HubStore.compact_l1_index()` and `raw-memory slim-index [--yes] [--keep-graph] [--blob-threshold 1024]
+  [--preview-chars 512] [--no-vacuum]` shrink the disposable L1 SQLite cache safely:
+  - Streams candidate rows via keyset `rowid` pagination with optimistic `AND revision = ?` guards;
+    persists inline bodies (`> blob_threshold`) into `blobs/` and verifies non-symlink SHA-256 blob
+    integrity before trimming `body_text` and matching duplicated `event_json` text fields to
+    `preview_chars` (preserving `revision`, `updated_at`, and failing closed when a blob is missing
+    or corrupted).
+  - Guarantees full-body `raw_chunks_fts` coverage for shareable/redacted blob-backed records (never
+    `local_only`), purges stale `local_only`/deleted chunks by `rowid`, drops
+    `entity_edges WHERE item_kind='raw'` by default, runs FTS5 `'optimize'`, checkpoints WAL, runs
+    `VACUUM` (when `>= 2x` free disk space permits), and verifies row/privacy invariants +
+    `PRAGMA quick_check(1)`.
+- Verify with `uv run pytest tests/test_l0_authority_and_slim_index.py tests/test_derivative_visibility.py tests/test_engineering_guards.py`.

@@ -378,13 +378,29 @@ class BlobStore:
             raise ValueError("Invalid blob sha256 digest.")
         return self.root / digest[:2] / f"{digest}.txt"
 
+    def _assert_safe_path(self, dest: Path) -> None:
+        if self.root.is_symlink():
+            raise ValueError(f"Symlinked blob store root is forbidden: {self.root}")
+        if dest.parent.is_symlink():
+            raise ValueError(f"Symlinked blob bucket directory is forbidden: {dest.parent}")
+        if dest.is_symlink():
+            raise ValueError(f"Symlinked blob file is forbidden: {dest}")
+
     def put_text(self, text: str) -> tuple[str, int]:
         """Atomically persist UTF-8 text by SHA-256 and return `(sha256, char_len)`."""
         encoded = text.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
         dest = self._path_for(digest)
+        self._assert_safe_path(dest)
         if dest.is_file():
-            return digest, len(text)
+            try:
+                if (
+                    dest.stat().st_size == len(encoded)
+                    and hashlib.sha256(dest.read_bytes()).hexdigest() == digest
+                ):
+                    return digest, len(text)
+            except OSError:
+                pass
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.NamedTemporaryFile(
             dir=dest.parent, mode="wb", delete=False, prefix=".blob-"
@@ -403,9 +419,26 @@ class BlobStore:
 
     def has_blob(self, digest: str) -> bool:
         try:
-            return self._path_for(digest).is_file()
+            dest = self._path_for(digest)
+            if self.root.is_symlink() or dest.parent.is_symlink() or dest.is_symlink():
+                return False
+            return dest.is_file()
         except ValueError:
             return False
+
+    def verify_blob_text(self, digest: str) -> str | None:
+        """Return verified UTF-8 text iff blob is a non-symlink regular file matching its SHA-256."""
+        try:
+            dest = self._path_for(digest)
+            self._assert_safe_path(dest)
+            if not dest.is_file():
+                return None
+            raw = dest.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                return None
+            return raw.decode("utf-8")
+        except (ValueError, OSError, UnicodeDecodeError):
+            return None
 
     def get_text(
         self,
@@ -416,6 +449,7 @@ class BlobStore:
     ) -> dict[str, object]:
         """Read full or paginated UTF-8 text from the content-addressed blob store."""
         path = self._path_for(digest)
+        self._assert_safe_path(path)
         if not path.is_file():
             raise FileNotFoundError(f"Blob not found: {digest}")
         full = path.read_text(encoding="utf-8")
