@@ -280,7 +280,7 @@ class SourceEventPromoteIn(BaseModel):
 
 
 class RevealPathIn(BaseModel):
-    target: Literal["browser_ext", "audio_inbox", "audio_library", "audio_icloud", "plugins_dir"]
+    target: Literal["browser_ext", "audio_inbox", "audio_library", "audio_icloud", "plugins_dir", "memory"]
 
 
 class VoiceUploadIn(BaseModel):
@@ -5929,14 +5929,19 @@ def build_channels_and_vault_router(
             "audio_library": audio_paths.library_dir,
             "audio_icloud": next(iter(audio_paths.icloud_recordings_dirs), None),
             "plugins_dir": plugin_mgr.plugins_dir,
+            "memory": root / "memory",
         }
         target_path = allowed.get(body.target)
         if target_path is None:
             raise HTTPException(status_code=404, detail=f"Resource path not available for '{body.target}'")
-        if body.target in {"audio_inbox", "plugins_dir"}:
+        if body.target in {"audio_inbox", "plugins_dir"} and not target_path.is_symlink():
             target_path.mkdir(parents=True, exist_ok=True)
+        if target_path.is_symlink():
+            raise HTTPException(status_code=400, detail=f"Symlinked path is forbidden for '{body.target}'")
         if not target_path.exists():
             raise HTTPException(status_code=404, detail=f"Path does not exist yet: {target_path}")
+        if body.target == "memory" and not target_path.is_dir():
+            raise HTTPException(status_code=400, detail=f"Memory path is not a directory: {target_path}")
         if platform.system() == "Darwin":
             subprocess.Popen(["open", str(target_path)])  # noqa: S603, S607
         elif platform.system() == "Linux":

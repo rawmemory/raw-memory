@@ -794,8 +794,10 @@ def test_review_hardening_migration_c1_c2_c3_c4_h6(tmp_path: Path):
         pending = ms.list_cards(status="needs_review")
         assert any(c.title == "Pending Alpha Note" and c.project == "alpha-app" and c.scope == "project" for c in pending)
 
-        # C2: Downgrading ev_old to local_only + withdraw_evidence scrubs EVEN already-archived cards & passes L0 lint!
-        store.update_raw_privacy(ev_old, "local_only")
+        # C2: Downgrading ev_old to local_only directly in L0 DB causes L0 lint to fail until
+        # withdraw_evidence() scrubs even already-archived cards & passes L0 lint!
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET privacy_tier = 'local_only' WHERE id = ?", (ev_old,))
         assert not ms.lint(l0_db_path=store.db_path)["ok"]
         w = ms.withdraw_evidence({ev_old})
         assert d_old_id in w["scrubbed_archived_ids"]

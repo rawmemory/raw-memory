@@ -54,6 +54,7 @@ from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnos
 from .workbench_dream import build_dream_router
 from .workbench_feed_diffs import build_feed_diffs_router
 from .workbench_knowledge import build_knowledge_router
+from .workbench_md_memory import build_md_memory_router
 from .workbench_memory_atlas import register_memory_atlas_routes
 from .workbench_skills_onboarding import build_skills_and_onboarding_router
 
@@ -346,6 +347,7 @@ def create_workbench_app(
     )
     if build_connect_router is not None:
         app.include_router(build_connect_router(root))
+    app.include_router(build_md_memory_router(store=store, root=root))
     register_memory_atlas_routes(app, store=store, root=root)
 
     @app.get("/", response_class=HTMLResponse)

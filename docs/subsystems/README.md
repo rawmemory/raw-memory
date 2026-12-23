@@ -328,3 +328,22 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   builds in a private staging directory, enforces strict `lint(l0_db_path=...)`, and backs up any
   existing non-empty `memory/` directory before `--force` replacement.
 - Verify with `uv run pytest tests/test_md_memory_core.py tests/test_engineering_guards.py`.
+
+### Markdown-First Consumer Rewiring (`REC-306`)
+
+- `context_hub/md_memory_bridge.py` connects all consumers directly to `<data_dir>/memory/`
+  (`plan-d-shallow`) whenever initialized:
+  - `raw-memory hook-context` reads `<data_dir>/memory/MEMORY.md` directly with **zero SQLite open**,
+    redacts outbound text, enforces `max_lines`/`max_bytes`/`max_tokens`, and appends bounded active
+    project context when `--project` or `--cwd` matches `memory/projects/<slug>/README.md`.
+  - MCP (`recall_memory`, `remember`, `expand_evidence`, `consolidate_memory` actions `status`/`lint`/
+    `reindex`/`delete_memory`/`retract_decision`/`finish_dream`, resource `context://memory-index`)
+    and CLI (`raw-memory recall`, `raw-memory remember`) read/write `<data_dir>/memory/` directly
+    while archiving verbatim `source_quote` to immutable L0 and enforcing `has_private_evidence`.
+  - `HubStore.update_raw_privacy(..., "local_only")`, `delete_raw`, and `delete_raw_batch` automatically
+    propagate `withdraw_evidence()` into `<data_dir>/memory/` in real time.
+- `context_eval/workbench_md_memory.py` exposes `/api/v2/md-memory/*` (`status`, `index`, `cards`,
+  `card` GET/PUT/DELETE, `cards` POST, `card/archive`, `reindex`, `reveal`) and `memory_atlas.js`
+  provides the `Markdown` lens for browsing/editing `.md` files with `expected_sha256` `409` guards
+  and one-click Finder / external-editor launch.
+- Verify with `uv run pytest tests/test_md_memory_consumers.py tests/test_md_memory_core.py tests/test_claude_memory_reliability.py tests/test_hub_v2_api_mcp.py tests/test_engineering_guards.py`.
