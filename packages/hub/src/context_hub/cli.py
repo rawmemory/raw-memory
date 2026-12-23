@@ -603,7 +603,7 @@ def _render_hook_context_output(
     else:
         db_path = root / "hub.sqlite3"
         if db_path.is_file():
-            store = HubStore(root)
+            store = HubStore(root, read_only=True)
             try:
                 eff_project = (project or "").strip() or None
                 if eff_project is None and (cwd is not None or auto_project):
@@ -1627,7 +1627,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             else:
                 print("[0 hits · ~0 tokens] (No Raw Memory database yet)")
             return 0
-        store = HubStore(root)
+        store = HubStore(root, read_only=True)
         try:
             payload = execute_recall(
                 store,
@@ -1696,7 +1696,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             else:
                 print(f"Error: {msg}", file=sys.stderr)
             return 1
-        store = HubStore(root)
+        store = HubStore(root, read_only=True)
         try:
             if _check_privacy_blocked(store, args.id, kind=args.kind):
                 msg = f"Access denied: record `{args.id}` is local_only or vault-protected and cannot be read in agent mode."

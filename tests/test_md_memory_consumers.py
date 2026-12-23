@@ -605,3 +605,53 @@ def test_review_hardening_c1_c2_c3_h2_h3_h4_h6_m1_m2(tmp_path: Path, capsys):
         r_nr = client.get("/api/v2/md-memory/cards", params={"q": "Unreviewed", "status": "needs_review"})
         assert r_nr.status_code == 200
         assert any(it["title"] == "Pending Card" for it in r_nr.json()["items"])
+
+
+def test_cli_recall_and_expand_use_read_only_under_active_sqlite_writer(tmp_path: Path, capsys):
+    """CLI `recall`, `expand`, and legacy `hook-context` never block behind a concurrent WAL writer."""
+    import sqlite3
+
+    hub_dir = tmp_path / "hub_ro_lock"
+    store = HubStore(hub_dir)
+    try:
+        ev_id = store.ingest_event(
+            RawEventIn(
+                source="notes.manual",
+                kind="note",
+                t_start=now_ms(),
+                actor="self",
+                project="lock-proj",
+                content={"title": "Lock Note", "text": "Concurrent WAL reader smoke phrase ZETA_409."},
+                provenance={"connector": "test", "source_id": "ro-lock-1"},
+                privacy={"tier": "shareable"},
+            )
+        )["event"]["id"]
+    finally:
+        store.close()
+
+    ms = MarkdownMemoryStore(hub_dir / "memory")
+    ms.upsert_card(
+        title="Concurrent Safe Rule",
+        body="Recall should never block behind collector write transactions.",
+        kind="preference",
+        evidence_ids=[ev_id],
+    )
+
+    # Hold an active BEGIN IMMEDIATE write lock on hub.sqlite3 (simulating raw-collectors watch).
+    writer = sqlite3.connect(hub_dir / "hub.sqlite3", isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+
+        rc_rec = cli.main(["--data-dir", str(hub_dir), "recall", "ZETA_409", "--json"])
+        assert rc_rec == 0
+        rec_out = json.loads(capsys.readouterr().out)
+        assert rec_out["ok"] is True
+
+        rc_exp = cli.main(["--data-dir", str(hub_dir), "expand", ev_id, "--level", "raw", "--json"])
+        assert rc_exp == 0
+        exp_out = json.loads(capsys.readouterr().out)
+        assert exp_out["ok"] is True
+        assert "ZETA_409" in str(exp_out)
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
