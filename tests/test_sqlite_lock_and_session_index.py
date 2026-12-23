@@ -106,37 +106,24 @@ def test_session_candidate_uses_indexed_context_session_id_and_preserves_legacy_
         )
         assert e2["episode_id"] == e1["episode_id"]
 
-        # 2. Verify SQLite uses `idx_raw_source_session` with 3rd column `t_end >= ?`
+        # Inspect the real lookup, including the voice isolation predicate.
         with store._tx(False) as conn:
-            plan_rows = conn.execute(
-                """EXPLAIN QUERY PLAN
-                   SELECT e.id, e.project
-                   FROM raw_events r
-                   JOIN episodes e ON e.id = r.episode_id
-                   WHERE r.source = ?
-                     AND json_extract(r.event_json, '$.context.session_id') = ?
-                     AND r.t_end >= ?
-                     AND r.deleted = 0
-                     AND r.episode_id IS NOT NULL
-                     AND e.privacy_tier != 'local_only'
-                     AND +r.t_start >= ?
-                     AND +r.t_start <= ?
-                     AND e.t_end >= ?
-                     AND e.t_start <= ?
-                   ORDER BY e.t_end DESC
-                   LIMIT 1""",
-                (
-                    "ai_chat",
-                    "sess-fast-idx-1",
-                    t0 - 60_000,
-                    t0 - 60_000,
-                    t0 + 60_000,
-                    t0 - 60_000,
-                    t0 + 60_000,
-                ),
-            ).fetchall()
-            plan_text = " ".join(str(r[3]) for r in plan_rows)
-            assert "idx_raw_source_session" in plan_text
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            assert store._assign_episode(
+                conn,
+                event={
+                    "source": "ai_chat",
+                    "t_start": t0 + 14_000,
+                    "t_end": t0 + 15_000,
+                    "context": {"session_id": "sess-fast-idx-1"},
+                },
+                project="proj-a", tier="shareable", title="follow-up", now=now_ms(),
+            ) == e1["episode_id"]
+            conn.set_trace_callback(None)
+            lookup = next(sql for sql in statements if "$.context.session_id" in sql)
+            plan = conn.execute("EXPLAIN QUERY PLAN " + lookup).fetchall()
+            assert any("idx_raw_source_session" in row[3] and "t_end>?" in row[3] for row in plan)
 
         # 3. Verify legacy `meta.session_id` fallback still groups matching episodes
         leg_ep = e1["episode_id"]
@@ -169,6 +156,62 @@ def test_session_candidate_uses_indexed_context_session_id_and_preserves_legacy_
                 now=now_ms(),
             )
         assert matched_ep == leg_ep
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_session_checks_voice_isolation_once_per_episode(tmp_path: Path, legacy: bool) -> None:
+    """A long-running session must not repeat the same privacy scan for every turn."""
+    store = HubStore(tmp_path / "hub")
+    try:
+        t0 = now_ms() - 60_000
+        ep_id = "ep_shared"
+        for i in range(9):
+            voice = i == 0
+            store.ingest_event(
+                RawEventIn(
+                    source="voice" if voice else "ai_chat",
+                    kind="transcript_segment" if voice else "chat_turn",
+                    t_start=t0 + i, t_end=t0 + i + 1, actor="self",
+                    project="demo", episode_id=ep_id,
+                    privacy={"tier": "shareable"},
+                    provenance={"connector": "test/session", "source_id": f"entry-{i}"},
+                    context={"capture_mode": "manual"} if voice else {"session_id": "long"},
+                    content={"title": "example", "text": "synthetic example"},
+                )
+            )
+        with store._tx(True) as conn:
+            if legacy:
+                conn.execute(
+                    """UPDATE raw_events SET event_json=json_set(
+                        json_remove(event_json,'$.context.session_id'),'$.meta.session_id','long')
+                        WHERE source='ai_chat'"""
+                )
+            modes: list[str] = []
+
+            def count_mode(value: str) -> str:
+                modes.append(value)
+                return value.lower()
+
+            conn.create_function("lower", 1, count_mode, deterministic=True)
+            event = {
+                "source": "ai_chat", "t_start": t0 + 500, "t_end": t0 + 600,
+                "meta" if legacy else "context": {"session_id": "long"},
+            }
+            assert store._assign_episode(
+                conn, event=event, project="demo", tier="shareable", title="next", now=now_ms(),
+            ) == ep_id
+            assert modes.count("manual") == 1
+
+            # An episode with automatic audio is still ineligible even for a session match.
+            conn.execute(
+                """UPDATE raw_events SET event_json=json_set(
+                    event_json,'$.context.capture_mode','always_on') WHERE source='voice'"""
+            )
+            assert store._assign_episode(
+                conn, event=event, project="demo", tier="shareable", title="next", now=now_ms(),
+            ) != ep_id
     finally:
         store.close()
 

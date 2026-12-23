@@ -2546,20 +2546,24 @@ class HubStore:
         # attribution for earlier turns.
         # Query `$.context.session_id` first so SQLite uses `idx_raw_source_session` directly
         # instead of scanning multi-GB `event_json` blobs across a 2.5h window.
+        # Use a set of episode IDs on both paths. A join against every turn repeats the
+        # correlated voice isolation check thousands of times under the writer lock.
         session_id = self._extract_event_session_id(event)
         if session_id:
             session_candidate = conn.execute(
                 f"""SELECT e.id, e.project
-                   FROM raw_events r
-                   JOIN episodes e ON e.id = r.episode_id
-                   WHERE r.source = ?
-                     AND json_extract(r.event_json, '$.context.session_id') = ?
-                     AND r.t_end >= ?
-                     AND r.deleted = 0
-                     AND r.episode_id IS NOT NULL
+                   FROM episodes e
+                   WHERE e.id IN (
+                       SELECT r.episode_id FROM raw_events r
+                       WHERE r.source = ?
+                         AND json_extract(r.event_json, '$.context.session_id') = ?
+                         AND r.t_end >= ?
+                         AND r.deleted = 0
+                         AND r.episode_id IS NOT NULL
+                         AND +r.t_start >= ?
+                         AND +r.t_start <= ?
+                   )
                      AND {priv_match_sql}
-                     AND +r.t_start >= ?
-                     AND +r.t_start <= ?
                      AND e.t_end >= ?
                      AND e.t_start <= ?
                    ORDER BY e.t_end DESC
@@ -2582,30 +2586,32 @@ class HubStore:
             if session_candidate is None and not (isinstance(ctx_sid, str) and ctx_sid.strip()):
                 session_candidate = conn.execute(
                     f"""SELECT e.id, e.project
-                       FROM raw_events r
-                       JOIN episodes e ON e.id = r.episode_id
-                       WHERE r.source = ?
-                         AND r.deleted = 0
-                         AND r.episode_id IS NOT NULL
+                       FROM episodes e
+                       WHERE e.id IN (
+                           SELECT r.episode_id FROM raw_events r
+                           WHERE r.source = ?
+                             AND r.deleted = 0
+                             AND r.episode_id IS NOT NULL
+                             AND r.t_start >= ?
+                             AND r.t_start <= ?
+                             AND (
+                               json_extract(r.event_json, '$.meta.session_id') = ?
+                               OR json_extract(r.event_json, '$.session_id') = ?
+                             )
+                       )
                          AND {priv_match_sql}
-                         AND r.t_start >= ?
-                         AND r.t_start <= ?
                          AND e.t_end >= ?
                          AND e.t_start <= ?
-                         AND (
-                           json_extract(r.event_json, '$.meta.session_id') = ?
-                           OR json_extract(r.event_json, '$.session_id') = ?
-                         )
                        ORDER BY e.t_end DESC
                        LIMIT 1""",
                     (
                         event["source"],
                         event["t_start"] - EPISODE_GAP_MS * 4,
                         event["t_end"] + EPISODE_GAP_MS,
+                        session_id,
+                        session_id,
                         event["t_start"] - EPISODE_GAP_MS,
                         event["t_end"] + EPISODE_GAP_MS,
-                        session_id,
-                        session_id,
                     ),
                 ).fetchone()
             if session_candidate is not None:
