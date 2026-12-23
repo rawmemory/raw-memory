@@ -60,7 +60,9 @@ await Promise.all([
 ]);
 
 copyFileSync(resolve(root, 'manifest.json'), resolve(dist, 'manifest.json'));
-copyFileSync(resolve(root, 'popup.html'), resolve(dist, 'popup.html'));
+for (const file of ['popup.html', 'popup.css']) {
+  copyFileSync(resolve(root, file), resolve(dist, file));
+}
 
 const iconsSrc = resolve(root, 'icons');
 if (existsSync(iconsSrc)) {

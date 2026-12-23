@@ -3,162 +3,136 @@
   <head>
     <meta charset="UTF-8" />
     <title>Read for Agent · Raw Memory</title>
-    <style>
-      body {
-        width: 330px;
-        margin: 0;
-        padding: 14px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        background: #faf9f6;
-        color: #18181b;
-        font-size: 13px;
-      }
-      .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-      h1 { font-size: 14px; margin: 0; font-weight: 700; letter-spacing: -0.01em; }
-      .pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-      .ok { background: #dcfce7; color: #166534; }
-      .warn { background: #fef3c7; color: #92400e; }
-      .card {
-        background: #fff;
-        border: 1px solid #e4e4e7;
-        border-radius: 10px;
-        padding: 10px 12px;
-        margin-bottom: 10px;
-      }
-      .meta { color: #52525b; font-size: 12px; line-height: 1.45; }
-      .domain-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-      .domain { font-weight: 600; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      label { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 12.5px; }
-      input[type="text"], input[type="password"], select {
-        width: 100%;
-        box-sizing: border-box;
-        padding: 6px 8px;
-        border: 1px solid #d4d4d8;
-        border-radius: 6px;
-        margin-top: 4px;
-        font-size: 12px;
-        background: #fff;
-      }
-      .row { display: flex; gap: 6px; margin-top: 8px; }
-      .presets { display: flex; gap: 5px; margin-top: 5px; }
-      .chip-btn {
-        flex: 0 0 auto;
-        padding: 3px 8px;
-        font-size: 11px;
-        border-radius: 999px;
-        border: 1px solid #d4d4d8;
-        background: #f4f4f5;
-        color: #3f3f46;
-        cursor: pointer;
-      }
-      button {
-        flex: 1;
-        padding: 7px 9px;
-        border-radius: 7px;
-        border: 1px solid #d4d4d8;
-        background: #fff;
-        color: #18181b;
-        cursor: pointer;
-        font-size: 12px;
-        font-weight: 600;
-      }
-      button.primary { background: #18181b; color: #fff; border-color: #18181b; }
-      button.danger { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
-      .hint { font-size: 11px; color: #71717a; margin-top: 6px; min-height: 14px; }
-    </style>
+    <link rel="stylesheet" href="popup.css" />
+    <script type="module" src="popup.js"></script>
   </head>
   <body>
-    <div class="top">
-      <h1>Read for Agent</h1>
-      <span id="status" class="pill warn">检查中…</span>
-    </div>
+    <main id="overview">
+      <header>
+        <h1 class="brand" aria-label="Raw Memory">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="10.5" height="10.5" rx="2.6" fill="currentColor" fill-opacity=".22" stroke="currentColor" stroke-opacity=".35" stroke-width="1.1"/>
+            <rect x="5.5" y="5.5" width="10.5" height="10.5" rx="2.6" fill="currentColor" fill-opacity=".42" stroke="currentColor" stroke-opacity=".52" stroke-width="1.1"/>
+            <rect x="8.5" y="8.5" width="10.5" height="10.5" rx="2.6" fill="currentColor" fill-opacity=".68" stroke="currentColor" stroke-opacity=".72" stroke-width="1.1"/>
+            <rect x="11.5" y="11.5" width="10" height="10" rx="2.6" fill="currentColor"/>
+          </svg>
+          raw memory
+        </h1>
+        <span id="status" role="status">连接中</span>
+      </header>
 
-    <div class="card">
-      <div class="domain-row">
-        <span id="curDomain" class="domain">当前页面</span>
-        <button id="blockDomainBtn" class="chip-btn" title="屏蔽或恢复当前域名">屏蔽域名</button>
-      </div>
-      <div id="pageMeta" class="meta" style="margin-top:4px;">停留 0s · 滚动 0% · 划词 0 条</div>
-      <div id="selectionClipBox" style="display:none;margin-top:8px;padding:8px 9px;border-radius:7px;background:#f4f4f5;border:1px solid #e4e4e7;">
-        <div id="selectionPreview" class="meta" style="color:#27272a;margin-bottom:6px;word-break:break-word;"></div>
-        <button id="clipSelectionBtn" type="button" class="primary" style="width:100%;">剪藏当前选中文本</button>
-      </div>
-      <input id="pinNote" type="text" placeholder="可选：给本页加一句批注再收藏 (Pin)…" />
-      <div class="row">
-        <button id="captureBtn" class="primary">立即收藏本页 (Pin)</button>
-        <button id="openBtn">打开工作台 ↗</button>
-      </div>
-      <div style="margin-top:8px;padding-top:8px;border-top:1px solid #f0f0f2;">
-        <div class="domain-row" style="margin-bottom:4px;">
-          <span style="font-size:11.5px;color:#52525b;">Vault 自动填表</span>
-          <span id="vaultPairBadge" class="pill warn" style="font-size:10.5px;padding:2px 7px;">未绑定</span>
+      <section class="surface page" aria-labelledby="curDomain">
+        <div class="line">
+          <h2 id="curDomain" dir="ltr">当前网页</h2>
+          <button id="noteBtn" class="icon" title="添加批注" aria-label="添加批注" aria-expanded="false" aria-controls="noteBox" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M17 3a2.8 2.8 0 0 1 4 4L12 16l-5 1 1-5z"/></svg>
+          </button>
         </div>
-        <div class="row" style="margin-top:4px;">
-          <button id="pairVaultBtn" type="button" class="primary" style="flex:1;padding:6px 8px;border-radius:7px;white-space:nowrap;">绑定自动填表</button>
-          <button id="pullFillBtn" type="button" class="chip-btn" style="flex:1;padding:6px 8px;border-radius:7px;white-space:nowrap;">一键填表</button>
+        <p id="pageMeta" role="status">正在检查当前页…</p>
+        <div id="noteBox" hidden>
+          <input id="pinNote" aria-label="批注" placeholder="写下批注，随标记或剪藏保存" autocomplete="off" />
         </div>
-        <details style="margin-top:6px;">
-          <summary style="font-size:11px;color:#71717a;cursor:pointer;user-select:none;">高级：手动输入单次令牌</summary>
-          <div class="row" style="margin-top:4px;">
-            <input id="blindGrantToken" type="password" style="margin-top:0;flex:2;" placeholder="vgr_..." />
-            <button id="blindFillBtn" type="button" style="flex:1;">盲填</button>
+        <div id="selectionClipBox" hidden>
+          <p id="selectionPreview" dir="auto"></p>
+          <button id="clipSelectionBtn">剪藏选中文字</button>
+        </div>
+        <div class="actions">
+          <button id="openBtn" class="filled" disabled>
+            查看记录<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+          </button>
+          <button id="captureBtn" hidden disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.85 5.82 6.45.93-4.67 4.55 1.1 6.41L12 17.69l-5.73 3.02 1.1-6.41L2.7 9.75l6.45-.93Z"/></svg>
+            <span id="pinLabel" aria-live="polite">标为重要</span>
+          </button>
+        </div>
+      </section>
+      <p id="queueNotice" class="notice" role="status" hidden></p>
+      <footer>
+        <button id="blockDomainBtn" class="quiet" title="仅控制当前浏览器配置的扩展采集，桌面端历史同步独立设置" hidden disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.4 3.6 7.6 7.5 9.5 3.9-1.9 7.5-5.1 7.5-9.5V6Z"/><path d="M10 10v4m4-4v4"/></svg>
+          <span id="blockLabel">暂停本站扩展采集</span>
+        </button>
+        <button id="settingsBtn" class="quiet" aria-controls="settingsView" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
+          设置
+        </button>
+      </footer>
+    </main>
+
+    <section id="settingsView" hidden aria-labelledby="settingsTitle">
+      <header>
+        <button class="icon" id="backBtn" title="返回" aria-label="返回">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5l-7 7 7 7"/></svg>
+        </button>
+        <h1 id="settingsTitle">扩展设置</h1>
+        <button id="saveBtn" class="filled">保存</button>
+      </header>
+      <div class="settings-scroll">
+        <section class="surface group">
+          <label>自动采集网页与摘录<input id="enabled" type="checkbox" /></label>
+          <label>前台停留与阅读进度<input id="trackReading" type="checkbox" /></label>
+          <label>关联链接来源<input id="trackLinks" type="checkbox" /></label>
+          <div id="feedSettings" hidden>
+            <label>信息流与互动<input id="trackFeed" type="checkbox" /></label>
+            <p id="feedSites"></p>
           </div>
-        </details>
-      </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;">
-        <div id="feedback" class="hint" style="margin-top:0;flex:1;"></div>
-        <button id="undoClipBtn" type="button" class="chip-btn danger" style="display:none;white-space:nowrap;">撤销</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div id="spool" class="meta">离线待补传队列：0 条</div>
-      <label><input id="enabled" type="checkbox" checked /> 自动采集网页正文和选区摘录</label>
-      <label for="browserLabel">浏览器标注（仅此配置档）</label>
-      <select id="browserLabel"><option value="">未指定 · 仅识别 Chromium 内核</option></select>
-      <label><input id="trackReading" type="checkbox" /> 记录累计前台时长、停留区域和停留次数</label>
-      <label><input id="trackLinks" type="checkbox" /> 关联点开的链接与来源网页</label>
-      <div id="feedSettings" hidden>
-        <label><input id="trackFeed" type="checkbox" /> 记录信息流条目、可见时长及点赞等状态变化</label>
-        <div id="feedSites" class="hint"></div>
-      </div>
-      <div class="hint">阅读进度、链接来源和信息流记录仅本机可见。正文和摘录沿用各自的隐私设置。切换标签、窗口失焦或检测到空闲时暂停计时。</div>
-      <label><input id="recordActivity" type="checkbox" /> 额外记录滚动深度变化、点击和提交事件（仅本机）</label>
-      <div class="hint">操作记录不含按钮文字、输入内容或表单值。点击和提交事件无法证明操作成功。</div>
-      <label><input id="sidebar" type="checkbox" /> 显示 Promnesia 跨渠道侧边栏</label>
-      <div style="margin-top:6px;">
-        <div style="font-size:11.5px;color:#52525b;">普通网页自动保存正文的前台时长门槛</div>
-        <select id="minDwell">
-          <option value="15000">15 秒（快速浏览也入库）</option>
-          <option value="30000" selected>30 秒（默认）</option>
-          <option value="60000">60 秒（仅精读长文）</option>
-        </select>
-      </div>
-      <div style="margin-top:6px;">
-        <div style="font-size:11.5px;color:#52525b;">主动剪藏默认隐私</div>
-        <select id="clipPrivacyTier">
-          <option value="auto" selected>跟随 Hub 策略（默认可被 Agent 召回）</option>
-          <option value="shareable">允许 Agent 召回 (shareable)</option>
-          <option value="local_only">仅本机可见 (local_only)</option>
-        </select>
-      </div>
-      <div style="margin-top:8px;">
-        <div style="font-size:11.5px;color:#52525b;">本地 Raw Memory 地址</div>
-        <input id="hubUrl" type="text" value="http://127.0.0.1:8765" />
-        <div class="presets">
-          <button id="preset8765" class="chip-btn" type="button">Workbench :8765</button>
-          <button id="preset8741" class="chip-btn" type="button">Hub :8741</button>
+          <label>保存正文前停留<select id="minDwell">
+            <option value="15000">15 秒</option>
+            <option value="30000">30 秒</option>
+            <option value="60000">60 秒</option>
+          </select></label>
+          <p>只统计前台停留。阅读进度、链接来源和信息流仅本机可见。网页与摘录沿用各自的隐私设置。</p>
+        </section>
+        <div class="surface group">
+          <details id="vaultSection">
+            <summary>Vault 自动填表</summary>
+            <p id="vaultPairBadge" role="status"></p>
+            <div class="actions">
+              <button id="pairVaultBtn" disabled>绑定自动填表</button>
+              <button id="pullFillBtn" disabled>一键填表</button>
+            </div>
+            <details>
+              <summary>使用一次性令牌</summary>
+              <div class="line">
+                <input id="blindGrantToken" type="password" autocomplete="off" aria-label="一次性令牌" placeholder="vgr_…" />
+                <button id="blindFillBtn">盲填</button>
+              </div>
+            </details>
+          </details>
+          <details>
+            <summary>更多采集选项</summary>
+            <label>显示关联侧边栏<input id="sidebar" type="checkbox" /></label>
+            <label>记录滚动、点击和提交<input id="recordActivity" type="checkbox" /></label>
+            <p>额外操作记录仅保存在本机，不含按钮文字、输入内容或表单值。</p>
+            <label>主动剪藏权限<select id="clipPrivacyTier">
+              <option value="auto">沿用本机策略</option>
+              <option value="shareable">允许 Agent 召回</option>
+              <option value="local_only">仅本机可见</option>
+            </select></label>
+            <label>浏览器标注<select id="browserLabel"><option value="">仅识别内核</option></select></label>
+            <p>标注只对当前浏览器配置生效。桌面端的历史和书签同步请在工作台设置。</p>
+          </details>
+          <details>
+            <summary>连接与诊断</summary>
+            <p id="diagnostics"></p>
+            <p id="spool"></p>
+            <button id="flushBtn">补传队列</button>
+            <label for="hubUrl">本机服务地址</label>
+            <input id="hubUrl" type="url" autocomplete="off" spellcheck="false" />
+            <div class="actions">
+              <button id="preset8765">工作台 8765</button>
+              <button id="preset8741">Hub 8741</button>
+            </div>
+            <label for="ownerToken">Owner Token（可选）</label>
+            <input id="ownerToken" type="password" autocomplete="off" placeholder="本机默认免填" />
+            <label id="clearTokenRow" hidden>清除已有令牌<input id="clearToken" type="checkbox" /></label>
+          </details>
         </div>
       </div>
-      <div style="margin-top:8px;">
-        <div style="font-size:11.5px;color:#52525b;">Owner Token（可选，本机回环默认免填）</div>
-        <input id="ownerToken" type="password" placeholder="留空即可（localhost 自动鉴权）" />
-      </div>
-      <div class="row">
-        <button id="saveBtn">保存设置</button>
-        <button id="flushBtn">补传队列</button>
-      </div>
+    </section>
+    <div id="receipt" role="status" hidden>
+      <span id="feedback"></span>
+      <button id="undoClipBtn" hidden>撤销</button>
     </div>
-    <script type="module" src="popup.js"></script>
   </body>
 </html>

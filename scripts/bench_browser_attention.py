@@ -328,6 +328,7 @@ def verify_routes(dist, profile):
         extension = worker.url.rsplit("/", 1)[0]
         page.route(extension + "/**", lambda route: route.continue_())
         page.goto(extension + "/popup.html")
+        page.locator("#settingsBtn").click()
         page.locator("#feedSettings").wait_for(state="visible")
         for key in ("enabled", "trackReading", "trackLinks", "trackFeed"):
             assert page.locator("#" + key).is_checked(), key
