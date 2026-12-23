@@ -1077,9 +1077,10 @@ function _mdInline(rawEscaped, opts) {
   });
 
   // 5. Linear balanced-paren scan for Markdown images ![alt](url) & links [label](url)
-  //    Strictly allows ONLY https://, http://, mailto:; blocks javascript:/vbscript:/data: (including obfuscated variants)
+  //    Strictly allows ONLY https://, http://, mailto: (plus opt-in relative `.md` links);
+  //    blocks javascript:/vbscript:/data: (including obfuscated variants)
   //    and NEVER emits <img> tags from untrusted Markdown.
-  s = _mdScanMarkdownLinks(s, stash, restoreAll);
+  s = _mdScanMarkdownLinks(s, stash, restoreAll, options);
 
   // 6. Angle-bracket autolinks <https://...> / <mailto:...> (input is already HTML-escaped)
   s = s.replace(/&lt;((?:https?:\/\/|mailto:)[^\s&<>'"\u0000]{3,1024})&gt;/gi, (full, rawUrl) => {
@@ -1184,7 +1185,36 @@ function _mdSanitizeHref(rawEscapedTarget) {
   return "";
 }
 
-function _mdScanMarkdownLinks(str, stash, restoreAll) {
+function _mdSanitizeRelativeMdPath(rawEscapedTarget) {
+  const raw = String(rawEscapedTarget || "");
+  if (!raw || raw.includes("\u0000")) return "";
+  const unescaped = _mdDecodeEntitiesDeep(raw).trim();
+  if (!unescaped) return "";
+  if (_mdIsDangerousScheme(raw) || _mdIsDangerousScheme(unescaped)) return "";
+  let pathPart = unescaped;
+  const titleSplit = unescaped.match(/^(\S+)(?:\s+(?:"[^"]*"|'[^']*'))$/);
+  if (titleSplit) pathPart = titleSplit[1];
+  // Strip optional #fragment anchor
+  pathPart = pathPart.split("#")[0].trim();
+  if (!pathPart) return "";
+  // Strip single leading ./
+  if (pathPart.startsWith("./")) pathPart = pathPart.slice(2);
+  // Reject schemes, absolute paths, backslashes, control chars, whitespace, or quotes
+  if (/^[a-z][a-z0-9+.-]*:/i.test(pathPart)) return "";
+  if (pathPart.startsWith("/") || pathPart.includes("\\")) return "";
+  if (/[\u0000-\u0020\u007f<>'"`?]/.test(pathPart)) return "";
+  if (!/^[A-Za-z0-9_\u4e00-\u9fff./-]{1,220}\.md$/i.test(pathPart)) return "";
+  const segs = pathPart.split("/");
+  if (segs.some((seg) => !seg || seg.startsWith("."))) return "";
+  if (pathPart === "MEMORY.md") return pathPart;
+  if (segs.length >= 2 && /^(?:user|projects|decisions|archive)$/.test(segs[0])) {
+    return pathPart;
+  }
+  return "";
+}
+
+function _mdScanMarkdownLinks(str, stash, restoreAll, options) {
+  const opts = options || {};
   const s = String(str || "");
   let out = "";
   let i = 0;
@@ -1264,6 +1294,18 @@ function _mdScanMarkdownLinks(str, stash, restoreAll) {
       out += stash(`<span class="md-blocked-link">${fallback}</span>`);
       i = k + 1;
       continue;
+    }
+
+    // Opt-in safe relative `.md` internal links (e.g. MEMORY.md -> projects/raw-memory/README.md)
+    if (!isImg && opts.resolveRelativeMdLink) {
+      const safeRelMd = _mdSanitizeRelativeMdPath(rawTarget);
+      if (safeRelMd) {
+        out += stash(
+          `<a href="#" class="md-internal-link" data-ma-action="md-select-file" data-path="${esc(safeRelMd)}">${formattedLabel || esc(safeRelMd)}</a>`,
+        );
+        i = k + 1;
+        continue;
+      }
     }
 
     // Leave non-URL bracketed prose (like [raw-memory](核心引擎)) literal
@@ -2296,6 +2338,7 @@ function patchInnerHtmlPreservingState(el, html) {
     ".ma-tree-scroll",
     ".mv2-rail",
     ".mv2-sheet.ma-sheet",
+    ".mdm-list",
     ".kn-rail-scroll",
     ".kn-main-scroll",
     ".kn-svg-viewport",

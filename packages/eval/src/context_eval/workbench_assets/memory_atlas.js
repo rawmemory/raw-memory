@@ -113,6 +113,12 @@ function _maStateInit() {
   if (STATE.maComposePreviewMode !== "preview") STATE.maComposePreviewMode = "edit";
   if (typeof STATE.maFbPreviewOpen !== "boolean") STATE.maFbPreviewOpen = false;
   if (typeof STATE.maFbNoteDraft !== "string") STATE.maFbNoteDraft = "";
+  if (typeof STATE.maMdOnly !== "boolean") STATE.maMdOnly = false;
+  if (typeof STATE.maMdProbeDisabled !== "boolean") STATE.maMdProbeDisabled = false;
+  if (STATE.maMdReadMode !== "source") STATE.maMdReadMode = "rendered";
+  if (STATE.maMdEditTab !== "preview") STATE.maMdEditTab = "edit";
+  if (STATE.maMdCreateTab !== "preview") STATE.maMdCreateTab = "edit";
+  if (STATE.maMdFilterStatus !== "needs_review") STATE.maMdFilterStatus = "all";
 }
 
 function _maSourceLabel(src) {
@@ -1368,6 +1374,33 @@ function navigateToMemoryItem(itemId, artifactKind, opts) {
   const target = { id, kind, expandEvidence };
   STATE.maPendingSelectTarget = target;
 
+  if (STATE.maMdOnly && STATE.maMdIndex && STATE.maMdIndex.enabled) {
+    const allMd = _maFlattenMdCards(STATE.maMdIndex);
+    const hit = allMd.find((c) => c.id === id || c.rel_path === id);
+    if (hit) {
+      STATE.maPendingSelectTarget = null;
+      STATE.maMdSelectedPath = hit.rel_path;
+      STATE.maMdShowCreate = false;
+      STATE.maMdEditing = false;
+      STATE.maMdEditDraft = null;
+      STATE.maMdFilterStatus = "all";
+      if (STATE.project && hit.project !== STATE.project) _maClearSidebarProjectFilter();
+      if (STATE.tab !== "memory" && typeof switchTab === "function") {
+        switchTab("memory");
+      } else {
+        renderMemory();
+        _maLoadMdCard(hit.rel_path);
+      }
+      return;
+    }
+    if (STATE.tab !== "memory" && typeof switchTab === "function") {
+      switchTab("memory");
+    } else {
+      loadMemoryLibrary({ silent: true });
+    }
+    return;
+  }
+
   const applied = _maApplySelectedTargetFromAtlas(target);
   if (!applied) {
     if (STATE.maQuery && STATE.maQuery.trim()) STATE.maQuery = "";
@@ -1397,6 +1430,10 @@ function navigateToMemoryFocus(focusId, nodeKind, label) {
   _maStateInit();
   const fid = String(focusId || "").trim();
   if (!fid) return;
+  if (STATE.maMdOnly) {
+    navigateToMemoryItem(fid, nodeKind);
+    return;
+  }
   const kind = String(nodeKind || _maInferKindFromId(fid));
   const title = String(label || fid);
 
@@ -1454,7 +1491,11 @@ if (typeof window !== "undefined" && !window.__rmAtlasFocusHashBound) {
     _maPendingFocusHashId = fid;
     if (STATE.tab === "memory") {
       _maPendingFocusHashId = null;
-      _maOpenGraphEgo(fid, _maInferKindFromId(fid), fid);
+      if (STATE.maMdOnly) {
+        navigateToMemoryItem(fid);
+      } else {
+        _maOpenGraphEgo(fid, _maInferKindFromId(fid), fid);
+      }
     }
   }, true);
 }
@@ -1607,6 +1648,109 @@ async function loadMemoryLibrary(opts) {
     _maInitialFocusConsumed = true;
   }
 
+  const seq = ++_maAtlasReqSeq;
+  const silent = Boolean(opts && opts.silent);
+
+  // Markdown-First Single-Source Detection: when `<data_dir>/memory/` is active,
+  // Memory tab operates exclusively on pure Markdown files (zero SQLite atlas clutter).
+  // Cache negative probes so legacy atlas actions stay synchronous without extra round-trips.
+  const shouldProbeMd = !STATE.maMdProbeDisabled || Boolean(opts && opts.reprobeMd);
+  if (shouldProbeMd) {
+    try {
+      const mdRes = await fetch("/api/v2/md-memory/index?include_archived=true");
+      if (seq !== _maAtlasReqSeq) return;
+      if (mdRes && mdRes.ok) {
+        const mdIdx = await mdRes.json();
+        if (seq !== _maAtlasReqSeq) return;
+        if (mdIdx && mdIdx.enabled === true) {
+          STATE.maMdProbeDisabled = false;
+          STATE.maMdOnly = true;
+          STATE.maMdIndex = mdIdx;
+          STATE.maMdError = "";
+          STATE.maMdLoading = false;
+          STATE.maLoading = false;
+          STATE.maLens = "markdown";
+          STATE.maViewMode = "tree";
+          _maSyncSidebarFromMdIndex(mdIdx);
+          if (
+            STATE.maMdFilterStatus === "needs_review"
+            && Number((mdIdx.counts && mdIdx.counts.pending_review) || 0) === 0
+          ) {
+            STATE.maMdFilterStatus = "all";
+          }
+
+          const prevPath = STATE.maMdSelectedPath || "";
+          // Resolve optional focus target (from Today / sidebar project click / hash)
+          const allMdCards = _maFlattenMdCards(mdIdx);
+          if (STATE.maPendingSelectTarget) {
+            const targetId = String(STATE.maPendingSelectTarget.id || "");
+            STATE.maPendingSelectTarget = null;
+            const found = targetId ? allMdCards.find((c) => c.id === targetId || c.rel_path === targetId) : null;
+            if (found) {
+              STATE.maMdSelectedPath = found.rel_path;
+              STATE.maMdFilterStatus = "all";
+            }
+          } else if (_maPendingFocusHashId) {
+            const fid = _maPendingFocusHashId;
+            _maPendingFocusHashId = null;
+            const found = allMdCards.find((c) => c.id === fid || c.rel_path === fid);
+            if (found) {
+              STATE.maMdSelectedPath = found.rel_path;
+              STATE.maMdFilterStatus = "all";
+            }
+          } else if (STATE.project && STATE.project !== _maLastSidebarProject) {
+            _maLastSidebarProject = STATE.project;
+            const projReadme = allMdCards.find(
+              (c) => c.project === STATE.project && c.kind === "project",
+            ) || allMdCards.find((c) => c.project === STATE.project);
+            if (projReadme) STATE.maMdSelectedPath = projReadme.rel_path;
+          } else if (!STATE.project && _maLastSidebarProject) {
+            _maLastSidebarProject = "";
+          }
+
+          if (!STATE.maMdSelectedPath) STATE.maMdSelectedPath = "MEMORY.md";
+          if (
+            STATE.maMdSelectedPath !== "MEMORY.md"
+            && !allMdCards.some((c) => c.rel_path === STATE.maMdSelectedPath)
+          ) {
+            STATE.maMdSelectedPath = "MEMORY.md";
+            STATE.maMdCardDetail = null;
+          }
+          const pathChanged = Boolean(prevPath && prevPath !== STATE.maMdSelectedPath);
+          if (pathChanged) {
+            _maResetMdEditState();
+            STATE.maMdCardDetail = null;
+          }
+          if (STATE.tab === "memory") renderMemory();
+          if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+          else if (typeof renderSidebar === "function") renderSidebar();
+          if (STATE.maMdSelectedPath && STATE.maMdSelectedPath !== "MEMORY.md") {
+            const editingSameCard = !pathChanged && (STATE.maMdEditing || STATE.maMdShowCreate);
+            if (!editingSameCard) {
+              const keepInPlace = Boolean(
+                silent
+                && !pathChanged
+                && STATE.maMdCardDetail
+                && STATE.maMdCardDetail.card
+                && STATE.maMdCardDetail.card.rel_path === STATE.maMdSelectedPath,
+              );
+              await _maLoadMdCard(STATE.maMdSelectedPath, { silent: keepInPlace });
+            }
+          }
+          return;
+        }
+        // Valid non-enabled response: disable future probes for legacy sessions
+        STATE.maMdProbeDisabled = true;
+      }
+    } catch (_) {
+      // Fall back to legacy atlas path if md-memory endpoint is unavailable or uninitialized.
+    }
+    if (seq !== _maAtlasReqSeq) return;
+  }
+
+  STATE.maMdOnly = false;
+  if (STATE.maLens === "markdown" && !STATE.maLensExplicit) STATE.maLens = "about";
+
   // Sync sidebar project selection into Lens 2 (活跃项目)
   if (STATE.project && STATE.project !== _maLastSidebarProject) {
     _maLastSidebarProject = STATE.project;
@@ -1620,8 +1764,6 @@ async function loadMemoryLibrary(opts) {
     _maLastSidebarProject = "";
   }
 
-  const seq = ++_maAtlasReqSeq;
-  const silent = Boolean(opts && opts.silent);
   STATE.maLoadingMore = false;
   STATE.maGroupVisibleLimits = {};
   if (!silent) STATE.maLoading = true;
@@ -3378,6 +3520,11 @@ function renderMemory() {
   const el = document.getElementById("tab-memory");
   if (!el) return;
 
+  if (STATE.maMdOnly) {
+    _maRenderMarkdownOnlyPage(el);
+    return;
+  }
+
   const atlas = STATE.memAtlas;
   if (!atlas) {
     el.innerHTML = `<div class="ma-loading-center"><div class="empty">${STATE.maLoading ? "正在加载记忆…" : "正在准备记忆…"}</div></div>`;
@@ -4496,7 +4643,14 @@ function _maBindEvents(host) {
       }
     } else if (act === "clear-search") {
       clearTimeout(_maSearchTimer);
+      clearTimeout(_maMdSearchTimer);
+      ++_maMdSearchSeq;
       STATE.maQuery = "";
+      STATE.maMdSearchHits = null;
+      if (STATE.maMdOnly || STATE.maLens === "markdown") {
+        renderMemory();
+        return;
+      }
       STATE.maSelectedProfileKey = null;
       STATE.maSelectedKey = null;
       STATE.memSelectedId = null;
@@ -4935,15 +5089,61 @@ function _maBindEvents(host) {
     } else if (act === "goto-today") {
       if (typeof switchTab === "function") switchTab("today");
     } else if (act === "md-select-file") {
+      ev.preventDefault();
       const rel = btn.dataset.path || "MEMORY.md";
       STATE.maMdSelectedPath = rel;
-      STATE.maMdEditing = false;
-      STATE.maMdEditDraft = null;
-      STATE.maMdConfirmDeletePath = "";
-      STATE.maMdShowCreate = false;
-      STATE.maMdConflictMsg = "";
+      _maResetMdEditState();
+      if (rel === "MEMORY.md") {
+        ++_maMdCardReqSeq;
+        STATE.maMdCardLoading = false;
+        renderMemory();
+      } else {
+        _maLoadMdCard(rel);
+      }
+      const canvasScroll = host.querySelector(".mv2-canvas-scroll");
+      if (canvasScroll && typeof canvasScroll.scrollTo === "function") {
+        canvasScroll.scrollTo({ top: 0, behavior: "instant" });
+      }
+    } else if (act === "md-set-read-mode") {
+      STATE.maMdReadMode = btn.dataset.value === "source" ? "source" : "rendered";
       renderMemory();
-      if (rel !== "MEMORY.md") _maLoadMdCard(rel);
+    } else if (act === "md-set-edit-tab") {
+      _maCaptureMdEditDraft();
+      STATE.maMdEditTab = btn.dataset.value === "preview" ? "preview" : "edit";
+      renderMemory();
+    } else if (act === "md-set-create-tab") {
+      _maCaptureMdCreateDraft();
+      STATE.maMdCreateTab = btn.dataset.value === "preview" ? "preview" : "edit";
+      renderMemory();
+    } else if (act === "md-clear-pending-filter") {
+      STATE.maMdFilterStatus = "all";
+      renderMemory();
+    } else if (act === "md-toggle-pending-filter") {
+      const nextFilter = STATE.maMdFilterStatus === "needs_review" ? "all" : "needs_review";
+      STATE.maMdFilterStatus = nextFilter;
+      _maResetMdEditState();
+      let autoLoadPath = "";
+      if (nextFilter === "needs_review" && STATE.maMdIndex) {
+        const projFilter = String(STATE.project || "").trim();
+        const pendingCards = _maFlattenMdCards(STATE.maMdIndex).filter((c) => (
+          c.status === "needs_review"
+          && (!projFilter || String(c.project || "").trim() === projFilter)
+        ));
+        const curStillPending = pendingCards.some((c) => c.rel_path === STATE.maMdSelectedPath);
+        if (!curStillPending && pendingCards.length) {
+          STATE.maMdSelectedPath = pendingCards[0].rel_path;
+          autoLoadPath = pendingCards[0].rel_path;
+        }
+      }
+      if (autoLoadPath) {
+        _maLoadMdCard(autoLoadPath);
+      } else {
+        renderMemory();
+      }
+    } else if (act === "md-approve-card") {
+      _maSetMdCardStatus(btn.dataset.path || "", "active");
+    } else if (act === "md-restore-card") {
+      _maSetMdCardStatus(btn.dataset.path || "", "active");
     } else if (act === "md-reveal") {
       const rel = btn.dataset.path || "";
       const mode = btn.dataset.mode || "finder";
@@ -4955,20 +5155,24 @@ function _maBindEvents(host) {
     } else if (act === "md-reload-card") {
       STATE.maMdEditing = false;
       STATE.maMdEditDraft = null;
+      STATE.maMdEditTab = "edit";
       STATE.maMdConflictMsg = "";
       _maLoadMdCard(STATE.maMdSelectedPath || "");
     } else if (act === "md-start-edit") {
       STATE.maMdEditing = true;
       STATE.maMdEditDraft = null;
+      STATE.maMdEditTab = "edit";
       STATE.maMdConfirmDeletePath = "";
       STATE.maMdConflictMsg = "";
       renderMemory();
     } else if (act === "md-cancel-edit") {
       STATE.maMdEditing = false;
       STATE.maMdEditDraft = null;
+      STATE.maMdEditTab = "edit";
       STATE.maMdConflictMsg = "";
       renderMemory();
     } else if (act === "md-save-edit") {
+      _maCaptureMdEditDraft();
       _maSaveMdCardEdit();
     } else if (act === "md-archive-card") {
       STATE.maMdConfirmDeletePath = "";
@@ -4988,18 +5192,51 @@ function _maBindEvents(host) {
     } else if (act === "md-open-create") {
       STATE.maMdShowCreate = !STATE.maMdShowCreate;
       STATE.maMdEditing = false;
+      STATE.maMdCreateTab = "edit";
       STATE.maMdConfirmDeletePath = "";
       renderMemory();
     } else if (act === "md-cancel-create") {
       STATE.maMdShowCreate = false;
+      STATE.maMdCreateDraft = null;
+      STATE.maMdCreateTab = "edit";
       renderMemory();
     } else if (act === "md-submit-create") {
+      _maCaptureMdCreateDraft();
       _maCreateMdCard();
     } else if (act === "md-copy-raw") {
       const txt = STATE.maMdSelectedPath === "MEMORY.md"
         ? String((STATE.maMdIndex && STATE.maMdIndex.memory_md) || "")
-        : String((STATE.maMdCardDetail && STATE.maMdCardDetail.markdown_raw) || "");
+        : String(
+          (STATE.maMdCardDetail && (STATE.maMdCardDetail.markdown_raw || (STATE.maMdCardDetail.card && STATE.maMdCardDetail.card.body)))
+          || "",
+        );
       if (txt && typeof copyTextVal === "function") copyTextVal(txt, "已复制 Markdown 内容");
+    }
+  });
+
+  let _maSearchComposing = false;
+  host.addEventListener("compositionstart", (ev) => {
+    const t = ev.target;
+    if (t && (t.id === "maSearchInput" || t.id === "maHistorySearchInput")) {
+      _maSearchComposing = true;
+    }
+  });
+  host.addEventListener("compositionend", (ev) => {
+    const t = ev.target;
+    if (t && (t.id === "maSearchInput" || t.id === "maHistorySearchInput")) {
+      _maSearchComposing = false;
+      STATE.maQuery = t.value || "";
+      if (STATE.maMdOnly || STATE.maLens === "markdown") {
+        clearTimeout(_maMdSearchTimer);
+        ++_maMdSearchSeq;
+        STATE.maMdSearchHits = null;
+        renderMemory();
+        _maScheduleMdBodySearch(STATE.maQuery);
+      } else {
+        renderMemory();
+        clearTimeout(_maSearchTimer);
+        _maSearchTimer = setTimeout(() => loadMemoryLibrary({ silent: true }), 220);
+      }
     }
   });
 
@@ -5008,13 +5245,18 @@ function _maBindEvents(host) {
     if (!t) return;
     if (t.id === "maSearchInput" || t.id === "maHistorySearchInput") {
       STATE.maQuery = t.value || "";
+      if (_maSearchComposing) return;
       STATE.maGroupVisibleLimits = {};
       STATE.maExplicitSelection = false;
       STATE.maSelectedProfileKey = null;
       STATE.maReverseRawId = null;
       STATE.maSelectedEpisodeNode = null;
-      if (STATE.maLens === "markdown") {
+      if (STATE.maMdOnly || STATE.maLens === "markdown") {
+        clearTimeout(_maMdSearchTimer);
+        ++_maMdSearchSeq;
+        STATE.maMdSearchHits = null;
         renderMemory();
+        _maScheduleMdBodySearch(STATE.maQuery);
         return;
       }
       if (!STATE.maQuery) {
@@ -5027,6 +5269,10 @@ function _maBindEvents(host) {
       _maSearchTimer = setTimeout(() => {
         loadMemoryLibrary({ silent: true });
       }, 220);
+    } else if (t.id === "ma_md_ed_title" || t.id === "ma_md_ed_body") {
+      _maCaptureMdEditDraft();
+    } else if (t.id === "ma_md_new_title" || t.id === "ma_md_new_body" || t.id === "ma_md_new_kind" || t.id === "ma_md_new_proj") {
+      _maCaptureMdCreateDraft();
     } else if (t.dataset && t.dataset.maDraft) {
       _maCaptureComposeDraft();
     } else if (t.dataset && t.dataset.maEdDraft) {
@@ -5061,6 +5307,8 @@ function _maBindEvents(host) {
       }
       if (projField) projField.style.opacity = isProj ? "" : "0.55";
       _maCaptureEditDraft();
+    } else if (t.id === "ma_md_new_kind" || t.id === "ma_md_new_proj") {
+      _maCaptureMdCreateDraft();
     } else if (t.dataset && t.dataset.maDraft) {
       _maCaptureComposeDraft();
     } else if (t.dataset && t.dataset.maEdDraft) {
@@ -5111,9 +5359,147 @@ if (typeof document !== "undefined" && !document.__rmAtlasPopCloseBound) {
 const loadMemoryAtlas = loadMemoryLibrary;
 const renderMemoryAtlas = renderMemory;
 
-// ==================== Pure-Markdown Memory Lens (REC-306) ====================
+// ==================== Pure-Markdown Memory View (Markdown-First Single Source) ====================
 
 let _maMdCardReqSeq = 0;
+let _maMdSearchSeq = 0;
+let _maMdSearchTimer = null;
+
+const _MD_KIND_LABELS = {
+  user_profile: "个人档案",
+  project: "项目总览",
+  decision: "决策",
+  preference: "偏好",
+  workflow: "工作流",
+  fact: "事实",
+  commitment: "承诺",
+  note: "笔记",
+};
+
+const _MD_STATUS_LABELS = {
+  active: "生效中",
+  needs_review: "待核对",
+  archived: "已归档",
+  superseded: "已取代",
+  retracted: "已撤回",
+};
+
+function _maFlattenMdCards(idx) {
+  const g = (idx && idx.groups) || {};
+  return [
+    ...(g.projects || []),
+    ...(g.user || []),
+    ...(g.decisions || []),
+    ...(g.archive || []),
+  ];
+}
+
+function _maSyncSidebarFromMdIndex(idx) {
+  if (!idx || !idx.enabled) return;
+  const groups = idx.groups || {};
+  const counts = {};
+  const profSlugs = [];
+  (groups.projects || []).forEach((c) => {
+    const p = String(c.project || "").trim();
+    if (!p) return;
+    counts[p] = (counts[p] || 0) + 1;
+    if (c.kind === "project" && !profSlugs.includes(p)) profSlugs.push(p);
+  });
+  STATE.memAtlasGlobalCounts = counts;
+  STATE.memAtlasGlobalProfiles = profSlugs;
+  STATE.memAtlasGlobalActiveTotal = Number((idx.counts && idx.counts.active) || 0);
+}
+
+function _maResetMdEditState() {
+  STATE.maMdEditing = false;
+  STATE.maMdEditDraft = null;
+  STATE.maMdEditTab = "edit";
+  STATE.maMdShowCreate = false;
+  STATE.maMdCreateDraft = null;
+  STATE.maMdCreateTab = "edit";
+  STATE.maMdConflictMsg = "";
+  STATE.maMdConfirmDeletePath = "";
+}
+
+function _maStripDuplicateLeadingH1(body, title) {
+  let raw = String(body || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (typeof _parseYamlFrontmatter === "function") {
+    raw = _parseYamlFrontmatter(raw).body;
+  }
+  const cleanTitle = String(title || "").trim().toLowerCase();
+  if (!cleanTitle) return raw;
+  const lines = raw.split("\n");
+  let firstIdx = 0;
+  while (firstIdx < lines.length && !lines[firstIdx].trim()) firstIdx++;
+  if (firstIdx >= lines.length) return raw;
+  const m = lines[firstIdx].match(/^[ \t]{0,3}#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+  if (m && m[1].trim().toLowerCase() === cleanTitle) {
+    return lines.slice(firstIdx + 1).join("\n").replace(/^\n+/, "");
+  }
+  return raw;
+}
+
+function _maRenderMdProse(rawMd, opts) {
+  const options = opts || {};
+  if (typeof renderSafeMarkdown === "function") {
+    return renderSafeMarkdown(rawMd || "", {
+      stripFrontmatter: options.stripFrontmatter !== false,
+      showFrontmatter: Boolean(options.showFrontmatter),
+      resolveRelativeMdLink: options.resolveRelativeMdLink !== false,
+      enableWikiLinks: false,
+      emptyText: options.emptyText != null ? options.emptyText : "（暂无正文内容）",
+    });
+  }
+  return `<pre class="mdm-pre">${esc(rawMd || "")}</pre>`;
+}
+
+function _maCaptureMdEditDraft() {
+  const titleEl = document.getElementById("ma_md_ed_title");
+  const bodyEl = document.getElementById("ma_md_ed_body");
+  if (!titleEl && !bodyEl) return;
+  const prev = STATE.maMdEditDraft || {};
+  STATE.maMdEditDraft = {
+    title: titleEl ? titleEl.value : (prev.title || ""),
+    body: bodyEl ? bodyEl.value : (prev.body || ""),
+  };
+}
+
+function _maCaptureMdCreateDraft() {
+  const titleEl = document.getElementById("ma_md_new_title");
+  const bodyEl = document.getElementById("ma_md_new_body");
+  const kindEl = document.getElementById("ma_md_new_kind");
+  const projEl = document.getElementById("ma_md_new_proj");
+  if (!titleEl && !bodyEl && !kindEl && !projEl) return;
+  const prev = STATE.maMdCreateDraft || {};
+  STATE.maMdCreateDraft = {
+    title: titleEl ? titleEl.value : (prev.title || ""),
+    body: bodyEl ? bodyEl.value : (prev.body || ""),
+    kind: kindEl ? kindEl.value : (prev.kind || "preference"),
+    project: projEl ? projEl.value : (prev.project || ""),
+  };
+}
+
+function _maScheduleMdBodySearch(rawQuery) {
+  clearTimeout(_maMdSearchTimer);
+  const q = String(rawQuery || "").trim();
+  if (q.length < 2) {
+    STATE.maMdSearchHits = null;
+    return;
+  }
+  const seq = ++_maMdSearchSeq;
+  _maMdSearchTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(
+        `/api/v2/md-memory/cards?q=${encodeURIComponent(q)}&include_archived=true&limit=100`,
+      );
+      if (!res.ok || seq !== _maMdSearchSeq) return;
+      const data = await res.json();
+      if (seq !== _maMdSearchSeq || String(STATE.maQuery || "").trim() !== q) return;
+      STATE.maMdSearchHits = new Set((data.items || []).map((it) => String(it.rel_path || "")));
+      renderMemory();
+    } catch (_) {}
+  }, 180);
+}
 
 async function _maLoadMdIndex(opts = {}) {
   STATE.maMdLoading = true;
@@ -5124,6 +5510,18 @@ async function _maLoadMdIndex(opts = {}) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     STATE.maMdIndex = await res.json();
     STATE.maMdError = "";
+    if (STATE.maMdIndex && STATE.maMdIndex.enabled) {
+      STATE.maMdProbeDisabled = false;
+      _maSyncSidebarFromMdIndex(STATE.maMdIndex);
+      if (
+        STATE.maMdFilterStatus === "needs_review"
+        && Number((STATE.maMdIndex.counts && STATE.maMdIndex.counts.pending_review) || 0) === 0
+      ) {
+        STATE.maMdFilterStatus = "all";
+      }
+      if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+      else if (typeof renderSidebar === "function") renderSidebar();
+    }
     if (!STATE.maMdSelectedPath) STATE.maMdSelectedPath = "MEMORY.md";
   } catch (err) {
     STATE.maMdError = String((err && err.message) || err || "加载 Markdown 记忆失败");
@@ -5132,16 +5530,19 @@ async function _maLoadMdIndex(opts = {}) {
     renderMemory();
   }
   if (!STATE.maMdError && STATE.maMdSelectedPath && STATE.maMdSelectedPath !== "MEMORY.md") {
-    await _maLoadMdCard(STATE.maMdSelectedPath);
+    await _maLoadMdCard(STATE.maMdSelectedPath, { silent: Boolean(opts && opts.silent) });
   }
 }
 
-async function _maLoadMdCard(relPath) {
+async function _maLoadMdCard(relPath, opts) {
   if (!relPath || relPath === "MEMORY.md") return;
+  const silent = Boolean(opts && opts.silent);
   const seq = ++_maMdCardReqSeq;
-  STATE.maMdCardLoading = true;
-  STATE.maMdCardDetail = null;
-  renderMemory();
+  if (!silent) {
+    STATE.maMdCardLoading = true;
+    STATE.maMdCardDetail = null;
+    renderMemory();
+  }
   try {
     const res = await fetch(`/api/v2/md-memory/card?path=${encodeURIComponent(relPath)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -5197,8 +5598,9 @@ async function _maSaveMdCardEdit() {
   if (!detail || !detail.card) return;
   const titleEl = document.getElementById("ma_md_ed_title");
   const bodyEl = document.getElementById("ma_md_ed_body");
-  const title = String((titleEl && titleEl.value) || "").trim();
-  const body = String((bodyEl && bodyEl.value) || "").trim();
+  const draft = STATE.maMdEditDraft || {};
+  const title = String((titleEl ? titleEl.value : draft.title) || "").trim();
+  const body = String((bodyEl ? bodyEl.value : draft.body) || "").trim();
   if (!title || !body) {
     if (typeof showToast === "function") showToast("标题和正文不能为空");
     return;
@@ -5218,6 +5620,7 @@ async function _maSaveMdCardEdit() {
     const data = await res.json().catch(() => ({}));
     if (res.status === 409) {
       STATE.maMdEditDraft = { title, body };
+      STATE.maMdEditTab = "edit";
       STATE.maMdConflictMsg = "磁盘上的文件已被外部编辑器修改，请复制当前草稿或点击「重新加载最新版」后再保存。";
       renderMemory();
       return;
@@ -5225,19 +5628,58 @@ async function _maSaveMdCardEdit() {
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     STATE.maMdEditing = false;
     STATE.maMdEditDraft = null;
+    STATE.maMdEditTab = "edit";
     STATE.maMdConflictMsg = "";
     if (typeof showToast === "function") showToast("已保存 Markdown 文件");
     await _maLoadMdIndex({ silent: true });
+    _maSyncTodayAfterMutation();
   } catch (err) {
     if (typeof showToast === "function") showToast(`保存失败：${err.message || err}`);
   }
 }
 
+async function _maSetMdCardStatus(relPath, nextStatus) {
+  const detail = STATE.maMdCardDetail;
+  if (!relPath || !detail || !detail.card || detail.card.rel_path !== relPath) return;
+  const c = detail.card;
+  try {
+    const res = await fetch("/api/v2/md-memory/card", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        card_id: c.id,
+        rel_path: c.rel_path,
+        title: c.title,
+        body: c.body,
+        status: nextStatus,
+        expected_sha256: c.sha256,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (data.card && data.card.rel_path) {
+      STATE.maMdSelectedPath = data.card.rel_path;
+    }
+    if (typeof showToast === "function") {
+      showToast(nextStatus === "active" ? "已设为生效中" : "已更新状态");
+    }
+    await _maLoadMdIndex({ silent: true });
+    _maSyncTodayAfterMutation();
+  } catch (err) {
+    if (typeof showToast === "function") showToast(`状态更新失败：${err.message || err}`);
+  }
+}
+
 async function _maCreateMdCard() {
-  const title = String(document.getElementById("ma_md_new_title")?.value || "").trim();
-  const body = String(document.getElementById("ma_md_new_body")?.value || "").trim();
-  const kind = String(document.getElementById("ma_md_new_kind")?.value || "preference").trim();
-  const project = String(document.getElementById("ma_md_new_proj")?.value || "").trim() || null;
+  const titleEl = document.getElementById("ma_md_new_title");
+  const bodyEl = document.getElementById("ma_md_new_body");
+  const kindEl = document.getElementById("ma_md_new_kind");
+  const projEl = document.getElementById("ma_md_new_proj");
+  const draft = STATE.maMdCreateDraft || {};
+  const title = String((titleEl ? titleEl.value : draft.title) || "").trim();
+  const body = String((bodyEl ? bodyEl.value : draft.body) || "").trim();
+  const kind = String((kindEl ? kindEl.value : draft.kind) || "preference").trim();
+  const project = String((projEl ? projEl.value : draft.project) || "").trim() || null;
   if (!title || !body) {
     if (typeof showToast === "function") showToast("标题和正文不能为空");
     return;
@@ -5251,9 +5693,12 @@ async function _maCreateMdCard() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     STATE.maMdShowCreate = false;
+    STATE.maMdCreateDraft = null;
+    STATE.maMdCreateTab = "edit";
     STATE.maMdSelectedPath = (data.card && data.card.rel_path) || "MEMORY.md";
     if (typeof showToast === "function") showToast("已写入 Markdown 卡片");
     await _maLoadMdIndex({ silent: true });
+    _maSyncTodayAfterMutation();
   } catch (err) {
     if (typeof showToast === "function") showToast(`创建失败：${err.message || err}`);
   }
@@ -5277,6 +5722,7 @@ async function _maArchiveMdCard(relPath) {
     STATE.maMdSelectedPath = (data.card && data.card.rel_path) || "MEMORY.md";
     if (typeof showToast === "function") showToast("已移入 archive/ 归档");
     await _maLoadMdIndex({ silent: true });
+    _maSyncTodayAfterMutation();
   } catch (err) {
     if (typeof showToast === "function") showToast(`归档失败：${err.message || err}`);
   }
@@ -5300,12 +5746,93 @@ async function _maDeleteMdCard(relPath) {
     STATE.maMdCardDetail = null;
     if (typeof showToast === "function") showToast("已删除 Markdown 文件");
     await _maLoadMdIndex({ silent: true });
+    _maSyncTodayAfterMutation();
   } catch (err) {
     if (typeof showToast === "function") showToast(`删除失败：${err.message || err}`);
   }
 }
 
-function _maRenderMarkdownView() {
+function _maRenderMarkdownOnlyPage(el) {
+  const idx = STATE.maMdIndex || {};
+  const counts = idx.counts || {};
+  const activeCnt = Number(counts.active || 0);
+  const pendingCnt = Number(counts.pending_review || 0);
+  const tocLines = Number(idx.memory_md_lines || 0);
+  const tocCap = Number(idx.memory_md_cap || 50);
+  const countText = `${fmtNum(activeCnt)} 篇生效 · MEMORY.md ${tocLines}/${tocCap} 行`;
+
+  const headerHtml = `
+    <header class="ma-topbar mv2-topbar mdm-topbar">
+      <div class="mv2-header-inner">
+        <div class="mv2-header-l">
+          <div class="mv2-title-group">
+            <h1 class="mv2-title">记忆</h1>
+            <span class="mv2-count tnum">${esc(countText)}</span>
+          </div>
+          ${pendingCnt > 0 || STATE.maMdFilterStatus === "needs_review" ? `
+            <button
+              type="button"
+              class="mdm-pending-chip ${STATE.maMdFilterStatus === "needs_review" ? "on" : ""}"
+              data-ma-action="md-toggle-pending-filter"
+              aria-pressed="${STATE.maMdFilterStatus === "needs_review" ? "true" : "false"}"
+              title="筛选待核对的 Markdown 记忆卡片"
+            >待核对 ${pendingCnt}</button>
+          ` : ""}
+          ${STATE.project ? `
+            <button type="button" class="ma-active-chip" data-ma-action="clear-sidebar-project" title="查看全部记忆文件">
+              <span>项目：${esc(STATE.project)}</span>
+              <span aria-hidden="true">×</span>
+            </button>
+          ` : ""}
+        </div>
+
+        <div class="mv2-header-r">
+          <div class="mv2-search-pill">
+            <span class="mv2-search-ic">${_MA_SVG.search}</span>
+            <input
+              id="maSearchInput"
+              class="mv2-search-input"
+              type="search"
+              value="${esc(STATE.maQuery || "")}"
+              placeholder="搜 Markdown 记忆…"
+              aria-label="搜 Markdown 记忆"
+            />
+            ${STATE.maQuery
+              ? `<button type="button" class="mv2-search-clear" data-ma-action="clear-search" aria-label="清空搜索">×</button>`
+              : ""}
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder" title="在 Finder 中打开 memory/ 目录">Finder</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex" title="扫描外部修改并重新生成 MEMORY.md">重建索引</button>
+          <button
+            type="button"
+            class="md-btn ${STATE.maMdShowCreate ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact"
+            data-ma-action="md-open-create"
+            aria-pressed="${STATE.maMdShowCreate ? "true" : "false"}"
+          >+ 记一条</button>
+        </div>
+      </div>
+    </header>
+  `;
+
+  const html = `
+    <div class="ma-shell mv2-shell mdm-only-shell">
+      ${headerHtml}
+      <div class="mv2-canvas-scroll">
+        ${_maRenderMarkdownView({ hideRailBar: true })}
+      </div>
+    </div>
+  `;
+
+  if (typeof patchInnerHtmlPreservingState === "function") {
+    patchInnerHtmlPreservingState(el, html);
+  } else {
+    el.innerHTML = html;
+  }
+  _maBindEvents(el);
+}
+
+function _maRenderMarkdownView(opts) {
+  const hideRailBar = Boolean(opts && opts.hideRailBar);
   const idx = STATE.maMdIndex;
   if (STATE.maMdLoading && !idx) {
     return `<div class="mv2-stage"><div class="ma-loading-box">正在加载纯 Markdown 记忆目录…</div></div>`;
@@ -5335,15 +5862,24 @@ function _maRenderMarkdownView() {
   }
 
   const q = String(STATE.maQuery || "").trim().toLowerCase();
+  const bodyHits = STATE.maMdSearchHits instanceof Set ? STATE.maMdSearchHits : null;
+  const projFilter = String(STATE.project || "").trim();
+  const statusFilter = STATE.maMdFilterStatus === "needs_review" ? "needs_review" : "all";
   const selPath = STATE.maMdSelectedPath || "MEMORY.md";
+  const readMode = STATE.maMdReadMode === "source" ? "source" : "rendered";
   const groups = idx.groups || { user: [], projects: [], decisions: [], archive: [] };
+
   const matchCard = (c) => {
+    if (statusFilter === "needs_review" && c.status !== "needs_review") return false;
+    if (projFilter && String(c.project || "").trim() !== projFilter) return false;
     if (!q) return true;
+    if (bodyHits && bodyHits.has(String(c.rel_path || ""))) return true;
     return (
       String(c.title || "").toLowerCase().includes(q)
       || String(c.summary || "").toLowerCase().includes(q)
       || String(c.rel_path || "").toLowerCase().includes(q)
       || String(c.project || "").toLowerCase().includes(q)
+      || (Array.isArray(c.tags) && c.tags.some((t) => String(t).toLowerCase().includes(q)))
     );
   };
 
@@ -5363,70 +5899,126 @@ function _maRenderMarkdownView() {
     `;
   };
 
+  const groupsHtml = [
+    renderGroup("活跃项目 · projects/", groups.projects),
+    renderGroup("个人与规则 · user/", groups.user),
+    renderGroup("跨项目决策 · decisions/", groups.decisions),
+    renderGroup("历史归档 · archive/", groups.archive),
+  ].join("");
+
   const railHtml = `
     <aside class="mdm-rail">
-      <div class="mdm-rail-bar">
-        <span class="mdm-badge tnum">MEMORY.md · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
-        <div class="mdm-rail-acts">
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder">Finder</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex">重建索引</button>
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-open-create">+ 卡片</button>
+      ${!hideRailBar ? `
+        <div class="mdm-rail-bar">
+          <span class="mdm-badge tnum">MEMORY.md · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
+          <div class="mdm-rail-acts">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder">Finder</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex">重建索引</button>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-open-create">+ 卡片</button>
+          </div>
         </div>
-      </div>
+      ` : ""}
       <div class="mdm-list">
-        <button type="button" class="mdm-item ${selPath === "MEMORY.md" ? "on" : ""}" data-ma-action="md-select-file" data-path="MEMORY.md">
-          <span class="mdm-item-title">MEMORY.md（热目录索引）</span>
-          <span class="mdm-item-meta">plan-d-shallow · Agent 启动入口</span>
-        </button>
-        ${renderGroup("活跃项目 · projects/", groups.projects)}
-        ${renderGroup("个人与规则 · user/", groups.user)}
-        ${renderGroup("跨项目决策 · decisions/", groups.decisions)}
-        ${renderGroup("历史归档 · archive/", groups.archive)}
+        ${statusFilter === "all" && !projFilter ? `
+          <button type="button" class="mdm-item mdm-item--toc ${selPath === "MEMORY.md" ? "on" : ""}" data-ma-action="md-select-file" data-path="MEMORY.md">
+            <span class="mdm-item-title">MEMORY.md</span>
+            <span class="mdm-item-meta">热目录索引 · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
+          </button>
+        ` : ""}
+        ${groupsHtml || `
+          <div class="mdm-rail-empty">
+            <div>没有匹配的 Markdown 文件</div>
+            ${q ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="clear-search">清空搜索</button>` : ""}
+            ${statusFilter === "needs_review" ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-clear-pending-filter">显示全部文件</button>` : ""}
+          </div>
+        `}
       </div>
     </aside>
   `;
 
+  const renderModeSeg = () => `
+    <div class="md-seg mdm-view-seg" role="tablist" aria-label="文档查看模式">
+      <button type="button" class="md-seg-btn ${readMode === "rendered" ? "on" : ""}" role="tab" aria-selected="${readMode === "rendered" ? "true" : "false"}" data-ma-action="md-set-read-mode" data-value="rendered">阅读</button>
+      <button type="button" class="md-seg-btn ${readMode === "source" ? "on" : ""}" role="tab" aria-selected="${readMode === "source" ? "true" : "false"}" data-ma-action="md-set-read-mode" data-value="source">源码</button>
+    </div>
+  `;
+
   let detailHtml = "";
   if (STATE.maMdShowCreate) {
-    detailHtml = `
-      <section class="mv2-sheet ma-sheet mdm-sheet">
-        <div class="mdm-sheet-hd">
-          <strong>新建 Markdown 记忆卡片</strong>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-cancel-create">取消</button>
-        </div>
-        <div class="mdm-form">
-          <input id="ma_md_new_title" class="mdm-input" type="text" placeholder="卡片标题" />
-          <div class="mdm-form-row">
-            <select id="ma_md_new_kind" class="mdm-input">
-              <option value="preference">偏好 (preference)</option>
-              <option value="workflow">工作流 (workflow)</option>
-              <option value="decision">决策 (decision)</option>
-              <option value="fact">事实 (fact)</option>
-              <option value="commitment">承诺 (commitment)</option>
-            </select>
-            <input id="ma_md_new_proj" class="mdm-input" type="text" placeholder="项目 slug（留空为全局）" />
-          </div>
-          <textarea id="ma_md_new_body" class="mdm-textarea" rows="12" placeholder="输入纯 Markdown 正文…"></textarea>
-          <div class="mdm-sheet-acts">
-            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="md-submit-create">保存到 memory/</button>
-          </div>
-        </div>
-      </section>
-    `;
-  } else if (selPath === "MEMORY.md") {
+    const draft = STATE.maMdCreateDraft || {
+      title: "",
+      body: "",
+      kind: "preference",
+      project: projFilter || "",
+    };
+    const createTab = STATE.maMdCreateTab === "preview" ? "preview" : "edit";
     detailHtml = `
       <section class="mv2-sheet ma-sheet mdm-sheet">
         <div class="mdm-sheet-hd">
           <div>
-            <strong>MEMORY.md</strong>
-            <div class="mdm-path">${esc(idx.root || "")}/MEMORY.md</div>
+            <h2 class="mdm-doc-title">新建 Markdown 记忆</h2>
+            <div class="mdm-path">直接写入本地 memory/ 目录并更新 MEMORY.md</div>
           </div>
           <div class="mdm-sheet-acts">
+            <div class="md-seg mdm-view-seg" role="tablist" aria-label="新建编辑与预览">
+              <button type="button" class="md-seg-btn ${createTab === "edit" ? "on" : ""}" role="tab" aria-selected="${createTab === "edit" ? "true" : "false"}" data-ma-action="md-set-create-tab" data-value="edit">编辑</button>
+              <button type="button" class="md-seg-btn ${createTab === "preview" ? "on" : ""}" role="tab" aria-selected="${createTab === "preview" ? "true" : "false"}" data-ma-action="md-set-create-tab" data-value="preview">预览</button>
+            </div>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-cancel-create">取消</button>
+            <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="md-submit-create">保存到 memory/</button>
+          </div>
+        </div>
+        ${createTab === "preview" ? `
+          <article class="md-prose mdm-prose">
+            ${draft.title ? `<h1>${esc(draft.title)}</h1>` : ""}
+            ${_maRenderMdProse(_maStripDuplicateLeadingH1(draft.body, draft.title), {
+              resolveRelativeMdLink: false,
+              emptyText: "（在「编辑」标签中输入 Markdown 正文即可实时预览）",
+            })}
+          </article>
+        ` : `
+          <div class="mdm-form">
+            <input id="ma_md_new_title" class="mdm-input" type="text" value="${esc(draft.title || "")}" placeholder="卡片标题" />
+            <div class="mdm-form-row">
+              <select id="ma_md_new_kind" class="mdm-input">
+                <option value="preference" ${draft.kind === "preference" ? "selected" : ""}>偏好 (preference)</option>
+                <option value="workflow" ${draft.kind === "workflow" ? "selected" : ""}>工作流 (workflow)</option>
+                <option value="decision" ${draft.kind === "decision" ? "selected" : ""}>决策 (decision)</option>
+                <option value="fact" ${draft.kind === "fact" ? "selected" : ""}>事实 (fact)</option>
+                <option value="commitment" ${draft.kind === "commitment" ? "selected" : ""}>承诺 (commitment)</option>
+              </select>
+              <input id="ma_md_new_proj" class="mdm-input" type="text" value="${esc(draft.project || "")}" placeholder="项目 slug（留空为全局）" />
+            </div>
+            <textarea id="ma_md_new_body" class="mdm-textarea" rows="14" placeholder="支持完整 Markdown 语法（标题、列表、粗体、代码块、引用、链接）…">${esc(draft.body || "")}</textarea>
+          </div>
+        `}
+      </section>
+    `;
+  } else if (selPath === "MEMORY.md") {
+    const strippedToc = typeof _parseYamlFrontmatter === "function"
+      ? _parseYamlFrontmatter(idx.memory_md || "").body
+      : String(idx.memory_md || "").replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
+    const tocBody = _maStripDuplicateLeadingH1(strippedToc, "Memory");
+    detailHtml = `
+      <section class="mv2-sheet ma-sheet mdm-sheet">
+        <div class="mdm-sheet-hd">
+          <div>
+            <h2 class="mdm-doc-title">MEMORY.md</h2>
+            <div class="mdm-meta-chips">
+              <span class="mdm-chip">plan-d-shallow</span>
+              <span class="mdm-chip tnum">${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
+              <span class="mdm-path">${esc(idx.root || "")}/MEMORY.md</span>
+            </div>
+          </div>
+          <div class="mdm-sheet-acts">
+            ${renderModeSeg()}
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-copy-raw">复制</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-path="MEMORY.md" data-mode="editor">编辑器打开</button>
           </div>
         </div>
-        <pre class="mdm-pre">${esc(idx.memory_md || "")}</pre>
+        ${readMode === "source"
+          ? `<pre class="mdm-pre">${esc(idx.memory_md || "")}</pre>`
+          : `<article class="md-prose mdm-prose">${_maRenderMdProse(tocBody, { stripFrontmatter: false, emptyText: "（MEMORY.md 暂无索引条目）" })}</article>`}
       </section>
     `;
   } else if (STATE.maMdCardLoading) {
@@ -5438,6 +6030,7 @@ function _maRenderMarkdownView() {
         <p>${esc(STATE.maMdCardDetail.error)}</p>
         <div class="ma-empty-acts">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-reload-card">重试</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-select-file" data-path="MEMORY.md">返回 MEMORY.md</button>
         </div>
       </section>
     `;
@@ -5448,37 +6041,63 @@ function _maRenderMarkdownView() {
     const draftTitle = STATE.maMdEditDraft ? STATE.maMdEditDraft.title : (c.title || "");
     const draftBody = STATE.maMdEditDraft ? STATE.maMdEditDraft.body : (c.body || "");
     const confirmDel = STATE.maMdConfirmDeletePath === c.rel_path;
+    const kindLbl = _MD_KIND_LABELS[c.kind] || c.kind || "记忆";
+    const statusLbl = _MD_STATUS_LABELS[c.status] || c.status || "active";
     if (STATE.maMdEditing) {
+      const editTab = STATE.maMdEditTab === "preview" ? "preview" : "edit";
+      const liveTitle = draftTitle || c.title || c.rel_path;
       detailHtml = `
         <section class="mv2-sheet ma-sheet mdm-sheet">
           <div class="mdm-sheet-hd">
             <div>
-              <strong>编辑 ${esc(c.rel_path)}</strong>
-              <div class="mdm-path">SHA-256: ${esc(String(c.sha256 || "").slice(0, 12))}</div>
+              <h2 class="mdm-doc-title">编辑 ${esc(liveTitle)}</h2>
+              <div class="mdm-path">${esc(c.rel_path)} · SHA-256 ${esc(String(c.sha256 || "").slice(0, 12))}</div>
             </div>
             <div class="mdm-sheet-acts">
+              <div class="md-seg mdm-view-seg" role="tablist" aria-label="编辑与实时预览">
+                <button type="button" class="md-seg-btn ${editTab === "edit" ? "on" : ""}" role="tab" aria-selected="${editTab === "edit" ? "true" : "false"}" data-ma-action="md-set-edit-tab" data-value="edit">编辑</button>
+                <button type="button" class="md-seg-btn ${editTab === "preview" ? "on" : ""}" role="tab" aria-selected="${editTab === "preview" ? "true" : "false"}" data-ma-action="md-set-edit-tab" data-value="preview">预览</button>
+              </div>
               ${STATE.maMdConflictMsg ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-reload-card">重新加载最新版</button>` : ""}
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-cancel-edit">取消</button>
               <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="md-save-edit">保存</button>
             </div>
           </div>
           ${STATE.maMdConflictMsg ? `<div class="mdm-conflict">${esc(STATE.maMdConflictMsg)}</div>` : ""}
-          <div class="mdm-form">
-            <input id="ma_md_ed_title" class="mdm-input" type="text" value="${esc(draftTitle)}" />
-            <textarea id="ma_md_ed_body" class="mdm-textarea" rows="14">${esc(draftBody)}</textarea>
-          </div>
+          ${editTab === "preview" ? `
+            <article class="md-prose mdm-prose">
+              ${_maRenderMdProse(_maStripDuplicateLeadingH1(draftBody, liveTitle), { resolveRelativeMdLink: false })}
+            </article>
+          ` : `
+            <div class="mdm-form">
+              <input id="ma_md_ed_title" class="mdm-input" type="text" value="${esc(draftTitle)}" />
+              <textarea id="ma_md_ed_body" class="mdm-textarea" rows="16">${esc(draftBody)}</textarea>
+            </div>
+          `}
         </section>
       `;
     } else {
+      const displayBody = _maStripDuplicateLeadingH1(c.body || "", c.title || "");
+      const rawSource = String(STATE.maMdCardDetail.markdown_raw || c.body || "");
       detailHtml = `
         <section class="mv2-sheet ma-sheet mdm-sheet">
           <div class="mdm-sheet-hd">
-            <div>
-              <strong>${esc(c.title || c.rel_path)}</strong>
-              <div class="mdm-path">${esc(c.rel_path)} · ${esc(c.kind)} · ${esc(c.status)}${c.project ? ` · ${esc(c.project)}` : ""}</div>
+            <div class="mdm-hd-main">
+              <h2 class="mdm-doc-title">${esc(c.title || c.rel_path)}</h2>
+              <div class="mdm-meta-chips">
+                <span class="mdm-chip">${esc(kindLbl)}</span>
+                <span class="mdm-chip ${c.status === "needs_review" ? "mdm-chip--warn" : ""}">${esc(statusLbl)}</span>
+                ${c.project ? `<span class="mdm-chip">${esc(c.project)}</span>` : ""}
+                ${c.as_of ? `<span class="mdm-chip tnum">${esc(c.as_of)}</span>` : ""}
+                <span class="mdm-path">${esc(c.rel_path)}</span>
+              </div>
             </div>
             <div class="mdm-sheet-acts">
+              ${renderModeSeg()}
+              ${c.status === "needs_review" ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-approve-card" data-path="${esc(c.rel_path)}">核对通过</button>` : ""}
+              ${inArchive ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="md-restore-card" data-path="${esc(c.rel_path)}">恢复生效</button>` : ""}
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-start-edit">编辑</button>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-copy-raw">复制</button>
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-path="${esc(c.rel_path)}" data-mode="editor">编辑器打开</button>
               ${!inArchive ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
               ${confirmDel
@@ -5486,15 +6105,17 @@ function _maRenderMarkdownView() {
                 : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-delete-card" data-path="${esc(c.rel_path)}">删除</button>`}
             </div>
           </div>
-          <pre class="mdm-pre">${esc(c.body || "")}</pre>
+          ${readMode === "source"
+            ? `<pre class="mdm-pre">${esc(rawSource)}</pre>`
+            : `<article class="md-prose mdm-prose">${_maRenderMdProse(displayBody)}</article>`}
           ${evs.length ? `
             <details class="mdm-ev-box">
               <summary>L0 原始证据溯源（${evs.length} 条 · 存于 .raw-memory-manifest.json）</summary>
               <div class="mdm-ev-list">
                 ${evs.map((e) => `
                   <div class="mdm-ev-row">
-                    <span class="mdm-ev-meta">${esc(e.source || "unknown")} · ${esc(e.id || "")}${e.missing ? " (已缺失)" : ""}${e.deleted ? " (已删除)" : ""}${e.restricted ? " (隐私受限)" : ""}</span>
-                    <div class="mdm-ev-snip">${esc(e.restricted ? "该原始证据已设为隐私受限" : (e.snippet || e.title || ""))}</div>
+                    <span class="mdm-ev-meta">${esc(_maSourceLabel(e.source || "unknown"))} · ${esc(e.id || "")}${e.missing ? " (已缺失)" : ""}${e.deleted ? " (已删除)" : ""}${e.restricted ? " (隐私受限)" : ""}</span>
+                    <div class="mdm-ev-snip">${esc(e.restricted ? "该原始证据已设为隐私受限" : _maCleanMarkdownPlain(e.snippet || e.title || ""))}</div>
                   </div>
                 `).join("")}
               </div>
