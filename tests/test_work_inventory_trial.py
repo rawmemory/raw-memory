@@ -168,12 +168,23 @@ const find = s => w.document.querySelector(s);
 const items = ["first","middle","other","last"].map(id=>({...f.detail,id,title:id,
   project:id==="other"?"Other":"This",status:id==="last"?"reported":"verify"}));
 const changes = [];
+const when = min => new Date(2026, 7, 4, 10, min).toISOString();
+let historyAvailable=true;
 w.fetch = async (path,opts) => {
   let value;
   if (path.endsWith("?history=true")) value = {...f.listing,items};
   else if (path.endsWith("/brief")) {
     assert.deepEqual(JSON.parse(opts.body),{project:"This"});
-    value={as_of_ms:Date.now(),items:[{id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting"}]};
+    value={as_of_ms:Date.now(),items:[
+      {id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting",at:when(0),until:when(30),overlaps:["peer"]},
+      {id:"peer",type:"tentative",title:"Review",at:when(20),until:when(50),overlaps:["demo"]},
+      {id:"later",type:"meeting",title:"Later",at:when(55),until:when(75),overlaps:["unavailable"]},
+    ]};
+  } else if (path.endsWith("/coverage")) {
+    value={since_ms:Date.now()-60000,as_of_ms:Date.now(),collectors:[],channels:historyAvailable?
+      [{source:"calendar.team",connector:"team",available:1,withheld:0,unobserved_days_utc:[]}]:[]};
+  } else if (path.endsWith("/batches?limit=6")) {
+    value={total:0,items:[]};
   } else if (path.endsWith("/brief/read")) {
     assert.deepEqual(JSON.parse(opts.body),{id:"demo",stamp:"pin",offset:0,project:"This"});
     value={text:"Scoped source",source:"fixture"};
@@ -200,6 +211,19 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   await tick();
   await click("[data-td=brief]");
   assert.match(find("dialog").textContent,/This.*更新于/);
+  assert.match(find("dialog").textContent,/跨项目/);
+  assert.equal(w.document.querySelectorAll("dialog .td-overlap").length,2);
+  assert.match(find("dialog .td-overlap").textContent,/10:20.*10:30/);
+  await click('dialog [data-td=coverage]');
+  assert.doesNotMatch(find("dialog").textContent,/没有可读的日历|未读到.*日历/);
+  assert.match(find("dialog").textContent,/未来/);
+  await click('dialog [data-td=close]');
+  historyAvailable=false;
+  await click('[data-td=coverage]');
+  assert.match(find("dialog").textContent,/未读到.*日历/);
+  assert.match(find("dialog").textContent,/未来/);
+  await click('dialog [data-td=close]');
+  await click("[data-td=brief]");
   await click("[data-td=brief-read]");
   assert.match(find("dialog").textContent,/Scoped source/);
   await click("dialog [data-td=close]");

@@ -57,6 +57,10 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
   Never accept a pin absent from this client's latest brief. Recheck its visibility, edition,
   current membership and pause on every page. The Workbench shares this read contract.
+  In the 24-hour brief, bound each of work, deadlines, all-day, informational and occupied
+  entries to 48 candidates. Prioritize the nearest occupied slot, the first overlapping pair
+  and the earliest due item only after project, visibility and query filtering. A collision
+  requires both citations on the same page. Availability always remains unknown.
   The compact profile keeps its existing tools. Owner health includes withheld counts, collector
   status and last checkpoint. Days without observations do not prove a missed event.
 - Pin scope (`since_ms` inclusive, `until_ms` exclusive, canonical project, source,

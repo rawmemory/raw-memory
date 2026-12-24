@@ -326,8 +326,19 @@ def brief_rows(
         f"LOWER(TRIM(COALESCE(json_extract(r.event_json,'$.context.{key}'),''))) IN {_FINISHED}"
         for key in ("rsvp_status", "self_rsvp_status")
     )
+    # Keep independent read limits so a full day of informational entries
+    # cannot displace a real appointment or a deadline before ranking.
+    free = " OR ".join(
+        f"LOWER(TRIM(COALESCE(json_extract(r.event_json,'$.context.{key}'),''))) "
+        "IN ('transparent','free','available')"
+        for key in ("transparency", "availability", "show_as")
+    )
     sql += f""", ranked AS (
-        SELECT a.id, CASE WHEN {work} THEN 0 ELSE 1 END AS agenda,
+        SELECT a.id, CASE WHEN {work} THEN 'work'
+                          WHEN a.kind IN ('reminder','task') THEN 'due'
+                          WHEN json_extract(r.event_json,'$.context.all_day')=1 THEN 'day'
+                          WHEN r.t_end IS NULL OR r.t_end<=a.t_start OR ({free}) THEN 'info'
+                          ELSE 'busy' END AS bucket,
                CASE WHEN {work} THEN -a.t_start
                     WHEN a.kind IN ('reminder','task') THEN COALESCE(r.t_end,a.t_start)
                     ELSE a.t_start END AS due
@@ -362,10 +373,10 @@ def brief_rows(
             OR {work}
           )
     ), selected AS (
-        SELECT *,row_number() OVER(PARTITION BY agenda ORDER BY due,id) AS position FROM ranked
+        SELECT *,row_number() OVER(PARTITION BY bucket ORDER BY due,id) AS position FROM ranked
     )
-    SELECT r.* FROM selected s CROSS JOIN raw_events r ON r.id=s.id
-    WHERE s.position<=48 ORDER BY s.agenda DESC,s.position"""
+    SELECT r.*,s.bucket AS brief_bucket FROM selected s CROSS JOIN raw_events r ON r.id=s.id
+    WHERE s.position<=48 ORDER BY s.due,s.id"""
     return sql, args
 
 

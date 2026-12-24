@@ -671,3 +671,62 @@ def test_owner_takeover_keeps_only_the_later_statement_across_threads(hub):
     put(hub, "tie", now - 2000, ctx=dict(ctx, session_id="c"),
         title="FERN-21 我来核对展品。", **chat)
     assert not ids(hub)
+
+
+@pytest.mark.parametrize("count", [18, 55])
+@pytest.mark.parametrize("filler", ["all_day", "free", "due"])
+def test_busy_brief_keeps_an_overlap_deadline_and_blocker_before_backfill(hub, monkeypatch, count, filler):
+    now = now_ms()
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    for i in range(count):
+        if filler == "all_day":
+            put(hub, f"notice{i}", now + 1000 + i, end=now + HOUR * 20,
+                ctx={"all_day": True, "timezone": "UTC"})
+        elif filler == "free":
+            put(hub, f"open{i}", now + 1000 + i, end=now + HOUR, ctx={"show_as": "Free"})
+        else:
+            put(hub, f"due{i}", now - HOUR, kind="reminder",
+                end=now + 1000 + i, ctx={"has_due_date": True})
+    put(hub, "deadline", now - HOUR, end=now + HOUR * 6, kind="task", ctx={"has_due_date": True})
+    put(hub, "lead", now + 15 * 60000, end=now + 30 * 60000, source="calendar.team")
+    put(hub, "first", now + HOUR, end=now + HOUR * 2, source="calendar.team")
+    put(hub, "second", now + HOUR + 60000, end=now + HOUR * 3,
+        source="calendar.team", ctx={"rsvp_status": "tentative"})
+    put(hub, "blocker", now - HOUR, source="work.board", kind="issue",
+        state="blocked", ctx={"work_lifecycle": "blocked"})
+    for transport in [False, True]:
+        for cap in [1000, 4000]:
+            result = build_brief(hub, max_tokens=cap, transport=transport)
+            rows = {i["id"]: i for i in result["items"]}
+            assert len(rows) == len(result["items"]) <= 12 and result["truncated"]
+            assert rows["ev_first"]["overlaps"] == ["ev_second"]
+            assert rows["ev_second"]["overlaps"] == ["ev_first"]
+            assert rows["ev_due0" if filler == "due" else "ev_deadline"]["type"] == "due"
+            assert rows["ev_lead"]["type"] == "meeting"
+            assert rows["ev_blocker"]["type"] == "blocked"
+            assert result.get("availability") == "unknown"
+            assert "unknown" in context_brief.brief_text(result).lower()
+
+
+def test_schedule_priority_is_scoped_and_does_not_reveal_hidden_conflicts(hub, monkeypatch):
+    now = now_ms()
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    for i in range(16):
+        put(hub, f"slot{i}", now + i * 120000 + 1, end=now + i * 120000 + 60000, title=f"Meet {i}")
+    put(hub, "later", now + 8 * HOUR, end=now + 9 * HOUR, title="Meet late")
+    def listed(**opts):
+        return [i["id"] for i in build_brief(hub, max_tokens=800, **opts)["items"]]
+    before = listed()
+    assert "ev_later" not in before
+    for suffix, override in [
+        ("project", {"project": "another-project"}), ("private", {"tier": "local_only"}),
+        ("cloud", {"tier": "redacted"}), ("free", {"ctx": {"availability": "free"}}),
+        ("declined", {"ctx": {"rsvp_status": "declined"}}),
+    ]:
+        put(hub, f"other_{suffix}", now + 8 * HOUR, end=now + 10 * HOUR, **override)
+    assert listed(project="paper-kites", cloud=True) == before
+    assert listed(query="Meet") == before
+    assert "ev_later" in listed(project="paper-kites")
+    empty = build_brief(hub, query="nonexistent")
+    assert empty["items"] == [] and empty.get("availability") == "unknown"
+    assert "unknown" in context_brief.brief_text(empty).lower()

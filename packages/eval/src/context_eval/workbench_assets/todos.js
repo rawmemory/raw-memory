@@ -694,6 +694,19 @@
     const end=new Date(item.until), sameDay=end.toDateString()===new Date(item.at).toDateString();
     return start+" – "+(sameDay?end.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false}):date(+end,true));
   };
+  const meeting=item=>item?.type==="meeting" || item?.type==="tentative";
+  function overlapLabel(item,items) {
+    if (!meeting(item) || !item.overlaps?.length) return "";
+    const peers=items.filter(p=>meeting(p) && p.id!==item.id && item.overlaps.includes(p.id) && p.overlaps?.includes(item.id));
+    if (!peers.length) return "";
+    if (peers.length>1) return `与 ${peers.length} 项时间重叠`;
+    const from=new Date(Math.max(Date.parse(item.at),Date.parse(peers[0].at)));
+    const to=new Date(Math.min(Date.parse(item.until),Date.parse(peers[0].until)));
+    if (!(from<to) || from.toDateString()!==to.toDateString() || from.getTimezoneOffset()!==to.getTimezoneOffset())
+      return "时间重叠";
+    const clock=t=>t.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+    return `重叠 ${clock(from)}–${clock(to)}`;
+  }
   async function showBrief() {
     briefItems=[];
     const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
@@ -715,10 +728,11 @@
     const section=([label,types])=>{
       const rows=briefItems.map((item,i)=>{
         if (!types.includes(item.type)) return "";
-        const meta=[briefTime(item),item.project].filter(Boolean).join(" · ");
+        const meta=[briefTime(item),item.project!==scope && item.project].filter(Boolean).join(" · ");
+        const overlap=overlapLabel(item,briefItems);
         return `<div class="td-brief-item">
           <div><span class="td-brief-kind" data-kind="${e(item.type)}">${e(briefLabels[item.type])}</span>
-            <time>${e(meta)}</time>${item.overlaps?.length?'<span class="td-overlap">时间重叠</span>':""}
+            <time>${e(meta)}</time>${overlap?`<span class="td-overlap">${e(overlap)}</span>`:""}
             <strong>${e(item.title)}</strong></div>
           ${button("brief-read","看依据","text",`data-i="${i}"`)}</div>`;
       }).join("");
@@ -726,7 +740,10 @@
     };
     const body=groups.map(section).join("") || loading("当前可读记录中没有符合条件的事项。可在来源覆盖里查看同步情况。");
     const stamp=date(summary.as_of_ms,true);
-    modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
+    const schedule=briefItems.some(meeting)?"只比较本页展示的日程。":"本页未列出定时日程。";
+    const scopeNote=scope?"跨项目请切回「全部项目」。":"约时间前请核对原日历。";
+    modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅列出 Agent 可读的记录，不会自动派发。</p>
+      <p class="td-meta">${schedule}${scopeNote}</p>${body}
       ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
       button("coverage","来源覆盖","text")+button("brief","刷新简报","tonal"));
   }
@@ -750,8 +767,9 @@
     const stat=(name,value)=>`<div><strong>${fmt(value)}</strong><span>${name}</span></div>`;
     const withheld=cov.channels.reduce((n,ch)=>n+ch.withheld,0);
     const held=Object.values(data.excluded).reduce((a,b)=>a+b,0);
+    const hasCalendar=cov.channels.some(ch=>ch.source?.startsWith("calendar.") && ch.available>0);
     modal("来源覆盖",`<p>${date(cov.since_ms)} 至 ${date(cov.as_of_ms)} · 记录数不代表事项数。没有观测记录的日期可能未同步，也可能没有活动。</p>
-      ${cov.channels.some(ch=>ch.source==="calendar.local" && ch.available)?"":'<p class="td-warning">近 30 天没有可读的日历记录。请检查日历权限和同步状态，其他来源的约定可能不完整。</p>'}
+      <p class="td-meta">${hasCalendar?"":"过去 30 天未读到已开始的日历记录，可检查权限和同步状态。"}这里不统计未来的安排，接下来 24 小时的记录请看简报。</p>
       <div class="td-stats">${stat("可读记录",cov.channels.reduce((n,ch)=>n+ch.available,0))}
         ${stat("权限受限",withheld)}${stat("索引内正文不可读",data.gaps)}</div>
       <div class="td-section"><h3>原始归档与索引</h3>
