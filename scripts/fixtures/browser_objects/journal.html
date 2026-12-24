@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Field journal</title>
+<main>
+  <article>
+    <h1>Mapping the tidal pools</h1>
+    <p>Mapping the tidal pools began with a walk along the north shore at low tide.</p>
+    <footer>
+      <button id="mark" aria-label="Save">☆</button>
+      <button id="spread" aria-label="Repost" aria-pressed="false">⇆</button>
+      <button id="heart" aria-label="Like" aria-pressed="false">♡</button>
+    </footer>
+  </article>
+</main>
+<script>
+  const mark = document.querySelector('#mark')
+  mark.addEventListener('click', () => {
+    const saved = mark.getAttribute('aria-label') === 'Unsave'
+    mark.setAttribute('aria-label', saved ? 'Save' : 'Unsave')
+    mark.textContent = saved ? '☆' : '★'
+  })
+  const spread = document.querySelector('#spread')
+  spread.addEventListener('click', () => {
+    spread.setAttribute('aria-pressed', 'true')
+    setTimeout(() => spread.setAttribute('aria-pressed', 'false'), 190)
+  })
+</script>
+</html>

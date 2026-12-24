@@ -10,7 +10,7 @@ type Candidate = { url: string; start: number; timer: number };
 type Exposure = { item: Item; observedAt: number; start: number; seq: number; last: number; engaged: boolean };
 type Pending = { viewSeq?: number; item: Item; el: Element; at: number; action: Reaction; after: string; before: string;
   observed?: number; timer: number };
-type Session = { url: string; visit: string; seq: () => number; dwell: () => number;
+export type Session = { url: string; visit: string; seq: () => number; dwell: () => number;
   active: () => boolean; emit: (event: BrowserRawEvent) => void };
 const DWELL_MS = 750;
 const REVERSE = { like: 'unlike', save: 'unsave', repost: 'unrepost' } as const;

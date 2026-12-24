@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Account settings</title>
+<article>
+  <h1><a href="/settings">Account settings</a></h1>
+  <form>
+    <label>Current password <input type="password" autocomplete="current-password"></label>
+    <button type="button" id="apply" aria-pressed="false">Save</button>
+  </form>
+  <form>
+    <label>Draft <textarea>Private unsent draft</textarea></label>
+    <button type="button" id="draft" aria-pressed="false">Save</button>
+  </form>
+</article>
+<script>
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => button.setAttribute('aria-pressed', 'true'))
+  }
+</script>
+</html>

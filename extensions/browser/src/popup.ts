@@ -8,7 +8,7 @@ const input = (id: string) => el(id) as HTMLInputElement;
 const select = (id: string) => el(id) as HTMLSelectElement;
 const button = (id: string) => el(id) as HTMLButtonElement;
 const vault = () => el('vaultSection') as HTMLDetailsElement;
-const switches = ['enabled', 'trackReading', 'trackLinks', 'trackFeed', 'recordActivity', 'sidebarEnabled'] as const;
+const switches = ['enabled', 'trackReading', 'trackLinks', 'trackObjects', 'trackFeed', 'recordActivity', 'sidebarEnabled'] as const;
 const toggle = (key: typeof switches[number]) => input(key === 'sidebarEnabled' ? 'sidebar' : key);
 
 let settings: ExtensionSettings;

@@ -200,3 +200,14 @@ it('returns to the overview without saving a draft when going back', async () =>
   expect((el('trackReading') as HTMLInputElement).checked).toBe(true);
   expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({type: 'SAVE_CONFIG'}));
 });
+
+it('offers generic observation independently of bundled site profiles and saves only that switch', async () => {
+  const { runtime } = await mount();
+  el('settingsBtn').click();
+  expect(el('trackObjects').closest('[hidden]')).toBeNull();
+  expect((el('trackObjects') as HTMLInputElement).checked).toBe(false);
+  el('trackObjects').click();
+  el('saveBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { trackObjects: true } });
+});

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>本周观察</title>
+<main role="feed">
+  <article>
+    <h2><a href="/notes/538">雨后的沙丘</a></h2>
+    <p>从栈桥向东可以看到风吹过的纹路。</p>
+    <button aria-label="点赞" aria-pressed="true">♥ 19</button>
+  </article>
+  <article>
+    <header><a rel="author" href="/writers/7">山野观察组</a></header>
+    <h2><a rel="bookmark" href="/notes/549">山谷晨雾</a></h2>
+    <p>山谷晨雾散得早，今天沿北坡小径看到两只松鼠。</p>
+    <button id="react" aria-label="点赞" aria-pressed="false">
+      <svg width="20" height="20" viewBox="0 0 20 20"><path d="M0 0H20V10L10 20L0 10Z"/></svg>
+      <span>12</span>
+    </button>
+    <button id="keep">收藏</button>
+  </article>
+</main>
+<script>
+  document.querySelector('#react').addEventListener('click', function () {
+    const on = this.getAttribute('aria-pressed') === 'true'
+    this.setAttribute('aria-pressed', String(!on))
+    this.querySelector('span').textContent = on ? '12' : '13'
+  })
+  document.querySelector('#keep').addEventListener('click', function () {
+    this.textContent = this.textContent === '收藏' ? '取消收藏' : '收藏'
+  })
+</script>
+</html>

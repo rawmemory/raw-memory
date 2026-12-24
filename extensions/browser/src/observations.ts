@@ -1,6 +1,7 @@
 import { attributeTab, pageRef } from './page_evidence';
 import { canonicalizeUrl, isDomainBlocked, stableShortHash } from './sanitizer';
 import { feedAllowed, feedSite } from './feed_recipe';
+import { eligibleObjectUrl } from './object_policy';
 import { NavigationLeads } from './navigation';
 import type { BrowserRawEvent, ExtensionSettings } from './types';
 
@@ -24,6 +25,12 @@ export function mayDeliver(ev: BrowserRawEvent, settings: ExtensionSettings) {
     case 'reading_progress': return settings.trackReading !== false;
     case 'link_follow': return settings.trackLinks !== false &&
       !!ev.content.source_url && admissible(ev.content.source_url, settings);
+    case 'object_view':
+    case 'object_action':
+    case 'media_progress':
+      return settings.trackObjects === true && !feedSite(ev.content.url) && eligibleObjectUrl(ev.content.url)
+        && (!ev.context.item_url || (eligibleObjectUrl(ev.context.item_url)
+          && !isDomainBlocked(ev.context.item_url, settings.blockedDomains)));
     case 'feed_view':
     case 'feed_reaction': return settings.trackFeed !== false && !!feedSite(ev.content.url);
     case 'page_activity': return settings.recordActivity === true;
@@ -83,7 +90,8 @@ export function noteLink(
       !digest.test(msg.target) || (msg.expanded && !digest.test(msg.expanded))) return false;
   const current = topPage(sender, settings);
   if (!current || msg.page !== current.page || msg.page === msg.target) return false;
-  if (msg.item && (!digest.test(msg.item) || !feedSite(current.url))) return false;
+  if (msg.item && (!digest.test(msg.item) || (!feedSite(current.url) &&
+      (settings.trackObjects !== true || !eligibleObjectUrl(sender.tab!.url!))))) return false;
   if (msg.viewSeq !== undefined && (!msg.item || !Number.isSafeInteger(msg.viewSeq) || msg.viewSeq < 1)) return false;
   leads.add({ ...current, viewSeq: msg.viewSeq, visit: msg.visit, target: msg.target, item: msg.item,
     expanded: msg.expanded, at: Date.now() });
@@ -103,7 +111,7 @@ export async function validateObservations(
   const id = sender.tab.id;
   let registered: Binding[] | undefined;
   for (const ev of events) {
-    if (!['reading_progress', 'feed_view', 'feed_reaction'].includes(ev.kind) ||
+    if (!['reading_progress', 'feed_view', 'feed_reaction', 'object_view', 'object_action', 'media_progress'].includes(ev.kind) ||
         ev.source !== 'browser' || ev.provenance.connector !== 'browser-mv3' ||
         ev.content.url !== ev.content.url_norm || ev.content.url !== ev.provenance.locator ||
         !mayDeliver(ev, settings)) return false;

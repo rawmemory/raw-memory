@@ -9,8 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
+from collections.abc import Collection
 from typing import Any
+
+from .browser_ingest import (
+    FEED_REACTIONS,
+    ITEM_TYPES,
+    OBJECT_KINDS,
+    OBJECT_REACTIONS,
+    OBJECT_SOURCES,
+    REACTION_EVIDENCE,
+)
 
 _BROWSERS = {
     "chrome",
@@ -52,7 +63,7 @@ def _number(value: Any) -> int | None:
     return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
 
 
-def _choice(value: Any, values: set[str]) -> str:
+def _choice(value: Any, values: Collection[str]) -> str:
     return value if isinstance(value, str) and value in values else "unknown"
 
 
@@ -82,10 +93,13 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         elif kind == "page_activity":
             source = "none"
             action = _choice(ctx.get("action"), _ACTIONS)
-        elif kind in ("reading_progress", "feed_view", "feed_reaction", "link_follow"):
-            source = _choice(ctx.get("content_source"), {"dom", "none"}) if kind == "feed_view" else "none"
-            if kind == "feed_reaction":
-                action = _choice(ctx.get("reaction"), {"like", "unlike", "save", "unsave", "repost", "unrepost"})
+        elif kind in ("feed_view", "object_view"):
+            source = _choice(ctx.get("content_source"), {"dom", "none"})
+        elif kind in ("feed_reaction", "object_action"):
+            source = "none"
+            action = _choice(ctx.get("reaction"), OBJECT_REACTIONS if kind == "object_action" else FEED_REACTIONS)
+        elif kind in ("link_follow", "reading_progress", "media_progress"):
+            source = "none"
             if kind == "link_follow":
                 action = "link_follow"
     elif history:
@@ -140,7 +154,7 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         else "unknown"
     )
     details: dict[str, Any] = {}
-    if extension and kind in ("page_read", "page_pin", "feed_view"):
+    if extension and kind in ("page_read", "page_pin", "feed_view", "object_view"):
         for key in ("word_count", "han_chars", "latin_words", "original_chars"):
             if (n := _number(ctx.get(key))) is not None:
                 details[key] = n
@@ -160,13 +174,21 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         coverage = ctx.get("viewport_coverage")
         if ctx.get("scrollable") is True and type(coverage) in (int, float) and 0 <= coverage <= 1:
             details["viewport_coverage"] = coverage
-    if extension and kind in ("feed_view", "feed_reaction"):
+    if extension and kind in ("feed_view", "feed_reaction", *OBJECT_KINDS):
         details["item_ref"] = opaque("item_ref")
-        if kind == "feed_view":
+        if kind in OBJECT_KINDS:
+            details["item_type"] = _choice(ctx.get("item_type"), ITEM_TYPES)
+            details["object_source"] = _choice(ctx.get("object_source"), OBJECT_SOURCES)
+        if kind in ("feed_view", "object_view"):
             details["item_visible_ms"] = _number(ctx.get("item_visible_ms"))
             details["item_published_at_ms"] = _number(ctx.get("item_published_at_ms"))
+        elif kind == "media_progress":
+            for key in ("played_ms", "playback_ms", "duration_ms"):
+                if (ms := _number(ctx.get(key))) is not None:
+                    details[key] = ms
         else:
-            details["reaction_evidence"] = _choice(ctx.get("reaction_evidence"), {"ui_transition"})
+            outcomes = REACTION_EVIDENCE if kind == "object_action" else ("ui_transition",)
+            details["reaction_evidence"] = _choice(ctx.get("reaction_evidence"), outcomes)
     if extension and kind == "link_follow":
         details["target_match"] = _choice(ctx.get("target_match"), {"href", "expanded"})
         details["navigation_source"] = _choice(ctx.get("navigation_source"), {"same_tab", "opener_tab"})
@@ -258,8 +280,11 @@ def owner_visit_details(
     """
     parents: dict[str, dict[str, Any]] = {}
     result: dict[str, dict[str, Any]] = {}
-    views: dict[str, list[tuple[str, str, str]]] = {}
+    views: dict[str, list[tuple[str, str, str, tuple | None]]] = {}
     bookmarks: dict[str, dict[str, list[tuple[str, str]]]] = {}
+
+    def identity(ctx: dict[str, Any]) -> tuple:
+        return ctx.get("item_type"), ctx.get("object_source"), ctx.get("item_url")
 
     def want_item(sid: str, rec: dict[str, Any], ev: dict[str, Any]) -> None:
         ctx = rec.get("context") or {}
@@ -268,7 +293,13 @@ def owner_visit_details(
         visit = ev.get("from_visit_ref") or ev.get("visit_ref")
         key = ctx.get("from_visit") or ctx.get("visit_id")
         if ev.get("profile_ref") and seq and item and visit and isinstance(key, str):
-            views.setdefault(f"mv3:{key}#view-{seq}", []).append((sid, item, visit))
+            # A navigation may start at either kind of card. Only accept a unique match.
+            link = rec["kind"] == "link_follow"
+            if link or rec["kind"] == "feed_reaction":
+                views.setdefault(f"mv3:{key}#view-{seq}", []).append((sid, item, visit, None))
+            if link or rec["kind"] in OBJECT_KINDS:
+                expected = None if link else identity(ctx)
+                views.setdefault(f"mv3:{key}#object-{seq}", []).append((sid, item, visit, expected))
 
     for rec in records:
         prov = rec.get("provenance") or {}
@@ -283,12 +314,13 @@ def owner_visit_details(
                 bookmarks.setdefault(connector, {}).setdefault(key, []).append((sid, ref))
         if connector != "browser-mv3" or not sid.startswith("mv3:"):
             continue
-        if rec.get("kind") in ("feed_reaction", "link_follow"):
+        if rec.get("kind") in ("feed_reaction", "link_follow", "object_action", "media_progress"):
+            ev = browser_evidence(rec)
             if rec["kind"] == "link_follow":
                 result.setdefault(sid, {})["incoming"] = {
-                    **browser_evidence(rec), "source_url": (rec.get("content") or {}).get("source_url"),
+                    **ev, "source_url": (rec.get("content") or {}).get("source_url"),
                 }
-            want_item(sid, rec, browser_evidence(rec))
+            want_item(sid, rec, ev)
         elif rec.get("kind") == "page_read" and "#" not in sid:
             ev = browser_evidence(rec)
             if ev["visit_ref"] and ev["profile_ref"]:
@@ -322,16 +354,19 @@ def owner_visit_details(
     # preview from all reactions and follows, including those on a different page.
     for rid, key, rec in _owner_records(conn, "browser-mv3", list(views)):
         ev = browser_evidence(rec)
-        if rec.get("kind") != "feed_view":
+        if rec.get("kind") != ("object_view" if "#object-" in key else "feed_view"):
             continue
         content = rec.get("content") or {}
-        for sid, item, visit in views[key]:
-            if ev.get("item_ref") == item and ev["visit_ref"] == visit:
-                result.setdefault(sid, {})["item"] = {
+        for sid, item, visit, expected in views[key]:
+            if (ev.get("item_ref") == item and ev["visit_ref"] == visit
+                    and (expected is None or identity(rec["context"]) == expected)):
+                details = result.setdefault(sid, {})
+                if "item" in details:
+                    del details["item"]  # Both indexed candidates matched a link. Do not guess.
+                    continue
+                details["item"] = {
                     "id": rid, "url": rec["context"].get("item_url"),
-                    "title": " · ".join(filter(None, [
-                        str(content.get("author") or "")[:96], str(content.get("text") or "")[:80],
-                    ])),
+                    "title": _item_preview(content, rec["kind"] == "object_view"),
                 }
     for connector, refs in bookmarks.items():
         for rid, key, rec in _owner_records(conn, connector, list(refs)):
@@ -347,15 +382,23 @@ def owner_visit_details(
     return result
 
 
+def _item_preview(content: dict[str, Any], generic: bool) -> str:
+    text = str(content.get("text") or "")[:160]
+    if generic:
+        # Many cards repeat the heading at the beginning of their summary.
+        # Keep the original DOM excerpt intact for evidence and indexing.
+        text = re.sub(r"^(.{3,64}?) (?=\1)", "", text, count=1)
+    return " · ".join(filter(None, [str(content.get("author") or "")[:96], text[:80]]))
+
+
 def owner_browser_target(
     kind: str, content: dict[str, Any], ctx: dict[str, Any], details: dict[str, Any], title: str, url: str,
 ) -> tuple[str, str]:
     """Resolve the display target of an owner-visible record without rewriting L0."""
-    if kind in ("feed_view", "feed_reaction") and ctx.get("item_url"):
-        label = (details.get("item") or {}).get("title") or " · ".join(filter(None, [
-            str(content.get("author") or "")[:96], str(content.get("text") or "")[:80],
-        ]))
-        return label or "信息流条目", ctx["item_url"]
+    if kind in OBJECT_KINDS or (kind in ("feed_view", "feed_reaction") and ctx.get("item_url")):
+        label = (details.get("item") or {}).get("title") or _item_preview(content, kind in OBJECT_KINDS)
+        fallback = "信息流条目" if kind not in OBJECT_KINDS else "页面内条目"
+        return label or fallback, ctx.get("item_url") or url
     if kind in ("link_follow", "reading_progress"):
         return url, url
     if kind == "bookmark_change" and (bookmark := details.get("bookmark")):
@@ -366,6 +409,8 @@ def owner_browser_target(
 def display_dwell(evidence: dict[str, Any], details: dict[str, Any]) -> int:
     if evidence.get("reaction_evidence"):
         return 0
+    if "playback_ms" in evidence:
+        return evidence["playback_ms"] or 0
     if "item_visible_ms" in evidence:
         return evidence["item_visible_ms"] or 0
     progress = details.get("progress") or {}

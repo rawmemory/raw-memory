@@ -363,7 +363,7 @@ export function matchesSender(ev: BrowserRawEvent, sender: chrome.runtime.Messag
     return Boolean(expected
       && ev.source === 'browser' && ev.provenance.connector === 'browser-mv3'
       && ev.context.page_ref === expected
-      && ev.content.url === (['page_activity', 'reading_progress', 'feed_view', 'feed_reaction'].includes(ev.kind)
+      && ev.content.url === (['page_activity', 'reading_progress', 'feed_view', 'feed_reaction', 'object_view', 'object_action', 'media_progress'].includes(ev.kind)
         ? norm.split('?')[0] : norm));
   } catch {
     return false;

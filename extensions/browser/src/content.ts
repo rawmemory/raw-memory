@@ -13,6 +13,8 @@
 import { fillFieldsInDocument } from './blind_fill';
 import { ReadingProgress, readingLength } from './reading';
 import { FeedObserver, isFeedSelection } from './feed';
+import { ObjectObserver } from './object_observer';
+import { eligibleObjectUrl } from './object_policy';
 import { feedAllowed, feedSite } from './feed_recipe';
 import { EffectiveDwellTracker } from './dwell';
 import { buildActivity, captureContext, controlKind, newVisitId, pageRef, scrollProgress } from './page_evidence';
@@ -250,6 +252,7 @@ export class SpaSettlementWatcher {
 }
 
 let progress = new ReadingProgress();
+let objects: ObjectObserver | undefined;
 let observer: FeedObserver | undefined;
 let observationTimer: number | undefined;
 let coverageTimer: number | undefined;
@@ -279,7 +282,7 @@ function deliver() {
 function collect(event: BrowserRawEvent) {
   observations.push(event);
   if (observations.length >= 16) deliver();
-  else if (event.kind === 'feed_reaction') deliver();
+  else if (event.kind === 'feed_reaction' || event.kind === 'object_action') deliver();
   else if (observationTimer === undefined) observationTimer = window.setTimeout(deliver, 3500);
 }
 
@@ -310,6 +313,14 @@ function pause(reason: ReadingBoundary, at = Date.now(), discard = false) {
     if (at - lastTick > 15_000) { at = lastTick; reason = 'suspended'; }
     recordProgress(reason, at);
   }
+  if (!settings?.trackObjects && objects) {
+    // Keep unrelated progress in a mixed batch when this single switch changes.
+    for (let i = observations.length - 1; i >= 0; i--) {
+      if (observations[i].context.object_source) observations.splice(i, 1);
+    }
+  }
+  objects?.close(at, discard || !settings?.trackObjects);
+  objects = undefined;
   tracker.update({ windowFocused: false }, at);
   observer?.close(at);
   observer = undefined;
@@ -326,6 +337,14 @@ function resume() {
     observer = new FeedObserver(site, {
       url: currentUrl, visit: sessionKey, seq: () => ++captureSeq,
       dwell: () => tracker.getDwellMs(), active: canObserve, emit: collect,
+    });
+  }
+  if (!site && !objects && settings?.trackObjects && eligibleObjectUrl(currentUrl)
+      && typeof IntersectionObserver !== 'undefined' && document.body) {
+    objects = new ObjectObserver({
+      url: currentUrl, visit: sessionKey, seq: () => ++captureSeq,
+      dwell: () => tracker.getDwellMs(), emit: collect,
+      active: () => canObserve() && (currentUrl === location.href || eligibleObjectUrl(location.href)),
     });
   }
   if (!site && !estimateAttempted && settings?.trackReading && !captured) {
@@ -362,6 +381,7 @@ function tick() {
   if (tracker.getDwellMs(now) - lastForeground >= 30_000) activity('foreground');
   recordProgress('checkpoint', now);
   observer?.checkpoint(now);
+  objects?.checkpoint(now);
   if (!feedSite(currentUrl) && settings && tracker.getDwellMs(now) >= settings.minDwellMs) {
     if (!captured && failedExtractions < 3 && inFlightSession !== sessionKey) {
       // Install only after the reading gate, during the bounded extraction window.
@@ -381,11 +401,12 @@ function observeLinkOrReaction(event: MouseEvent) {
   const target = event.composedPath()[0];
   if (!(target instanceof Element)) return;
   const anchor = target.closest('a[href]');
-  if (!observer && !anchor) return;
+  if (!observer && !objects && !anchor) return;
   // Decorative SVGs can be aria-hidden inside an otherwise visible control.
-  const control = target.closest('a[href],button,[role=button],[role=link]') ?? target;
+  const control = target.closest('a[href],button,[role=button],[role=link],[role=checkbox],[role=switch]') ?? target;
   if (target.closest('form,[contenteditable],[role=textbox]') || isExcludedInteractionNode(control)) return;
-  const item = event.button === 0 || anchor ? observer?.intent(control, true) : undefined;
+  const item = event.button === 0 || anchor ? observer?.intent(control, true)
+    ?? objects?.intent(control, !!anchor && settings?.trackLinks !== false, event.button === 0) : undefined;
   if (observer && !item) return;
   if (!(anchor instanceof HTMLAnchorElement) || anchor.hasAttribute('download') || settings?.trackLinks === false) return;
   if (isDomainBlocked(anchor.href, settings?.blockedDomains)) return;
@@ -1229,7 +1250,12 @@ function reportActiveTabPresence(opts?: { isUserCopy?: boolean }): void {
 }
 
 function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false): void {
-  if (!nextUrl || (!reset && isSameDocumentAnchorOnlyChange(currentUrl, nextUrl))) return;
+  if (!nextUrl) return;
+  if (!reset && isSameDocumentAnchorOnlyChange(currentUrl, nextUrl)) {
+    // Fragment-only navigation can still switch from a feed into a private panel.
+    if (!settings?.trackObjects || nextUrl === currentUrl ||
+        eligibleObjectUrl(currentUrl) === eligibleObjectUrl(nextUrl)) return;
+  }
   settlementWatcher?.clearTimers();
   if (selectionTimer !== null) {
     window.clearTimeout(selectionTimer);
@@ -1513,7 +1539,8 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     const parsed = parseSettings(changes.context_hub_settings_v1.newValue ?? null);
     const next = parsed ? { ...parsed, ownerToken: '', vaultExtensionToken: '' } : { ...settings, enabled: false };
     const changed = permitted(settings) !== permitted(next) || settings.browserLabel !== next.browserLabel
-      || settings.trackReading !== next.trackReading || settings.trackFeed !== next.trackFeed;
+      || settings.trackReading !== next.trackReading || settings.trackFeed !== next.trackFeed
+      || settings.trackObjects !== next.trackObjects;
     settings = next;
     if (changed) handleRouteChange(location.href, false, true);
     else if (!next.sidebarEnabled) removeSidebar();

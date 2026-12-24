@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Outdoor kit</title>
+<ul>
+  <li>
+    <h2><a href="/products/19">Linen daypack</a></h2>
+    <button aria-pressed="false">Save</button>
+  </li>
+  <li>
+    <h2><a href="/products/22">Folding lantern</a></h2>
+    <p>Folding lantern with a cotton sleeve and a steel handle.</p>
+    <button id="pin" aria-pressed="false">Save</button>
+    <button id="detail" aria-pressed="false">Show similar items</button>
+    <button id="icon" aria-pressed="false">★</button>
+  </li>
+</ul>
+<script>
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'))
+    })
+  }
+</script>
+</html>

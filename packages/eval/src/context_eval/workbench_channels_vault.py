@@ -11358,7 +11358,9 @@ def build_channels_and_vault_router(
             if source == "browser" and privacy == "all":
                 pages = []
                 for row in rows:
-                    if row["kind"] in ("page_read", "link_follow", "feed_reaction", "bookmark_change"):
+                    if row["kind"] in (
+                        "page_read", "link_follow", "feed_reaction", "object_action", "media_progress", "bookmark_change",
+                    ):
                         try:
                             page = json.loads(row["event_json"] or "{}")
                         except (ValueError, TypeError):

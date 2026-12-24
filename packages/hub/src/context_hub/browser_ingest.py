@@ -21,7 +21,15 @@ if TYPE_CHECKING:
 EXTENSION_ORIGINS = ("chrome-extension://", "moz-extension://")
 _TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 _SUFFIX = {"page_read": "", "page_pin": r"#pin-[\w-]+", "excerpt": r"#(?:ex|clip)-[\w-]+", "page_activity": r"#act-[\w-]+"}
+OBJECT_KINDS = ("object_view", "object_action", "media_progress")
+ITEM_TYPES = ("post", "comment", "article", "product", "video", "audio")
+OBJECT_SOURCES = ("permalink", "identifier", "local")
+FEED_REACTIONS = ("like", "unlike", "save", "unsave", "repost", "unrepost")
+OBJECT_REACTIONS = (*FEED_REACTIONS, "upvote", "unupvote", "downvote", "undownvote", "follow", "unfollow")
+REACTION_EVIDENCE = ("ui_transition", "rolled_back", "unconfirmed")
 _OBSERVATIONS = {
+    "object_view": r"#object-[1-9]\d{0,15}", "object_action": r"#interaction-[1-9]\d{0,15}",
+    "media_progress": r"#media-[1-9]\d{0,15}",
     "reading_progress": r"#reading", "feed_view": r"#view-[1-9]\d{0,15}",
     "feed_reaction": r"#reaction-[1-9]\d{0,15}", "link_follow": r"#follow",
 }
@@ -144,6 +152,52 @@ def _activity(ev: RawEventIn) -> RawEventIn:
     })
 
 
+def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]) -> None:
+    """Validate one item without assuming the page URL identifies the item."""
+    ctx = ev.context
+    generic = ev.kind in OBJECT_KINDS
+    allowed.update(("item_ref", "item_url"))
+    if not isinstance(ctx.get("item_ref"), str) or not re.fullmatch(r"[0-9a-f]{16}", ctx["item_ref"]):
+        _reject("Invalid item reference")
+    if generic:
+        allowed.update(("item_type", "object_source"))
+        if (ctx.get("item_type") not in ITEM_TYPES or ctx.get("object_source") not in OBJECT_SOURCES
+                or (ctx["object_source"] == "permalink") != ("item_url" in ctx)):
+            _reject("Invalid object identity")
+    if not generic or "item_url" in ctx:
+        item_url = ctx.get("item_url")
+        if (_http_host(item_url) != _http_host(content["url"]) or len(item_url) > 2048
+                or item_url != sanitize_http_url(item_url).partition("?")[0]):
+            _reject("Invalid item permalink")
+
+    assert ev.t_end is not None
+    elapsed = ev.t_end - ev.t_start
+    if ev.kind in ("feed_reaction", "object_action"):
+        allowed.update(("reaction", "reaction_evidence"))
+        if (ctx.get("reaction") not in (OBJECT_REACTIONS if generic else FEED_REACTIONS)
+                or ctx.get("reaction_evidence") not in (REACTION_EVIDENCE if generic else ("ui_transition",))
+                or elapsed > (10_000 if generic else 5000)):
+            _reject("Invalid interaction transition")
+    elif ev.kind == "media_progress":
+        allowed.update(("played_ms", "playback_ms", "duration_ms"))
+        # Playback rate affects media time, not elapsed foreground wall time.
+        if (ctx["item_type"] not in ("video", "audio")
+                or any(type(ctx.get(k)) is not int or not 1 <= ctx[k] <= 2**53 - 1
+                       for k in ("played_ms", "playback_ms", "duration_ms") if k != "duration_ms" or k in ctx)
+                or ctx["playback_ms"] > min(ctx["dwell_ms"], elapsed) + 1):
+            _reject("Invalid media progress")
+    else:
+        allowed.update(("item_visible_ms", "item_published_at_ms", "content_observed_at_ms",
+                        "han_chars", "latin_words", "truncated"))
+        text, author = ev.content.get("text"), ev.content.get("author", "")
+        if (not isinstance(text, str) or len(text) > (512 if generic else 4096) or not isinstance(author, str)
+                or len(author) > 96 or ev.content.get("title") or ctx.get("content_source") not in ("dom", "none")
+                or type(ctx.get("item_visible_ms")) is not int or ctx["item_visible_ms"] < (0 if generic else 1)
+                or ctx["item_visible_ms"] != elapsed or ctx["item_visible_ms"] > ctx["dwell_ms"] + 1):
+            _reject("Invalid item observation")
+        content.update(text=text, author=author)
+
+
 def _observation(ev: RawEventIn) -> RawEventIn:
     """Small, typed, permanently local payloads. Reject arbitrary DOM fields."""
     ctx = ev.context
@@ -160,8 +214,8 @@ def _observation(ev: RawEventIn) -> RawEventIn:
             or ctx.get("engine") != "chromium" or len(url) > 8192
             or len(str(ctx.get("browser", ""))) > 64):
         _reject("Invalid observation metadata")
-    if ev.kind != "feed_view" and (ev.content.get("text") or ev.content.get("title")
-                                  or ctx.get("content_source") != "none"):
+    if ev.kind not in ("feed_view", "object_view") and (
+            ev.content.get("text") or ev.content.get("title") or ctx.get("content_source") != "none"):
         _reject("Unexpected browser observation content")
     if ev.kind != "link_follow" and ctx.get("duration_source") != "foreground":
         _reject("Expected a foreground observation")
@@ -199,33 +253,12 @@ def _observation(ev: RawEventIn) -> RawEventIn:
             _reject("Invalid navigation observation")
         content["source_url"] = sanitize_http_url(source_url).partition("?")[0]
     else:
-        allowed.update(("item_ref", "item_url"))
-        item_url = ctx.get("item_url")
-        if (_http_host(item_url) != _http_host(url) or len(item_url) > 2048
-                or not isinstance(ctx.get("item_ref"), str) or not re.fullmatch(r"[0-9a-f]{16}", ctx["item_ref"])
-                or item_url != sanitize_http_url(item_url).partition("?")[0]):
-            _reject("Invalid item reference")
-        if ev.kind == "feed_reaction":
-            allowed.update(("reaction", "reaction_evidence"))
-            if (ctx.get("reaction") not in ("like", "unlike", "save", "unsave", "repost", "unrepost")
-                    or ctx.get("reaction_evidence") != "ui_transition" or ev.t_end - ev.t_start > 5000):
-                _reject("Invalid interaction transition")
-        else:
-            allowed.update(("item_visible_ms", "item_published_at_ms", "content_observed_at_ms",
-                            "han_chars", "latin_words", "truncated"))
-            text, author = ev.content.get("text"), ev.content.get("author", "")
-            if (not isinstance(text, str) or len(text) > 4096 or not isinstance(author, str)
-                    or len(author) > 96 or ev.content.get("title") or ctx.get("content_source") not in ("dom", "none")
-                    or type(ctx.get("item_visible_ms")) is not int or ctx["item_visible_ms"] <= 0
-                    or ctx["item_visible_ms"] != ev.t_end - ev.t_start
-                    or ctx["item_visible_ms"] > ctx["dwell_ms"] + 1):
-                _reject("Invalid item observation")
-            content.update(text=text, author=author)
+        _item_observation(ev, allowed, content)
     if "view_seq" in ctx:
-        if (ev.kind not in ("feed_reaction", "link_follow")
+        if (ev.kind not in ("feed_reaction", "link_follow", "object_action", "media_progress")
                 or not (ctx.get("from_item") or ctx.get("item_ref"))
                 or type(ctx["view_seq"]) is not int or not 1 <= ctx["view_seq"] <= 2**53 - 1):
-            _reject("Invalid feed view reference")
+            _reject("Invalid item view reference")
         allowed.add("view_seq")
     if ctx.keys() - allowed or ev.content.keys() - content.keys():
         _reject("Unexpected observation fields")
@@ -379,9 +412,9 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
             or any(previous[key] != current[key] for key in ("profile_ref", "tab_ref", "document_ref")
                    if key in previous and key in current)):
         _reject("Browser capture identity conflict", 409)
-    if event["kind"] in ("feed_view", "reading_progress"):
+    if event["kind"] in ("feed_view", "reading_progress", "object_view"):
         if (old["t_start"] != event["t_start"]
-                or any(previous.get(k) != current.get(k) for k in ("item_ref", "item_url"))):
+                or any(previous.get(k) != current.get(k) for k in ("item_ref", "item_url", "item_type", "object_source"))):
             _reject("Observation identity conflict", 409)
         if current["capture_seq"] > previous["capture_seq"] and (
             event["t_end"] < old["t_end"] or current["dwell_ms"] < previous["dwell_ms"]
@@ -389,7 +422,14 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
         ):
             _reject("Regressing browser observation", 409)
         return current["capture_seq"] <= previous["capture_seq"]
-    if event["kind"] in ("feed_reaction", "link_follow") and any(
+    if event["kind"] in ("object_action", "media_progress") and (
+        old["t_start"] != event["t_start"] or old["t_end"] != event["t_end"]
+        or any(previous.get(k) != current.get(k) for k in (
+            "item_type", "object_source", "reaction_evidence", "played_ms", "playback_ms", "duration_ms",
+        ))
+    ):
+        _reject("Immutable browser observation conflict", 409)
+    if event["kind"] in ("feed_reaction", "link_follow", "object_action", "media_progress") and any(
         previous.get(k) != current.get(k) for k in (
             "item_ref", "item_url", "view_seq", "reaction", "from_visit", "from_page", "from_item",
             "navigation_source", "target_match", "clicked_at_ms",

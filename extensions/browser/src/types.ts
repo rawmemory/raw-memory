@@ -10,7 +10,8 @@ export type ExtractorKind =
 export type ContentFormat = 'markdown' | 'plain_text';
 export type PageAction = 'link_click' | 'button_click' | 'control_click' | 'scroll' | 'submit' | 'foreground';
 export type ReadingBoundary = 'checkpoint' | 'hidden' | 'blur' | 'idle' | 'route' | 'pagehide' | 'suspended';
-export type Reaction = 'like' | 'unlike' | 'save' | 'unsave' | 'repost' | 'unrepost';
+export type Reaction = 'like' | 'unlike' | 'save' | 'unsave' | 'repost' | 'unrepost'
+  | 'upvote' | 'unupvote' | 'downvote' | 'undownvote' | 'follow' | 'unfollow';
 export type ContentSource = 'dom' | 'native_document' | 'embedded_markdown' | 'alternate_markdown'
   | 'json_ld' | 'metadata' | 'empty' | 'selection' | 'none';
 
@@ -31,7 +32,7 @@ export interface ArticleEstimate {
 export interface BrowserRawEvent {
   source: 'browser';
   kind: 'page_read' | 'excerpt' | 'page_pin' | 'page_activity' | 'reading_progress'
-    | 'feed_view' | 'feed_reaction' | 'link_follow';
+    | 'feed_view' | 'feed_reaction' | 'link_follow' | 'object_view' | 'object_action' | 'media_progress';
   t_start: number;
   t_end: number;
   device_id?: string;
@@ -77,7 +78,12 @@ export interface BrowserRawEvent {
     item_published_at_ms?: number;
     item_visible_ms?: number;
     reaction?: Reaction;
-    reaction_evidence?: 'ui_transition';
+    reaction_evidence?: 'ui_transition' | 'unconfirmed' | 'rolled_back';
+    item_type?: 'post' | 'comment' | 'article' | 'product' | 'video' | 'audio';
+    object_source?: 'permalink' | 'identifier' | 'local';
+    played_ms?: number;
+    playback_ms?: number;
+    duration_ms?: number;
     clicked_at_ms?: number;
     from_visit?: string;
     from_page?: string;
@@ -128,6 +134,7 @@ export interface ExtensionSettings {
   clipPrivacyTier?: ClipPrivacySetting;
   recordActivity?: boolean;
   trackReading?: boolean;
+  trackObjects?: boolean;
   trackFeed?: boolean;
   trackLinks?: boolean;
   browserLabel?: string;
@@ -141,6 +148,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   enabled: true,
   sidebarEnabled: false,
   trackReading: true,
+  trackObjects: false,
   trackFeed: true,
   trackLinks: true,
   recordActivity: false,
@@ -155,7 +163,7 @@ export function parseSettings(value: unknown): ExtensionSettings | null {
   if (value === undefined) return { ...DEFAULT_SETTINGS };
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const next = { ...DEFAULT_SETTINGS, ...value } as ExtensionSettings;
-  if (![next.enabled, next.sidebarEnabled, next.recordActivity, next.trackReading, next.trackFeed, next.trackLinks]
+  if (![next.enabled, next.sidebarEnabled, next.recordActivity, next.trackReading, next.trackFeed, next.trackLinks, next.trackObjects]
           .every(v => typeof v === 'boolean') ||
       !Array.isArray(next.blockedDomains) || !next.blockedDomains.every(v => typeof v === 'string') ||
       ![next.ownerToken, next.vaultExtensionToken, next.browserLabel, next.hubUrl].every(v => typeof v === 'string') ||

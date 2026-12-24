@@ -232,7 +232,7 @@ def verify(dist, profile, full, preview=None):
             render_preview(root, page, preview)
 
 
-def render_preview(root, page, output):
+def mount_preview(root, page, kind="all"):
     """Take a local screenshot of the real Workbench component using only fixture records."""
     subprocess.run([
         ".venv/bin/python", "-c",
@@ -240,20 +240,27 @@ def render_preview(root, page, output):
         "from context_eval.workbench import create_workbench_app,_render_workbench_html; "
         "from fastapi.testclient import TestClient; root=Path(sys.argv[1]); "
         "c=TestClient(create_workbench_app(root/'data')); "
-        "r=c.get('/api/channels/source/browser/events'); r.raise_for_status(); "
+        "params={'kind':sys.argv[2]} if sys.argv[2]!='all' else {}; "
+        "r=c.get('/api/channels/source/browser/events', params=params); r.raise_for_status(); "
         "(root/'rows.json').write_text(json.dumps(r.json())); "
-        "(root/'ui.html').write_text(_render_workbench_html(modular=False))", str(root),
+        "(root/'ui.html').write_text(_render_workbench_html(modular=False))", str(root), kind,
     ], check=True, env={**os.environ, "HOME": str(root)}, timeout=40)
     page.set_viewport_size({"width": 1080, "height": 1080})
     page.add_init_script("window.fetch=() => new Promise(()=>{})")
     preview_url = "http://127.0.0.1/browser-fixture"
     page.route(preview_url, lambda route: route.fulfill(path=root / "ui.html", content_type="text/html"))
     page.goto(preview_url)
-    page.evaluate("""data=>{
-      STATE.rawStreamData=data; STATE.rawStreamSource='browser'; STATE.rawStreamKind='all';
+    data = json.loads((root / "rows.json").read_text())
+    page.evaluate("""([data, kind])=>{
+      STATE.rawStreamData=data; STATE.rawStreamSource='browser'; STATE.rawStreamKind=kind;
       STATE.channels={browser_breakdown:{mv3_seen:true}};
       document.body.innerHTML=renderBrowserWorkspace({source:'browser', counts:{}});
-    }""", json.loads((root / "rows.json").read_text()))
+    }""", [data, kind])
+    return data
+
+
+def render_preview(root, page, output):
+    mount_preview(root, page)
     assert page.locator(".feed-row").count() >= 12
     assert page.locator(".conn-page").evaluate("el=>el.scrollWidth <= el.clientWidth")
     assert page.locator(".feed-row").filter(has_text="个汉字").count() >= 1
@@ -335,12 +342,14 @@ def verify_routes(dist, profile):
         for key in ("sidebar", "recordActivity"):
             assert not page.locator("#" + key).is_checked(), key
         assert page.locator("#minDwell").input_value() == "30000"
+        assert not page.locator("#trackObjects").is_checked()
+        page.locator("#trackObjects").check()
         page.locator("#trackFeed").uncheck()
         page.locator("#saveBtn").click()
         page.wait_for_function("""async()=>{
           const k='context_hub_settings_v1';
           const s=(await chrome.storage.local.get(k))[k];
-          return s?.trackFeed===false && s.enabled && s.trackReading && s.trackLinks;
+          return s?.trackFeed===false && s.trackObjects===true && s.enabled && s.trackReading && s.trackLinks;
         }""")
         page.goto(origin + "/home")
         page.wait_for_timeout(1300)

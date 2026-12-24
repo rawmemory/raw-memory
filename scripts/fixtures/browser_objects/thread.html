@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Garden questions</title>
+<article>
+  <h1><a rel="bookmark" href="/posts/481">Growing winter herbs</a></h1>
+  <p>Growing winter herbs indoors takes practice. Any tips for a sunny room?</p>
+  <button id="score" aria-pressed="false">Upvote</button>
+  <section aria-label="Replies">
+    <div role="comment" data-comment-id="19">
+      <a href="/posts/481/comments/19" rel="bookmark">Yesterday</a>
+      <p>Try a raised tray by the window.</p>
+      <button aria-label="Upvote" aria-pressed="false">↑</button>
+      <div role="comment" data-comment-id="38">
+        <a href="/posts/481/comments/38" rel="bookmark">Today</a>
+        <p>Clay pots lose moisture quickly in direct sunlight.</p>
+        <button id="rank" aria-label="Upvote" aria-pressed="false">↑</button>
+        <button id="lower" aria-label="Downvote" aria-pressed="false">↓</button>
+      </div>
+    </div>
+  </section>
+</article>
+<script>
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'))
+    })
+  }
+</script>
+</html>

@@ -1,0 +1,56 @@
+[
+  {
+    "file": "stream.html",
+    "name": "stream",
+    "steps": [
+      {"click": "#react svg", "action": "like", "evidence": "ui_transition", "object": "山谷晨雾"},
+      {"click": "#react svg", "action": "unlike", "evidence": "ui_transition", "object": "山谷晨雾"},
+      {"click": "#keep", "action": "save", "evidence": "ui_transition", "object": "山谷晨雾"},
+      {"click": "#keep", "action": "unsave", "evidence": "ui_transition", "object": "山谷晨雾"}
+    ]
+  },
+  {
+    "file": "thread.html",
+    "name": "thread",
+    "steps": [
+      {"click": "#score", "action": "upvote", "evidence": "ui_transition", "object": "Growing winter herbs"},
+      {"click": "#rank", "action": "upvote", "evidence": "ui_transition", "object": "Clay pots"},
+      {"click": "#rank", "action": "unupvote", "evidence": "ui_transition", "object": "Clay pots"},
+      {"click": "#lower", "action": "downvote", "evidence": "ui_transition", "object": "Clay pots"}
+    ]
+  },
+  {
+    "file": "journal.html",
+    "name": "journal",
+    "steps": [
+      {"click": "#mark", "action": "save", "evidence": "ui_transition", "object": "Mapping the tidal pools"},
+      {"click": "#mark", "action": "unsave", "evidence": "ui_transition", "object": "Mapping the tidal pools"},
+      {"click": "#spread", "action": "repost", "evidence": "rolled_back", "object": "Mapping the tidal pools", "wait": 3000},
+      {"click": "#heart", "action": "like", "evidence": "unconfirmed", "object": "Mapping the tidal pools", "wait": 3000}
+    ]
+  },
+  {
+    "file": "catalog.html",
+    "name": "catalog",
+    "steps": [
+      {"click": "#pin", "action": "save", "evidence": "ui_transition", "object": "Folding lantern"},
+      {"click": "#detail", "action": null, "evidence": null, "object": null, "wait": 3000},
+      {"click": "#icon", "action": null, "evidence": null, "object": null, "wait": 3000}
+    ]
+  },
+  {
+    "file": "settings.html",
+    "name": "settings",
+    "steps": [
+      {"click": "#apply", "action": null, "evidence": null, "object": null, "wait": 3000},
+      {"click": "#draft", "action": null, "evidence": null, "object": null, "wait": 3000}
+    ]
+  },
+  {
+    "file": "carousel.html",
+    "name": "carousel",
+    "steps": [
+      {"click": "#vote", "action": "like", "evidence": "unconfirmed", "object": "Brass compass", "wait": 3000}
+    ]
+  }
+]

@@ -19,8 +19,8 @@ export const MAX_SPOOL_BYTES = 6 * 1024 * 1024;
 const REJECTION_BUDGET = 12;
 
 function priority(item: BrowserRawEvent) {
-  if (item.kind === 'feed_view' || item.kind === 'reading_progress') return 0;
-  if (item.kind === 'link_follow' || item.kind === 'feed_reaction') return 1;
+  if (item.kind === 'object_view' || item.kind === 'media_progress' || item.kind === 'feed_view' || item.kind === 'reading_progress') return 0;
+  if (item.kind === 'link_follow' || item.kind === 'object_action' || item.kind === 'feed_reaction') return 1;
   return 2;
 }
 

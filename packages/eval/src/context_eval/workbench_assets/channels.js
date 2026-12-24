@@ -2220,6 +2220,9 @@ const _RAW_KIND_LABELS = {
   reading_progress: "阅读进度",
   feed_view: "信息流条目",
   feed_reaction: "互动状态",
+  object_view: "可见内容",
+  object_action: "内容互动",
+  media_progress: "媒体播放",
   bookmark_change: "书签变化",
   link_follow: "链接跳转",
   page_pin: "收藏页",
@@ -3103,7 +3106,7 @@ function renderFirstPartySettingsDrawer(ch) {
           <div class="mini-stats">
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览历史</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">页面快照与摘录</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_activity || 0) + (bKinds.reading_progress || 0) + (bKinds.feed_view || 0) + (bKinds.feed_reaction || 0) + (bKinds.link_follow || 0) + (bKinds.bookmark_change || 0))}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_activity || 0) + (bKinds.reading_progress || 0) + (bKinds.object_view || 0) + (bKinds.object_action || 0) + (bKinds.media_progress || 0) + (bKinds.feed_view || 0) + (bKinds.feed_reaction || 0) + (bKinds.link_follow || 0) + (bKinds.bookmark_change || 0))}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
           </div>
@@ -3663,7 +3666,8 @@ function browserEvidenceDetails(ev, visit, folder) {
   };
   const reactions = {
     like: "已点赞", unlike: "取消点赞", save: "已收藏", unsave: "取消收藏",
-    repost: "已转发", unrepost: "取消转发",
+    repost: "已转发", unrepost: "取消转发", follow: "已关注", unfollow: "取消关注",
+    upvote: "已投赞成票", unupvote: "撤销赞成票", downvote: "已投反对票", undownvote: "撤销反对票",
   };
   const changes = { added: "新增", removed: "移除", moved: "移动", edited: "编辑" };
   const progress = visit?.progress || ev;
@@ -3687,6 +3691,17 @@ function browserEvidenceDetails(ev, visit, folder) {
     const label = ev.article_estimate ? (size.truncated ? "文章局部估算 " : "文章区域约 ") : "提取到 ";
     fields.push(label + [size.han_chars && size.han_chars + " 个汉字", size.latin_words && size.latin_words + " 个拉丁词或数字"].filter(Boolean).join("，"));
   }
+  if (ev.item_type) {
+    const type = { post: "帖子", article: "文章", comment: "评论", product: "商品", video: "视频", audio: "音频" };
+    const source = { permalink: "有独立链接", identifier: "按页面内编号识别", local: "仅能定位到当时的页面" };
+    if (type[ev.item_type]) fields.unshift(type[ev.item_type]);
+    if (source[ev.object_source]) refs.push(source[ev.object_source]);
+  }
+  if (ev.playback_ms != null) {
+    fields.push("前台播放 " + (ev.playback_ms / 1000).toFixed(1) + " 秒");
+    fields.push("媒体进度增加 " + (ev.played_ms / 1000).toFixed(1) + " 秒");
+    if (ev.duration_ms) refs.push("总长 " + (ev.duration_ms / 1000).toFixed(1) + " 秒");
+  }
   if (ev.item_ref) refs.push("条目 " + ev.item_ref.slice(0, 6));
   if (ev.item_published_at_ms) refs.push("发布于 " + new Date(ev.item_published_at_ms).toLocaleString());
   if (ev.item_visible_ms != null) {
@@ -3697,7 +3712,12 @@ function browserEvidenceDetails(ev, visit, folder) {
     if (progress.scroll_depth != null) fields.push("最深滚动 " + Math.round(100 * progress.scroll_depth) + "%");
     if (progress.viewport_coverage != null) fields.push("停留区域约 " + Math.round(100 * progress.viewport_coverage) + "%");
   }
-  if (reactions[ev.action]) fields.push("页面状态变为「" + reactions[ev.action] + "」");
+  if (reactions[ev.action]) {
+    const label = reactions[ev.action].replace(/^已/, "");
+    if (ev.reaction_evidence === "ui_transition") fields.push("页面显示「" + reactions[ev.action] + "」");
+    else if (ev.reaction_evidence === "rolled_back") fields.push(label + "后页面恢复原状");
+    else fields.push("点击「" + label + "」· 结果未确认");
+  }
   if (ev.bookmark_ref) refs.push("书签 " + ev.bookmark_ref.slice(0, 6));
   if (folder) fields.push("收藏夹 " + folder);
   if (visit?.bookmark?.folder) fields.push("最近快照在 " + visit.bookmark.folder);
@@ -3768,7 +3788,7 @@ function renderBrowserWorkspace(ch) {
 
       <div class="conn-scroll">
         <div class="conn-inner">
-          <div style="margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.6;">前台计时排除失焦、隐藏和检测到的空闲时间。多条内容可同时可见，可见不代表已读。互动依据页面状态变化，书签变化来自文件对比。历史库时长单列，补抓内容可能已变更。</div>
+          <div style="margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.6;">前台计时排除失焦、隐藏和检测到的空闲时间。多条内容可同时可见，可见不代表已读。互动结果以页面显示为准，书签变化来自文件对比。历史库时长单列，补抓内容可能已变更。</div>
           <div class="conn-toolbar">
             <div class="conn-toolbar-left">
               <input id="rawStreamSearchInput" data-source="browser" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索网页标题、域名或关键词…" />
@@ -3840,7 +3860,7 @@ function renderBrowserWorkspace(ch) {
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
-                              ${["page_activity", "reading_progress", "feed_view", "feed_reaction", "bookmark_change", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
+                              ${["page_activity", "reading_progress", "feed_view", "feed_reaction", "object_view", "object_action", "media_progress", "bookmark_change", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
                               <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
                               <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
                                 <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>

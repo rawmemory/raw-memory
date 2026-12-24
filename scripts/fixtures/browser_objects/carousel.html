@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rotating highlights</title>
+<main>
+  <article>
+    <h2><a rel="bookmark" href="/entries/928">Brass compass</a></h2>
+    <p>Brass compass found on a shelf in the library.</p>
+    <button id="vote" aria-label="Like" aria-pressed="false">♡</button>
+  </article>
+</main>
+<script>
+  const vote = document.querySelector('#vote')
+  vote.addEventListener('click', () => {
+    setTimeout(() => {
+      const link = document.querySelector('h2 a')
+      link.href = '/entries/942'
+      link.textContent = 'Glass marbles'
+      document.querySelector('p').textContent = 'Glass marbles on a wooden table.'
+      vote.setAttribute('aria-pressed', 'true')
+      vote.textContent = '♥'
+    }, 110)
+  })
+</script>
+</html>
