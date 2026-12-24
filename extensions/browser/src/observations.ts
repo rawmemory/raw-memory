@@ -22,6 +22,15 @@ export function mayDeliver(ev: BrowserRawEvent, settings: ExtensionSettings) {
   if (feedSite(ev.content.url) && (ev.kind === 'page_read' || ev.kind === 'page_pin'
       || (ev.kind === 'excerpt' && ev.privacy?.tier !== 'local_only'))) return false;
   switch (ev.kind) {
+    case 'content_note': {
+      const site = feedSite(ev.content.url);
+      const item = ev.context.item_url;
+      if (ev.privacy?.tier !== 'local_only' || ev.context.action !== 'note' ||
+          ev.context.action_source !== 'extension_command') return false;
+      if (!site) return !item && ev.context.note_target !== 'post';
+      return !!item && ev.context.note_target !== 'page' && feedAllowed(item, site)
+        && !isDomainBlocked(item, settings.blockedDomains);
+    }
     case 'reading_progress': return settings.trackReading !== false;
     case 'link_follow': return settings.trackLinks !== false &&
       !!ev.content.source_url && admissible(ev.content.source_url, settings);

@@ -17,6 +17,7 @@ from typing import Any
 from .browser_ingest import (
     FEED_REACTIONS,
     ITEM_TYPES,
+    NOTE_TARGETS,
     OBJECT_KINDS,
     OBJECT_REACTIONS,
     OBJECT_SOURCES,
@@ -83,6 +84,9 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
             source = _choice(ctx.get("content_source"), _SNAPSHOTS)
             if kind == "page_pin":
                 action = "pin"
+        elif kind == "content_note":
+            source = _choice(ctx.get("content_source"), {"dom", "selection", "metadata"})
+            action = _choice(ctx.get("action"), {"note"})
         elif kind == "excerpt":
             source = "selection"
             action = {
@@ -154,10 +158,14 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         else "unknown"
     )
     details: dict[str, Any] = {}
-    if extension and kind in ("page_read", "page_pin", "feed_view", "object_view"):
+    if extension and kind in ("page_read", "page_pin", "feed_view", "object_view", "content_note"):
         for key in ("word_count", "han_chars", "latin_words", "original_chars"):
             if (n := _number(ctx.get(key))) is not None:
                 details[key] = n
+    if extension and kind == "content_note":
+        details["note_target"] = _choice(ctx.get("note_target"), NOTE_TARGETS)
+        if ctx.get("item_ref"):
+            details["item_ref"] = opaque("item_ref")
     if extension and kind == "reading_progress":
         details["boundary"] = _choice(ctx.get("boundary"), {
             "checkpoint", "hidden", "idle", "blur", "route", "pagehide", "suspended",
@@ -394,7 +402,7 @@ def owner_browser_target(
     kind: str, content: dict[str, Any], ctx: dict[str, Any], details: dict[str, Any], title: str, url: str,
 ) -> tuple[str, str]:
     """Resolve the display target of an owner-visible record without rewriting L0."""
-    if kind in OBJECT_KINDS or (kind in ("feed_view", "feed_reaction") and ctx.get("item_url")):
+    if kind in OBJECT_KINDS or (kind in ("feed_view", "feed_reaction", "content_note") and ctx.get("item_url")):
         label = (details.get("item") or {}).get("title") or _item_preview(content, kind in OBJECT_KINDS)
         fallback = "信息流条目" if kind not in OBJECT_KINDS else "页面内条目"
         return label or fallback, ctx.get("item_url") or url
@@ -406,7 +414,7 @@ def owner_browser_target(
 
 
 def display_dwell(evidence: dict[str, Any], details: dict[str, Any]) -> int:
-    if evidence.get("reaction_evidence"):
+    if evidence.get("reaction_evidence") or evidence.get("action") == "note":
         return 0
     if "playback_ms" in evidence:
         return evidence["playback_ms"] or 0

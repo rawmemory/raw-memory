@@ -78,12 +78,17 @@ function permalink(el: Element, rule: FeedRecipe): URL | null {
   return found;
 }
 
+// A menu may outlive the post under the pointer in a virtual list. Bind its
+// identity without extracting text until the owner actually chooses Note.
+export function feedItemUrl(el: Element, rule: FeedRecipe): string | null {
+  const u = permalink(el, rule);
+  return u ? canonicalizeUrl(u.origin + u.pathname) : null;
+}
+
 export function readItem(el: Element, rule: FeedRecipe): Item | null {
   if (feedOwner(el, rule) !== el || isExcludedContentNode(el)) return null;
-  const u = permalink(el, rule);
-  if (!u) return null;
-  const url = canonicalizeUrl(u.origin + u.pathname);
-  if (url.length > 2048 || containsInlineSecret(url) || url.includes('[REDACTED]')) return null;
+  const url = feedItemUrl(el, rule);
+  if (!url || url.length > 2048 || containsInlineSecret(url) || url.includes('[REDACTED]')) return null;
   const time = Date.parse(el.querySelector('a[href] time')?.getAttribute('datetime') || '');
   let raw = '';
   for (const sel of rule.text.split(',')) {

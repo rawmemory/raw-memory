@@ -42,7 +42,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       id:'first', type:'post', title:'River paths', domain:'sample.example', url:'javascript:alert(1)',
       author:'<svg onload=alert(1)>', text:'<img src=x onerror=alert(1)>', browser:'unknown',
       first_seen_ms:at-2000, last_seen_ms:at, history_count:5, attention:{visible_ms:1250,views:2,visits:1},
-      relationship:{liked:{value:false, observed_at_ms:at}, saved:{value:true, observed_at_ms:at}},
+      relationship:{liked:{value:false, observed_at_ms:at}, saved:{value:true, observed_at_ms:at},
+                    noted:{value:true,observed_at_ms:at,note_target:'selection'}},
       last_action:{action:'unlike',evidence:'ui_transition'}
     };
     const next = {
@@ -58,7 +59,9 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       {kind:'object_view',text:'<script>noop</'+'script>',visible_ms:2000,at_ms:at,evidence_id:'ev_3'},
       {kind:'media_progress',playback_ms:4000,played_ms:6000,foreground_ms:7000,at_ms:at,evidence_id:'ev_4'},
       {kind:'link_follow',direction:'outgoing',url:'https://sample.example/b',at_ms:at,evidence_id:'ev_5'},
-      {kind:'link_follow',direction:'incoming',source_url:'javascript:alert(1)',at_ms:at,evidence_id:'ev_6'}
+      {kind:'link_follow',direction:'incoming',source_url:'javascript:alert(1)',at_ms:at,evidence_id:'ev_6'},
+      {kind:'content_note',action:'note',text:'<script>Useful excerpt</'+'script>',note_target:'selection',
+       at_ms:at,evidence:'extension_command',evidence_id:'ev_7'}
     ],next_cursor:'history-2'};
     (async () => {
       // A cold #channels/browser should render the clean page directly.
@@ -113,6 +116,7 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.equal(get('[data-ch-action="promote-raw"]'),null);
       assert.match(get('.browser-object').textContent,/未点赞/);
       assert.match(get('.browser-object').textContent,/已收藏/);
+      assert.match(get('.bo-states').textContent,/Note · 对我有用/);
       assert.match(get('.browser-object').textContent,/1.3 秒/);
       const second = host.querySelectorAll('.browser-object')[1];
       assert.match(second.textContent,/状态未知/);
@@ -124,6 +128,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       await turn();
       assert.match(get('.browser-object-details').textContent,/点赞 · 页面状态已改变/);
       assert.match(get('.browser-object-details').textContent,/收藏后页面恢复原状/);
+      assert.match(get('.browser-object-details').textContent,/Note · 对我有用（选中文字）/);
+      assert.match(get('.browser-object-details').textContent,/Useful excerpt/);
       assert.match(get('.browser-object-details').textContent,/播放 4 秒 · 媒体进度增加 6 秒/);
       assert.doesNotMatch(get('.browser-object-details').textContent,/前台停留 7 秒/);
       assert.equal(host.querySelectorAll('.browser-object-details a').length,1);
@@ -152,6 +158,10 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       get('#browserObjectFilters').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
       assert.equal(last().url.searchParams.get('q'),'a & b');
       assert.equal(last().url.searchParams.get('domain'),'sample.example');
+      select('state','noted');
+      assert.equal(last().url.searchParams.get('state'),'noted');
+      select('action','note');
+      assert.equal(last().url.searchParams.get('action'),'note');
       select('state','saved');
       const old=last();
       select('action','like');
@@ -188,9 +198,15 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.equal(get('.browser-objects'),null);
       assert.equal(rawJobs().length,1);
       const rawItem = {id:'ev_1',kind:'page_visit',title:'请稍候...',t_start:at,browser_evidence:{}};
-      rawJobs()[0].respond({items:[rawItem],total:1});
+      const rawNote = {id:'ev_7',kind:'content_note',title:'Fixture note',t_start:at,
+        privacy_tier:'local_only',browser_evidence:{action:'note',note_target:'selection'}};
+      rawJobs()[0].respond({items:[rawItem,rawNote],total:2});
       await turn();
       assert.match(host.textContent,/请稍候/);
+      const noteRow=get('.feed-row[data-event-id=ev_7]');
+      assert.match(noteRow.textContent,/Note · 对我有用/);
+      assert.match(noteRow.textContent,/仅本机/);
+      assert.equal(noteRow.querySelector('[data-ch-action=promote-raw], [data-ch-action=toggle-raw-privacy]'),null);
       w.reloadAll(true);
       status().respond(channels);
       await turn();

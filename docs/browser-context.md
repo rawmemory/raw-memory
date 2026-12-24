@@ -24,6 +24,16 @@
 | `reading_progress` | 同一访问的累计前台时长、前台区间数、最深滚动位置和停留过的页面区域估计 | 无眼动或注意力检测。跳到页尾不会把中间所有段落计入停留区域 |
 | `bookmark`、`bookmark_change` | 首次读取保留收藏夹快照，后续完整快照之间记录新增、移除、重命名或文件夹变化。变化时间是检测时间，操作者未知 | 同步设备也会改变收藏夹。两轮同步之间加了又删可能不可见。不能把同网址的历史、书签和扩展访问强行认作一次操作 |
 
+### 右键 Note · 对我有用
+
+在允许采集的网页上选择右键菜单中的「Note · 对我有用」。无需填写批注。若选中文字后浏览器将扩展操作合并，可在 Read for Agent 子菜单中找到它。原有剪藏动作仍保留。短暂提示支持撤销本次标记，离线时写入本机待补传队列。
+
+- 普通页面记录网页标题、清理后的地址及有界的文章片段。找不到适合的正文时仅保留元数据。
+- 在已配置的信息流内只允许对可识别的单条帖子标记。页面空白、评论等不能归属帖子的区域不会将整页记为有用。
+- 在右键前主动选中文字时以选段为准，帖子中的选段同时关联原帖。右键后浏览器自动选择的单词不覆盖原始目标。快照最多保留 4096 个 UTF-16 代码单元。页面跳转、对象替换、选段不一致或菜单超时会取消本次操作。
+- 右键本身只暂存目标引用，选择 Note 后才制作标记快照。无额外常驻扫描和网络请求。隐身、屏蔽、暂停、受限路径与表单限制继续生效。
+- 工作台「按内容」使用状态筛选「Note · 对我有用」。本机所有者接口支持 `state=noted` 与 `action=note`。原始类型为 `content_note`，`action_source=extension_command`，`note_target` 为 `page`、`post` 或 `selection`。对象的 `relationship.noted` 指向存续的标记证据，历史可回查标记时间与选段。标记只说明用户主动表达了有用，不推断点赞、收藏、阅读时长或待办。默认锁定本机，普通 Agent 读取仍不可见。
+
 ### 采样与隐私
 
 - 普通网页累计前台不足 1 秒时不写进度。约 1.2 秒后在空闲时尝试一次轻量计数，只遍历单篇文章区域，最多 1,200 个节点、64,000 个字符，有约 5 毫秒遍历预算。只保留分项数字和截断标志。无可识别文章时留空。
@@ -51,6 +61,7 @@ export RAW_MEMORY_FEED_PROFILES="$PROFILE_DIR/note-stream/observer.json:$PROFILE
 npm --prefix extensions/browser run build
 python3 scripts/smoke_browser_feed.py
 python3 scripts/smoke_browser_feed_profiles.py
+python3 scripts/smoke_browser_note.py
 python3 scripts/bench_browser_attention.py --offline
 python3 scripts/bench_browser_attention.py --idle
 python3 scripts/bench_browser_attention.py --bench --feed-off --steps 60 --passes 2

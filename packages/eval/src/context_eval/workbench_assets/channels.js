@@ -2209,6 +2209,8 @@ function copyDistillPromptForAgent(productName, sessionName) {
 }
 
 // ==================== Unified Connector Workspace (First-Party Built-In + Community Non-IM Plugins) ====================
+const BROWSER_NOTE_LABEL = "Note · 对我有用";
+const BROWSER_NOTE_TARGETS = { page: "网页", post: "帖子", selection: "选中文字" };
 const _RAW_KIND_LABELS = {
   note: "笔记",
   document: "文档",
@@ -2235,6 +2237,7 @@ const _RAW_KIND_LABELS = {
   bookmark_change: "书签变化",
   link_follow: "链接跳转",
   page_pin: "收藏页",
+  content_note: BROWSER_NOTE_LABEL,
   excerpt: "划词摘录",
   search_query: "搜索词",
   copy: "剪贴板",
@@ -3121,7 +3124,7 @@ function renderFirstPartySettingsDrawer(ch) {
           <div class="mini-stats">
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览历史</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">页面快照与摘录</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_activity || 0) + (bKinds.reading_progress || 0) + (bKinds.object_view || 0) + (bKinds.object_action || 0) + (bKinds.media_progress || 0) + (bKinds.feed_view || 0) + (bKinds.feed_reaction || 0) + (bKinds.link_follow || 0) + (bKinds.bookmark_change || 0))}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
+            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.content_note || 0) + (bKinds.page_activity || 0) + (bKinds.reading_progress || 0) + (bKinds.object_view || 0) + (bKinds.object_action || 0) + (bKinds.media_progress || 0) + (bKinds.feed_view || 0) + (bKinds.feed_reaction || 0) + (bKinds.link_follow || 0) + (bKinds.bookmark_change || 0))}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
             <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
           </div>
@@ -3700,7 +3703,9 @@ function browserEvidenceDetails(ev, visit, folder) {
   else if (body[ev.content_source]) fields.push(body[ev.content_source]);
   if (ev.content_observed_at_ms) refs.push("采集于 " + new Date(ev.content_observed_at_ms).toLocaleString());
   if (ev.truncated) fields.push("已截断");
-  if (actions[ev.action]) fields.push(actions[ev.action]);
+  if (ev.action === "note" && Object.hasOwn(BROWSER_NOTE_TARGETS, ev.note_target)) {
+    fields.push("主动标记" + BROWSER_NOTE_TARGETS[ev.note_target]);
+  } else if (actions[ev.action]) fields.push(actions[ev.action]);
   const size = ev.article_estimate || ev;
   if (size.han_chars || size.latin_words) {
     const label = ev.article_estimate ? (size.truncated ? "文章局部估算 " : "文章区域约 ") : "提取到 ";
@@ -3772,6 +3777,7 @@ const BROWSER_RELATIONS = {
   bookmarked: "加入浏览器书签", liked: "点赞", saved: "收藏", reposted: "转发", upvoted: "投赞成票", downvoted: "投反对票", followed: "关注",
 };
 const BROWSER_PAGE_ACTIONS = {
+  note: BROWSER_NOTE_LABEL,
   pin: "标为重要", selection: "选区摘录", copy_event: "复制事件", clip: "主动剪藏", link_follow: "链接跳转",
   link_click: "点击链接", button_click: "点击按钮", control_click: "点击控件", submit: "提交事件",
   scroll: "滚动", foreground: "前台活动", added: "新增书签", removed: "移除书签", edited: "编辑书签", moved: "移动书签",
@@ -3948,6 +3954,10 @@ function browserReactionLabel(action) {
 
 function browserObjectState(it) {
   const chips = [];
+  const note = it.relationship?.noted;
+  if (note?.value === true) {
+    chips.push(`<span class="chip ok" title="${esc(browserObjectTime(note.observed_at_ms))}">${BROWSER_NOTE_LABEL}</span>`);
+  }
   for (const [key, label] of Object.entries(BROWSER_RELATIONS)) {
     const obs = it.relationship?.[key];
     if (obs?.value == null && !obs?.observed_at_ms) continue;
@@ -3999,6 +4009,8 @@ function browserObjectDetails(detail) {
            data-source="browser" data-event-id="${esc(h.evidence_id)}">原始记录</button>` : "";
     const action = Object.hasOwn(BROWSER_PAGE_ACTIONS, h.action) ? BROWSER_PAGE_ACTIONS[h.action] : "";
     const event = (browserReactionLabel(h) || action || _rawKindLabel(h.kind)) +
+      (h.kind === "content_note" && Object.hasOwn(BROWSER_NOTE_TARGETS, h.note_target)
+        ? "（" + BROWSER_NOTE_TARGETS[h.note_target] + "）" : "") +
       (h.evidence === "snapshot_diff" ? "（书签同步时发现）" : "");
     // The page clock on card interactions is not time spent on the card.
     const item = ["object_view", "object_action", "feed_view", "feed_reaction", "media_progress"].includes(h.kind);
@@ -4030,7 +4042,7 @@ function browserObjectRow(it, pane) {
     Object.hasOwn(BROWSER_PAGE_ACTIONS, verb) ? BROWSER_PAGE_ACTIONS[verb] : "";
   const link = !it.title && !it.text && (safeExternalUrl(it.url) || safeExternalUrl(it.page_url));
   const path = link ? new URL(link).pathname : "";
-  const fallback = action || (it.attention?.playback_ms > 0 ? "媒体播放" : type);
+  const fallback = verb === "note" ? type : action || (it.attention?.playback_ms > 0 ? "媒体播放" : type);
   const heading = it.title || it.text || [fallback, path && path !== "/" && path].filter(Boolean).join(" · ");
   const body = it.type === "bookmark" ? "" : it.text || "";
   const excerpt = body.startsWith(heading) ? body.slice(heading.length).trim() : heading.includes(body) ? "" : body;
@@ -4066,7 +4078,7 @@ function renderBrowserObjects(pane, ch) {
   const options = (key, label, entries) => `<select name="${key}" aria-label="${label}">${Object.entries(entries).map(
     ([val, text]) => `<option value="${esc(val)}" ${String(filters[key] ?? "") === val ? "selected" : ""}>${esc(text)}</option>`
   ).join("")}</select>`;
-  const status = { "": "全部状态" };
+  const status = { "": "全部状态", noted: BROWSER_NOTE_LABEL };
   for (const [key, label] of Object.entries(BROWSER_RELATIONS)) status[key] = "已" + label;
   status.unconfirmed = "最近操作未确认";
   status.rolled_back = "最近操作已回退";
@@ -4221,7 +4233,7 @@ function renderBrowserWorkspace(ch) {
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
-                              ${["page_activity", "reading_progress", "feed_view", "feed_reaction", "object_view", "object_action", "media_progress", "bookmark_change", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
+                              ${["content_note", "page_activity", "reading_progress", "feed_view", "feed_reaction", "object_view", "object_action", "media_progress", "bookmark_change", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
                               <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
                               <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
                                 <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>

@@ -73,7 +73,7 @@ def preview(kind: str, ctx: dict[str, Any], content: dict[str, Any]) -> tuple[st
         raw_title = raw_title.removesuffix(" · 划词摘录").removesuffix(" · 主动剪藏")
     title = "" if is_placeholder(raw_title) else raw_title[:240]
     text = str(content.get("text") or "").strip()
-    if kind == "excerpt":
+    if kind == "excerpt" or (kind == "content_note" and ctx.get("note_target") == "selection"):
         # A deliberately selected excerpt may itself be a URL.
         return title, text[:512]
     if kind == "bookmark" or (kind == "page_visit" and history_metadata_only(ctx, content)):

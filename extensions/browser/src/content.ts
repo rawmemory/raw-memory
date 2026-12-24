@@ -11,6 +11,7 @@
  */
 
 import { fillFieldsInDocument } from './blind_fill';
+import { buildContentNote, noteAnchor, type NoteAnchor } from './content_note';
 import { ReadingProgress, readingLength } from './reading';
 import { FeedObserver, isFeedSelection } from './feed';
 import { ObjectObserver } from './object_observer';
@@ -84,6 +85,7 @@ let selectionTimer: number | null = null;
 let lastSelectionText = '';
 let relatedItems: RelatedItem[] = [];
 let clipToastTimer: number | null = null;
+let noteMenu: NoteAnchor | undefined;
 const revokedClipEpochs = new Map<string, number>();
 
 /**
@@ -616,13 +618,11 @@ function removeClipToast(): void {
   document.getElementById(CLIP_TOAST_HOST_ID)?.remove();
 }
 
-function showClipToast(opts: {
+function showClipToast(opts: { error: string } | ({
   sourceId: string;
   spooled?: boolean;
   activeHubUrl?: string;
-  exHash: string;
-  clippedText: string;
-}): void {
+} & ({ exHash: string; clippedText: string } | { note: string }))): void {
   removeClipToast();
   const host = document.createElement('div');
   host.id = CLIP_TOAST_HOST_ID;
@@ -653,7 +653,7 @@ function showClipToast(opts: {
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: ${opts.spooled ? '#f59e0b' : '#22c55e'};
+      background: ${'spooled' in opts && opts.spooled ? '#f59e0b' : '#22c55e'};
       flex: 0 0 auto;
     }
     .sep {
@@ -685,7 +685,18 @@ function showClipToast(opts: {
   const dot = document.createElement('span');
   dot.className = 'dot';
   const msgSpan = document.createElement('span');
-  msgSpan.textContent = opts.spooled ? '已暂存离线队列' : '已剪藏到 Raw Memory';
+  msgSpan.setAttribute('role', 'status');
+  if ('error' in opts) {
+    dot.style.background = '#f59e0b';
+    msgSpan.textContent = opts.error;
+    toast.append(dot, msgSpan);
+    shadow.append(style, toast);
+    clipToastTimer = window.setTimeout(removeClipToast, 3500);
+    return;
+  }
+  msgSpan.textContent = 'note' in opts
+    ? opts.note + (opts.spooled ? '已暂存，本机服务恢复后写入' : '已标为对我有用')
+    : opts.spooled ? '已暂存离线队列' : '已剪藏到 Raw Memory';
   const sep = document.createElement('span');
   sep.className = 'sep';
   sep.textContent = '·';
@@ -694,7 +705,8 @@ function showClipToast(opts: {
   undoBtn.className = 'undo-btn';
   undoBtn.textContent = '撤销';
 
-  undoBtn.addEventListener('click', () => {
+  undoBtn.addEventListener('click', (event) => {
+    if ('note' in opts && !event.isTrusted) return;
     undoBtn.disabled = true;
     undoBtn.textContent = '撤销中…';
     void chrome.runtime
@@ -704,12 +716,14 @@ function showClipToast(opts: {
         activeHubUrl: opts.activeHubUrl,
       })
       .then((res) => {
-        if (res?.ok) {
-          const prevEpoch = revokedClipEpochs.get(opts.exHash) || 0;
-          revokedClipEpochs.set(opts.exHash, prevEpoch + 1);
-          excerpts = excerpts.filter((e) => e.text !== opts.clippedText);
+        if (res?.ok && (!('note' in opts) || res.deleted)) {
+          if ('exHash' in opts) {
+            const prevEpoch = revokedClipEpochs.get(opts.exHash) || 0;
+            revokedClipEpochs.set(opts.exHash, prevEpoch + 1);
+            excerpts = excerpts.filter((e) => e.text !== opts.clippedText);
+          }
           dot.style.background = '#a1a1aa';
-          msgSpan.textContent = '已撤销剪藏';
+          msgSpan.textContent = 'note' in opts ? '已撤销本次标记' : '已撤销剪藏';
           sep.remove();
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
@@ -728,6 +742,29 @@ function showClipToast(opts: {
   toast.append(dot, msgSpan, sep, undoBtn);
   shadow.append(style, toast);
   clipToastTimer = window.setTimeout(() => removeClipToast(), CLIP_TOAST_DURATION_MS);
+}
+
+async function markNote(pageUrl: string, selectionText?: string): Promise<{ ok: boolean }> {
+  const anchor = noteMenu;
+  noteMenu = undefined;
+  const visit = sessionKey;
+  if (!permitted() || !permitted(settings, location.href) || pageUrl !== location.href ||
+      !isSameDocumentAnchorOnlyChange(currentUrl, location.href)) return { ok: false };
+  const event = buildContentNote(anchor, {
+    visit, seq: ++captureSeq, dwell: tracker.getDwellMs(), depth: tracker.getScrollDepth(), selectionText,
+  });
+  if (!event) {
+    showClipToast({ error: feedSite(currentUrl) ? '未标记，请在单条帖子上右键' : '未标记，请重新右键选择内容' });
+    return { ok: false };
+  }
+  const res = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => null);
+  const ok = Boolean(res?.ok || res?.spooled);
+  if (visit === sessionKey) {
+    const note = event.context.note_target === 'selection' ? '选段' : event.context.note_target === 'post' ? '帖子' : '网页';
+    showClipToast(ok ? { sourceId: event.provenance.source_id, activeHubUrl: res.activeHubUrl,
+      spooled: res.spooled, note } : { error: '未能保存 Note' });
+  }
+  return { ok };
 }
 
 async function refreshSettingsFromBackground(): Promise<boolean> {
@@ -1274,6 +1311,7 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
     void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
   }
   pause('route', Date.now(), reset && !permitted());
+  noteMenu = undefined;
   currentUrl = nextUrl;
   sessionKey = newVisitId();
   captureSeq = highestQuarter = lastForeground = operationCount = 0;
@@ -1428,6 +1466,15 @@ async function init(): Promise<void> {
 
   if (!allowed) tracker.update({ pageVisible: false });
   installSpaHooks();
+  document.addEventListener('contextmenu', (event) => {
+    if (!event.isTrusted) return;
+    noteMenu = undefined;
+    const target = event.composedPath()[0];
+    if (target instanceof Element && permitted() && permitted(settings, location.href)
+        && isSameDocumentAnchorOnlyChange(currentUrl, location.href)) {
+      noteMenu = noteAnchor(target, sessionKey);
+    }
+  }, true);
   // Some SPAs replace their bootstrap URL before the worker returns settings.
   if (!isSameDocumentAnchorOnlyChange(currentUrl, location.href)) handleRouteChange(location.href, false);
   else resume();
@@ -1495,6 +1542,7 @@ async function init(): Promise<void> {
   }, true);
 
   window.addEventListener('pagehide', () => {
+    noteMenu = undefined;
     activity('foreground');
     pause('pagehide');
     tracker.update({ pageVisible: false });
@@ -1598,6 +1646,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         lastSkipReason,
       };
       sendResponse(status);
+      return true;
+    }
+    if (msg?.type === 'MARK_NOTE') {
+      void markNote(msg.pageUrl, msg.selectionText).then(sendResponse).catch(() => sendResponse({ ok: false }));
       return true;
     }
     if (msg?.type === 'CLIP_SELECTION') {

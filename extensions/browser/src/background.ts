@@ -37,6 +37,7 @@ const SETTINGS_KEY = 'context_hub_settings_v1';
 const FLUSH_ALARM = 'context_hub_spool_flush';
 const PAIR_CLAIM_ALARM = 'context_hub_vault_pair_claim';
 const CONTEXT_MENU_CLIP_ID = 'raw-memory-clip-selection';
+const CONTEXT_MENU_NOTE_ID = 'raw-memory-note';
 const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
 const storageAdapter = chromeLocalStorageAdapter();
 const spool = new EventSpool(storageAdapter);
@@ -363,7 +364,7 @@ export function matchesSender(ev: BrowserRawEvent, sender: chrome.runtime.Messag
     return Boolean(expected
       && ev.source === 'browser' && ev.provenance.connector === 'browser-mv3'
       && ev.context.page_ref === expected
-      && ev.content.url === (['page_activity', 'reading_progress', 'feed_view', 'feed_reaction', 'object_view', 'object_action', 'media_progress'].includes(ev.kind)
+      && ev.content.url === (['content_note', 'page_activity', 'reading_progress', 'feed_view', 'feed_reaction', 'object_view', 'object_action', 'media_progress'].includes(ev.kind)
         ? norm.split('?')[0] : norm));
   } catch {
     return false;
@@ -615,6 +616,12 @@ function registerContextMenus(): void {
   if (typeof chrome === 'undefined' || !chrome.contextMenus) return;
   chrome.contextMenus.removeAll(() => {
     void chrome.runtime.lastError;
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_NOTE_ID,
+      title: 'Note · 对我有用',
+      contexts: ['page', 'selection', 'link', 'image', 'video', 'audio'],
+      documentUrlPatterns: ['http://*/*', 'https://*/*'],
+    }, () => { void chrome.runtime.lastError; });
     chrome.contextMenus.create(
       {
         id: CONTEXT_MENU_CLIP_ID,
@@ -753,8 +760,17 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onStartup) {
 
 if (typeof chrome !== 'undefined' && chrome.contextMenus?.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId === CONTEXT_MENU_CLIP_ID && !info.editable && !info.frameId
-        && tab?.url && info.pageUrl === tab.url && extractHttpOrigin(tab.url)) {
+    if (info.editable || info.frameId || !tab?.url || tab.incognito || tab.id === undefined ||
+        info.pageUrl !== tab.url || !extractHttpOrigin(tab.url)) return;
+    if (info.menuItemId === CONTEXT_MENU_NOTE_ID) {
+      // No fallback to tab.title or the entire feed if the original document
+      // is gone. Only its top frame knows which object was under the pointer.
+      const tabId = tab.id;
+      void chrome.tabs.sendMessage(tabId, {
+        type: 'MARK_NOTE', pageUrl: info.pageUrl, selectionText: info.selectionText,
+      }, { frameId: 0 }).then(result => flashClipBadge(tabId, result?.ok === true))
+        .catch(() => flashClipBadge(tabId, false));
+    } else if (info.menuItemId === CONTEXT_MENU_CLIP_ID) {
       void handleActiveSelectionClipCommand(tab, info.selectionText);
     }
   });

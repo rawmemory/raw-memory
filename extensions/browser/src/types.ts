@@ -31,7 +31,7 @@ export interface ArticleEstimate {
 
 export interface BrowserRawEvent {
   source: 'browser';
-  kind: 'page_read' | 'excerpt' | 'page_pin' | 'page_activity' | 'reading_progress'
+  kind: 'page_read' | 'excerpt' | 'page_pin' | 'page_activity' | 'reading_progress' | 'content_note'
     | 'feed_view' | 'feed_reaction' | 'link_follow' | 'object_view' | 'object_action' | 'media_progress';
   t_start: number;
   t_end: number;
@@ -97,7 +97,8 @@ export interface BrowserRawEvent {
     truncated?: boolean;
     original_chars?: number;
     duration_source?: 'foreground' | 'unknown';
-    action?: PageAction;
+    action?: PageAction | 'note';
+    note_target?: 'page' | 'selection' | 'post';
     action_source?: 'trusted_event' | 'viewport' | 'focus_gate' | 'extension_command' | 'selection_observed';
     scrollable?: boolean;
     word_count: number;

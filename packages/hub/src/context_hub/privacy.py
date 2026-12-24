@@ -14,7 +14,7 @@ from .scene_location import agent_voice_record
 # a revision, or a replay of L0 cannot turn them into shareable records.
 PRIVATE_BROWSER_KINDS = frozenset({
     "page_activity", "reading_progress", "feed_view", "feed_reaction", "link_follow", "bookmark_change",
-    "object_view", "object_action", "media_progress",
+    "object_view", "object_action", "media_progress", "content_note",
 })
 
 # High-confidence API key prefix detectors (ordered most-specific first so `sk-ant-`

@@ -27,7 +27,9 @@ OBJECT_SOURCES = ("permalink", "identifier", "local")
 FEED_REACTIONS = ("like", "unlike", "save", "unsave", "repost", "unrepost", "upvote", "unupvote")
 OBJECT_REACTIONS = (*FEED_REACTIONS, "downvote", "undownvote", "follow", "unfollow")
 REACTION_EVIDENCE = ("ui_transition", "rolled_back", "unconfirmed")
+NOTE_TARGETS = ("page", "selection", "post")
 _OBSERVATIONS = {
+    "content_note": r"#note-[1-9]\d{0,15}",
     "object_view": r"#object-[1-9]\d{0,15}", "object_action": r"#interaction-[1-9]\d{0,15}",
     "media_progress": r"#media-[1-9]\d{0,15}",
     "reading_progress": r"#reading", "feed_view": r"#view-[1-9]\d{0,15}",
@@ -152,7 +154,7 @@ def _activity(ev: RawEventIn) -> RawEventIn:
     })
 
 
-def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]) -> None:
+def _item_identity(ev: RawEventIn, allowed: set[str], content: dict[str, str]) -> None:
     """Validate one item without assuming the page URL identifies the item."""
     ctx = ev.context
     generic = ev.kind in OBJECT_KINDS
@@ -170,6 +172,34 @@ def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]
                 or item_url != sanitize_http_url(item_url).partition("?")[0]):
             _reject("Invalid item permalink")
 
+
+def _note(ev: RawEventIn, allowed: set[str], content: dict[str, str]) -> None:
+    """An explicit local endorsement carries its own snapshot, never a platform action."""
+    ctx = ev.context
+    target, source = ctx.get("note_target"), ctx.get("content_source")
+    allowed.update(("action", "action_source", "note_target", "truncated", "content_observed_at_ms"))
+    if (ev.actor != "self" or ev.t_start != ev.t_end
+            or ev.provenance.source_id != f"mv3:{ctx['visit_id']}#note-{ctx['capture_seq']}"
+            or ctx.get("action") != "note" or ctx.get("action_source") != "extension_command"
+            or target not in NOTE_TARGETS or source not in ("dom", "selection", "metadata")
+            or (target == "selection") != (source == "selection")
+            or not {"truncated", "content_observed_at_ms", "word_count", "scroll_depth"} <= ctx.keys()
+            or ctx["content_observed_at_ms"] > ev.t_start):
+        _reject("Invalid note command")
+    if target == "post" or (target == "selection" and ("item_ref" in ctx or "item_url" in ctx)):
+        _item_identity(ev, allowed, content)
+    title, text, author = ev.content.get("title"), ev.content.get("text"), ev.content.get("author", "")
+    if (not isinstance(title, str) or len(title) > 512 or not isinstance(text, str) or len(text) > 4096
+            or not isinstance(author, str) or len(author) > 96
+            or (source == "selection" and not text.strip()) or (source == "metadata" and text)):
+        _reject("Invalid note snapshot")
+    content.update(title=title, text=text, author=author)
+
+
+def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]) -> None:
+    _item_identity(ev, allowed, content)
+    ctx = ev.context
+    generic = ev.kind in OBJECT_KINDS
     assert ev.t_end is not None
     elapsed = ev.t_end - ev.t_start
     if ev.kind in ("feed_reaction", "object_action"):
@@ -219,12 +249,14 @@ def _observation(ev: RawEventIn) -> RawEventIn:
             or ctx.get("engine") != "chromium" or len(url) > 8192
             or len(str(ctx.get("browser", ""))) > 64):
         _reject("Invalid observation metadata")
-    if ev.kind not in ("feed_view", "object_view") and (
+    if ev.kind not in ("feed_view", "object_view", "content_note") and (
             ev.content.get("text") or ev.content.get("title") or ctx.get("content_source") != "none"):
         _reject("Unexpected browser observation content")
     if ev.kind != "link_follow" and ctx.get("duration_source") != "foreground":
         _reject("Expected a foreground observation")
-    if ev.kind == "reading_progress":
+    if ev.kind == "content_note":
+        _note(ev, allowed, content)
+    elif ev.kind == "reading_progress":
         allowed.update(("boundary", "focus_count", "viewport_coverage", "scrollable", "article_estimate"))
         if "article_estimate" in ctx:
             size = ctx["article_estimate"]
@@ -427,6 +459,12 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
         ):
             _reject("Regressing browser observation", 409)
         return current["capture_seq"] <= previous["capture_seq"]
+    if event["kind"] == "content_note" and (
+        old["t_start"] != event["t_start"]
+        or any(previous.get(k) != current.get(k) for k in ("note_target", "item_ref", "item_url", "content_source"))
+        or any(old["content"].get(k) != event["content"].get(k) for k in ("title", "text", "author"))
+    ):
+        _reject("Immutable browser note conflict", 409)
     if event["kind"] in ("feed_reaction", "object_action", "media_progress") and (
         old["t_start"] != event["t_start"] or old["t_end"] != event["t_end"]
         or any(previous.get(k) != current.get(k) for k in (

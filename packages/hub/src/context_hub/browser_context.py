@@ -23,11 +23,12 @@ _ITEM = (*OBJECT_KINDS, "feed_view", "feed_reaction")
 _RELATIONS = {
     "liked": ("like", "unlike"), "saved": ("save", "unsave"), "reposted": ("repost", "unrepost"),
     "upvoted": ("upvote", "unupvote"), "downvoted": ("downvote", "undownvote"),
-    "followed": ("follow", "unfollow"), "bookmarked": ("added", "removed"),
+    "followed": ("follow", "unfollow"), "bookmarked": ("added", "removed"), "noted": ("note",),
 }
 _CHANGES = {verb: (relation, index == 0) for relation, verbs in _RELATIONS.items()
             for index, verb in enumerate(verbs)}
-_KINDS = {*_ITEM, "page_read", "page_pin", "page_visit", "excerpt", "page_activity", "reading_progress",
+_EVIDENCE = {"bookmark": "snapshot", "bookmark_change": "snapshot_diff", "content_note": "extension_command"}
+_KINDS = {*_ITEM, "page_read", "page_pin", "page_visit", "excerpt", "content_note", "page_activity", "reading_progress",
           "link_follow", "bookmark", "bookmark_change", "search_query"}
 _J = dict[str, Any]
 
@@ -49,10 +50,15 @@ def _url(raw: Any) -> str:
     return ""
 
 
+def _on_item(event: _J) -> bool:
+    # Selected text can belong to a specific post or to the page itself.
+    return event["kind"] in _ITEM or (event["kind"] == "content_note" and "item_ref" in event["context"])
+
+
 def _strings(event: _J) -> _J:
     ctx, content = event["context"], event["content"]
     page = _url(content.get("url_norm") or content.get("url"))
-    item = event["kind"] in _ITEM
+    item = _on_item(event)
     url = _url(ctx.get("item_url")) if item else page
     if item and url and urlsplit(url).hostname != urlsplit(page).hostname:
         url = ""
@@ -71,7 +77,7 @@ def _identity(event: _J, ev: _J, raw_id: str) -> tuple[str, str, str]:
     ctx = event["context"]
     profile, visit = ev["profile_ref"], ev["visit_ref"]
     scope = profile or visit or raw_id
-    if kind in _ITEM:
+    if _on_item(event):
         source = ev.get("object_source", "permalink")
         item_type = ev.get("item_type", "post")
         href = _url(ctx.get("item_url")) if source == "permalink" else ""
@@ -93,7 +99,9 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     if kind not in _KINDS or event.get("kind") != kind:
         return None
     ev = browser_evidence(event)
-    if ev["capture_method"] == "unknown" or (kind in _ITEM and not ev.get("item_ref")):
+    if ev["capture_method"] == "unknown" or (_on_item(event) and not ev.get("item_ref")):
+        return None
+    if kind == "content_note" and (ev["action"] != "note" or ev["action_source"] != "extension_command"):
         return None
     oid, item_type, _ = _identity(event, ev, rid)
     info = _strings(event)
@@ -108,7 +116,7 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     # screen, even after a long visit or a late metadata-only update.
     fields_mask = int(bool(info["title"])) + 2 * int(bool(info["text"]))
     priority = (8 if info["text"] else 4 if info["title"] else int(bool(info["url"])))
-    if kind == "excerpt" and info["text"]:
+    if (kind == "excerpt" or ev.get("note_target") == "selection") and info["text"]:
         # Keep a full article as the preview if it survives alongside a clip.
         priority = 6
     elif fields_mask:
@@ -136,7 +144,11 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     meta = {"rank": priority, "domain_key": _key(info["domain"]) if info["domain"] else None}
     if ev["visit_ref"]:
         meta["visit_ref"] = ev["visit_ref"][:32]
-    if kind in _ITEM:
+    if kind == "content_note":
+        # A right-click is a deliberate mark. It does not measure exposure,
+        # prove a platform reaction, or supply the page clock for a post.
+        fields = ("note_target",)
+    elif kind in _ITEM:
         if type(seq) is int and seq > 0 and ev["profile_ref"] and ev["visit_ref"]:
             meta["seq"] = seq
         fields = ("reaction_evidence", "played_ms", "playback_ms", "duration_ms")
@@ -188,7 +200,7 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
         if kind in ("object_action", "feed_reaction"):
             interaction = "reaction"
             reactions.append((kind == "object_action", visit, meta.get("seq")))
-        elif kind in ("bookmark", "bookmark_change", "search_query", "page_pin", "excerpt"):
+        elif kind in ("bookmark", "bookmark_change", "search_query", "page_pin", "excerpt", "content_note"):
             interaction = kind
         elif kind == "media_progress" and meta.get("playback_ms"):
             interaction = "playback"
@@ -224,7 +236,7 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
                                                "evidence": "snapshot"})
         if not verb or kind == "link_follow":
             continue
-        evidence = "snapshot_diff" if kind == "bookmark_change" else meta.get("reaction_evidence", "observed")
+        evidence = _EVIDENCE.get(kind, meta.get("reaction_evidence", "observed"))
         last_action = {"action": verb, "at_ms": at, "evidence": evidence, "evidence_id": rid}
         if verb in _CHANGES:
             field, value = _CHANGES[verb]
@@ -232,11 +244,13 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
             # A rollback does not establish a new state or prove a prior one.
             if evidence == "rolled_back":
                 continue
-            if evidence not in ("ui_transition", "snapshot_diff") or (
+            if evidence not in ("ui_transition", "snapshot_diff", "extension_command") or (
                 prev and prev["observed_at_ms"] == at and prev["value"] != value
             ):
                 value = None
             states[field] = {"value": value, "observed_at_ms": at, "evidence_id": rid, "evidence": evidence}
+            if field == "noted":
+                states[field]["note_target"] = meta["note_target"]
             if value and field in ("upvoted", "downvoted"):
                 opposite = "downvoted" if field == "upvoted" else "upvoted"
                 other = states.get(opposite)
@@ -593,17 +607,23 @@ def object_detail(
         for r in rows[:limit]:
             event = json.loads(r["event_json"])
             ev = browser_evidence(event)
+            info = _strings(event)
+            if r["kind"] == "content_note":
+                # Keep the full marked passage available on demand even when
+                # another observation supplies the object's list preview.
+                info["note_target"] = ev.get("note_target")
+                if info["note_target"] == "selection":
+                    info["text"] = str(event["content"].get("text") or "")[:4096]
             history.append({
-                **_strings(event), "kind": r["kind"], "evidence_id": r["raw_id"],
+                **info, "kind": r["kind"], "evidence_id": r["raw_id"],
                 "at_ms": r["at_ms"], "end_ms": r["end_ms"], "action": r["action"] or None,
-                "evidence": {"bookmark_change": "snapshot_diff", "bookmark": "snapshot"}.get(
-                    r["kind"], ev.get("reaction_evidence")),
+                "evidence": _EVIDENCE.get(r["kind"], ev.get("reaction_evidence")),
                 "visible_ms": ev.get("item_visible_ms"),
                 "source_object_id": r["origin"], "target_object_id": r["oid"] if r["kind"] == "link_follow" else None,
                 "direction": ("outgoing" if r["origin"] == object_id else "incoming")
                 if r["kind"] == "link_follow" else None,
                 "source_url": _url(event["content"].get("source_url")),
-                "foreground_ms": None if r["kind"] in _ITEM else ev.get("foreground_ms"),
+                "foreground_ms": None if r["kind"] in (*_ITEM, "content_note") else ev.get("foreground_ms"),
                 **{k: ev.get(k) for k in ("playback_ms", "played_ms", "duration_ms", "visit_ref", "from_visit_ref",
                                          "scroll_depth", "viewport_coverage", "word_count",
                                          "history_duration_ms", "browser", "profile_ref", "window_ref", "tab_ref",

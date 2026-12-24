@@ -1,0 +1,123 @@
+"""Right-click Notes are private, explicit events distinct from a site's controls."""
+
+from __future__ import annotations
+
+from contextlib import closing
+
+import pytest
+from fastapi.testclient import TestClient
+
+from context_eval.workbench import create_workbench_app
+from context_hub.api import create_app
+from context_hub.browser_evidence import browser_evidence, display_dwell, owner_browser_target
+from context_hub.browser_ingest import validate_capture
+from context_hub.models import PrivacyRuleIn, RawEventIn, now_ms
+from context_hub.store import HubStore, HubStoreError
+
+_PAGE = "https://stream.example.test/home"
+_POST = "https://stream.example.test/posts/31"
+_ITEM = "ab" * 8
+_AT = now_ms() - 30_000
+_ORIGIN = {"Origin": "chrome-extension://" + "c" * 32}
+
+
+def _note(target="page", n=1, *, in_post=False):
+    ctx = {
+        "capture_method": "mv3", "engine": "chromium", "duration_source": "foreground",
+        "profile_ref": "profile", "visit_id": "visit", "page_ref": "page", "capture_seq": n,
+        "parent_source_id": "mv3:visit", "curation_tier": "raw", "scroll_depth": 0, "dwell_ms": 500,
+        "word_count": 2, "content_observed_at_ms": _AT, "truncated": False, "note_target": target,
+        "content_source": "selection" if target == "selection" else "dom",
+        "action": "note", "action_source": "extension_command",
+    }
+    if in_post or target == "post":
+        ctx.update(item_url=_POST, item_ref=_ITEM)
+    return {
+        "source": "browser", "kind": "content_note", "actor": "self",
+        "t_start": _AT + n, "t_end": _AT + n, "context": ctx,
+        "content": {"title": "Example", "text": "Interesting detail", "url": _PAGE, "url_norm": _PAGE},
+        "provenance": {"connector": "browser-mv3", "source_id": f"mv3:visit#note-{n}", "locator": _PAGE},
+        "privacy": {"tier": "shareable", "locked": False},
+    }
+
+
+@pytest.mark.parametrize("app", [create_app, create_workbench_app])
+def test_notes_stay_locked_and_bind_to_their_own_snapshot(tmp_path, app):
+    events = [_note(), _note("selection", 2), _note("post", 3), _note("selection", 4, in_post=True)]
+    events[0]["context"].update(content_source="metadata", word_count=0)
+    events[0]["content"]["text"] = ""
+    events[2]["content"].update(author="Fixture", text="x" * 4096)
+    with closing(HubStore(tmp_path)) as store, TestClient(app(tmp_path)) as client:
+        store.upsert_privacy_rule(PrivacyRuleIn(scope="source", match_value="browser", default_tier="shareable", priority=1))
+        for count in ("created", "existing"):
+            res = client.post("/api/v2/events/batch", json={"events": events}, headers=_ORIGIN)
+            assert res.status_code == 201, res.text
+            assert res.json()[count] == 4
+        assert not store.list_raw(agent=True)
+        notes = sorted(store.list_raw(agent=False), key=lambda r: r["t_start"])
+        assert len(notes) == 4
+        for ev, original in zip(notes, events, strict=True):
+            assert ev["kind"] == "content_note"
+            assert ev["privacy"]["locked"] and ev["privacy"]["tier"] == "local_only"
+            assert not ev["project"] and not ev["episode_id"]
+            evd = browser_evidence(ev)
+            assert evd["action"] == "note" and evd["action_source"] == "extension_command"
+            assert evd["note_target"] == original["context"]["note_target"]
+            assert evd["content_source"] == original["context"]["content_source"]
+            assert evd["word_count"] == original["context"]["word_count"]
+            assert "reaction_evidence" not in evd and "item_visible_ms" not in evd
+            assert display_dwell(evd, {}) == 0
+            assert bool(evd.get("item_ref")) == ("item_ref" in original["context"])
+            title, url = owner_browser_target(ev["kind"], ev["content"], ev["context"], {}, "Example", _PAGE)
+            assert url == original["context"].get("item_url", _PAGE)
+            assert title
+            with pytest.raises(HubStoreError, match="must remain local"):
+                store.update_raw_privacy(ev["id"], "shareable", lock=False)
+        assert browser_evidence(notes[2])["item_ref"] == browser_evidence(notes[3])["item_ref"] != _ITEM
+        events[2]["context"]["item_url"] += "0"
+        res = client.post("/api/v2/events/batch", json={"events": events}, headers=_ORIGIN)
+        assert res.status_code == 409
+        assert store.get_raw(notes[2]["id"])["context"]["item_url"] == _POST
+
+
+def test_note_domain_policy_and_batch_preflight(tmp_path):
+    with closing(HubStore(tmp_path)) as store, TestClient(create_app(tmp_path)) as client:
+        cfg = tmp_path / "browser_config.json"
+        for rule, status in [('{"blocked_domains":["example.test"]}', 403), ("{", 503)]:
+            cfg.write_text(rule)
+            assert client.post("/api/v2/events", json=_note(), headers=_ORIGIN).status_code == status
+        cfg.write_text("{}")
+        invalid = _note("post", 2)
+        invalid["context"]["item_url"] = "https://different.example.test/posts/31"
+        assert client.post("/api/v2/events/batch", json={"events": [_note(), invalid]}, headers=_ORIGIN).status_code == 400
+        assert not list(store.raw_log.iter_events())
+
+
+@pytest.mark.parametrize("field,patch", [
+    ("context", {"note_target": "object"}), ("context", {"action": "like"}),
+    ("context", {"action_source": "trusted_event"}), ("context", {"capture_seq": 2}),
+    ("context", {"note_target": "page"}), ("context", {"item_ref": "abc"}),
+    ("context", {"content_source": "selection"}), ("context", {"content_source": "metadata"}),
+    ("context", {"item_url": _POST + "?extra=1"}), ("context", {"item_url": None}),
+    ("context", {"reaction": "save"}), ("context", {"item_visible_ms": 0}),
+    ("context", {"content_observed_at_ms": _AT + 100}), ("context", {"truncated": 1}),
+    ("content", {"title": "x" * 513}), ("content", {"text": "x" * 4097}),
+    ("content", {"author": "x" * 97}), ("content", {"note": "extra"}),
+    ("provenance", {"source_id": "mv3:visit#view-1"}), ("provenance", {"connector": "other"}),
+])
+def test_invalid_note_rejected(field, patch):
+    ev = _note("post")
+    ev[field].update(patch)
+    with pytest.raises(HubStoreError):
+        validate_capture(RawEventIn.model_validate(ev))
+
+
+def test_selection_requires_text_and_complete_item_identity():
+    for missing in ("item_ref", "item_url", "text"):
+        ev = _note("selection", in_post=True)
+        if missing == "text":
+            ev["content"]["text"] = " "
+        else:
+            del ev["context"][missing]
+        with pytest.raises(HubStoreError):
+            validate_capture(RawEventIn.model_validate(ev))
