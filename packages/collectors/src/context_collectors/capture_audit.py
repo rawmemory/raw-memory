@@ -283,9 +283,11 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
 
 def compare_capture(root: Path, source: str, *, days: int = 7, settle_minutes: int = 10) -> dict:
     """Return only fixed aggregate metrics. Never print exceptions, paths, IDs or content."""
-    readers = {"browser": _browser, "ai_chat": _codex}
+    from .capture_receipts import clipboard, voice
+
+    readers = {"browser": _browser, "ai_chat": _codex, "clipboard": clipboard, "voice": voice}
     if source not in readers or not 1 <= days <= 90 or not 0 <= settle_minutes < days * 1440:
-        raise ValueError("Use browser/ai_chat, a 1-90 day window and a shorter settling interval")
+        raise ValueError("Use browser, ai_chat, clipboard or voice, a 1-90 day window and a shorter settling interval")
     now = time.time_ns() // 1_000_000
     start, end = now - days * DAY, now - settle_minutes * 60_000
     report = {"collector": source, "since_ms": start, "through_ms": end}
@@ -309,7 +311,8 @@ def compare_capture(root: Path, source: str, *, days: int = 7, settle_minutes: i
         status = "no_comparable_source"
     elif any(stats.get(key) for key in (
         "changed_during_read", "read_errors", "incomplete_read", "pending_or_changed",
-        "truncated", "backlog", "malformed_lines", "invalid_times", "untracked",
+        "truncated", "backlog", "malformed_lines", "invalid_times", "untracked", "legacy", "duplicate",
+        "missing_asset_signature",
     )):
         status = "partial"
     else:
