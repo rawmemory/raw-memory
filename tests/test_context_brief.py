@@ -631,3 +631,43 @@ def test_brief_stdio_uses_readonly_store_without_any_registration(tmp_path, monk
     with pytest.raises(FileNotFoundError):
         mcp_server.run_stdio_mcp(absent, profile="brief")
     assert not absent.exists()
+
+
+@pytest.mark.parametrize("source,tier", [
+    ("ai_chat", "shareable"), ("ai_chat", "local_only"), ("mail.sample", "shareable"),
+])
+def test_later_ticket_withdrawal_suppresses_old_brief_and_citation(hub, source, tier):
+    now = now_ms()
+    chat = {"source": "ai_chat", "kind": "chat_turn", "actor": "self"}
+    ctx = {"role": "user", "origin": "user"}
+    put(hub, "request", now - 7000, ctx=dict(ctx, session_id="original"),
+        title="FERN-32 帮我安排布展。", **chat)
+    put(hub, "neighbor", now - 6000, ctx=dict(ctx, session_id="neighbor"),
+        title="FERN-320 不用帮我安排。", **chat)
+    put(hub, "other", now - 5000, project="another", ctx=dict(ctx, session_id="elsewhere"),
+        title="FERN-32 不用帮我安排。", **chat)
+    (prior,) = build_brief(hub, project="paper-kites")["items"]
+    assert prior["id"] == "ev_request"
+    put(hub, "later", now - 1000, ctx=dict(ctx, session_id="correction"), tier=tier,
+        actor="self", source=source, kind="chat_turn" if source == "ai_chat" else "message",
+        title="FERN-32 不用帮我安排。")
+    assert ids(hub, project="paper-kites") == {}
+    assert ids(hub, cloud=True) == {}
+    hub.update_raw_privacy("ev_later", "local_only")
+    assert ids(hub) == {}
+    with pytest.raises(HubStoreError, match="Brief changed"):
+        context_brief.read_citation(hub, prior["id"], prior["stamp"], project="paper-kites")
+
+
+def test_owner_takeover_keeps_only_the_later_statement_across_threads(hub):
+    now = now_ms()
+    chat = {"source": "ai_chat", "kind": "chat_turn", "actor": "self"}
+    ctx = {"role": "user", "origin": "user"}
+    put(hub, "old", now - 7000, ctx=dict(ctx, session_id="a"),
+        title="FERN-21 帮我安排布展。", **chat)
+    put(hub, "new", now - 2000, ctx=dict(ctx, session_id="b"),
+        title="FERN-21 不用帮我安排，我自己去场馆。", **chat)
+    assert ids(hub) == {"ev_new": "check_with_owner"}
+    put(hub, "tie", now - 2000, ctx=dict(ctx, session_id="c"),
+        title="FERN-21 我来核对展品。", **chat)
+    assert not ids(hub)

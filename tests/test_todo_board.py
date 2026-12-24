@@ -949,3 +949,75 @@ def test_dependency_is_a_wait_not_an_assignment(board, sentence):
     (card,) = sync(board)
     assert card["status"] == "waiting" and not card["can_dispatch"]
     assert card["trigger"] and not card["due"]
+
+
+@pytest.mark.parametrize("statement", [
+    "先不用你整理了。", "不用帮我安排布展。", "请你不要再帮我写这封信。",
+    "不需要你帮我确认。", "先别帮我提交。", "请先暂停这项任务。",
+    "Please do not send the plan.", "Please don't schedule anything.",
+    "Please stop preparing the catalog.", "Pause this assignment for now.",
+    "Actually, please hold off for now.", "Never mind, skip this.", "先暂停，我还没想好。",
+    "不用麻烦你了，先别动排版。", "请你先别修改布展方案。",
+])
+def test_refusal_of_help_never_becomes_a_request_or_a_cancellation(board, statement):
+    put(board, 2, "RIVER-37 " + statement, session="later")
+    assert not sync(board)
+    put(board, 1, "RIVER-37 请你周五交付布展计划。", session="original")
+    (card,) = sync(board, limit=1)
+    assert card["status"] == "waiting" and not card["can_dispatch"] and not card["due"]
+    assert card["evidence_count"] == 2 and card["trigger"] and card["trigger"] in ("RIVER-37 " + statement)
+
+
+@pytest.mark.parametrize("statement", [
+    "不用帮我安排，下班后我自己去库房检查灯架。",
+    "先不用你整理，明天上午我自己核对借用记录。",
+    "Please don't arrange it, I'll handle it myself.",
+    "这个我自己处理。", "这件事我自己来，不用你负责了。", "I'm taking this over myself.",
+])
+def test_explicit_takeover_is_personal_and_prior_assignment_needs_review(board, statement):
+    put(board, 2, "RIVER-38 " + statement, session="owner")
+    (card,) = sync(board)
+    assert card["status"] == "self" and not card["can_dispatch"]
+    put(board, 1, "RIVER-38 请你周五前整理记录。", session="other")
+    (current,) = sync(board, limit=1)
+    assert current["status"] == "verify" and current["owner"] == "self"
+    assert current["id"] == card["id"] and statement in current["next_step"]
+    assert not current["can_dispatch"] and not current["due"]
+    assert sync(board, restart=True)[0]["id"] == current["id"]
+
+
+@pytest.mark.parametrize("statement", [
+    "Pause the catalog print run until the editor has signed the proof.",
+    "Please pause work until we have the new measurements.",
+    "Please hold the order until the hall reopens.",
+])
+def test_pause_until_preserves_the_trigger_and_suppresses_the_original_date(board, statement):
+    put(board, 1, "RIVER-39 请你周五前交付样稿。")
+    put(board, 2, "RIVER-39 " + statement, session="later")
+    (task,) = sync(board)
+    assert task["status"] == "waiting" and "until" in task["trigger"]
+    assert task["evidence_count"] == 2 and not task["due"] and not task["can_dispatch"]
+
+
+@pytest.mark.parametrize("statement", [
+    "不用帮我安排。", "不用你整理，我自己去核对。", "Please don't send it.",
+    "Please pause the order until the hall reopens.", "先等一下。", "先暂停", "不用了。",
+    "先不用发，我还没决定。", "我自己来做。", "Hold off for now.",
+])
+def test_unticketed_refusal_suspends_the_previous_ask_in_the_same_thread(board, statement):
+    put(board, 1, "请你周三前整理画展邀请函。")
+    assert sync(board)[0]["can_dispatch"]
+    put(board, 2, statement)
+    (task,) = sync(board, limit=1)
+    assert not task["can_dispatch"] and not task["due"]
+    assert task["status"] in {"waiting", "verify"} and task["evidence_count"] == 2
+
+
+@pytest.mark.parametrize("statement", [
+    "不用着急，请你帮我整理两套展架。", "Please arrange a pause in the tour for lunch.",
+    "Please schedule the next inspection.", "请你帮我确认收到的展品。",
+])
+def test_legitimate_requests_still_reach_the_owner_review_flow(board, statement):
+    put(board, 1, "RIVER-40 " + statement)
+    (task,) = sync(board)
+    assert task["status"] == "agent" and task["can_dispatch"]

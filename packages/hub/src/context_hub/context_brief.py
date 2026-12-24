@@ -248,6 +248,28 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
     return items
 
 
+def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, now: int) -> bool:
+    """Another thread may supersede the last ask. Suppression never reveals its content."""
+    from .todo_signals import ticket_refs
+
+    tickets = ticket_refs(text)
+    if not tickets:
+        return False
+    if len(tickets) != 1 or not row["project"]:
+        return True
+    # Only validated [A-Z0-9-] reaches GLOB. Use the same token boundaries
+    # as extraction so an update to JOB-120 cannot suppress JOB-12.
+    pattern = f"*[^A-Za-z0-9]{next(iter(tickets))}[^A-Za-z0-9]*"
+    return bool(conn.execute(
+        """SELECT 1 FROM raw_events WHERE project=? AND id<>? AND t_start BETWEEN ? AND ?
+           AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
+           AND ((' ' || title || ' ') GLOB ? OR (' ' || body_text || ' ') GLOB ?
+                OR NULLIF(body_blob_sha256,'') IS NOT NULL)
+           LIMIT 1""",
+        (row["project"], row["id"], row["t_start"], now, pattern, pattern),
+    ).fetchone())
+
+
 def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, minutes: int, cloud: bool):
     """Only the last turn of each thread may surface. These are quotes, never commands."""
     from .todo_signals import content, extract
@@ -297,9 +319,16 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         signals, _ = extract(item)
         if len(signals) != 1 or signals[0].tentative or signals[0].event not in ("promise", "wait", "request", "amend"):
             continue
+        # A refusal alone is not a new reminder. A later mention can
+        # supersede a ticket across sessions even after a privacy change.
+        if signals[0].event == "wait" and signals[0].kind == "change":
+            continue
+        authored = content(item)
+        if _superseded_ticket(conn, r, authored, now):
+            continue
         left, right = signals[0].quote
         items.append({
-            "type": "check_with_owner", "at": _iso(r["t_start"]), "title": _clean(content(item)[left:right]),
+            "type": "check_with_owner", "at": _iso(r["t_start"]), "title": _clean(authored[left:right]),
             "id": item["id"], "stamp": item["stamp"], "source": "ai_chat",
         })
         if len(items) == 3:

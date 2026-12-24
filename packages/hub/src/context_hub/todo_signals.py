@@ -14,7 +14,14 @@ from typing import Any
 from .context_changes import digest
 from .conversation_signals import is_pseudo_self_turn, project_reply
 from .store import HubStoreError
-from .todo_language import clear_closure, date_span, mentions_date, owner_change, tentative_promise
+from .todo_language import (
+    clear_closure,
+    date_span,
+    declined_help,
+    mentions_date,
+    owner_change,
+    tentative_promise,
+)
 from .todo_model import Event, Kind, Owner, Pin, Record, Signal
 
 _TICKET = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,11}-[1-9]\d{0,7})(?![a-zA-Z0-9])")
@@ -141,8 +148,12 @@ def _facets(text: str) -> list[str]:
     return names
 
 
+def ticket_refs(text: str) -> set[str]:
+    return set(_TICKET.findall(text))
+
+
 def _clue(text: str) -> str:
-    tickets = set(_TICKET.findall(text))
+    tickets = ticket_refs(text)
     if len(tickets) == 1:
         return next(iter(tickets))
     named = set(m.group() for m in _NAMED.finditer(text))
@@ -166,13 +177,13 @@ def _segments(text: str) -> Iterator[tuple[int, int, str]]:
         segment = match.group()
         parts = [(match.start(), segment)]
         # "Web delivered, iOS pending" contains different acceptance criteria.
-        if len(_facets(segment)) > 1 or len(set(_TICKET.findall(segment))) > 1:
+        if len(_facets(segment)) > 1 or len(ticket_refs(segment)) > 1:
             parts = [
                 (match.start() + m.start(), m.group()) for m in re.finditer(r"[^,，]+", segment)
             ]
         for start, part in parts:
             clean = part.strip()
-            if (len(clean) >= 4 or _CANCEL.fullmatch(clean)) and len(clean) <= 650:
+            if len(clean) <= 650 and (len(clean) >= 4 or _CANCEL.fullmatch(clean) or declined_help(clean)):
                 index = start + len(part) - len(part.lstrip())
                 yield index, index + len(clean), clean
 
@@ -203,8 +214,17 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
         if _DECIDE.search(text):
             return "project", "decision", "unknown", True
         return None
+    statement = _TICKET.sub("", _NAMED.sub("", text))
+    if own and (refusal := declined_help(statement)):
+        if refusal == "takeover":
+            # A change belongs with the prior request. Projection marks a
+            # change of owner for review and removes the obsolete deadline.
+            return "commitment", "amend", "self", False
+        if refusal == "ambiguous":
+            return "change", "amend", "unknown", True
+        return "change", "wait", "unknown", False
     if own and clue and not _QUESTION.search(text):
-        change = owner_change(_TICKET.sub("", _NAMED.sub("", text)))
+        change = owner_change(statement)
         if change == "cancel":
             return "change", "cancel", "unknown", False
         if change == "hold":
@@ -224,10 +244,8 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
         return "project", "wait", "unknown", not own or uncertain
     if _NOT_CLOSURE.search(text) and (_DONE.search(text) or _CANCEL.search(text)):
         return None
-    if _CANCEL.search(text) or _DONE.search(text):
-        statement = _TICKET.sub("", _NAMED.sub("", text))
-        if not clear_closure(statement):
-            uncertain = True
+    if (_CANCEL.search(text) or _DONE.search(text)) and not clear_closure(statement):
+        uncertain = True
     if _CANCEL.search(text):
         return "change", "cancel", "unknown", not own or uncertain
     if _AMEND.search(text):
@@ -308,7 +326,7 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
             elif event == "schedule":
                 uncertain = True
         facets = _facets(text)
-        if len(facets) > 1 or len(set(_TICKET.findall(text))) > 1:
+        if len(facets) > 1 or len(ticket_refs(text)) > 1:
             uncertain = True
         facet = "|".join(facets)
         if clue and facet and re.search(r"(?:\bWeb\b|网页|iOS|Android|原生|客户端)", text, re.I):
@@ -368,7 +386,7 @@ def refers_back(ask: dict[str, Any], signals: list[Signal]) -> bool:
         and not _TICKET.search(text)
         and not _NAMED.search(text)
         and len(text) <= 140
-        and _FOLLOW_UP.match(text)
+        and (_FOLLOW_UP.match(text) or declined_help(text))
     )
 
 

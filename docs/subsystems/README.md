@@ -110,7 +110,10 @@ owner corrections with optimistic version checks under an exclusive file lock.
 Ignore/close is sticky, split/merge never deletes evidence, and only a verified
 user statement or explicit owner action can close a task. Ambiguous questions,
 long input and machine reports are not promises. `todo_language.py` guards
-literal deadlines and closure statements. `todo_review.py` rechecks evidence
+literal deadlines, refusals, takeovers and closure statements. Refusals
+cannot become requests. Reassignments require review on conflicting
+ownership. A later owner mention of an exact project ticket suppresses
+the earlier brief candidate and its brief-scoped citation. `todo_review.py` rechecks evidence
 before showing, searching or flagging a lead. Proposals always require review.
 Unverified delivery claims stay in `reported`, and past calendar events in
 `elapsed` have no implied attendance or completion.
