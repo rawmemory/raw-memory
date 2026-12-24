@@ -352,6 +352,68 @@ def test_workbench_brief_checks_current_membership_and_source_version(tmp_path):
         assert read().status_code == 409
 
 
+def test_workbench_project_scopes_brief_and_each_citation_page(tmp_path):
+    from context_eval.workbench import create_workbench_app
+
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    hub = app.state.todo_handoffs.hub
+    local = "http://127.0.0.1:8765"
+    headers = {"Origin": local, "X-Raw-Memory-Workbench": "todos"}
+    now = now_ms()
+    put(hub, "inside", now + HOUR, title="Paper receipt")
+    put(hub, "outside", now + HOUR, project="other-studio", title="Unrelated meeting")
+    url = "/api/todos/brief"
+    with TestClient(app, base_url=local) as client:
+        assert client.post(url, json={"project": "paper-kites"}).status_code == 403
+        client.headers.update(headers)
+        assert len(client.get(url).json()["items"]) == 2
+        result = client.post(url, json={"project": "paper-kites"})
+        assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+        assert "Unrelated" not in result.text and "overlaps" not in result.text
+        assert client.get(url, params={"project": "paper-kites"}).json()["items"] == result.json()["items"]
+        item, = result.json()["items"]
+        assert item["id"] == "ev_inside"
+        pin = {"id": item["id"], "stamp": item["stamp"]}
+        assert client.post(url + "/read", json={**pin, "project": "paper-kites"}).is_success
+        for offset in (0, 4000):
+            res = client.post(url + "/read", json={**pin, "project": "other-studio", "offset": offset})
+            assert res.status_code == 409 and "Paper receipt" not in res.text
+        assert client.post(url, json={"project": "no-match"}).json()["items"] == []
+        for bad in ("", "  ", "p" * 501, None, True):
+            assert client.post(url, json={"project": bad}).status_code in (400, 422)
+        assert not (hub.data_dir / "todos" / "board.json").exists()
+
+
+def test_pause_during_brief_assembly_discards_all_items(hub, monkeypatch):
+    put(hub, "visible", now_ms() + HOUR)
+    assert ids(hub) == {"ev_visible": "meeting"}
+
+    def pause(*args):
+        (hub.data_dir / "agent_pause_snapshot.json").write_text('{"paused":true}')
+        return []
+
+    monkeypatch.setattr(context_brief, "_signals", pause)
+    assert build_brief(hub) == {"paused": True, "items": []}
+
+
+def test_project_brief_filters_inferred_events_and_mixed_decision_evidence(hub):
+    now = now_ms()
+    put(hub, "inside", now + HOUR, title="Explicit")
+    put(hub, "guess", now + HOUR, title="Uncertain", ctx={"project_inferred": True})
+    put(hub, "chat", now - 2000, title="我来提交最终的纸鸢稿。", actor="self",
+        source="ai_chat", kind="chat_turn",
+        ctx={"role": "user", "session_id": "demo", "origin": "user", "project_inferred": True})
+    put(hub, "one", now - 6000, kind="note", source="notes.manual", actor="self")
+    put(hub, "two", now - 5000, kind="note", source="notes.manual", project="other-studio", actor="self")
+    hub.commit_curation_batch({"curator_agent": "owner", "decisions": [{
+        "project": "paper-kites", "topic": "paper", "statement": "Consider both drafts",
+        "authority": "user_confirmed", "valid_at": now - 500, "evidence_ids": ["ev_one", "ev_two"],
+    }]}, sync_md=False)
+    assert any(it["type"] == "decision" for it in build_brief(hub)["items"])
+    for cloud in [False, True]:
+        assert ids(hub, project="paper-kites", cloud=cloud) == {"ev_inside": "meeting"}
+
+
 def test_calendar_holidays_malformed_deadlines_and_date_only_tasks(hub, monkeypatch):
     now = now_ms()
     monkeypatch.setattr(context_brief, "now_ms", lambda: now)

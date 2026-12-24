@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from threading import Lock
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field, field_validator
 
 from context_hub.context_audit import report
@@ -38,7 +38,12 @@ class Lookup(Record):
     limit: int = Field(default=10, ge=1, le=25)
 
 
+class BriefScope(Record):
+    project: str = Field(min_length=1, max_length=500)
+
+
 class BriefCitation(Record):
+    project: str | None = Field(default=None, min_length=1, max_length=500)
     id: str = Field(min_length=1, max_length=140)
     stamp: str = Field(pattern="^[0-9a-f]{64}$")
     offset: int = Field(default=0, ge=0)
@@ -138,12 +143,17 @@ def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> API
         return todos.listing(history=history)
 
     @api.get("/brief")
-    def brief() -> dict[str, Any]:
-        return build_brief(todos.hub, max_tokens=2000)
+    def brief(project: str | None = Query(default=None, min_length=1, max_length=500)) -> dict[str, Any]:
+        return build_brief(todos.hub, project=project, max_tokens=2000)
+
+    @api.post("/brief")
+    def project_brief(body: BriefScope) -> dict[str, Any]:
+        # The project stays in the request body and out of URLs and logs.
+        return build_brief(todos.hub, project=body.project, max_tokens=2000)
 
     @api.post("/brief/read")
     def brief_read(body: BriefCitation) -> dict[str, Any]:
-        return read_citation(todos.hub, body.id, body.stamp, offset=body.offset)
+        return read_citation(todos.hub, body.id, body.stamp, offset=body.offset, project=body.project)
 
     @api.get("/coverage")
     def coverage() -> dict[str, Any]:

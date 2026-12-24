@@ -221,10 +221,14 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
         ids = d["evidence_ids"]
         if not ids or len(ids) > 32:
             continue
+        # A decision can cite material filed under a different project.
+        # With a requested scope every citation must independently qualify.
         rows = conn.execute(
             f"""SELECT r.* FROM json_each(?) x CROSS JOIN raw_events r
                 WHERE r.id=x.value AND {_eligible(now, 'r')}
-                ORDER BY r.t_start DESC,r.id""", (compact_json(ids),),
+                  AND (? IS NULL OR (r.project=? AND json_valid(r.event_json) AND
+                       COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0))
+                ORDER BY r.t_start DESC,r.id""", (compact_json(ids), project, project),
         ).fetchall()
         if len(rows) != len(ids) or any(
             not ordinary_source(r["source"]) or (cloud and r["privacy_tier"] != "shareable")
@@ -272,6 +276,8 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         if key in seen:
             continue
         seen.add(key)
+        if project and ctx.get("project_inferred"):
+            continue
         if not r["visible"] or r["actor"] != "self" or (cloud and r["privacy_tier"] != "shareable"):
             continue
         # A change of project or a correction with the same timestamp must
@@ -371,6 +377,8 @@ def build_brief(
                 if not peer["overlaps"]:
                     del peer["overlaps"]
             result["truncated"] = True
+    if paused(store.data_dir):
+        return {"paused": True, "items": []}
     return result
 
 

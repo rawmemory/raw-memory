@@ -399,7 +399,7 @@
   function dismiss() {
     ++dialogRun;
     const box=$("dialog"), pr=preview;
-    preview=null; modalTask=null; leads=null; lookup=null; briefItems=[];
+    preview=null; modalTask=null; leads=null; lookup=null; briefItems=[]; briefProject="";
     if (pr) api(taskPath(pr.id)+"/discard",{token:pr.token}).catch(()=>{});
     if (box?.open) {
       if (box.close) box.close(); else box.removeAttribute("open");
@@ -686,7 +686,7 @@
     meeting:"日程",tentative:"待答复",all_day:"全天",tentative_day:"全天 · 待答复",due:"到期",
     blocked:"受阻",review:"待评审",decision:"已确认",check_with_owner:"待核实"
   };
-  let briefItems=[];
+  let briefItems=[], briefProject="";
   const briefTime=item=>{
     if (/^\d{4}-\d{2}-\d{2}$/.test(item.at)) return item.at.slice(5).replace("-","/");
     const start=date(Date.parse(item.at),true);
@@ -697,13 +697,15 @@
   async function showBrief() {
     briefItems=[];
     const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
-    const summary=await api("/brief");
+    const scope=project;
+    const summary=await api("/brief",scope?{project:scope}:undefined);
     if (key!==dialogRun) return;
     if (summary.paused) {
       modal("简报",loading("已暂停向 Agent 提供上下文。"));
       return;
     }
     briefItems=summary.items;
+    briefProject=scope;
     const groups=[
       ["接下来 24 小时",["meeting","tentative","all_day","tentative_day","due"]],
       ["项目进展",["blocked","review"]],
@@ -724,7 +726,7 @@
     };
     const body=groups.map(section).join("") || loading("当前可读记录中没有符合条件的事项。可在来源覆盖里查看同步情况。");
     const stamp=date(summary.as_of_ms,true);
-    modal("简报",`<p class="td-meta">更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
+    modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
       ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
       button("coverage","来源覆盖","text")+button("brief","刷新简报","tonal"));
   }
@@ -732,7 +734,7 @@
     const item=briefItems[i];
     if (!item) return;
     const key=modal("核对依据",loading("正在核对记录版本…"),button("brief","返回简报"));
-    const raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset});
+    const raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset,project:briefProject||undefined});
     if (key!==dialogRun) return;
     const paging=raw.next_offset!=null?
       button("brief-read","下一段","outlined",`data-i="${i}" data-offset="${Number(raw.next_offset)}"`):"";

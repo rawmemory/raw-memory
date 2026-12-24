@@ -14,6 +14,8 @@
 | 按需同步 | `raw-memory context timeline --limit 20` | 本机完整配置的 `raw_context(action="timeline", limit=20)` |
 | 查看可见来源 | `raw-memory context coverage --days 30` | 本机完整配置的 `raw_context(action="coverage", days=30)` |
 
+在工作台的事项列表中先选择项目，再打开简报。项目筛选会延续到每一页原文核对。归属仅凭推断的记录、跨项目取证的决定不会进入项目简报。切回「全部项目」可查看全局简报，仍需满足可见性和有效期要求。
+
 `ID` 和 `STAMP` 分别取同一条结果的 `id` 和 `stamp`。对决定，展开的是其中一条原始依据。决定本身另有 `decision_id`。遇到内容已更新、权限变化、暂停、缺失或过期，刷新再判断。不要用旧摘录代替当前证据。长正文可继续传 `--offset`，值取上页的 `next_offset`。
 
 本地脚本按需调用 CLI。需要连续提问时，可复用 `raw-memory mcp --profile brief` 的 stdio 会话，只读打开已有库，旧库也不会因此升级。这个配置只有两个工具，不暴露个人资料、资料库工具、记忆写入或派发入口。

@@ -317,6 +317,7 @@ def brief_rows(
                     ELSE a.t_start END AS due
         FROM candidates a CROSS JOIN raw_events r ON r.id=a.id
         WHERE (a.deadline IS NULL OR a.deadline>:now) {shareable}
+          AND (:project IS NULL OR COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0)
           AND json_type(r.event_json)='object' AND json_type(r.event_json,'$.context')='object'
           AND NOT ({excluded}) AND NOT ({declined})
           AND a.work_lifecycle NOT IN {_TERMINAL_LIFECYCLE}

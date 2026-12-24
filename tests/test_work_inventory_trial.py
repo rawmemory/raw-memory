@@ -171,7 +171,13 @@ const changes = [];
 w.fetch = async (path,opts) => {
   let value;
   if (path.endsWith("?history=true")) value = {...f.listing,items};
-  else if (path.endsWith("/action")) {
+  else if (path.endsWith("/brief")) {
+    assert.deepEqual(JSON.parse(opts.body),{project:"This"});
+    value={as_of_ms:Date.now(),items:[{id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting"}]};
+  } else if (path.endsWith("/brief/read")) {
+    assert.deepEqual(JSON.parse(opts.body),{id:"demo",stamp:"pin",offset:0,project:"This"});
+    value={text:"Scoped source",source:"fixture"};
+  } else if (path.endsWith("/action")) {
     const item = items.find(v=>path.endsWith("/"+v.id+"/action"));
     const action = JSON.parse(opts.body);
     assert.deepEqual(action,{op:"ignore",version:item.version});
@@ -192,6 +198,11 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   project.value="This";
   project.dispatchEvent(new w.Event("change",{bubbles:true}));
   await tick();
+  await click("[data-td=brief]");
+  assert.match(find("dialog").textContent,/This.*更新于/);
+  await click("[data-td=brief-read]");
+  assert.match(find("dialog").textContent,/Scoped source/);
+  await click("dialog [data-td=close]");
   await click('[data-id="middle"]');
   await click('#td-work [data-td="ignore"]');
   assert.match(find("dialog").textContent,/确认忽略/);
