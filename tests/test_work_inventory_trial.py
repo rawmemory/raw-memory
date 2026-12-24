@@ -145,6 +145,87 @@ const flush = () => new Promise(r=>setImmediate(r));
     )
 
 
+def test_review_can_ignore_one_card_without_losing_place_or_confirmation(tmp_path):
+    """Confirm one card, keep scope, and move to the adjacent filtered card."""
+    app = TOOLS["create_trial"](tmp_path, "fixture")
+    with TestClient(app, base_url=BASE, headers=ACCESS) as client:
+        listing = client.get("/api/todos?history=true").json()
+        task = next(c for c in listing["items"] if c["status"] == "verify")
+        data = {
+            "html": client.get("/").text, "script": client.get("/trial.js").text,
+            "listing": listing, "detail": client.get("/api/todos/" + task["id"]).json(),
+        }
+    app.state.board.hub.close()
+    root = Path(__file__).resolve().parents[1]
+    common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=root, text=True)
+    data["paths"] = [str(p / "extensions/browser") for p in (root, (root / common.strip()).resolve().parent)]
+    script = r"""
+const assert = require("node:assert/strict");
+const f = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+const {JSDOM} = require(require.resolve("jsdom",{paths:f.paths}));
+const w = new JSDOM(f.html,{runScripts:"outside-only"}).window;
+const find = s => w.document.querySelector(s);
+const items = ["first","middle","other","last"].map(id=>({...f.detail,id,title:id,
+  project:id==="other"?"Other":"This",status:id==="last"?"reported":"verify"}));
+const changes = [];
+w.fetch = async (path,opts) => {
+  let value;
+  if (path.endsWith("?history=true")) value = {...f.listing,items};
+  else if (path.endsWith("/brief")) {
+    assert.deepEqual(JSON.parse(opts.body),{project:"This"});
+    value={as_of_ms:Date.now(),items:[{id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting"}]};
+  } else if (path.endsWith("/brief/read")) {
+    assert.deepEqual(JSON.parse(opts.body),{id:"demo",stamp:"pin",offset:0,project:"This"});
+    value={text:"Scoped source",source:"fixture"};
+  } else if (path.endsWith("/action")) {
+    const item = items.find(v=>path.endsWith("/"+v.id+"/action"));
+    const action = JSON.parse(opts.body);
+    assert.deepEqual(action,{op:"ignore",version:item.version});
+    item.status="ignored";
+    changes.push(item.id);
+    value={id:item.id};
+  } else value=items.find(v=>path.endsWith("/"+v.id));
+  assert.ok(value);
+  return {ok:true,json:async()=>structuredClone(value)};
+};
+const tick = ()=>new Promise(resolve=>setImmediate(resolve));
+const click = async sel=>{assert.ok(find(sel),sel);find(sel).click();await tick();};
+const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
+(async ()=>{
+  w.eval(f.script);
+  await tick();
+  const project = find("[data-filter=project]");
+  project.value="This";
+  project.dispatchEvent(new w.Event("change",{bubbles:true}));
+  await tick();
+  await click("[data-td=brief]");
+  assert.match(find("dialog").textContent,/This.*更新于/);
+  await click("[data-td=brief-read]");
+  assert.match(find("dialog").textContent,/Scoped source/);
+  await click("dialog [data-td=close]");
+  await click('[data-id="middle"]');
+  await click('#td-work [data-td="ignore"]');
+  assert.match(find("dialog").textContent,/确认忽略/);
+  await click('dialog [data-td="close"]');
+  assert.deepEqual(changes,[]);
+  assert.equal(chosen(),"middle");
+  for (const expected of ["last","first",undefined]) {
+    await click("#td-work [data-td=ignore]");
+    await click("dialog [data-td=decide]");
+    assert.equal(chosen(),expected);
+    assert.equal(find("[data-filter=project]").value,"This");
+    assert.equal(find('[data-mode=verify]').getAttribute("aria-pressed"),"true");
+  }
+  assert.deepEqual(changes,["middle","last","first"]);
+  await click('[data-mode=all]');
+  assert.ok(find("#td-work [data-td=reopen]"));
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>w.close());
+"""
+    subprocess.run(
+        ["node", "-e", script], input=json.dumps(data), text=True, check=True, timeout=20, cwd=root,
+    )
+
+
 def test_legacy_replay_cannot_write_to_source_or_call_any_host(tmp_path):
     source, scratch = tmp_path / "existing", tmp_path / "trial"
     hub = TOOLS["demonstration"](source).hub

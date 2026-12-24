@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -167,7 +168,7 @@ def test_inbox_and_library_asr_error_does_not_checkpoint_empty_and_retries(tmp_p
             1,
             t0,
             t0 + 60_000,
-            json.dumps({"id": "lib-err-1", "startedAt": t0, "endedAt": t0 + 60_000}),
+            json.dumps({"id": "lib-err-1", "startedAt": t0, "endedAt": t0 + 60_000, "humanVerified": True}),
         ),
     )
     conn.commit()
@@ -184,6 +185,7 @@ def test_inbox_and_library_asr_error_does_not_checkpoint_empty_and_retries(tmp_p
     r1 = run_collector(col_fail, sink, cps)
     assert r1.created == 0
     assert r1.skipped_errors == 2
+    assert all(s not in str(r1.errors) for s in ("transient", "inbox-err", "lib-err"))
     assert cps.get("audio", "inbox:inbox-err-1.json") is None
 
     # Pass 2: ASR recovers -> both segments are retried and ingested cleanly
@@ -197,7 +199,243 @@ def test_inbox_and_library_asr_error_does_not_checkpoint_empty_and_retries(tmp_p
     r2 = run_collector(col_ok, sink, cps)
     assert r2.created == 2
     assert r2.skipped_errors == 0
-    assert len(store.list_raw(sources=["voice"], limit=10)) == 2
+    rows = store.list_raw(sources=["voice"], limit=10)
+    assert len(rows) == 2
+    for item in rows:
+        assert store.get_raw(item["id"])["context"]["transcript_status"] == "machine_asr"
+
+
+def _legacy_receipt(cps, meta, **cursor):
+    st = meta.stat()
+    cps.put(
+        "audio", f"inbox:{meta.name}", inode=st.st_ino, file_size=st.st_size,
+        mtime_ns=st.st_mtime_ns,
+        cursor={"recording_id": meta.stem, "engine": "inbox-metadata", **cursor},
+    )
+
+
+def test_legacy_receipt_requires_audio_evidence_and_a_terminal_result(tmp_path: Path) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        meta, audio = _write_inbox_pair(inbox, "lag", write_audio=False)
+        _legacy_receipt(cps, meta)
+        asr = _FlakyOrStubTranscriber({audio.name: RuntimeError("retry")})
+        col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=asr)
+        assert run_collector(col, sink, cps).events_emitted == 0
+        audio.write_bytes(b"audio-bytes-lag")
+        assert run_collector(col, sink, cps).skipped_errors == 1
+        assert "assets" not in cps.get("audio", "inbox:lag.json")["cursor"]
+        asr.responses[audio.name] = ASRResult(text="Recovered speech", spans=[], engine=asr.engine_name)
+        assert run_collector(col, sink, cps).created == 1
+        cp = cps.get("audio", "inbox:lag.json")["cursor"]
+        assert cp["assets"] and cp["asr_done"] and cp["has_transcript"]
+        assert run_collector(col, sink, cps).events_emitted == 0
+        assert asr.calls == [audio.name, audio.name]
+        assert not store.list_raw(sources=["voice"], agent=True)
+        rows = store.list_raw(sources=["voice"], agent=False)
+        assert len(rows) == 1
+        privacy = store.get_raw(rows[0]["id"])["privacy"]
+        assert privacy["tier"] == "local_only" and privacy["locked"]
+
+
+def test_legacy_receipts_obey_limit_and_silence_is_terminal(tmp_path: Path) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        for seg in ("one", "two", "three"):
+            meta, _ = _write_inbox_pair(inbox, seg)
+            _legacy_receipt(cps, meta)
+        asr = _FlakyOrStubTranscriber({})
+        col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=asr, max_transcribe_per_sync=1)
+        for n in [1, 2, 3, 3]:
+            assert run_collector(col, sink, cps).events_emitted == 0
+            assert len(asr.calls) == n
+        assert len(set(asr.calls)) == 3
+        assert all(c["cursor"]["has_transcript"] is False for c in cps.get_all("audio").values())
+
+
+@pytest.mark.parametrize("outcome,asr_done,text", [
+    (True, True, ""),
+    (False, True, ""),
+    (True, False, "Metadata transcript"),
+])
+def test_legacy_terminal_receipt_upgrades_evidence_without_retranscription(
+    tmp_path: Path, outcome: bool, asr_done: bool, text: str,
+) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        for name in ("a", "b"):
+            meta, _ = _write_inbox_pair(inbox, name, transcript=text)
+            _legacy_receipt(cps, meta, has_transcript=outcome, asr_done=asr_done)
+        # Fingerprint upgrades have their own budget. New audio must not wait.
+        _write_inbox_pair(inbox, "new")
+        asr = _FlakyOrStubTranscriber({})
+        col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=asr, max_segments_per_sync=1)
+        assert run_collector(col, sink, cps).events_emitted == 0
+        assert asr.calls == ["new.m4a"]
+        first = cps.get("audio", "inbox:a.json")["cursor"]
+        assert first["assets"] and first["has_transcript"] is outcome and first["asr_done"] is asr_done
+        assert "assets" not in cps.get("audio", "inbox:b.json")["cursor"]
+        assert run_collector(col, sink, cps).events_emitted == 0
+        assert cps.get("audio", "inbox:b.json")["cursor"]["assets"]
+        assert run_collector(col, sink, cps).sources_unchanged == 3
+        assert asr.calls == ["new.m4a"]
+
+
+@pytest.mark.parametrize("mode", ["bad_digest", "no_digest", "wrong_id", "incomplete", "invalid_bool"])
+def test_legacy_upgrade_requires_verified_identity_and_explicit_result(tmp_path: Path, mode: str) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        meta, audio = _write_inbox_pair(inbox, "candidate")
+        if mode == "bad_digest":
+            audio.write_bytes(b"x" * audio.stat().st_size)
+        if mode == "no_digest":
+            payload = json.loads(meta.read_bytes())
+            del payload["sha256"]
+            meta.write_text(json.dumps(payload))
+        _legacy_receipt(
+            cps, meta, recording_id="other" if mode == "wrong_id" else meta.stem,
+            has_transcript=0 if mode == "invalid_bool" else False, asr_done=mode != "incomplete",
+        )
+        asr = _FlakyOrStubTranscriber({})
+        col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=asr)
+        receipt = run_collector(col, sink, cps)
+        if mode == "bad_digest":
+            assert receipt.skipped_errors == 1 and not asr.calls
+            assert "assets" not in cps.get("audio", "inbox:candidate.json")["cursor"]
+        else:
+            assert asr.calls == [audio.name]
+            assert cps.get("audio", "inbox:candidate.json")["cursor"]["asr_done"] is True
+
+
+def test_legacy_audio_never_restores_deletions_or_replaces_verified_text(tmp_path: Path) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        first, _ = _write_inbox_pair(inbox, "first")
+        second, _ = _write_inbox_pair(inbox, "second")
+        asr = _FlakyOrStubTranscriber({
+            name: ASRResult(text="Original", spans=[], engine="stub")
+            for name in ("first.m4a", "second.m4a")
+        })
+        col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=asr)
+        assert run_collector(col, sink, cps).created == 2
+        rows = store.list_raw(sources=["voice"], agent=False)
+        keep = next(r["id"] for r in rows if r["locator"].endswith("/first"))
+        store.verify_voice_transcript(keep, verified_text="Owner correction")
+        store.delete_raw_by_source("voice", "record-for-agent/cloudkit-inbox", "second")
+        for meta in (first, second):
+            _legacy_receipt(cps, meta)
+            asr.responses[meta.stem + ".m4a"] = ASRResult(text="Retry", spans=[], engine="stub")
+        assert run_collector(col, sink, cps).created == 0
+        assert run_collector(col, sink, cps).events_emitted == 0
+        left = store.list_raw(sources=["voice"], agent=False)
+        assert len(left) == 1 and left[0]["id"] == keep
+        assert store.get_raw(keep)["body_text"] == "Owner correction"
+
+
+@pytest.mark.parametrize("transport", ["inbox", "icloud"])
+def test_empty_metadata_never_certifies_fresh_asr(tmp_path: Path, transport: str) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        folder = tmp_path / "recordings"
+        inbox = folder if transport == "inbox" else folder / datetime.date.today().isoformat()
+        inbox.mkdir(parents=True)
+        paths = (AudioPaths(inbox_dir=inbox) if transport == "inbox"
+                 else AudioPaths(icloud_recordings_dirs=[folder]))
+        meta, audio = _write_inbox_pair(inbox, "blank")
+        meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), humanVerified=True)))
+        asr = _FlakyOrStubTranscriber({audio.name: ASRResult(text="From ASR", spans=[], engine="stub")})
+        col = AudioCollector(paths, transcriber=asr, auto_download_icloud=False)
+        assert run_collector(col, DirectHubSink(store), HubCheckpointStore(store)).created == 1
+        row = store.list_raw(sources=["voice"], agent=False)[0]
+        assert store.get_raw(row["id"])["context"]["transcript_status"] == "machine_asr"
+
+
+@pytest.mark.parametrize("transport", ["library", "inbox", "icloud"])
+def test_empty_upgrade_preserves_the_existing_transcript_and_origin(tmp_path: Path, transport: str) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        folder = tmp_path / "recordings"
+        if transport == "library":
+            obj = folder / "objects" / "draft"
+            obj.mkdir(parents=True)
+            (obj / "draft.caf").write_bytes(b"synthetic audio")
+            with closing(sqlite3.connect(folder / "library.sqlite3")) as db:
+                db.executescript("""
+                    CREATE TABLE recordings (id, session_id, sequence, started_at, ended_at, manifest_json);
+                    CREATE TABLE transcripts (recording_id, transcript_json, search_text);
+                    INSERT INTO recordings VALUES ('draft','sample',1,1765000000000,1765000060000,'{}');
+                    INSERT INTO transcripts VALUES ('draft','{"text":"Keep draft","engine":"first"}','Keep draft');
+                """)
+            paths = AudioPaths(library_dir=folder)
+        else:
+            inbox = folder if transport == "inbox" else folder / datetime.date.today().isoformat()
+            inbox.mkdir(parents=True)
+            paths = (AudioPaths(inbox_dir=inbox) if transport == "inbox"
+                     else AudioPaths(icloud_recordings_dirs=[folder]))
+            meta, _ = _write_inbox_pair(inbox, "draft", transcript="Keep draft")
+            meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), asr_engine="first")))
+        asr = _FlakyOrStubTranscriber({})
+        col = AudioCollector(paths, transcriber=asr, upgrade_apple_transcripts=True, auto_download_icloud=False)
+        assert run_collector(col, sink, cps).created == 1
+        row, = store.list_raw(sources=["voice"], agent=False)
+        raw = store.get_raw(row["id"])
+        assert raw["body_text"] == "Keep draft" and raw["context"]["asr_engine"] == "first"
+        assert run_collector(col, sink, cps).events_emitted == 0
+        assert len(asr.calls) == 1
+
+
+@pytest.mark.parametrize("human", [True, False])
+def test_legacy_transcript_upgrade_obeys_explicit_setting_and_owner_verification(tmp_path: Path, human: bool):
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        meta, audio = _write_inbox_pair(inbox, "prior", transcript="First draft")
+        meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), humanVerified=human)))
+        _legacy_receipt(cps, meta, has_transcript=True, asr_done=False)
+        asr = _FlakyOrStubTranscriber({audio.name: ASRResult(text="Second draft", engine="new")})
+        col = AudioCollector(AudioPaths(inbox_dir=inbox), transcriber=asr, upgrade_apple_transcripts=True)
+        assert run_collector(col, sink, cps).events_emitted == int(not human)
+        assert run_collector(col, sink, cps).events_emitted == 0
+        assert asr.calls == ([] if human else [audio.name])
+        if not human:
+            raw = store.get_raw(store.list_raw(sources=["voice"], agent=False)[0]["id"])
+            assert raw["body_text"] == "Second draft"
+            assert raw["context"]["original_apple_transcript"] == "First draft"
+
+
+@pytest.mark.parametrize("transport", ["inbox", "icloud"])
+def test_later_upgrade_of_draft_retries_failure_then_stops(tmp_path: Path, transport: str) -> None:
+    with closing(HubStore(tmp_path / "hub")) as store:
+        sink, cps = DirectHubSink(store), HubCheckpointStore(store)
+        folder = tmp_path / "recordings"
+        inbox = folder if transport == "inbox" else folder / datetime.date.today().isoformat()
+        inbox.mkdir(parents=True)
+        paths = (AudioPaths(inbox_dir=inbox) if transport == "inbox"
+                 else AudioPaths(icloud_recordings_dirs=[folder]))
+        _, audio = _write_inbox_pair(inbox, "retry-optional", transcript="First draft")
+        asr = _FlakyOrStubTranscriber({audio.name: RuntimeError("private input")})
+        col = AudioCollector(paths, transcriber=asr, auto_download_icloud=False, auto_evict_after_ingest=False)
+        assert run_collector(col, sink, cps).created == 1 and not asr.calls
+        col.upgrade_apple_transcripts = True
+        report = run_collector(col, sink, cps)
+        assert report.skipped_errors == 1 and asr.calls == [audio.name]
+        assert all(s not in str(report.errors) for s in ("private input", "retry-optional"))
+        asr.responses[audio.name] = ASRResult(text="Better draft", engine="new")
+        assert run_collector(col, sink, cps).updated == 1
+        assert run_collector(col, sink, cps).events_emitted == 0
+        assert asr.calls == [audio.name, audio.name]
+        raw, = store.list_raw(sources=["voice"], agent=False)
+        assert store.get_raw(raw["id"])["body_text"] == "Better draft"
 
 
 def test_inbox_pure_silence_after_asr_is_checkpointed_once(tmp_path: Path) -> None:

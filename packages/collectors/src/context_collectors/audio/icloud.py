@@ -523,6 +523,14 @@ def recording_inventory(
 INBOX_AUDIO_SUFFIXES = (".m4a", ".caf", ".wav", ".mp3", ".ogg", ".opus")
 
 
+def inbox_outcome(cursor: dict[str, Any]) -> bool | None:
+    """A negative result is final only after a completed transcription pass."""
+    has_text = cursor.get("has_transcript")
+    if has_text is True or (has_text is False and cursor.get("asr_done") is True):
+        return has_text
+    return None
+
+
 def sibling_assets(meta: Path, *, inbox: bool = False) -> dict[str, list[int]]:
     """Sidecar-only checkpoints miss late downloads, transcript corrections and re-evictions."""
     result = {}

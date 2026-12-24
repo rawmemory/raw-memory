@@ -57,6 +57,7 @@ from .icloud import (
     default_audio_icloud_config_path,
     evict_ingested_icloud_audio,
     has_pending_sibling_audio,
+    inbox_outcome,
     is_day_in_recent_window,
     is_macos_icloud_path,
     load_audio_icloud_config,
@@ -406,6 +407,7 @@ def _build_voice_event(
     existing_tr: dict[str, Any] | None = None,
     audio_relative_path: str | None = None,
     audio_verified: bool = False,
+    fresh_asr: bool = False,
 ) -> RawEventIn:
     t_start = _parse_iso_or_ms(manifest.get("startedAt"))
     t_end = _parse_iso_or_ms(manifest.get("endedAt")) or t_start
@@ -436,7 +438,8 @@ def _build_voice_event(
     )
     title = f"[语音 {dt_label}] {snippet}" if dt_label else f"[语音] {snippet}"
 
-    is_human_verified = bool(
+    # Verification belongs to the submitted text, never a new ASR result.
+    is_human_verified = not fresh_asr and bool(
         manifest.get("humanVerified") is True or (existing_tr or {}).get("humanVerified") is True
     )
     source_device = _normalize_source_device(manifest)
@@ -1271,7 +1274,7 @@ class AudioCollector:
                     estimated_snr = getattr(asr_res, "snr_db", None)
                 except Exception as exc:  # noqa: BLE001
                     report.skipped_errors += 1
-                    report.errors.append(f"asr:{rid[:8]}: {exc}")
+                    report.errors.append(f"library-asr: {type(exc).__name__}")
                     # Fall back to Apple transcript if available rather than losing the segment
                     if apple_text:
                         text = apple_text
@@ -1320,6 +1323,15 @@ class AudioCollector:
             if new_sig != desired_sig:
                 all_handled = False
 
+            if not text.strip() and apple_text:
+                # An optional upgrade found no speech. Preserve the supplied
+                # text and its origin while remembering the completed attempt.
+                text = apple_text
+                engine = str((existing_tr or {}).get("engine") or "apple-speech-transcriber")
+                locale = str((existing_tr or {}).get("locale") or "zh-CN")
+                spans_out = []
+                speech_s = estimated_snr = None
+                asr_succeeded = False
             if not text.strip():
                 # Pure silence — checkpointed so we don't waste CPU re-running ASR
                 continue
@@ -1340,6 +1352,7 @@ class AudioCollector:
                     speech_seconds=speech_s,
                     estimated_snr=estimated_snr,
                     existing_tr=None if asr_succeeded else existing_tr,
+                    fresh_asr=asr_succeeded,
                 )
             )
 
@@ -1377,6 +1390,17 @@ class AudioCollector:
             },
         )
         report.watermark = f"library_processed={len(processed)}/{len(rows)}"
+
+    def _upgrade_due(self, cursor: dict[str, Any], transcriber: AudioTranscriber | None) -> bool:
+        """A later opt-in or a newly available transcriber can upgrade a draft once."""
+        assets = cursor.get("assets")
+        done = cursor.get("asr_done", str(cursor.get("engine") or "").startswith("asr:"))
+        return bool(
+            self.upgrade_apple_transcripts and transcriber is not None
+            and cursor.get("has_transcript") is True and cursor.get("human_verified") is not True
+            and done is not True and isinstance(assets, dict)
+            and any(ext in assets for ext in INBOX_AUDIO_SUFFIXES)
+        )
 
     def _sync_inbox_dir(
         self,
@@ -1428,7 +1452,7 @@ class AudioCollector:
         json_entries.sort(key=lambda item: item[0])
         report.sources_scanned += len(json_entries)
         pending: list[tuple[_StagedInput, RawEventIn | None, dict[str, Any]]] = []
-        handled = 0
+        handled = migrated = 0
         known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
 
         for name, meta_path, st in json_entries:
@@ -1440,27 +1464,27 @@ class AudioCollector:
                 if known is not None
                 else checkpoints.get(self.name, source_key)
             )
-            stem_key = meta_path.stem.lower() if case_insensitive_fs else meta_path.stem
-            fast_assets = audio_by_stem.get(stem_key, {})
-            if (
+            cursor = (cp or {}).get("cursor") or {}
+            same_sidecar = bool(
                 cp
-                and (cp.get("cursor") or {}).get("assets", fast_assets) == fast_assets
                 and int(cp.get("inode") or 0) == st.st_ino
                 and int(cp.get("file_size") or 0) == st.st_size
                 and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-            ):
+            )
+            complete = same_sidecar and inbox_outcome(cursor) is not None
+            previous = cursor.get("assets")
+            reusable = complete and not self._upgrade_due(cursor, transcriber)
+            # Limit one-time fingerprint upgrades independently of new audio.
+            upgrade = complete and "assets" not in cursor
+            if upgrade and migrated >= self.max_segments_per_sync:
+                continue
+            stem_key = meta_path.stem.lower() if case_insensitive_fs else meta_path.stem
+            if reusable and previous == audio_by_stem.get(stem_key, {}):
                 report.sources_unchanged += 1
                 continue
-            # Re-verify canonical sibling_assets on the bounded non-skipped subset to guarantee
-            # 100% agreement with `_StagedInput.ready()` across case-sensitive & case-insensitive FS.
+            # Confirm case and extension matching before doing any decoding.
             assets = sibling_assets(meta_path, inbox=True)
-            if (
-                cp
-                and (cp.get("cursor") or {}).get("assets", assets) == assets
-                and int(cp.get("inode") or 0) == st.st_ino
-                and int(cp.get("file_size") or 0) == st.st_size
-                and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-            ):
+            if reusable and previous == assets:
                 report.sources_unchanged += 1
                 continue
             try:
@@ -1488,6 +1512,22 @@ class AudioCollector:
                 check = check_audio_file(audio_file, manifest)
                 if check is None:
                     _unverified_audio(manifest, sink, report, stats, rid, "cloudkit-inbox", protect=bool(text))
+                    continue
+                original_apple = text or None
+                verified = bool(text) and manifest.get("humanVerified") is True
+                upgrade_draft = self.upgrade_apple_transcripts and transcriber is not None and not verified
+                # A completed legacy result can be reused only when the unchanged
+                # sidecar authenticates this very audio and recording identity.
+                if (upgrade and check.verified and cursor.get("recording_id") == rid
+                        and (cursor.get("asr_done") is True or (text and not upgrade_draft))):
+                    checkpoint = dict(
+                        source_key=source_key, inode=st.st_ino, file_size=st.st_size,
+                        mtime_ns=st.st_mtime_ns,
+                        cursor={**cursor, "assets": assets, "human_verified": verified},
+                    )
+                    staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "cloudkit-inbox")
+                    pending.append((staged, None, checkpoint))
+                    migrated += 1
                     continue
                 engine = str(manifest.get("asr_engine") or "inbox-metadata")
                 locale = str(manifest.get("locale") or "zh-CN")
@@ -1517,17 +1557,19 @@ class AudioCollector:
                         asr_res = transcriber.transcribe_file(audio_file)
                         stats["asr_transcribed"] += 1
                         ran_asr = True
-                        text = asr_res.text
-                        spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
-                        engine = asr_res.engine
-                        locale = asr_res.locale
-                        speech_s = asr_res.speech_seconds
-                        estimated_snr = getattr(asr_res, "snr_db", None)
+                        # Keep an existing draft if the optional upgrade is empty.
+                        if not text or asr_res.text.strip():
+                            text = asr_res.text
+                            spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
+                            engine = asr_res.engine
+                            locale = asr_res.locale
+                            speech_s = asr_res.speech_seconds
+                            estimated_snr = getattr(asr_res, "snr_db", None)
                         if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
                             manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
                     except Exception as exc:  # noqa: BLE001
                         report.skipped_errors += 1
-                        report.errors.append(f"inbox-asr:{meta_path.name}: {exc}")
+                        report.errors.append(f"inbox-asr: {type(exc).__name__}")
                         if not text:
                             # ASR failed without fallback transcript: skip checkpointing so next sync retries
                             continue
@@ -1548,11 +1590,16 @@ class AudioCollector:
                         locale=locale,
                         connector="record-for-agent/cloudkit-inbox",
                         locator=f"record-for-agent://inbox/{rid}",
+                        original_apple_transcript=original_apple if ran_asr else None,
                         audio_path=audio_file,
                         audio_verified=check.verified,
+                        fresh_asr=ran_asr,
                         speech_seconds=speech_s,
                         estimated_snr=estimated_snr,
                     )
+                    # Old unconfirmed inbox gaps enter owner review locally.
+                    if same_sidecar and ran_asr and (not complete or not isinstance(previous, dict)):
+                        ev.privacy = Privacy(tier="local_only", locked=True)
                 checkpoint = dict(
                     source_key=source_key,
                     inode=st.st_ino,
@@ -1560,9 +1607,10 @@ class AudioCollector:
                     mtime_ns=st.st_mtime_ns,
                     cursor={
                         "recording_id": rid,
-                        "engine": f"asr:{engine}" if ran_asr else engine,
+                        "engine": f"asr:{asr_res.engine}" if ran_asr else engine,
                         "assets": assets,
                         "asr_done": ran_asr,
+                        "human_verified": verified,
                         "has_transcript": bool(text.strip()),
                     },
                 )
@@ -1570,7 +1618,7 @@ class AudioCollector:
                 pending.append((staged, ev, checkpoint))
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
-                report.errors.append(f"inbox:{meta_path.name}: {exc}")
+                report.errors.append(f"inbox: {type(exc).__name__}")
 
         ready = [(ev, cp) for staged, ev, cp in pending if staged.ready(sink, report, stats)]
         events = [ev for ev, _ in ready if ev is not None]
@@ -1703,6 +1751,7 @@ class AudioCollector:
             if (
                 cp
                 and (cp.get("cursor") or {}).get("assets") == assets
+                and not self._upgrade_due(cp.get("cursor") or {}, transcriber)
                 and not (
                     ((cp.get("cursor") or {}).get("skipped") == "silence_vad"
                      or (cp.get("cursor") or {}).get("has_transcript") is False)
@@ -1859,12 +1908,14 @@ class AudioCollector:
                         asr_res = transcriber.transcribe_file(audio_file)
                         stats["asr_transcribed"] += 1
                         ran_asr = True
-                        text = asr_res.text
-                        spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
-                        engine = asr_res.engine
-                        locale = asr_res.locale
-                        speech_s = asr_res.speech_seconds
-                        estimated_snr = getattr(asr_res, "snr_db", None)
+                        # Keep an existing draft if the optional upgrade is empty.
+                        if not text or asr_res.text.strip():
+                            text = asr_res.text
+                            spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
+                            engine = asr_res.engine
+                            locale = asr_res.locale
+                            speech_s = asr_res.speech_seconds
+                            estimated_snr = getattr(asr_res, "snr_db", None)
                         if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
                             manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
                     except Exception as exc:  # noqa: BLE001
@@ -1940,6 +1991,7 @@ class AudioCollector:
                     connector="record-for-agent/icloud-drive",
                     locator=f"record-for-agent://icloud/{rid}",
                     original_apple_transcript=original_apple if ran_asr else None,
+                    fresh_asr=ran_asr,
                     audio_path=audio_file,
                     audio_verified=check.verified,
                     speech_seconds=speech_s,
@@ -1962,7 +2014,9 @@ class AudioCollector:
                         "audio_verified": bool(check.verified),
                         "stat": st,
                         "assets": assets,
-                        "engine": f"asr:{engine}" if ran_asr else engine,
+                        "engine": f"asr:{asr_res.engine}" if ran_asr else engine,
+                        "asr_done": ran_asr,
+                        "human_verified": bool(original_apple) and manifest.get("humanVerified") is True,
                     }
                 )
             except Exception as exc:  # noqa: BLE001
@@ -2026,6 +2080,8 @@ class AudioCollector:
                 "recording_id": win["recording_id"],
                 "source_device": win["source_device"],
                 "engine": win["engine"],
+                "asr_done": win["asr_done"],
+                "human_verified": win["human_verified"],
                 "has_transcript": True,
                 "audio_verified": bool(win.get("audio_verified")),
                 "l0_committed": bool(l0_committed),

@@ -10,6 +10,7 @@ from typing import Any
 from .evidence_visibility import raw_scope_sql
 from .work_lifecycle import (
     TERMINAL_WORK_LIFECYCLE_STAGES,
+    delivery_stage,
     is_terminal_work_lifecycle,
     normalize_work_lifecycle,
 )
@@ -206,6 +207,16 @@ def advance_observation(
     return conn.execute("SELECT * FROM raw_events WHERE id=?", (existing["id"],)).fetchone()
 
 
+def delivery_label(kind: str, payload: str | None) -> str:
+    """Resolve legacy delivery contradictions before SQL limits or terminal filters."""
+    try:
+        event = json.loads(payload or "{}")
+    except (ValueError, TypeError, RecursionError):
+        return ""
+    ctx = event.get("context") if isinstance(event, dict) else None
+    return (delivery_stage(kind, ctx) or "") if isinstance(ctx, dict) else ""
+
+
 def _scope(
     conn: sqlite3.Connection,
     now: int,
@@ -237,6 +248,9 @@ def _scope(
         return f"""
             SELECT id,source,kind,t_start,updated_at,{expiry} AS deadline,
                 CASE
+                    WHEN kind IN ('deployment','release')
+                         AND rm_delivery_label(kind,event_json) IN ('blocked','submitted_review','canceled')
+                        THEN rm_delivery_label(kind,event_json)
                     WHEN LOWER(TRIM(COALESCE(json_extract(event_json,'$.context.state'),''))) IN {_FINISHED}
                         THEN LOWER(TRIM(json_extract(event_json,'$.context.state')))
                     WHEN LOWER(TRIM(COALESCE(json_extract(event_json,'$.context.status'),''))) IN {_FINISHED}
@@ -252,7 +266,9 @@ def _scope(
                     ELSE LOWER(COALESCE(NULLIF(TRIM(json_extract(event_json,'$.context.state')),''),
                                         TRIM(json_extract(event_json,'$.context.status')),''))
                 END AS state,
-                LOWER(COALESCE(TRIM(json_extract(event_json,'$.context.work_lifecycle')),'')) AS work_lifecycle
+                CASE WHEN kind IN ('deployment','release') THEN rm_delivery_label(kind,event_json)
+                    ELSE LOWER(COALESCE(TRIM(json_extract(event_json,'$.context.work_lifecycle')),''))
+                END AS work_lifecycle
             FROM raw_events
             WHERE deleted=0 AND {condition} AND {allowed}
               AND (source NOT LIKE 'calendar.%' OR kind IN {_TASK_KINDS} OR t_start<=:horizon)
@@ -296,7 +312,7 @@ def brief_rows(
             (a.kind IN ('workflow_run','ci_run')
                 AND LOWER(json_extract(r.event_json,'$.context.conclusion'))
                     IN ('failure','timed_out','startup_failure','action_required'))
-            OR (a.kind IN ('issue','pull_request','pr','work_item','deployment','milestone','task') AND
+            OR (a.kind IN ('issue','pull_request','pr','work_item','deployment','release','milestone','task') AND
                  (a.work_lifecycle IN ('blocked','submitted_review')
                   OR a.state IN ('blocked','failed','submitted_review')))
         ))"""
@@ -317,6 +333,7 @@ def brief_rows(
                     ELSE a.t_start END AS due
         FROM candidates a CROSS JOIN raw_events r ON r.id=a.id
         WHERE (a.deadline IS NULL OR a.deadline>:now) {shareable}
+          AND (:project IS NULL OR COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0)
           AND json_type(r.event_json)='object' AND json_type(r.event_json,'$.context')='object'
           AND NOT ({excluded}) AND NOT ({declined})
           AND a.work_lifecycle NOT IN {_TERMINAL_LIFECYCLE}

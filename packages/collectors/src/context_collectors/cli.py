@@ -427,8 +427,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("channels", help="List all built-in Raw Memory core channel slots")
 
-    audit_p = sub.add_parser("audit", help="Offline counts for tracked browser history or Codex rollouts")
-    audit_p.add_argument("--collector", choices=("browser", "ai_chat"), required=True)
+    audit_p = sub.add_parser("audit", help="Compare tracked local evidence with its index, returning counts only")
+    audit_p.add_argument("--collector", choices=("browser", "ai_chat", "voice", "clipboard"), required=True)
     audit_p.add_argument("--days", type=int, default=7)
     audit_p.add_argument("--settle-minutes", type=int, default=10)
 

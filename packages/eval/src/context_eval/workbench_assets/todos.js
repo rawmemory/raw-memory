@@ -139,10 +139,15 @@
         <select aria-label="筛选信号" data-filter="kind">${options({"":"类型",...kinds},kind)}</select>
       </div>`;
   }
+  function visibleCards(all=shown()) {
+    const items=mode==="all"?all:all.filter(c=>triage(c)===mode);
+    if (mode==="open") items.sort((a,b)=>priority.indexOf(a.status)-priority.indexOf(b.status) ||
+      (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
+    return items;
+  }
   function paintList({pick=true,reset=false}={}) {
     if (!data || !$("#td-list")) return;
-    const all=shown();
-    const items=mode==="all"? all : all.filter(c=>triage(c)===mode);
+    const all=shown(), items=visibleCards(all);
     const tabs=[["open","待处理"],["verify","待核实"],["all","全部"]];
     $("#td-modes").innerHTML=`<div class="md-seg" aria-label="查看范围">${tabs.map(([key,label])=>{
       const count=key==="all"?all.length:all.filter(c=>triage(c)===key).length;
@@ -152,8 +157,6 @@
     const list=$("#td-list");
     const pos=reset?0:list.scrollTop;
     if (reset) pageSize=60;
-    if (mode==="open") items.sort((a,b)=>priority.indexOf(a.status)-priority.indexOf(b.status) ||
-      (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
     if (!items.some(c=>c.id===selected)) selected=items[0]?.id||null;
     if (!selected) root.classList.remove("td-picked");
     pageSize=Math.max(pageSize,items.findIndex(c=>c.id===selected)+1);
@@ -185,7 +188,7 @@
     btn.disabled=scanning;
     if (!scanning) btn.innerHTML=icon("M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1")+(d.more?d.processed?"继续整理":"整理近 30 天":"更新清单");
   }
-  async function reload({keep=false}={}) {
+  async function reload({keep=false,adjacent=null}={}) {
     const run=++epoch;
     clearTimeout(poll);
     let response;
@@ -203,11 +206,18 @@
     if (run!==epoch || STATE.tab!=="todos") return;
     data=response;
     if (!keep && !response.items.some(c=>triage(c)==="open")) mode=response.items.some(c=>triage(c)==="verify")?"verify":"all";
-    if (keep && selected) {
+    if (adjacent && selected===adjacent.id) {
+      // Use the current filters and fresh permissions. A neighbouring card
+      // that no longer belongs here must never change the selected project.
+      const visible=visibleCards();
+      const ids=new Set(visible.map(c=>c.id));
+      if (!ids.has(selected)) selected=adjacent.ids.find(id=>ids.has(id))||null;
+    } else if (keep && selected) {
       const chosen=response.items.find(c=>c.id===selected);
       if (chosen) followUpdate(chosen);
     }
     stamp(); filters(); paintList();
+    if (adjacent) $('.td-row[aria-current="true"]')?.scrollIntoView?.({block:"nearest"});
   }
   async function scan(restart=false) {
     if (scanning) return;
@@ -280,7 +290,7 @@
       if (original) actions+=button("resume","交回原会话","filled",`data-handle="${e(original.handle)}"`);
       actions+=button("choose",original?"指定其他会话":"选择会话",original?"tonal":"filled");
     } else if (["verify","reported"].includes(c.status)) {
-      actions=button("confirm-fields","核实事项","filled");
+      actions=button("confirm-fields","核实事项","filled")+button("ignore","忽略","text");
     } else if (root.dataset.trial==="local" && c.status==="agent") {
       actions='<span class="td-meta">试用中已关闭派发</span>';
     }
@@ -389,7 +399,7 @@
   function dismiss() {
     ++dialogRun;
     const box=$("dialog"), pr=preview;
-    preview=null; modalTask=null; leads=null; lookup=null; briefItems=[];
+    preview=null; modalTask=null; leads=null; lookup=null; briefItems=[]; briefProject="";
     if (pr) api(taskPath(pr.id)+"/discard",{token:pr.token}).catch(()=>{});
     if (box?.open) {
       if (box.close) box.close(); else box.removeAttribute("open");
@@ -584,12 +594,19 @@
       loading("同一项目内没有可合并的其他事项。"),choices.length?footer(split?"save-split":"save-merge",split?"拆出一项":"合并"):"");
   }
   async function change(op,params={},card=modalTask||current) {
+    let adjacent=null;
+    if (["done","cancel","ignore"].includes(op)) {
+      const ids=visibleCards().map(c=>c.id);
+      const i=ids.indexOf(card.id);
+      if (i>=0) adjacent={id:card.id,ids:[...ids.slice(i+1),...ids.slice(0,i).reverse()]};
+    }
+    const run=epoch;
     const result=await api(taskPath(card.id)+"/action",{version:card.version,op,...params});
+    if (run!==epoch || STATE.tab!=="todos") return;
     dismiss();
     if (result.other) selected=result.other;
-    if (closed.includes(op)||["cancel","ignore"].includes(op)) selected=null;
     notice(historyName(op)+"已记录");
-    await reload({keep:true});
+    await reload({keep:true,adjacent});
   }
 
   function targetRow(t) {
@@ -669,7 +686,7 @@
     meeting:"日程",tentative:"待答复",all_day:"全天",tentative_day:"全天 · 待答复",due:"到期",
     blocked:"受阻",review:"待评审",decision:"已确认",check_with_owner:"待核实"
   };
-  let briefItems=[];
+  let briefItems=[], briefProject="";
   const briefTime=item=>{
     if (/^\d{4}-\d{2}-\d{2}$/.test(item.at)) return item.at.slice(5).replace("-","/");
     const start=date(Date.parse(item.at),true);
@@ -680,13 +697,15 @@
   async function showBrief() {
     briefItems=[];
     const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
-    const summary=await api("/brief");
+    const scope=project;
+    const summary=await api("/brief",scope?{project:scope}:undefined);
     if (key!==dialogRun) return;
     if (summary.paused) {
       modal("简报",loading("已暂停向 Agent 提供上下文。"));
       return;
     }
     briefItems=summary.items;
+    briefProject=scope;
     const groups=[
       ["接下来 24 小时",["meeting","tentative","all_day","tentative_day","due"]],
       ["项目进展",["blocked","review"]],
@@ -707,7 +726,7 @@
     };
     const body=groups.map(section).join("") || loading("当前可读记录中没有符合条件的事项。可在来源覆盖里查看同步情况。");
     const stamp=date(summary.as_of_ms,true);
-    modal("简报",`<p class="td-meta">更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
+    modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
       ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
       button("coverage","来源覆盖","text")+button("brief","刷新简报","tonal"));
   }
@@ -715,7 +734,7 @@
     const item=briefItems[i];
     if (!item) return;
     const key=modal("核对依据",loading("正在核对记录版本…"),button("brief","返回简报"));
-    const raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset});
+    const raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset,project:briefProject||undefined});
     if (key!==dialogRun) return;
     const paging=raw.next_offset!=null?
       button("brief-read","下一段","outlined",`data-i="${i}" data-offset="${Number(raw.next_offset)}"`):"";

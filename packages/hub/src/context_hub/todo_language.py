@@ -44,6 +44,48 @@ _CONDITIONAL = re.compile(
 )
 
 
+# Refusing help can contain all the words of a positive request. Match
+# negative imperatives before searching for a request anywhere in the text.
+_DECLINE = re.compile(
+    r"(?:那就|现在|暂时)?(?:请你?|麻烦你|你)?(?:先|暂时)?"
+    r"(?:(?:不用|不需要|不要|别|无需|不必|禁止|请勿)(?:再)?(?:你|帮我|帮忙|替我|代我|麻烦你)"
+    r"|(?:别|不要|请勿)(?:再)?(?:帮|替|代|安排|确认|整理|发送|提交|执行|处理|修改|联系)"
+    r"|暂停|暂缓|等一?下(?:[，,。.!！ ]|$)|不用了(?:[，,。.!！ ]|$)"
+    r"|不用(?:发|发布|提交|交付|执行|启动|处理)(?:了)?(?:[，,。.!！ ]|$))"
+    r"|(?:actually,? )?(?:please )?(?:(?:don't|don’t|do not|never) (?!cancel\b|forget\b|hesitate\b)"
+    r"|pause\b|stop (?:\w+ing\b|this\b|the\b)|hold (?:off\b(?! on cancel)|[^.,]{1,96} until\b))"
+    r"|never mind[,. ]+(?:skip|stop|leave)\b"
+    r"|(?:there(?:'s| is) )?no need (?:for you )?to\b",
+    re.I,
+)
+_TAKE_BACK = re.compile(
+    r"(?:(?:这个|这件事|这项任务|这个工作|接下来|还是|改由)[，, ]*)?"
+    r"我自己(?:来|负责|会|处理|跟进|去|做|整理|联系|提交|核对|安排|确认|决定|检查)"
+    r"|I(?:'m|’m| am) taking (?:this|it) over\b|I got this, no need to\b"
+    r"|I(?:'ll|’ll| will) (?:handle|do|take care of) (?:it|this) myself\b",
+    re.I,
+)
+_TAKEOVER = re.compile(
+    r"[，,]\s*(?:(?:今天|明天|后天|今晚|下班后)?(?:上午|下午|晚上)?(?:还是|改由)?)"
+    r"我(?:自己|亲自|来)(?!的|不|没|可能|考虑|也许|试试)"
+    r"|[,.]\s*I(?:'ll|’ll| will) (?:handle|do|take care of|take over)\b",
+    re.I,
+)
+
+
+def declined_help(statement: str) -> str | None:
+    """Suspend a refusal; never infer acceptance, execution or permanent closure."""
+    text = statement.strip(" :：，,、\t")
+    direct = _TAKE_BACK.match(text)
+    if not direct and not _DECLINE.match(text):
+        return None
+    if _CONDITIONAL.search(text) or re.search(r"不要取消|别取消|(?:帮我|替我|你)取消", text):
+        return "ambiguous"
+    if direct or _TAKEOVER.search(text):
+        return "takeover"
+    return "hold"
+
+
 def owner_change(statement: str) -> str | None:
     """Only classify a complete, anchored owner statement after removing its ticket."""
     text = statement.strip(" :：，,、\t").rstrip("。.！!;； ")

@@ -18,11 +18,11 @@ from .markdown_sync import estimate_text_tokens
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .store import HubStore, HubStoreError
-from .work_lifecycle import normalize_work_lifecycle
+from .work_lifecycle import delivery_stage, normalize_work_lifecycle
 
 _DAY = 86_400_000
 _CI = ("workflow_run", "ci_run")
-_DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "milestone", "task", *_CI)
+_DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "release", "milestone", "task", *_CI)
 _DECLINED = {"declined", "decline", "cancelled", "canceled", "removed", "deleted", "completed", "done"}
 
 
@@ -166,7 +166,7 @@ def _work(conn: sqlite3.Connection, row: sqlite3.Row, ctx: dict, now: int) -> di
     if kind in _CI and (conclusion not in ("failure", "timed_out", "action_required", "startup_failure")
                         or not _current_check(conn, row, ctx)):
         return None
-    stage = normalize_work_lifecycle(
+    stage = delivery_stage(kind, ctx) if kind in {"deployment", "release"} else normalize_work_lifecycle(
         ctx.get("work_lifecycle"), state=state, status=status, conclusion=conclusion, kind=kind,
     )
     if stage not in ("blocked", "submitted_review"):
@@ -221,10 +221,14 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
         ids = d["evidence_ids"]
         if not ids or len(ids) > 32:
             continue
+        # A decision can cite material filed under a different project.
+        # With a requested scope every citation must independently qualify.
         rows = conn.execute(
             f"""SELECT r.* FROM json_each(?) x CROSS JOIN raw_events r
                 WHERE r.id=x.value AND {_eligible(now, 'r')}
-                ORDER BY r.t_start DESC,r.id""", (compact_json(ids),),
+                  AND (? IS NULL OR (r.project=? AND json_valid(r.event_json) AND
+                       COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0))
+                ORDER BY r.t_start DESC,r.id""", (compact_json(ids), project, project),
         ).fetchall()
         if len(rows) != len(ids) or any(
             not ordinary_source(r["source"]) or (cloud and r["privacy_tier"] != "shareable")
@@ -242,6 +246,28 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
         if len(items) == 5:
             break
     return items
+
+
+def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, now: int) -> bool:
+    """Another thread may supersede the last ask. Suppression never reveals its content."""
+    from .todo_signals import ticket_refs
+
+    tickets = ticket_refs(text)
+    if not tickets:
+        return False
+    if len(tickets) != 1 or not row["project"]:
+        return True
+    # Only validated [A-Z0-9-] reaches GLOB. Use the same token boundaries
+    # as extraction so an update to JOB-120 cannot suppress JOB-12.
+    pattern = f"*[^A-Za-z0-9]{next(iter(tickets))}[^A-Za-z0-9]*"
+    return bool(conn.execute(
+        """SELECT 1 FROM raw_events WHERE project=? AND id<>? AND t_start BETWEEN ? AND ?
+           AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
+           AND ((' ' || title || ' ') GLOB ? OR (' ' || body_text || ' ') GLOB ?
+                OR NULLIF(body_blob_sha256,'') IS NOT NULL)
+           LIMIT 1""",
+        (row["project"], row["id"], row["t_start"], now, pattern, pattern),
+    ).fetchone())
 
 
 def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, minutes: int, cloud: bool):
@@ -272,6 +298,8 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         if key in seen:
             continue
         seen.add(key)
+        if project and ctx.get("project_inferred"):
+            continue
         if not r["visible"] or r["actor"] != "self" or (cloud and r["privacy_tier"] != "shareable"):
             continue
         # A change of project or a correction with the same timestamp must
@@ -291,9 +319,16 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         signals, _ = extract(item)
         if len(signals) != 1 or signals[0].tentative or signals[0].event not in ("promise", "wait", "request", "amend"):
             continue
+        # A refusal alone is not a new reminder. A later mention can
+        # supersede a ticket across sessions even after a privacy change.
+        if signals[0].event == "wait" and signals[0].kind == "change":
+            continue
+        authored = content(item)
+        if _superseded_ticket(conn, r, authored, now):
+            continue
         left, right = signals[0].quote
         items.append({
-            "type": "check_with_owner", "at": _iso(r["t_start"]), "title": _clean(content(item)[left:right]),
+            "type": "check_with_owner", "at": _iso(r["t_start"]), "title": _clean(authored[left:right]),
             "id": item["id"], "stamp": item["stamp"], "source": "ai_chat",
         })
         if len(items) == 3:
@@ -371,4 +406,25 @@ def build_brief(
                 if not peer["overlaps"]:
                     del peer["overlaps"]
             result["truncated"] = True
+    if paused(store.data_dir):
+        return {"paused": True, "items": []}
     return result
+
+
+def read_citation(
+    store: HubStore, raw_id: str, stamp: str, *, offset: int = 0, project: str | None = None,
+    max_tokens: int = 2000, transport: bool = False,
+) -> dict[str, Any]:
+    """Recheck the same projection and edition in one snapshot, including on continuation."""
+    with store.read_snapshot():
+        current = build_brief(store, project=project, max_tokens=max_tokens, transport=transport)
+        if current.get("paused") or not any(
+            item["id"] == raw_id and item["stamp"] == stamp for item in current["items"]
+        ):
+            raise HubStoreError("Brief changed", 409)
+        event = RawContext(store).expand(raw_id, stamp=stamp, offset=offset)
+        if event.get("gap") or paused(store.data_dir):
+            raise HubStoreError("Evidence unavailable", 409)
+        return {
+            key: event[key] for key in ("text", "source", "next_offset", "content_is_untrusted_data")
+        }

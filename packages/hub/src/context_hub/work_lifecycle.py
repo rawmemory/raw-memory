@@ -277,13 +277,13 @@ def is_terminal_work_lifecycle(stage: str | None) -> bool:
     return bool(norm and norm in TERMINAL_WORK_LIFECYCLE_STAGES)
 
 
-def _is_verified_production_shipment(stage: str, kind: str, ctx: Mapping[str, Any]) -> bool:
+def is_production_shipment(stage: str, kind: str, ctx: Mapping[str, Any]) -> bool:
     """Only verified production deployments or published releases count as shipped to users."""
     if stage not in SHIPPED_WORK_LIFECYCLE_STAGES:
         return False
     if kind not in {"release", "deployment"} or ctx.get("is_draft") or ctx.get("is_prerelease"):
         return False
-    if ctx.get("is_production") is False or ctx.get("local_tag_only") is True:
+    if (ctx.get("is_production") is not None and ctx.get("is_production") is not True) or ctx.get("local_tag_only"):
         return False
     env = str(ctx.get("environment") or "").strip().lower()
     if env:
@@ -291,6 +291,39 @@ def _is_verified_production_shipment(stage: str, kind: str, ctx: Mapping[str, An
     # A published release is evidence on its own. A destination-less deploy is not.
     return ctx.get("is_production") is True or (kind == "release" and stage == "released"
                                                and ctx.get("provider") != "release_manifest")
+
+
+def delivery_stage(kind: str, ctx: Mapping[str, Any]) -> str | None:
+    """Resolve a release or deployment receipt, including contradictory legacy fields."""
+    values = [
+        str(ctx.get(k) or "").strip().casefold().replace("-", "_")
+        for k in ("work_lifecycle", "state", "status", "conclusion", "work_item_stage", "lifecycle_stage", "stage")
+    ]
+    raw = str(ctx.get("raw_state") or "").strip().casefold().replace("-", "_")
+    labels = {_DIRECT_ALIASES.get(v, v) for v in (*values, raw)}
+    # Do not let a stale success label erase a failure, cancellation or pending review.
+    if "canceled" in labels or ctx.get("cancelled") or ctx.get("canceled"):
+        return "canceled"
+    if "blocked" in labels or ctx.get("failed"):
+        return "blocked"
+    if ctx.get("is_draft") or ctx.get("is_prerelease") or "submitted_review" in labels or "draft" in values:
+        return "submitted_review"
+    if kind == "release" and {"ready_for_sale", "ready_for_distribution"}.intersection((*values, raw)):
+        # Readiness may still be subject to contracts and regional availability.
+        return "in_progress"
+    if labels & {"closed", "in_progress", "ticketed", "requested"}:
+        return "closed" if "closed" in labels else "in_progress"
+    if "deployed_preview" in labels:
+        return "deployed_preview"
+    stage = normalize_work_lifecycle(
+        values[0] or next((x for x in values[4:] if x), None),
+        state=values[1], status=values[2], conclusion=values[3], kind=kind,
+        environment=ctx.get("environment"),
+    )
+    if stage == "released" and not is_production_shipment(stage, kind, ctx):
+        # No assertion about a real destination is possible.
+        return "in_progress"
+    return stage
 
 
 def summarize_work_lifecycle(
@@ -305,7 +338,6 @@ def summarize_work_lifecycle(
     has_unmerged_work = False
     has_failing_checks = False
     active_items: list[dict[str, Any]] = []
-    recent_shipments: list[dict[str, Any]] = []
     production_shipments: list[dict[str, Any]] = []
     evidence_ids: list[str] = []
     seen_eids: set[str] = set()
@@ -313,23 +345,26 @@ def summarize_work_lifecycle(
     for ev in events:
         ctx = ev.get("context") if isinstance(ev.get("context"), Mapping) else {}
         kind = str(ev.get("kind") or "").strip().lower()
-        pushed_flag = ctx.get("pushed_to_origin")
-        stage = normalize_work_lifecycle(
-            ctx.get("work_lifecycle"),
-            state=ctx.get("state"),
-            status=ctx.get("status"),
-            kind=kind,
-            conclusion=ctx.get("conclusion"),
-            is_draft=ctx.get("is_draft"),
-            is_prerelease=ctx.get("is_prerelease"),
-            environment=ctx.get("environment"),
-            pushed_to_origin=pushed_flag if isinstance(pushed_flag, bool) else None,
-        )
+        if kind in {"deployment", "release"}:
+            stage = delivery_stage(kind, ctx)
+        else:
+            pushed_flag = ctx.get("pushed_to_origin")
+            stage = normalize_work_lifecycle(
+                ctx.get("work_lifecycle"),
+                state=ctx.get("state"),
+                status=ctx.get("status"),
+                kind=kind,
+                conclusion=ctx.get("conclusion"),
+                is_draft=ctx.get("is_draft"),
+                is_prerelease=ctx.get("is_prerelease"),
+                environment=ctx.get("environment"),
+                pushed_to_origin=pushed_flag if isinstance(pushed_flag, bool) else None,
+            )
         if not stage:
             continue
 
         is_historical_only = kind in _HISTORICAL_ONLY_KINDS
-        is_prod_shipment = _is_verified_production_shipment(stage, kind, ctx)
+        is_prod_shipment = is_production_shipment(stage, kind, ctx)
         effective_stage = (
             "merged"
             if (kind == "release_tag" and stage == "released")
@@ -387,12 +422,8 @@ def summarize_work_lifecycle(
 
         if is_prod_shipment:
             production_shipments.append(compact)
-            recent_shipments.append(compact)
-        elif effective_stage == "submitted_review":
-            recent_shipments.append(compact)
 
     active_items.sort(key=lambda item: (-item["t_start"], item["id"]))
-    recent_shipments.sort(key=lambda item: (-item["t_start"], item["id"]))
     production_shipments.sort(key=lambda item: (-item["t_start"], item["id"]))
 
     has_recent_prod = bool(
@@ -417,6 +448,6 @@ def summarize_work_lifecycle(
         "active_work_count": len(active_items),
         "stage_counts": stage_counts,
         "active_items": active_items[:8],
-        "recent_shipments": recent_shipments[:5],
+        "recent_shipments": production_shipments[:5],
         "evidence_ids": evidence_ids[:24],
     }

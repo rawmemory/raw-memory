@@ -6,11 +6,11 @@ from collections.abc import Iterator
 from threading import Lock
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field, field_validator
 
 from context_hub.context_audit import report
-from context_hub.context_brief import build_brief, paused
+from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
@@ -38,7 +38,12 @@ class Lookup(Record):
     limit: int = Field(default=10, ge=1, le=25)
 
 
+class BriefScope(Record):
+    project: str = Field(min_length=1, max_length=500)
+
+
 class BriefCitation(Record):
+    project: str | None = Field(default=None, min_length=1, max_length=500)
     id: str = Field(min_length=1, max_length=140)
     stamp: str = Field(pattern="^[0-9a-f]{64}$")
     offset: int = Field(default=0, ge=0)
@@ -138,23 +143,17 @@ def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> API
         return todos.listing(history=history)
 
     @api.get("/brief")
-    def brief() -> dict[str, Any]:
-        return build_brief(todos.hub, max_tokens=2000)
+    def brief(project: str | None = Query(default=None, min_length=1, max_length=500)) -> dict[str, Any]:
+        return build_brief(todos.hub, project=project, max_tokens=2000)
+
+    @api.post("/brief")
+    def project_brief(body: BriefScope) -> dict[str, Any]:
+        # The project stays in the request body and out of URLs and logs.
+        return build_brief(todos.hub, project=body.project, max_tokens=2000)
 
     @api.post("/brief/read")
     def brief_read(body: BriefCitation) -> dict[str, Any]:
-        # Check both the current brief and its exact edition before drilling
-        # down. A revoked, replaced or elapsed entry must not reopen by ID.
-        with todos.hub.read_snapshot():
-            current = build_brief(todos.hub, max_tokens=2000)
-            if current.get("paused") or not any(
-                item["id"] == body.id and item["stamp"] == body.stamp for item in current["items"]
-            ):
-                raise HTTPException(409, "Brief changed")
-            event = todos.stream.expand(body.id, stamp=body.stamp, offset=body.offset)
-            if event.get("gap") or paused(todos.hub.data_dir):
-                raise HTTPException(409, "Evidence unavailable")
-            return {key: event[key] for key in ("text", "source", "next_offset", "content_is_untrusted_data")}
+        return read_citation(todos.hub, body.id, body.stamp, offset=body.offset, project=body.project)
 
     @api.get("/coverage")
     def coverage() -> dict[str, Any]:

@@ -786,6 +786,7 @@ def _extract_title_and_body(event: dict[str, Any]) -> tuple[str, str]:
 def _register_read_functions(conn: sqlite3.Connection) -> None:
     register_evidence_policy(conn)
     conn.create_function("rm_browser_signal", 1, browser_discovery.page_signal, deterministic=True)
+    conn.create_function("rm_delivery_label", 2, live_state.delivery_label, deterministic=True)
 
 
 def _date_utc(ms: int) -> str:
