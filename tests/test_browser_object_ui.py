@@ -33,6 +33,9 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
     };
     const find = () => jobs.filter(job => job.url.pathname.startsWith('/api/channels/browser/objects'));
     const last = () => find().at(-1);
+    const rawJobs = () => jobs.filter(job => job.url.pathname === '/api/channels/source/browser/events');
+    const status = () => jobs.findLast(job => job.url.pathname === '/api/channels/status');
+    const channels = {channels:[{source:'browser',counts:{},collector_name:'browser_history'}]};
     const turn = () => new Promise(resolve => setImmediate(resolve));
     const at = 1800000000000;
     const record = {
@@ -47,7 +50,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       relationship:{liked:{value:null,observed_at_ms:at}},
       last_action:{action:'like', evidence:'unconfirmed'}
     };
-    const list = {items:[record,next],next_cursor:'?page=two&opaque',content_is_untrusted_data:true};
+    const quality = {hidden_objects:3, title_only_objects:1,eligible_actions:5,linked_actions:4};
+    const list = {items:[record,next],quality,next_cursor:'?page=two&opaque',content_is_untrusted_data:true};
     const detail = {item:record,history:[
       {kind:'object_action',action:'like',evidence:'ui_transition',evidence_id:'ev_1',at_ms:at-1000},
       {kind:'object_action',action:'save',evidence:'rolled_back',evidence_id:'ev_2',at_ms:at-500},
@@ -57,16 +61,54 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       {kind:'link_follow',direction:'incoming',source_url:'javascript:alert(1)',at_ms:at,evidence_id:'ev_6'}
     ],next_cursor:'history-2'};
     (async () => {
-      w.eval("STATE.tab='channels';STATE.selectedChannel='browser';STATE.showChatConfig=false;" +
-        "STATE.rawStreamSource='browser';STATE.rawStreamDays=7;STATE.channels={channels:[{source:'browser',counts:{}}]};renderChannels()");
+      // A cold #channels/browser should render the clean page directly.
       assert.equal(find().length,0);
-      click('objects');
+      status().respond(channels);
+      await turn();
       assert.equal(find().length,1);
       assert.equal(last().url.searchParams.get('limit'),'30');
+      assert.equal(rawJobs().length,0);
+      assert.equal(get('[data-ch-action=browser-objects]').getAttribute('aria-pressed'),'true');
+      assert.ok(get('[data-ch-action=sync-first-party]'));
+      assert.equal(get('#rawStreamSearchInput'),null);
+      w.reloadAll(false);
+      status().respond(channels);
+      await turn();
+      assert.equal(find().length,1,'late channel status must not cancel the first query');
+      last().respond({items:[],quality});
+      await turn();
+      assert.match(host.textContent,/隐藏 3 项/);
+      assert.match(get('.bo-note summary').textContent,/关键词/);
+      assert.equal(get('.bo-note').open,false);
+      get('.bo-note summary').click();
+      assert.match(get('.bo-note').textContent,/5 次内容互动中，4 次可回查/);
+      get('#browserObjectQuery').value='Title hint';
+      get('#browserObjectFilters').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+      assert.equal(last().url.searchParams.get('q'),'Title hint');
+      last().respond({items:[{...record,title:'Title hint',type:'page',text:'',quality:{level:'title_only'}}]});
+      await turn();
+      assert.match(get('.browser-object').textContent,/仅标题/);
+      click('object-reset');
+      last().respond({items:[{...record,title:'',text:'',type:'page',quality:{level:'action'},
+        last_action:{action:'copy_event'},page_url:'https://sample.example/notes'}]});
+      await turn();
+      assert.match(get('.browser-object').textContent,/复制事件 · \/notes/);
+      assert.doesNotMatch(get('.browser-object').textContent,/未获取到正文/);
+      get('[data-ch-action=open-config]').click();
+      assert.ok(get('#brMinDwell'));
+      get('[data-ch-action=close-config]').click();
+      assert.ok(get('.browser-object'));
+      assert.equal(rawJobs().length,0);
+      w.reloadAll(true);
+      status().respond(channels);
+      await turn();
+      const countAtRefresh = find().length;
+      assert.equal(countAtRefresh,4);
       last().respond(list);
       await turn();
       assert.equal(host.querySelectorAll('.browser-object').length,2);
-      assert.equal(find().length,1,'no per-item fetch');
+      assert.equal(find().length,countAtRefresh,'no per-item fetch');
+      assert.equal(rawJobs().length,0);
       assert.equal(get('img,svg[onload],script,[onerror]'),null);
       assert.equal(get('[data-ch-action="promote-raw"]'),null);
       assert.match(get('.browser-object').textContent,/未点赞/);
@@ -144,18 +186,45 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       late.respond(detail);
       await turn();
       assert.equal(get('.browser-objects'),null);
+      assert.equal(rawJobs().length,1);
+      const rawItem = {id:'ev_1',kind:'page_visit',title:'请稍候...',t_start:at,browser_evidence:{}};
+      rawJobs()[0].respond({items:[rawItem],total:1});
+      await turn();
+      assert.match(host.textContent,/请稍候/);
+      w.reloadAll(true);
+      status().respond(channels);
+      await turn();
+      assert.equal(rawJobs().length,2,'explicit raw view survives manual refresh');
       click('objects');
+      rawJobs()[1].respond({items:[rawItem],total:1});
       last().respond(list);
       await turn();
       click('object-detail');
       last().respond(detail);
       await turn();
+      // The source switch used to overwrite the focus override with a 7-day limit.
+      w.eval("STATE.rawStreamSource='window'");
       get('.browser-object-details [data-event-id=ev_1]').click();
       await turn();
       const raw = jobs.findLast(j => j.url.searchParams.get('focus_event_id') === 'ev_1');
       assert.ok(raw,'jump to underlying evidence');
       assert.equal(raw.url.searchParams.has('days'),false);
       assert.equal(w.eval('STATE.browserObjects'),null);
+      raw.respond({items:[rawItem],total:1});
+      await turn();
+      assert.ok(get('.feed-row.is-jump-focus'));
+      const prior = find().length;
+      w.switchTab("today");
+      w.switchTab("channels","browser");
+      assert.equal(find().length,prior+1);
+      assert.equal(rawJobs().length,3);
+      assert.doesNotMatch(host.textContent,/请稍候/);
+      const pending = last();
+      w.switchTab("debug");
+      w.setDebugSub("raw");
+      assert.ok(pending.signal.aborted);
+      assert.ok(w.document.querySelector('#tab-debug-raw-stage #rawStreamSearchInput'));
+      assert.equal(find().length,prior+1);
       process.exit(0);
     })().catch(error => { console.error(error); process.exit(1); });
     '''

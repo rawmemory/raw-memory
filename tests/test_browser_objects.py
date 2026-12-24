@@ -392,3 +392,23 @@ def test_simultaneous_opposite_votes_leave_both_unknown(tmp_path):
         assert item["relationship"][key]["value"] is None
         assert item["relationship"][key]["evidence"] == "conflict"
     assert item["history_count"] == 3
+
+
+def test_instant_save_beats_placeholder_and_binds_only_the_exact_exposure(tmp_path):
+    view = sample(elapsed=0, **_POST)
+    view["content"].update(title="Loading...", text="Loading...")
+    store = HubStore(tmp_path)
+    store.ingest_batch([view, _interact(1, "save")])
+    client = TestClient(create_workbench_app(tmp_path))
+    saved, = _objects(client, state="saved")
+    assert saved["quality"]["level"] == "action" and not saved["title"] and not saved["text"]
+    assert saved["attention"]["visible_ms"] == 0
+    assert client.get(_OBJECTS).json()["quality"]["linked_actions"] == 0
+    store.ingest_batch([sample(visit="later", **_POST), _interact(2, "like", visit="later"),
+                        _interact(3, "unlike", visit="other")])
+    quality = client.get(_OBJECTS).json()["quality"]
+    assert quality["eligible_actions"] == 3 and quality["linked_actions"] == 1
+    assert quality["views"] == 2 and quality["merged_views"] == 1
+    store.delete_raw(_objects(client)[0]["content_evidence_id"])
+    assert client.get(_OBJECTS).json()["quality"]["linked_actions"] == 0
+    assert _objects(client, state="saved")

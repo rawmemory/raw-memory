@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from typing import Any
 
+from .browser_discovery import episode_filter
 from .evidence_visibility import episode_scope_sql
 
 
@@ -17,6 +18,7 @@ def visible_page(
     limit: int,
     *,
     offset: int = 0,
+    include_titles: bool = False,
     seen: set[str] | None = None,
 ) -> list[sqlite3.Row]:
     """Apply offset and limit *after* visibility; denied rows never consume a slot.
@@ -42,7 +44,8 @@ def visible_page(
                 row["id"]: row
                 for row in conn.execute(
                     f"""SELECT e.* FROM json_each(?) chosen CROSS JOIN episodes e ON e.id=chosen.value
-                        WHERE {episode_scope_sql("e")}""",
+                        WHERE {episode_scope_sql("e")}
+                          AND {episode_filter("e", include_titles=include_titles)}""",
                     (json.dumps(ids),),
                 )
             }

@@ -1157,6 +1157,9 @@ const dom = new JSDOM(data.html, {
           doctors: { browser: { profiles: [] } },
         });
       }
+      if (u.startsWith('/api/channels/browser/objects')) {
+        return ok({items: [], next_cursor: null, quality: {hidden_objects: 12}});
+      }
       if (u.startsWith('/api/channels/source/browser')) {
         return ok({
           total: 12,
@@ -1270,6 +1273,11 @@ async function run() {
   w.switchTab('channels', 'browser');
   await new Promise((r) => setTimeout(r, 160));
   const chTab = doc.getElementById('tab-channels');
+  // The default owner view is clean. Domain chips belong to raw inspection.
+  const cleanDefault = Boolean(chTab.querySelector('[data-ch-action="browser-objects"][aria-pressed="true"]'))
+    && chTab.textContent.includes('默认隐藏 12 项');
+  chTab.querySelector('[data-ch-action="browser-raw"]').click();
+  await new Promise((r) => setTimeout(r, 100));
   const browserDomainChipCount = chTab.querySelectorAll('.browser-filter-strip [data-action="filter-domain"]').length;
   chTab.querySelector('[data-ch-action="open-config"]')?.click();
   const mv3StepCount = chTab.querySelectorAll('.setup-steps .setup-step').length;
@@ -1326,7 +1334,7 @@ async function run() {
     vTextareaRows,
     vFormClosedWhenAuditOpen,
     vAuditClosedWhenFormOpen,
-    browserDomainChipCount,
+    cleanDefault, browserDomainChipCount,
     mv3StepCount,
     mv3HasInlineHandlers,
     mv3HasRawLocalOnly,
@@ -1357,6 +1365,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["vTextareaRows"] == ["2", "2", "2"]
     assert out["vFormClosedWhenAuditOpen"] is True
     assert out["vAuditClosedWhenFormOpen"] is True
+    assert out["cleanDefault"] is True
     assert out["browserDomainChipCount"] == 6
     assert out["mv3StepCount"] == 3
     assert out["mv3HasInlineHandlers"] is False

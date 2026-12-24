@@ -2641,6 +2641,9 @@
     grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   }
   .browser-objects .bo-note { color: var(--muted); font-size: 12px; line-height: 1.6; padding: 0 0 4px; }
+  .browser-objects .bo-note summary { cursor: pointer; width: fit-content; }
+  .browser-objects .bo-note summary:hover { color: var(--fg); }
+  .browser-objects .bo-note > div { margin-top: 4px; }
   .browser-objects .list { margin: 0; }
   .browser-object { padding: 15px 18px; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
   .browser-object + .browser-object { border-top: 1px solid var(--line-2); }

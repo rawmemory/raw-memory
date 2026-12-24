@@ -67,6 +67,9 @@ from pathlib import Path
 import json,sys
 from context_eval.workbench import create_workbench_app,_render_workbench_html
 from context_hub.store import HubStore
+from context_hub.models import now_ms
+sys.path.insert(0,"scripts")
+from bench_browser_context_quality import visit
 from fastapi.testclient import TestClient
 p=Path(sys.argv[1])
 client=TestClient(create_workbench_app(p/'data'))
@@ -75,7 +78,19 @@ def get(s):
     response=client.get(base+s)
     response.raise_for_status()
     return response.json()
+store=HubStore(p/'data')
+start=now_ms()-60_000
+store.ingest_batch([visit(i,i,start+i*15_000,title) for i,title in enumerate(
+    ["请稍候...", "请稍候...", "请稍候...", "潮间带地形图鉴"])])
 data=get('')
+assert len(data['items'])==3 and data['quality']['hidden_objects']>=3
+assert data['quality']['title_only_objects']==1 and not get('?q=请稍候')['items']
+assert all(it['title'] and '请稍候' not in it['title'] for it in data['items'])
+raw=client.get('/api/channels/source/browser/events').json()
+assert sum(r['title']=='请稍候...' for r in raw['items'])==3
+titles=get('?q=地形图鉴')
+assert [r['quality']['level'] for r in titles['items']]==['title_only']
+(p/'fixtures.json').write_text(json.dumps(dict(raw=raw,titles=titles),ensure_ascii=False))
 post,=get('?state=saved')['items']
 assert post['relationship']['liked']['value'] is False
 assert post['relationship']['saved']['value'] is True
@@ -98,27 +113,57 @@ assert not HubStore(p/'data').list_raw(agent=True)
 (p/'ui.html').write_text(_render_workbench_html(modular=False))
 """, str(root)], check=True, env={**os.environ, "HOME": str(root), "CFFIXED_USER_HOME": str(root)}, timeout=35)
     data = json.loads((root / "context.json").read_text())
-    page.add_init_script("window.fetch=() => new Promise(()=>{})")
+    # Exercise the real cold start and handlers with the HTTP responses
+    # from this temporary store. Never contact the machine's live service.
+    fixtures = json.loads((root / "fixtures.json").read_text())
     url = "http://127.0.0.1/context-fixture"
     page.route(url, lambda r: r.fulfill(content_type="text/html", path=root / "ui.html"))
-    page.goto(url)
+    page.add_init_script("""(() => {
+      const data = """ + json.dumps({**data, **fixtures}) + """;
+      window.rawRequests = 0;
+      window.fetch = async path => {
+        const u = new URL(path, location.href);
+        let body;
+        if (u.pathname === '/api/channels/status') {
+          body = {channels:[{source:'browser',counts:{},collector_name:'browser_history'}],
+                  browser_breakdown:{mv3_seen:true}};
+        } else if (u.pathname === '/api/channels/browser/objects') {
+          body = u.searchParams.get('q')==='地形图鉴' ? data.titles : data.list;
+        } else if (u.pathname === '/api/channels/browser/objects/'+data.detail.item.id) {
+          body = data.detail;
+        } else if (u.pathname === '/api/channels/source/browser/events') {
+          window.rawRequests++;
+          body = data.raw;
+        } else return new Promise(()=>{});
+        return new Response(JSON.stringify(body),{headers:{'Content-Type':'application/json'}});
+      };
+    })()""")
     out.mkdir(exist_ok=True, parents=True)
     (out / "context.json").write_text((root / "context.json").read_text())
-    page.set_viewport_size({"width": 1070, "height": 990})
-    page.evaluate("""data=>{
-      STATE.channels={browser_breakdown:{mv3_seen:true}};
-      STATE.browserObjects={data:data.list,filters:{days:0,sort:'recent'}};
-      document.body.innerHTML=renderBrowserWorkspace({source:'browser',counts:{}});
-    }""", data)
+    page.set_viewport_size({"width": 1190, "height": 960})
+    page.goto(url + "#channels/browser")
+    page.locator(".browser-object").first.wait_for()
+    assert page.evaluate("window.rawRequests") == 0
+    assert page.locator(".browser-object").count() == 3
+    assert "请稍候" not in page.locator(".browser-objects").inner_text()
+    page.locator(".bo-note summary").click()
+    page.screenshot(path=str(out / "objects.png"))
+    page.locator("#browserObjectQuery").fill("地形图鉴")
+    page.locator("#browserObjectQuery").press("Enter")
+    page.locator(".browser-object").filter(has_text="潮间带地形图鉴").wait_for()
+    assert "仅标题" in page.locator(".browser-object").inner_text()
+    page.screenshot(path=str(out / "search.png"))
+    page.locator('[data-ch-action="browser-raw"]').click()
+    noise = page.locator("#tab-channels .feed-row").filter(has_text="请稍候...")
+    noise.first.wait_for()
+    assert noise.count() == 3
+    noise.first.scroll_into_view_if_needed()
+    page.screenshot(path=str(out / "raw.png"))
+    page.locator('[data-ch-action="browser-objects"]').click()
     card = page.locator(".browser-object").filter(has_text="退潮后")
     assert "已收藏" in card.inner_text() and "未点赞" in card.inner_text()
-    page.screenshot(path=str(out / "objects.png"))
-    page.evaluate("""detail=>{
-      STATE.browserObjects.detail=detail;
-      document.body.innerHTML=renderBrowserWorkspace({source:'browser',counts:{}});
-      const el=document.querySelector('.browser-object-details').closest('article');
-      el.scrollIntoView({block:'nearest'});
-    }""", data["detail"])
+    card.locator('[data-ch-action="browser-object-detail"]').click()
+    page.locator(".browser-object-details li").first.wait_for()
     assert page.locator(".browser-object-details li").count() == len(data["detail"]["history"])
     page.screenshot(path=str(out / "history.png"))
     for width in (630, 840, 1120):

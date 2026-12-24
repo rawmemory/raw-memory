@@ -17,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import browser_ingest, live_state, voice_privacy
+from . import browser_discovery, browser_ingest, live_state, voice_privacy
 from . import evidence_withdrawal as withdrawal
 from .agent_catalog import catalog_entries
 from .anchors import (
@@ -36,6 +36,7 @@ from .blob_store import (
     chunk_text_with_offsets,
     extract_query_centered_snippet,
 )
+from .browser_quality import is_placeholder
 from .context_pack import ContextSections, fit_profiles
 from .context_pack import approx_tokens as _approx_tokens
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
@@ -727,6 +728,11 @@ def _extract_title_and_body(event: dict[str, Any]) -> tuple[str, str]:
     return title[:240], body
 
 
+def _register_read_functions(conn: sqlite3.Connection) -> None:
+    register_evidence_policy(conn)
+    conn.create_function("rm_browser_signal", 1, browser_discovery.page_signal, deterministic=True)
+
+
 def _date_utc(ms: int) -> str:
     return datetime.datetime.fromtimestamp(
         max(0, ms) / 1000.0, tz=datetime.UTC
@@ -783,7 +789,7 @@ class HubStore:
         if in_memory:
             mem = sqlite3.connect(":memory:", timeout=20, isolation_level=None)
             mem.row_factory = sqlite3.Row
-            register_evidence_policy(mem)
+            _register_read_functions(mem)
             mem.execute("PRAGMA foreign_keys=ON")
             mem.executescript(_SCHEMA_SQL)
             self._migration_dropped_indexes = self._migrate_schema(mem)
@@ -856,7 +862,7 @@ class HubStore:
             conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
-            register_evidence_policy(conn)
+            _register_read_functions(conn)
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA foreign_keys=ON")
@@ -1128,7 +1134,7 @@ class HubStore:
                 isolation_level=None,
             )
             conn.row_factory = sqlite3.Row
-            register_evidence_policy(conn)
+            _register_read_functions(conn)
             try:
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA query_only=ON")
@@ -1144,7 +1150,7 @@ class HubStore:
             return
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        register_evidence_policy(conn)
+        _register_read_functions(conn)
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             if batch:
@@ -3431,14 +3437,18 @@ class HubStore:
         limit: int = 50,
         offset: int = 0,
         agent: bool = False,
+        inspect_raw: bool = False,
     ) -> tuple[list[dict[str, Any]], set[str], dict[str, tuple[int, int]]]:
         """Search raw_events across `raw_fts` + `raw_chunks_fts` with low-signal demotion."""
         limit = max(1, min(limit, 200))
         offset = max(0, offset)
         where = ["r.deleted = 0"]
         params: list[Any] = []
+        clean = agent and not inspect_raw and (not sources or "browser" in sources)
         if agent:
             where.append(raw_scope_sql("r"))
+        if clean:
+            where.append(browser_discovery.raw_filter(include_titles=bool(q.strip())))
         if sources:
             placeholders = ",".join("?" for _ in sources)
             where.append(f"r.source IN ({placeholders})")
@@ -3477,6 +3487,8 @@ class HubStore:
         )
         sub_cap = max(160, fetch_cap * 3)
         sub_priv = "r.deleted = 0 AND " + raw_scope_sql("r") if agent else "r.deleted = 0"
+        if clean:
+            sub_priv += " AND " + browser_discovery.raw_filter(include_titles=bool(q.strip()))
         fts_sub_sql = (
             "SELECT r.*, f._fts_bm25 FROM ("
             "SELECT raw_id, bm25(raw_fts) AS _fts_bm25 "
@@ -3508,16 +3520,30 @@ class HubStore:
             "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
         )
 
+        def ranked_rows(expr: str, *, chunks: bool) -> list[sqlite3.Row]:
+            direct = chunk_sql if chunks else fts_sql
+            if unfiltered:
+                prefix = chunk_sub_sql if chunks else fts_sub_sql
+                rows = conn.execute(prefix, [expr, sub_cap]).fetchall()
+                if not clean or len(rows) >= limit + offset:
+                    return rows
+                # Hundreds of identical status pages can occupy the entire
+                # BM25 prefix. Fall back only if there are more candidates.
+                table = "raw_chunks_fts" if chunks else "raw_fts"
+                more = conn.execute(
+                    f"SELECT 1 FROM {table} WHERE {table} MATCH ? LIMIT 1 OFFSET ?",
+                    (expr, sub_cap),
+                ).fetchone()
+                if not more:
+                    return rows
+            return conn.execute(direct, [expr, *params, fetch_cap]).fetchall()
+
         row_by_id: dict[str, sqlite3.Row] = {}
         best_chunk_by_raw: dict[str, tuple[int, int]] = {}
 
         # Stage 1: AND query across both `raw_fts` and `raw_chunks_fts`
         and_scores: dict[str, float] = {}
-        f_and_rows = (
-            conn.execute(fts_sub_sql, [fts_q, sub_cap]).fetchall()
-            if unfiltered
-            else conn.execute(fts_sql, [fts_q, *params, fetch_cap]).fetchall()
-        )
+        f_and_rows = ranked_rows(fts_q, chunks=False)
         for row in f_and_rows:
             rid = str(row["id"])
             row_by_id.setdefault(rid, row)
@@ -3525,11 +3551,7 @@ class HubStore:
             if rid not in and_scores or sc < and_scores[rid]:
                 and_scores[rid] = sc
         if has_chunks:
-            c_and_rows = (
-                conn.execute(chunk_sub_sql, [fts_q, sub_cap]).fetchall()
-                if unfiltered
-                else conn.execute(chunk_sql, [fts_q, *params, fetch_cap]).fetchall()
-            )
+            c_and_rows = ranked_rows(fts_q, chunks=True)
             for row in c_and_rows:
                 rid = str(row["id"])
                 row_by_id.setdefault(rid, row)
@@ -3561,9 +3583,7 @@ class HubStore:
             """
             direct_sql = chunk_sql if chunks else fts_sql
             if unfiltered:
-                return conn.execute(
-                    chunk_sub_sql if chunks else fts_sub_sql, [fts_or, sub_cap]
-                ).fetchall()
+                return ranked_rows(fts_or, chunks=chunks)
             if fetch_cap <= 1024:
                 pool_cap = max(1024, fetch_cap * 8)
                 tbl = "raw_chunks_fts" if chunks else "raw_fts"
@@ -3661,6 +3681,15 @@ class HubStore:
                 scored_or.sort(key=lambda item: item[:4])
                 ordered_ids.extend(item[4] for item in scored_or)
 
+        if clean:
+            # Within the FTS candidate set keep real bodies ahead of title-only
+            # browser results before applying the page boundary.
+            def title_only(rid: str) -> bool:
+                row = row_by_id[rid]
+                return (row["source"] == "browser" and row["kind"] in ("page_visit", "page_read")
+                        and browser_discovery.page_signal(row["event_json"]) == 1)
+
+            ordered_ids.sort(key=title_only)
         page_ids = ordered_ids[offset : offset + limit]
         return [self._hydrate_raw(conn, row_by_id[rid], agent=agent) for rid in page_ids], and_ids, best_chunk_by_raw
 
@@ -3761,6 +3790,9 @@ class HubStore:
                 limit=limit,
                 offset=offset,
                 agent=agent,
+                # Explicit browser history and episode inspection remain raw;
+                # search_context uses the cleaned path even when source-scoped.
+                inspect_raw=bool(episode_id) or set(sources or ()) == {"browser"},
             )
             return items, and_ids
 
@@ -4683,18 +4715,29 @@ class HubStore:
     # ------------------------------------------------------------------
     def _episode_dict(
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, agent: bool = False,
+        discover_titles: bool | None = None,
     ) -> dict[str, Any]:
-        ev_ids = [
-            r[0]
-            for r in conn.execute(
-                # Drive the join from this episode's small member set.
-                """SELECT ee.raw_id FROM episode_events ee
-                   CROSS JOIN raw_events r ON r.id = ee.raw_id
-                   WHERE ee.episode_id=? AND r.deleted=0
-                   ORDER BY r.t_start ASC, r.id""",
-                (row["id"],),
-            ).fetchall()
-        ]
+        # Exact expansion and curation see the original membership. Discovery
+        # removes noise only after the whole episode has passed access checks.
+        scope = ""
+        if (agent and discover_titles is not None and row["status"] != "curated"
+                and not row["summary"] and not row["overview"]):
+            scope = " AND " + browser_discovery.raw_filter(include_titles=discover_titles)
+        refresh_title = scope and row["primary_source"] == "browser"
+        heading = ",r.title,r.source" if refresh_title else ""
+        members = conn.execute(
+            f"""SELECT ee.raw_id{heading} FROM episode_events ee
+                CROSS JOIN raw_events r ON r.id=ee.raw_id
+                WHERE ee.episode_id=? AND r.deleted=0{scope}
+                ORDER BY r.t_start ASC, r.id""",
+            (row["id"],),
+        ).fetchall()
+        ev_ids = [r[0] for r in members]
+        title = agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"]
+        if refresh_title:
+            # The auto-heading may have come from an excluded first visit.
+            title = next((agent_episode_title(r["title"][:120], r["source"]) for r in members
+                          if not is_placeholder(r["title"])), "浏览器活动")
         markdown_path = row["markdown_path"]
         if agent and markdown_path and not self.markdown.matches_generated(
             Path(markdown_path), "episode", id=row["id"],
@@ -4702,7 +4745,7 @@ class HubStore:
             markdown_path = None
         return {
             "id": row["id"],
-            "title": agent_episode_title(row["title"], row["primary_source"]) if agent else row["title"],
+            "title": title,
             "summary": row["summary"],
             "overview": row["overview"],
             "project": row["project"],
@@ -4760,7 +4803,7 @@ class HubStore:
                 rows = conn.execute(
                     f"SELECT * {ordered} LIMIT ? OFFSET ?", [*params, limit, max(0, offset)],
                 ).fetchall()
-            return [self._episode_dict(conn, r, agent=agent) for r in rows]
+            return [self._episode_dict(conn, r, agent=agent, discover_titles=False) for r in rows]
 
     def get_episode(self, episode_id: str, *, agent: bool = False) -> dict[str, Any]:
         with self._tx(False) as conn:
@@ -10781,11 +10824,11 @@ class HubStore:
                         if expr and len(e_rows) < limit:
                             e_rows.extend(visible_page(
                                 conn, f"SELECT e.id {e_sql}", [expr, *e_params],
-                                limit - len(e_rows), seen=checked,
+                                limit - len(e_rows), seen=checked, include_titles=True,
                             ))
                 else:
                     e_rows = _fetch_two_stage(conn, f"SELECT e.* {e_sql} LIMIT ?", e_params, limit)
-                episodes_out = [self._episode_dict(conn, r, agent=agent) for r in e_rows]
+                episodes_out = [self._episode_dict(conn, r, agent=agent, discover_titles=True) for r in e_rows]
 
             # 3. Memories (two-stage AND -> BM25 OR backfill; TTL + decay-filtered when agent=True)
             m_cols_search = self._memory_columns(conn)
@@ -10932,7 +10975,8 @@ class HubStore:
                             ph = ",".join("?" for _ in missing_eps)
                             for r in conn.execute(
                                 f"SELECT * FROM episodes WHERE id IN ({ph})"
-                                + (" AND " + episode_scope_sql() if agent else ""), missing_eps
+                                + (" AND " + episode_scope_sql() + " AND " +
+                                   browser_discovery.episode_filter(include_titles=True) if agent else ""), missing_eps
                             ).fetchall():
                                 if agent and r["privacy_tier"] == "local_only":
                                     continue
@@ -10944,7 +10988,7 @@ class HubStore:
                                     continue
                                 if until_ms is not None and r["t_start"] > until_ms:
                                     continue
-                                ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent)
+                                ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent, discover_titles=True)
                         fused_ep_ids = rrf_fuse_lists(
                             [([e["id"] for e in episodes_out], 0.85), ([eid for eid in sem_ep_ids if eid in ep_map], 1.55)],
                             k=18.0,
@@ -10994,6 +11038,7 @@ class HubStore:
                 tw_params: list[Any] = [temp_window.start_ms, temp_window.end_ms]
                 if agent:
                     tw_where.append(episode_scope_sql())
+                    tw_where.append(browser_discovery.episode_filter(include_titles=False))
                 if project:
                     tw_where.append("project = ?")
                     tw_params.append(project)
@@ -11012,7 +11057,7 @@ class HubStore:
                     for r in tw_rows:
                         eid = str(r["id"])
                         if eid not in ep_map:
-                            ep_map[eid] = self._episode_dict(conn, r, agent=agent)
+                            ep_map[eid] = self._episode_dict(conn, r, agent=agent, discover_titles=False)
                         prox = temporal_proximity_score(int(r["t_start"]), int(r["t_end"]), temp_window)
                         sem_sc = max(0.0, ep_sem_score_map.get(eid, 0.0))
                         lex_bonus = 0.18 / (1.0 + bm25_ep_rank[eid]) if eid in bm25_ep_rank else 0.0
@@ -11030,6 +11075,11 @@ class HubStore:
                     episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
 
         # 4. Raw events (always searchable for verbatim evidence; uses hybrid raw_fts + raw_chunks_fts + low-signal demotion)
+        extra_scope = ""
+        if agent:
+            extra_scope = " AND " + raw_scope_sql() + " AND " + browser_discovery.raw_filter(
+                "raw_events", include_titles=bool(query.strip()),
+            )
         with self._tx(False) as conn:
             raw_hits, and_raw_ids, best_chunk_by_raw = self._query_raw_fts_with_chunks(
                 conn,
@@ -11051,7 +11101,7 @@ class HubStore:
                     ph = ",".join("?" for _ in missing_raw)
                     for r in conn.execute(
                         f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0"
-                        + (" AND " + raw_scope_sql() if agent else ""),
+                        + extra_scope,
                         missing_raw,
                     ).fetchall():
                         if agent and r["privacy_tier"] == "local_only":
@@ -11098,7 +11148,7 @@ class HubStore:
                         ph = ",".join("?" for _ in missing_g)
                         for r in conn.execute(
                             f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0"
-                            + (" AND " + raw_scope_sql() if agent else ""),
+                            + extra_scope,
                             missing_g,
                         ).fetchall():
                             if agent and r["privacy_tier"] == "local_only":
@@ -11393,6 +11443,12 @@ class HubStore:
         low_signal_raw_ids: set[str] = set()
         full_text_by_id: dict[str, str] = {}
         pack_candidates: list[dict[str, Any]] = []
+        title_only_ids = {
+            r["id"] for r in raw_hits if agent and r.get("source") == "browser"
+            and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
+        }
+        if title_only_ids:
+            raw_hits.sort(key=lambda r: r["id"] in title_only_ids)
         for r in raw_hits:
             rid = str(r.get("id") or "")
             if is_low_signal_browser_record(r):
@@ -11434,6 +11490,13 @@ class HubStore:
                 "offset": snippet_offset,
                 "locator": r.get("locator"),
             }
+            if agent and r.get("source") == "browser" and r.get("kind") in ("page_visit", "page_read"):
+                if rid in title_only_ids:
+                    compact_r["content_quality"] = "title_only"
+                    compact_r["snippet"] = ""
+                    compact_r["offset"] = 0
+                elif is_placeholder(compact_r["title"]):
+                    compact_r["title"] = ""
             tv = r.get("transcript_verification")
             if tv is None and (r.get("source") == "voice" or r.get("kind") == "transcript_segment"):
                 tv = classify_transcript_verification(

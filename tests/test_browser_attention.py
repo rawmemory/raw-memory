@@ -307,3 +307,18 @@ def test_browser_object_links_plain_page_visits_with_article_estimate(tmp_path):
         assert link["direction"] == direction
         assert link["target_object_id"] == rows[_URL]["id"]
         assert link["source_object_id"] == rows[_FEED]["id"]
+
+
+def test_copy_after_brief_visit_preserves_excerpt_without_placeholder(tmp_path):
+    store = HubStore(tmp_path)
+    clip = sample("page_read", dwell=300, capture_trigger="implicit_copy", content_source="selection",
+                  action_source="trusted_event", parent_source_id="mv3:reading")
+    clip.update(kind="excerpt", t_end=_START)
+    clip["provenance"]["source_id"] = "mv3:reading#ex-3-abc"
+    clip["content"].update(title="请稍候... · 划词摘录", text="> Quick reference")
+    store.ingest_event(clip)
+    client = TestClient(create_workbench_app(tmp_path))
+    item, = client.get("/api/channels/browser/objects").json()["items"]
+    assert item["last_action"]["action"] == "copy_event"
+    assert item["quality"] == {"level": "action", "reason": "excerpt"}
+    assert "Quick reference" in item["text"] and "请稍候" not in item["title"]

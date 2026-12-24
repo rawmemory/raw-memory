@@ -234,6 +234,8 @@ const STATE = {
   appUpdateChecking: false,
   updateModalOpen: false,
   browserRecent: [],
+  browserObjects: null,
+  browserRawMode: false,
   selectedBrowserId: null,
   previewSessionId: null,
   previewMessages: [],
@@ -2462,7 +2464,8 @@ window.addEventListener("hashchange", () => {
 });
 
 function switchTab(name, channelSource) {
-  if (STATE.browserObjects && name !== "feedback" && (name !== "channels" || (channelSource && channelSource !== "browser"))) {
+  if ((STATE.browserObjects || STATE.browserRawMode) && name !== "feedback"
+      && (name !== "channels" || (channelSource && channelSource !== "browser"))) {
     closeBrowserObjects();
   }
   if (name === "feedback") {
@@ -2517,6 +2520,7 @@ function switchTab(name, channelSource) {
   if (STATE.tab === "agents") loadAgents();
   if (STATE.tab === "plugins") loadPlugins();
   if (STATE.tab === "channels") {
+    prepareBrowserChannel();
     renderChannels();
     const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
     const isImPlugin = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
@@ -2702,6 +2706,7 @@ async function reloadAll(announce) {
         safeRender(renderDebugRawInspector, "tab-debug-raw");
       }
       if (STATE.tab === "channels") {
+        prepareBrowserChannel();
         safeRender(renderChannels, "tab-channels");
         const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel)
           || (ch.builtin_modules || []).find(m => m.source === STATE.selectedChannel);
@@ -2710,7 +2715,12 @@ async function reloadAll(announce) {
           const isRes = selCh.category === "reserved" || selCh.category === "planned";
           if (isIm) autoSelectFirstPluginSession(selCh.source);
           else if (selCh.source === "ai_chat" && typeof loadAIChatSessions === "function") loadAIChatSessions();
-          else if (!isRes) loadSourceRawStream(selCh.source);
+          else if (selCh.source === "browser" && STATE.browserObjects) {
+            // A delayed startup status response must not restart an active
+            // query, discard the current page or close an expanded history.
+            const pane = STATE.browserObjects;
+            if (announce || (!pane.data && !pane.request && !pane.error)) loadBrowserObjects();
+          } else if (!isRes) loadSourceRawStream(selCh.source);
         }
       }
     });

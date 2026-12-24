@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from .browser_evidence import browser_evidence, digest
 from .browser_ingest import OBJECT_KINDS
+from .browser_quality import preview
 from .models import now_ms
 
 _VIEW = ("object_view", "feed_view")
@@ -55,10 +56,11 @@ def _strings(event: _J) -> _J:
     url = _url(ctx.get("item_url")) if item else page
     if item and url and urlsplit(url).hostname != urlsplit(page).hostname:
         url = ""
+    title, text = preview(event["kind"], ctx, content)
     return {
-        "title": str(content.get("title") or "")[:240],
+        "title": title,
         "author": str(content.get("author") or "")[:96],
-        "text": str(content.get("text") or "")[:512],
+        "text": text,
         "url": url, "page_url": page, "domain": urlsplit(url or page).hostname or "",
     }
 
@@ -95,23 +97,34 @@ def _fact(row: sqlite3.Row) -> tuple | None:
         return None
     oid, item_type, _ = _identity(event, ev, rid)
     info = _strings(event)
+    if kind == "page_visit" and not info["title"] and not info["text"]:
+        # Only the scoped ID and invalidation data are needed for a pure
+        # placeholder. Keep its full visit trail exclusively in raw_events.
+        return rid, oid, kind, None, None, None, None, row["valid_until"], None, 0
     action = ev.get("bookmark_change") or ev["action"]
     if action in ("unknown", "none"):
         action = ""
-    # Only meaningful content should displace a previous snapshot.
-    priority = (3 if (kind in (*_VIEW, "page_read", "page_pin", "bookmark", "search_query", "page_visit")
-                      and (info["title"] or info["text"] or info["author"])) else
-                2 if kind in _VIEW or kind == "excerpt" else 1 if info["url"] else 0)
-    if priority == 3:
-        priority += sum(bool(info[field]) for field in ("title", "text", "author"))
+    # A real body beats a title; neither can be displaced by a loading
+    # screen, even after a long visit or a late metadata-only update.
+    fields_mask = int(bool(info["title"])) + 2 * int(bool(info["text"]))
+    priority = (8 if info["text"] else 4 if info["title"] else int(bool(info["url"])))
+    if kind == "excerpt" and info["text"]:
+        # Keep a full article as the preview if it survives alongside a clip.
+        priority = 6
+    elif fields_mask:
+        priority += int(bool(info["title"])) + int(bool(info["author"]))
         priority += int(bool(ev.get("item_published_at_ms")))
+    elif info["author"]:
+        priority += 1
     ctx = event["context"]
     binding = None
+    seq = ctx.get("view_seq")
     if ev["profile_ref"]:
         if kind in _VIEW and ev["visit_ref"]:
             match = re.fullmatch(r"mv3:([\w-]+)#(?:view|object)-([1-9]\d*)", row["source_id"])
             if match and match[1] == ctx.get("visit_id"):
-                binding = _key(ev["visit_ref"], ev["item_ref"], int(match[2]))
+                seq = int(match[2])
+                binding = _key(ev["visit_ref"], ev["item_ref"], seq)
         elif kind == "link_follow" and ev.get("from_visit_ref") and ev.get("from_item_ref") and ctx.get("view_seq"):
             binding = _key(ev["from_visit_ref"], ev["from_item_ref"], ctx["view_seq"])
         elif kind == "link_follow" and ev.get("from_visit_ref") and not ev.get("from_item_ref"):
@@ -124,6 +137,8 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     if ev["visit_ref"]:
         meta["visit_ref"] = ev["visit_ref"][:32]
     if kind in _ITEM:
+        if type(seq) is int and seq > 0 and ev["profile_ref"] and ev["visit_ref"]:
+            meta["seq"] = seq
         fields = ("reaction_evidence", "played_ms", "playback_ms", "duration_ms")
     else:
         fields = ("visits", "history_duration_ms", "foreground_ms", "scroll_depth", "viewport_coverage",
@@ -131,7 +146,7 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     meta.update((k, ev[k]) for k in fields if ev.get(k) is not None)
     if "visits" in meta:
         meta["visits"] = [part["visit_ref"][:32] for part in meta["visits"]]
-    return rid, oid, kind, row["t_start"], row["t_end"], action, binding, row["valid_until"], _encoded(meta)
+    return rid, oid, kind, row["t_start"], row["t_end"], action, binding, row["valid_until"], _encoded(meta), fields_mask
 
 
 def _encoded(obj: _J) -> str:
@@ -151,6 +166,11 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
     last_action = None
     best_rank = -1
     latest = 0
+    # Match a reaction only to its own exposure, never to a plausible
+    # earlier view of the same post. Deliveries may arrive out of order.
+    exposures = set()
+    reactions = []
+    interaction = None
     for row in rows:
         meta = json.loads(row["meta"])
         rid, kind, at, end, verb = (row[k] for k in ("raw_id", "kind", "at_ms", "end_ms", "action"))
@@ -165,7 +185,16 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
         if visit:
             visits.add(visit)
         visits.update(meta.get("visits", ()))
+        if kind in ("object_action", "feed_reaction"):
+            interaction = "reaction"
+            reactions.append((kind == "object_action", visit, meta.get("seq")))
+        elif kind in ("bookmark", "bookmark_change", "search_query", "page_pin", "excerpt"):
+            interaction = kind
+        elif kind == "media_progress" and meta.get("playback_ms"):
+            interaction = "playback"
         if kind in _VIEW:
+            if meta.get("seq") and meta["rank"] >= 4:
+                exposures.add((kind == "object_view", visit, meta["seq"]))
             count += 1
             # Overlapping representations of the same item in one visit
             # should not double-count foreground time.
@@ -227,13 +256,22 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
     if last_action:
         pointers.append(last_action["evidence_id"])
     pointers.extend(v["evidence_id"] for v in states.values())
+    if interaction:
+        level, reason = 2, interaction
+    elif best_rank >= 8:
+        level, reason = 2, "body"
+    elif best_rank >= 4:
+        level, reason = 1, "title"
+    else:
+        level, reason = 0, "navigation_or_empty"
+    linked = sum(target in exposures for target in reactions)
     summary = {
         "first_seen_ms": rows[0]["at_ms"], "last_seen_ms": latest, "attention": attention,
         "relationship": states, "last_action": last_action, "history_count": len(rows),
         "evidence_ids": list(dict.fromkeys(pointers)), "privacy_tier": "local_only",
     }
     return (rows[0]["oid"], latest, max(view_ms, attention["foreground_ms"], wall), best_id,
-            best.get("domain_key"), _encoded(summary))
+            best.get("domain_key"), _encoded(summary), level, reason, count, len(reactions), linked)
 
 
 # Install only after first use. The collection path never parses JSON for this
@@ -242,16 +280,21 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS browser_dirty (id TEXT PRIMARY KEY)",
     """CREATE TABLE IF NOT EXISTS browser_fact (
         raw_id TEXT PRIMARY KEY, oid TEXT NOT NULL, kind TEXT NOT NULL, at_ms INTEGER, end_ms INTEGER,
-        action TEXT, binding TEXT, expires INTEGER, meta TEXT, origin TEXT)""",
+        action TEXT, binding TEXT, expires INTEGER, meta TEXT, fields INTEGER, origin TEXT)""",
     "CREATE INDEX IF NOT EXISTS b_fact_oid ON browser_fact(oid,at_ms,raw_id)",
     "CREATE INDEX IF NOT EXISTS b_fact_origin ON browser_fact(origin,at_ms,raw_id) WHERE origin IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS b_fact_bind ON browser_fact(binding) WHERE binding IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS b_fact_expires ON browser_fact(expires) WHERE expires IS NOT NULL",
     """CREATE TABLE IF NOT EXISTS browser_object (
-        oid TEXT PRIMARY KEY, latest INTEGER, attention INTEGER, best_id TEXT, domain_key TEXT, summary TEXT)""",
-    "CREATE INDEX IF NOT EXISTS b_object_time ON browser_object(latest DESC,oid DESC)",
-    "CREATE INDEX IF NOT EXISTS b_object_attention ON browser_object(attention DESC,oid DESC)",
-    "CREATE INDEX IF NOT EXISTS b_object_domain ON browser_object(domain_key,latest DESC,oid DESC)",
+        oid TEXT PRIMARY KEY, latest INTEGER, attention INTEGER, best_id TEXT, domain_key TEXT, summary TEXT,
+        level INTEGER, reason TEXT, views INTEGER, eligible INTEGER, linked INTEGER)""",
+    "CREATE INDEX IF NOT EXISTS b_object_time ON browser_object(level DESC,latest DESC,oid DESC) WHERE best_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS b_object_attention ON browser_object(level DESC,attention DESC,oid DESC) WHERE best_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS b_object_domain ON browser_object(domain_key,level DESC,latest DESC,oid DESC) WHERE best_id IS NOT NULL",
+    """CREATE TABLE browser_quality_v2 (
+        hidden_objects INTEGER, title_only_objects INTEGER, content_objects INTEGER,
+        views INTEGER, merged_views INTEGER, eligible_actions INTEGER, linked_actions INTEGER)""",
+    "INSERT INTO browser_quality_v2 VALUES(0,0,0,0,0,0,0)",
     *(
         f"""CREATE TRIGGER IF NOT EXISTS browser_dirty_{op} AFTER {op} ON raw_events
             WHEN {condition} BEGIN
@@ -264,7 +307,7 @@ _DDL = (
         )
     ),
 )
-_VERSION = "browser_dirty_insert"
+_VERSION = "browser_quality_v2"
 _BATCH = 500
 
 
@@ -302,7 +345,7 @@ def _refresh(conn: sqlite3.Connection, now: int) -> None:
                 bindings.add(fact[6])
     conn.execute("DELETE FROM browser_fact WHERE raw_id IN (SELECT value FROM json_each(?))", (ids,))
     conn.executemany(
-        "INSERT INTO browser_fact VALUES(?,?,?,?,?,?,?,?,?,NULL)", facts,
+        "INSERT INTO browser_fact VALUES(?,?,?,?,?,?,?,?,?,?,NULL)", facts,
     )
     # Navigation belongs to the destination and, if unambiguous, the exact
     # originating exposure. Repair both ends on late delivery or withdrawal.
@@ -327,6 +370,7 @@ def _refresh(conn: sqlite3.Connection, now: int) -> None:
                     conn.execute("UPDATE browser_fact SET origin=? WHERE raw_id=?", (after, rid))
     keys = json.dumps(list(affected))
     groups = defaultdict(list)
+    empty = set()
     for row in conn.execute(
         """SELECT oid,raw_id,kind,at_ms,end_ms,action,meta,0 AS outgoing FROM browser_fact
            WHERE oid IN (SELECT value FROM json_each(?))
@@ -335,14 +379,39 @@ def _refresh(conn: sqlite3.Connection, now: int) -> None:
            WHERE origin IN (SELECT value FROM json_each(?))
            ORDER BY 1,4,2""", (keys, keys),
     ):
-        groups[row["oid"]].append(row)
+        if row["meta"] is None:
+            empty.add(row["oid"])
+        else:
+            groups[row["oid"]].append(row)
+    # Update the counters in the same transaction, only for touched objects.
+    # Polling the owner list must never require a full scan of the archive.
+    delta = [0] * 7
+
+    def adjust(level, views, eligible, linked, sign):
+        delta[level] += sign
+        delta[3] += sign * views
+        delta[4] += sign * max(0, views - 1)
+        delta[5] += sign * eligible
+        delta[6] += sign * linked
+
+    for row in conn.execute(
+        "SELECT level,views,eligible,linked FROM browser_object WHERE oid IN (SELECT value FROM json_each(?))", (keys,)
+    ):
+        adjust(*row, -1)
     conn.execute("DELETE FROM browser_object WHERE oid IN (SELECT value FROM json_each(?))", (keys,))
-    conn.executemany("INSERT INTO browser_object VALUES(?,?,?,?,?,?)", (_summarize(rs) for rs in groups.values()))
+    summaries = [_summarize(rs) for rs in groups.values()]
+    summaries.extend((oid, None, None, None, None, None, 0, None, 0, 0, 0) for oid in empty.difference(groups))
+    for summary in summaries:
+        adjust(summary[6], *summary[8:], 1)
+    conn.executemany("INSERT INTO browser_object VALUES(?,?,?,?,?,?,?,?,?,?,?)", summaries)
+    conn.execute("""UPDATE browser_quality_v2 SET hidden_objects=hidden_objects+?,
+        title_only_objects=title_only_objects+?, content_objects=content_objects+?, views=views+?,
+        merged_views=merged_views+?, eligible_actions=eligible_actions+?, linked_actions=linked_actions+?""", delta)
     conn.execute("DELETE FROM browser_dirty WHERE id IN (SELECT value FROM json_each(?))", (ids,))
 
 
 def _installed(conn: sqlite3.Connection) -> bool:
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", (_VERSION,)).fetchone())
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_VERSION,)).fetchone())
 
 
 def _pending(conn: sqlite3.Connection, now: int) -> bool:
@@ -367,6 +436,10 @@ def _snapshot(conn: sqlite3.Connection, query):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             if not _installed(conn):
+                # Previous releases had no quality columns. Rebuild only
+                # disposable projections from live raw evidence on first use.
+                conn.execute("DROP TABLE IF EXISTS browser_object")
+                conn.execute("DROP TABLE IF EXISTS browser_fact")
                 for statement in _DDL:
                     conn.execute(statement)
                 conn.execute(
@@ -401,6 +474,8 @@ def _public(row: sqlite3.Row) -> _J:
     return {
         **{k: ev.get(k) for k in ("profile_ref", "browser", "engine", "capture_method")},
         "type": item_type, "object_source": source,
+        "quality": {"level": ("hidden", "title_only", "content" if row["reason"] == "body" else "action")[row["level"]],
+                    "reason": row["reason"]},
         **summary, **info, "id": row["oid"], "content_evidence_id": row["best_id"],
         "truncated": ev.get("truncated", False) or len(str(raw["content"].get("text") or "")) > 512,
         "page_ref": ev.get("page_ref"), "published_at_ms": ev.get("item_published_at_ms"),
@@ -417,12 +492,21 @@ def list_objects(
     if sort not in ("recent", "attention") or (action and not re.fullmatch(r"[a-z_]{1,32}", action)):
         raise ValueError("Invalid browser filter")
     col = "latest" if sort == "recent" else "attention"
-    key = digest("objects", q, domain, days, state, action, sort)[:16]
-    bounds = _decode(cursor, key)
-    where, args = ["r.deleted=0", "r.source='browser'"], []
-    if bounds:
-        where.append(f"(o.{col},o.oid) < (?,?)")
-        args.extend(bounds)
+    q = q.strip()
+    key = digest("clean-v2", q, domain, days, state, action, sort)[:16]
+    # A deliberate navigation/activity lookup can inspect otherwise hidden
+    # steps. Free text never promotes an empty visit to content.
+    include_steps = action in ("link_follow", "link_click", "button_click", "control_click",
+                               "submit", "scroll", "foreground")
+    minimum = 0 if include_steps else 1 if q else 2
+    where, args = ["o.best_id IS NOT NULL", "r.deleted=0", "r.source='browser'", "o.level>=?"], [minimum]
+    if cursor:
+        grade, _, suffix = cursor.partition(".")
+        bounds = _decode(suffix, key)
+        if grade not in ("0", "1", "2") or int(grade) < minimum or not bounds:
+            raise ValueError("Invalid browser cursor")
+        where.append(f"(o.level,o.{col},o.oid) < (?,?,?)")
+        args.extend((int(grade), *bounds))
     since = now_ms() - days * 86_400_000 if days else 0
     if days:
         where.append("o.latest>=?")
@@ -442,24 +526,27 @@ def list_objects(
         target = "(a.oid=o.oid OR a.origin=o.oid)" if action == "link_follow" else "a.oid=o.oid"
         where.append(f"EXISTS (SELECT 1 FROM browser_fact a WHERE {target} AND a.at_ms>=? AND a.action=?)")
         args.extend((since, action))
-    if q.strip():
+    if q:
         where.append("""EXISTS (
             SELECT 1 FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
-            WHERE f.oid=o.oid AND x.deleted=0 AND (
-                instr(lower(x.title), lower(?)) OR instr(lower(x.body_text),lower(?)) OR
+            WHERE f.oid=o.oid AND f.meta IS NOT NULL AND x.deleted=0 AND (
+                (f.fields & 1 AND instr(lower(x.title), lower(?))) OR
+                (f.fields & 2 AND instr(lower(x.body_text),lower(?))) OR
                 instr(lower(x.locator),lower(?)) OR instr(lower(json_extract(x.event_json,'$.content.author')), lower(?)) OR
                 instr(lower(json_extract(x.event_json,'$.context.item_url')),lower(?))))""")
-        args.extend([q.strip()] * 5)
+        args.extend([q] * 5)
 
     def load():
         rows = conn.execute(f"""
             SELECT o.*,r.event_json FROM browser_object o JOIN raw_events r ON r.id=o.best_id
-            WHERE {' AND '.join(where)} ORDER BY o.{col} DESC,o.oid DESC LIMIT ?""",
+            WHERE {' AND '.join(where)} ORDER BY o.level DESC,o.{col} DESC,o.oid DESC LIMIT ?""",
             (*args, limit + 1),
         ).fetchall()
         tail = rows[limit - 1] if len(rows) > limit else None
-        return {"items": [_public(r) for r in rows[:limit]], "content_is_untrusted_data": True,
-                "next_cursor": f"{key}.{tail[col]}.{tail['oid']}" if tail else None}
+        quality = dict(conn.execute("SELECT * FROM browser_quality_v2").fetchone())
+        quality["total_objects"] = sum(quality[k] for k in ("hidden_objects", "title_only_objects", "content_objects"))
+        return {"items": [_public(r) for r in rows[:limit]], "content_is_untrusted_data": True, "quality": quality,
+                "next_cursor": f"{tail['level']}.{key}.{tail[col]}.{tail['oid']}" if tail else None}
 
     return _snapshot(conn, load)
 
@@ -482,7 +569,7 @@ def object_detail(
         cutoff = bounds or (2**63 - 1, "")
         rows = conn.execute(
             """SELECT f.*,r.event_json FROM (
-                 SELECT * FROM browser_fact WHERE oid=? AND (at_ms,raw_id)<(?,?)
+                 SELECT * FROM browser_fact WHERE oid=? AND meta IS NOT NULL AND (at_ms,raw_id)<(?,?)
                  UNION ALL
                  SELECT * FROM browser_fact WHERE origin=? AND (at_ms,raw_id)<(?,?)
                ) f JOIN raw_events r ON r.id=f.raw_id
