@@ -1,5 +1,6 @@
 // Only inert, build-time profiles are supported. No remote code, custom JS,
 // cookies, network requests, or arbitrary attribute extraction.
+export type FeedAction = 'like' | 'save' | 'repost' | 'upvote';
 export interface FeedRecipe {
   schema: 1;
   name: string;
@@ -11,7 +12,11 @@ export interface FeedRecipe {
   text: string;
   author: string;
   permalink: string;
-  controls: Partial<Record<'like' | 'save' | 'repost', [string, string]>>;
+  controls: Partial<Record<FeedAction, [string, string]>>;
+  link?: string;
+  detailCard?: string;
+  icons?: Partial<Record<FeedAction, [string, string, string]>>;
+  semantic?: FeedAction[];
 }
 
 declare const __BROWSER_FEED_PROFILES__: FeedRecipe[];
@@ -21,6 +26,9 @@ export function matchesPath(path: string, pattern: string) {
   const pieces = path.replace(/\/$/, '').split('/');
   const tokens = pattern.replace(/\/$/, '').split('/');
   return pieces.length === tokens.length && tokens.every((t, i) => {
+    if (t === ':hex24') return /^[a-f0-9]{24}$/i.test(pieces[i]);
+    if (t === ':key') return /^[a-z0-9]{3,32}$/i.test(pieces[i]);
+    if (t === ':slug') return /^[a-z0-9_-]{1,160}$/i.test(pieces[i]);
     if (t === ':id') return /^\d{1,32}$/.test(pieces[i]);
     if (t === ':user') return /^[a-z0-9_]{1,40}$/i.test(pieces[i]);
     return t === pieces[i];
@@ -38,6 +46,6 @@ export function feedAllowed(raw: string, profile: FeedRecipe) {
   if (u.protocol !== 'https:' || u.port || u.username || u.password ||
       !profile.hosts.includes(u.hostname.toLowerCase()) || /^#!?\//.test(u.hash)) return false;
   const first = u.pathname.split('/')[1].toLowerCase();
-  return profile.routes.some(r => matchesPath(u.pathname, r)
-    && !(r.startsWith('/:user') && profile.exclude.includes(first)));
+  return profile.routes.some(r => (!r.startsWith('/:') || !profile.exclude.includes(first))
+    && matchesPath(u.pathname, r));
 }

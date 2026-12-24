@@ -187,8 +187,7 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
                 if (ms := _number(ctx.get(key))) is not None:
                     details[key] = ms
         else:
-            outcomes = REACTION_EVIDENCE if kind == "object_action" else ("ui_transition",)
-            details["reaction_evidence"] = _choice(ctx.get("reaction_evidence"), outcomes)
+            details["reaction_evidence"] = _choice(ctx.get("reaction_evidence"), REACTION_EVIDENCE)
     if extension and kind == "link_follow":
         details["target_match"] = _choice(ctx.get("target_match"), {"href", "expanded"})
         details["navigation_source"] = _choice(ctx.get("navigation_source"), {"same_tab", "opener_tab"})
@@ -295,10 +294,10 @@ def owner_visit_details(
         if ev.get("profile_ref") and seq and item and visit and isinstance(key, str):
             # A navigation may start at either kind of card. Only accept a unique match.
             link = rec["kind"] == "link_follow"
+            expected = None if link else identity(ctx)
             if link or rec["kind"] == "feed_reaction":
-                views.setdefault(f"mv3:{key}#view-{seq}", []).append((sid, item, visit, None))
+                views.setdefault(f"mv3:{key}#view-{seq}", []).append((sid, item, visit, expected))
             if link or rec["kind"] in OBJECT_KINDS:
-                expected = None if link else identity(ctx)
                 views.setdefault(f"mv3:{key}#object-{seq}", []).append((sid, item, visit, expected))
 
     for rec in records:

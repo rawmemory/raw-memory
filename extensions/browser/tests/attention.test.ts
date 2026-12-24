@@ -235,13 +235,130 @@ describe('scoped feed observation', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+
+  it('preserves an early click without crediting a different recycled card', async () => {
+    toggle(card);
+    await vi.advanceTimersByTimeAsync(72);
+    done.intent(card.querySelector('[data-testid]')!, true);
+    expect(data[0].context.item_visible_ms).toBe(72);
+    card.innerHTML = cardBody(8);
+    card.querySelector('[data-testid]')!.setAttribute('data-testid', 'off');
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(data.map(e => e.kind)).toEqual(['feed_view', 'feed_reaction']);
+    expect(data[1].context.reaction_evidence).toBe('unconfirmed');
+    expect(data[1].context.item_url).toBe(data[0].context.item_url);
+    expect(data[0].content.text).toContain('Post 7');
+  });
+
+  it('publishes before the user leaves, extending the same interval on departure', async () => {
+    toggle(card);
+    await vi.advanceTimersByTimeAsync(1500);
+    done.checkpoint(Date.now());
+    expect(data.map(e => e.context.item_visible_ms)).toEqual([1500]);
+    await vi.advanceTimersByTimeAsync(1500);
+    done.checkpoint(Date.now());
+    expect(data).toHaveLength(1);
+    done.close();
+    expect(data[1].provenance.source_id).toEqual(data[0].provenance.source_id);
+    expect(data[1].context.item_visible_ms).toBe(3000);
+  });
+
+  it('drops pending actions and timers when permission is withdrawn', async () => {
+    toggle(card);
+    done.intent(card.querySelector('[data-testid]')!, true);
+    done.close(Date.now(), true);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(data.map(e => e.kind)).toEqual(['feed_view']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('accepts a unique owned bookmark link and rejects ambiguous, nested or hidden candidates', () => {
+    const a = card.querySelector('a[href]')!;
+    a.remove();
+    card.insertAdjacentHTML('afterbegin', '<a rel=bookmark href="/sample/posts/7">Open</a>');
+    expect(readItem(card, profile)?.url).toBe(location.origin + '/sample/posts/7');
+    card.insertAdjacentHTML('afterbegin', '<a rel=bookmark href="/sample/posts/8">Open</a>');
+    expect(readItem(card, profile)).toBeNull();
+    card.querySelector('a')!.remove();
+    card.setAttribute('data-sensitive', '');
+    expect(readItem(card, profile)).toBeNull();
+    expect(done.intent(card.querySelector('[data-testid]')!, true)).toBeUndefined();
+  });
+
+  it('rejects unexpected controls, duplicate controls and nested comments', async () => {
+    const button = card.querySelector('[data-testid]')!;
+    button.insertAdjacentHTML('afterend', '<button data-testid=off>Other action</button>');
+    done.intent(button, true);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(data).toHaveLength(0);
+    button.nextElementSibling!.remove();
+    button.setAttribute('role', 'comment');
+    expect(done.intent(button, true)).toBeUndefined();
+    expect(data).toHaveLength(0);
+  });
+
+  it('caps live roots and rotates in a deep card on overflow', async () => {
+    done.close();
+    const watched = new Set<Element>();
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(cb: IntersectionObserverCallback) { io = cb; }
+      observe(el: Element) { watched.add(el); }
+      unobserve(el: Element) { watched.delete(el); }
+      disconnect() { watched.clear(); }
+    });
+    const main = document.querySelector('main')!;
+    main.innerHTML = '<article></article>'.repeat(1500);
+    const last = main.lastElementChild!;
+    last.innerHTML = cardBody(54);
+    const hit = vi.fn(() => last);
+    const original = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: hit });
+    try {
+      done = new FeedObserver(profile, {
+        url, visit, seq: () => ++seq, dwell: () => 1500, active: () => active, emit: e => data.push(e),
+      });
+      expect(watched.size).toBe(384);
+      expect(watched.has(last)).toBe(false);
+      await vi.advanceTimersByTimeAsync(230);
+      expect(watched.has(last)).toBe(true);
+      expect(watched.size).toBe(384);
+      toggle(last);
+      await vi.advanceTimersByTimeAsync(1000);
+      done.close();
+      expect(data[0].content.text).toBe('海风 Post 54');
+      expect(watched.size).toBe(0);
+      expect(hit.mock.calls.length).toBeLessThanOrEqual(20);
+      document.dispatchEvent(new Event('scroll'));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      if (original) Object.defineProperty(document, 'elementFromPoint', original);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+  });
+
+  it('never attaches a stale action to an unrelated post or to a private overlay', async () => {
+    toggle(card);
+    await vi.advanceTimersByTimeAsync(500);
+    const button = card.querySelector('[data-testid]')!;
+    done.intent(button, true);
+    card.setAttribute('data-private', '');
+    button.setAttribute('data-testid', 'off');
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(data.find(e => e.kind === 'feed_reaction')?.context.reaction_evidence).toBe('unconfirmed');
+    expect(done.intent(button, true)).toBeUndefined();
+  });
+
   it('observes a control at the edge of a card without inventing dwell', async () => {
     const button = card.querySelector('[data-testid]')!;
     done.intent(button, true);
     button.setAttribute('data-testid', 'off');
     await vi.advanceTimersByTimeAsync(850);
     done.close();
-    expect(data.map(e => e.kind)).toEqual(['feed_reaction']);
+    expect(data.map(e => e.kind)).toEqual(['feed_view', 'feed_reaction']);
+    expect(data[0].context.item_visible_ms).toBe(0);
+    expect(data[0].content.text).toBe('海风 Post 7');
+    expect(data[1].context.reaction_evidence).toBe('ui_transition');
+    expect(data[0].provenance.source_id).toBe('mv3:' + visit + '#view-' + data[1].context.view_seq);
   });
 
   it('requires a trusted gesture and inverse state with no rollback', async () => {
@@ -260,21 +377,23 @@ describe('scoped feed observation', () => {
     await vi.advanceTimersByTimeAsync(250);
     set('on');
     await vi.advanceTimersByTimeAsync(850);
-    expect(actions()).toHaveLength(0);
+    expect(actions().map(e => e.context.reaction_evidence)).toEqual(['unconfirmed', 'rolled_back']);
     done.intent(button, true);
     set('off');
     await vi.advanceTimersByTimeAsync(100);
     done.intent(button, true);
     set('on');
     await vi.advanceTimersByTimeAsync(700);
-    expect(actions().map(e => e.context.reaction)).toEqual(['like', 'unlike']);
+    expect(actions().filter(e => e.context.reaction_evidence === 'ui_transition')
+      .map(e => e.context.reaction)).toEqual(['like', 'unlike']);
     done.intent(button, true);
     set('off');
     await vi.advanceTimersByTimeAsync(10);
     active = false;
     done.close();
     await vi.advanceTimersByTimeAsync(800);
-    expect(actions()).toHaveLength(2);
+    expect(actions()).toHaveLength(5);
+    expect(actions()[4].context.reaction_evidence).toBe('unconfirmed');
     expect(vi.getTimerCount()).toBe(0);
   });
 });

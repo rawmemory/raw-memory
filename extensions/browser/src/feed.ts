@@ -1,19 +1,21 @@
 import { isExcludedContentNode, isExcludedInteractionNode } from './extractor';
+import { feedControl, feedOwner, type FeedControl } from './feed_controls';
 import { matchesPath, type FeedRecipe } from './feed_recipe';
 import { canonicalizeUrl, containsInlineSecret, redactInlineSecrets, stableShortHash } from './sanitizer';
 import { captureContext } from './page_evidence';
 import { readingLength } from './reading';
-import type { BrowserRawEvent, Reaction } from './types';
+import type { BrowserRawEvent } from './types';
 
 type Item = { ref: string; url: string; text: string; truncated: boolean; author: string; published?: number };
 type Candidate = { url: string; start: number; timer: number };
 type Exposure = { item: Item; observedAt: number; start: number; seq: number; last: number; engaged: boolean };
-type Pending = { viewSeq?: number; item: Item; el: Element; at: number; action: Reaction; after: string; before: string;
-  observed?: number; timer: number };
+type Pending = { viewSeq: number; item: Item; el: Element; at: number; control: FeedControl;
+  observed?: number; timer: number; watcher: MutationObserver };
 export type Session = { url: string; visit: string; seq: () => number; dwell: () => number;
   active: () => boolean; emit: (event: BrowserRawEvent) => void };
 const DWELL_MS = 750;
-const REVERSE = { like: 'unlike', save: 'unsave', repost: 'unrepost' } as const;
+const MAX_CARDS = 384;
+const MAX_VISIBLE = 24;
 
 export function inView(entry: Pick<IntersectionObserverEntry,
     'boundingClientRect' | 'intersectionRect' | 'rootBounds' | 'isIntersecting'>) {
@@ -33,38 +35,63 @@ function visibleText(root: Element | null, card: string, cap: number) {
   for (let n = nodes.nextNode(), i = 0; n && i < 300; n = nodes.nextNode(), i++) {
     const el = n.parentElement;
     if (!el || el.closest(card) !== owner ||
-        el.closest('button,[role=button],form,[contenteditable],textarea') ||
+        el.closest('button,[role=button],form,[contenteditable],textarea,[data-private],[data-sensitive],blockquote,q,[role=comment],.comment-item') ||
         isExcludedContentNode(n)) continue;
-    text += (n.textContent ?? '').slice(0, cap + 1 - text.length);
+    text += (n as Text).substringData(0, cap + 1 - text.length);
     if (text.length > cap) break;
   }
   return text.replace(/\s+/g, ' ').trim();
 }
 
 function permalink(el: Element, rule: FeedRecipe): URL | null {
-  const a = el.querySelector('a[href] time')?.closest('a');
-  if (!a || a.closest(rule.card) !== el) return null;
-  try {
-    const u = new URL(a.getAttribute('href')!, location.href);
-    if (u.origin !== location.origin || u.username || u.password ||
-        !matchesPath(u.pathname, rule.permalink) ||
-        (rule.permalink.startsWith('/:user') && rule.exclude.includes(u.pathname.split('/')[1].toLowerCase()))) return null;
-    return u;
-  } catch { return null; }
+  // Only a configured card link, an owned timestamp or a unique detail
+  // surface can identify the post. Never take an arbitrary link in its body.
+  const explicit = rule.detailCard && el.matches(rule.detailCard);
+  if (explicit && document.querySelectorAll(rule.detailCard!).length !== 1) return null;
+  const urls = new Set<string>();
+  if (explicit) urls.add(location.href);
+  else {
+    const nodes = el.querySelectorAll(rule.link ?? 'a[href] time,a[rel~=bookmark]');
+    if (nodes.length > 24) return null;
+    for (const n of nodes) {
+      const link = n.closest('a[href]');
+      if (!link || link.closest(rule.card) !== el || link.closest('blockquote,q,form,[data-private],[role=comment]')) continue;
+      urls.add(link.getAttribute('href')!);
+    }
+    if (rule.link && el.hasAttribute('permalink')) urls.add(el.getAttribute('permalink')!);
+  }
+  let found: URL | null = null;
+  for (const raw of urls) {
+    try {
+      if (!raw || raw.length > 4096) return null;
+      const u = new URL(raw, location.href);
+      if (u.origin !== location.origin || u.username || u.password ||
+          !matchesPath(u.pathname, rule.permalink) ||
+          (rule.permalink.startsWith('/:user') && rule.exclude.includes(u.pathname.split('/')[1].toLowerCase()))) return null;
+      if (found && found.pathname.replace(/\/$/, '') !== u.pathname.replace(/\/$/, '')) return null;
+      found = u;
+    } catch { return null; }
+  }
+  return found;
 }
 
 export function readItem(el: Element, rule: FeedRecipe): Item | null {
-  if (!el.closest(rule.root) || el.parentElement?.closest(rule.card) ||
-      el.closest('form,[role=dialog],[contenteditable]') || isExcludedContentNode(el)) return null;
+  if (feedOwner(el, rule) !== el || isExcludedContentNode(el)) return null;
   const u = permalink(el, rule);
   if (!u) return null;
   const url = canonicalizeUrl(u.origin + u.pathname);
-  if (containsInlineSecret(url)) return null;
+  if (url.length > 2048 || containsInlineSecret(url) || url.includes('[REDACTED]')) return null;
   const time = Date.parse(el.querySelector('a[href] time')?.getAttribute('datetime') || '');
-  const body = el.querySelector(rule.text);
-  const raw = visibleText(body?.closest(rule.card) === el ? body : null, rule.card, 4096);
+  let raw = '';
+  for (const sel of rule.text.split(',')) {
+    const body = el.querySelector(sel);
+    if (!body || feedOwner(body, rule) !== el || body.parentElement?.closest(rule.text)) continue;
+    const fragment = visibleText(body, rule.card, 4096 - raw.length);
+    if (fragment) raw += (raw ? ' ' : '') + fragment;
+    if (raw.length > 4096) break;
+  }
   const by = el.querySelector(rule.author);
-  const author = visibleText(by?.closest(rule.card) === el ? by.querySelector('a') ?? by : null, rule.card, 96);
+  const author = visibleText(by && feedOwner(by, rule) === el ? by.querySelector('a') ?? by : null, rule.card, 96);
   return {
     ref: stableShortHash(url), url, text: redactInlineSecrets(raw).slice(0, 4096),
     truncated: raw.length > 4096, author: redactInlineSecrets(author).slice(0, 96),
@@ -87,6 +114,10 @@ export function isFeedSelection(sel: Selection | null, rule: FeedRecipe) {
 /** A visibility interval is scoped to a card's immutable permalink and visit.
  * A virtual list can reuse the same element for a different post. */
 export class FeedObserver {
+  private roots = new Set<Element>();
+  private edge = new WeakMap<Element, Exposure>();
+  private overflowTimer?: number;
+  private overflow = false;
   private visible = new Map<Element, Exposure>();
   private candidates = new Map<Element, Candidate>();
   // Intersection callbacks do not refire when a previously empty skeleton
@@ -102,7 +133,7 @@ export class FeedObserver {
       if (this.stopped || !session.active()) return;
       for (const entry of entries) {
         const el = entry.target;
-        if (el.isConnected && el.matches(this.rule.card) && inView(entry)) {
+        if (this.roots.has(el) && el.isConnected && el.matches(this.rule.card) && inView(entry)) {
           this.eligible.add(el);
           this.start(el);
         } else {
@@ -114,61 +145,107 @@ export class FeedObserver {
     this.mutation = new MutationObserver(records => this.update(records));
     this.mutation.observe(document.body, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ['href', 'data-testid', 'aria-hidden', 'hidden', 'aria-pressed'],
+      attributeFilter: ['href', 'permalink', 'data-testid', 'aria-hidden', 'hidden', 'data-private', 'data-sensitive'],
     });
-    this.observe(document.body, true);
+    this.observe(document.body);
   }
 
-  private observe(root: Element, add: boolean) {
-    const apply = (el: Element) => {
-      if (add) this.io.observe(el);
-      else {
-        this.eligible.delete(el);
-        this.io.unobserve(el);
-        this.finish(el);
+  // Keep a fixed observer budget even when a waterfall never unmounts
+  // old rows. Sparse hit tests run only on overflow, never on an idle clock.
+  private replenish = () => {
+    if (this.overflowTimer !== undefined) return;
+    this.overflowTimer = window.setTimeout(() => {
+      this.overflowTimer = undefined;
+      if (this.stopped || !this.session.active() || !document.elementFromPoint) return;
+      for (const x of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+        for (const y of [0.12, 0.38, 0.62, 0.88]) {
+          const el = document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest(this.rule.card);
+          if (!el || this.roots.has(el)) continue;
+          if (this.roots.size >= MAX_CARDS) {
+            for (const old of this.roots) {
+              if (this.eligible.has(old)) continue;
+              this.forget(old);
+              break;
+            }
+          }
+          this.watch(el);
+        }
       }
-    };
-    if (root.matches(this.rule.card)) apply(root);
-    if (root.childElementCount) for (const el of root.querySelectorAll(this.rule.card)) apply(el);
+    }, 200);
+  };
+
+  private overflowed() {
+    if (!this.overflow) {
+      this.overflow = true;
+      document.addEventListener('scroll', this.replenish, { passive: true, capture: true });
+    }
+    this.replenish();
+  }
+
+  private forget(el: Element) {
+    this.roots.delete(el);
+    this.eligible.delete(el);
+    this.io.unobserve(el);
+    this.finish(el);
+  }
+
+  private watch(el: Element) {
+    if (this.roots.has(el) || this.roots.size >= MAX_CARDS || el.parentElement?.closest(this.rule.card)) return;
+    this.roots.add(el);
+    this.io.observe(el);
+  }
+
+  private observe(root: Element) {
+    if (this.roots.size >= MAX_CARDS) return this.overflowed();
+    if (root.matches(this.rule.card)) this.watch(root);
+    if (!root.firstElementChild || root.matches(this.rule.card)) return;
+    for (const el of root.querySelectorAll(this.rule.card)) {
+      if (this.roots.size >= MAX_CARDS) return this.overflowed();
+      this.watch(el);
+    }
   }
 
   private update(records: MutationRecord[]) {
     if (this.stopped || !this.session.active()) return;
     const changed = new Set<Element>();
-    for (const rec of records) {
-      const node = rec.target;
+    const added = new Set<Element>();
+    let removed = records.length > 128;
+    for (let i = 0; i < Math.min(records.length, 128); i++) {
+      const rec = records[i], node = rec.target;
       if (!(node instanceof Element)) continue;
       if (rec.type === 'childList' && rec.removedNodes.length <= 1 && rec.addedNodes.length <= 1
           && !(rec.addedNodes[0] instanceof Element) && !(rec.removedNodes[0] instanceof Element)
-          && !node.closest(this.rule.text)) continue; // Timestamps, counters, animation labels.
-      if (this.eligible.has(node) && !node.matches(this.rule.card)) {
-        this.eligible.delete(node);
-        this.io.unobserve(node);
-        this.finish(node);
-      }
+          && !node.closest(this.rule.text)) continue; // Counters and animation labels.
+      if (this.roots.has(node) && !node.matches(this.rule.card)) this.forget(node);
       const card = node.closest(this.rule.card);
       if (card) {
-        if (this.eligible.has(card) || this.pending.size) changed.add(card);
-        else if (card === node && rec.type === 'attributes') this.io.observe(card);
-      } else if (rec.type === 'attributes' && (rec.attributeName === 'hidden' ||
-          rec.attributeName === 'aria-hidden')) {
-        for (const el of node.querySelectorAll(this.rule.card)) {
-          if (this.eligible.has(el)) changed.add(el);
-        }
+        if (this.eligible.has(card)) changed.add(card);
+        else if (card === node && rec.type === 'attributes') this.watch(card);
+      } else if (rec.type === 'attributes' && rec.attributeName !== 'href') {
+        for (const el of this.eligibleCards()) if (node.contains(el)) changed.add(el);
       }
-      if (rec.type === 'childList') {
-        for (const n of rec.removedNodes) if (n instanceof Element) this.observe(n, false);
-        for (const n of rec.addedNodes) if (n instanceof Element && n.isConnected) this.observe(n, true);
+      // A card cannot own another tracked card. Ignore churn inside an
+      // already tracked root for discovery, but still revalidate its identity.
+      if (card && this.roots.has(card)) continue;
+      if (rec.removedNodes.length) removed = true;
+      for (const el of rec.addedNodes) {
+        if (added.size >= 48) { this.overflowed(); break; }
+        if (el instanceof Element && el.isConnected) added.add(el);
       }
     }
+    if (records.length > 128) {
+      this.overflowed();
+      for (const el of this.eligibleCards()) changed.add(el);
+    }
+    if (removed) for (const el of this.roots) if (!el.isConnected) this.forget(el);
+    for (const el of added) this.observe(el);
     for (const el of changed) {
+      if (!el.isConnected) continue;
       const old = this.visible.get(el);
       const candidate = this.candidates.get(el);
-      if (!el.isConnected) continue;
       const url = permalink(el, this.rule);
       const current = url && canonicalizeUrl(url.origin + url.pathname);
-      if ((old || candidate) && (current !== (old?.item.url ?? candidate?.url) ||
-          el.closest('[hidden],[aria-hidden=true]'))) {
+      if ((old || candidate) && (current !== (old?.item.url ?? candidate?.url) || feedOwner(el, this.rule) !== el)) {
         this.finish(el);
         this.eligible.delete(el);
         this.io.unobserve(el);
@@ -183,12 +260,17 @@ export class FeedObserver {
           old.observedAt = Date.now();
         }
       }
-      if (current && this.pending.size) this.checkTransitions(el, stableShortHash(current));
     }
   }
 
+  private *eligibleCards() {
+    yield* this.visible.keys();
+    yield* this.candidates.keys();
+  }
+
   private start(el: Element) {
-    if (this.visible.has(el) || this.candidates.has(el)) return;
+    if (this.visible.has(el) || this.candidates.has(el) ||
+        this.visible.size + this.candidates.size >= MAX_VISIBLE) return;
     const u = permalink(el, this.rule);
     if (!u) return;
     // Do not traverse text or force style resolution for cards that fly by.
@@ -207,7 +289,7 @@ export class FeedObserver {
     const item = readItem(el, this.rule);
     if (!item || item.url !== pending.url) return;
     const { start } = pending;
-    const view = { item, start, observedAt: Date.now(), seq: this.session.seq(), last: start, engaged: false };
+    const view = { item, start, observedAt: Date.now(), seq: this.session.seq(), last: -1, engaged: false };
     this.visible.set(el, view);
     return view;
   }
@@ -230,7 +312,7 @@ export class FeedObserver {
   }
 
   private publish(v: Exposure, now: number) {
-    if (now <= v.last || (now - v.start < DWELL_MS && !v.engaged)) return;
+    if (now < v.start || now <= v.last || (now - v.start < DWELL_MS && !v.engaged)) return;
     const { item } = v;
     const event = this.event(item, v.start, now, '#view-' + v.seq, 'feed_view');
     const size = readingLength(item.text);
@@ -257,85 +339,121 @@ export class FeedObserver {
 
   checkpoint(at: number) {
     for (const view of this.visible.values()) {
-      if (at - view.last >= 60_000) this.publish(view, at);
+      if (view.last < 0 ? at - view.start >= 1500 : at - view.last >= 60_000) this.publish(view, at);
     }
   }
 
-  // Invoked synchronously from the capture phase, before a site's handler.
+  iconWrapper(target: Element): Element | null {
+    if (!this.rule.icons || !target.closest('svg')) return null;
+    for (const [selector] of Object.values(this.rule.icons)) {
+      const wrapper = target.closest(selector);
+      if (wrapper) return wrapper;
+    }
+    return null;
+  }
+
+  // Freeze the clicked identity before a virtualized card or button changes.
+  // An edge click supplies object evidence, not a measured visibility interval.
   intent(target: Element, trusted: boolean): { ref: string; seq?: number } | undefined {
     if (!trusted || this.stopped || !this.session.active() || isExcludedInteractionNode(target)) return;
-    const el = target.closest(this.rule.card);
+    const el = feedOwner(target, this.rule);
     if (!el) return;
-    // A user may click the edge of a post before half of it is on screen.
-    // Keep that action, without inventing a qualifying visibility interval.
+    const control = feedControl(target, el, this.rule);
     const view = this.materialize(el);
     const item = view?.item ?? readItem(el, this.rule);
     if (!item) return;
     const current = permalink(el, this.rule);
     if (!current || canonicalizeUrl(current.origin + current.pathname) !== item.url) return;
     if (view) view.engaged = true;
-    for (const [name, pair] of Object.entries(this.rule.controls)) {
-      if (!pair) continue;
-      const index = pair.findIndex(sel => target.closest(sel)?.closest(this.rule.card) === el);
-      if (index < 0) continue;
-      const action = index === 0 ? name as Reaction : REVERSE[name as keyof typeof REVERSE];
-      const key = item.ref + ':' + name;
-      this.resolve(key, true);
-      const pending = { action, item, el, viewSeq: view?.seq, at: Date.now(), before: pair[index], after: pair[1 - index],
-        timer: window.setTimeout(() => this.resolve(key, true), 5000) };
-      this.pending.set(key, pending);
-      break;
+    if (!control) return { ref: item.ref, seq: view?.seq };
+
+    const now = Date.now();
+    const key = item.ref + ':' + control.name;
+    this.resolve(key, true);
+    if (this.pending.size >= 8) this.resolve(this.pending.keys().next().value!, false, true);
+    let snapshot = view ?? this.edge.get(el);
+    if (!snapshot || (!view && (snapshot.item.url !== item.url || now - snapshot.start > 1250))) {
+      snapshot = { item, start: now, observedAt: now, seq: this.session.seq(), last: -1, engaged: true };
+      this.edge.set(el, snapshot);
     }
-    return { ref: item.ref, seq: view?.seq };
+    if (snapshot.last < 0) this.publish(snapshot, now);
+    const watcher = new MutationObserver(() => this.transition(key));
+    const pending = { control, item, el, viewSeq: snapshot.seq, at: now, watcher,
+      timer: window.setTimeout(() => this.resolve(key, false), 5000) };
+    this.pending.set(key, pending);
+    const options = { childList: true, subtree: true, attributes: true, characterData: true,
+      attributeFilter: ['href', 'xlink:href', 'permalink', 'data-testid', 'aria-hidden', 'hidden',
+        'aria-pressed', 'aria-checked', 'aria-label', 'title', 'data-state', 'disabled', 'aria-disabled', 'class'] };
+    watcher.observe(el, options);
+    // attributeFilter suppresses namespaced SVG attributes in Chromium.
+    // Observe all attributes on the one clicked icon/host only, never the feed.
+    if (this.rule.icons?.[control.name] || !el.contains(control.root)) {
+      watcher.observe(control.root, { childList: true, subtree: true, attributes: true, characterData: true });
+    }
+    return { ref: item.ref, seq: snapshot.seq };
   }
 
-  private control(el: Element, selector: string) {
-    const found = el.querySelector(selector);
-    return found && found.closest(this.rule.card) === el && !isExcludedInteractionNode(found);
+  private state(p: Pending) {
+    if (!this.session.active() || !p.el.isConnected) return null;
+    const url = permalink(p.el, this.rule);
+    if (!url || canonicalizeUrl(url.origin + url.pathname) !== p.item.url) return null;
+    const active = p.control.read();
+    return active === null ? null : active === (p.control.action === p.control.name);
   }
 
-  private checkTransitions(el: Element, ref: string) {
-    for (const [key, p] of this.pending) {
-      if (p.el !== el || p.item.ref !== ref) continue;
-      if (p.observed) {
-        if (this.control(el, p.before)) {
-          window.clearTimeout(p.timer);
-          this.pending.delete(key);
-        }
-        continue;
-      }
-      if (this.control(el, p.after) && !this.control(el, p.before)) {
-        p.observed = Date.now();
-        window.clearTimeout(p.timer);
-        p.timer = window.setTimeout(() => this.resolve(key, false), 650);
-      }
+  private transition(key: string) {
+    const p = this.pending.get(key);
+    if (!p) return;
+    const changed = this.state(p);
+    if (changed === null) {
+      // A missing/replaced control cannot contribute stable time. An in-place
+      // permalink swap permanently breaks the link to the clicked object.
+      const url = p.el.isConnected && permalink(p.el, this.rule);
+      if (!url || canonicalizeUrl(url.origin + url.pathname) !== p.item.url) this.resolve(key, false, true);
+      else p.observed = undefined;
+    } else if (!changed && p.observed != null) {
+      this.resolve(key, false);
+    } else if (changed && p.observed == null) {
+      p.observed = Date.now();
+      window.clearTimeout(p.timer);
+      p.timer = window.setTimeout(() => this.resolve(key, false), 650);
     }
   }
 
-  private resolve(key: string, immediate: boolean) {
+  private resolve(key: string, nextClick: boolean, interrupted = false) {
     const p = this.pending.get(key);
     if (!p) return;
     this.pending.delete(key);
+    p.watcher.disconnect();
     window.clearTimeout(p.timer);
-    if (!p.observed || !this.session.active() || (!immediate && Date.now() - p.observed < 600)) return;
-    const url = p.el.isConnected && permalink(p.el, this.rule);
-    if (!url || canonicalizeUrl(url.origin + url.pathname) !== p.item.url ||
-        !this.control(p.el, p.after) || this.control(p.el, p.before)) return;
-    const event = this.event(p.item, p.at, p.observed, '#reaction-' + this.session.seq(), 'feed_reaction');
-    if (p.viewSeq) event.context.view_seq = p.viewSeq;
-    event.context.reaction = p.action;
-    event.context.reaction_evidence = 'ui_transition';
+    const now = Date.now();
+    const state = interrupted ? null : this.state(p);
+    const observed = p.observed;
+    const stable = state === true && observed != null && (nextClick || now - observed >= 600);
+    const event = this.event(p.item, p.at, Math.min(p.at + 5000, stable ? observed : now),
+      '#reaction-' + this.session.seq(), 'feed_reaction');
+    event.context.view_seq = p.viewSeq;
+    event.context.reaction = p.control.action;
+    event.context.reaction_evidence = stable ? 'ui_transition' :
+      state === false && observed != null ? 'rolled_back' : 'unconfirmed';
     this.session.emit(event);
   }
 
-  close(now = Date.now()) {
+  close(now = Date.now(), discard = false) {
     this.stopped = true;
     this.io.disconnect();
     this.mutation.disconnect();
-    for (const p of this.pending.values()) window.clearTimeout(p.timer);
+    window.clearTimeout(this.overflowTimer);
+    if (this.overflow) document.removeEventListener('scroll', this.replenish, true);
+    for (const [key, p] of this.pending) {
+      if (!discard) this.resolve(key, false, true);
+      else { p.watcher.disconnect(); window.clearTimeout(p.timer); }
+    }
     this.pending.clear();
     for (const { timer } of this.candidates.values()) window.clearTimeout(timer);
     this.candidates.clear();
-    for (const el of this.visible.keys()) this.finish(el, now);
+    if (!discard) for (const el of this.visible.keys()) this.finish(el, now);
+    this.visible.clear();
+    this.roots.clear();
   }
 }

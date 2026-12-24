@@ -322,7 +322,7 @@ function pause(reason: ReadingBoundary, at = Date.now(), discard = false) {
   objects?.close(at, discard || !settings?.trackObjects);
   objects = undefined;
   tracker.update({ windowFocused: false }, at);
-  observer?.close(at);
+  observer?.close(at, discard);
   observer = undefined;
   if (discard) observations.length = 0;
   deliver();
@@ -403,7 +403,8 @@ function observeLinkOrReaction(event: MouseEvent) {
   const anchor = target.closest('a[href]');
   if (!observer && !objects && !anchor) return;
   // Decorative SVGs can be aria-hidden inside an otherwise visible control.
-  const control = target.closest('a[href],button,[role=button],[role=link],[role=checkbox],[role=switch]') ?? target;
+  const control = observer?.iconWrapper(target) ??
+    target.closest('a[href],button,[role=button],[role=link],[role=checkbox],[role=switch]') ?? target;
   if (target.closest('form,[contenteditable],[role=textbox]') || isExcludedInteractionNode(control)) return;
   const item = event.button === 0 || anchor ? observer?.intent(control, true)
     ?? objects?.intent(control, !!anchor && settings?.trackLinks !== false, event.button === 0) : undefined;
@@ -422,6 +423,9 @@ function canObserve(): boolean {
   return Boolean(settings?.enabled && !incognito && tracker.isAllActive()
     && document.visibilityState === 'visible'
     && isSameDocumentAnchorOnlyChange(currentUrl, window.location.href)
+    // The current route is gated on entry and settings changes. Also check
+    // the live fragment before a delayed hashchange listener runs.
+    && (currentUrl === location.href || permitted(settings, location.href))
     && !isDomainBlocked(currentUrl, settings!.blockedDomains));
 }
 
@@ -1253,8 +1257,8 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
   if (!nextUrl) return;
   if (!reset && isSameDocumentAnchorOnlyChange(currentUrl, nextUrl)) {
     // Fragment-only navigation can still switch from a feed into a private panel.
-    if (!settings?.trackObjects || nextUrl === currentUrl ||
-        eligibleObjectUrl(currentUrl) === eligibleObjectUrl(nextUrl)) return;
+    if (nextUrl === currentUrl || (permitted() === permitted(settings, nextUrl) &&
+        (!settings?.trackObjects || eligibleObjectUrl(currentUrl) === eligibleObjectUrl(nextUrl)))) return;
   }
   settlementWatcher?.clearTimers();
   if (selectionTimer !== null) {

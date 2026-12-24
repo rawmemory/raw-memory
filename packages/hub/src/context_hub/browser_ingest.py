@@ -24,8 +24,8 @@ _SUFFIX = {"page_read": "", "page_pin": r"#pin-[\w-]+", "excerpt": r"#(?:ex|clip
 OBJECT_KINDS = ("object_view", "object_action", "media_progress")
 ITEM_TYPES = ("post", "comment", "article", "product", "video", "audio")
 OBJECT_SOURCES = ("permalink", "identifier", "local")
-FEED_REACTIONS = ("like", "unlike", "save", "unsave", "repost", "unrepost")
-OBJECT_REACTIONS = (*FEED_REACTIONS, "upvote", "unupvote", "downvote", "undownvote", "follow", "unfollow")
+FEED_REACTIONS = ("like", "unlike", "save", "unsave", "repost", "unrepost", "upvote", "unupvote")
+OBJECT_REACTIONS = (*FEED_REACTIONS, "downvote", "undownvote", "follow", "unfollow")
 REACTION_EVIDENCE = ("ui_transition", "rolled_back", "unconfirmed")
 _OBSERVATIONS = {
     "object_view": r"#object-[1-9]\d{0,15}", "object_action": r"#interaction-[1-9]\d{0,15}",
@@ -175,7 +175,7 @@ def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]
     if ev.kind in ("feed_reaction", "object_action"):
         allowed.update(("reaction", "reaction_evidence"))
         if (ctx.get("reaction") not in (OBJECT_REACTIONS if generic else FEED_REACTIONS)
-                or ctx.get("reaction_evidence") not in (REACTION_EVIDENCE if generic else ("ui_transition",))
+                or ctx.get("reaction_evidence") not in REACTION_EVIDENCE
                 or elapsed > (10_000 if generic else 5000)):
             _reject("Invalid interaction transition")
     elif ev.kind == "media_progress":
@@ -191,10 +191,13 @@ def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]
                         "han_chars", "latin_words", "truncated"))
         text, author = ev.content.get("text"), ev.content.get("author", "")
         title = ev.content.get("title", "")
+        # A trusted interaction can snapshot a card before the first measured
+        # interval. Its permalink and #view-N were checked above. A later
+        # checkpoint extends that same record without fabricating dwell here.
         if (not isinstance(title, str) or len(title) > (160 if generic else 0)
                 or not isinstance(text, str) or len(text) > (512 if generic else 4096) or not isinstance(author, str)
                 or len(author) > 96 or ctx.get("content_source") not in ("dom", "none")
-                or type(ctx.get("item_visible_ms")) is not int or ctx["item_visible_ms"] < (0 if generic else 1)
+                or type(ctx.get("item_visible_ms")) is not int or ctx["item_visible_ms"] < 0
                 or ctx["item_visible_ms"] != elapsed or ctx["item_visible_ms"] > ctx["dwell_ms"] + 1):
             _reject("Invalid item observation")
         content.update(title=title, text=text, author=author)
@@ -424,7 +427,7 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
         ):
             _reject("Regressing browser observation", 409)
         return current["capture_seq"] <= previous["capture_seq"]
-    if event["kind"] in ("object_action", "media_progress") and (
+    if event["kind"] in ("feed_reaction", "object_action", "media_progress") and (
         old["t_start"] != event["t_start"] or old["t_end"] != event["t_end"]
         or any(previous.get(k) != current.get(k) for k in (
             "item_type", "object_source", "reaction_evidence", "played_ms", "playback_ms", "duration_ms",

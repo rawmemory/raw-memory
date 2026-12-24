@@ -200,7 +200,10 @@ def verify(dist, profile, full, preview=None):
             assert e["content"]["author"] == "Sample author"
             assert e["context"]["item_published_at_ms"] == 1767268800000
         actions = [e["context"] for e in rows if e["kind"] == "feed_reaction"]
-        assert [a["reaction"] for a in actions] == ["like", "unlike", "save", "unsave"], actions
+        assert [(a["reaction"], a["reaction_evidence"]) for a in actions] == [
+            ("like", "ui_transition"), ("unlike", "ui_transition"), ("repost", "rolled_back"),
+            ("save", "ui_transition"), ("unsave", "ui_transition"),
+        ], actions
         assert all(a["item_ref"] == posts["1"]["context"]["item_ref"] for a in actions)
         assert all(posts["1"]["provenance"]["source_id"].endswith(f"#view-{a['view_seq']}") for a in actions)
         links = [e["context"] for e in rows if e["kind"] == "link_follow"]
@@ -403,9 +406,14 @@ def offline(dist, profile):
             e["provenance"]["source_id"] for e in rows
         })
         other.bring_to_front()
-        page.wait_for_timeout(1200)
+        # A drained queue can precede the last visibilitychange message.
+        # Wait for the second foreground interval to close before taking the
+        # immutable opt-out baseline. Keep the full-record equality check below.
+        rows = wait_for_events(root, page, lambda records: any(
+            r["kind"] == "reading_progress" and r["context"]["focus_count"] >= 2
+            and r["context"]["boundary"] in {"blur", "hidden"} for r in records
+        ) and not pending()["ids"])
         assert not pending()["ids"]
-        rows = events(root)
         assert len({e["provenance"]["source_id"] for e in rows}) == len(rows)
         assert all(e["privacy"]["tier"] == "local_only" for e in rows)
         assert sum(e["kind"] == "feed_reaction" for e in rows) == 1
@@ -533,6 +541,11 @@ def benchmark(dist, profile, name, count, full, passes=1):
 
         measure("article", read)
         assert any(e["kind"] == "page_read" for e in events(root))
+        if name == "feed_off":
+            worker.evaluate("""async () => {
+              const k='context_hub_settings_v1';
+              await chrome.storage.local.set({[k]:{...(await chrome.storage.local.get(k))[k],trackFeed:false}});
+            }""")
         # A fixed 24-card DOM is used for both the fast and normal pass.
         page.goto(origin + "/home")
         page.wait_for_timeout(1100)
@@ -551,6 +564,8 @@ def benchmark(dist, profile, name, count, full, passes=1):
         rows = events(root)
         assert not idle["posts"], "hidden content generated an HTTP write"
         counts = Counter(e["kind"] for e in rows)
+        if name == "feed_off":
+            assert not counts["feed_view"] and not counts["feed_reaction"]
         if name == "candidate":
             assert count * passes - 5 <= counts["feed_view"] <= count * passes + 12, counts
             assert counts["page_read"] == 1
@@ -573,6 +588,7 @@ if __name__ == "__main__":
     parser.add_argument("--dist", type=Path, default=Path("extensions/browser/dist"))
     parser.add_argument("--baseline", type=Path, help="A previous dist to run the same workload against")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--feed-off", action="store_true", help="Add a same-build control with feed capture disabled")
     parser.add_argument("--idle", action="store_true", help="Measure ten inactive tabs over 70 seconds")
     parser.add_argument("--preview", type=Path, help="Save the fixture Workbench view as a PNG")
     parser.add_argument("--routes", action="store_true", help="Exercise opener tabs, SPA changes and idle")
@@ -595,6 +611,8 @@ if __name__ == "__main__":
         offline(args.dist, args.profile)
     elif args.bench:
         paths = [(args.baseline, "baseline"), (args.dist, "candidate")]
+        if args.feed_off:
+            paths.insert(0, (args.dist, "feed_off"))
         for i in range(args.runs):
             for path, label in paths[::1 if not i % 2 else -1]:
                 if path:

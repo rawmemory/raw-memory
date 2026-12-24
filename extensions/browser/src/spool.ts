@@ -24,6 +24,53 @@ function priority(item: BrowserRawEvent) {
   return 2;
 }
 
+// A reaction carries no text. Under pressure, reserve space for its exact
+// exposure as well. Source IDs identify the exposure even after a checkpoint
+// replaced its capture_seq or reordered it relative to the click.
+function trimOverflow(items: BrowserRawEvent[], sizes: number[], maxItems: number, maxBytes: number) {
+  const views = new Map<string, number>();
+  const keep = new Set<number>();
+  let room = maxBytes - 2;
+  const take = (i: number) => {
+    if (keep.size >= maxItems || sizes[i] > room || keep.has(i)) return;
+    room -= sizes[i];
+    keep.add(i);
+  };
+
+  // Explicit captures keep their existing priority over observations.
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === 'feed_view' || item.kind === 'object_view') views.set(item.provenance.source_id, i);
+    if (priority(item) === 2) take(i);
+  }
+  for (let i = items.length - 1; i >= 0 && keep.size < maxItems; i--) {
+    const item = items[i];
+    if (item.kind !== 'feed_reaction' && item.kind !== 'object_action') continue;
+    const feed = item.kind === 'feed_reaction';
+    const a = item.context;
+    if (!a.visit_id || !a.item_ref || !a.view_seq || !Number.isSafeInteger(a.view_seq) || a.view_seq < 1) continue;
+    const j = views.get('mv3:' + a.visit_id + (feed ? '#view-' : '#object-') + a.view_seq);
+    if (j === undefined || items[j].kind !== (feed ? 'feed_view' : 'object_view')) continue;
+    const v = items[j].context;
+    if (a.visit_id !== v.visit_id || a.profile_ref !== v.profile_ref || a.page_ref !== v.page_ref ||
+        a.item_ref !== v.item_ref || a.item_url !== v.item_url ||
+        a.item_type !== v.item_type || a.object_source !== v.object_source) continue;
+    if (!keep.has(j)) {
+      if (keep.size + 2 > maxItems || sizes[i] + sizes[j] > room) continue;
+      take(j);
+    }
+    take(i);
+  }
+  // Use any remaining space for standalone actions, then passive events.
+  // A missing view may already have been delivered or explicitly withdrawn.
+  for (let rank = 1; rank >= 0; rank--) {
+    for (let i = items.length - 1; i >= 0 && keep.size < maxItems; i--) {
+      if (priority(items[i]) === rank) take(i);
+    }
+  }
+  return items.filter((_event, i) => keep.has(i));
+}
+
 // An explicit item rejection must not block unrelated visits. A transport
 // failure stops this run. Tombstones leave the queue without a success count.
 type Delivery = boolean | 'rejected' | 'deleted';
@@ -79,29 +126,12 @@ export class EventSpool {
       byId.set(id, event);
     }
     const filtered = [...byId.values()];
-    let trimmed = filtered;
     const encoder = new TextEncoder();
     // Keep the common (online) path linear. Only rank entries when full.
     const sizes = filtered.map(e => encoder.encode(JSON.stringify(e)).length + 1);
-    let bytes = 2 + sizes.reduce((a, b) => a + b, 0);
-    if (filtered.length > this.maxItems || bytes > this.maxBytes) {
-      const discard = new Set<number>();
-      for (let i = 0; i < filtered.length; i++) {
-        if (sizes[i] <= this.maxBytes - 2) continue;
-        bytes -= sizes[i];
-        discard.add(i);
-      }
-      for (let rank = 0; rank <= 2; rank++) {
-        for (let i = 0; i < filtered.length; i++) {
-          if (filtered.length - discard.size <= this.maxItems && bytes <= this.maxBytes) break;
-          if (priority(filtered[i]) !== rank) continue;
-          if (discard.has(i)) continue;
-          bytes -= sizes[i];
-          discard.add(i);
-        }
-      }
-      trimmed = filtered.filter((_e, i) => !discard.has(i));
-    }
+    const bytes = 2 + sizes.reduce((a, b) => a + b, 0);
+    const trimmed = filtered.length > this.maxItems || bytes > this.maxBytes
+      ? trimOverflow(filtered, sizes, this.maxItems, this.maxBytes) : filtered;
     if (filtered.length > trimmed.length) {
       await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + filtered.length - trimmed.length);
     }

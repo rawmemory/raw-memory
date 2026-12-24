@@ -297,8 +297,10 @@ function controlName(control: Element): string {
   return control.getAttribute('aria-label')?.trim() || control.getAttribute('title')?.trim() || shortLabel(control);
 }
 
-export function classifyControl(control: Element): { action: Reaction; state: boolean | null } | null {
-  if (!control.matches(CONTROL) || privateContext(control) ||
+// The scoped feed observer validates the full path through open shadow
+// hosts before opting in. Unscoped pages stay in the top document.
+export function classifyControl(control: Element, scopedFeed = false): { action: Reaction; state: boolean | null } | null {
+  if (!control.matches(CONTROL) || (scopedFeed ? !!control.closest(PRIVATE) : privateContext(control)) ||
       control.matches('[disabled],[aria-disabled=true i],[type=submit i],[type=reset i],[form]')) return null;
   const label = controlName(control);
   if (!label || label.length > 128) return null;
