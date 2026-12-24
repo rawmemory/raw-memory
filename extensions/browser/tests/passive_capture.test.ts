@@ -2,7 +2,7 @@
 import { expect, it, vi } from 'vitest';
 import { DEFAULT_SETTINGS, type BrowserRawEvent } from '../src/types';
 
-it('captures normal foreground reading once with no popup, commands, or user gestures', async () => {
+it('upgrades a single default foreground visit from preview to article without user gestures', async () => {
   vi.useFakeTimers();
   const events: BrowserRawEvent[] = [];
   const observations: BrowserRawEvent[] = [];
@@ -31,11 +31,31 @@ it('captures normal foreground reading once with no popup, commands, or user ges
     await vi.advanceTimersByTimeAsync(60_000);
     visibility.mockReturnValue('visible');
     document.dispatchEvent(new Event('visibilitychange'));
-    await vi.advanceTimersByTimeAsync(29_999);
+    await vi.advanceTimersByTimeAsync(9_999);
     expect(events).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(3_001);
+    await vi.advanceTimersByTimeAsync(1);
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({
+    const [preview] = events;
+    expect(preview).toMatchObject({
+      kind: 'page_read',
+      context: {
+        capture_trigger: 'implicit_dwell', capture_stage: 'preview', dwell_ms: 10_000,
+        truncated: true, format: 'plain_text', content_source: 'dom',
+      },
+      content: { text: expect.stringContaining('bird migrations') },
+    });
+    expect(preview.context).not.toHaveProperty('original_chars');
+    expect(fetch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(events).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events).toHaveLength(2);
+    const full = events[1];
+    expect(full.provenance.source_id).toBe(preview.provenance.source_id);
+    expect(full.context.capture_seq).toBeGreaterThan(preview.context.capture_seq!);
+    expect(full.context).not.toHaveProperty('capture_stage');
+    expect(full.context.format).toBe('markdown');
+    expect(full).toMatchObject({
       kind: 'page_read',
       context: {
         capture_trigger: 'implicit_dwell', content_source: 'dom',
@@ -43,10 +63,10 @@ it('captures normal foreground reading once with no popup, commands, or user ges
       },
       content: { text: expect.stringContaining('bird migrations') },
     });
-    expect(events[0].context.dwell_ms).toBeGreaterThanOrEqual(30_000);
-    expect(events[0].context.dwell_ms).toBeLessThanOrEqual(33_000);
-    expect(events[0].context.latin_words).toBeGreaterThan(100);
-    await vi.advanceTimersByTimeAsync(60_000);
+    expect(full.context.dwell_ms).toBeGreaterThanOrEqual(30_000);
+    expect(full.context.dwell_ms).toBeLessThanOrEqual(33_000);
+    expect(full.context.latin_words).toBeGreaterThan(100);
+    await vi.advanceTimersByTimeAsync(63_000);
     expect(observations.map(e => e.context.dwell_ms)).toEqual([60_000]);
     const signals = (windowFocused: boolean, userActive: boolean) =>
       signal({ type: 'SIGNAL_STATE', windowFocused, userActive }, {}, () => {});
@@ -70,7 +90,7 @@ it('captures normal foreground reading once with no popup, commands, or user ges
     expect(observations.every(e => e.content.text === '' && e.privacy?.tier === 'local_only')).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(0);
-    expect(events).toHaveLength(1);
+    expect(events).toHaveLength(2);
   } finally {
     visibility.mockRestore();
     vi.useRealTimers();

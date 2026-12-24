@@ -9,6 +9,7 @@ import {
   pageRef,
   scrollProgress,
 } from '../src/page_evidence';
+import { mayDeliver } from '../src/observations';
 import { canonicalizeUrl } from '../src/sanitizer';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
 import { DEFAULT_SETTINGS, type BrowserRawEvent, type PageAction } from '../src/types';
@@ -329,6 +330,33 @@ describe('durable event spool under concurrency', () => {
     expect(failure).toEqual({ sent: 0, remaining: 1 });
     expect(await spool.list()).toEqual([page(3)]);
     expect(await spool.flush(async () => true)).toEqual({ sent: 1, remaining: 0 });
+  });
+
+  it('rechecks preview policy offline and never downgrades the full revision on a late retry', async () => {
+    const preview = page(1);
+    Object.assign(preview.context, {
+      capture_stage: 'preview', truncated: true, format: 'plain_text', dwell_ms: 10_000,
+    });
+    const full = page(2);
+    full.context.dwell_ms = 30_000;
+    const disabled = { ...DEFAULT_SETTINGS, trackReading: false };
+    expect(mayDeliver(preview, DEFAULT_SETTINGS)).toBe(true);
+    expect(mayDeliver(preview, disabled)).toBe(false);
+    expect(mayDeliver(preview, { ...DEFAULT_SETTINGS, minDwellMs: 45_000 })).toBe(false);
+    expect(mayDeliver(preview, { ...DEFAULT_SETTINGS, blockedDomains: ['docs.example.test'] })).toBe(false);
+    const inbox = { ...preview, content: { ...preview.content, url: 'https://docs.example.test/inbox' } };
+    expect(mayDeliver(inbox, DEFAULT_SETTINGS)).toBe(false);
+
+    const spool = new EventSpool(storage());
+    const send = vi.fn(async () => true);
+    const flush = () => spool.flush(send, 25, ev => mayDeliver(ev, disabled));
+    await spool.enqueue(preview);
+    expect(await flush()).toEqual({ sent: 0, remaining: 1 });
+    expect(send).not.toHaveBeenCalled();
+    await spool.enqueue(full);
+    await spool.enqueue(preview);
+    expect(await flush()).toEqual({ sent: 1, remaining: 0 });
+    expect(send).toHaveBeenCalledWith([full]);
   });
 
   it('keeps ineligible events queued and rechecks policy between batches', async () => {

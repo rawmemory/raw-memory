@@ -211,3 +211,9 @@ it('offers generic observation independently of bundled site profiles and saves 
   await settle();
   expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { trackObjects: true } });
 });
+
+it('distinguishes a short-read preview and explains the default timing', async () => {
+  await mount({ page: { captureStage: 'preview', captured: false, dwellMs: 10002, truncated: true } });
+  expect(el('pageMeta').textContent).toContain('已保存正文片段');
+  expect(el('minDwell').querySelector('option[value="30000"]')?.textContent).toContain('10 秒');
+});

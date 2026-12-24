@@ -1,0 +1,20 @@
+{
+  "name": "raw-memory-markdown-lab",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "node run.mjs",
+    "test": "node --test check-score.mjs"
+  },
+  "devDependencies": {
+    "hast-util-from-dom": "5.0.1",
+    "hast-util-to-mdast": "10.1.4",
+    "marked": "18.4.4",
+    "mdast-util-gfm": "3.1.0",
+    "mdast-util-to-markdown": "2.2.6",
+    "playwright-core": "1.66.1",
+    "turndown": "7.2.5",
+    "turndown-plugin-gfm": "1.0.2",
+    "webxtract": "0.0.6"
+  }
+}

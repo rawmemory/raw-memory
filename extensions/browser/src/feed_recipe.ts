@@ -17,6 +17,7 @@ export interface FeedRecipe {
   controls: Partial<Record<FeedAction, [string, string]>>;
   link?: string;
   detailCard?: string;
+  detailIdAttribute?: string;
   icons?: Partial<Record<FeedAction, [string, IconState, IconState]>>;
   semantic?: FeedAction[];
 }

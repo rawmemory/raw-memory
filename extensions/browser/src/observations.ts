@@ -3,7 +3,7 @@ import { canonicalizeUrl, isDomainBlocked, stableShortHash } from './sanitizer';
 import { feedAllowed, feedSite } from './feed_recipe';
 import { eligibleObjectUrl } from './object_policy';
 import { NavigationLeads } from './navigation';
-import type { BrowserRawEvent, ExtensionSettings } from './types';
+import { DEFAULT_SETTINGS, type BrowserRawEvent, type ExtensionSettings } from './types';
 
 const leads = new NavigationLeads();
 const visitId = /^[\da-f]{32}$/;
@@ -22,6 +22,11 @@ export function mayDeliver(ev: BrowserRawEvent, settings: ExtensionSettings) {
   if (feedSite(ev.content.url) && (ev.kind === 'page_read' || ev.kind === 'page_pin'
       || (ev.kind === 'excerpt' && ev.privacy?.tier !== 'local_only'))) return false;
   switch (ev.kind) {
+    case 'page_read':
+      // Re-check the short-read policy on immediate delivery and offline retries.
+      return ev.context.capture_stage !== 'preview' ||
+        (settings.trackReading !== false && settings.minDwellMs === DEFAULT_SETTINGS.minDwellMs
+          && eligibleObjectUrl(ev.content.url));
     case 'content_note': {
       const site = feedSite(ev.content.url);
       const item = ev.context.item_url;

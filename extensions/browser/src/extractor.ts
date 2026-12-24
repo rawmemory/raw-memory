@@ -4,6 +4,7 @@
  *      - Direct `text/markdown` documents, raw `.md` `<pre>` views, or embedded raw Markdown sources
  *      - Same-origin `<link rel="alternate" type="text/markdown">` safe zero-cookie fetch (`extractPageArticleAsync`)
  *      - Single-document rendered Markdown views (`.markdown-body`, wiki/README/blob views) -> `dom_markdown`
+ *   Structured documents: compare source examples and tables with Readability before GFM conversion.
  *   1. Primary: `defuddle` + full-fidelity GFM HTML-to-Markdown conversion (preserving H1-H6, tables, nested lists, tasks, code langs, links, images)
  *   2. Fallback: `@mozilla/readability` + full-fidelity GFM HTML-to-Markdown conversion
  *   3. Structured SPA & Shadow-DOM container extractor (live DOM, preserves open ShadowRoots & `<slot>`)
@@ -13,6 +14,10 @@
  */
 
 import Defuddle from 'defuddle';
+import { fromDom } from 'hast-util-from-dom';
+import { toMdast } from 'hast-util-to-mdast';
+import { toMarkdown } from 'mdast-util-to-markdown';
+import { gfmToMarkdown } from 'mdast-util-gfm';
 import { readingLength } from './reading';
 import type { ArticleEstimate } from './types';
 import { Readability } from '@mozilla/readability';
@@ -539,7 +544,7 @@ function detectCodeLanguage(preEl: Element): string {
     }
     const cls = typeof el.className === 'string' ? el.className : el.getAttribute('class') || '';
     if (cls) {
-      const m = LANG_CLASS_RE.exec(cls);
+      const m = LANG_CLASS_RE.exec(cls) ?? /(?:^|\s)brush:\s*([a-z0-9_+#.-]{1,32})(?:\s|$)/i.exec(cls);
       if (m) return m[1].toLowerCase();
       const gm = GH_HIGHLIGHT_LANG_RE.exec(cls);
       if (gm) return gm[1].toLowerCase();
@@ -572,7 +577,7 @@ function parsePxDimension(el: Element, key: 'width' | 'height'): number | null {
   return null;
 }
 
-function renderImageElement(el: Element, baseUrl: string): string {
+function safeImageSource(el: Element, baseUrl: string): string {
   const role = (el.getAttribute('role') || '').trim().toLowerCase();
   if (role === 'presentation' || role === 'none') return '';
   const alt = (el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
@@ -607,6 +612,13 @@ function renderImageElement(el: Element, baseUrl: string): string {
     return '';
   }
 
+  return safeSrc;
+}
+
+function renderImageElement(el: Element, baseUrl: string): string {
+  const safeSrc = safeImageSource(el, baseUrl);
+  if (!safeSrc) return '';
+  const alt = (el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
   const cleanAlt = redactInlineSecrets(alt)
     .replace(/\[/g, '\\[')
     .replace(/\]/g, '\\]')
@@ -1002,7 +1014,7 @@ function countWords(text: string): number {
 
 /** The cap applies to the selected extraction. It says nothing about unread
  * frames, virtualized content, or text that a reader omitted upstream. */
-function articleBody(raw: string, source: ExtractedArticle['contentSource']) {
+export function articleBody(raw: string, source: ExtractedArticle['contentSource']) {
   const clean = redactInlineSecrets(raw).trim();
   const truncated = clean.length > MAX_EXTRACTED_CHARS;
   const markdown = truncated
@@ -1347,6 +1359,7 @@ function dropNestedElements(nodes: Element[]): Element[] {
 
 function extractRenderedMarkdownContainer(
   doc: Document,
+  scopes: Array<Document | ShadowRoot>,
   baseUrl: string,
   meta: PageMeta,
 ): ExtractedArticle | null {
@@ -1355,7 +1368,6 @@ function extractRenderedMarkdownContainer(
     doc.querySelectorAll('[data-testid="issue-body-viewer"], .comment-body').length > 1;
   if (isMultiCommentThread) return null;
 
-  const scopes = collectVisibleScopes(doc);
   for (const sel of RENDERED_MARKDOWN_SELECTORS) {
     const nodes = dropNestedElements(queryVisibleInScopes(scopes, sel, 4));
     if (nodes.length === 0) continue;
@@ -1460,7 +1472,7 @@ function extractJsonLdArticle(doc: Document): JsonLdArticle | null {
   return best && bestLen >= 60 ? best : null;
 }
 
-function extractFromSpaContainers(doc: Document, baseUrl: string): SpaCandidate {
+export function extractFromSpaContainers(doc: Document, baseUrl: string): SpaCandidate {
   const scopes = collectVisibleScopes(doc);
   let bestSpecific = '';
 
@@ -1517,7 +1529,7 @@ function extractFromSpaContainers(doc: Document, baseUrl: string): SpaCandidate 
   return { markdown: bestGeneric || bestSpecific, specific: Boolean(bestSpecific && !bestGeneric) };
 }
 
-function cloneSanitizedDocument(doc: Document): Document {
+export function cloneSanitizedDocument(doc: Document, shadowExamples?: Map<Element, Element[]>): Document {
   const clone = doc.cloneNode(true) as Document;
   // Readers rewrite DOM attributes and lose stylesheet/slot context. Remove
   // excluded subtrees before either reader can promote them into an article.
@@ -1535,8 +1547,24 @@ function cloneSanitizedDocument(doc: Document): Document {
     }
     if (doc.head?.contains(node)) continue;
     const checkbox = node.localName === 'input' && node.getAttribute('type')?.toLowerCase() === 'checkbox';
-    if ((!checkbox && SKIP_TAGS.has(node.localName)) || isElementHidden(node) || node.shadowRoot) {
+    if ((!checkbox && SKIP_TAGS.has(node.localName)) || isElementHidden(node)) {
       copy.remove();
+    } else if (node.shadowRoot) {
+      // Never copy unassigned light children, shadow markup or toolbar controls.
+      // Only the structured path supplies checked, read-only examples.
+      const fragment = clone.createDocumentFragment();
+      for (const sample of shadowExamples?.get(node) ?? []) {
+        const text = extractRawCodeText(sample);
+        if (!text.trim()) continue;
+        const pre = clone.createElement('pre');
+        const code = clone.createElement('code');
+        const lang = detectCodeLanguage(sample);
+        if (lang) code.className = 'language-' + lang;
+        code.textContent = text;
+        pre.append(code);
+        fragment.append(pre);
+      }
+      copy.replaceWith(fragment);
     } else if (checkbox) {
       // Preserve static task-list markup without values or runtime checkbox state.
       const marker = clone.createElement('input');
@@ -1577,6 +1605,122 @@ function cloneSanitizedDocument(doc: Document): Document {
   return clone;
 }
 
+const markdownExtensions = [gfmToMarkdown({ tablePipeAlign: false })];
+
+// Only enter on structured documents at capture time. Reuse the bounded
+// visible-scope scan, including components that moved examples at hydration.
+function structuredArticle(
+  doc: Document, scopes: Array<Document | ShadowRoot>, baseUrl: string, meta: PageMeta,
+): ExtractedArticle | null {
+  const scopeSelector = 'main, [role="main"], #main, article, [itemprop="articleBody"]';
+  if (!doc.querySelector(scopeSelector) || doc.querySelector(MULTI_NODE_SELECTORS.join(','))) return null;
+  const examples = new Map<Element, Element[]>();
+  for (const pre of queryVisibleInScopes(scopes.slice(1), 'pre')) {
+    const host = (pre.getRootNode() as ShadowRoot).host;
+    if (!host?.closest(scopeSelector) || pre.parentElement?.closest('pre')) continue;
+    const blocks = examples.get(host) ?? [];
+    blocks.push(pre);
+    examples.set(host, blocks);
+  }
+  if (!examples.size && !doc.querySelector('pre, table')) return null;
+
+  const copy = cloneSanitizedDocument(doc, examples);
+  const boilerplate = 'nav, aside, footer, [role="navigation"], [role="contentinfo"], .article-footer, .post-footer, .prevnext';
+  for (const el of copy.querySelectorAll(boilerplate)) el.remove();
+  const articles = copy.querySelectorAll('article');
+  if (articles.length > 1) return null;
+  const scope = articles[0] ?? copy.querySelector(scopeSelector);
+  if (!scope || !scope.querySelector('pre, table')) return null;
+
+  // Readability mutates its input. Keep the filtered original, never restore text
+  // from the live page (even a code sample can contain hidden or editable nodes).
+  // Collapse syntax-highlighting spans only after filtering. Some highlighters
+  // wrap every line in a div without a newline; preserve empty lines and indents.
+  for (const pre of scope.querySelectorAll('pre')) {
+    const wrapper = pre.childNodes.length === 1 && pre.firstElementChild?.localName === 'code'
+      ? pre.firstElementChild : pre;
+    const lines = Array.from(wrapper.children);
+    let text: string;
+    if (lines.length && lines.every(line => line.localName === 'div') &&
+        !pre.querySelector('br') && Array.from(wrapper.childNodes).every(
+          n => n.nodeType !== Node.TEXT_NODE || !n.textContent?.trim())) {
+      text = lines.map(line => line.textContent).join('\n');
+    } else if (pre.querySelector('span') && !pre.querySelector(':not(span, code)')) {
+      text = pre.textContent ?? '';
+    } else continue;
+    const code = copy.createElement('code');
+    code.textContent = text;
+    pre.replaceChildren(code);
+  }
+
+  // Normalize destinations before Readability resolves them against the clone's URL.
+  for (const a of copy.querySelectorAll('a[href]')) {
+    const href = resolveSafeUrl(a.getAttribute('href'), baseUrl);
+    a.removeAttribute('title');
+    if (href) a.setAttribute('href', href);
+    else a.replaceWith(...a.childNodes);
+  }
+  const allowedImages = new Set<string>();
+  for (const img of copy.querySelectorAll('img')) {
+    const href = safeImageSource(img, baseUrl);
+    if (!href) img.remove();
+    else {
+      // Do not let the reader promote unrelated data-* attributes into URLs.
+      const clean = copy.createElement('img');
+      clean.setAttribute('src', href);
+      clean.setAttribute('alt', (img.getAttribute('alt') ?? '').trim().slice(0, 200));
+      allowedImages.add(href);
+      img.replaceWith(clean);
+    }
+  }
+
+  // Preserve task markers, table alignment and ordered list starts. Reader
+  // cleanup discards these attributes, so render the filtered scope directly.
+  const rich = scope.querySelector('input[type=checkbox], ol[start], th[align], td[align]');
+  const reader = rich ? null : new Readability(copy.cloneNode(true) as Document, {
+    serializer: node => node as Element,
+  }).parse();
+  const parsed = reader?.content;
+  const before = scope.querySelectorAll('pre');
+  let root: Element = scope;
+  if (parsed) {
+    const after = parsed.querySelectorAll('pre');
+    if (before.length === after.length &&
+        scope.querySelectorAll('table').length === parsed.querySelectorAll('table').length &&
+        Array.from(before).every((pre, i) => pre.textContent === after[i].textContent)) {
+      root = parsed;
+    }
+  }
+
+  // Reader cleanup can synthesize an image out of figure/picture attributes.
+  if (root === parsed) {
+    for (const img of root.querySelectorAll('img')) {
+      if (!img.getAttribute('alt') || !allowedImages.has(img.getAttribute('src') ?? '')) img.remove();
+    }
+  }
+
+  let markdown: string;
+  if (rich) {
+    markdown = extractCleanMarkdownFromRoot(scope, { stripBoilerplate: true, baseUrl });
+  } else {
+    root.querySelectorAll('pre').forEach((pre, index) => {
+      const lang = detectCodeLanguage(before[index]);
+      if (lang) pre.querySelector('code')?.classList.add('language-' + lang);
+    });
+    const tree = toMdast(fromDom(root), { nodeHandlers: { comment: () => undefined } });
+    markdown = toMarkdown(tree, { extensions: markdownExtensions });
+  }
+  const body = articleBody(markdown, 'dom');
+  if (body.markdown.length < 40 || looksLikeCodeOrScriptLeak(body.markdown)) return null;
+  return {
+    ...articleMeta(reader?.title || meta.title, reader?.byline || meta.author, reader?.siteName || meta.site),
+    ...body,
+    summary: redactInlineSecrets(meta.description || summarize(body.markdown)).slice(0, 280),
+    format: 'markdown',
+    extractor: rich ? 'dom_markdown' : root === parsed ? 'readability_gfm' : 'dom_gfm',
+  };
+}
+
 export function extractPageArticle(doc: Document, url: string): ExtractedArticle {
   if (!doc.body || isExcludedContentNode(doc.body)) return emptyArticle();
   const meta = extractPageMeta(doc, url);
@@ -1590,9 +1734,17 @@ export function extractPageArticle(doc: Document, url: string): ExtractedArticle
   }
 
   // 0.5 Single-document rendered Markdown views (GitHub/GitLab/Wiki/Docs `.markdown-body`)
-  const renderedMd = extractRenderedMarkdownContainer(doc, baseUrl, meta);
+  const scopes = collectVisibleScopes(doc);
+  const renderedMd = extractRenderedMarkdownContainer(doc, scopes, baseUrl, meta);
   if (renderedMd) {
     return renderedMd;
+  }
+
+  try {
+    const structured = structuredArticle(doc, scopes, baseUrl, meta);
+    if (structured) return structured;
+  } catch {
+    // Malformed or unsupported markup still has the original, filtered fallbacks.
   }
 
   // Pre-compute live-DOM SPA/Shadow-DOM candidate before cloneNode(true) loses ShadowRoots

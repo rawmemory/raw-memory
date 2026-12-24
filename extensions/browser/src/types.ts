@@ -2,6 +2,8 @@ export type ExtractorKind =
   | 'native_markdown'
   | 'defuddle'
   | 'readability'
+  | 'readability_gfm'
+  | 'dom_gfm'
   | 'spa_container'
   | 'json_ld'
   | 'dom_markdown'
@@ -103,6 +105,7 @@ export interface BrowserRawEvent {
     scrollable?: boolean;
     word_count: number;
     markdown_source_url?: string;
+    capture_stage?: 'preview';
     capture_trigger?: 'implicit_dwell' | 'implicit_selection' | 'implicit_copy' | 'manual_pin' | 'active_selection';
     parent_source_id?: string;
     interactions?: {
@@ -230,6 +233,7 @@ export interface PageLiveStatus {
   selectionPreview?: string;
   lastExtractor?: string;
   lastFormat?: ContentFormat;
+  captureStage?: 'preview';
   lastWordCount?: number;
   lastSkipReason?: string;
   contentSource?: ContentSource;

@@ -8,7 +8,7 @@ import type { BrowserRawEvent } from './types';
 
 type Item = { ref: string; url: string; text: string; truncated: boolean; author: string; published?: number };
 type Candidate = { url: string; start: number; timer: number };
-type Exposure = { item: Item; observedAt: number; start: number; seq: number; last: number; engaged: boolean };
+type Exposure = { item: Item; observedAt: number; start: number; seq: number; last: number; engaged: boolean; dirty?: boolean };
 type Pending = { viewSeq: number; item: Item; el: Element; at: number; control: FeedControl;
   observed?: number; timer: number; watcher: MutationObserver };
 export type Session = { url: string; visit: string; seq: () => number; dwell: () => number;
@@ -27,16 +27,15 @@ export function inView(entry: Pick<IntersectionObserverEntry,
 
 // Read scoped, rendered text nodes only. Avoid collecting nested cards, hidden
 // payloads, input values, quoted posts or action labels as part of this post.
-function visibleText(root: Element | null, card: string, cap: number) {
+function visibleText(root: Element | null, rule: FeedRecipe, cap: number) {
   if (!root || isExcludedContentNode(root)) return '';
-  const owner = root.closest(card);
+  const owner = root.closest(rule.card);
   const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let text = '';
   for (let n = nodes.nextNode(), i = 0; n && i < 300; n = nodes.nextNode(), i++) {
     const el = n.parentElement;
-    if (!el || el.closest(card) !== owner ||
-        el.closest('button,[role=button],form,[contenteditable],textarea,[data-private],[data-sensitive],blockquote,q,[role=comment],.comment-item') ||
-        isExcludedContentNode(n)) continue;
+    if (!el || (el !== root && feedOwner(el, rule) !== owner) ||
+        el.closest('button,[role=button],textarea') || isExcludedContentNode(n)) continue;
     text += (n as Text).substringData(0, cap + 1 - text.length);
     if (text.length > cap) break;
   }
@@ -50,7 +49,23 @@ function permalink(el: Element, rule: FeedRecipe): URL | null {
   // A detail overlay can leave the entire feed intersecting the viewport.
   // Reject covered cards for both impressions and direct interactions.
   if (rule.detailCard && !explicit && matchesPath(location.pathname, rule.permalink)) return null;
-  if (explicit && document.querySelectorAll(rule.detailCard!).length !== 1) return null;
+  if (explicit) {
+    if (!matchesPath(location.pathname, rule.permalink)) return null;
+    // SPA navigation can update the URL before mounting the corresponding post.
+    // If present, every configured ID must agree with the active detail route.
+    if (rule.detailIdAttribute) {
+      const id = location.pathname.replace(/\/$/, '').split('/').at(-1);
+      for (const node of [el, el.parentElement]) {
+        const bound = node?.getAttribute(rule.detailIdAttribute);
+        if (bound != null && bound !== id) return null;
+      }
+    }
+    const details = document.querySelectorAll(rule.detailCard!);
+    // An outgoing copy can remain mounted while the next detail loads.
+    // Never guess which of two rendered cards belongs to the current route.
+    if (details.length > 6 || (details.length > 1 && [...details].some(
+      other => other !== el && !isExcludedContentNode(other)))) return null;
+  }
   const urls = new Set<string>();
   if (explicit) urls.add(location.href);
   else {
@@ -58,7 +73,7 @@ function permalink(el: Element, rule: FeedRecipe): URL | null {
     if (nodes.length > 24) return null;
     for (const n of nodes) {
       const link = n.closest('a[href]');
-      if (!link || link.closest(rule.card) !== el || link.closest('blockquote,q,form,[data-private],[role=comment]')) continue;
+      if (!link || feedOwner(link, rule) !== el) continue;
       urls.add(link.getAttribute('href')!);
     }
     if (rule.link && el.hasAttribute('permalink')) urls.add(el.getAttribute('permalink')!);
@@ -92,23 +107,26 @@ export function readItem(el: Element, rule: FeedRecipe): Item | null {
   const time = Date.parse(el.querySelector('a[href] time')?.getAttribute('datetime') || '');
   let raw = '';
   for (const sel of rule.text.split(',')) {
-    const body = el.querySelector(sel);
-    if (!body || feedOwner(body, rule) !== el || body.parentElement?.closest(rule.text)) continue;
-    const fragment = visibleText(body, rule.card, 4096 - raw.length);
-    if (fragment) raw += (raw ? ' ' : '') + fragment;
+    const bodies = el.querySelectorAll(sel);
+    for (let i = 0; i < Math.min(bodies.length, 6); i++) {
+      const body = bodies[i];
+      if (feedOwner(body, rule) !== el || body.parentElement?.closest(rule.text)) continue;
+      const fragment = visibleText(body, rule, 4096 - raw.length);
+      if (!fragment) continue;
+      raw += (raw ? ' ' : '') + fragment;
+      break;
+    }
     if (raw.length > 4096) break;
   }
   let author = '';
-  // Responsive detail layouts can keep a hidden header before the visible one.
-  // Keep the common feed path to one lookup and never borrow a comment author.
-  const authors = rule.detailCard && el.matches(rule.detailCard)
-    ? el.querySelectorAll(rule.author) : [el.querySelector(rule.author)];
+  // Responsive cards can keep a hidden header before the visible one.
+  const authors = el.querySelectorAll(rule.author);
   for (let i = 0; i < Math.min(authors.length, 6); i++) {
     const by = authors[i];
     if (!by || feedOwner(by, rule) !== el) continue;
     const name = by.querySelector('a') ?? by;
     if (feedOwner(name, rule) !== el) continue;
-    author = visibleText(name, rule.card, 96);
+    author = visibleText(name, rule, 96);
     if (author) break;
   }
   return {
@@ -130,49 +148,87 @@ export function isFeedSelection(sel: Selection | null, rule: FeedRecipe) {
   return !!card && card === el?.closest(rule.card) && !!readItem(card, rule);
 }
 
+// Intersection geometry alone counts cards underneath opaque panels. Only
+// hit-test settled cards. Never inspect the overlay or enumerate its contents.
+function exposed(el: Element) {
+  if (!document.elementFromPoint || !window.IntersectionObserverEntry) return true;
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
+  const left = Math.max(rect.left, 0), right = Math.min(rect.right, innerWidth);
+  const top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, innerHeight);
+  if (right <= left || bottom <= top) return false;
+  for (const fraction of [.5, .25, .75]) {
+    const hit = document.elementFromPoint(left + fraction * (right - left), top + fraction * (bottom - top));
+    if (hit && el.contains(hit)) return true;
+  }
+  return false;
+}
+
 /** A visibility interval is scoped to a card's immutable permalink and visit.
  * A virtual list can reuse the same element for a different post. */
 export class FeedObserver {
   private roots = new Set<Element>();
   private edge = new WeakMap<Element, Exposure>();
   private overflowTimer?: number;
+  private hydrationTimer?: number;
   private overflow = false;
   private visible = new Map<Element, Exposure>();
   private candidates = new Map<Element, Candidate>();
   // Intersection callbacks do not refire when a previously empty skeleton
-  // hydrates in place. Remember eligibility without retaining detached cards.
-  private eligible = new WeakSet<Element>();
+  // hydrates in place. All sets are bounded by the observed root budget.
+  private eligible = new Set<Element>();
+  private covered = new Set<Element>();
+  private oversized = new Set<Element>();
   private pending = new Map<string, Pending>();
   private io: IntersectionObserver;
   private mutation: MutationObserver;
   private stopped = false;
   private readonly observedCard: string;
+  private readonly textTargets: string;
 
   constructor(private rule: FeedRecipe, private session: Session) {
     // Only observe the overlay on detail routes, even if the underlying list
     // already fills the observer budget. Route changes start a new session.
     this.observedCard = rule.detailCard && matchesPath(new URL(session.url).pathname, rule.permalink)
       ? rule.detailCard : rule.card;
+    this.textTargets = rule.text + ',' + rule.author;
     this.io = new IntersectionObserver(entries => {
       if (this.stopped || !session.active()) return;
       for (const entry of entries) {
         const el = entry.target;
-        if (this.roots.has(el) && el.isConnected && el.matches(this.observedCard) && inView(entry)) {
+        if (!this.roots.has(el)) continue;
+        const b = entry.boundingClientRect, r = entry.rootBounds;
+        if (entry.isIntersecting && r && (b.width > r.width || b.height > r.height)) this.oversized.add(el);
+        else this.oversized.delete(el);
+        if (el.isConnected && el.matches(this.observedCard) && inView(entry)) {
           this.eligible.add(el);
-          this.start(el);
+          if (!this.covered.has(el)) this.start(el);
         } else {
           this.eligible.delete(el);
+          this.covered.delete(el);
           this.finish(el);
         }
       }
     }, { threshold: [0, .05, .1, .15, .2, .25, .3, .4, .5, .6, .75, 1] });
     this.mutation = new MutationObserver(records => this.update(records));
     this.mutation.observe(document.body, {
-      childList: true, subtree: true, attributes: true,
-      attributeFilter: ['href', 'permalink', 'data-testid', 'aria-hidden', 'hidden', 'data-private', 'data-sensitive'],
+      childList: true, subtree: true, attributes: true, characterData: true,
+      attributeFilter: ['href', 'permalink', 'data-testid', 'aria-hidden', 'hidden', 'data-private', 'data-sensitive',
+        ...(rule.card.includes('.') ? ['class'] : []), ...(rule.detailIdAttribute ? [rule.detailIdAttribute] : [])],
     });
+    document.addEventListener('scrollend', this.remeasure, true);
     this.observe(document.body);
   }
+
+  // Very tall/wide cards can move from a sliver to half a viewport without
+  // crossing an area-ratio threshold. Ask IO for fresh clipped geometry once.
+  private remeasure = () => {
+    if (this.stopped || !this.oversized.size || !this.session.active()) return;
+    for (const el of this.oversized) {
+      this.io.unobserve(el);
+      this.io.observe(el);
+    }
+  };
 
   // Keep a fixed observer budget even when a waterfall never unmounts
   // old rows. Sparse hit tests run only on overflow, never on an idle clock.
@@ -209,6 +265,8 @@ export class FeedObserver {
   private forget(el: Element) {
     this.roots.delete(el);
     this.eligible.delete(el);
+    this.covered.delete(el);
+    this.oversized.delete(el);
     this.io.unobserve(el);
     this.finish(el);
   }
@@ -234,14 +292,24 @@ export class FeedObserver {
     const changed = new Set<Element>();
     const added = new Set<Element>();
     let removed = records.length > 128;
+    let detailChanged = false;
     for (let i = 0; i < Math.min(records.length, 128); i++) {
-      const rec = records[i], node = rec.target;
+      const rec = records[i];
+      const node = rec.type === 'characterData' ? rec.target.parentElement : rec.target;
       if (!(node instanceof Element)) continue;
+      // Counter animations can change both classes and text every frame.
+      // Class-only changes on unrelated leaves cannot expose a child card.
+      if (rec.attributeName === 'class' && !node.firstElementChild && !this.roots.has(node) &&
+          !node.matches(this.observedCard) && !node.matches('a[href]') && !node.closest(this.textTargets)) continue;
+      if (rec.type === 'characterData' && !node.closest(this.textTargets)) continue;
       if (rec.type === 'childList' && rec.removedNodes.length <= 1 && rec.addedNodes.length <= 1
           && !(rec.addedNodes[0] instanceof Element) && !(rec.removedNodes[0] instanceof Element)
-          && !node.closest(this.rule.text)) continue; // Counters and animation labels.
+          && !node.closest(this.textTargets)) continue; // Counters and animation labels.
       if (this.roots.has(node) && !node.matches(this.observedCard)) this.forget(node);
       const card = node.closest(this.observedCard);
+      if (this.observedCard === this.rule.detailCard && (!card || card === node) &&
+          (rec.attributeName === this.rule.detailIdAttribute || rec.attributeName === 'hidden' ||
+            rec.attributeName === 'aria-hidden' || rec.attributeName === 'class')) detailChanged = true;
       if (card) {
         if (this.eligible.has(card)) changed.add(card);
         else if (card === node && rec.type === 'attributes') this.watch(card);
@@ -263,6 +331,10 @@ export class FeedObserver {
     }
     if (removed) for (const el of this.roots) if (!el.isConnected) this.forget(el);
     for (const el of added) this.observe(el);
+    // A stale detail can disappear or acquire its ID after the initial IO event.
+    if (this.observedCard === this.rule.detailCard && (removed || added.size || detailChanged)) {
+      for (const el of this.eligible) changed.add(el);
+    }
     for (const el of changed) {
       if (!el.isConnected) continue;
       const old = this.visible.get(el);
@@ -276,12 +348,21 @@ export class FeedObserver {
         this.io.observe(el);
         continue;
       }
-      if (!old && !candidate && this.eligible.has(el)) this.start(el);
-      if (old && !old.item.text) {
-        const snapshot = readItem(el, this.rule);
-        if (snapshot?.text) {
-          old.item = snapshot;
-          old.observedAt = Date.now();
+      if (!old && !candidate && this.eligible.has(el) && !this.covered.has(el)) this.start(el);
+      // Coalesce rendered text hydration. Mutation bursts should not force
+      // style resolution or re-extract the card every time a counter changes.
+      if (old) {
+        old.dirty = true;
+        // A detail or an empty placeholder may disappear before the 3s
+        // checkpoint. Read once after a burst, while the route is still active.
+        if ((!old.item.text || this.observedCard === this.rule.detailCard) && this.hydrationTimer === undefined) {
+          this.hydrationTimer = window.setTimeout(() => {
+            this.hydrationTimer = undefined;
+            if (this.stopped || !this.session.active()) return;
+            for (const [node, view] of this.visible) {
+              if (view.dirty && exposed(node)) this.refresh(node, view);
+            }
+          }, 150);
         }
       }
     }
@@ -310,6 +391,10 @@ export class FeedObserver {
     window.clearTimeout(pending.timer);
     this.candidates.delete(el);
     if (!el.isConnected || this.stopped || !this.session.active()) return;
+    if (!exposed(el)) {
+      this.covered.add(el);
+      return;
+    }
     const item = readItem(el, this.rule);
     if (!item || item.url !== pending.url) return;
     const { start } = pending;
@@ -350,6 +435,16 @@ export class FeedObserver {
     v.last = now;
   }
 
+  private refresh(el: Element, view: Exposure) {
+    if (!view.dirty || this.stopped || !el.isConnected || !this.session.active()) return;
+    view.dirty = false;
+    const next = readItem(el, this.rule);
+    if (next?.url !== view.item.url || !next.text ||
+        (next.text === view.item.text && next.author === view.item.author)) return;
+    view.item = next;
+    view.observedAt = Date.now();
+  }
+
   private finish(el: Element, now = Date.now()) {
     const pending = this.candidates.get(el);
     if (pending) {
@@ -357,13 +452,32 @@ export class FeedObserver {
       this.candidates.delete(el);
     }
     const v = this.visible.get(el);
-    if (v) this.publish(v, now);
+    if (v) {
+      if (v.engaged || now - v.start >= DWELL_MS) this.refresh(el, v);
+      this.publish(v, now);
+    }
     this.visible.delete(el);
   }
 
   checkpoint(at: number) {
-    for (const view of this.visible.values()) {
-      if (view.last < 0 ? at - view.start >= 1500 : at - view.last >= 60_000) this.publish(view, at);
+    if (this.stopped || !this.session.active()) return;
+    for (const el of this.covered) {
+      if (el.isConnected && exposed(el)) {
+        this.covered.delete(el);
+        this.start(el);
+      }
+    }
+    for (const [el, view] of this.visible) {
+      if (!exposed(el)) {
+        this.covered.add(el);
+        view.dirty = false;
+        this.finish(el, at);
+        continue;
+      }
+      this.refresh(el, view);
+      if (view.last < 0 ? at - view.start >= 1500 : view.observedAt > view.last || at - view.last >= 60_000) {
+        this.publish(view, at);
+      }
     }
   }
 
@@ -384,6 +498,7 @@ export class FeedObserver {
     if (!el) return;
     const control = feedControl(target, el, this.rule);
     const view = this.materialize(el);
+    if (view) this.refresh(el, view);
     const item = view?.item ?? readItem(el, this.rule);
     if (!item) return;
     const current = permalink(el, this.rule);
@@ -400,7 +515,7 @@ export class FeedObserver {
       snapshot = { item, start: now, observedAt: now, seq: this.session.seq(), last: -1, engaged: true };
       this.edge.set(el, snapshot);
     }
-    if (snapshot.last < 0) this.publish(snapshot, now);
+    if (snapshot.last < 0 || snapshot.observedAt > snapshot.last) this.publish(snapshot, now);
     const watcher = new MutationObserver(() => this.transition(key));
     const pending = { control, item, el, viewSeq: snapshot.seq, at: now, watcher,
       timer: window.setTimeout(() => this.resolve(key, false), 5000) };
@@ -410,9 +525,9 @@ export class FeedObserver {
         'aria-pressed', 'aria-checked', 'aria-label', 'title', 'data-state', 'disabled', 'aria-disabled', 'class'] };
     watcher.observe(el, options);
     // attributeFilter suppresses namespaced SVG attributes in Chromium.
-    // Observe all attributes on the one clicked icon/host only, never the feed.
+    // Watch the control or its direct parent, never above the clicked card.
     if (this.rule.icons?.[control.name] || !el.contains(control.root)) {
-      watcher.observe(control.root, { childList: true, subtree: true, attributes: true, characterData: true });
+      watcher.observe(control.watch ?? control.root, { childList: true, subtree: true, attributes: true, characterData: true });
     }
     return { ref: item.ref, seq: snapshot.seq };
   }
@@ -434,7 +549,11 @@ export class FeedObserver {
       // permalink swap permanently breaks the link to the clicked object.
       const url = p.el.isConnected && permalink(p.el, this.rule);
       if (!url || canonicalizeUrl(url.origin + url.pathname) !== p.item.url) this.resolve(key, false, true);
-      else p.observed = undefined;
+      else if (p.observed != null) {
+        p.observed = undefined;
+        window.clearTimeout(p.timer);
+        p.timer = window.setTimeout(() => this.resolve(key, false), Math.max(0, p.at + 5000 - Date.now()));
+      }
     } else if (!changed && p.observed != null) {
       this.resolve(key, false);
     } else if (changed && p.observed == null) {
@@ -468,6 +587,8 @@ export class FeedObserver {
     this.io.disconnect();
     this.mutation.disconnect();
     window.clearTimeout(this.overflowTimer);
+    window.clearTimeout(this.hydrationTimer);
+    document.removeEventListener('scrollend', this.remeasure, true);
     if (this.overflow) document.removeEventListener('scroll', this.replenish, true);
     for (const [key, p] of this.pending) {
       if (!discard) this.resolve(key, false, true);
@@ -478,6 +599,9 @@ export class FeedObserver {
     this.candidates.clear();
     if (!discard) for (const el of this.visible.keys()) this.finish(el, now);
     this.visible.clear();
+    this.eligible.clear();
+    this.oversized.clear();
+    this.covered.clear();
     this.roots.clear();
   }
 }

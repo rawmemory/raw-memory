@@ -6,11 +6,16 @@
   "scripts": {
     "build": "tsc --noEmit && node scripts/build.mjs",
     "package": "npm run build && node scripts/package.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bench:markdown": "npm --prefix lab run bench --"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
-    "defuddle": "^0.6.6"
+    "defuddle": "^0.6.6",
+    "hast-util-from-dom": "5.0.1",
+    "hast-util-to-mdast": "10.1.4",
+    "mdast-util-gfm": "3.1.0",
+    "mdast-util-to-markdown": "2.2.6"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.312",

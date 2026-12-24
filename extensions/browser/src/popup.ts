@@ -40,6 +40,7 @@ function duration(ms: number) {
 function snapshotLabel(page: PageLiveStatus, feed: boolean) {
   if (feed) return '信息流采集已开启';
   if (page.spooled) return '网页待补传';
+  if (page.captureStage === 'preview') return '已保存正文片段';
   if (page.captured) {
     if (page.truncated) return '已保存部分内容';
     if (page.contentSource === 'metadata') return '已保存页面摘要';

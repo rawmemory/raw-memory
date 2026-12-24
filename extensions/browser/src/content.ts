@@ -4,8 +4,8 @@
  *    + scroll depth meter.
  * 2. Captures zero-friction implicit highlights (`selectionchange` held > 1.2s) and `copy`
  *    events as separate observations, independent of the page capture threshold.
- * 3. Extracts clean Markdown via Defuddle/Readability once dwell >= minDwellMs (or on excerpt /
- *    manual Pin with optional note) and sends to MV3 background worker (with offline spooling).
+ * 3. Samples default foreground reads at 10 seconds, then extracts clean Markdown once
+ *    dwell >= minDwellMs or on excerpt / manual Pin. Send both to the MV3 worker for spooling.
  * 4. Handles SPA route changes cleanly (history.pushState / replaceState / popstate + fallback)
  *    and refreshes the non-intrusive Shadow-DOM Promnesia Contextual Sidebar.
  */
@@ -13,6 +13,7 @@
 import { fillFieldsInDocument } from './blind_fill';
 import { buildContentNote, noteAnchor, type NoteAnchor } from './content_note';
 import { ReadingProgress, readingLength } from './reading';
+import { readingPreview } from './reading_preview';
 import { FeedObserver, isFeedSelection } from './feed';
 import { ObjectObserver } from './object_observer';
 import { eligibleObjectUrl } from './object_policy';
@@ -28,7 +29,7 @@ import {
   redactInlineSecrets,
   stableShortHash,
 } from './sanitizer';
-import { parseSettings } from './types';
+import { DEFAULT_SETTINGS, parseSettings } from './types';
 import type {
   BrowserRawEvent,
   ClipPrivacySetting,
@@ -50,6 +51,7 @@ const SPA_DEBOUNCE_MS = 800;
 const SPA_MAX_WAIT_MS = 4_000;
 const SPA_SETTLEMENT_CHAR_TARGET = 600;
 const MAX_UPGRADE_ATTEMPTS = 3;
+const PREVIEW_DWELL_MS = 10_000;
 
 let settings: ExtensionSettings | null = null;
 let incognito = false;
@@ -67,6 +69,9 @@ let pageSpooled = false;
 let pageSeq = 0;
 let deliveredThrough = 0;
 let currentUrl = window.location.href;
+// A preview and a full capture share one source_id. Only a full capture
+// satisfies the article gate or stops excerpt-triggered extraction.
+let previewState: 'ready' | 'attempted' | 'pending' | 'saved' = 'ready';
 let captured = false;
 let capturedCharCount = 0;
 let capturedHash = '';
@@ -362,7 +367,24 @@ function resume() {
     }, 1200);
   }
   updateScrollDepth();
-  tickTimer = window.setTimeout(tick, 3000);
+  scheduleTick(!site);
+}
+
+function previewEnabled() {
+  return settings?.minDwellMs === DEFAULT_SETTINGS.minDwellMs && settings.trackReading !== false;
+}
+
+function scheduleTick(ordinaryPage: boolean) {
+  // Align the existing foreground timer with both gates, including after a
+  // pause. Never install a second polling loop or delay the 10s gate to 12s.
+  let delay = 3000;
+  if (ordinaryPage && !captured && previewEnabled()) {
+    const dwell = tracker.getDwellMs();
+    const gate = previewState === 'ready' && inFlightSession !== sessionKey && dwell < DEFAULT_SETTINGS.minDwellMs
+      ? PREVIEW_DWELL_MS : DEFAULT_SETTINGS.minDwellMs;
+    if (dwell < DEFAULT_SETTINGS.minDwellMs) delay = Math.max(1, Math.min(delay, gate - dwell));
+  }
+  tickTimer = window.setTimeout(tick, delay);
 }
 
 let failedExtractions = 0;
@@ -384,7 +406,13 @@ function tick() {
   recordProgress('checkpoint', now);
   observer?.checkpoint(now);
   objects?.checkpoint(now);
-  if (!feedSite(currentUrl) && settings && tracker.getDwellMs(now) >= settings.minDwellMs) {
+  const dwell = tracker.getDwellMs(now);
+  const ordinaryPage = !feedSite(currentUrl);
+  if (ordinaryPage && settings && dwell < settings.minDwellMs && dwell >= PREVIEW_DWELL_MS
+      && previewEnabled() && previewState === 'ready' && !captured && inFlightSession !== sessionKey) {
+    previewState = 'attempted';
+    void emitPageEvent({ preview: true });
+  } else if (ordinaryPage && settings && dwell >= settings.minDwellMs) {
     if (!captured && failedExtractions < 3 && inFlightSession !== sessionKey) {
       // Install only after the reading gate, during the bounded extraction window.
       if (!failedExtractions) installHydrationObserver();
@@ -395,7 +423,7 @@ function tick() {
       void emitPageEvent({ force: false, allowUpgrade: true });
     }
   }
-  tickTimer = window.setTimeout(tick, 3000);
+  scheduleTick(ordinaryPage);
 }
 
 function observeLinkOrReaction(event: MouseEvent) {
@@ -899,6 +927,7 @@ function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
 }
 
 async function emitPageEvent(opts: {
+  preview?: boolean;
   force?: boolean;
   pinned?: boolean;
   note?: string;
@@ -912,7 +941,7 @@ async function emitPageEvent(opts: {
   format?: ContentFormat;
   reason?: string;
 }> {
-  const { force = false, pinned = false, note, allowUpgrade = false, syncOnly = false } = opts;
+  const { preview = false, force = false, pinned = false, note, allowUpgrade = false, syncOnly = false } = opts;
   // Timeline views use individual, local-only items. Never archive the whole
   // scroll buffer (including preloaded posts or private panes) as an article.
   if (feedSite(currentUrl)) return { ok: false, reason: 'scoped_feed' };
@@ -938,7 +967,7 @@ async function emitPageEvent(opts: {
   }
 
   const dwellMs = tracker.getDwellMs();
-  if (!force && !pinned && dwellMs < settings.minDwellMs && excerpts.length === 0) {
+  if (!preview && !force && !pinned && dwellMs < settings.minDwellMs && excerpts.length === 0) {
     lastSkipReason = 'dwell_below_threshold';
     return { ok: false, reason: lastSkipReason };
   }
@@ -956,9 +985,11 @@ async function emitPageEvent(opts: {
   const captureUrl = currentUrl;
   const captureSession = sessionKey;
   const seq = ++captureSeq;
-  inFlightSession = captureSession;
+  // The transport may still be pending when a copy or the full gate fires.
+  // A higher sequence always wins, including offline and out-of-order delivery.
+  if (!preview) inFlightSession = captureSession;
   try {
-    const article = syncOnly
+    const article = preview ? readingPreview(document, location.href) : syncOnly
       ? extractPageArticle(document, captureUrl)
       : await extractPageArticleAsync(document, captureUrl, {
           blockedDomains: settings.blockedDomains,
@@ -977,6 +1008,13 @@ async function emitPageEvent(opts: {
       return { ok: false, reason: lastSkipReason };
     }
 
+    if (!article) return { ok: false, reason: 'no_preview' };
+    // A login wall or disappearing SPA must not replace a readable sample
+    // with an empty result or a description from a metadata tag.
+    if (!pinned && (previewState === 'pending' || previewState === 'saved')
+        && (article.markdown.length < 40 || article.contentSource === 'metadata')) {
+      return { ok: false, reason: 'keep_preview' };
+    }
     if (article.markdown.length < 40 && excerpts.length === 0 && !note) {
       lastSkipReason = 'content_too_short';
       return {
@@ -1041,7 +1079,7 @@ async function emitPageEvent(opts: {
         ...captureContext(captureUrl, captureSession, seq),
         content_source: article.contentSource,
         content_observed_at_ms: observedAt,
-        original_chars: article.originalChars,
+        ...(preview ? { capture_stage: 'preview' as const } : { original_chars: article.originalChars }),
         truncated: article.truncated,
         scrollable: scrollPosition() !== null,
         capture_trigger: pinned ? 'manual_pin' : force && hasExcerpts
@@ -1069,12 +1107,14 @@ async function emitPageEvent(opts: {
     };
 
     if (settings.clipPrivacyTier === 'local_only' && (hasExcerpts || pinned)) event.privacy = { tier: 'local_only' };
+    if (preview) previewState = 'pending';
     const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
     const ok = Boolean(resp?.ok || resp?.spooled);
-    if (ok && captureSession === sessionKey && !pinned) {
+    if (ok && captureSession === sessionKey && !pinned && seq > pageSeq) {
       pageSeq = seq;
       pageSpooled = Boolean(resp?.spooled) && seq > deliveredThrough;
-      captured = true;
+      previewState = preview ? 'saved' : 'attempted';
+      captured = !preview;
       lastSource = article.contentSource;
       wasTruncated = article.truncated;
       lastExtractor = article.extractor;
@@ -1099,7 +1139,8 @@ async function emitPageEvent(opts: {
   } catch {
     return { ok: false, reason: 'runtime_send_failed' };
   } finally {
-    if (inFlightSession === captureSession) {
+    if (preview && captureSession === sessionKey && previewState === 'pending') previewState = 'attempted';
+    if (!preview && inFlightSession === captureSession) {
       inFlightSession = null;
     }
   }
@@ -1322,6 +1363,7 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
   lastScrollable = false;
   lastSource = undefined;
   wasTruncated = pageSpooled = false;
+  previewState = 'ready';
   captured = false;
   capturedCharCount = 0;
   capturedHash = '';
@@ -1632,7 +1674,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         domain: extractDomain(currentUrl),
         dwellMs: Math.round(tracker.getDwellMs()),
         scrollDepth: tracker.getScrollDepth(),
-        captured,
+        captured: captured || previewState === 'saved',
+        captureStage: previewState === 'saved' ? 'preview' : undefined,
         excerptCount: excerpts.length,
         blocked,
         operationCount, copyCount, scrollable: scrollPosition() !== null,

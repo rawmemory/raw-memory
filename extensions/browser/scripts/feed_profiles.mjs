@@ -6,7 +6,7 @@ import { delimiter } from 'node:path';
 const selector = /^(?:(?:[a-z][a-z0-9-]*)(?:\.[\w-]+)?|\.[\w-]+)?(?:\[(?:data-testid|role|slot|itemprop)=[A-Za-z_][\w-]*\])?$/;
 const route = /^\/(?:(?:[a-zA-Z0-9_-]+|:user|:id|:hex24|:key|:slug)(?:\/(?:[a-zA-Z0-9_-]+|:user|:id|:hex24|:key|:slug))*)?$/;
 const keys = ['schema', 'name', 'hosts', 'routes', 'exclude', 'permalink', 'controls',
-  'root', 'card', 'text', 'author', 'link', 'detailCard', 'icons', 'semantic'];
+  'root', 'card', 'text', 'author', 'link', 'detailCard', 'detailIdAttribute', 'icons', 'semantic'];
 const plain = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const selectors = s => typeof s === 'string' && s.length <= 160 &&
   s.split(',').length <= 6 && s.split(',').every(t => !!t && selector.test(t));
@@ -45,6 +45,9 @@ export function validateProfiles(profiles) {
           action(key) && validIcon(triple)))) ||
         ![p.root, p.card, p.text, p.author].every(selectors) ||
         ('link' in p && !selectors(p.link)) ||
+        ('detailIdAttribute' in p && (!p.detailCard || typeof p.detailIdAttribute !== 'string' ||
+          !/^[a-z][a-z0-9-]{0,26}-id$/.test(p.detailIdAttribute) ||
+          !/\/:(?:id|hex24|key)$/.test(p.permalink))) ||
         ('detailCard' in p && (!selectors(p.detailCard) || !p.card.split(',').includes(p.detailCard)))) {
       throw new Error('Invalid browser observer profile');
     }

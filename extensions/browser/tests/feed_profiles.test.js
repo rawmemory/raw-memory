@@ -71,3 +71,14 @@ it('reads exact local SVG variants and leaves unrecognized or ambiguous states u
     card.remove();
   }
 });
+
+it('allows a detail identity check only on cards with a terminal ID', () => {
+  const guarded = { ...profile, detailIdAttribute: 'post-id' };
+  expect(validateProfiles([guarded])).toEqual([guarded]);
+  const { detailCard, ...noDetail } = guarded;
+  expect(() => validateProfiles([noDetail])).toThrow();
+  expect(() => validateProfiles([{ ...guarded, permalink: '/items/:hex24/:slug' }])).toThrow();
+  for (const detailIdAttribute of ['href', 'value', 'style', 'other[id]', 'data-id x', [], null]) {
+    expect(() => validateProfiles([{ ...guarded, detailIdAttribute }])).toThrow();
+  }
+});
