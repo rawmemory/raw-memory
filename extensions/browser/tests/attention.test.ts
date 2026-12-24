@@ -160,6 +160,26 @@ describe('scoped feed observation', () => {
     expect(entry(400, 449)).toBe(false);
   });
 
+  it('ignores a covered feed and reads the visible detail byline, excluding comments', () => {
+    const rule = { ...profile, card: 'article,.detail', detailCard: '.detail' };
+    const detail = document.createElement('div');
+    detail.className = 'detail';
+    detail.innerHTML = '<div role=heading hidden>Hidden</div>' +
+      '<div role=comment><div role=heading>Commenter</div></div>' +
+      '<div role=heading><a>Actual author</a></div><section>Detail</section>';
+    card.after(detail);
+    try {
+      history.replaceState(null, '', '/fixture/posts/9');
+      expect(readItem(card, rule)).toBeNull();
+      expect(readItem(detail, rule)).toMatchObject({
+        author: 'Actual author', text: 'Detail', url: location.origin + '/fixture/posts/9',
+      });
+      detail.after(detail.cloneNode(true));
+      expect(readItem(detail, rule)).toBeNull();
+    } finally { history.replaceState(null, '', url); }
+    expect(readItem(card, rule)?.author).toBe('Author');
+  });
+
   it('reads only the visible card text and a query-free identity', () => {
     expect(readItem(card, profile)).toMatchObject({ text: '海风 Post 7', author: 'Author',
       url: 'https://stream.example/fixture/posts/7', truncated: false });
@@ -261,6 +281,34 @@ describe('scoped feed observation', () => {
     done.close();
     expect(data[1].provenance.source_id).toEqual(data[0].provenance.source_id);
     expect(data[1].context.item_visible_ms).toBe(3000);
+  });
+
+  it('requires an owned visible save entry and never confirms a disappearing menu', async () => {
+    done.close();
+    done = new FeedObserver({ ...profile, semantic: ['save', 'upvote'] }, {
+      url, visit, seq: () => ++seq, dwell: () => 0, active: () => active, emit: e => data.push(e),
+    });
+    const host = document.createElement('div');
+    card.append(host);
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = '<button aria-haspopup="menu">Open</button><div role="menuitem">Save</div>';
+    const entry = shadow.lastElementChild!;
+    const detached = entry.cloneNode(true) as Element;
+    document.body.append(detached);
+    done.intent(detached, true);
+    done.intent(shadow.firstElementChild!, true);
+    done.intent(entry, false);
+    entry.textContent = 'Upvote';
+    done.intent(entry, true);
+    entry.textContent = 'Save';
+    expect(data).toHaveLength(0);
+    done.intent(entry, true);
+    entry.remove();
+    await vi.advanceTimersByTimeAsync(5100);
+    expect(data.map(e => e.kind)).toEqual(['feed_view', 'feed_reaction']);
+    expect(data[1].context).toMatchObject({
+      reaction: 'save', reaction_evidence: 'unconfirmed', item_ref: data[0].context.item_ref,
+    });
   });
 
   it('drops pending actions and timers when permission is withdrawn', async () => {

@@ -404,6 +404,7 @@ function observeLinkOrReaction(event: MouseEvent) {
   if (!observer && !objects && !anchor) return;
   // Decorative SVGs can be aria-hidden inside an otherwise visible control.
   const control = observer?.iconWrapper(target) ??
+    (observer && target.closest('[role=menuitem]')) ??
     target.closest('a[href],button,[role=button],[role=link],[role=checkbox],[role=switch]') ?? target;
   if (target.closest('form,[contenteditable],[role=textbox]') || isExcludedInteractionNode(control)) return;
   const item = event.button === 0 || anchor ? observer?.intent(control, true)

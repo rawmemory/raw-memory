@@ -47,6 +47,9 @@ function permalink(el: Element, rule: FeedRecipe): URL | null {
   // Only a configured card link, an owned timestamp or a unique detail
   // surface can identify the post. Never take an arbitrary link in its body.
   const explicit = rule.detailCard && el.matches(rule.detailCard);
+  // A detail overlay can leave the entire feed intersecting the viewport.
+  // Reject covered cards for both impressions and direct interactions.
+  if (rule.detailCard && !explicit && matchesPath(location.pathname, rule.permalink)) return null;
   if (explicit && document.querySelectorAll(rule.detailCard!).length !== 1) return null;
   const urls = new Set<string>();
   if (explicit) urls.add(location.href);
@@ -90,8 +93,19 @@ export function readItem(el: Element, rule: FeedRecipe): Item | null {
     if (fragment) raw += (raw ? ' ' : '') + fragment;
     if (raw.length > 4096) break;
   }
-  const by = el.querySelector(rule.author);
-  const author = visibleText(by && feedOwner(by, rule) === el ? by.querySelector('a') ?? by : null, rule.card, 96);
+  let author = '';
+  // Responsive detail layouts can keep a hidden header before the visible one.
+  // Keep the common feed path to one lookup and never borrow a comment author.
+  const authors = rule.detailCard && el.matches(rule.detailCard)
+    ? el.querySelectorAll(rule.author) : [el.querySelector(rule.author)];
+  for (let i = 0; i < Math.min(authors.length, 6); i++) {
+    const by = authors[i];
+    if (!by || feedOwner(by, rule) !== el) continue;
+    const name = by.querySelector('a') ?? by;
+    if (feedOwner(name, rule) !== el) continue;
+    author = visibleText(name, rule.card, 96);
+    if (author) break;
+  }
   return {
     ref: stableShortHash(url), url, text: redactInlineSecrets(raw).slice(0, 4096),
     truncated: raw.length > 4096, author: redactInlineSecrets(author).slice(0, 96),
@@ -127,13 +141,18 @@ export class FeedObserver {
   private io: IntersectionObserver;
   private mutation: MutationObserver;
   private stopped = false;
+  private readonly observedCard: string;
 
   constructor(private rule: FeedRecipe, private session: Session) {
+    // Only observe the overlay on detail routes, even if the underlying list
+    // already fills the observer budget. Route changes start a new session.
+    this.observedCard = rule.detailCard && matchesPath(new URL(session.url).pathname, rule.permalink)
+      ? rule.detailCard : rule.card;
     this.io = new IntersectionObserver(entries => {
       if (this.stopped || !session.active()) return;
       for (const entry of entries) {
         const el = entry.target;
-        if (this.roots.has(el) && el.isConnected && el.matches(this.rule.card) && inView(entry)) {
+        if (this.roots.has(el) && el.isConnected && el.matches(this.observedCard) && inView(entry)) {
           this.eligible.add(el);
           this.start(el);
         } else {
@@ -159,7 +178,7 @@ export class FeedObserver {
       if (this.stopped || !this.session.active() || !document.elementFromPoint) return;
       for (const x of [0.1, 0.3, 0.5, 0.7, 0.9]) {
         for (const y of [0.12, 0.38, 0.62, 0.88]) {
-          const el = document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest(this.rule.card);
+          const el = document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest(this.observedCard);
           if (!el || this.roots.has(el)) continue;
           if (this.roots.size >= MAX_CARDS) {
             for (const old of this.roots) {
@@ -197,9 +216,9 @@ export class FeedObserver {
 
   private observe(root: Element) {
     if (this.roots.size >= MAX_CARDS) return this.overflowed();
-    if (root.matches(this.rule.card)) this.watch(root);
+    if (root.matches(this.observedCard)) this.watch(root);
     if (!root.firstElementChild || root.matches(this.rule.card)) return;
-    for (const el of root.querySelectorAll(this.rule.card)) {
+    for (const el of root.querySelectorAll(this.observedCard)) {
       if (this.roots.size >= MAX_CARDS) return this.overflowed();
       this.watch(el);
     }
@@ -216,8 +235,8 @@ export class FeedObserver {
       if (rec.type === 'childList' && rec.removedNodes.length <= 1 && rec.addedNodes.length <= 1
           && !(rec.addedNodes[0] instanceof Element) && !(rec.removedNodes[0] instanceof Element)
           && !node.closest(this.rule.text)) continue; // Counters and animation labels.
-      if (this.roots.has(node) && !node.matches(this.rule.card)) this.forget(node);
-      const card = node.closest(this.rule.card);
+      if (this.roots.has(node) && !node.matches(this.observedCard)) this.forget(node);
+      const card = node.closest(this.observedCard);
       if (card) {
         if (this.eligible.has(card)) changed.add(card);
         else if (card === node && rec.type === 'attributes') this.watch(card);

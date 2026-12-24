@@ -264,11 +264,11 @@ const ACTIONS: [Reaction, Reaction, RegExp, RegExp][] = [
 
 // Consult only the control's accessible name, never a surrounding post or
 // button value. The label itself is discarded even for recognized actions.
-function shortLabel(root: Element): string {
+function shortLabel(root: Element, budget = 24): string {
   let count = 0, text = '';
   function collect(el: Element) {
     for (let n = el.firstChild; n; n = n.nextSibling) {
-      if (++count > 24 || text.length > 128) return;
+      if (++count > budget || text.length > 128) return;
       if (n.nodeType === Node.TEXT_NODE) text += ' ' + (n as Text).substringData(0, 129);
       if (n.nodeType !== Node.ELEMENT_NODE) continue;
       const child = n as Element;
@@ -281,10 +281,10 @@ function shortLabel(root: Element): string {
     }
   }
   collect(root);
-  return count > 24 || text.length > 128 ? '' : text.trim();
+  return count > budget || text.length > 128 ? '' : text.trim();
 }
 
-function controlName(control: Element): string {
+function controlName(control: Element, feedEntry: boolean): string {
   const by = control.getAttribute('aria-labelledby')?.trim();
   if (by) {
     if (by.length > 256) return '';
@@ -294,15 +294,18 @@ function controlName(control: Element): string {
     if (labels.some(label => !label || privateContext(label))) return '';
     return labels.map(label => shortLabel(label!)).join(' ');
   }
-  return control.getAttribute('aria-label')?.trim() || control.getAttribute('title')?.trim() || shortLabel(control);
+  // Templated menu items can include many framework comment nodes around one word.
+  return control.getAttribute('aria-label')?.trim() || control.getAttribute('title')?.trim()
+    || shortLabel(control, feedEntry ? 64 : 24);
 }
 
 // The scoped feed observer validates the full path through open shadow
 // hosts before opting in. Unscoped pages stay in the top document.
 export function classifyControl(control: Element, scopedFeed = false): { action: Reaction; state: boolean | null } | null {
-  if (!control.matches(CONTROL) || (scopedFeed ? !!control.closest(PRIVATE) : privateContext(control)) ||
+  const feedEntry = scopedFeed && control.matches('[role=menuitem]');
+  if ((!feedEntry && !control.matches(CONTROL)) || (scopedFeed ? !!control.closest(PRIVATE) : privateContext(control)) ||
       control.matches('[disabled],[aria-disabled=true i],[type=submit i],[type=reset i],[form]')) return null;
-  const label = controlName(control);
+  const label = controlName(control, feedEntry);
   if (!label || label.length > 128) return null;
   const name = label.toLowerCase().replace(/\s+/g, ' ')
     .replace(/^[\d,.]+[kmb万亿]?\s+(?:(?:likes?|votes?|bookmarks?|reposts?)[.,]?\s+)?/, '')

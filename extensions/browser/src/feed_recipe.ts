@@ -1,6 +1,8 @@
 // Only inert, build-time profiles are supported. No remote code, custom JS,
 // cookies, network requests, or arbitrary attribute extraction.
 export type FeedAction = 'like' | 'save' | 'repost' | 'upvote';
+// Exact SVG symbol IDs, bounded and disjoint across both states at build time.
+type IconState = string | string[];
 export interface FeedRecipe {
   schema: 1;
   name: string;
@@ -15,7 +17,7 @@ export interface FeedRecipe {
   controls: Partial<Record<FeedAction, [string, string]>>;
   link?: string;
   detailCard?: string;
-  icons?: Partial<Record<FeedAction, [string, string, string]>>;
+  icons?: Partial<Record<FeedAction, [string, IconState, IconState]>>;
   semantic?: FeedAction[];
 }
 

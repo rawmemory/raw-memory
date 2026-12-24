@@ -12,6 +12,20 @@ const selectors = s => typeof s === 'string' && s.length <= 160 &&
   s.split(',').length <= 6 && s.split(',').every(t => !!t && selector.test(t));
 const action = key => ['like', 'save', 'repost', 'upvote'].includes(key);
 
+function validIcon(triple) {
+  if (!Array.isArray(triple) || triple.length !== 3 || !selectors(triple[0])) return false;
+  const seen = new Set();
+  for (const state of triple.slice(1)) {
+    const ids = Array.isArray(state) ? state : [state];
+    if (!ids.length || ids.length > 4) return false;
+    for (const id of ids) {
+      if (typeof id !== 'string' || !/^[\w-]{1,40}$/.test(id) || seen.has(id)) return false;
+      seen.add(id);
+    }
+  }
+  return true;
+}
+
 export function validateProfiles(profiles) {
   const hosts = new Set();
   if (profiles.length > 16) throw new Error('Too many feed profiles');
@@ -28,8 +42,7 @@ export function validateProfiles(profiles) {
           action(key) && Array.isArray(pair) && pair.length === 2 && pair[0] !== pair[1] && pair.every(selectors)) ||
         ('semantic' in p && (!Array.isArray(p.semantic) || !p.semantic.every(action))) ||
         ('icons' in p && (!plain(p.icons) || !Object.entries(p.icons).every(([key, triple]) =>
-          action(key) && Array.isArray(triple) && triple.length === 3 && selectors(triple[0]) &&
-          triple[1] !== triple[2] && triple.slice(1).every(x => typeof x === 'string' && /^[\w-]{1,40}$/.test(x))))) ||
+          action(key) && validIcon(triple)))) ||
         ![p.root, p.card, p.text, p.author].every(selectors) ||
         ('link' in p && !selectors(p.link)) ||
         ('detailCard' in p && (!selectors(p.detailCard) || !p.card.split(',').includes(p.detailCard)))) {
