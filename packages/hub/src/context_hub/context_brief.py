@@ -18,11 +18,11 @@ from .markdown_sync import estimate_text_tokens
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .store import HubStore, HubStoreError
-from .work_lifecycle import normalize_work_lifecycle
+from .work_lifecycle import delivery_stage, normalize_work_lifecycle
 
 _DAY = 86_400_000
 _CI = ("workflow_run", "ci_run")
-_DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "milestone", "task", *_CI)
+_DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "release", "milestone", "task", *_CI)
 _DECLINED = {"declined", "decline", "cancelled", "canceled", "removed", "deleted", "completed", "done"}
 
 
@@ -166,7 +166,7 @@ def _work(conn: sqlite3.Connection, row: sqlite3.Row, ctx: dict, now: int) -> di
     if kind in _CI and (conclusion not in ("failure", "timed_out", "action_required", "startup_failure")
                         or not _current_check(conn, row, ctx)):
         return None
-    stage = normalize_work_lifecycle(
+    stage = delivery_stage(kind, ctx) if kind in {"deployment", "release"} else normalize_work_lifecycle(
         ctx.get("work_lifecycle"), state=state, status=status, conclusion=conclusion, kind=kind,
     )
     if stage not in ("blocked", "submitted_review"):

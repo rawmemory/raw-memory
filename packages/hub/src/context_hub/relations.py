@@ -42,6 +42,7 @@ from .evidence_visibility import (
     withheld_project_refs,
 )
 from .models import new_ulid, now_ms
+from .work_lifecycle import delivery_stage, is_production_shipment
 
 if TYPE_CHECKING:
     from .store import HubStore
@@ -444,10 +445,19 @@ def infer_work_item_stage(event: dict[str, Any]) -> str | None:
     # A commit mentioning a ticket does not change its upstream state.
     if kind in {"commit", "git_commit", "branch", "worktree", "release_tag"}:
         return "changed"
-    if kind == "deployment" and ctx.get("work_lifecycle") in {"released", "deployed"}:
-        production = str(ctx.get("environment") or "").strip().casefold() in {"production", "prod", "live"}
-        if ctx.get("is_production") is False or not (production or ctx.get("is_production") is True):
-            return "in_progress"
+    if kind in {"deployment", "release"}:
+        stage = delivery_stage(kind, ctx)
+        if stage and is_production_shipment(stage, kind, ctx):
+            return "released"
+        # A versioned release record can link a deployed tag to a ticket
+        # even when its publication target is unavailable for project counts.
+        if (
+            kind == "release" and stage == "deployed" and ctx.get("release_tag")
+            and not ctx.get("environment") and ctx.get("provider") != "release_manifest"
+            and ctx.get("is_production") is None and not ctx.get("local_tag_only")
+        ):
+            return "released"
+        return {"blocked": "blocked", "canceled": "cancelled", "closed": "closed"}.get(stage or "", "in_progress")
     for key in ("work_item_stage", "lifecycle_stage", "work_lifecycle", "commitment_stage", "stage"):
         raw_val = str(ctx.get(key) or "").strip().casefold().replace(" ", "_")
         if raw_val == "reschedule_or_cancel":
@@ -488,11 +498,7 @@ def infer_work_item_stage(event: dict[str, Any]) -> str | None:
         if rel in {"reschedules", "amends", "supersedes"}:
             return "changed"
     kind = str(event.get("kind") or "").strip().casefold()
-    if kind == "deployment" and ctx.get("is_production") is False:
-        return "in_progress"
     kind_map = {
-        "release": "released",
-        "deployment": "released",
         "verification": "verified",
         "acceptance": "verified",
         "commit": "in_progress",
@@ -2225,6 +2231,19 @@ def query_cross_channel_relations(
             (e["metadata"].get("stage") for e in ents if e["entity_type"] == "work_item" and e["metadata"].get("stage")),
             None,
         )
+        # Old indexed stages can predate destination checks. Recompute only
+        # from the current visible receipt without rewriting the event or index.
+        if row_wks and row["kind"] in {"release", "deployment"}:
+            try:
+                event = json.loads(row["event_json"] or "{}")
+            except (TypeError, ValueError):
+                event = {}
+            row_stage = infer_work_item_stage({
+                "kind": row["kind"], "context": event.get("context") if isinstance(event, dict) else None,
+            })
+            for ent in ents:
+                if ent["entity_type"] == "work_item" and "stage" in ent["metadata"]:
+                    ent["metadata"]["stage"] = row_stage
         row_people: list[dict[str, Any]] = []
         for e in ents:
             if e["entity_type"] == "person":

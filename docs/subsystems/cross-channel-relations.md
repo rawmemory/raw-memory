@@ -45,6 +45,8 @@ Core invariants:
 - **Lifecycle stages** (`WORK_ITEM_STAGES`):
   `proposed` → `committed` → `changed` → `in_progress` → `released` → `verified` (plus `blocked`, `cancelled`, `closed`).
 - Unifies discussions, tickets, commits, PRs, releases, commitments, and meeting conclusions onto one timeline with `stage_history` and `latest_stage`.
+- Before showing a release or deployment, re-evaluate its current receipt. Failure, cancellation, draft and pending review override a stale success label. A deployment needs a successful result and a production destination to count as shipped. An explicitly published release also qualifies. Distribution readiness alone leaves availability unknown. A deployment of a versioned tag can establish historical release linkage without proving production availability.
+- The brief, project summary and work-item timeline use the same delivery checks. Live work drops terminal or expired receipts. An authorized historical deployment can support stage history after its live lease ends. A change to private scope removes it from Agent reads. Verify with `uv run pytest tests/test_delivery_evidence.py`.
 
 ### 2.4 Temporal Supersession & Validity (`temporal`)
 - **Normalized temporal relations**: `supersedes`, `reschedules`, `cancels`, `amends`, `replaces`, `expires`.
