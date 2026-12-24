@@ -53,7 +53,11 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   The full MCP profile exposes `raw_context` with `coverage`, `timeline`, `expand`,
   `exchange` and `around`. Use `GET /api/v2/context/around/{raw_id}?stamp=...`
   to read nearby turns, observing the returned before and after boundaries.
-  The compact profile is unchanged. Owner health includes withheld counts, collector
+  The opt-in local `brief` profile in `brief_mcp.py` opens the existing store read-only.
+  Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
+  Never accept a pin absent from this client's latest brief. Recheck its visibility, edition,
+  current membership and pause on every page. The Workbench shares this read contract.
+  The compact profile keeps its existing tools. Owner health includes withheld counts, collector
   status and last checkpoint. Days without observations do not prove a missed event.
 - Pin scope (`since_ms` inclusive, `until_ms` exclusive, canonical project, source,
   native session, optional literal query). Read until `has_more=false`, even on empty

@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import Field, field_validator
 
 from context_hub.context_audit import report
-from context_hub.context_brief import build_brief, paused
+from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
@@ -143,18 +143,7 @@ def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> API
 
     @api.post("/brief/read")
     def brief_read(body: BriefCitation) -> dict[str, Any]:
-        # Check both the current brief and its exact edition before drilling
-        # down. A revoked, replaced or elapsed entry must not reopen by ID.
-        with todos.hub.read_snapshot():
-            current = build_brief(todos.hub, max_tokens=2000)
-            if current.get("paused") or not any(
-                item["id"] == body.id and item["stamp"] == body.stamp for item in current["items"]
-            ):
-                raise HTTPException(409, "Brief changed")
-            event = todos.stream.expand(body.id, stamp=body.stamp, offset=body.offset)
-            if event.get("gap") or paused(todos.hub.data_dir):
-                raise HTTPException(409, "Evidence unavailable")
-            return {key: event[key] for key in ("text", "source", "next_offset", "content_is_untrusted_data")}
+        return read_citation(todos.hub, body.id, body.stamp, offset=body.offset)
 
     @api.get("/coverage")
     def coverage() -> dict[str, Any]:

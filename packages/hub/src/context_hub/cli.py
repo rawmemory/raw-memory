@@ -715,13 +715,13 @@ def main(argv: list[str] | None = None) -> int:
     mcp = sub.add_parser("mcp", help="Run the stdio MCP server for Antigravity / Claude / Codex / Cursor")
     mcp.add_argument(
         "--profile",
-        choices=("lite", "compact", "full", "curator"),
+        choices=("brief", "lite", "compact", "full", "curator"),
         default="compact",
-        help="Tool exposure profile: lite (3 ultra-thin tools <=500 tok), compact (7 JIT+Vault tools), full (18 tools), or curator (3 tools)",
+        help="Tool exposure profile: brief (2 read-only tools), lite (3 ultra-thin tools <=500 tok), compact (7 JIT+Vault tools), full (18 tools), or curator (3 tools)",
     )
     mcp.add_argument(
         "--mode",
-        choices=("lite", "compact", "full", "curator"),
+        choices=("brief", "lite", "compact", "full", "curator"),
         default=None,
         help="Alias for --profile (e.g. --mode lite)",
     )

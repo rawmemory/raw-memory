@@ -372,3 +372,22 @@ def build_brief(
                     del peer["overlaps"]
             result["truncated"] = True
     return result
+
+
+def read_citation(
+    store: HubStore, raw_id: str, stamp: str, *, offset: int = 0, project: str | None = None,
+    max_tokens: int = 2000, transport: bool = False,
+) -> dict[str, Any]:
+    """Recheck the same projection and edition in one snapshot, including on continuation."""
+    with store.read_snapshot():
+        current = build_brief(store, project=project, max_tokens=max_tokens, transport=transport)
+        if current.get("paused") or not any(
+            item["id"] == raw_id and item["stamp"] == stamp for item in current["items"]
+        ):
+            raise HubStoreError("Brief changed", 409)
+        event = RawContext(store).expand(raw_id, stamp=stamp, offset=offset)
+        if event.get("gap") or paused(store.data_dir):
+            raise HubStoreError("Evidence unavailable", 409)
+        return {
+            key: event[key] for key in ("text", "source", "next_offset", "content_is_untrusted_data")
+        }

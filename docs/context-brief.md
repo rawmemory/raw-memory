@@ -16,7 +16,13 @@
 
 `ID` 和 `STAMP` 分别取同一条结果的 `id` 和 `stamp`。对决定，展开的是其中一条原始依据。决定本身另有 `decision_id`。遇到内容已更新、权限变化、暂停、缺失或过期，刷新再判断。不要用旧摘录代替当前证据。长正文可继续传 `--offset`，值取上页的 `next_offset`。
 
-本地脚本用 CLI 可避免维护会话。连续多次调用时，可复用 `raw-memory mcp --profile compact` 的 stdio 会话。云端经过已授权的 HTTP MCP 使用 `memories:read`，简报只接受 `shareable` 的证据。保持本机工作台和数据库在本机。云端接入不需要暴露工作台端口。详见 [Agent 安装说明](AGENT_INSTALL.md)。
+本地脚本按需调用 CLI。需要连续提问时，可复用 `raw-memory mcp --profile brief` 的 stdio 会话，只读打开已有库，旧库也不会因此升级。这个配置只有两个工具，不暴露个人资料、资料库工具、记忆写入或派发入口。
+
+1. 调用 `get_brief(project="sample", budget=1000)`。省略 `project` 可看全局。
+2. 从 `structuredContent.items` 取同一条的 `id` 和 `stamp`，调用 `expand_evidence(id=..., stamp=...)`。长文续读通过 `offset=next_offset`。
+3. 每次取简报会替换本次会话可用的引用。跨会话引用、过时内容、超出当前日程窗口的记录，以及暂停期间的请求都会被拒绝。重新获取后再判断。
+
+通用记忆工作流可复用 `raw-memory mcp --profile compact` 的 stdio 会话。云端经过已授权的 HTTP MCP 使用 `memories:read`，简报只接受 `shareable` 的证据。保持本机工作台和数据库在本机。云端接入不需要暴露工作台端口。详见 [Agent 安装说明](AGENT_INSTALL.md)。
 
 ## 哪些信息值得第一屏展示
 

@@ -453,3 +453,119 @@ def test_partial_cancellation_and_malformed_snapshot_do_not_create_a_blocker(hub
     with hub._tx(True) as db:
         db.execute("UPDATE raw_events SET event_json = '[]' WHERE id = 'ev_damaged'")
     assert ids(hub) == {"ev_real": "meeting"}
+
+
+def test_readonly_brief_server_has_two_tools_and_keeps_only_current_pins(hub):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from context_hub.mcp_server import measure_mcp_profile_tokens
+
+    at = now_ms() + HOUR
+    put(hub, "local", at, tier="local_only")
+    put(hub, "paper", at)
+    put(hub, "kite", at, project="other")
+    assert measure_mcp_profile_tokens("brief")["total_tokens"] <= 500
+    server = build_mcp_server(hub, profile="brief", allow_local_only_curation=True)
+
+    async def run():
+        tools = await server.list_tools()
+        assert {t.name for t in tools} == {"get_brief", "expand_evidence"}
+        assert all(t.annotations.readOnlyHint and not t.annotations.openWorldHint for t in tools)
+        assert not await server.list_resources() and not await server.list_prompts()
+
+        async def get(project):
+            result = await server.call_tool("get_brief", {"project": project})
+            assert "ev_local" not in result.model_dump_json()
+            item, = result.structuredContent["items"]
+            return {"id": item["id"], "stamp": item["stamp"]}
+
+        paper = await get("paper-kites")
+        assert paper["id"] == "ev_paper"
+        other = build_mcp_server(hub, profile="brief")
+        with pytest.raises(ToolError, match="Refresh"):
+            await other.call_tool("expand_evidence", paper)
+        _, detail = await server.call_tool("expand_evidence", paper)
+        assert detail == {
+            "text": "paper", "content_is_untrusted_data": True,
+            "next_offset": None, "source": "calendar.local",
+        }
+        kite = await get("other")
+        with pytest.raises(ToolError, match="Refresh"):
+            await server.call_tool("expand_evidence", paper)
+        with pytest.raises(ToolError, match="Refresh"):
+            await server.call_tool("expand_evidence", dict(kite, stamp=paper["stamp"]))
+        put(hub, "kite", at, project="other", title="changed")
+        with pytest.raises(ToolError, match="changed"):
+            await server.call_tool("expand_evidence", kite)
+        newer = await get("other")
+        hub.update_raw_privacy(newer["id"], "local_only")
+        with pytest.raises(ToolError, match="changed"):
+            await server.call_tool("expand_evidence", newer)
+        pin = await get("paper-kites")
+        with pytest.raises(ToolError):
+            await get(" ")
+        with pytest.raises(ToolError, match="Refresh"):
+            await server.call_tool("expand_evidence", pin)
+
+    asyncio.run(run())
+
+
+def test_brief_revalidates_membership_on_every_page_and_pause(hub, monkeypatch):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    at = now_ms() + HOUR
+    put(hub, "long", at, title="ABC " * 1500)
+    server = build_mcp_server(hub, profile="brief")
+    pause = hub.data_dir / "agent_pause_snapshot.json"
+
+    async def run():
+        reply = await server.call_tool("get_brief", {})
+        item, = reply.structuredContent["items"]
+        pin = {"id": item["id"], "stamp": item["stamp"]}
+        _, page = await server.call_tool("expand_evidence", pin)
+        assert page["next_offset"] == 4000
+        _, more = await server.call_tool("expand_evidence", dict(pin, offset=4000))
+        assert more["text"] and more["next_offset"] is None
+        with monkeypatch.context() as patch:
+            patch.setattr(context_brief, "now_ms", lambda: at + 2 * HOUR)
+            with pytest.raises(ToolError, match="changed"):
+                await server.call_tool("expand_evidence", dict(pin, offset=4000))
+        await server.call_tool("get_brief", {})
+        pause.write_text("{")
+        with pytest.raises(ToolError):
+            await server.call_tool("expand_evidence", pin)
+        response = await server.call_tool("get_brief", {})
+        assert response.structuredContent == {"paused": True, "items": []}
+        pause.unlink()
+        with pytest.raises(ToolError, match="Refresh"):
+            await server.call_tool("expand_evidence", pin)
+
+    asyncio.run(run())
+
+
+def test_brief_stdio_uses_readonly_store_without_any_registration(tmp_path, monkeypatch):
+    import contextlib
+
+    from context_hub import mcp_server
+
+    with contextlib.closing(HubStore(tmp_path)) as hub:
+        put(hub, "proof", now_ms() + HOUR)
+    before = (tmp_path / "hub.sqlite3").read_bytes()
+    seen = []
+
+    def intercept(store, *, profile, allow_local_only_curation):
+        assert profile == "brief" and store.read_only
+        with store.read_snapshot() as con:
+            assert con.execute("PRAGMA query_only").fetchone()[0] == 1
+        server = build_mcp_server(store, profile=profile)
+        monkeypatch.setattr(server, "run", lambda transport: seen.append(transport))
+        return server
+
+    monkeypatch.setattr(mcp_server, "build_mcp_server", intercept)
+    assert main(["--data-dir", str(tmp_path), "mcp", "--profile", "brief"]) == 0
+    assert seen == ["stdio"]
+    assert before == (tmp_path / "hub.sqlite3").read_bytes()
+    absent = tmp_path / "missing"
+    with pytest.raises(FileNotFoundError):
+        mcp_server.run_stdio_mcp(absent, profile="brief")
+    assert not absent.exists()
