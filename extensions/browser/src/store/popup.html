@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Read for Agent</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon-48.png" width="26" height="26" alt="">
+    <strong>Read for Agent</strong><span id="status" role="status"></span>
+  </header>
+  <main>
+    <section id="welcome" hidden>
+      <h1 data-copy="headline"></h1>
+      <p data-copy="why"></p>
+      <p data-copy="where"></p>
+      <fieldset>
+        <legend data-copy="options"></legend>
+        <label><input type="checkbox" id="feed"><span data-copy="feed"></span></label>
+        <label><input type="checkbox" id="links"><span data-copy="links"></span></label>
+        <label><input type="checkbox" id="share"><span data-copy="share"></span></label>
+      </fieldset>
+      <p class="hint" data-copy="permission"></p>
+      <button id="accept" class="primary" data-copy="accept"></button>
+      <button id="decline" data-copy="decline"></button>
+    </section>
+    <section id="repair" hidden>
+      <h1 data-copy="damaged"></h1>
+      <p data-copy="resetInfo"></p>
+      <button id="reset" data-copy="reset"></button>
+    </section>
+    <section id="active" hidden>
+      <h1 id="domain"></h1>
+      <p id="snapshot"></p>
+      <div id="actions">
+        <button id="clip" class="primary" data-copy="clip" hidden></button>
+        <button id="pin" data-copy="pin" hidden></button>
+        <button id="block" hidden></button>
+      </div>
+      <aside>
+        <div class="row"><strong data-copy="target"></strong><span id="delivery"></span></div>
+        <p id="scope"></p><p id="queue"></p>
+        <button id="retry" data-copy="retry" hidden></button>
+        <button id="open" data-copy="open"></button>
+      </aside>
+      <details>
+        <summary data-copy="manage"></summary>
+        <p data-copy="effect"></p>
+        <button id="stop" data-copy="stop"></button>
+      </details>
+    </section>
+    <section id="feedback" hidden>
+      <span role="status" id="message"></span><button id="undo" data-copy="undo" hidden></button>
+    </section>
+  </main>
+  <footer><span>Raw Memory</span><a href="https://rawmemory.app/privacy" target="_blank" rel="noreferrer noopener" data-copy="privacy"></a></footer>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

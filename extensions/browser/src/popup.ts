@@ -16,7 +16,7 @@ let workbench = '';
 let currentTab: chrome.tabs.Tab | undefined;
 let domain = '';
 let pinStatus: 'none' | 'marked' | 'queued' = 'none';
-let lastClip: Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> | undefined;
+let lastClip: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> & { clipTabId?: number }) | undefined;
 
 function feedback(text = '', clip?: typeof lastClip) {
   lastClip = clip;
@@ -286,7 +286,7 @@ async function capture(clip: boolean) {
   showNote(false);
   if (clip) {
     feedback(res.spooled ? '已暂存，待补传' : '已剪藏选中文字',
-      { sourceId: res.sourceId, activeHubUrl: res.activeHubUrl });
+      { sourceId: res.sourceId, activeHubUrl: res.activeHubUrl, clipTabId: tab.id });
   } else {
     pinStatus = res.spooled ? 'queued' : 'marked';
     feedback();
@@ -363,7 +363,8 @@ document.addEventListener('DOMContentLoaded', () => {
   action('undoClipBtn', async () => {
     if (!lastClip?.sourceId) return;
     const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', ...lastClip }).catch(() => null);
-    feedback(res?.ok ? '已撤销剪藏' : '未能撤销，请重试', res?.ok ? undefined : lastClip);
+    const success = res?.removedFromSpool && !res?.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏';
+    feedback(res?.ok ? success : '未能撤销，请重试', res?.ok ? undefined : lastClip);
     if (res?.ok) await refresh();
   });
   action('flushBtn', async () => {

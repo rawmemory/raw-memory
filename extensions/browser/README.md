@@ -2,6 +2,8 @@
 
 Local-first Manifest V3 extension for Chrome / Arc / Ego Lite / Edge / Brave (part of the **`X for Agent`** family powering **[Raw Memory](../../README.md)**):
 
+There are two independent packages. The desktop companion described below is the local installation. The [store review build](#store-review-build) starts with collection off and has its own permission flow. Do not enable both in the same browser profile. Each installation creates independent visit identifiers.
+
 See [浏览器上下文的证据边界](../../docs/browser-context.md) for attribution, privacy settings, known gaps and end-to-end verification. Use the matching Hub and Workbench versions. Foreground summaries and observed link navigation are enabled by default and locked to this device. Detailed click, scroll, submit and foreground events are opt-in. The sidebar is off on first install. No popup interaction is needed.
 
 **Generic interaction prototype** — Enable 「通用内容与互动（实验）」 once in Settings for local object visibility, interaction outcomes and foreground media progress. It is off by default and requires a matching Hub. The observer uses semantic markup on eligible top-level pages. Scoped sites keep their existing route restrictions. See [the local test plan](../../docs/browser-context.md#通用内容与互动实验) for coverage and performance checks.
@@ -42,3 +44,15 @@ npm --prefix extensions/browser run package
 The packager checks the manifest name, description and version. It copies the nine reviewed runtime assets into a temporary folder, checks for linked files, and normalizes their times and modes. Unrelated development files stay out of the archive.
 
 Check the ZIP and its SHA-256 sidecar in `extensions/browser/dist-release/`. The browser numeric version is `0.5.0` and the display version is `0.5.0-beta.9`.
+
+## Store review build
+
+With the same reviewed profile inputs, run `npm --prefix extensions/browser run package:store`. The build writes `dist-store/` and `dist-release/read-for-agent-store-v0.5.0.zip` with a SHA-256 sidecar. It never updates a desktop installation. A local ZIP or an unpacked test build does not imply publication, review approval or automatic updates.
+
+1. Start a matching local Hub. In a clean test profile on Chromium 120 or newer, load the extracted ZIP. Before consent, confirm that no reading script is registered. The extension does not inspect the active page in the welcome panel.
+2. Open the popup. Read the disclosure and choose whether to include supported feeds, links between pages, or access for authorized agents. All three options start off. Agree and grant access to HTTP and HTTPS pages in the browser prompt. Denying either step keeps reading off. Reload previously open pages.
+3. Read a test article, save a selection, undo it, and save the same selection again. The earlier record stays withdrawn. Check the preview, full capture, pending count and delivery status separately. In the default scope, verify that saved records are local only. Opting into Workbench access never overrides a stricter source rule.
+4. Pause a site from its tab to exclude it from this extension. Browser history import has separate desktop controls. Stop under **Manage access** to remove site access, unregister the script and clear unsent items. Manage delivered records in Workbench. After a fresh consent, old documents must reload to start a new session.
+5. Disconnect the Hub, save a selection, restart the browser, reconnect the Hub and retry. Check that only one copy was delivered. Repeat with access revoked before reconnecting and confirm that nothing queued is sent. A damaged exclusion list requires an explicit repair and fresh consent.
+
+The store build grants only loopback host patterns at install time. Delivery uses the two fixed HTTP endpoints on `127.0.0.1`, ports 8765 and 8741. It uses storage for settings and pending records, alarms for retries, idle state to avoid crediting unattended reading, context menus for manual saves and scripting to register the reader after consent. There is no static content script, incognito access, desktop pairing or form fill. Packaging checks the emitted scripts and permission sets. See the [privacy policy](https://rawmemory.app/privacy).

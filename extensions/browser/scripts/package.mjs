@@ -5,17 +5,19 @@ import {
   utimesSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
-import { files, releaseManifest } from './release_manifest.mjs';
+import { files, releaseManifest, validateReader } from './release_manifest.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const dist = resolve(root, 'dist');
+const store = process.argv.includes('--store');
+const dist = resolve(root, store ? 'dist-store' : 'dist');
 const outDir = resolve(root, 'dist-release');
 
 // Always build the archive from reviewed inputs, even if dist/ holds a development build.
-execFileSync(process.execPath, [resolve(root, 'scripts/build.mjs'), '--release'], { cwd: root, stdio: 'inherit' });
+execFileSync(process.execPath, [resolve(root, 'scripts/build.mjs'), '--release', ...(store ? ['--store'] : [])], { cwd: root, stdio: 'inherit' });
 
 const manifest = releaseManifest(dist);
-const zipName = `read-for-agent-mv3-v${manifest.version}.zip`;
+if (store) validateReader(dist, manifest);
+const zipName = `read-for-agent-${store ? 'store' : 'mv3'}-v${manifest.version}.zip`;
 mkdirSync(outDir, { recursive: true });
 const stage = mkdtempSync(resolve(outDir, '.mv3-'));
 try {

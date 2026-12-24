@@ -95,6 +95,7 @@ export class EventSpool {
 
   private writes: Promise<unknown> = Promise.resolve();
   private flushing?: Promise<{ sent: number; remaining: number }>;
+  private sending?: { ids: Set<string>; done: Promise<Delivery> };
 
   // Chrome storage has no compare-and-swap. All writers live in one worker.
   private update<T>(write: () => Promise<T>): Promise<T> {
@@ -105,6 +106,13 @@ export class EventSpool {
 
   async lost(): Promise<number> {
     return Number(await this.storage.get(SPOOL_STORAGE_KEY + '_lost')) || 0;
+  }
+
+  clear(): Promise<void> {
+    return this.update(async () => {
+      this.deferred.clear();
+      await this.storage.set(SPOOL_STORAGE_KEY, []);
+    });
   }
 
   enqueue(event: BrowserRawEvent): Promise<number> {
@@ -141,6 +149,17 @@ export class EventSpool {
 
   removeBySourceId(sourceId: string): Promise<boolean> {
     return this.update(() => this.remove(sourceId));
+  }
+
+  // Withdrawal and starting a batch share the same serialization boundary.
+  // Wait outside the write lock, and only for a request carrying this clip.
+  async withdraw(sourceId: string) {
+    const { removed, pending } = await this.update(async () => {
+      const pending = this.sending?.ids.has(sourceId) ? this.sending.done : undefined;
+      return { pending, removed: await this.remove(sourceId) };
+    });
+    if (pending) await pending.catch(() => false);
+    return { removed, needsReceipt: !!pending };
   }
 
   private async remove(sourceId: string): Promise<boolean> {
@@ -180,35 +199,46 @@ export class EventSpool {
       // A policy failure or an older Hub must not cause a retry storm.
       if (rejected >= REJECTION_BUDGET) return false;
       const wanted = new Set(batch.map(item => item.provenance.source_id));
-      const current = new Set((await this.list())
-        .filter(item => wanted.has(item.provenance.source_id)).map(item => JSON.stringify(item)));
-      const chunk = batch.filter(item => eligible(item) && current.has(JSON.stringify(item)));
-      if (!chunk.length) return true;
-      const result = await sender(chunk);
-      if (result === false) return false;
-      if (result === 'rejected' || result === 'deleted') {
-        if (result === 'rejected') rejected++;
-        if (chunk.length > 1) {
-          const mid = Math.floor(chunk.length / 2);
-          return await deliver(chunk.slice(0, mid)) && await deliver(chunk.slice(mid));
-        }
-        if (result === 'rejected') {
-          this.deferred.set(revision(chunk[0]), Date.now() + 60_000);
-          if (this.deferred.size > this.maxItems) this.deferred.delete(this.deferred.keys().next().value!);
-          return true;
-        }
-      } else {
-        sent += chunk.length;
-      }
-      const acknowledged = new Set(chunk.map(item => JSON.stringify(item)));
-      // Never hold the write lock over the network. Keep newer revisions and
-      // newly arrived events, and do not restore concurrently revoked clips.
-      await this.update(async () => {
-        const rest = (await this.list()).filter(item =>
-          !wanted.has(item.provenance.source_id) || !acknowledged.has(JSON.stringify(item)));
-        await this.storage.set(SPOOL_STORAGE_KEY, rest);
+      const request = await this.update(async () => {
+        const current = new Set((await this.list())
+          .filter(item => wanted.has(item.provenance.source_id)).map(item => JSON.stringify(item)));
+        const chunk = batch.filter(item => eligible(item) && current.has(JSON.stringify(item)));
+        if (!chunk.length) return;
+        const acknowledged = new Set(chunk.map(item => JSON.stringify(item)));
+        const done = Promise.resolve().then(() => sender(chunk));
+        this.sending = { ids: new Set(chunk.map(item => item.provenance.source_id)), done };
+        return { chunk, acknowledged, done };
       });
-      return true;
+      if (!request) return true;
+      const { chunk, acknowledged, done } = request;
+      try {
+        const result = await done;
+        if (result === false) return false;
+        if (result === 'rejected' || result === 'deleted') {
+          if (result === 'rejected') rejected++;
+          if (chunk.length > 1) {
+            const mid = Math.floor(chunk.length / 2);
+            return await deliver(chunk.slice(0, mid)) && await deliver(chunk.slice(mid));
+          }
+          if (result === 'rejected') {
+            this.deferred.set(revision(chunk[0]), Date.now() + 60_000);
+            if (this.deferred.size > this.maxItems) this.deferred.delete(this.deferred.keys().next().value!);
+            return true;
+          }
+        } else {
+          sent += chunk.length;
+        }
+        // Never hold the write lock over the network. Keep newer revisions and
+        // newly arrived events, and do not restore concurrently revoked clips.
+        await this.update(async () => {
+          const rest = (await this.list()).filter(item =>
+            !wanted.has(item.provenance.source_id) || !acknowledged.has(JSON.stringify(item)));
+          await this.storage.set(SPOOL_STORAGE_KEY, rest);
+        });
+        return true;
+      } finally {
+        if (this.sending?.done === done) this.sending = undefined;
+      }
     };
     for (let i = 0; i < items.length; i += batchSize) {
       if (!await deliver(items.slice(i, i + batchSize))) break;

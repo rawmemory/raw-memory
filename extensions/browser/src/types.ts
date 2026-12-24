@@ -142,13 +142,16 @@ export interface ExtensionSettings {
   trackFeed?: boolean;
   trackLinks?: boolean;
   browserLabel?: string;
+  readerSession?: string;
+  readerDisclosure?: number;
+  readerShare?: boolean;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   hubUrl: 'http://127.0.0.1:8765',
   ownerToken: '',
   browserLabel: '',
-  vaultExtensionToken: '',
+  ...(!__READER_STORE__ && { vaultExtensionToken: '' }),
   enabled: true,
   sidebarEnabled: false,
   trackReading: true,
@@ -170,7 +173,8 @@ export function parseSettings(value: unknown): ExtensionSettings | null {
   if (![next.enabled, next.sidebarEnabled, next.recordActivity, next.trackReading, next.trackFeed, next.trackLinks, next.trackObjects]
           .every(v => typeof v === 'boolean') ||
       !Array.isArray(next.blockedDomains) || !next.blockedDomains.every(v => typeof v === 'string') ||
-      ![next.ownerToken, next.vaultExtensionToken, next.browserLabel, next.hubUrl].every(v => typeof v === 'string') ||
+      (!__READER_STORE__ && typeof next.vaultExtensionToken !== 'string') ||
+      ![next.ownerToken, next.browserLabel, next.hubUrl].every(v => typeof v === 'string') ||
       !['auto', 'local_only', 'shareable'].includes(next.clipPrivacyTier || '') ||
       !Number.isSafeInteger(next.minDwellMs) || next.minDwellMs < 0) return null;
   return next;

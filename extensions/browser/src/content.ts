@@ -1,4 +1,5 @@
 import { PendingNavigation } from './navigation';
+import { readerSettings, readerTab } from './store/policy';
 /**
  * Content script:
  * 1. Drives 3-layer effective dwell timer (page visibility ∩ window focus ∩ chrome.idle)
@@ -273,7 +274,12 @@ let estimateAttempted = false;
 let lastScrollable = false;
 const observations: BrowserRawEvent[] = [];
 
+function pageRequest(message: object) {
+  return chrome.runtime.sendMessage(__READER_STORE__ ? { ...message, readerSession: readerTab.session } : message);
+}
+
 function permitted(s: ExtensionSettings | null = settings, url = currentUrl) {
+  if (__READER_STORE__ && (!readerTab.session || s?.readerSession !== readerTab.session)) return false;
   if (!s?.enabled || incognito || isDomainBlocked(url, s.blockedDomains)) return false;
   const site = feedSite(url);
   return !site || (s.trackFeed !== false && feedAllowed(url, site));
@@ -284,7 +290,7 @@ function deliver() {
   observationTimer = undefined;
   while (observations.length) {
     const events = observations.splice(0, 20);
-    void chrome.runtime.sendMessage({ type: 'OBSERVATIONS', events }).catch(() => {});
+    void pageRequest({ type: 'OBSERVATIONS', events }).catch(() => {});
   }
 }
 
@@ -454,7 +460,7 @@ function observeLinkOrReaction(event: MouseEvent) {
   };
   pendingNavigation.observe(event, () => {
     if (message.visit !== sessionKey || !settings?.enabled || settings.trackLinks === false || incognito) return;
-    void chrome.runtime.sendMessage(message).catch(() => {});
+    void pageRequest(message).catch(() => {});
   });
 }
 
@@ -489,7 +495,7 @@ function activity(action: PageAction): void {
     dwell, depth: tracker.getScrollDepth(), scrollable: scrollPosition() !== null,
   });
   operationCount++;
-  void chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => {});
+  void pageRequest({ type: 'INGEST_EVENT', event }).catch(() => {});
 }
 
 function updateScrollDepth(event?: Event): void {
@@ -646,7 +652,21 @@ export function buildActiveClipEvent(params: {
   return event;
 }
 
+let visibleClip: string | undefined;
+
+export function recordClipUndo(sourceId: string): boolean {
+  const prefix = 'mv3:' + sessionKey + '#clip-';
+  if (typeof sourceId !== 'string' || !sourceId.startsWith(prefix)) return false;
+  const match = /^([a-f0-9]{16})(?:-r([1-9]\d*))?$/.exec(sourceId.slice(prefix.length));
+  if (!match) return false;
+  const epoch = revokedClipEpochs.get(match[1]) || 0;
+  if (Number(match[2] ?? 0) !== epoch) return false;
+  revokedClipEpochs.set(match[1], epoch + 1);
+  return true;
+}
+
 function removeClipToast(): void {
+  visibleClip = undefined;
   if (clipToastTimer !== null) {
     window.clearTimeout(clipToastTimer);
     clipToastTimer = null;
@@ -658,10 +678,9 @@ function showClipToast(opts: {
   sourceId: string;
   spooled?: boolean;
   activeHubUrl?: string;
-  exHash: string;
-  clippedText: string;
 }): void {
   removeClipToast();
+  visibleClip = opts.sourceId;
   const host = document.createElement('div');
   host.id = CLIP_TOAST_HOST_ID;
   host.style.position = 'fixed';
@@ -736,19 +755,17 @@ function showClipToast(opts: {
   undoBtn.addEventListener('click', () => {
     undoBtn.disabled = true;
     undoBtn.textContent = '撤销中…';
-    void chrome.runtime
-      .sendMessage({
+    void pageRequest({
         type: 'REVOKE_EVENT',
         sourceId: opts.sourceId,
         activeHubUrl: opts.activeHubUrl,
       })
       .then((res) => {
         if (res?.ok) {
-          const prevEpoch = revokedClipEpochs.get(opts.exHash) || 0;
-          revokedClipEpochs.set(opts.exHash, prevEpoch + 1);
-          excerpts = excerpts.filter((e) => e.text !== opts.clippedText);
+          recordClipUndo(opts.sourceId);
+          if (visibleClip !== opts.sourceId) return;
           dot.style.background = '#a1a1aa';
-          msgSpan.textContent = '已撤销剪藏';
+          msgSpan.textContent = res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏';
           sep.remove();
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
@@ -790,7 +807,7 @@ async function markNote(pageUrl: string, selectionText?: string) {
       return { ok: false };
     }
     const sourceId = event.provenance.source_id;
-    const res = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
+    const res = await pageRequest({ type: 'INGEST_EVENT', event });
     const queued = res?.spooled === true && res.queued > 0;
     if (res?.ok !== true && !queued) {
       receipt.fail('未能保存，请重试');
@@ -798,7 +815,7 @@ async function markNote(pageUrl: string, selectionText?: string) {
     }
     const activeHubUrl = res.activeHubUrl;
     receipt.confirm(target, queued, async () => {
-      const reply = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', sourceId, activeHubUrl });
+      const reply = await pageRequest({ type: 'REVOKE_EVENT', sourceId, activeHubUrl });
       return reply?.ok === true && reply.deleted === true;
     });
     return { ok: true, spooled: queued };
@@ -809,7 +826,7 @@ async function markNote(pageUrl: string, selectionText?: string) {
 }
 
 async function refreshSettingsFromBackground(): Promise<boolean> {
-  const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+  const cfg = await pageRequest({ type: 'GET_CONFIG' }).catch(() => null);
   if (cfg?.settings) {
     incognito = Boolean(cfg.incognito);
     if (incognito) return false;
@@ -888,15 +905,13 @@ export async function clipActiveSelection(
   // Manual clips have a separate privacy choice and can be undone. Never
   // copy them into the next automatic page payload.
   try {
-    const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
+    const resp = await pageRequest({ type: 'INGEST_EVENT', event });
     const ok = Boolean(resp?.ok || resp?.spooled);
     if (ok && requestedSession === sessionKey) {
       showClipToast({
         sourceId: event.provenance.source_id,
         spooled: Boolean(resp?.spooled),
         activeHubUrl: typeof resp?.activeHubUrl === 'string' ? resp.activeHubUrl : undefined,
-        exHash,
-        clippedText: cleanedText,
       });
     }
     return {
@@ -935,7 +950,7 @@ function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
     attention: tracker.computeAttention(Date.now(), true),
   });
   if (settings?.clipPrivacyTier === 'local_only' || feedSite(currentUrl)) event.privacy = { tier: 'local_only' };
-  void chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => {});
+  void pageRequest({ type: 'INGEST_EVENT', event }).catch(() => {});
   if (!captured && tracker.getDwellMs() >= 3000) void emitPageEvent({ force: true });
 }
 
@@ -1121,7 +1136,7 @@ async function emitPageEvent(opts: {
 
     if (settings.clipPrivacyTier === 'local_only' && (hasExcerpts || pinned)) event.privacy = { tier: 'local_only' };
     if (preview) previewState = 'pending';
-    const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
+    const resp = await pageRequest({ type: 'INGEST_EVENT', event });
     const ok = Boolean(resp?.ok || resp?.spooled);
     if (ok && captureSession === sessionKey && !pinned && seq > pageSeq) {
       pageSeq = seq;
@@ -1315,13 +1330,12 @@ function mountSidebar(items: RelatedItem[], hubUrl: string): void {
 
 async function refreshSidebarForCurrentUrl(): Promise<void> {
   relatedItems = [];
-  if (!settings?.sidebarEnabled || !permitted() || feedSite(currentUrl)) {
+  if (__READER_STORE__ || !settings?.sidebarEnabled || !permitted() || feedSite(currentUrl)) {
     removeSidebar();
     return;
   }
   const sidebarVisit = sessionKey;
-  const rel = await chrome.runtime
-    .sendMessage({ type: 'GET_RELATED', url: currentUrl })
+  const rel = await pageRequest({ type: 'GET_RELATED', url: currentUrl })
     .catch(() => null);
   if (sidebarVisit !== sessionKey || !isSameDocumentAnchorOnlyChange(currentUrl, location.href)) return;
   if (rel?.items?.length) {
@@ -1337,8 +1351,7 @@ function reportActiveTabPresence(opts?: { isUserCopy?: boolean }): void {
   if (document.visibilityState !== 'visible' || !lastWindowFocused) return;
   const targetUrl = window.location.href;
   if (!targetUrl || isDomainBlocked(targetUrl, settings.blockedDomains)) return;
-  void chrome.runtime
-    .sendMessage({
+  if (!__READER_STORE__) void pageRequest({
       type: 'REPORT_ACTIVE_TAB',
       isUserCopy: Boolean(opts?.isUserCopy),
     })
@@ -1401,7 +1414,7 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
   removeSidebar();
   if (!permitted()) tracker.update({ windowFocused: false });
   else {
-    void chrome.runtime.sendMessage({ type: 'BEGIN_VISIT', visit: sessionKey, page: pageRef(currentUrl) }).catch(() => {});
+    void pageRequest({ type: 'BEGIN_VISIT', visit: sessionKey, page: pageRef(currentUrl) }).catch(() => {});
     resume();
   }
   void refreshSidebarForCurrentUrl();
@@ -1492,7 +1505,7 @@ async function fetchConfigWithRetry(): Promise<{
     if (ms > 0) {
       await new Promise((resolve) => window.setTimeout(resolve, ms));
     }
-    const cfg = await chrome.runtime.sendMessage({
+    const cfg = await pageRequest({
       type: 'GET_CONFIG', visit: sessionKey, page: pageRef(currentUrl),
     }).catch(() => null);
     if (cfg?.settings) {
@@ -1634,9 +1647,13 @@ function applySignals(focused: boolean, active: boolean): void {
 async function synchronizeSignals(): Promise<void> {
   const generation = ++signalGeneration;
   // A duplicate pageshow or settings refresh must not split an active interval.
-  const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' }).catch(() => null);
+  const cfg = await pageRequest({ type: 'GET_CONFIG' }).catch(() => null);
   if (generation !== signalGeneration) return;
   if (!cfg?.settings || cfg.incognito) {
+    if (__READER_STORE__ && cfg?.reason === 'disabled' && settings?.enabled) {
+      settings = { ...settings, enabled: false };
+      handleRouteChange(location.href, false, true);
+    }
     applySignals(false, false);
     return;
   }
@@ -1648,8 +1665,11 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes.context_hub_settings_v1 || incognito) return;
     if (!settings) return;
-    const parsed = parseSettings(changes.context_hub_settings_v1.newValue ?? null);
-    const next = parsed ? { ...parsed, ownerToken: '', vaultExtensionToken: '' } : { ...settings, enabled: false };
+    const raw = changes.context_hub_settings_v1.newValue ?? null;
+    const parsed = __READER_STORE__ ? readerSettings(raw, true) : parseSettings(raw);
+    const next = parsed && (!__READER_STORE__ || parsed.readerSession === readerTab.session)
+      ? (__READER_STORE__ ? parsed : { ...parsed, ownerToken: '', vaultExtensionToken: '' })
+      : { ...settings, enabled: false };
     const changed = permitted(settings) !== permitted(next) || settings.browserLabel !== next.browserLabel
       || settings.trackReading !== next.trackReading || settings.trackFeed !== next.trackFeed
       || settings.trackObjects !== next.trackObjects;
@@ -1662,6 +1682,12 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'CLIP_REVOKED') {
+      const ok = recordClipUndo(msg.sourceId);
+      if (ok && msg.sourceId === visibleClip) removeClipToast();
+      sendResponse({ ok });
+      return true;
+    }
     if (msg?.type === 'PAGE_DELIVERED' && msg.visit === sessionKey && Number.isSafeInteger(msg.seq)) {
       deliveredThrough = Math.max(deliveredThrough, msg.seq);
       if (pageSeq <= deliveredThrough) pageSpooled = false;
@@ -1735,7 +1761,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       }).then((res) => sendResponse(res));
       return true;
     }
-    if (msg?.type === 'APPLY_BLIND_FILL') {
+    if (!__READER_STORE__ && msg?.type === 'APPLY_BLIND_FILL') {
       const fields = (msg.fields && typeof msg.fields === 'object') ? (msg.fields as Record<string, unknown>) : {};
       const selMap = (msg.selectorMap && typeof msg.selectorMap === 'object') ? (msg.selectorMap as Record<string, string>) : {};
       const res = fillFieldsInDocument(document, fields, selMap);
