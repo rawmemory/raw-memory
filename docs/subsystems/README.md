@@ -150,6 +150,16 @@ Only aggregates are returned. Neither route performs a migration or repairs
 an index. Recheck ledger stability after the last stream page too. A moving
 archive or an expiry during the scan requires a retry.
 
+`POST /api/todos/sources/compare` is an explicit, same-origin owner action on
+the configured local data root. Share the audit lock and call the CLI's
+`capture_audit.compare_capture` for just one tracked source. In
+`workbench_capture_audit.py`, fix the windows to 7/30/90/90 days for browser,
+local conversation, voice and clipboard with a ten-minute settling period.
+Accept no paths or time ranges. Return a closed set of states and named integer
+counts. Keep missing samples, unreadable sources, partial comparisons,
+withdrawals and time-only matches distinct. No live source checks in sample
+or foreign archives. Test with `uv run pytest tests/test_owner_capture.py`.
+
 `context_hub/todo_routing.py` verifies project, workspace, device and
 whole-thread eligibility. It constructs the exact, size-limited text shown
 in the preview. `todo_dispatch.py` ties a three-minute in-memory nonce to

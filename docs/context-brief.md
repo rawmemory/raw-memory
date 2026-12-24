@@ -45,11 +45,19 @@
 
 ## 分开核对采集与可见性
 
+在本机工作台「事项 → 来源覆盖」分三步检查一条没有出现的记录。
+
+1. 先在「采集核对」选择来源，按原始标识与本机索引对照。浏览器回看 7 天，Codex 回看 30 天，录音和剪贴板各 90 天。只读已开启且有进度的来源，跳过最近 10 分钟。一次核对一个来源，较大的对话库可能需要几分钟。关闭弹窗可继续工作，迟到的结果不会覆盖当前页面。
+2. 用「核对原始记录」查看近 30 天已归档的记录是否进入索引、正文能否回读。两边一致也可能漏掉上游记录。核对不会自动补采或恢复已撤回的记录。
+3. 查看「可读记录」和「权限受限」。本机持有人能核对的记录可能没有授权给 Agent。日程是否冲突请看「简报」，并核实原日历。
+
+演练模式和其他归档不提供本机来源核对。核对结果只含汇总数。选择以下命令可以在终端执行相同检查。
+
 ```sh
 context-collectors audit --collector browser --days 7
 context-collectors audit --collector ai_chat --days 30
 context-collectors audit --collector voice --days 90
-context-collectors audit --collector clipboard --days 30
+context-collectors audit --collector clipboard --days 90
 raw-memory context coverage --days 30
 ```
 

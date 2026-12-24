@@ -21,7 +21,7 @@
   const sources = {ai_chat:"AI 对话",voice:"语音","calendar.local":"日历",browser:"浏览记录",window:"窗口",
     clipboard:"剪贴板","notes.manual":"笔记","actions.local":"执行记录"};
   const reasons = {
-    audit_busy:"正在核对原始归档，请稍后再试。",
+    audit_busy:"上一次核对仍在进行，请稍后再试。",
     host_unavailable:"本机宿主暂不可用，请确认已安装并登录。", other_device:"原会话在其他设备上。",
     thread_busy:"原会话仍在执行。请稍后重新预览。",thread_missing:"本机没有找到可恢复的原会话。",
     thread_changing:"会话有了新内容。请重新预览。", unverified_thread:"无法核实会话记录。",
@@ -760,6 +760,79 @@
       <h3>${e(item.title)}</h3><p class="td-brief-quote">${e(raw.text||"只有标题，没有正文。")}</p>`,
       prev+paging+button("brief","返回简报"));
   }
+  const captureNames={browser:"浏览器",ai_chat:"Codex",voice:"录音",clipboard:"剪贴板"};
+  function sourceChecks(windows={}) {
+    const actions=Object.entries(captureNames).filter(([id])=>Number.isInteger(windows[id]))
+      .map(([id,name])=>button("compare",name+" · "+windows[id]+" 天","outlined",
+        `data-collector="${id}" data-days="${windows[id]}"`)).join("");
+    if (!actions) return "";
+    return `<section class="td-section"><h3>采集核对</h3>
+      <p>选择一个来源，与索引逐条对照。只核对本机已开启且有进度的来源，跳过最近 10 分钟。</p>
+      <div class="td-compare-actions">${actions}</div>
+      <p class="td-meta">只返回汇总数，不会上传、补采或恢复记录。较大的来源可能需要几分钟。</p></section>`;
+  }
+  function captureResult(id,days,a) {
+    const s=a.sources||{}, c=a.counts;
+    const warning={archive_unavailable:"无法读取本机索引。",disabled_or_paused:"采集已关闭、暂停或配置不可读。",
+      comparison_failed:"本次核对未完成，结果未知。",no_comparable_source:"当前没有可核对的来源。"};
+    if (a.status==="no_comparable_source" && (s.read_errors||s.incomplete_read||s.changed_during_read)) {
+      return loading("这次未能读完来源，无法核对。请检查访问权限或稍后重试。");
+    }
+    if (a.status==="no_comparable_source" && s.untracked) {
+      return loading("当前没有可核对的来源。请先检查本机是否已完成首次同步。");
+    }
+    if (Object.hasOwn(warning,a.status)) return loading(warning[a.status]);
+    if (!["compared","partial"].includes(a.status)||!c) return loading(warning.comparison_failed);
+    const row=(name,value)=>`<dt>${e(name)}</dt><dd>${e(value)}</dd>`;
+    const labels={browser:"访问和搜索证据",ai_chat:"本地对话轮次",voice:"已明确产出文本的收件记录",clipboard:"归档保留的条目"};
+    const status=c.eligible?`${fmt(c.matched)} / ${fmt(c.eligible)}`:"没有符合条件的样本";
+    const facts=[["未匹配",c.unmatched],["仅时间相近",c.time_only],["已撤回",c.deleted]]
+      .map(([k,n])=>`<div><dt>${k}</dt><dd>${fmt(n)}</dd></div>`).join("");
+    let detail="",hint="";
+    if (id==="browser") {
+      detail=row("已核对档案",fmt(s.compared)+" / "+fmt(s.profiles));
+      for (const [key,label] of [["page_visit","页面匹配"],["search_query","搜索匹配"]]) {
+        const b=a.by_kind[key];
+        detail+=row(label,b.eligible?fmt(b.matched)+" / "+fmt(b.eligible):"无样本");
+      }
+      hint=`${fmt(s.distinct_visits)} 次访问中，${fmt(s.any_matched_visits)} 次有记录，${fmt(s.fully_matched_visits)} 次证据齐全。一次访问可能同时产生页面和搜索证据。`;
+    } else if (id==="ai_chat") {
+      detail=row("已核对文件",fmt(s.compared))+row("本人未匹配",fmt(s.owner_unmatched))+row("子助手未匹配",fmt(s.subagent_unmatched));
+      hint="只比较本机已跟踪的 Codex 对话，不含其他对话服务。";
+    } else if (id==="voice") {
+      detail=row("明确无转写",fmt(s.no_transcript))+row("旧版结果未知",fmt(s.legacy))+
+        row("其中缺少文本记录",fmt(s.legacy_without_text))+row("缺少文件指纹",fmt(s.missing_asset_signature));
+      hint="仅核对收件箱元数据，不播放或转写。缺少文件指纹与旧版结果未知可能重叠。";
+    } else if (id==="clipboard") {
+      const age=s.manifest_age_minutes;
+      detail=row("已核对分片",fmt(s.compared)+" / "+fmt(s.chunks))+row("已过滤",fmt(s.filtered))+
+        row("清单距今",Number.isInteger(age)?Math.floor(age/60)+" 小时 "+(age%60)+" 分钟":"未知");
+      hint=age>=1440?"清单已超过一天未更新。若近期有复制操作，请检查采集进程。":"仅核对归档中的标识，不读取当前剪贴板。";
+    }
+    const flags={untracked:"没有进度",pending_or_changed:"待处理或已变动",changed_during_read:"读取时有变化",
+      incomplete_read:"读取不完整",read_errors:"读取异常",truncated:"达到上限",malformed_lines:"格式异常行",
+      invalid_times:"无效时间",backlog:"积压",duplicate:"重复输入"};
+    const cautions=Object.entries(flags).filter(([key])=>s[key]>0)
+      .map(([key,k])=>k+" "+fmt(s[key])).join(" · ");
+    return `<div role="status"><p class="td-meta">近 ${fmt(days)} 天 · 截至 ${e(date(a.through_ms,true))}${a.status==="partial"?" · 部分可核对":""}</p>
+      <p class="td-compare-summary"><strong>${status}</strong><span>${labels[id]} · 已匹配</span></p>
+      ${c.eligible?`<meter class="td-compare-meter" aria-label="样本匹配" value="${Number(c.matched)}" max="${Number(c.eligible)}"></meter>`:""}</div>
+      <dl class="td-compare-reasons">${facts}</dl><div class="td-section">
+      <dl class="td-facts">${detail}</dl><p>${e(hint)}</p>
+      ${cautions?`<p class="td-meta">留意 · ${e(cautions)}</p>`:""}
+      <p class="td-meta">匹配只说明索引中有对应记录。未匹配可能来自同步延迟、格式差异或旧版标识。是否可供 Agent 读取还要看权限。</p></div>`;
+  }
+  async function compareSource(id,days) {
+    if (!Object.hasOwn(captureNames,id)) return;
+    const back=button("coverage","返回来源覆盖");
+    const key=modal("采集核对 · "+captureNames[id],loading("正在本机核对，较大的来源可能需要几分钟。关闭此页后，本次核对仍会完成。"),back);
+    try {
+      const result=await api("/sources/compare",{collector:id});
+      if (key===dialogRun) $(".td-dbody").innerHTML=captureResult(id,days,result);
+    } catch (err) {
+      if (key===dialogRun) $(".td-dbody").innerHTML=loading(err.message);
+    }
+  }
   async function coverage() {
     const key=modal("来源覆盖",loading("正在核对连接、记录和整理进度…"));
     const [cov,batches]=await Promise.all([api("/coverage"),api("/batches?limit=6")]);
@@ -772,8 +845,9 @@
       <p class="td-meta">${hasCalendar?"":"过去 30 天未读到已开始的日历记录，可检查权限和同步状态。"}这里不统计未来的安排，接下来 24 小时的记录请看简报。</p>
       <div class="td-stats">${stat("可读记录",cov.channels.reduce((n,ch)=>n+ch.available,0))}
         ${stat("权限受限",withheld)}${stat("索引内正文不可读",data.gaps)}</div>
+      ${sourceChecks(cov.capture_windows)}
       <div class="td-section"><h3>原始归档与索引</h3>
-        <p>上面的数字只来自索引。还可以核对近 30 天的归档、索引和实际读取结果，查找未入库或已变更的记录。</p>
+        <p>核对近 30 天的归档、索引和实际读取结果，查找已归档但未入库或已变更的记录。</p>
         <p class="td-meta">只在本机读取，可能需要几十秒。不会改写或恢复数据。</p>
         ${button("audit","核对原始记录","outlined")}</div>
       <div class="td-section"><h3>整理进度</h3><p>从 ${date(data.since_ms,true)} 起，已处理 ${fmt(data.processed)} 条次，
@@ -863,6 +937,7 @@
       case "brief": await showBrief(); break;
       case "brief-read": await briefRead(Number(d.i),Number(d.offset||0)); break;
       case "coverage": briefItems=[]; await coverage(); break;
+      case "compare": void compareSource(d.collector,Number(d.days)); break;
       case "audit": await auditSources(); break;
       case "lookup": await findOriginal(query); break;
       case "lookup-leads": await findOriginal($("#td-lead-query").value); break;
