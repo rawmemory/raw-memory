@@ -139,10 +139,15 @@
         <select aria-label="筛选信号" data-filter="kind">${options({"":"类型",...kinds},kind)}</select>
       </div>`;
   }
+  function visibleCards(all=shown()) {
+    const items=mode==="all"?all:all.filter(c=>triage(c)===mode);
+    if (mode==="open") items.sort((a,b)=>priority.indexOf(a.status)-priority.indexOf(b.status) ||
+      (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
+    return items;
+  }
   function paintList({pick=true,reset=false}={}) {
     if (!data || !$("#td-list")) return;
-    const all=shown();
-    const items=mode==="all"? all : all.filter(c=>triage(c)===mode);
+    const all=shown(), items=visibleCards(all);
     const tabs=[["open","待处理"],["verify","待核实"],["all","全部"]];
     $("#td-modes").innerHTML=`<div class="md-seg" aria-label="查看范围">${tabs.map(([key,label])=>{
       const count=key==="all"?all.length:all.filter(c=>triage(c)===key).length;
@@ -152,8 +157,6 @@
     const list=$("#td-list");
     const pos=reset?0:list.scrollTop;
     if (reset) pageSize=60;
-    if (mode==="open") items.sort((a,b)=>priority.indexOf(a.status)-priority.indexOf(b.status) ||
-      (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
     if (!items.some(c=>c.id===selected)) selected=items[0]?.id||null;
     if (!selected) root.classList.remove("td-picked");
     pageSize=Math.max(pageSize,items.findIndex(c=>c.id===selected)+1);
@@ -185,7 +188,7 @@
     btn.disabled=scanning;
     if (!scanning) btn.innerHTML=icon("M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1")+(d.more?d.processed?"继续整理":"整理近 30 天":"更新清单");
   }
-  async function reload({keep=false}={}) {
+  async function reload({keep=false,adjacent=null}={}) {
     const run=++epoch;
     clearTimeout(poll);
     let response;
@@ -203,11 +206,18 @@
     if (run!==epoch || STATE.tab!=="todos") return;
     data=response;
     if (!keep && !response.items.some(c=>triage(c)==="open")) mode=response.items.some(c=>triage(c)==="verify")?"verify":"all";
-    if (keep && selected) {
+    if (adjacent && selected===adjacent.id) {
+      // Use the current filters and fresh permissions. A neighbouring card
+      // that no longer belongs here must never change the selected project.
+      const visible=visibleCards();
+      const ids=new Set(visible.map(c=>c.id));
+      if (!ids.has(selected)) selected=adjacent.ids.find(id=>ids.has(id))||null;
+    } else if (keep && selected) {
       const chosen=response.items.find(c=>c.id===selected);
       if (chosen) followUpdate(chosen);
     }
     stamp(); filters(); paintList();
+    if (adjacent) $('.td-row[aria-current="true"]')?.scrollIntoView?.({block:"nearest"});
   }
   async function scan(restart=false) {
     if (scanning) return;
@@ -280,7 +290,7 @@
       if (original) actions+=button("resume","交回原会话","filled",`data-handle="${e(original.handle)}"`);
       actions+=button("choose",original?"指定其他会话":"选择会话",original?"tonal":"filled");
     } else if (["verify","reported"].includes(c.status)) {
-      actions=button("confirm-fields","核实事项","filled");
+      actions=button("confirm-fields","核实事项","filled")+button("ignore","忽略","text");
     } else if (root.dataset.trial==="local" && c.status==="agent") {
       actions='<span class="td-meta">试用中已关闭派发</span>';
     }
@@ -584,12 +594,19 @@
       loading("同一项目内没有可合并的其他事项。"),choices.length?footer(split?"save-split":"save-merge",split?"拆出一项":"合并"):"");
   }
   async function change(op,params={},card=modalTask||current) {
+    let adjacent=null;
+    if (["done","cancel","ignore"].includes(op)) {
+      const ids=visibleCards().map(c=>c.id);
+      const i=ids.indexOf(card.id);
+      if (i>=0) adjacent={id:card.id,ids:[...ids.slice(i+1),...ids.slice(0,i).reverse()]};
+    }
+    const run=epoch;
     const result=await api(taskPath(card.id)+"/action",{version:card.version,op,...params});
+    if (run!==epoch || STATE.tab!=="todos") return;
     dismiss();
     if (result.other) selected=result.other;
-    if (closed.includes(op)||["cancel","ignore"].includes(op)) selected=null;
     notice(historyName(op)+"已记录");
-    await reload({keep:true});
+    await reload({keep:true,adjacent});
   }
 
   function targetRow(t) {
