@@ -18,6 +18,59 @@ _CLOSE = re.compile(
     r"(?:了)?[。.!！;；\s]*",
     re.I,
 )
+_CANCEL_WHOLE = re.compile(
+    r"(?:(?:算了[，, ]*)?(?:不用(?:再)?(?:整理|准备|安排|跟进|推进|处理|做|写|发)了[，, ]+)?)"
+    r"取消(?:这|此|该)项(?:任务|计划|安排|需求|交付|操作|工作)"
+    r"|(?:这项|这次|这个|该项|本次|此项)(?:任务|计划|安排|需求|交付|操作|工作)(?:已经|已)?取消(?:了)?"
+    r"|cancel (?:this|the) (?:task|assignment|request|plan)",
+    re.I,
+)
+_HOLD = re.compile(
+    r"(?:先|还在|需要|继续)?等(?:待)?[\u4e00-\u9fff]{1,12}"
+    r"(?:审批|审核|确认|批复|回复|反馈|通知|回信|验收|签字)(?:下来|通过|完成|到位)?(?:之)?后(?:再|才)"
+    r"|先(?:不用|不要|别)(?:发(?:送|布)?|提交|交付|执行|启动|处理)(?:了)?(?:$|[，, ])"
+    r"|(?:(?:目前|现在)?(?:只能|得|需要)|[^，]{1,64}，(?:还要|得|只能))等[^。！？，]{1,44}(?:才能|才可|才会)"
+    r"|(?:I am |I'm |I’m |we are |we're )?waiting on\b|wait on\b"
+    r"|(?:I|we) [^,]{1,80}, but (?:I am|we are) waiting on\b"
+    r"|(?:holding(?: (?:this|it))?|blocked)\s+until\b"
+    r"|(?:please )?hold off(?: for now)?$"
+    r"|(?:please )?(?:do not|don't|don’t) (?:send|submit|publish|dispatch|start)(?: it| this)?(?: yet)?$",
+    re.I,
+)
+_CONDITIONAL = re.compile(
+    r"不确定|也许|假设|如果|除非|可能|等不及|是否|请问|[?？]"
+    r"|\b(?:if|whether|might|maybe|hypothetically|unless|example)\b",
+    re.I,
+)
+
+
+def owner_change(statement: str) -> str | None:
+    """Only classify a complete, anchored owner statement after removing its ticket."""
+    text = statement.strip(" :：，,、\t").rstrip("。.！!;； ")
+    if not text or _CONDITIONAL.search(text):
+        return None
+    if _CANCEL_WHOLE.fullmatch(text):
+        return "cancel"
+    if re.search(
+        r"(?:先不要|别|不再|不用)等|(?:不|没|别|不用|不要)(?:再)?取消"
+        r"|\b(?:do not|don't|never) cancel\b", text, re.I,
+    ):
+        return None
+    if _HOLD.match(text):
+        if re.match(r"先(?:不用|不要|别)|(?:please )?(?:hold off|do not|don't|don’t)", text, re.I):
+            return "hold"
+        return "wait"
+    # Scope can be ambiguous even with a ticket. Freeze the previous
+    # instruction for review without deciding which deliverable was dropped.
+    if re.search(
+        r"(?:仅|只|部分|整项|整个|全部|正式|直接|彻底|整体)取消|(?:先|暂时)不要执行"
+        r"|\b(?:cancel only|only cancel|call off|cancell?ing|hold off on (?:sending|submitting|publishing))\b",
+        text, re.I,
+    ) and "hold off on cancel" not in text.casefold():
+        return "partial"
+    return None
+
+
 _NOT_A_PROMISE = re.compile(
     r"我(?:来|会|准备|打算|负责)?(?:不会|不一定|也许|可能|考虑|看看能不能|试试看|不确定)"
     r"|我会(?:不会|吗)|\bI(?:'ll| will) (?:not|maybe|consider|think about|see if|try to)\b",

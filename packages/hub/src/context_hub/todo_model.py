@@ -53,7 +53,7 @@ class Lead(Pin):
     """Unadjudicated reference. Never a deadline, an owner or authority to act."""
 
     at: int
-    reason: Literal["long", "question", "report", "independent"]
+    reason: Literal["long", "question", "report", "hold", "independent"]
     kind: Kind | None = None
     reply: Pin | None = None
 
@@ -76,6 +76,7 @@ class Signal(Pin):
     actor: str = ""
     speaker: str = ""
     project_key: str = ""
+    calendar_anchor: str = ""
     loose: bool = False
     # Bind cross-source relationships to all premises cited by the reviewer.
     related: list[Pin] = Field(default_factory=list)
@@ -149,7 +150,7 @@ class Task(Record):
     withheld: list[str] = Field(default_factory=list)
     # Losing an unconfirmed lead must not create a task. Once the last pin
     # is withdrawn its former classification cannot be inferred from text.
-    withheld_lead: Literal["", "not_repeated", "report_only"] = ""
+    withheld_lead: Literal["", "not_repeated", "report_only", "hold_only"] = ""
     manual: Literal["", "taken", "open", "done", "cancelled", "ignored", "merged", "waiting"] = ""
     edited: Edits = Field(default_factory=Edits)
     history: list[Action] = Field(default_factory=list)

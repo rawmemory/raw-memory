@@ -221,6 +221,7 @@ def guard_ambiguous_changes(board: Board) -> None:
     """
     projects = defaultdict(list)
     families = defaultdict(list)
+    calendars = defaultdict(set)
     changes = []
     for task in board.tasks.values():
         if task.merged_into or task.manual in {"cancelled", "done", "ignored"}:
@@ -229,6 +230,8 @@ def guard_ambiguous_changes(board: Board) -> None:
             if row.mode != "rule" or not row.project_key:
                 continue
             if row.event in {"promise", "request", "schedule", "decision"}:
+                if row.calendar_anchor:
+                    calendars[row.calendar_anchor].add(task.id)
                 families[row.key].append((task.id, row))
                 projects[row.project_key].append((task.id, row))
             elif row.event in {"cancel", "wait", "amend", "confirmed"}:
@@ -250,9 +253,14 @@ def guard_ambiguous_changes(board: Board) -> None:
                 for tid, s in families[row.key]
                 if s.at <= row.at and (not row.facet or not s.facet or row.facet == s.facet)
             }
-            if len(targets) < 2:
-                continue
-            targets.add(origin.id)
+            if len(targets) >= 2:
+                targets.add(origin.id)
+            else:
+                targets.clear()
+            # A meeting's scheduled start is not the time its invitation
+            # was seen. Flag exact ticket conflicts, never merge appointments.
+            if row.event in {"cancel", "wait", "amend"}:
+                targets.update(calendars.get(row.key, set()) - {origin.id})
         for tid in sorted(targets):
             t = board.tasks[tid]
             marker = digest(row.slot, row.stamp)

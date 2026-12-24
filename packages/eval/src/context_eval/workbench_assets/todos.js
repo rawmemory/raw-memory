@@ -494,7 +494,7 @@
     await reload({keep:true});
     if (selected!==id) notice("原事项已有变化，请更新清单后重新核对。",true);
   }
-  const leadTypes = {independent:"模型线索",long:"较长记录",question:"单次追问",report:"单独的交付说法"};
+  const leadTypes = {independent:"模型线索",long:"较长记录",question:"单次追问",report:"单独的交付说法",hold:"尚未匹配事项的暂停要求"};
   let leads=null;
   async function reviewLeads(group="",offset=0,scope=leads?.scope||{query,project,kind}) {
     const key=modal("查漏",loading("正在核对记录版本和可见范围…"));

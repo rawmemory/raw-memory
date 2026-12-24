@@ -14,7 +14,7 @@ from typing import Any
 from .context_changes import digest
 from .conversation_signals import is_pseudo_self_turn, project_reply
 from .store import HubStoreError
-from .todo_language import clear_closure, date_span, mentions_date, tentative_promise
+from .todo_language import clear_closure, date_span, mentions_date, owner_change, tentative_promise
 from .todo_model import Event, Kind, Owner, Pin, Record, Signal
 
 _TICKET = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,11}-[1-9]\d{0,7})(?![a-zA-Z0-9])")
@@ -57,7 +57,7 @@ _AMEND = re.compile(
     re.I,
 )
 _DONE = re.compile(
-    r"(?:我已|已经|确认)?(?:验收通过|确认完成|验收完毕|我已完成|我已经完成|已由我完成)|\bI (?:finished|approve the deliverable|confirm completion)\b",
+    r"(?:我已|已经|确认)?(?:验收通过|确认完成|验收完毕|我已完成|我已经完成|已由我完成)|\bI (?:(?:have )?finished|approve the deliverable|confirm completion)\b",
     re.I,
 )
 _DELIVERY = re.compile(
@@ -190,7 +190,7 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
         if state in ("tentative", "unconfirmed", "declined"):
             return "commitment", "schedule", "unknown", True
         return "commitment", "schedule", "self" if own else "unknown", not own
-    if _EXPIRES.search(text) or _PASSIVE.search(text) or _QUOTED.search(text):
+    if _EXPIRES.search(text) or _QUOTED.search(text) or (not own and _PASSIVE.search(text)):
         return None
     uncertain = bool(_NEGATE.search(text) or _QUESTION.search(text))
     if helper:
@@ -202,6 +202,19 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
             return "change", "acknowledged", "agent", True
         if _DECIDE.search(text):
             return "project", "decision", "unknown", True
+        return None
+    if own and clue and not _QUESTION.search(text):
+        change = owner_change(_TICKET.sub("", _NAMED.sub("", text)))
+        if change == "cancel":
+            return "change", "cancel", "unknown", False
+        if change == "hold":
+            # A refusal can suspend an existing request but never creates one.
+            return "change", "wait", "unknown", False
+        if change == "wait":
+            return "project", "wait", "unknown", False
+        if change == "partial":
+            return "change", "amend", "unknown", True
+    if _PASSIVE.search(text):
         return None
     if own and _QUESTION.search(text) and not _REQUEST.search(text):
         return "recurring", "question", "unknown", True
@@ -306,6 +319,12 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
                 ref=item["ref"],
                 stamp=item["stamp"],
                 slot=digest(item["ref"], start),
+                calendar_anchor=(
+                    digest("anchor", item["project"], clue)
+                    if calendar and _TICKET.fullmatch(clue) and _clue(item["title"]) == clue
+                    and item["project"] and not item["project_inferred"]
+                    else ""
+                ),
                 key=digest("calendar", item["ref"])
                 if calendar
                 else _identity(item, text, clue, event, owner),

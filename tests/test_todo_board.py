@@ -838,3 +838,114 @@ def test_revised_question_stays_in_review_until_the_owner_promotes_it(board):
     assert visible["id"] == added["id"]
     assert visible["unavailable"] and not visible["can_dispatch"]
     assert visible["status"] == "verify"
+
+@pytest.mark.parametrize("statement", [
+    "算了不用整理了，取消这项安排。", "取消这项任务。", "这项安排取消了。",
+    "Cancel this task.", "Cancel the assignment.",
+])
+def test_owner_cancels_anchored_task_across_sessions(board, statement):
+    put(board, 1, "FERN-63 请你周三前整理展品清单。")
+    (initial,) = sync(board)
+    assert initial["can_dispatch"]
+    put(board, 2, "FERN-63 " + statement, session="correction")
+    (item,) = sync(board, limit=1)
+    assert item["status"] == "cancelled" and item["id"] == initial["id"]
+    assert item["evidence_count"] == 2 and not item["can_dispatch"] and not item["due"]
+    assert not board.listing()["items"]
+
+
+@pytest.mark.parametrize("statement", [
+    "等馆方审批下来后再布展。", "等印厂签字后再交稿。", "Waiting on a new approval.",
+    "先不用发，我还没决定。", "Please hold off for now.", "Don't send it yet.",
+])
+def test_owner_wait_removes_old_deadline_without_assigning_new_work(board, statement):
+    put(board, 1, "IRIS-551 请你周三前整理器材清单。")
+    put(board, 2, "IRIS-551 " + statement, session="later")
+    (item,) = sync(board, limit=1)
+    assert item["status"] == "waiting" and not item["due"] and not item["can_dispatch"]
+    assert item["trigger"] and item["evidence_count"] == 2
+
+
+@pytest.mark.parametrize("statement", [
+    "不要取消这项任务。", "如果取消这项安排会怎样？", "Do not cancel this task.",
+    "The quote was “Cancel this task.”", "No longer waiting on the client.",
+    "The team is waiting on a different approval.", "If we are waiting on a permit, is that ok?",
+    "对方说：等印厂签字后再交稿。", "请不要等印厂签字后再交稿。", "先不用取消这项安排。",
+    "I finished only the outline.", "Can we cancel this task?", "Hold off on cancelling anything.",
+])
+def test_conflicting_words_are_not_owner_closure_or_wait(board, statement):
+    put(board, 1, "IRIS-75 我负责核对设备。")
+    put(board, 2, "IRIS-75 " + statement, session="remark")
+    assert all(row["status"] not in ("waiting", "cancelled", "done") for row in sync(board))
+
+
+def test_partial_cancellation_does_not_close_or_dispatch_the_whole_ticket(board):
+    put(board, 1, "HAZE-215 请你整理展览的灯光和背景方案。")
+    put(board, 2, "HAZE-215 只取消灯光，背景照旧。", session="amendment")
+    (item,) = sync(board)
+    assert item["status"] == "verify" and not item["can_dispatch"]
+    assert item["evidence_count"] == 2
+
+
+def test_clear_cancel_does_not_cross_projects_or_let_assistant_close(board):
+    put(board, 1, "HAZE-137 请你整理展品清单。")
+    put(board, 2, "HAZE-137 取消这项任务。", session="different", project="willow")
+    put(board, 3, "HAZE-137 Cancel this task.", role="assistant")
+    (item,) = [c for c in sync(board) if c["project"] == "ginkgo"]
+    assert item["status"] not in ("cancelled", "done")
+    assert all(q["session_id"] != "different" for q in board.detail(item["id"])["evidence"])
+
+
+def test_declining_an_assistant_offer_does_not_create_work(board):
+    put(board, 1, "LAGOON-16 要我代发邀请吗？", role="assistant")
+    put(board, 2, "LAGOON-16 先不用发，我还没决定。")
+    assert not sync(board)
+    # A late backfill can still match a real earlier request, keeping it on hold.
+    put(board, 0, "LAGOON-16 请你周四发出邀请。", session="original")
+    (item,) = sync(board)
+    assert item["status"] == "waiting" and not item["can_dispatch"] and not item["due"]
+
+@pytest.mark.parametrize("message", [
+    "移动展台的计划整个取消，不再安排了。",
+    "换门牌的工作直接取消，其余不变。",
+    "Let's call off this job for now.",
+    "I'm cancelling the booth assembly.",
+    "停一下，先不要执行这项安排。",
+    "Hold off on sending the announcement.",
+])
+def test_owner_cross_channel_withdrawal_freezes_old_assignment(board, message):
+    put(board, 1, "ROWAN-83 请你周五前准备展览计划。")
+    assert sync(board)[0]["can_dispatch"]
+    put(board, 2, "ROWAN-83 " + message, source="mail.sample", kind="message", session="sent")
+    (card,) = sync(board)
+    assert card["status"] in {"waiting", "verify", "cancelled"}
+    assert not card["can_dispatch"] and not card["due"]
+
+
+def test_ticketed_correction_flags_its_calendar_event_but_not_another_appointment(board):
+    start = now_ms() + 7200000
+    for i, title in enumerate(("ALDER-11 植树活动", "ALDER-12 植树活动"), 1):
+        put(board, i, title, source="calendar.local", kind="calendar_event", ts=start + 1000 * i,
+            info={"state": "confirmed"}, actor="owner")
+    put(board, 3, "ALDER-11 整项取消，改日另行通知。", session="correction")
+    cards = sync(board, limit=1)
+    calendar = {c["title"]: c for c in cards if c["title"].endswith("植树活动")}
+    assert calendar["ALDER-11 植树活动"]["status"] == "verify"
+    assert calendar["ALDER-11 植树活动"]["conflicts"]
+    assert not calendar["ALDER-11 植树活动"]["due_ms"]
+    assert calendar["ALDER-12 植树活动"]["status"] == "self"
+    assert not calendar["ALDER-12 植树活动"]["conflicts"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "Holding until the team confirms the new window.",
+    "Blocked until the carpenter checks the floor.",
+    "I need to order the seats, but I am waiting on the new design.",
+    "目前只能等场馆批准才能开工。", "得等师傅把工具送到以后才能开始。",
+])
+def test_dependency_is_a_wait_not_an_assignment(board, sentence):
+    put(board, 1, "GRASS-162 我会周三发出安排。")
+    put(board, 2, "GRASS-162 " + sentence, session="handover")
+    (card,) = sync(board)
+    assert card["status"] == "waiting" and not card["can_dispatch"]
+    assert card["trigger"] and not card["due"]

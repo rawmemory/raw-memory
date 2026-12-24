@@ -63,8 +63,11 @@ def unlisted(task: Task) -> str:
         return ""
     if all(s.event == "question" for s in task.signals) and len({s.ref for s in task.signals}) == 1:
         return "not_repeated"
-    if all(s.speaker == "agent" for s in task.signals):
+    authored = [s for s in task.signals if s.speaker != "agent"]
+    if not authored:
         return "report_only"
+    if all(s.kind == "change" and s.event == "wait" and s.speaker == "self" for s in authored):
+        return "hold_only"
     return ""
 
 

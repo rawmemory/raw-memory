@@ -42,7 +42,7 @@ def _queue(board: Board, suggestions: tuple[Lead, ...]) -> dict[str, tuple[Lead,
                 stamp=s.stamp,
                 at=s.at,
                 kind=s.kind,
-                reason="question" if reason == "not_repeated" else "report",
+                reason={"not_repeated": "question", "hold_only": "hold", "report_only": "report"}[reason],
                 reply=s.related[0] if s.outcome else None,
             )
             queue[s.ref] = (lead, task.id)
