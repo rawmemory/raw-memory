@@ -139,7 +139,8 @@ def transition(
     # Work trackers use updatedAt. Calendar start times and local git checkouts can
     # legitimately move backwards or become dirty again without advancing HEAD commit time.
     is_checkout = str(row["kind"] or "") in _CHECKOUT_KINDS
-    if event["t_observed"] < row["t_observed"] or (
+    previous_observation = row["t_observed"]
+    if (previous_observation is not None and event["t_observed"] < previous_observation) or (
         is_work
         and not is_checkout
         and (
@@ -163,7 +164,10 @@ def transition(
     return Transition(
         changed=changed,
         membership_change=until is not None and (prior is None or until < prior),
-        observed=event["t_observed"] > row["t_observed"] or (until is not None and until != prior),
+        observed=(
+            previous_observation is None or event["t_observed"] > previous_observation
+            or (until is not None and until != prior)
+        ),
     )
 
 

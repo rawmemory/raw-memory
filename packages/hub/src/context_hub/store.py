@@ -1039,6 +1039,10 @@ class HubStore:
             conn.execute("ALTER TABLE raw_events ADD COLUMN content_hash TEXT")
         if "valid_until" not in cols:
             conn.execute("ALTER TABLE raw_events ADD COLUMN valid_until INTEGER")
+        if "t_observed" not in cols:
+            # Early snapshots did not separate event and observation time.
+            # Leave that distinction unknown until the source is seen again.
+            conn.execute("ALTER TABLE raw_events ADD COLUMN t_observed INTEGER")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_valid_until "
             "ON raw_events(valid_until) WHERE deleted = 0 AND valid_until IS NOT NULL"
