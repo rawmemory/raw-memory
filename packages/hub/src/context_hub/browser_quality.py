@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from typing import Any
@@ -31,6 +32,37 @@ def is_placeholder(value: str) -> bool:
     return not label or label in _STATUS
 
 
+def history_metadata_only(ctx: dict[str, Any], content: dict[str, Any]) -> bool:
+    """Recognize the history collector's full-title + URL stub, including tiered text."""
+    if ctx.get("content_source") or ctx.get("body_enriched"):
+        return ctx.get("content_source") == "metadata_only"
+    url = content.get("url_norm") or content.get("url")
+    if not isinstance(url, str) or not _URL.fullmatch(url):
+        return False
+    text = str(content.get("text") or "").strip()
+    title = str(content.get("title") or "").strip()
+    if not text or not title:
+        return False
+    blob = content.get("body_blob_sha256")
+    if not blob:
+        first, _, last = text.partition("\n")
+        return last == url and first[:240].strip() == title
+
+    # A long title may fill the entire inline preview. The original summary
+    # starts with the full title. Require an exact blob match, without disk I/O.
+    size = content.get("body_char_len")
+    summary = content.get("summary")
+    if type(size) is not int or not isinstance(summary, str):
+        return False
+    length = size - len(url) - 1
+    if not len(text) <= length <= len(summary) or not summary.startswith(text):
+        return False
+    heading = summary[:length]
+    if heading[:240].strip() != title or "\n" in heading:
+        return False
+    return hashlib.sha256(f"{heading}\n{url}".encode()).hexdigest() == blob
+
+
 def preview(kind: str, ctx: dict[str, Any], content: dict[str, Any]) -> tuple[str, str]:
     """Return real title and body fragments without modifying the evidence."""
     raw_title = str(content.get("title") or "").strip()
@@ -44,7 +76,7 @@ def preview(kind: str, ctx: dict[str, Any], content: dict[str, Any]) -> tuple[st
     if kind == "excerpt":
         # A deliberately selected excerpt may itself be a URL.
         return title, text[:512]
-    if kind == "bookmark" or (kind == "page_visit" and ctx.get("content_source") == "metadata_only"):
+    if kind == "bookmark" or (kind == "page_visit" and history_metadata_only(ctx, content)):
         return title, ""
     if kind == "page_visit":
         # Older imports also used "title\nURL", sometimes without a source tag.

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-from .browser_quality import preview
+from .browser_quality import history_metadata_only, preview
 
 
 def page_signal(event_json: str) -> int:
@@ -26,7 +26,11 @@ def signal(event: dict) -> int:
         return 0
     content = event["content"]
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
-    if content.get("body_blob_sha256") or content.get("excerpts"):
+    if content.get("excerpts"):
+        return 2
+    if content.get("body_blob_sha256") and (
+        event.get("kind") != "page_visit" or not history_metadata_only(ctx, content)
+    ):
         return 2
     title, body = preview(event.get("kind"), ctx, content)
     # Some older desktop connectors used page_visit for an authored text

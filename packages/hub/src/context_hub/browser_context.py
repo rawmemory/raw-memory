@@ -291,10 +291,10 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS b_object_time ON browser_object(level DESC,latest DESC,oid DESC) WHERE best_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS b_object_attention ON browser_object(level DESC,attention DESC,oid DESC) WHERE best_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS b_object_domain ON browser_object(domain_key,level DESC,latest DESC,oid DESC) WHERE best_id IS NOT NULL",
-    """CREATE TABLE browser_quality_v2 (
+    """CREATE TABLE browser_quality_v3 (
         hidden_objects INTEGER, title_only_objects INTEGER, content_objects INTEGER,
         views INTEGER, merged_views INTEGER, eligible_actions INTEGER, linked_actions INTEGER)""",
-    "INSERT INTO browser_quality_v2 VALUES(0,0,0,0,0,0,0)",
+    "INSERT INTO browser_quality_v3 VALUES(0,0,0,0,0,0,0)",
     *(
         f"""CREATE TRIGGER IF NOT EXISTS browser_dirty_{op} AFTER {op} ON raw_events
             WHEN {condition} BEGIN
@@ -307,7 +307,7 @@ _DDL = (
         )
     ),
 )
-_VERSION = "browser_quality_v2"
+_VERSION = "browser_quality_v3"
 _BATCH = 500
 
 
@@ -404,14 +404,19 @@ def _refresh(conn: sqlite3.Connection, now: int) -> None:
     for summary in summaries:
         adjust(summary[6], *summary[8:], 1)
     conn.executemany("INSERT INTO browser_object VALUES(?,?,?,?,?,?,?,?,?,?,?)", summaries)
-    conn.execute("""UPDATE browser_quality_v2 SET hidden_objects=hidden_objects+?,
+    conn.execute("""UPDATE browser_quality_v3 SET hidden_objects=hidden_objects+?,
         title_only_objects=title_only_objects+?, content_objects=content_objects+?, views=views+?,
         merged_views=merged_views+?, eligible_actions=eligible_actions+?, linked_actions=linked_actions+?""", delta)
     conn.execute("DELETE FROM browser_dirty WHERE id IN (SELECT value FROM json_each(?))", (ids,))
 
 
-def _installed(conn: sqlite3.Connection) -> bool:
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_VERSION,)).fetchone())
+def _installed(conn: sqlite3.Connection) -> str | None:
+    # A downgrade can rebuild v2 and leave stale v3 counters. Prefer v2 then.
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('browser_quality_v2', ?) ORDER BY name LIMIT 1",
+        (_VERSION,),
+    ).fetchone()
+    return row[0] if row else None
 
 
 def _pending(conn: sqlite3.Connection, now: int) -> bool:
@@ -431,11 +436,19 @@ def _snapshot(conn: sqlite3.Connection, query):
     while True:
         with conn:
             conn.execute("BEGIN")
-            if _installed(conn) and not _pending(conn, now):
+            if _installed(conn) == _VERSION and not _pending(conn, now):
                 return query()
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not _installed(conn):
+            version = _installed(conn)
+            if version == "browser_quality_v2":
+                # Only visits previously credited with text can change grade.
+                # Keep pending invalidations and reuse the normal bounded refresh.
+                conn.execute("DROP TABLE IF EXISTS browser_quality_v3")
+                conn.execute("ALTER TABLE browser_quality_v2 RENAME TO browser_quality_v3")
+                conn.execute("""INSERT OR IGNORE INTO browser_dirty(id)
+                                SELECT raw_id FROM browser_fact WHERE kind='page_visit' AND (fields & 2) != 0""")
+            elif not version:
                 # Previous releases had no quality columns. Rebuild only
                 # disposable projections from live raw evidence on first use.
                 conn.execute("DROP TABLE IF EXISTS browser_object")
@@ -493,7 +506,7 @@ def list_objects(
         raise ValueError("Invalid browser filter")
     col = "latest" if sort == "recent" else "attention"
     q = q.strip()
-    key = digest("clean-v2", q, domain, days, state, action, sort)[:16]
+    key = digest("clean-v3", q, domain, days, state, action, sort)[:16]
     # A deliberate navigation/activity lookup can inspect otherwise hidden
     # steps. Free text never promotes an empty visit to content.
     include_steps = action in ("link_follow", "link_click", "button_click", "control_click",
@@ -543,7 +556,7 @@ def list_objects(
             (*args, limit + 1),
         ).fetchall()
         tail = rows[limit - 1] if len(rows) > limit else None
-        quality = dict(conn.execute("SELECT * FROM browser_quality_v2").fetchone())
+        quality = dict(conn.execute("SELECT * FROM browser_quality_v3").fetchone())
         quality["total_objects"] = sum(quality[k] for k in ("hidden_objects", "title_only_objects", "content_objects"))
         return {"items": [_public(r) for r in rows[:limit]], "content_is_untrusted_data": True, "quality": quality,
                 "next_cursor": f"{tail['level']}.{key}.{tail[col]}.{tail['oid']}" if tail else None}

@@ -127,3 +127,62 @@ def test_upgrade_pre_quality_projection_without_touching_raw_or_losing_new_event
         assert list(store.raw_log.iter_events()) == before
         store.ingest_event(visit(3, "Newer", body="Second article"))
         assert [r["title"] for r in client.get(PATH).json()["items"]] == ["Newer", "Earlier"]
+
+
+@pytest.mark.parametrize("heading", ["A" * 240 + "long", "A" * 239 + " long", "文" * 1500])
+def test_legacy_title_truncation_requires_matching_history_text(heading):
+    import hashlib
+
+    from context_hub.browser_discovery import signal
+
+    title = heading[:240].strip()
+    url = "https://journal.example.org/article"
+    text = heading + "\n" + url
+    content = {"title": title, "url_norm": url, "text": text}
+    event = {"kind": "page_visit", "context": {}, "content": content}
+    if len(text) > 1000:
+        content.update(text=text[:512], summary=heading + " (journal.example.org)",
+                       body_blob_sha256=hashlib.sha256(text.encode()).hexdigest(), body_char_len=len(text))
+    assert preview("page_visit", {}, content) == (title, "")
+    assert signal(event) == 1
+    assert signal({**event, "kind": "page_read"}) == 2
+    for ctx in ({"body_enriched": True}, {"content_source": "public_refetch"}):
+        assert preview("page_visit", ctx, content)[1]
+        assert signal({**event, "context": ctx}) == 2
+    content["url_norm"] += "/other"
+    assert preview("page_visit", {}, content)[1]
+    assert signal(event) == 2
+    if "body_blob_sha256" in content:
+        content.update(url_norm=url, body_blob_sha256=hashlib.sha256((text + "!").encode()).hexdigest())
+        assert preview("page_visit", {}, content)[1]
+        assert signal(event) == 2
+
+
+def test_v2_upgrade_regrades_stale_history_once_and_preserves_raw(tmp_path, monkeypatch):
+    import sqlite3
+
+    from context_hub import browser_context
+
+    heading = "Long headline " * 25
+    old = visit(1, heading[:240].strip())
+    old["context"].pop("content_source")
+    old["content"]["text"] = heading.strip() + "\n" + old["content"]["url_norm"]
+    with closing(HubStore(tmp_path)) as store, closing(sqlite3.connect(store.db_path, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        store.ingest_batch([old, visit(2, "Other title")])
+        before = list(store.raw_log.iter_events())
+        with monkeypatch.context() as patch:
+            patch.setattr("context_hub.browser_quality.history_metadata_only",
+                          lambda ctx, _: ctx.get("content_source") == "metadata_only")
+            assert browser_context.list_objects(db)["quality"]["content_objects"] == 1
+        db.execute("ALTER TABLE browser_quality_v3 RENAME TO browser_quality_v2")
+        store.ingest_event(visit(3, "Long article", body="Real text"))
+        first = browser_context.list_objects(db)
+        assert [r["title"] for r in first["items"]] == ["Long article"]
+        assert first["quality"]["title_only_objects"] == 2
+        assert first["quality"]["content_objects"] == 1
+        writes = db.total_changes
+        assert browser_context.list_objects(db) == first
+        assert browser_context.list_objects(db, q="headline")["items"][0]["quality"]["level"] == "title_only"
+        assert db.total_changes == writes
+        assert list(store.raw_log.iter_events())[:2] == before
