@@ -216,7 +216,7 @@ def build_todo_router(
         if not audit_lock.acquire(blocking=False):
             raise HTTPException(409, "audit_busy")
         try:
-            return capture.compare(todos.hub, body.collector)
+            return capture.compare(todos.hub, body.collector, body.provider)
         finally:
             audit_lock.release()
 

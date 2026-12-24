@@ -230,6 +230,28 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   find('dialog [data-td="coverage"]').click(); await next();select('voice');await next();
   request[3].send({status:'disabled_or_paused',counts:{matched:999},sources:{compared:999}});
   await next();assert.match(prompt(),/暂停/);assert.doesNotMatch(prompt(),/999/);
+  find('dialog [data-td="coverage"]').click(); await next();
+  const providers=find('#td-compare-provider');
+  assert.equal(providers.value,'codex');
+  assert.equal(providers.options.length,9);
+  providers.value='antigravity';
+  providers.dispatchEvent(new w.Event('change',{bubbles:true})); await next();
+  assert.equal(request.length,4);
+  select('ai_chat'); await next();
+  assert.deepEqual(request[4].body,{collector:'ai_chat',provider:'antigravity'});
+  request[4].send({...sample,sources:{compared:2,body_matched:5,role_matched:8,time_matched:6,
+    fully_matched:4,order_matched:6,order_compared:7}});
+  await next();assert.match(prompt(),/Antigravity/);
+  assert.match(prompt(),/正文、时间和角色均一致4\s*\/\s*8/);
+  assert.match(prompt(),/原始顺序一致6\s*\/\s*7/);
+  find('dialog [data-td="coverage"]').click(); await next();
+  assert.equal(find('#td-compare-provider').value,'antigravity');
+  find('#td-compare-provider').value='cursor';
+  select('ai_chat');await next();
+  request[5].send({status:'partial',through_ms:1700000000000,
+    counts:{matched:0,eligible:0,unmatched:0,time_only:0,deleted:0},sources:{compared:1,pending_bodies:12}});
+  await next();assert.match(prompt(),/没有可比对话/);
+  assert.match(prompt(),/正文待确认 12/);assert.doesNotMatch(prompt(),/已匹配|未匹配|100%|0\s*\/\s*0/);
   click('close'); f.coverage.capture_windows={};await next();click('coverage');await next();
   assert(!find('[data-td="compare"]'));
   w.close();
@@ -330,3 +352,46 @@ def test_real_collector_compares_tracked_synthetic_conversation_in_preview(
     assert result.json()["sources"]["owner_unmatched"] == 1
     for secret in ("fictional-scan", "not in owner comparison", "rollout-fixture", str(tmp_path)):
         assert secret not in result.text
+
+
+def test_one_selected_provider_with_a_closed_aggregate_projection(personal, monkeypatch):
+    client, root = personal
+    invoked = []
+
+    def compare(path, source, *, days, settle_minutes, provider):
+        assert (path, source, days, settle_minutes) == (root, "ai_chat", 30, 10)
+        invoked.append(provider)
+        answer = example(source)
+        answer["provider"] = provider
+        answer["sources"].update(
+            fully_matched=1, body_matched=1, role_matched=2, time_matched=2, order_matched=1,
+            order_compared=1, arbitrary="do not return",
+        )
+        return answer
+
+    monkeypatch.setattr(capture_audit, "compare_capture", compare)
+    for payload in (
+        {"collector": "voice", "provider": "claude"},
+        {"collector": "ai_chat", "provider": "all"},
+        {"collector": "ai_chat", "provider": "unsupported"},
+        {"collector": "ai_chat", "provider": None},
+        {"collector": "ai_chat", "provider": {"path": "unknown"}},
+    ):
+        assert client.post(ENDPOINT, json=payload).status_code == 422
+    assert not invoked
+    request = {"collector": "ai_chat", "provider": "gemini_cli"}
+    answer = client.post(ENDPOINT, json=request)
+    assert answer.status_code == 200 and invoked == ["gemini_cli"]
+    assert answer.json()["sources"]["fully_matched"] == 1
+    assert "arbitrary" not in answer.text and "do not return" not in answer.text
+    for field, value in (
+        ("body_matched", 4), ("role_matched", -1), ("fully_matched", 2),
+        ("time_matched", True), ("order_matched", 2),
+    ):
+        bogus = compare(root, "ai_chat", days=30, settle_minutes=10, provider="gemini_cli")
+        bogus["sources"][field] = value
+        monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, saved=bogus, **kw: saved)
+        assert client.post(ENDPOINT, json=request).json() == {"status": "comparison_failed"}
+    bogus["sources"][field] = 1
+    bogus["provider"] = "cursor"
+    assert client.post(ENDPOINT, json=request).json() == {"status": "comparison_failed"}
