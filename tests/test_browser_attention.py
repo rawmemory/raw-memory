@@ -263,3 +263,47 @@ def test_retries_cannot_replace_an_existing_action(tmp_path, kind, patch):
     with pytest.raises(HubStoreError, match="Immutable"):
         store.ingest_event(sample(kind, **patch))
     assert len(list(store.raw_log.iter_events())) == 1
+
+
+def test_browser_objects_preserve_page_totals_and_scoped_reactions(tmp_path):
+    store = HubStore(tmp_path)
+    store.ingest_batch([sample("link_follow"), sample("reading_progress"), sample("page_read", dwell=5000),
+                        sample("feed_view", "timeline"), sample("feed_reaction", "timeline"),
+                        sample("page_read", "revisit", dwell=2000)])
+    client = TestClient(create_workbench_app(tmp_path))
+    path = "/api/channels/browser/objects"
+    rows = {r["type"]: r for r in client.get(path).json()["items"]}
+    assert set(rows) == {"post", "page"}
+    page = rows["page"]["attention"]
+    assert page["visits"] == 2 and page["foreground_ms"] == 22_000 and page["scroll_depth"] == .95
+    assert page["viewport_coverage"] == .25 and not page["visible_ms"]
+    post = rows["post"]
+    assert post["attention"]["visible_ms"] == 20_000 and not post["attention"]["foreground_ms"]
+    assert post["relationship"]["liked"]["value"] is False
+    history = client.get(path + "/" + post["id"]).json()["history"]
+    follow, = [row for row in history if row["kind"] == "link_follow"]
+    assert follow["direction"] == "outgoing" and follow["source_url"] == _FEED
+
+
+def test_browser_object_links_plain_page_visits_with_article_estimate(tmp_path):
+    store = HubStore(tmp_path)
+    size = {"observed_at_ms": _START + 500, "truncated": False, "han_chars": 7, "latin_words": 4}
+    source = sample("reading_progress", visit="timeline", page_ref="feed", article_estimate=size)
+    source["content"].update(url=_FEED, url_norm=_FEED)
+    source["provenance"]["locator"] = _FEED
+    follow = sample("link_follow")
+    for key in ("from_item", "view_seq"):
+        del follow["context"][key]
+    store.ingest_batch([follow, source])
+    client = TestClient(create_workbench_app(tmp_path))
+    path = "/api/channels/browser/objects"
+    rows = {r["url"]: r for r in client.get(path, params={"action": "link_follow"}).json()["items"]}
+    assert set(rows) == {_FEED, _URL}
+    stats = rows[_FEED]["attention"]
+    assert stats["focus_count"] == 2 and stats["article_estimate"] == size
+    for url, direction in ((_FEED, "outgoing"), (_URL, "incoming")):
+        events = client.get(path + "/" + rows[url]["id"]).json()["history"]
+        link, = [h for h in events if h["action"] == "link_follow"]
+        assert link["direction"] == direction
+        assert link["target_object_id"] == rows[_URL]["id"]
+        assert link["source_object_id"] == rows[_FEED]["id"]

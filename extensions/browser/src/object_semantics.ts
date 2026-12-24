@@ -8,8 +8,10 @@ export interface SemanticObject {
   type: 'post' | 'comment' | 'article' | 'product' | 'video' | 'audio';
   source: 'permalink' | 'identifier' | 'local';
   url?: string;
+  title: string;
   text: string;
   author: string;
+  published?: number;
   truncated: boolean;
 }
 
@@ -76,6 +78,7 @@ const OMIT = [
 ].join(',');
 const HEADING = 'h1,h2,h3,h4,h5,h6,[role=heading],[itemprop~=headline]';
 const AUTHOR = '[rel~=author],[itemprop~=author],[itemprop~=creator],.author,.byline';
+const MAX_TITLE = 160;
 const MAX_TEXT = 512;
 const MAX_AUTHOR = 96;
 const MAX_NODES = 128;
@@ -114,11 +117,13 @@ function inspect(el: Element, identityOnly: boolean): SemanticObject | null {
   const type = objectType(el);
   const doc = el.ownerDocument;
   const media = el.localName === 'video' || el.localName === 'audio';
-  let text = '', author = '', links = '', count = 0, truncated = false;
+  let title = '', text = '', author = '', links = '', count = 0, truncated = false;
+  let titleRoot: Element | undefined;
+  let published: number | undefined;
   let rank = 0, url: string | undefined;
   // Defer CSS and text reads. Revalidating a stable identity only needs the
   // visibility of its links, not the style of every descendant of a long post.
-  const fragments: [Text, boolean][] = [];
+  const fragments: [Text, boolean, Element | undefined][] = [];
   const rendered = new Map<Element, boolean>();
   function visible(node: Element): boolean {
     if (node === el) return true;
@@ -136,18 +141,28 @@ function inspect(el: Element, identityOnly: boolean): SemanticObject | null {
     rank = priority;
   }
 
-  function visit(parent: Element, depth: number, by: boolean, heading: boolean, anchor?: string) {
+  function visit(parent: Element, depth: number, by: boolean, heading?: Element, anchor?: string) {
     for (let n = parent.firstChild; n; n = n.nextSibling) {
       if (++count > MAX_NODES || depth > MAX_DEPTH) { truncated = true; return; }
       if (n.nodeType === Node.TEXT_NODE) {
-        fragments.push([n as Text, by]);
+        fragments.push([n as Text, by, heading]);
         continue;
       }
       if (n.nodeType !== Node.ELEMENT_NODE) continue;
       const child = n as Element;
       if (child.matches(OMIT) || child.shadowRoot || (!explicit && child.matches(FALLBACK))) continue;
       const isBy = by || child.matches(AUTHOR);
-      const isHeading = heading || child.matches(HEADING);
+      const isHeading = heading ?? (child.matches(HEADING) ? child : undefined);
+      if (!identityOnly && child.localName === 'time' && !published && !isBy &&
+          child.matches('[itemprop~=datePublished],[pubdate]') && visible(child)) {
+        // Other dates may describe an upcoming event or a subsequent edit.
+        // Do not infer an instant from a calendar day or a missing time zone.
+        const stamp = child.getAttribute('datetime') || '';
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:\d\d)$/i.test(stamp)) {
+          const at = Date.parse(stamp);
+          if (at > 0 && at <= Date.now()) published = at;
+        }
+      }
       const href = child.matches('a[href]') ? child.getAttribute('href')! : anchor;
       if (!isBy && href && visible(child)) {
         if (child.localName === 'a') links += href.slice(0, 256) + '\n';
@@ -163,10 +178,12 @@ function inspect(el: Element, identityOnly: boolean): SemanticObject | null {
   if (media) {
     const player = el as HTMLMediaElement;
     text = (el.getAttribute('aria-label') || el.getAttribute('title') || '').slice(0, 768);
+    if (/\b(?:https?:\/\/|blob:|data:)|\.(?:m3u8|mpd|mp4|m4a|mp3|ogg|wav|webm|mov|flac)(?:$|[?#])/i.test(text)) text = '';
+    title = text;
     // A stream URL can contain credentials. It is never a permalink or a label.
     links = (player.currentSrc || player.getAttribute('src') || '').slice(0, 2048);
   } else if (!el.shadowRoot) {
-    visit(el, 1, false, false);
+    visit(el, 1, false);
   }
   const itemId = el.getAttribute('itemid');
   if (itemId && /^(?:https?:|\/)/i.test(itemId)) offer(itemId, 4);
@@ -175,12 +192,23 @@ function inspect(el: Element, identityOnly: boolean): SemanticObject | null {
   const identifier = id && /^[a-z\d_.:-]{1,128}$/i.test(id) && !containsInlineSecret(id) ? id : undefined;
   if (!explicit && !url && !identifier) return null;
   if (!identityOnly || (!url && !identifier)) {
-    for (const [node, by] of fragments) {
+    for (const [node, by, heading] of fragments) {
       // Keep lookahead for redaction before truncating. Never read a subtree's textContent.
-      const left = (by ? MAX_AUTHOR - author.length : MAX_TEXT - text.length) + 256;
+      const bodyLeft = (by ? MAX_AUTHOR - author.length : MAX_TEXT - text.length) + 256;
+      const canTitle = !identityOnly && heading && !by && (!titleRoot || titleRoot === heading);
+      const left = Math.max(bodyLeft, canTitle ? MAX_TITLE - title.length + 256 : 0);
       if (left <= 0 || !node.parentElement || !visible(node.parentElement)) continue;
-      const fragment = node.substringData(0, left).replace(/\s+/g, ' ').trim();
-      if (node.length > left) truncated = true;
+      const raw = node.substringData(0, left);
+      if (node.length > bodyLeft) truncated = true;
+      if (canTitle) {
+        const part = raw.slice(0, Math.max(0, MAX_TITLE - title.length + 256)).replace(/\s+/g, ' ').trim();
+        if (part) {
+          titleRoot = heading;
+          title += (title ? ' ' : '') + part;
+        }
+      }
+      if (bodyLeft <= 0) continue;
+      const fragment = raw.slice(0, bodyLeft).replace(/\s+/g, ' ').trim();
       if (fragment && by) author += (author ? ' ' : '') + fragment;
       else if (fragment) text += (text ? ' ' : '') + fragment;
     }
@@ -192,9 +220,11 @@ function inspect(el: Element, identityOnly: boolean): SemanticObject | null {
     : localRef(el, [type, author, text, links].join('|'));
   return {
     ref, type, source: url ? 'permalink' : identifier ? 'identifier' : 'local', ...(url ? { url } : {}),
+    title: identityOnly ? '' : cleanText(title, MAX_TITLE),
+    ...(published ? { published } : {}),
     text: identityOnly ? '' : cleanText(text, MAX_TEXT),
     author: identityOnly ? '' : cleanText(author, MAX_AUTHOR),
-    truncated: truncated || text.length > MAX_TEXT || author.length > MAX_AUTHOR,
+    truncated: truncated || title.length > MAX_TITLE || text.length > MAX_TEXT || author.length > MAX_AUTHOR,
   };
 }
 

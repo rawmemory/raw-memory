@@ -2,7 +2,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ObjectObserver } from '../src/object_observer';
 import { eligibleObjectUrl } from '../src/object_policy';
-import { advance } from '../src/object_media';
+import { advance, MediaObserver } from '../src/object_media';
+import { ObjectEvents } from '../src/object_events';
+import { resolveObject } from '../src/object_semantics';
 import { mayDeliver } from '../src/observations';
 import { DEFAULT_SETTINGS, parseSettings, type BrowserRawEvent } from '../src/types';
 
@@ -25,6 +27,49 @@ it('separates rate-adjusted time and rejects jumps, stalls and suspension', () =
   expect(advance(200, 50, 0.5)).toEqual({ wall: 100, played: 50 });
   for (const [dt, jump, rate] of [[0, 1, 1], [200, 2000, 1], [2000, 2000, 1], [200, -100, 1],
     [200, 0, 1], [200, 100, NaN], [200, Infinity, 1], [100, 200, 0]]) expect(advance(dt, jump, rate)).toBeNull();
+});
+
+it('keeps contiguous media segments at the 30 second checkpoint without charging seeks', () => {
+  vi.useFakeTimers();
+  const trap = vi.spyOn(document, 'addEventListener');
+  const emitted: BrowserRawEvent[] = [];
+  const start = Date.now();
+  let seq = 0;
+  const session = { url: location.href, visit: '1'.repeat(32), seq: () => ++seq,
+    dwell: () => Date.now() - start, active: () => true, emit: (event: BrowserRawEvent) => emitted.push(event) };
+  const el = document.body.appendChild(document.createElement('video'));
+  el.title = 'Spring';
+  let paused = false;
+  Object.defineProperty(el, 'paused', { get: () => paused });
+  const media = new MediaObserver(session, new ObjectEvents(session), (target, now) =>
+    ({ item: resolveObject(target)!, start: now, seq: session.seq(), sampled: now }));
+  const dispatch = (type: string) => {
+    const listener = trap.mock.calls.find(c => c[0] === type)![1] as EventListener;
+    listener({ isTrusted: true, type, target: el } as unknown as Event);
+  };
+  try {
+    dispatch('playing');
+    for (let i = 1; i <= 31; i++) {
+      vi.advanceTimersByTime(1000);
+      el.currentTime = i;
+      dispatch('timeupdate');
+    }
+    dispatch('seeking');
+    el.currentTime = 90;
+    dispatch('seeked');
+    vi.advanceTimersByTime(500);
+    el.currentTime = 90.5;
+    paused = true;
+    dispatch('pause');
+    expect(emitted.map(e => e.context.playback_ms)).toEqual([30_000, 1000, 500]);
+    expect(emitted.map(e => e.context.played_ms)).toEqual([30_000, 1000, 500]);
+    expect(emitted[0].t_end).toBe(emitted[1].t_start);
+  } finally {
+    media.close(true);
+    el.remove();
+    trap.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 describe('foreground object lifecycle', () => {
@@ -101,6 +146,84 @@ describe('foreground object lifecycle', () => {
     observer.close(Date.now());
     expect(emitted[0].content.text).toBe('Arrived');
     expect(emitted[0].context.item_visible_ms).toBe(950);
+  });
+
+  it('discovers existing placeholders gaining a semantic role and releases disconnected roots', async () => {
+    const row = document.body.appendChild(document.createElement('div'));
+    row.textContent = 'Late comment';
+    await tick(160);
+    expect(roots.has(row)).toBe(false);
+    row.setAttribute('role', 'comment');
+    await tick(160);
+    expect(roots.has(row)).toBe(true);
+    report(row, true);
+    await tick(850);
+    row.remove();
+    await tick(160);
+    expect(roots.has(row)).toBe(false);
+    expect(emitted[0].content.text).toBe('Late comment');
+  });
+
+  it('captures the content at the click even when a placeholder retained its stable ID', async () => {
+    report(article, true);
+    await tick(830);
+    article.querySelector('h1')!.textContent = 'Final title';
+    article.insertAdjacentHTML('beforeend', '<span rel=author>Fixture</span>' +
+      '<time itemprop=datePublished datetime="2024-01-03T12:00Z"></time>');
+    await tick(200);
+    const target = click()!;
+    toggle();
+    await tick(1300);
+    expect(emitted[0].content.title).toBe('First');
+    const next = emitted[1];
+    expect(next.provenance.source_id).toMatch('#object-' + target.seq);
+    expect(next.content).toMatchObject({ title: 'Final title', author: 'Fixture', text: 'Final title' });
+    expect(next.context.item_published_at_ms).toBe(Date.parse('2024-01-03T12:00Z'));
+    expect(emitted[2].content).toMatchObject({ title: '', text: '' });
+    expect(emitted[2].context.view_seq).toBe(target.seq);
+    expect(emitted[2].context.item_published_at_ms).toBeUndefined();
+  });
+
+  it('waits out high-frequency row reuse without a style read per mutation', async () => {
+    report(article, true);
+    const styles = vi.spyOn(window, 'getComputedStyle');
+    try {
+      for (let i = 1; i <= 60; i++) {
+        article.setAttribute('data-post-id', String(i));
+        article.innerHTML = '<h2>News ' + i + '</h2><p>Body text</p><button>Like</button>';
+        await tick(16);
+      }
+      expect(styles).not.toHaveBeenCalled();
+      expect(emitted).toEqual([]);
+      await tick(800);
+      report(article, false);
+      expect(emitted.map(r => r.content.title)).toEqual(['News 60']);
+    } finally {
+      styles.mockRestore();
+    }
+  });
+
+  it('does not starve the initial sample when buttons update their counters', async () => {
+    report(article, true);
+    for (let i = 1; i <= 10; i++) {
+      control.textContent = 'Like ' + i;
+      await tick(100);
+    }
+    report(article, false);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].context.item_visible_ms).toBe(1000);
+    expect(emitted[0].content.text).toBe('First');
+  });
+
+  it('never treats an unstable state hidden for most of the observation window as confirmed', async () => {
+    click();
+    toggle();
+    await tick(100);
+    control.setAttribute('aria-hidden', 'true');
+    await tick(900);
+    control.removeAttribute('aria-hidden');
+    await tick(300);
+    expect(results()).toEqual([['like', 'unconfirmed']]);
   });
 
   it('retains zero-time evidence on a real action without granting page access on retry', async () => {

@@ -447,8 +447,18 @@ def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path
     url = "/api/channels/source/browser/events?kind=bookmark_change"
     linked = client.get(url).json()["items"]
     assert len(linked) == 4 and all(r["title"] == "Rename" for r in linked)
+    objects = "/api/channels/browser/objects"
+    current, = client.get(objects, params={"state": "bookmarked"}).json()["items"]
+    assert current["title"] == "First sample" and current["last_action"] is None
+    assert current["relationship"]["bookmarked"]["evidence"] == "snapshot"
+    assert current["relationship"]["saved"]["value"] is None
+    removed, = client.get(objects, params={"action": "removed"}).json()["items"]
+    assert removed["title"] == "Rename"
+    assert removed["relationship"]["bookmarked"]["value"] is False
+    assert removed["last_action"]["evidence"] == "snapshot_diff"
     store.delete_raw(active[0]["id"])
     assert "Rename" not in json.dumps(client.get(url).json()["items"])
+    assert "Rename" not in json.dumps(client.get(objects).json()["items"])
 
 
 def test_bookmark_pause_or_policy_change_never_creates_a_fake_removal(tmp_path: Path) -> None:

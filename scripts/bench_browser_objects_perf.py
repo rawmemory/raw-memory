@@ -67,7 +67,7 @@ def hub_stats(pid):
 
 
 def benchmark(dist, profile, args, name, run):
-    enabled = name == "candidate"
+    enabled = name == "candidate" or args.baseline_enabled
     with browser_run(dist, profile, False) as (root, page, worker, _, hub):
         context = page.context
         context.route(ORIGIN + "/**", lambda route: route.fulfill(content_type="text/html", body=HTML))
@@ -179,6 +179,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=Path("extensions/browser/dist"))
     parser.add_argument("--baseline", type=Path, help="Previous dist, measured with object tracking disabled")
+    parser.add_argument("--baseline-enabled", action="store_true",
+                        help="Enable generic observation in both builds for a direct upgrade comparison")
     parser.add_argument("--profile", type=Path, default=os.environ.get("RAW_MEMORY_FEED_PROFILE"),
                         help="Optional community observer.json for the shared harness, never a user data directory")
     parser.add_argument("--passes", type=int, default=1, help="Repeat both phases without reloading the tab")

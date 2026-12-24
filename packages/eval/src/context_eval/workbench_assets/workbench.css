@@ -2627,6 +2627,66 @@
     display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0;
   }
   .feed-sub-clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  /* Owner-only object view. Keep controls responsive to the channel width,
+     including the narrower embedded debug inspector. */
+  .browser-objects { container: browser-objects / inline-size; gap: 10px; }
+  #browserObjectFilters {
+    display: grid; align-items: center; gap: 9px;
+    grid-template-columns: minmax(130px, 2fr) minmax(110px, 1fr) auto auto auto;
+  }
+  #browserObjectFilters :is(select,input) {
+    height: 33px; min-width: 0; padding: 6px 9px; font-size: 12px;
+  }
+  .browser-objects .bo-secondary {
+    grid-column: 1 / -1; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  .browser-objects .bo-note { color: var(--muted); font-size: 12px; line-height: 1.6; padding: 0 0 4px; }
+  .browser-objects .list { margin: 0; }
+  .browser-object { padding: 15px 18px; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+  .browser-object + .browser-object { border-top: 1px solid var(--line-2); }
+  .browser-object .bo-info, .browser-object .bo-main {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    font-variant-numeric: tabular-nums; gap: 5px 14px;
+  }
+  .browser-object .bo-info { color: var(--muted); font-size: 11.5px; }
+  .browser-object .bo-info time { white-space: nowrap; }
+  .browser-object .bo-main { margin: 5px 0 4px; }
+  .browser-object .bo-main strong {
+    font-size: 14px; font-weight: 620; flex: 1 1 230px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .browser-object .bo-states { display: flex; gap: 5px; flex-wrap: wrap; }
+  .browser-object p { margin: 2px 0 6px; color: var(--fg-2); }
+  .browser-object > p {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .browser-object-details {
+    margin-top: 12px; background: var(--md-sys-color-surface-container);
+    border-radius: var(--md-sys-shape-corner-sm); padding: 12px 14px 6px;
+  }
+  .browser-object-details a { color: var(--accent); }
+  .browser-object-details ol { list-style: none; margin: 8px 0 0; padding: 0; }
+  .browser-object-details li {
+    display: grid; grid-template-columns: 135px minmax(0, 1fr) auto; gap: 10px;
+    border-top: 1px solid var(--line-2); align-items: baseline;
+    padding: 7px 0; font-size: 12px; color: var(--fg-2);
+  }
+  .browser-object-details time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; }
+  .browser-object-details strong { color: var(--fg); font-weight: 570; }
+  .bo-pager {
+    display: flex; gap: 12px; justify-content: center; align-items: center;
+    margin: 3px 0 6px; color: var(--muted); font-size: 12px;
+  }
+  @container browser-objects (max-width: 610px) {
+    #browserObjectFilters { grid-template-columns: 1fr 1fr auto; }
+    #browserObjectFilters input { grid-column: span 1; width: 100%; }
+    #browserObjectFilters input:first-child { grid-column: span 2; }
+    .browser-object { padding: 13px; }
+    .browser-object-details li { grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
+    .browser-object-details time { grid-column: 1 / -1; }
+    .browser-object-details { padding: 10px 12px 4px; }
+  }
+
   .browser-stream { container: browser-stream / inline-size; }
   .browser-stream .feed-time { width: 44px; }
   .browser-stream .feed-title .chip { flex: none; }

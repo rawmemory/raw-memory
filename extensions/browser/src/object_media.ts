@@ -54,7 +54,13 @@ export class MediaObserver {
     }
     prev.at = now;
     prev.pos = pos;
-    if (stop || now - prev.start >= 30_000) this.finish(el);
+    if (stop || now - prev.start >= 30_000) {
+      this.finish(el);
+      // The checkpoint ends one segment and starts the next from the same
+      // clock sample. Waiting for another timeupdate would silently lose time.
+      if (!stop) this.samples.set(el, { ...prev, start: now, wall: 0, played: 0,
+        duration: Math.round(el.duration * 1000) });
+    }
   };
 
   private finish(el: HTMLMediaElement) {

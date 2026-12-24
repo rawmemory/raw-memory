@@ -172,7 +172,8 @@ def test_reject_inconsistent_or_excess_fields(kind, patch):
 def test_preflight_rejects_content_and_identity_errors_without_partial_writes(tmp_path):
     client = TestClient(create_app(tmp_path), headers=_ORIGIN)
     for kind, patch in (("object_view", {"text": "x" * 513}), ("object_view", {"author": "x" * 97}),
-                        ("object_view", {"title": "reject"}), ("object_action", {"text": "reject"}),
+                        ("object_view", {"title": "x" * 161}), ("object_action", {"text": "reject"}),
+                        ("feed_view", {"title": "reject"}), ("object_action", {"title": "reject"}),
                         ("media_progress", {"url_stream": _ITEM})):
         bad = sample(kind)
         bad["content"].update(patch)
@@ -206,3 +207,188 @@ def test_distinguishes_intent_from_outcome_without_a_view(evidence):
     del action["context"]["view_seq"]
     result = browser_evidence(validate_capture(RawEventIn.model_validate(action)).model_dump())
     assert result["reaction_evidence"] == evidence and result["action"] == "undownvote"
+
+
+_OBJECTS = "/api/channels/browser/objects"
+_POST = {"item_type": "post", "object_source": "permalink", "item_url": _ITEM}
+
+
+def _interact(n, verb, evidence="ui_transition", *, visit="v1", **identity):
+    row = sample("object_action", visit=visit, reaction=verb, reaction_evidence=evidence, capture_seq=n + 20,
+                 **{**_POST, **identity})
+    row["provenance"]["source_id"] = f"mv3:{visit}#interaction-{n}"
+    row["t_start"] += n * 2000
+    row["t_end"] += n * 2000
+    return row
+
+
+def _objects(client, **params):
+    response = client.get(_OBJECTS, params=params)
+    assert response.status_code == 200, response.text
+    assert "no-store" in response.headers["cache-control"]
+    assert response.json()["content_is_untrusted_data"] is True
+    return response.json()["items"]
+
+
+def test_browser_object_contract_retains_actions_but_separates_latest_observed_state(tmp_path):
+    store = HubStore(tmp_path)
+    view = sample(**_POST, item_published_at_ms=_START - 1000)
+    view["content"]["title"] = "标题 · 混合文本"
+    events = [_interact(3, "unlike"), _interact(2, "save"), view, _interact(1, "like")]
+    client = TestClient(create_workbench_app(tmp_path))
+    for status in ("created", "existing"):
+        assert client.post(_BATCH, headers=_ORIGIN, json={"events": events}).json()[status] == 4
+    summary, = _objects(client)
+    assert summary["title"] == view["content"]["title"]
+    assert summary["published_at_ms"] == _START - 1000
+    assert summary["url"] == _ITEM and summary["page_url"] == _PAGE
+    assert summary["author"] == "Fixture" and summary["profile_ref"] != "testProfile"
+    assert summary["relationship"]["liked"]["value"] is False
+    assert summary["relationship"]["saved"]["value"] is True
+    assert summary["relationship"]["followed"]["value"] is None
+    assert summary["attention"]["visible_ms"] == 1200 and summary["attention"]["foreground_ms"] == 0
+    assert summary["history_count"] == 4
+    assert _objects(client, action="like", days=7, state="saved") == [summary]
+    assert not _objects(client, state="liked")
+    for q in ("标题", "fixture", "synthetic", "clips/10"):
+        assert _objects(client, q=q, domain="observer.example.org") == [summary]
+    for query in ({"domain": "wrong.example.org"}, {"q": "%"}, {"q": "' or 1=1"}):
+        assert not _objects(client, **query)
+    path = _OBJECTS + "/" + summary["id"]
+    first = client.get(path, params={"limit": 2}).json()
+    assert first["item"] == summary and first["next_cursor"]
+    other = client.get(path, params={"limit": 2, "cursor": first["next_cursor"]}).json()
+    assert not other["next_cursor"]
+    history = first["history"] + other["history"]
+    assert [r["action"] for r in history] == ["unlike", "save", "like", None]
+    assert all(r["foreground_ms"] is None for r in history)
+    assert all(r["evidence_id"] for r in history)
+    assert set(summary["evidence_ids"]) <= {e["evidence_id"] for e in history}
+    assert not store.list_raw(agent=True)
+    for route in (_OBJECTS, path):
+        for origin in (_ORIGIN["Origin"], "null", "https://other.example.org"):
+            assert client.get(route, headers={"Origin": origin}).status_code == 403
+    # A rollback must not be treated as a successful change.
+    store.ingest_event(_interact(4, "unsave", "rolled_back"))
+    assert _objects(client, state="rolled_back")[0]["relationship"]["saved"]["value"] is True
+    store.ingest_event(_interact(5, "unsave", "unconfirmed"))
+    assert not _objects(client, state="saved")
+    assert _objects(client, state="unconfirmed")[0]["relationship"]["saved"]["value"] is None
+    assert not _objects(client, state="rolled_back")
+    assert not store.list_raw(agent=True)
+
+
+def test_owner_index_handles_expiry_withdrawal_and_rebuild(tmp_path):
+    root = tmp_path / "original"
+    store = HubStore(root)
+    store.ingest_batch([sample(**_POST), _interact(1, "like"), _interact(2, "unlike")])
+    client = TestClient(create_workbench_app(root))
+    item, = _objects(client)
+    path = _OBJECTS + "/" + item["id"]
+    store.delete_raw(item["relationship"]["liked"]["evidence_id"])
+    liked, = _objects(client, state="liked")
+    assert liked["history_count"] == 2
+    store.delete_raw(item["content_evidence_id"])
+    assert "Synthetic" not in client.get(path).text
+    assert "Fixture" not in client.get(path).text
+    assert not _objects(client, q="synthetic")
+    remaining, = _objects(client)
+    assert not remaining["title"]
+    assert remaining["relationship"]["liked"]["value"] is True
+    rebuilt = HubStore(tmp_path / "rebuilt")
+    shutil.copytree(store.raw_log.root, rebuilt.raw_log.root, dirs_exist_ok=True)
+    rebuilt.rebuild_from_l0()
+    assert _objects(TestClient(create_workbench_app(tmp_path / "rebuilt"))) == [remaining]
+    with store._tx(True) as db:
+        db.execute("UPDATE raw_events SET valid_until=? WHERE deleted=0", (_START,))
+    assert not _objects(client)
+    assert client.get(path).status_code == 404
+
+
+def test_owner_object_groups_only_stable_identity_and_avoids_overlap(tmp_path):
+    store = HubStore(tmp_path)
+    # Two simultaneous copies of one card plus a revisit from the same profile.
+    duplicate = sample(**_POST)
+    duplicate["provenance"]["source_id"] = "mv3:v1#object-9"
+    store.ingest_batch([sample(**_POST), duplicate, sample(visit="two", **_POST),
+                        sample(visit="three", **_POST, profile_ref="other"),
+                        sample(visit="four", **_POST, item_ref="22" * 8),
+                        sample(visit="five"), sample(visit="six")])
+    client = TestClient(create_workbench_app(tmp_path))
+    first = client.get(_OBJECTS, params={"sort": "attention", "limit": 2}).json()
+    top = first["items"][0]
+    assert top["attention"]["visible_ms"] == 2400
+    assert top["attention"]["visits"] == 2 and top["attention"]["views"] == 3
+    cursor = first["next_cursor"]
+    assert client.get(_OBJECTS, params={"cursor": cursor}).status_code == 400
+    rows = first["items"]
+    while cursor:
+        result = client.get(_OBJECTS, params={"sort": "attention", "cursor": cursor, "limit": 2}).json()
+        rows.extend(result["items"])
+        cursor = result["next_cursor"]
+    assert len(rows) == len({r["id"] for r in rows}) == 5
+    assert sum(r["history_count"] for r in rows) == 7
+
+
+def test_index_is_lazy_transactional_and_repairs_cross_page_links(tmp_path):
+    store = HubStore(tmp_path)
+    store.ingest_batch([sample("link_follow", visit="follow"), sample("media_progress")])
+    client = TestClient(create_workbench_app(tmp_path))
+    with store._tx(False) as conn:
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='browser_fact'").fetchone()
+    video, = [r for r in _objects(client) if r["type"] == "video"]
+    path = _OBJECTS + "/" + video["id"]
+    assert video["history_count"] == 1
+    assert video["attention"]["played_ms"] == 2400 and video["attention"]["playback_ms"] == 1200
+    store.ingest_event(sample())
+    history = client.get(path).json()["history"]
+    assert len(history) == 3 and sum(h["direction"] == "outgoing" for h in history) == 1
+    # A collision between feed and generic references is ambiguous.
+    store.ingest_event(sample("feed_view"))
+    assert len(client.get(path).json()["history"]) == 2
+    feed, = [r for r in _objects(client) if r["type"] == "post"]
+    store.delete_raw(feed["content_evidence_id"])
+    assert len(client.get(path).json()["history"]) == 3
+    with pytest.raises(RuntimeError), store._tx(True) as conn:
+        conn.execute("UPDATE raw_events SET deleted=1 WHERE source='browser'")
+        raise RuntimeError("rollback")
+    with store._tx(False) as conn:
+        assert not conn.execute("SELECT 1 FROM browser_dirty").fetchone()
+    assert len(client.get(path).json()["history"]) == 3
+
+
+@pytest.mark.parametrize("params", [{"cursor": "bad"}, {"sort": "bogus"}, {"q": "x"*257},
+                                    {"limit": 0}, {"limit": 5000}, {"state": "typo"}, {"days": -3}])
+def test_browser_object_rejects_bad_query(tmp_path, params):
+    client = TestClient(create_workbench_app(tmp_path))
+    assert client.get(_OBJECTS, params=params).status_code == 400
+
+
+def test_object_vote_switch_does_not_assert_both_or_discard_richer_view(tmp_path):
+    store = HubStore(tmp_path)
+    rich = sample(**_POST)
+    rich["content"]["title"] = "First title"
+    sparse = sample(visit="late", **_POST)
+    sparse["content"].pop("author")
+    sparse["t_start"] += 6000
+    sparse["t_end"] += 6000
+    store.ingest_batch([rich, _interact(1, "upvote"), _interact(2, "downvote"), sparse])
+    client = TestClient(create_workbench_app(tmp_path))
+    item, = _objects(client, state="downvoted", action="upvote")
+    assert item["title"] == "First title" and item["author"] == "Fixture"
+    assert item["relationship"]["upvoted"]["value"] is None
+    assert not _objects(client, state="upvoted")
+
+
+def test_simultaneous_opposite_votes_leave_both_unknown(tmp_path):
+    store = HubStore(tmp_path)
+    first = _interact(1, "upvote")
+    second = _interact(2, "downvote")
+    second.update(t_start=first["t_start"], t_end=first["t_end"])
+    store.ingest_batch([sample(**_POST), first, second])
+    client = TestClient(create_workbench_app(tmp_path))
+    item, = _objects(client, action="downvote")
+    for key in ("upvoted", "downvoted"):
+        assert item["relationship"][key]["value"] is None
+        assert item["relationship"][key]["evidence"] == "conflict"
+    assert item["history_count"] == 3

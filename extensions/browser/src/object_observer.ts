@@ -8,6 +8,8 @@ const MIN_VISIBLE = 750;
 const MAX_ROOTS = 384;
 const MAX_VISIBLE = 24;
 const SETTLE_MS = 1250;
+const ITEM_ATTRIBUTES = ['data-post-id', 'data-article-id', 'data-comment-id', 'data-item-id',
+  'data-product-id', 'itemid', 'itemtype', 'itemprop', 'role'];
 const OPPOSITE: Record<Reaction, Reaction> = {
   like: 'unlike', unlike: 'like', save: 'unsave', unsave: 'save', repost: 'unrepost', unrepost: 'repost',
   upvote: 'unupvote', unupvote: 'upvote', downvote: 'undownvote', undownvote: 'downvote',
@@ -43,17 +45,19 @@ export class ObjectObserver {
     this.io = new IntersectionObserver(entries => {
       if (this.stopped || !session.active()) return;
       const now = Date.now();
+      // Release outgoing slots before admitting new ones at the visibility cap.
+      const arrivals: Element[] = [];
       for (const entry of entries) {
         const el = entry.target;
-        if (this.roots.has(el) && inView(entry)) this.start(el, now);
+        if (this.roots.has(el) && inView(entry)) arrivals.push(el);
         else this.finish(el, now);
       }
+      for (const el of arrivals) this.start(el, now);
     }, { threshold: [0, 0.05, 0.1, 0.25, 0.5, 0.75, 1] });
     this.discover(document.body);
     this.mutations = new MutationObserver(records => this.queue(records));
     this.mutations.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true,
-      attributeFilter: ['href', 'data-post-id', 'data-article-id', 'data-comment-id', 'data-item-id',
-        'data-product-id', 'itemid', 'data-private', 'aria-hidden', 'hidden'] });
+      attributeFilter: [...ITEM_ATTRIBUTES, 'href', 'data-private', 'aria-hidden', 'hidden'] });
   }
 
   // Long, non-virtual lists can keep thousands of old rows mounted. Once
@@ -106,14 +110,27 @@ export class ObjectObserver {
     }
   }
 
+  // Hot mutation path: use the root set rather than rerunning the full CSS
+  // selector for every changed node. Controls are excluded from card content,
+  // and their changes have a separate short-lived action observer.
+  private containingRoot(target: Element | null): Element | undefined {
+    if (!this.visible.size) return;
+    for (let el = target; el; el = el.parentElement) {
+      if (this.roots.has(el)) return el;
+      if (el.localName === 'button' || el.getAttribute('role') === 'button') return;
+    }
+  }
+
   private queue(records: MutationRecord[]) {
     if (this.stopped) return;
     const now = Date.now();
+    let removed = false;
     // Queue only changed subtrees. Moving a virtual row 60 times per second
     // must not trigger 60 reads of its layout, text or identity.
     for (let i = 0; i < Math.min(records.length, 128); i++) {
       const r = records[i];
-      const parent = (r.target instanceof Element ? r.target : r.target.parentElement)?.closest(OBJECT_SELECTOR);
+      const target = r.target instanceof Element ? r.target : r.target.parentElement;
+      const parent = this.containingRoot(target);
       const active = parent && this.visible.get(parent);
       if (parent && active) {
         if (active.view) {
@@ -123,12 +140,25 @@ export class ObjectObserver {
           if (active.timer == null) this.sample(parent, active);
         }
       }
+      if (r.type === 'childList' && r.removedNodes.length) removed = true;
+      if (this.added.size >= 48) { this.enableOverflow(); continue; }
+      if (target && r.attributeName && ITEM_ATTRIBUTES.includes(r.attributeName) &&
+          !this.roots.has(target) && target.matches(OBJECT_SELECTOR)) {
+        // A previously non-semantic placeholder gained its ID or role.
+        this.added.add(target);
+      }
+      if (parent && target === parent && r.addedNodes.length > 1 && r.removedNodes.length) {
+        // Recycled rows replace the whole card. Keep just its current root,
+        // never a queue of the discarded child elements from every revision.
+        this.added.add(parent);
+        continue;
+      }
       for (const el of r.addedNodes) {
         if (this.added.size >= 48) { this.enableOverflow(); break; }
         if (el instanceof Element) this.added.add(el);
       }
     }
-    if (this.batch !== undefined || (!this.dirty.size && !this.added.size)) return;
+    if (this.batch !== undefined || (!removed && !this.dirty.size && !this.added.size)) return;
     this.batch = window.setTimeout(() => {
       this.batch = undefined;
       if (this.stopped || !this.session.active()) return;
@@ -187,7 +217,12 @@ export class ObjectObserver {
     const item = resolveObject(el);
     if (!item) return;
     const p = this.visible.get(el);
-    const same = p && (!p.view || p.view.item.ref === item.ref);
+    // Content may hydrate after the first passive sample. Preserve the old
+    // evidence and link this click to the content rendered at click time.
+    const previous = p?.view?.item;
+    const same = p && (!previous || (previous.ref === item.ref && previous.type === item.type &&
+      previous.text === item.text && previous.title === item.title && previous.author === item.author &&
+      previous.published === item.published));
     if (p && !same) this.finish(el, this.dirty.get(el) ?? now);
     const v = same && p.view ? p.view :
       { item, seq: this.session.seq(), start: same ? p.start : now, sampled: now };
@@ -215,12 +250,17 @@ export class ObjectObserver {
           this.settle(p, now, true);
         }
       }
-      const watcher = new MutationObserver(() => this.check(p));
+      const watcher = new MutationObserver(records => {
+        if (!root.contains(control) || control.hasAttribute('aria-labelledby') || records.some(r =>
+          control.contains(r.target) || (r.attributeName && (r.attributeName === 'href' || ITEM_ATTRIBUTES.includes(r.attributeName)))
+        )) this.check(p);
+      });
       const p: Pending = { root, control, action: label.action, at: now, view, watcher,
         timer: window.setTimeout(() => this.settle(p, Date.now()), SETTLE_MS) };
       this.pending.add(p);
       watcher.observe(root, { subtree: true, childList: true, characterData: true, attributes: true,
-        attributeFilter: ['aria-pressed', 'aria-checked', 'aria-label', 'data-state', 'title', 'disabled'] });
+        attributeFilter: [...ITEM_ATTRIBUTES, 'href', 'aria-pressed', 'aria-checked', 'aria-label',
+          'aria-labelledby', 'data-state', 'title', 'disabled', 'aria-disabled', 'hidden', 'aria-hidden'] });
     }
     return { ref: view.item.ref, seq: view.seq };
   }
@@ -232,26 +272,27 @@ export class ObjectObserver {
       p.watcher.disconnect();
       return;
     }
-    if (p.root.contains(p.control) && objectRoot(p.control) !== p.root) return;
-    let label = p.root.contains(p.control) ? classifyControl(p.control) : null;
-    if (!p.root.contains(p.control)) {
+    const mounted = p.root.contains(p.control);
+    let label = mounted && objectRoot(p.control) === p.root ? classifyControl(p.control) : null;
+    if (!mounted && !p.control.isConnected) {
       // Re-rendered buttons are usable only if the matching control is unique
       // and still belongs to the same card, not a child comment.
       const buttons = p.root.querySelectorAll('button,[role=button],[role=switch],[role=checkbox]');
-      if (buttons.length > 32) return;
+      if (buttons.length > 32) { p.changed = undefined; return; }
       for (const b of buttons) {
         const candidate = classifyControl(b);
         if (!candidate || (candidate.action !== p.action && candidate.action !== OPPOSITE[p.action])
             || objectRoot(b) !== p.root) continue;
-        if (label) return;
+        if (label) { p.changed = undefined; return; }
         label = candidate;
       }
     }
     if (label?.action === OPPOSITE[p.action]) {
       p.changed ??= Date.now();
       p.reverted = false;
-    } else if (label?.action === p.action && p.changed != null) {
-      p.reverted = true;
+    } else {
+      if (label?.action === p.action && p.changed != null) p.reverted = true;
+      // Never count time spent hidden, disabled or ambiguous as stable.
       p.changed = undefined;
     }
     return label;

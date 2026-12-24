@@ -2462,6 +2462,9 @@ window.addEventListener("hashchange", () => {
 });
 
 function switchTab(name, channelSource) {
+  if (STATE.browserObjects && name !== "feedback" && (name !== "channels" || (channelSource && channelSource !== "browser"))) {
+    closeBrowserObjects();
+  }
   if (name === "feedback") {
     openFeedbackModal();
     return;

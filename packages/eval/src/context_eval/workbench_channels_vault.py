@@ -57,6 +57,7 @@ from context_collectors.clipcontext import ClipContextCollector
 from context_collectors.registry import get_channel_spec_by_source, list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
+from context_hub import browser_context
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.browser_evidence import (
     browser_evidence,
@@ -6311,6 +6312,35 @@ def build_channels_and_vault_router(
             "skipped": skipped,
             "updated_ids": updated_ids,
         }
+
+    # Owner-only. This projection combines local interactions with private
+    # snippets, so it must never enter an extension allowlist or an Agent route.
+    def _browser_objects_response(**filters: Any) -> JSONResponse:
+        if store.read_only:
+            raise HTTPException(status_code=403, detail="Browser projection requires the local Workbench")
+        db = sqlite3.connect(store.db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=5, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            get = browser_context.object_detail if "object_id" in filters else browser_context.list_objects
+            result = get(db, **filters)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid browser query or cursor") from exc
+        finally:
+            db.close()
+        if result is None:
+            raise HTTPException(status_code=404, detail="Browser object not found")
+        return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/api/channels/browser/objects")
+    def browser_objects(limit: int = 30, cursor: str | None = None, q: str = "", domain: str = "",
+                        days: int = 0, state: str = "", action: str = "", sort: str = "recent") -> JSONResponse:
+        return _browser_objects_response(limit=limit, cursor=cursor, q=q, domain=domain, days=days,
+                                         state=state, action=action, sort=sort)
+
+    @router.get("/api/channels/browser/objects/{object_id}")
+    def browser_object_detail(object_id: str, limit: int = 30, cursor: str | None = None) -> JSONResponse:
+        return _browser_objects_response(object_id=object_id, limit=limit, cursor=cursor)
 
     @router.get("/api/channels/browser/recent")
     def browser_recent(limit: int = 30) -> dict[str, Any]:

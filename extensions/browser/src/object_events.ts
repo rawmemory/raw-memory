@@ -45,13 +45,14 @@ export class ObjectEvents {
   view(v: View, now: number) {
     if (now < v.sampled || (v.last != null && now <= v.last)) return;
     const event = this.event('object_view', v, v.start, now);
-    const { text, author, truncated } = v.item;
+    const { title, text, author, published, truncated } = v.item;
     const size = readingLength(text);
     Object.assign(event.context, {
       item_visible_ms: now - v.start, ...size, word_count: size.han_chars + size.latin_words,
+      ...(published ? { item_published_at_ms: published } : {}),
       content_observed_at_ms: v.sampled, content_source: text ? 'dom' : 'none', truncated,
     });
-    Object.assign(event.content, { text, author });
+    Object.assign(event.content, { title, text, author });
     this.session.emit(event);
     v.last = now;
   }

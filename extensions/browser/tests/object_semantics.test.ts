@@ -33,6 +33,40 @@ describe('scope and identity of semantic objects', () => {
     for (const el of [root, comment, target]) expect(objectIdentity(el)).toBe(resolveObject(el)!.ref);
   });
 
+  it('extracts a bounded rendered heading, byline and explicit publication date only from this object', () => {
+    const card = body('<article><div hidden><h2>Private</h2></div><h2 rel=author>Byline</h2>' +
+      '<header><h2><a href="/entry/4">Harbor <strong>lights</strong></a><button>Like</button></h2></header>' +
+      '<aside role=comment><h1>Other headline</h1><time pubdate datetime="2024-01-01T12:00Z"></time></aside>' +
+      '<time itemprop=dateModified datetime="2024-01-02T12:00Z"></time>' +
+      '<time itemprop=datePublished datetime="2024-01-03T20:00:00+08:00"></time><h3>More details</h3></article>');
+    expect(resolveObject(card)).toMatchObject({
+      title: 'Harbor lights', author: 'Byline', text: 'Harbor lights More details',
+      url: 'https://observer.example/entry/4', published: Date.parse('2024-01-03T12:00:00Z'),
+    });
+    expect(resolveObject(card.querySelector('[role=comment]')!)?.title).toBe('Other headline');
+  });
+
+  it.each(['2024-01-03', '2024-01-03T12:00', '2999-01-03T12:00Z', 'bad'])(
+    'never guesses publication time from %s', stamp => {
+      const card = body('<article>Text<time itemprop=datePublished datetime="' + stamp + '"></time></article>');
+      expect(resolveObject(card)?.published).toBeUndefined();
+      expect(resolveObject(card)?.title).toBe('');
+    },
+  );
+
+  it('keeps local identity stable across long headings and redacts title secrets', () => {
+    const card = body('<article><p>' + 'A'.repeat(760) + '</p><h1>' + '词'.repeat(200) + '</h1></article>');
+    const item = resolveObject(card)!;
+    expect(item.title).toHaveLength(160);
+    expect(item.text).toHaveLength(512);
+    expect(item.truncated).toBe(true);
+    expect(objectIdentity(card)).toBe(item.ref);
+    const secret = body('<article><h3>Weather token=PRIVATE</h3><p>Public</p></article>');
+    expect(resolveObject(secret)?.title).not.toContain('PRIVATE');
+    const player = body('<video title="/signed/movie.mp4?signature=PRIVATE"></video>');
+    expect(resolveObject(player)).toMatchObject({ title: '', text: '' });
+  });
+
   it('does not merge recycled or identical local rows, even when only a non-permalink link changes', () => {
     const feed = body('<ul role="feed"><li>Something <a href="/one">related</a><button>Like</button></li>' +
       '<li>Something <a href="/one">related</a></li></ul>');

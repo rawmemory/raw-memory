@@ -190,12 +190,14 @@ def _item_observation(ev: RawEventIn, allowed: set[str], content: dict[str, str]
         allowed.update(("item_visible_ms", "item_published_at_ms", "content_observed_at_ms",
                         "han_chars", "latin_words", "truncated"))
         text, author = ev.content.get("text"), ev.content.get("author", "")
-        if (not isinstance(text, str) or len(text) > (512 if generic else 4096) or not isinstance(author, str)
-                or len(author) > 96 or ev.content.get("title") or ctx.get("content_source") not in ("dom", "none")
+        title = ev.content.get("title", "")
+        if (not isinstance(title, str) or len(title) > (160 if generic else 0)
+                or not isinstance(text, str) or len(text) > (512 if generic else 4096) or not isinstance(author, str)
+                or len(author) > 96 or ctx.get("content_source") not in ("dom", "none")
                 or type(ctx.get("item_visible_ms")) is not int or ctx["item_visible_ms"] < (0 if generic else 1)
                 or ctx["item_visible_ms"] != elapsed or ctx["item_visible_ms"] > ctx["dwell_ms"] + 1):
             _reject("Invalid item observation")
-        content.update(text=text, author=author)
+        content.update(title=title, text=text, author=author)
 
 
 def _observation(ev: RawEventIn) -> RawEventIn:

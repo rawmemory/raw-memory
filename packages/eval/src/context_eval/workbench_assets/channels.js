@@ -832,7 +832,9 @@ function _bindChannelsEvents(host) {
     if (!btn || !host.contains(btn)) return;
     const act = btn.dataset.chAction;
     if (act === "open-memory-focus") return; // handled by document listener
-    if (act === "sync-first-party") {
+    if (act.startsWith("browser-object") || act === "browser-raw") {
+      browserObjectClick(btn, act);
+    } else if (act === "sync-first-party") {
       triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.source || "", btn);
     } else if (act === "open-config") {
       _closeAllChannelPopovers();
@@ -1197,10 +1199,17 @@ function _bindChannelsEvents(host) {
       t.click();
     }
   });
+  host.addEventListener("submit", (ev) => {
+    if (ev.target.id !== "browserObjectFilters") return;
+    ev.preventDefault();
+    browserObjectFilters(ev.target);
+  });
   host.addEventListener("change", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element) || !host.contains(t)) return;
-    if (t.id === "voiceQuickUploadInput" || t.id === "voiceFileUpload") {
+    if (t.matches("#browserObjectFilters select")) {
+      browserObjectFilters(t.form);
+    } else if (t.id === "voiceQuickUploadInput" || t.id === "voiceFileUpload") {
       uploadVoiceFile(t);
     } else if (t.id === "chatFileInput") {
       uploadChatExport(t);
@@ -2603,6 +2612,11 @@ async function loadSourceRawStream(source) {
   if (!source) return;
   const isJump = STATE.pendingJumpSource === source && Boolean(STATE.pendingJumpEventId);
   const jumpEvId = isJump ? String(STATE.pendingJumpEventId || "") : "";
+  if (STATE.browserObjects) {
+    if (source === "browser" && !isJump) return loadBrowserObjects();
+    closeBrowserObjects();
+    if (isJump && source === "browser") STATE.rawStreamDays = 0;
+  }
   const switched = STATE.rawStreamSource !== source;
   if (switched) {
     clearTimeout(_rawQTimer);
@@ -3746,8 +3760,309 @@ function browserSourceLink(it) {
   return `<div class="browser-origin">来源 · <a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a></div>`;
 }
 
+// The local browser projection is separate from the raw stream. Request one
+// bounded page at a time, and fetch history only for the selected object.
+const BROWSER_REACTIONS = {
+  like: "点赞", unlike: "取消点赞", save: "收藏", unsave: "取消收藏",
+  repost: "转发", unrepost: "取消转发", upvote: "投赞成票", unupvote: "撤销赞成票",
+  downvote: "投反对票", undownvote: "撤销反对票", follow: "关注", unfollow: "取消关注",
+};
+const BROWSER_RELATIONS = {
+  bookmarked: "加入浏览器书签", liked: "点赞", saved: "收藏", reposted: "转发", upvoted: "投赞成票", downvoted: "投反对票", followed: "关注",
+};
+const BROWSER_PAGE_ACTIONS = {
+  pin: "标为重要", selection: "选区摘录", copy_event: "复制事件", clip: "主动剪藏", link_follow: "链接跳转",
+  link_click: "点击链接", button_click: "点击按钮", control_click: "点击控件", submit: "提交事件",
+  scroll: "滚动", foreground: "前台活动", added: "新增书签", removed: "移除书签", edited: "编辑书签", moved: "移动书签",
+};
+const BROWSER_OBJECT_TYPES = {
+  page: "网页", article: "文章", post: "帖子", comment: "评论", product: "商品",
+  video: "视频", audio: "音频", bookmark: "书签", search: "搜索",
+};
+
+function browserViewSwitch(byObject) {
+  return `<div class="md-seg" role="group" aria-label="浏览器视图">
+    <button type="button" class="md-seg-btn ${byObject ? "on" : ""}" aria-pressed="${byObject}" data-ch-action="browser-objects">按内容</button>
+    <button type="button" class="md-seg-btn ${byObject ? "" : "on"}" aria-pressed="${!byObject}" data-ch-action="browser-raw">原始记录</button>
+  </div>`;
+}
+
+function closeBrowserObjects() {
+  STATE.browserObjects?.request?.abort();
+  STATE.browserObjects = null;
+}
+
+async function loadBrowserObjects({ filters, objectId, cursor, back } = {}) {
+  const pane = STATE.browserObjects;
+  if (!pane) return;
+  pane.request?.abort();
+  const request = new AbortController();
+  pane.request = request;
+  if (filters) pane.filters = filters;
+  const detail = !!objectId;
+  const previous = detail ? pane.detail : pane.data;
+  const stack = cursor == null ? [] : (previous?.stack || []);
+  const nextStack = back ? stack.slice(0, -1) : [...stack, previous?.cursor || ""];
+  const page = { cursor, stack: cursor == null ? [] : nextStack };
+  if (!detail) pane.data = null;
+  pane.detail = null;
+  pane.loadingId = objectId;
+  pane.error = false;
+  renderChannels();
+  const params = new URLSearchParams({limit: "30"});
+  if (cursor) params.set("cursor", cursor);
+  if (!detail) {
+    for (const key of ["q", "domain", "days", "state", "action", "sort"]) {
+      const val = pane.filters[key];
+      if (val) params.set(key, String(val));
+    }
+  }
+  try {
+    if (detail && !/^[a-zA-Z0-9_-]{1,128}$/.test(objectId)) throw Error();
+    const suffix = detail ? "/" + encodeURIComponent(objectId) : "";
+    const res = await fetch("/api/channels/browser/objects" + suffix + "?" + params, {
+      signal: request.signal, cache: "no-store",
+    });
+    const data = res.ok ? await res.json() : null;
+    if (pane.request !== request || STATE.browserObjects !== pane) return;
+    if (detail) {
+      if (!data?.item || data.item.id !== objectId || !Array.isArray(data.history)) throw Error();
+      pane.detail = { ...data, ...page };
+      pane.data.items = pane.data.items.map(it => it.id === objectId ? data.item : it);
+    } else {
+      if (!Array.isArray(data?.items)) throw Error();
+      pane.data = { ...data, ...page };
+    }
+  } catch (_) {
+    if (pane.request !== request || STATE.browserObjects !== pane) return;
+    // A withdrawn object must not leave a local preview in the list.
+    pane.data = null;
+    pane.detail = null;
+    pane.error = true;
+  } finally {
+    if (pane.request === request && STATE.browserObjects === pane) {
+      pane.request = null;
+      pane.loadingId = "";
+      renderChannels();
+    }
+  }
+}
+
+function browserObjectClick(btn, act) {
+  const pane = STATE.browserObjects;
+  if (act === "browser-objects") {
+    if (pane) return;
+    clearTimeout(_rawQTimer);
+    STATE.browserObjects = { filters: { days: 0, sort: "recent" } };
+    loadBrowserObjects();
+  } else if (act === "browser-raw") {
+    if (!pane) return;
+    closeBrowserObjects();
+    renderChannels();
+    loadSourceRawStream("browser");
+  } else if (pane && act === "browser-object-reset") {
+    loadBrowserObjects({ filters: { days: 0, sort: "recent" } });
+  } else if (pane && act === "browser-object-refresh") {
+    loadBrowserObjects();
+  } else if (pane && act === "browser-object-detail") {
+    const objectId = btn.dataset.objectId;
+    if (objectId === (pane.detail?.item?.id || pane.loadingId)) {
+      pane.request?.abort();
+      pane.request = null;
+      pane.loadingId = "";
+      pane.detail = null;
+      renderChannels();
+    } else if (pane.data?.items.some(item => item.id === objectId)) {
+      loadBrowserObjects({ objectId });
+    }
+  } else if (pane && act === "browser-object-page") {
+    const objectId = btn.dataset.history ? pane.detail?.item?.id : "";
+    const current = objectId ? pane.detail : pane.data;
+    const back = btn.dataset.direction === "back";
+    const cursor = back ? current?.stack?.at(-1) : current?.next_cursor;
+    if (cursor != null) loadBrowserObjects({ objectId, cursor, back });
+  }
+}
+
+function browserObjectFilters(form) {
+  if (!STATE.browserObjects || !form) return;
+  const values = Object.fromEntries(new FormData(form));
+  const filters = { ...values, q: values.q.trim(), domain: values.domain.trim(), days: Number(values.days) };
+  loadBrowserObjects({ filters });
+}
+
+function browserObjectPager(data, history = false) {
+  const prev = data?.stack?.length || 0;
+  if (!prev && !data?.next_cursor) return "";
+  const nav = (back, label, disabled) => `<button type="button" class="md-btn md-btn--outlined md-btn--compact"
+    data-ch-action="browser-object-page" data-history="${history ? "1" : ""}" data-direction="${back ? "back" : "next"}"
+    ${disabled ? "disabled" : ""}>${label}</button>`;
+  return `<div class="bo-pager">${nav(true, "上一页", !prev)}<span>第 ${prev + 1} 页</span>
+    ${nav(false, "下一页", !data.next_cursor)}</div>`;
+}
+
+function browserObjectTime(at) {
+  const date = new Date(Number(at));
+  return at && Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", { hour12: false }) : "";
+}
+
+function browserObjectDuration(ms) {
+  if (ms < 1000) return Math.round(ms) + " 毫秒";
+  if (ms < 60000) return Number((ms / 1000).toFixed(1)) + " 秒";
+  return fmtDurationHuman(ms);
+}
+
+function browserReactionLabel(action) {
+  if (!action || !Object.hasOwn(BROWSER_REACTIONS, action.action)) return "";
+  const label = BROWSER_REACTIONS[action.action];
+  if (action.evidence === "ui_transition") return label + " · 页面状态已改变";
+  if (action.evidence === "rolled_back") return label + "后页面恢复原状";
+  return "点击" + label + " · 结果未确认";
+}
+
+function browserObjectState(it) {
+  const chips = [];
+  for (const [key, label] of Object.entries(BROWSER_RELATIONS)) {
+    const obs = it.relationship?.[key];
+    if (obs?.value == null && !obs?.observed_at_ms) continue;
+    const status = obs.value === true ? "已" + label : obs.value === false ? "未" + label : label + "状态未知";
+    chips.push(`<span class="chip ${obs.value === true ? "ok" : ""}" title="${esc(browserObjectTime(obs.observed_at_ms))}">${status}</span>`);
+  }
+  const last = it.last_action;
+  if (last && last.evidence !== "ui_transition" && browserReactionLabel(last)) {
+    chips.push(`<span class="chip amber">${esc(browserReactionLabel(last))}</span>`);
+  }
+  return chips.length ? `<div class="bo-states">${chips.join("")}</div>` : "";
+}
+
+function browserObjectStats(stats) {
+  const parts = [];
+  for (const [key, name] of [
+    ["visible_ms", "前台可见"], ["foreground_ms", "前台停留"], ["history_ms", "历史库时长"],
+    ["playback_ms", "播放"], ["played_ms", "媒体进度增加"],
+  ]) {
+    if (Number(stats?.[key]) > 0) parts.push(name + " " + browserObjectDuration(Number(stats[key])));
+  }
+  if (stats?.visits > 0) parts.push(fmtNum(stats.visits) + " 次访问");
+  if (stats?.focus_count > 1) parts.push("分 " + fmtNum(stats.focus_count) + " 段停留");
+  if (stats?.views > 0) parts.push(fmtNum(stats.views) + " 次可见");
+  if (stats?.viewport_coverage != null) parts.push("停留区域约 " + Math.round(stats.viewport_coverage * 100) + "%");
+  if (stats?.scroll_depth != null) parts.push("最深滚动 " + Math.round(stats.scroll_depth * 100) + "%");
+  if (stats?.word_count > 0) parts.push("提取约 " + fmtNum(stats.word_count) + " 字词");
+  else if (stats?.article_estimate) {
+    const size = (stats.article_estimate.han_chars || 0) + (stats.article_estimate.latin_words || 0);
+    if (size) parts.push((stats.article_estimate.truncated ? "局部估算 " : "估算 ") + fmtNum(size) + " 字词");
+  }
+  return parts.join(" · ");
+}
+
+function browserObjectDetails(detail) {
+  const it = detail.item;
+  const facts = [
+    it.published_at_ms && "发布于 " + browserObjectTime(it.published_at_ms),
+    it.first_seen_ms && "首次记录 " + browserObjectTime(it.first_seen_ms),
+    it.last_seen_ms && "最近记录 " + browserObjectTime(it.last_seen_ms),
+    it.object_source === "local" && "仅在当次页面定位",
+    it.type === "bookmark" ? "来自浏览器书签快照" : it.object_source === "identifier" && "按站内编号识别",
+    it.relationship?.followed?.observed_at_ms && "关注仅表示此处控件的状态，关注对象未核实",
+  ].filter(Boolean);
+  const href = safeExternalUrl(it.url) || safeExternalUrl(it.page_url);
+  const history = detail.history.map(h => {
+    const proof = h.evidence_id
+      ? `<button type="button" class="md-btn md-btn--text md-btn--compact" data-action="jump-source"
+           data-source="browser" data-event-id="${esc(h.evidence_id)}">原始记录</button>` : "";
+    const action = Object.hasOwn(BROWSER_PAGE_ACTIONS, h.action) ? BROWSER_PAGE_ACTIONS[h.action] : "";
+    const event = (browserReactionLabel(h) || action || _rawKindLabel(h.kind)) +
+      (h.evidence === "snapshot_diff" ? "（书签同步时发现）" : "");
+    // The page clock on card interactions is not time spent on the card.
+    const item = ["object_view", "object_action", "feed_view", "feed_reaction", "media_progress"].includes(h.kind);
+    const stats = browserObjectStats(item ? { ...h, foreground_ms: null, scroll_depth: null }
+      : { ...h, history_ms: h.history_duration_ms });
+    const excerpt = h.text || h.title;
+    const outgoing = h.direction === "outgoing";
+    const link = h.kind === "link_follow" && safeExternalUrl(outgoing ? h.url : h.source_url);
+    return `<li><time>${esc(browserObjectTime(h.at_ms))}</time><div>
+      <strong>${esc(event)}</strong>${stats ? ` · ${esc(stats)}` : ""}
+      ${link ? `<p>${outgoing ? "打开" : "来自"} <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(link)}</a></p>` : ""}
+      ${excerpt ? `<p>${esc(excerpt)}</p>` : ""}</div>${proof}</li>`;
+  }).join("");
+  return `<section class="browser-object-details" aria-label="行为历史">
+    <div class="bo-info"><span>${esc(facts.join(" · "))}</span>
+      ${href ? `<a href="${esc(href)}" rel="noopener noreferrer" target="_blank">${safeExternalUrl(it.url) ? "打开原文" : "打开所属页面"} ↗</a>` : ""}</div>
+    <ol>${history || "<li>暂无可用记录</li>"}</ol>${browserObjectPager(detail, true)}</section>`;
+}
+
+function browserObjectRow(it, pane) {
+  const type = Object.hasOwn(BROWSER_OBJECT_TYPES, it.type) ? BROWSER_OBJECT_TYPES[it.type] : "内容";
+  const source = [type, it.author, it.domain, it.browser && it.browser !== "unknown" && it.browser].filter(Boolean);
+  const expanded = pane.detail?.item?.id === it.id;
+  const loading = pane.loadingId === it.id;
+  let path = "";
+  if (!it.title && !it.text && it.type === "page" && safeExternalUrl(it.page_url)) {
+    path = new URL(it.page_url).pathname;
+  }
+  const heading = it.title || it.text || (path ? "浏览页面 " + path : "未获取到正文");
+  const body = it.type === "bookmark" ? "" : it.text || "";
+  const excerpt = body.startsWith(heading) ? body.slice(heading.length).trim() : heading.includes(body) ? "" : body;
+  return `<article class="browser-object">
+    <div class="bo-info"><span>${esc(source.join(" · "))}</span>
+      <time title="${esc(browserObjectTime(it.last_seen_ms))}">${esc(fmtTimeShort(it.last_seen_ms))}</time></div>
+    <div class="bo-main"><strong>${esc(heading)}</strong>${browserObjectState(it)}</div>
+    ${excerpt ? `<p>${esc(excerpt)}</p>` : ""}
+    <div class="bo-info"><span>${esc(browserObjectStats(it.attention))}</span>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="browser-object-detail"
+        aria-expanded="${expanded || loading}" data-object-id="${esc(it.id)}">${expanded || loading ? "收起" : "查看历史"} · ${fmtNum(it.history_count || 0)}</button></div>
+    ${expanded ? browserObjectDetails(pane.detail) : loading ? '<div role="status">正在加载历史…</div>' : ""}
+  </article>`;
+}
+
+function renderBrowserObjects(pane) {
+  const { data, filters } = pane;
+  const options = (key, label, entries) => `<select name="${key}" aria-label="${label}">${Object.entries(entries).map(
+    ([val, text]) => `<option value="${esc(val)}" ${String(filters[key] ?? "") === val ? "selected" : ""}>${esc(text)}</option>`
+  ).join("")}</select>`;
+  const status = { "": "全部状态" };
+  for (const [key, label] of Object.entries(BROWSER_RELATIONS)) status[key] = "已" + label;
+  status.unconfirmed = "最近操作未确认";
+  status.rolled_back = "最近操作已回退";
+  const actions = { "": "全部历史动作" };
+  for (const [key, label] of Object.entries(BROWSER_REACTIONS)) actions[key] = "曾点击" + label;
+  Object.assign(actions, BROWSER_PAGE_ACTIONS);
+  const body = pane.error
+    ? '<div class="empty" role="alert"><strong>内容记录暂时不可用</strong>请检查本机服务，或重新加载列表。</div>'
+    : !data ? '<div class="empty" role="status">正在整理内容记录…</div>'
+    : !data.items.length ? '<div class="empty"><strong>没有匹配的内容</strong>可清空筛选，或在原始记录中核对采集情况。</div>'
+    : `<div class="list">${data.items.map(item => browserObjectRow(item, pane)).join("")}</div>${browserObjectPager(data)}`;
+  return `<div class="conn-page">
+    <div class="conn-head">
+      <div class="conn-toolbar-left"><span class="mid-title">浏览器</span>${browserViewSwitch(true)}<span class="chip">仅本机</span></div>
+      <div class="conn-toolbar-right">
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="browser-object-refresh">刷新</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">设置</button>
+      </div>
+    </div>
+    <div class="conn-scroll"><div class="conn-inner browser-objects">
+      <form id="browserObjectFilters" role="search">
+        <input id="browserObjectQuery" name="q" type="search" maxlength="120" placeholder="搜索内容或作者" aria-label="搜索内容或作者" value="${esc(filters.q || "")}">
+        <input id="browserObjectDomain" name="domain" type="text" maxlength="253" placeholder="域名" aria-label="域名" value="${esc(filters.domain || "")}">
+        ${options("days", "最近活动时间", {0:"全部时间", 1:"24 小时", 7:"近 7 天", 30:"近 30 天"})}
+        ${options("sort", "排序", {recent:"最近活动", attention:"停留最长"})}
+        <button type="submit" class="md-btn md-btn--filled md-btn--compact">查询</button>
+        <div class="bo-secondary">
+          ${options("state", "最近观测状态", status)}
+          ${options("action", "历史动作", actions)}
+          <button type="button" class="md-btn md-btn--text md-btn--compact" data-ch-action="browser-object-reset">清空筛选</button>
+        </div>
+      </form>
+      <div class="bo-note">状态以最近一次页面显示为准。历史点击含回退和未确认的尝试。时长和状态汇总全部可用记录。</div>
+      ${body}
+    </div></div>
+  </div>`;
+}
+
 function renderBrowserWorkspace(ch) {
   if (STATE.showChatConfig) return _renderFullCanvasSettings(ch);
+  if (STATE.browserObjects) return renderBrowserObjects(STATE.browserObjects);
   const sameSource = STATE.rawStreamSource === "browser";
   const rawErr = sameSource ? STATE.rawStreamError : "";
   const data = sameSource && STATE.rawStreamData
@@ -3769,7 +4084,7 @@ function renderBrowserWorkspace(ch) {
       <div class="conn-head">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
           <span class="mid-title">浏览器</span>
-          <span class="origin-badge first-party">官方</span>
+          ${browserViewSwitch(false)}
           ${mv3Ok
             ? `<span class="chip ok">有扩展记录</span>`
             : `<button type="button" class="md-chip" data-ch-action="open-config">未见扩展记录 · 查看安装向导</button>`}

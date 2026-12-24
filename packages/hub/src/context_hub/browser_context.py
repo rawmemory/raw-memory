@@ -1,0 +1,517 @@
+"""Local browser objects, derived from evidence without changing raw records.
+
+Only the Workbench owner can use this projection. Its disposable index contains
+identifiers and measurements, never titles, bodies, URLs, form fields or labels.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from typing import Any
+from urllib.parse import urlsplit
+
+from .browser_evidence import browser_evidence, digest
+from .browser_ingest import OBJECT_KINDS
+from .models import now_ms
+
+_VIEW = ("object_view", "feed_view")
+_ITEM = (*OBJECT_KINDS, "feed_view", "feed_reaction")
+_RELATIONS = {
+    "liked": ("like", "unlike"), "saved": ("save", "unsave"), "reposted": ("repost", "unrepost"),
+    "upvoted": ("upvote", "unupvote"), "downvoted": ("downvote", "undownvote"),
+    "followed": ("follow", "unfollow"), "bookmarked": ("added", "removed"),
+}
+_CHANGES = {verb: (relation, index == 0) for relation, verbs in _RELATIONS.items()
+            for index, verb in enumerate(verbs)}
+_KINDS = {*_ITEM, "page_read", "page_pin", "page_visit", "excerpt", "page_activity", "reading_progress",
+          "link_follow", "bookmark", "bookmark_change", "search_query"}
+_J = dict[str, Any]
+
+
+def _key(*parts: Any) -> str:
+    # Local, opaque 128-bit join keys keep compound indexes small. Full
+    # evidence, profile and visit identifiers stay on the original records.
+    return digest(*parts)[:32]
+
+
+def _url(raw: Any) -> str:
+    if isinstance(raw, str):
+        try:
+            u = urlsplit(raw)
+            if u.scheme in ("http", "https") and u.hostname and not u.username and not u.password:
+                return raw
+        except ValueError:
+            pass
+    return ""
+
+
+def _strings(event: _J) -> _J:
+    ctx, content = event["context"], event["content"]
+    page = _url(content.get("url_norm") or content.get("url"))
+    item = event["kind"] in _ITEM
+    url = _url(ctx.get("item_url")) if item else page
+    if item and url and urlsplit(url).hostname != urlsplit(page).hostname:
+        url = ""
+    return {
+        "title": str(content.get("title") or "")[:240],
+        "author": str(content.get("author") or "")[:96],
+        "text": str(content.get("text") or "")[:512],
+        "url": url, "page_url": page, "domain": urlsplit(url or page).hostname or "",
+    }
+
+
+def _identity(event: _J, ev: _J, raw_id: str) -> tuple[str, str, str]:
+    """Never equate history and extension visits or merge by a title or timestamp."""
+    kind = event["kind"]
+    ctx = event["context"]
+    profile, visit = ev["profile_ref"], ev["visit_ref"]
+    scope = profile or visit or raw_id
+    if kind in _ITEM:
+        source = ev.get("object_source", "permalink")
+        item_type = ev.get("item_type", "post")
+        href = _url(ctx.get("item_url")) if source == "permalink" else ""
+        scope = (visit or raw_id) if source == "local" else scope
+        page = urlsplit(_url(event["content"].get("url_norm")))
+        key = [page.scheme, page.netloc.lower(), ev.get("item_ref") or raw_id, href]
+    elif kind in ("bookmark", "bookmark_change"):
+        source, item_type, key = "identifier", "bookmark", ev.get("bookmark_ref") or raw_id
+    else:
+        source = "page"
+        item_type = "search" if kind == "search_query" else "page"
+        key = ev["page_ref"] or raw_id
+    return _key("object-v1", scope, item_type, source, key), item_type, source
+
+
+def _fact(row: sqlite3.Row) -> tuple | None:
+    event = json.loads(row["event_json"])
+    kind, rid = row["kind"], row["id"]
+    if kind not in _KINDS or event.get("kind") != kind:
+        return None
+    ev = browser_evidence(event)
+    if ev["capture_method"] == "unknown" or (kind in _ITEM and not ev.get("item_ref")):
+        return None
+    oid, item_type, _ = _identity(event, ev, rid)
+    info = _strings(event)
+    action = ev.get("bookmark_change") or ev["action"]
+    if action in ("unknown", "none"):
+        action = ""
+    # Only meaningful content should displace a previous snapshot.
+    priority = (3 if (kind in (*_VIEW, "page_read", "page_pin", "bookmark", "search_query", "page_visit")
+                      and (info["title"] or info["text"] or info["author"])) else
+                2 if kind in _VIEW or kind == "excerpt" else 1 if info["url"] else 0)
+    if priority == 3:
+        priority += sum(bool(info[field]) for field in ("title", "text", "author"))
+        priority += int(bool(ev.get("item_published_at_ms")))
+    ctx = event["context"]
+    binding = None
+    if ev["profile_ref"]:
+        if kind in _VIEW and ev["visit_ref"]:
+            match = re.fullmatch(r"mv3:([\w-]+)#(?:view|object)-([1-9]\d*)", row["source_id"])
+            if match and match[1] == ctx.get("visit_id"):
+                binding = _key(ev["visit_ref"], ev["item_ref"], int(match[2]))
+        elif kind == "link_follow" and ev.get("from_visit_ref") and ev.get("from_item_ref") and ctx.get("view_seq"):
+            binding = _key(ev["from_visit_ref"], ev["from_item_ref"], ctx["view_seq"])
+        elif kind == "link_follow" and ev.get("from_visit_ref") and not ev.get("from_item_ref"):
+            binding = _key("page-visit", ev["from_visit_ref"])
+        elif item_type == "page" and ev["visit_ref"] and ev["capture_method"] == "mv3":
+            binding = _key("page-visit", ev["visit_ref"])
+    # Only fields used across multiple events belong in the index.
+    # Resolve the chosen snapshot's remaining fields once, at display time.
+    meta = {"rank": priority, "domain_key": _key(info["domain"]) if info["domain"] else None}
+    if ev["visit_ref"]:
+        meta["visit_ref"] = ev["visit_ref"][:32]
+    if kind in _ITEM:
+        fields = ("reaction_evidence", "played_ms", "playback_ms", "duration_ms")
+    else:
+        fields = ("visits", "history_duration_ms", "foreground_ms", "scroll_depth", "viewport_coverage",
+                  "focus_count", "article_estimate")
+    meta.update((k, ev[k]) for k in fields if ev.get(k) is not None)
+    if "visits" in meta:
+        meta["visits"] = [part["visit_ref"][:32] for part in meta["visits"]]
+    return rid, oid, kind, row["t_start"], row["t_end"], action, binding, row["valid_until"], _encoded(meta)
+
+
+def _encoded(obj: _J) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _summarize(rows: list[sqlite3.Row]) -> tuple:
+    # Rows are sorted by physical action start, never delivery/checkpoint order.
+    states: _J = {}
+    visits: set[str] = set()
+    ends: dict[str, int] = {}
+    foreground: dict[str, int] = {}
+    focuses: dict[str, int] = {}
+    estimate = None
+    view_ms = count = wall = played = duration = history = 0
+    scroll = coverage = None
+    last_action = None
+    best_rank = -1
+    latest = 0
+    for row in rows:
+        meta = json.loads(row["meta"])
+        rid, kind, at, end, verb = (row[k] for k in ("raw_id", "kind", "at_ms", "end_ms", "action"))
+        outgoing = row["outgoing"]
+        if outgoing:
+            latest = max(latest, at)
+            continue
+        latest = max(latest, end)
+        if meta["rank"] >= best_rank:
+            best_rank, best_id, best = meta["rank"], rid, meta
+        visit = meta.get("visit_ref")
+        if visit:
+            visits.add(visit)
+        visits.update(meta.get("visits", ()))
+        if kind in _VIEW:
+            count += 1
+            # Overlapping representations of the same item in one visit
+            # should not double-count foreground time.
+            key = visit or rid
+            view_ms += max(0, end - max(at, ends.get(key, 0)))
+            ends[key] = max(ends.get(key, 0), end)
+        elif kind == "media_progress":
+            wall += meta.get("playback_ms", 0)
+            played += meta.get("played_ms", 0)
+            duration = meta.get("duration_ms", duration)
+        elif kind not in _ITEM:
+            if visit and "foreground_ms" in meta:
+                foreground[visit] = max(foreground.get(visit, 0), meta["foreground_ms"])
+            if visit and "focus_count" in meta:
+                focuses[visit] = max(focuses.get(visit, 0), meta["focus_count"])
+            if meta.get("article_estimate"):
+                estimate = meta["article_estimate"]
+            if "scroll_depth" in meta:
+                scroll = max(scroll or 0, meta["scroll_depth"])
+            if "viewport_coverage" in meta:
+                coverage = max(coverage or 0, meta["viewport_coverage"])
+            history += meta.get("history_duration_ms", 0)
+        # The initial native snapshot establishes presence, never a new
+        # click. Subsequent diffs are observations and may be sync-driven.
+        if kind == "bookmark":
+            states.setdefault("bookmarked", {"value": True, "observed_at_ms": at, "evidence_id": rid,
+                                               "evidence": "snapshot"})
+        if not verb or kind == "link_follow":
+            continue
+        evidence = "snapshot_diff" if kind == "bookmark_change" else meta.get("reaction_evidence", "observed")
+        last_action = {"action": verb, "at_ms": at, "evidence": evidence, "evidence_id": rid}
+        if verb in _CHANGES:
+            field, value = _CHANGES[verb]
+            prev = states.get(field)
+            # A rollback does not establish a new state or prove a prior one.
+            if evidence == "rolled_back":
+                continue
+            if evidence not in ("ui_transition", "snapshot_diff") or (
+                prev and prev["observed_at_ms"] == at and prev["value"] != value
+            ):
+                value = None
+            states[field] = {"value": value, "observed_at_ms": at, "evidence_id": rid, "evidence": evidence}
+            if value and field in ("upvoted", "downvoted"):
+                opposite = "downvoted" if field == "upvoted" else "upvoted"
+                other = states.get(opposite)
+                if other and other["value"] is True:
+                    # A vote change alone cannot prove how a second control
+                    # resolved, especially when the UI updated both at once.
+                    if other["observed_at_ms"] == at:
+                        states[field].update(value=None, evidence="conflict")
+                    other.update(value=None, observed_at_ms=at, evidence_id=rid, evidence="conflict")
+    attention = {
+        "visible_ms": view_ms, "visits": len(visits), "views": count, "foreground_ms": sum(foreground.values()),
+        "history_ms": history, "playback_ms": wall, "played_ms": played, "duration_ms": duration or None,
+        "article_estimate": estimate, "focus_count": sum(focuses.values()) or None,
+        "scroll_depth": scroll, "viewport_coverage": coverage,
+    }
+    pointers = [best_id, rows[-1]["raw_id"]]
+    if last_action:
+        pointers.append(last_action["evidence_id"])
+    pointers.extend(v["evidence_id"] for v in states.values())
+    summary = {
+        "first_seen_ms": rows[0]["at_ms"], "last_seen_ms": latest, "attention": attention,
+        "relationship": states, "last_action": last_action, "history_count": len(rows),
+        "evidence_ids": list(dict.fromkeys(pointers)), "privacy_tier": "local_only",
+    }
+    return (rows[0]["oid"], latest, max(view_ms, attention["foreground_ms"], wall), best_id,
+            best.get("domain_key"), _encoded(summary))
+
+
+# Install only after first use. The collection path never parses JSON for this
+# index. Revisions / withdrawals queue a single id in the same transaction.
+_DDL = (
+    "CREATE TABLE IF NOT EXISTS browser_dirty (id TEXT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS browser_fact (
+        raw_id TEXT PRIMARY KEY, oid TEXT NOT NULL, kind TEXT NOT NULL, at_ms INTEGER, end_ms INTEGER,
+        action TEXT, binding TEXT, expires INTEGER, meta TEXT, origin TEXT)""",
+    "CREATE INDEX IF NOT EXISTS b_fact_oid ON browser_fact(oid,at_ms,raw_id)",
+    "CREATE INDEX IF NOT EXISTS b_fact_origin ON browser_fact(origin,at_ms,raw_id) WHERE origin IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS b_fact_bind ON browser_fact(binding) WHERE binding IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS b_fact_expires ON browser_fact(expires) WHERE expires IS NOT NULL",
+    """CREATE TABLE IF NOT EXISTS browser_object (
+        oid TEXT PRIMARY KEY, latest INTEGER, attention INTEGER, best_id TEXT, domain_key TEXT, summary TEXT)""",
+    "CREATE INDEX IF NOT EXISTS b_object_time ON browser_object(latest DESC,oid DESC)",
+    "CREATE INDEX IF NOT EXISTS b_object_attention ON browser_object(attention DESC,oid DESC)",
+    "CREATE INDEX IF NOT EXISTS b_object_domain ON browser_object(domain_key,latest DESC,oid DESC)",
+    *(
+        f"""CREATE TRIGGER IF NOT EXISTS browser_dirty_{op} AFTER {op} ON raw_events
+            WHEN {condition} BEGIN
+            INSERT INTO browser_dirty(id) VALUES({alias}.id) ON CONFLICT DO NOTHING;
+            END"""
+        for op, alias, condition in (
+            ("insert", "new", "new.source='browser' AND new.deleted=0"),
+            ("update", "new", "new.source='browser' OR old.source='browser'"),
+            ("delete", "old", "old.source='browser'"),
+        )
+    ),
+)
+_VERSION = "browser_dirty_insert"
+_BATCH = 500
+
+
+def _refresh(conn: sqlite3.Connection, now: int) -> None:
+    changed = {r[0] for r in conn.execute("SELECT id FROM browser_dirty LIMIT ?", (_BATCH,))}
+    changed.update(r[0] for r in conn.execute(
+        "SELECT raw_id FROM browser_fact WHERE expires <= ? LIMIT ?", (now, _BATCH),
+    ))
+    if not changed:
+        return
+    ids = json.dumps(list(changed))
+    affected: set[str] = set()
+    bindings: set[str] = set()
+    for oid, binding, origin in conn.execute(
+        "SELECT oid,binding,origin FROM browser_fact WHERE raw_id IN (SELECT value FROM json_each(?))", (ids,),
+    ):
+        affected.add(oid)
+        if origin:
+            affected.add(origin)
+        if binding:
+            bindings.add(binding)
+    facts = []
+    # Keep the batch as the outer relation. A source-first plan scans every
+    # browser event even when only one checkpoint changed.
+    for row in conn.execute(
+        """SELECT r.id,r.kind,r.source_id,r.t_start,r.t_end,r.event_json,r.valid_until
+             FROM json_each(?) j CROSS JOIN raw_events r ON r.id=j.value
+            WHERE r.source='browser' AND r.deleted=0 AND (r.valid_until IS NULL OR r.valid_until>?)""", (ids, now),
+    ):
+        fact = _fact(row)
+        if fact:
+            facts.append(fact)
+            affected.add(fact[1])
+            if fact[6]:
+                bindings.add(fact[6])
+    conn.execute("DELETE FROM browser_fact WHERE raw_id IN (SELECT value FROM json_each(?))", (ids,))
+    conn.executemany(
+        "INSERT INTO browser_fact VALUES(?,?,?,?,?,?,?,?,?,NULL)", facts,
+    )
+    # Navigation belongs to the destination and, if unambiguous, the exact
+    # originating exposure. Repair both ends on late delivery or withdrawal.
+    if bindings:
+        keys = json.dumps(list(bindings))
+        links = conn.execute(
+            """SELECT raw_id,binding,origin,oid FROM browser_fact
+               WHERE binding IN (SELECT value FROM json_each(?)) AND kind='link_follow'""", (keys,),
+        ).fetchall()
+        if links:
+            origins = dict(conn.execute(
+                """SELECT binding,min(oid) FROM browser_fact
+                   WHERE binding IN (SELECT value FROM json_each(?)) AND kind!='link_follow'
+                   GROUP BY binding HAVING count(DISTINCT oid)=1""", (keys,),
+            ))
+            for rid, key, before, destination in links:
+                after = origins.get(key)
+                if after == destination:
+                    after = None  # one evidence row for a same-page navigation
+                if before != after:
+                    affected.update(v for v in (before, after) if v)
+                    conn.execute("UPDATE browser_fact SET origin=? WHERE raw_id=?", (after, rid))
+    keys = json.dumps(list(affected))
+    groups = defaultdict(list)
+    for row in conn.execute(
+        """SELECT oid,raw_id,kind,at_ms,end_ms,action,meta,0 AS outgoing FROM browser_fact
+           WHERE oid IN (SELECT value FROM json_each(?))
+           UNION ALL
+           SELECT origin,raw_id,kind,at_ms,end_ms,action,meta,1 FROM browser_fact
+           WHERE origin IN (SELECT value FROM json_each(?))
+           ORDER BY 1,4,2""", (keys, keys),
+    ):
+        groups[row["oid"]].append(row)
+    conn.execute("DELETE FROM browser_object WHERE oid IN (SELECT value FROM json_each(?))", (keys,))
+    conn.executemany("INSERT INTO browser_object VALUES(?,?,?,?,?,?)", (_summarize(rs) for rs in groups.values()))
+    conn.execute("DELETE FROM browser_dirty WHERE id IN (SELECT value FROM json_each(?))", (ids,))
+
+
+def _installed(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", (_VERSION,)).fetchone())
+
+
+def _pending(conn: sqlite3.Connection, now: int) -> bool:
+    return bool(conn.execute("SELECT 1 FROM browser_dirty LIMIT 1").fetchone()
+                or conn.execute("SELECT 1 FROM browser_fact WHERE expires <= ? LIMIT 1", (now,)).fetchone())
+
+
+def _snapshot(conn: sqlite3.Connection, query):
+    """Return a consistent snapshot, releasing the writer between backfill chunks.
+
+    An idle read acquires no write lock. Check invalidations inside the same
+    snapshot as the result so a concurrent delete cannot leave a stale preview.
+    """
+    now = now_ms()
+    if conn.in_transaction:
+        raise ValueError("A dedicated autocommit connection is required")
+    while True:
+        with conn:
+            conn.execute("BEGIN")
+            if _installed(conn) and not _pending(conn, now):
+                return query()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not _installed(conn):
+                for statement in _DDL:
+                    conn.execute(statement)
+                conn.execute(
+                    """INSERT OR IGNORE INTO browser_dirty(id)
+                       SELECT id FROM raw_events WHERE source='browser' AND deleted=0"""
+                )
+            _refresh(conn, now)
+
+
+def _decode(cursor: str | None, key: str) -> tuple[int, str] | None:
+    if not cursor:
+        return None
+    parts = cursor.split(".")
+    if (len(parts) != 3 or parts[0] != key or not re.fullmatch(r"[0-9]{1,18}", parts[1])
+            or not re.fullmatch(r"[\w-]{1,128}", parts[2])):
+        raise ValueError("Invalid browser cursor")
+    return int(parts[1]), parts[2]
+
+
+def _public(row: sqlite3.Row) -> _J:
+    summary = json.loads(row["summary"])
+    raw = json.loads(row["event_json"])
+    info = _strings(raw)
+    if not info["title"]:
+        info["title"] = re.sub(r"^(.{3,64}?) (?=\1)", "", info["text"], count=1)[:100]
+    for key in _RELATIONS:
+        summary["relationship"].setdefault(key, {"value": None, "observed_at_ms": None, "evidence_id": None,
+                                                  "evidence": None})
+    ev = browser_evidence(raw)
+    _, item_type, source = _identity(raw, ev, row["best_id"])
+    summary["attention"].update({k: ev.get(k) for k in ("word_count", "han_chars", "latin_words")})
+    return {
+        **{k: ev.get(k) for k in ("profile_ref", "browser", "engine", "capture_method")},
+        "type": item_type, "object_source": source,
+        **summary, **info, "id": row["oid"], "content_evidence_id": row["best_id"],
+        "truncated": ev.get("truncated", False) or len(str(raw["content"].get("text") or "")) > 512,
+        "page_ref": ev.get("page_ref"), "published_at_ms": ev.get("item_published_at_ms"),
+    }
+
+
+def list_objects(
+    conn: sqlite3.Connection, *, limit: int = 30, cursor: str | None = None, q: str = "", domain: str = "",
+    days: int = 0, state: str = "", action: str = "", sort: str = "recent",
+) -> _J:
+    """Objects with matching activity, plus their full surviving observed state."""
+    if not 1 <= limit <= 100 or not 0 <= days <= 36500 or len(q) > 256 or len(domain) > 255:
+        raise ValueError("Invalid browser query bounds")
+    if sort not in ("recent", "attention") or (action and not re.fullmatch(r"[a-z_]{1,32}", action)):
+        raise ValueError("Invalid browser filter")
+    col = "latest" if sort == "recent" else "attention"
+    key = digest("objects", q, domain, days, state, action, sort)[:16]
+    bounds = _decode(cursor, key)
+    where, args = ["r.deleted=0", "r.source='browser'"], []
+    if bounds:
+        where.append(f"(o.{col},o.oid) < (?,?)")
+        args.extend(bounds)
+    since = now_ms() - days * 86_400_000 if days else 0
+    if days:
+        where.append("o.latest>=?")
+        args.append(since)
+    if domain:
+        where.append("o.domain_key=?")
+        args.append(_key(domain.strip().lower()))
+    if state in _RELATIONS:
+        where.append("json_extract(o.summary,?)=1")
+        args.append("$.relationship." + state + ".value")
+    elif state in ("unconfirmed", "rolled_back"):
+        where.append("json_extract(o.summary,'$.last_action.evidence')=?")
+        args.append(state)
+    elif state:
+        raise ValueError("Invalid browser state")
+    if action:
+        target = "(a.oid=o.oid OR a.origin=o.oid)" if action == "link_follow" else "a.oid=o.oid"
+        where.append(f"EXISTS (SELECT 1 FROM browser_fact a WHERE {target} AND a.at_ms>=? AND a.action=?)")
+        args.extend((since, action))
+    if q.strip():
+        where.append("""EXISTS (
+            SELECT 1 FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
+            WHERE f.oid=o.oid AND x.deleted=0 AND (
+                instr(lower(x.title), lower(?)) OR instr(lower(x.body_text),lower(?)) OR
+                instr(lower(x.locator),lower(?)) OR instr(lower(json_extract(x.event_json,'$.content.author')), lower(?)) OR
+                instr(lower(json_extract(x.event_json,'$.context.item_url')),lower(?))))""")
+        args.extend([q.strip()] * 5)
+
+    def load():
+        rows = conn.execute(f"""
+            SELECT o.*,r.event_json FROM browser_object o JOIN raw_events r ON r.id=o.best_id
+            WHERE {' AND '.join(where)} ORDER BY o.{col} DESC,o.oid DESC LIMIT ?""",
+            (*args, limit + 1),
+        ).fetchall()
+        tail = rows[limit - 1] if len(rows) > limit else None
+        return {"items": [_public(r) for r in rows[:limit]], "content_is_untrusted_data": True,
+                "next_cursor": f"{key}.{tail[col]}.{tail['oid']}" if tail else None}
+
+    return _snapshot(conn, load)
+
+
+def object_detail(
+    conn: sqlite3.Connection, object_id: str, *, limit: int = 30, cursor: str | None = None,
+) -> _J | None:
+    if not 1 <= limit <= 100:
+        raise ValueError("Invalid browser page size")
+    key = digest("history", object_id)[:16]
+    bounds = _decode(cursor, key)
+
+    def load():
+        summary = conn.execute(
+            """SELECT o.*,r.event_json FROM browser_object o JOIN raw_events r ON r.id=o.best_id
+               WHERE o.oid=? AND r.deleted=0 AND r.source='browser'""", (object_id,),
+        ).fetchone()
+        if not summary:
+            return None
+        cutoff = bounds or (2**63 - 1, "")
+        rows = conn.execute(
+            """SELECT f.*,r.event_json FROM (
+                 SELECT * FROM browser_fact WHERE oid=? AND (at_ms,raw_id)<(?,?)
+                 UNION ALL
+                 SELECT * FROM browser_fact WHERE origin=? AND (at_ms,raw_id)<(?,?)
+               ) f JOIN raw_events r ON r.id=f.raw_id
+               WHERE r.deleted=0 AND r.source='browser' ORDER BY f.at_ms DESC,f.raw_id DESC LIMIT ?""",
+            (object_id, *cutoff, object_id, *cutoff, limit + 1),
+        ).fetchall()
+        history = []
+        for r in rows[:limit]:
+            event = json.loads(r["event_json"])
+            ev = browser_evidence(event)
+            history.append({
+                **_strings(event), "kind": r["kind"], "evidence_id": r["raw_id"],
+                "at_ms": r["at_ms"], "end_ms": r["end_ms"], "action": r["action"] or None,
+                "evidence": {"bookmark_change": "snapshot_diff", "bookmark": "snapshot"}.get(
+                    r["kind"], ev.get("reaction_evidence")),
+                "visible_ms": ev.get("item_visible_ms"),
+                "source_object_id": r["origin"], "target_object_id": r["oid"] if r["kind"] == "link_follow" else None,
+                "direction": ("outgoing" if r["origin"] == object_id else "incoming")
+                if r["kind"] == "link_follow" else None,
+                "source_url": _url(event["content"].get("source_url")),
+                "foreground_ms": None if r["kind"] in _ITEM else ev.get("foreground_ms"),
+                **{k: ev.get(k) for k in ("playback_ms", "played_ms", "duration_ms", "visit_ref", "from_visit_ref",
+                                         "scroll_depth", "viewport_coverage", "word_count",
+                                         "history_duration_ms", "browser", "profile_ref", "window_ref", "tab_ref",
+                                         "focus_count", "article_estimate", "content_observed_at_ms", "content_source",
+                                         "page_ref", "item_published_at_ms", "truncated")},
+            })
+        tail = rows[limit - 1] if len(rows) > limit else None
+        return {"item": _public(summary), "history": history, "content_is_untrusted_data": True,
+                "next_cursor": f"{key}.{tail['at_ms']}.{tail['raw_id']}" if tail else None}
+
+    return _snapshot(conn, load)
