@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "context-instrumentality"
-version = "0.5.0b8"
+version = "0.5.0b9"
 description = "Raw Memory — Local-first personal raw data & evidence-gated AI agent memory engine (L0-L4, MCP, Agent-as-Curator, multi-channel collectors, Vault for Agent, and Meta Benchmarks)"
 readme = "README.md"
 license = { file = "LICENSE" }

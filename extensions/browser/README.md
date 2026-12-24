@@ -16,6 +16,15 @@ To add scoped per-post visibility and reaction capture, set `RAW_MEMORY_FEED_PRO
 - **Dual-Port Local Auto-Discovery & Offline Spool**: works out of the box with both `http://127.0.0.1:8741` (`raw-memory serve`) and `http://127.0.0.1:8765` (`raw-memory-eval workbench`), with durable `chrome.storage.local` spooling (up to 500 events or 6 MiB, whichever comes first) and alarm retry.
 - **SPA-Aware Promnesia Contextual Sidebar**: hooks `history.pushState`/`replaceState`/`popstate`, separates route identity from the sanitized URL, updates the toolbar badge with cross-channel match counts, and links straight back to Workbench.
 
+## Choosing a beta.9 build
+
+Install the matching [Raw Memory beta.9 engine and desktop app](https://rawmemory.app/beta), then load **one** unpacked extension in your browser. The browser numeric version stays at 0.5.0. Check the display version `0.5.0-beta.9` in manifest.json and the SHA-256 file for the selected ZIP.
+
+- The installer stages `read-for-agent-mv3-v0.5.0.zip`. This standard build has no site-specific feed profiles.
+- The optional `read-for-agent-with-feeds-v0.5.0-beta.9.zip` uses [three community profiles](https://github.com/BENZEMA216/rawmemory-connectors/tree/5b9723a14de8ee61ae14057ff264a4b2ccc5d6b1/browser-plugins). On supported routes with feed capture enabled it automatically records visible items and observed interaction outcomes locally. Review the profiles and privacy settings before using it. Unpack it in a separate folder and disable the standard extension before loading this variant. The installer and updater maintain the standard folder only.
+
+With default reading settings, eligible ordinary HTTPS pages can leave a truncated preview after ten seconds of foreground time. At thirty seconds a Markdown snapshot can replace that preview for the same visit. See the [capture contract](../../docs/browser-context.md) for limits and offline tests.
+
 ## Build, Package & Load Unpacked
 
 ```bash

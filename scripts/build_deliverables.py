@@ -24,7 +24,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_ROOT = REPO_ROOT / "dist" / "deliverables"
-RELEASE_VERSION = "0.5.0-beta.8"
+RELEASE_VERSION = "0.5.0-beta.9"
 
 
 def _sha256(path: Path) -> str:

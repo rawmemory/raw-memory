@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.8}"
+RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.9}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/raw-memory/releases/download/${RELEASE_TAG}}"
 FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
 LOCAL_DIR=""
@@ -23,9 +23,9 @@ SKIP_SKILL=0
 NO_LAUNCH=0
 DRY_RUN=0
 
-WHEEL_FILE="context_instrumentality-0.5.0b8-py3-none-any.whl"
+WHEEL_FILE="context_instrumentality-0.5.0b9-py3-none-any.whl"
 MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
-DMG_FILE="RawMemory-v0.5.0-beta.8-darwin-arm64.dmg"
+DMG_FILE="RawMemory-v0.5.0-beta.9-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 CLIP_EXPECTED_VERSION="0.1.5"
 CLIP_EXPECTED_BUILD="7"
@@ -50,10 +50,10 @@ derive_release_filenames "$RELEASE_TAG"
 
 usage() {
   cat <<'EOF'
-Raw Memory Core Beta Installer (v0.5.0-beta.8)
+Raw Memory Core Beta Installer (v0.5.0-beta.9)
 
 Options:
-  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.8)
+  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.9)
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
   --wheelhouse <dir>    Use only local dependency wheels with --local-dir (requires uv and Python 3.12)
