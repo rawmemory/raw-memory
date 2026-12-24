@@ -202,10 +202,14 @@ User policy persists atomically (`0o600`, fail-closed `.corrupt-*` backup on mal
 - A valid transcript can precede audio. Silence, an absent transcription engine, a pending download,
   a failed digest and a failed delivery have distinct retry semantics. A change to the sibling audio
   or text invalidates the sidecar checkpoint. File delivery is acknowledged only after the sink returns.
-  An inbox receipt needs the actual sibling file signatures and a boolean transcript outcome.
-  Legacy sidecar-only receipts are rechecked under the normal ASR limit. Newly recovered speech
+  An inbox receipt needs the actual sibling file signatures and an explicit result. An empty
+  result is terminal only after completed ASR. If only signatures are missing, the unchanged
+  sidecar must verify the audio digest and recording identity before a bounded checkpoint upgrade
+  can reuse the result. Incomplete receipts retry under the normal ASR limit. Recovered speech
   stays local-only. Only a verified source transcript can carry its own verification forward.
   Fresh ASR is machine-generated even if empty source metadata claims verification.
+  An opted-in upgrade can retry a draft when a transcriber becomes available. An empty upgrade
+  keeps the supplied text and its source engine. A human-verified transcript is never upgraded.
 - The library, companion and native transports share one recording identity. Replayed UUIDs retain
   the original evidence ID and verified transcript. A privacy downgrade also applies to prior copies.
   A capture can only suppress another device's recording if it covers at least 65% of that recording.
