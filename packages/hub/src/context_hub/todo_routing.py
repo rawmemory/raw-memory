@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import asdict
 from typing import Any
 
 from . import replay_guards
@@ -22,7 +21,7 @@ def watermark(conn: sqlite3.Connection, board: Board, project: str, *, baseline:
     """Block on any unprocessed change that could affect this handoff."""
     if not board.cursor or board.more or not project:
         raise Unavailable("inventory_incomplete")
-    token = Cursor(conn, digest(asdict(Scope(since_ms=board.since_ms))))
+    token = Cursor(conn, Scope(since_ms=board.since_ms).signature())
     try:
         state = token.decode(board.cursor)
         previous = token.decode(baseline) if baseline else state
