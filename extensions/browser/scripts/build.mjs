@@ -5,7 +5,7 @@ import { build } from 'esbuild';
 
 const root = resolve(import.meta.dirname, '..');
 const dist = resolve(root, 'dist');
-const profiles = loadProfiles(process.env);
+const profiles = loadProfiles(process.env, { release: process.argv.includes('--release') });
 const define = { __BROWSER_FEED_PROFILES__: JSON.stringify(profiles) };
 mkdirSync(dist, { recursive: true });
 

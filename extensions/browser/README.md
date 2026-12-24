@@ -16,21 +16,27 @@ To add scoped per-post visibility and reaction capture, set `RAW_MEMORY_FEED_PRO
 - **Dual-Port Local Auto-Discovery & Offline Spool**: works out of the box with both `http://127.0.0.1:8741` (`raw-memory serve`) and `http://127.0.0.1:8765` (`raw-memory-eval workbench`), with durable `chrome.storage.local` spooling (up to 500 events or 6 MiB, whichever comes first) and alarm retry.
 - **SPA-Aware Promnesia Contextual Sidebar**: hooks `history.pushState`/`replaceState`/`popstate`, separates route identity from the sanitized URL, updates the toolbar badge with cross-channel match counts, and links straight back to Workbench.
 
-## Choosing a beta.9 build
+## Install Read for Agent
 
-Install the matching [Raw Memory beta.9 engine and desktop app](https://rawmemory.app/beta), then load **one** unpacked extension in your browser. The browser numeric version stays at 0.5.0. Check the display version `0.5.0-beta.9` in manifest.json and the SHA-256 file for the selected ZIP.
+The [Raw Memory installer](https://rawmemory.app/beta) and direct download use the same file, `read-for-agent-mv3-v0.5.0.zip`. Load `~/.local/share/context-hub-v2/extensions/browser/dist` as an unpacked extension. If an early beta.9 installation lacks feed support, rerun the installer and reload the extension and open tabs. Keep the same directory to preserve browser settings.
 
-- The installer stages `read-for-agent-mv3-v0.5.0.zip`. This standard build has no site-specific feed profiles.
-- The optional `read-for-agent-with-feeds-v0.5.0-beta.9.zip` uses [three community profiles](https://github.com/BENZEMA216/rawmemory-connectors/tree/5b9723a14de8ee61ae14057ff264a4b2ccc5d6b1/browser-plugins). On supported routes with feed capture enabled it automatically records visible items and observed interaction outcomes locally. Review the profiles and privacy settings before using it. Unpack it in a separate folder and disable the standard extension before loading this variant. The installer and updater maintain the standard folder only.
+The extension includes [three reviewed feed profiles](https://github.com/BENZEMA216/rawmemory-connectors/tree/5b9723a14de8ee61ae14057ff264a4b2ccc5d6b1/browser-plugins). On supported routes, visible items and observed interaction outcomes are recorded locally by default. Turn off feed capture in extension settings to stop these observations. Explicit settings, blocked domains and private browsing exclusions still apply.
 
 With default reading settings, eligible ordinary HTTPS pages can leave a truncated preview after ten seconds of foreground time. At thirty seconds a Markdown snapshot can replace that preview for the same visit. See the [capture contract](../../docs/browser-context.md) for limits and offline tests.
 
-## Build, Package & Load Unpacked
+## Build and verify the package
+
+Release packaging requires local copies of all three reviewed profiles. A missing or changed input stops packaging. The development command `npm --prefix extensions/browser run build` can use synthetic profiles for offline tests.
 
 ```bash
-npm --prefix extensions/browser install
+git clone https://github.com/BENZEMA216/rawmemory-connectors.git ../rawmemory-connectors
+git -C ../rawmemory-connectors checkout --detach 5b9723a14de8ee61ae14057ff264a4b2ccc5d6b1
+PROFILE_DIR="$(cd ../rawmemory-connectors/browser-plugins && pwd)"
+export RAW_MEMORY_FEED_PROFILE="$PROFILE_DIR/public-timeline/observer.json"
+export RAW_MEMORY_FEED_PROFILES="$PROFILE_DIR/note-stream/observer.json:$PROFILE_DIR/forum-stream/observer.json"
+npm --prefix extensions/browser ci
 npm --prefix extensions/browser test
-npm --prefix extensions/browser run package   # builds dist/ + dist-release/read-for-agent-mv3-v0.5.0.zip
+npm --prefix extensions/browser run package
 ```
 
-Then open `chrome://extensions` → enable **Developer Mode** → **Load unpacked** → select `extensions/browser/dist/` (or distribute `extensions/browser/dist-release/read-for-agent-mv3-v0.5.0.zip`).
+Check the ZIP and its SHA-256 sidecar in `extensions/browser/dist-release/`. The browser numeric version is `0.5.0` and the display version is `0.5.0-beta.9`.

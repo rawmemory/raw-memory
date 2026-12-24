@@ -7,9 +7,8 @@ const root = resolve(import.meta.dirname, '..');
 const dist = resolve(root, 'dist');
 const outDir = resolve(root, 'dist-release');
 
-if (!existsSync(resolve(dist, 'manifest.json'))) {
-  throw new Error('dist/manifest.json missing — run `npm run build` first');
-}
+// Always build the archive from reviewed inputs, even if dist/ holds a development build.
+execFileSync(process.execPath, [resolve(root, 'scripts/build.mjs'), '--release'], { cwd: root, stdio: 'inherit' });
 
 const manifest = JSON.parse(readFileSync(resolve(dist, 'manifest.json'), 'utf8'));
 const version = String(manifest.version || '0.4.0');

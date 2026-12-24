@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { delimiter } from 'node:path';
 
@@ -59,7 +60,22 @@ export function validateProfiles(profiles) {
   return profiles;
 }
 
-export function loadProfiles(env) {
+// Approved browser-plugins inputs at connector commit 5b9723a14de8ee61ae14057ff264a4b2ccc5d6b1.
+// Keep the site-specific rules in the connector repository. Hash the exact bytes we compile.
+const releaseDigests = [
+  '14806b6d7c46f48a70a8c023b28cbfe80f259e0cd867be3b5fa0e40cfa1a96ac',
+  '4c19984ba81bea6e617ec1959058d02b6f8b71f25957204d446393a61eac3ff2',
+  '61a0eec9a05657311cb00942012d21fc179e3943cdea44433f790ea1420873ee',
+];
+
+export function loadProfiles(env, { release = false } = {}) {
   const files = [env.RAW_MEMORY_FEED_PROFILE, ...(env.RAW_MEMORY_FEED_PROFILES || '').split(delimiter)].filter(Boolean);
-  return validateProfiles(files.map(file => JSON.parse(readFileSync(file, 'utf8'))));
+  const sources = files.map(file => readFileSync(file));
+  if (release) {
+    const digests = sources.map(source => createHash('sha256').update(source).digest('hex')).sort();
+    if (digests.length !== releaseDigests.length || digests.some((hash, i) => hash !== releaseDigests[i])) {
+      throw new Error('Packaging requires all reviewed feed profiles. See extensions/browser/README.md.');
+    }
+  }
+  return validateProfiles(sources.map(source => JSON.parse(source.toString('utf8'))));
 }

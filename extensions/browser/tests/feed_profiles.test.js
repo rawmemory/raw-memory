@@ -1,7 +1,8 @@
 // @vitest-environment-options {"url":"https://board.example/stream"}
 import { expect, it } from 'vitest';
 import { feedControl } from '../src/feed_controls';
-import { validateProfiles } from '../scripts/feed_profiles.mjs';
+import { delimiter } from 'node:path';
+import { loadProfiles, validateProfiles } from '../scripts/feed_profiles.mjs';
 
 const profile = {
   schema: 1, name: 'Fixture', hosts: ['board.example'], routes: ['/stream', '/items/:hex24'], exclude: ['private'],
@@ -9,6 +10,15 @@ const profile = {
   link: 'a.cover', detailCard: '.detail', permalink: '/items/:hex24', controls: {}, semantic: ['save'],
   icons: { like: ['.heart', 'off', 'on'] },
 };
+
+it('keeps local builds offline but refuses a release with missing or substituted profiles', () => {
+  expect(loadProfiles({})).toEqual([]);
+  const file = 'manifest.json';
+  for (const files of [[], [file], [file, file, file], [file, file, file, file]]) {
+    const env = { RAW_MEMORY_FEED_PROFILES: files.join(delimiter) };
+    expect(() => loadProfiles(env, { release: true })).toThrow(/all reviewed feed profiles/);
+  }
+});
 
 it('rejects ambiguous hosts across recipes', () => {
   expect(validateProfiles([profile, { ...profile, hosts: ['posts.example'] }])).toHaveLength(2);
