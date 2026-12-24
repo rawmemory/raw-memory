@@ -490,7 +490,8 @@ def test_codex_real_envelopes_nested_subagent_and_order(tmp_path: Path) -> None:
     assert u_ev.context["reflexive_filtered"] is True
     assert u_ev.context["is_subagent"] is True
     assert u_ev.context["parent_session_id"] == parent_sid
-    assert u_ev.context["signal_hints"] == ["user_correction"]
+    assert u_ev.actor == "subagent"
+    assert not u_ev.context.get("signal_hints")
     assert u_ev.context["turn_index"] == 0
     assert u_ev.context["source_order"] == 5
     assert a_ev.context["is_subagent"] is True
@@ -555,7 +556,8 @@ def test_claude_code_task_notification_dropped_and_subagent_tagged(tmp_path: Pat
     assert ev.context["parent_session_id"] == "cl-parent"
     assert ev.context["is_subagent"] is True
     assert ev.context["origin"] == "subagent"
-    assert ev.context["signal_hints"] == ["user_decision"]
+    assert ev.actor == "subagent"
+    assert not ev.context.get("signal_hints")
     assert ev.context["turn_index"] == 0
     assert state["turn_index"] == 1
 
@@ -617,7 +619,8 @@ def test_cursor_and_opencode_subagent_and_echo_defenses(tmp_path: Path) -> None:
     assert len(c_events) == 1
     assert c_events[0].context["is_subagent"] is True
     assert c_events[0].context["parent_session_id"] == "root-comp"
-    assert c_events[0].context["signal_hints"] == ["user_decision"]
+    assert c_events[0].actor == "subagent"
+    assert not c_events[0].context.get("signal_hints")
 
     # OpenCode DB with child session + turn_index
     oc_db = tmp_path / "opencode.db"

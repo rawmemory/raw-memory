@@ -731,6 +731,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Permit trusted local Curator Agent to inspect/curate local_only episodes (derived outputs remain local_only)",
     )
 
+    from .context_commands import add_commands
+
+    add_commands(sub)
     recall_cmd = sub.add_parser(
         "recall",
         help="On-demand privacy-filtered memory recall for AI Agents (CLI-first, zero-MCP)",
@@ -1313,6 +1316,75 @@ def main(argv: list[str] | None = None) -> int:
     mob_bridge.add_argument("--max-tasks", type=int, default=10, help="Maximum inbox tasks per run")
     mob_bridge.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
 
+    rel_cmd = sub.add_parser(
+        "relations",
+        help="Inspect, query, or manage cross-channel entity relations (projects, persons, work-items, temporal, causal, execution)",
+    )
+    rel_sub = rel_cmd.add_subparsers(dest="relations_action", required=True)
+
+    rel_q = rel_sub.add_parser(
+        "query",
+        help="Query cross-channel timeline, latest effective state, causal provenance, and execution status",
+    )
+    rel_q.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+    rel_q.add_argument("--project", default=None, help="Filter by project slug, alias, repo, domain, or issue prefix")
+    rel_q.add_argument("--person", default=None, help="Filter by person ID, email, platform:handle, or unambiguous alias")
+    rel_q.add_argument("--work-item", default=None, help="Filter by work-item key (e.g. COB-42 or owner/repo#12)")
+    rel_q.add_argument("--anchor", default=None, help="Filter by anchor (pr:..., issue:..., thread:..., meeting:..., session:...)")
+    rel_q.add_argument("--session", default=None, help="Filter by execution session key (e.g. session:codex:s1)")
+    rel_q.add_argument("--id", dest="item_id", default=None, help="Seed record ID (ev_..., ep_..., dec_..., mem_...)")
+    rel_q.add_argument("--active-only", action="store_true", help="Exclude superseded, cancelled, or rescheduled entries from timeline")
+    rel_q.add_argument("--include-local-only", action="store_true", help="Owner-only mode including local_only records")
+    rel_q.add_argument("--limit", type=int, default=50, help="Maximum timeline items to return")
+
+    rel_rb = rel_sub.add_parser(
+        "rebuild",
+        help="Reload entity_registry.json and project_aliases.json and rebuild derived relation tables from L0",
+    )
+    rel_rb.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+
+    rel_reg = rel_sub.add_parser("registry", help="Inspect structured project and person registry")
+    rel_reg.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+    rel_reg.add_argument("--include-audit", action="store_true", help="Include person governance audit logs")
+
+    rel_pu = rel_sub.add_parser("project-upsert", help="Create or update a canonical project mapping in entity_registry.json")
+    rel_pu.add_argument("project_id", help="Canonical project slug")
+    rel_pu.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+    rel_pu.add_argument("--display-name", default=None, help="Human display name")
+    rel_pu.add_argument("--parent", default=None, help="Optional parent project slug")
+    rel_pu.add_argument("--alias", action="append", default=None, help="Brand name, codename, or alias (repeatable)")
+    rel_pu.add_argument("--repo", action="append", default=None, help="Git repository slug owner/repo (repeatable)")
+    rel_pu.add_argument("--domain", action="append", default=None, help="Project domain host (repeatable)")
+    rel_pu.add_argument("--issue-prefix", action="append", default=None, help="Issue tracker prefix such as REC- (repeatable)")
+    rel_pu.add_argument("--path", action="append", default=None, help="Local workspace or knowledge folder path prefix (repeatable)")
+    rel_pu.add_argument("--pattern", action="append", default=None, help="Regex pattern matching project slugs (repeatable)")
+
+    rel_per = rel_sub.add_parser("person-upsert", help="Create or update a person identity in entity_registry.json")
+    rel_per.add_argument("person_id", help="Canonical person ID (e.g. person:alice-chen)")
+    rel_per.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+    rel_per.add_argument("--display-name", default=None, help="Person display name")
+    rel_per.add_argument("--role", default=None, help="Optional role label")
+    rel_per.add_argument("--email", action="append", default=None, help="Email address (repeatable)")
+    rel_per.add_argument("--handle", action="append", default=None, help="Platform handle in platform:username format (repeatable)")
+    rel_per.add_argument("--alias", action="append", default=None, help="Display alias (repeatable)")
+    rel_per.add_argument("--unconfirmed", action="store_true", help="Mark person entry as pending owner confirmation")
+
+    rel_pc = rel_sub.add_parser("person-confirm", help="Confirm a person identity and optionally bind an email, handle, or alias")
+    rel_pc.add_argument("person_id", help="Canonical person ID")
+    rel_pc.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+    rel_pc.add_argument("--alias", default=None, help="Alias to confirm")
+    rel_pc.add_argument("--email", default=None, help="Email to confirm")
+    rel_pc.add_argument("--handle", default=None, help="Platform handle in platform:username format")
+
+    rel_ps = rel_sub.add_parser("person-split", help="Split identifiers off an existing person into a new person with do_not_merge guard")
+    rel_ps.add_argument("person_id", help="Source canonical person ID")
+    rel_ps.add_argument("--new-person-id", required=True, help="Target canonical person ID for split identifiers")
+    rel_ps.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS, help="Local Hub data directory")
+    rel_ps.add_argument("--display-name", default="", help="Display name for the split person")
+    rel_ps.add_argument("--alias", action="append", default=None, help="Alias to move and block on source person (repeatable)")
+    rel_ps.add_argument("--email", action="append", default=None, help="Email to move (repeatable)")
+    rel_ps.add_argument("--handle", action="append", default=None, help="Platform handle in platform:username format to move (repeatable)")
+
     upg_cmd = sub.add_parser(
         "upgrade",
         help="Check or apply a SHA-256-verified Raw Memory upgrade (runtime wheel, MV3 extension, and macOS app)",
@@ -1379,7 +1451,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     upg_cmd.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON output")
 
-    args = parser.parse_args(argv)
+    # Opaque URL-safe cursors can legitimately start with "-". Bind their
+    # value before argparse can classify it as a separate command line flag.
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    for i in range(len(tokens) - 2, -1, -1):
+        if tokens[i] == "--cursor" and tokens[i + 1].startswith("-") and len(tokens[i + 1]) > 32:
+            tokens[i:i + 2] = ["--cursor=" + tokens[i + 1]]
+    args = parser.parse_args(tokens)
     rc = _dispatch_cli_args(args)
     if rc == 0:
         _maybe_notify_cli_update(args)
@@ -1389,6 +1467,8 @@ def main(argv: list[str] | None = None) -> int:
 _SILENT_UPDATE_NOTICE_COMMANDS = frozenset(
     {
         "mcp",
+        "brief",
+        "context",
         "hook-context",
         "serve",
         "upgrade",
@@ -1433,6 +1513,10 @@ def _maybe_notify_cli_update(args: argparse.Namespace) -> None:
 
 
 def _dispatch_cli_args(args: argparse.Namespace) -> int:
+    if args.command in ("brief", "context"):
+        from .context_commands import run
+
+        return run(args)
     if args.command == "upgrade":
         from .upgrade import UpgradeError, fetch_release_manifest, run_cli_upgrade
 
@@ -2460,6 +2544,85 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "reconcile-projects":
         print(json.dumps(store.reconcile_projects(), ensure_ascii=False, indent=2))
+    elif args.command == "relations":
+        def _parse_handles(values: list[str] | None) -> dict[str, list[str]] | None:
+            if not values:
+                return None
+            out: dict[str, list[str]] = {}
+            for raw in values:
+                if ":" not in raw:
+                    raise ValueError(f"Expected platform:handle format, got {raw!r}")
+                plat, hnd = raw.split(":", 1)
+                out.setdefault(plat.strip(), []).append(hnd.strip())
+            return out
+
+        try:
+            act = args.relations_action
+            if act == "query":
+                res = store.query_relations(
+                    project=args.project,
+                    person=args.person,
+                    work_item=args.work_item,
+                    anchor=args.anchor,
+                    session=args.session,
+                    item_id=args.item_id,
+                    include_superseded=not bool(args.active_only),
+                    limit=args.limit,
+                    agent=not bool(args.include_local_only),
+                )
+            elif act == "rebuild":
+                res = store.reconcile_relations()
+            elif act == "registry":
+                res = store.entity_registry.export_summary(include_audit=bool(args.include_audit))
+            elif act == "project-upsert":
+                res = store.entity_registry.upsert_project(
+                    args.project_id,
+                    display_name=args.display_name,
+                    parent_project=args.parent,
+                    aliases=args.alias,
+                    repos=args.repo,
+                    domains=args.domain,
+                    issue_prefixes=args.issue_prefix,
+                    paths=args.path,
+                    patterns=args.pattern,
+                )
+            elif act == "person-upsert":
+                res = store.entity_registry.upsert_person(
+                    args.person_id,
+                    display_name=args.display_name,
+                    role=args.role,
+                    emails=args.email,
+                    handles=_parse_handles(args.handle),
+                    aliases=args.alias,
+                    confirmed=not bool(args.unconfirmed),
+                )
+            elif act == "person-confirm":
+                plat, hnd = (None, None)
+                if args.handle:
+                    if ":" not in args.handle:
+                        raise ValueError(f"Expected platform:handle format, got {args.handle!r}")
+                    plat, hnd = args.handle.split(":", 1)
+                res = store.entity_registry.confirm_person_alias(
+                    args.person_id,
+                    alias=args.alias,
+                    email=args.email,
+                    platform=plat,
+                    handle=hnd,
+                )
+            elif act == "person-split":
+                res = store.entity_registry.split_person_alias(
+                    args.person_id,
+                    new_person_id=args.new_person_id,
+                    display_name=args.display_name,
+                    aliases=args.alias,
+                    emails=args.email,
+                    handles=_parse_handles(args.handle),
+                )
+            else:
+                res = {"ok": False, "error": f"Unknown relations action: {act}"}
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            store.close()
     elif args.command == "export-mobile":
         from .mobile_export import (
             discover_default_mobile_export_dir,

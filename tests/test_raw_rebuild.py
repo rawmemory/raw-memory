@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from context_hub.evidence_visibility import link_scope_sql
 from context_hub.store import HubStore, HubStoreError
 from context_hub.voice_quality import RECORDING_TRANSPORTS
 
@@ -165,3 +166,62 @@ def test_replay_fails_closed_on_partial_jsonl(hub, tombstone):
         hub.rebuild_from_l0()
     assert snapshot(hub) == before
     assert hits(hub, "orchard") == {"ev_a", "ev_b"}
+
+
+def test_regenerated_clipboard_links_match_the_live_result_with_legacy_fts(hub, monkeypatch):
+    """An old untracked index and a fresh rowid index must select the same sources."""
+    phrase = "autumn constellation guidebook"
+    for n in range(14):
+        if n == 4:
+            # This ID lies between candidate rowids, outside their time window.
+            late = note("ev_interleaved", phrase)
+            late.update(source="browser", kind="page_read", device_id="fixture", t_start=START + 86400000)
+            hub.ingest_event(late)
+        event = note(f"ev_read_{n}", f"prefix {phrase} {n}")
+        event.update(
+            source="browser",
+            kind="page_read",
+            device_id="fixture",
+            t_start=START - (86400000 if n == 0 else 3000 - n),
+            privacy={"tier": "local_only" if n == 1 else "shareable"},
+        )
+        hub.ingest_event(event)
+    hub.delete_raw("ev_read_2")
+    with hub._tx(True) as db:
+        db.execute("DELETE FROM raw_fts_rowids")
+    clipboard = note("ev_clip", phrase)
+    clipboard.update(source="clipboard", kind="copy", device_id="fixture")
+    hub.ingest_event(clipboard)
+
+    def targets(*, visible=False):
+        with hub.read_snapshot() as conn:
+            scope = " AND " + link_scope_sql() if visible else ""
+            return {
+                row[0]
+                for row in conn.execute(
+                    "SELECT dst_id FROM links WHERE src_id='ev_clip' AND relation='copy_of'" + scope
+                )
+            }
+
+    expected = targets()
+    # The local owner graph can have a private endpoint. Outgoing views cannot.
+    assert expected == {f"ev_read_{i}" for i in (1, *range(3, 10))}
+    assert targets(visible=True) == expected - {"ev_read_1"}
+    extra = note("ev_added", "appeared in the archive, absent from index")
+    hub.raw_log.append(extra)
+    scans = []
+    link = hub._run_deterministic_linker
+
+    def counted(conn, event, *args, **kw):
+        scans.append((event["id"], kw.get("fresh_fts", False)))
+        return link(conn, event, *args, **kw)
+
+    monkeypatch.setattr(hub, "_run_deterministic_linker", counted)
+    for attempt in range(2):
+        scans.clear()
+        result = hub.rebuild_from_l0()
+        assert result["restored_raw_events"] == (1 if attempt == 0 else 0)
+        assert targets() == expected
+        assert targets(visible=True) == expected - {"ev_read_1"}
+        assert len(scans) == len(set(scans)) == result["indexed_raw_events"]
+        assert all(fresh for _, fresh in scans)

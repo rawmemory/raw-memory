@@ -90,8 +90,10 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
         # Avoid self-amplification when the UI posts client errors or queries recent diagnostics.
         is_diag_endpoint = path.startswith("/api/diagnostics/")
         is_telemetry_endpoint = path.startswith("/api/v1/telemetry/")
-        is_vault_endpoint = path.startswith("/api/vault/") or path.startswith("/api/v2/vault/")
-        verbose = (not is_vault_endpoint) and self.logger.is_verbose()
+        is_reserved = path.startswith((
+            "/api/vault/", "/api/v2/vault/", "/api/v2/context/", "/api/todos"
+        ))
+        verbose = (not is_reserved) and self.logger.is_verbose()
         t0 = time.perf_counter()
         method = request.method.upper()
         norm_path = normalize_api_path(path)
@@ -115,7 +117,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
                 signature=make_signature(method, norm_path, exc_type),
                 detail=f"{exc_type}: {detail}" if detail else exc_type,
                 dur_ms=dur_ms,
-                force_strict_scrub=is_vault_endpoint,
+                force_strict_scrub=is_reserved,
                 extra={
                     "method": method,
                     "path": norm_path,
@@ -156,7 +158,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
 
         err_detail = ""
         content_type = (response.headers.get("content-type") or "").lower()
-        if is_error and not is_vault_endpoint and "application/json" in content_type:
+        if is_error and not is_reserved and "application/json" in content_type:
             body_chunks: list[bytes] = []
             total = 0
             overflow = False
@@ -209,7 +211,7 @@ class WorkbenchDiagnosticsMiddleware(BaseHTTPMiddleware):
             signature=sig,
             detail=err_detail or (f"slow_api>{int(effective_slow_ms)}ms" if is_slow else f"http_{status}"),
             dur_ms=dur_ms,
-            force_strict_scrub=is_vault_endpoint,
+            force_strict_scrub=is_reserved,
             extra={
                 "method": method,
                 "path": norm_path,

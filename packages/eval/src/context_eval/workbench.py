@@ -56,6 +56,8 @@ from .workbench_knowledge import build_knowledge_router
 from .workbench_md_memory import build_md_memory_router
 from .workbench_memory_atlas import register_memory_atlas_routes
 from .workbench_skills_onboarding import build_skills_and_onboarding_router
+from .workbench_todos import build_todo_router
+from .workbench_todos import service as todo_service
 
 try:
     from .workbench_connect import build_connect_router
@@ -324,6 +326,8 @@ def create_workbench_app(
     app.state.vault_broker = getattr(ch_vault_router, "vault_broker", None)
     app.include_router(ch_vault_router)
     app.include_router(build_feed_diffs_router(store))
+    app.state.todo_handoffs = todo_service(store)
+    app.include_router(build_todo_router(app.state.todo_handoffs))
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
     app.include_router(knowledge_router)
@@ -352,7 +356,8 @@ def create_workbench_app(
     def index(modular: bool = False) -> HTMLResponse:
         return HTMLResponse(
             _render_workbench_html(modular=modular),
-            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate",
+                     "Content-Security-Policy": "frame-ancestors 'none'"},
         )
 
     @app.get("/assets/{filename}")
@@ -522,6 +527,7 @@ _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "knowledge_diagram.js",
     "knowledge.js",
     "today.js",
+    "todos.js",
     "memory_graph.js",
     "memory_atlas.js",
     "skills_center.js",

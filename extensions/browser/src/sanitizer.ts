@@ -66,6 +66,11 @@ const SENSITIVE_PARAM_PATTERN =
   /^(?:x-amz-|x-goog-|oauth_)|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|signature|credential|auth_key|access_key|private_key)$/i;
 
 const DEFAULT_BLOCKED_DOMAINS = [
+  // A general reading permission does not include AI conversation histories.
+  // These sites require independent consent and are excluded from page capture.
+  'chatgpt.com', 'chat.openai.com', 'claude.ai', 'gemini.google.com',
+  'chat.deepseek.com', 'doubao.com', 'kimi.com', 'kimi.moonshot.cn',
+  'qianwen.com', 'tongyi.aliyun.com', 'chat.qwen.ai', 'yuanbao.tencent.com',
   'localhost',
   '127.0.0.1',
   '::1',

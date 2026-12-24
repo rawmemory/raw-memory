@@ -13,8 +13,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -65,14 +65,28 @@ def atomic_write_json(path: Path, data: Any, *, mode: int | None = 0o600) -> Non
 def backup_corrupt_file(path: Path) -> Path | None:
     """Copy a malformed file aside before any writer can clobber it."""
     target = Path(path).expanduser()
-    if not target.is_file():
-        return None
-    stamp = int(time.time())
-    backup = target.with_name(f"{target.name}.corrupt-{stamp}")
-    if backup.exists():
-        return backup
     try:
-        shutil.copy2(target, backup)
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        # One private copy per file revision, including repeated background reads.
+        backup = target.with_name(f"{target.name}.corrupt-{st.st_mtime_ns}")
+        if backup.is_symlink():
+            return None
+        if backup.is_file():
+            return backup
+        with target.open("rb") as source:
+            if not os.path.samestat(st, os.fstat(source.fileno())):
+                return None
+            fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as dest:
+                    shutil.copyfileobj(source, dest)
+                    dest.flush()
+                    os.fsync(dest.fileno())
+            except OSError:
+                backup.unlink(missing_ok=True)
+                raise
         return backup
     except OSError:
         return None
@@ -89,13 +103,18 @@ def read_json_dict_safe(path: Path | None) -> tuple[dict[str, Any] | None, bool]
     if path is None:
         return None, False
     target = Path(path).expanduser()
-    if not target.is_file():
+    try:
+        if not stat.S_ISREG(target.lstat().st_mode):
+            return None, True
+    except FileNotFoundError:
         return None, False
+    except OSError:
+        return None, True
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             return raw, False
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     backup_corrupt_file(target)
     return None, True

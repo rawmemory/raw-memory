@@ -526,7 +526,7 @@ def _load_shareable_knowledge_cards(
         return []
     cards: list[dict[str, Any]] = []
     try:
-        conn = sqlite3.connect(f"file:{kc_db}?mode=ro", uri=True)
+        conn = sqlite3.connect(kc_db.resolve().as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(knowledge_cards)").fetchall()}
@@ -954,6 +954,13 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         knowledge_cards = _load_shareable_knowledge_cards(
             store.data_dir, conn, all_evidence_ids=kc_all_ev_ids
         )
+        # SQLite may create a zero-byte WAL on the first read-only open.
+        # Pin that inode now. Keep the original DB fingerprint and reject any
+        # pre-existing or nonempty WAL change at publication, as before.
+        if watched_file_stats[kc_wal] == ("missing",):
+            opened_wal = _stat_token(kc_wal)
+            if opened_wal[0] == "file" and opened_wal[3] == 0:
+                watched_file_stats[kc_wal] = opened_wal
         cited_raw_ids.update(kc_all_ev_ids)
 
         l0_voice_texts = {e["id"]: e["body_text"] for e in voice_events}

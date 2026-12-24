@@ -2431,13 +2431,13 @@ function restoreRouteFromHash() {
       setTimeout(() => openFeedbackModal(fbOpts), 120);
       return;
     }
-    const valid = new Set(["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     STATE.tab = tab;
     if (tab === "channels" && parts[1]) {
       STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
     }
-    ["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+    ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
       const el = document.getElementById("tab-" + t);
       if (el) el.classList.toggle("hidden", t !== STATE.tab);
     });
@@ -2455,7 +2455,7 @@ window.addEventListener("hashchange", () => {
       openFeedbackModal(_parseFeedbackHashOpts(raw));
       return;
     }
-    const valid = new Set(["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    const valid = new Set(["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
     if (STATE.tab === tab && (!chSrc || STATE.selectedChannel === chSrc)) return;
@@ -2508,12 +2508,14 @@ function switchTab(name, channelSource) {
     STATE.sidebarMoreOpen = true;
   }
   _syncRouteHash();
-  ["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+  ["today", "todos", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.toggle("hidden", t !== STATE.tab);
   });
   renderSidebar();
   if (STATE.tab === "today") loadTimeline();
+  if (STATE.tab === "todos") window.openWorkInventory?.();
+  else window.closeWorkInventory?.();
   if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") loadKnowledge();
   if (STATE.tab === "warehouse" && typeof loadWarehouse === "function") loadWarehouse();
   if (STATE.tab === "memory") loadMemoryLibrary();
@@ -2653,6 +2655,7 @@ async function reloadAll(announce) {
     }
   };
   safeRender(renderSidebar);
+  if (STATE.tab === "todos") window.openWorkInventory?.();
   if (!STATE.timeline) safeRender(renderToday, "tab-today");
   try {
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
@@ -2887,6 +2890,11 @@ function renderSidebar() {
       tab: "today",
       label: "今天",
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`,
+    },
+    {
+      tab: "todos",
+      label: "事项",
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5 5 8.5 9 4M3 16l2 2 4-4M13 7h8M13 17h8"/></svg>`,
     },
     {
       tab: "knowledge",

@@ -1,3 +1,4 @@
+import { PendingNavigation } from './navigation';
 /**
  * Content script:
  * 1. Drives 3-layer effective dwell timer (page visibility ∩ window focus ∩ chrome.idle)
@@ -11,6 +12,7 @@
  */
 
 import { fillFieldsInDocument } from './blind_fill';
+import { beginNoteFeedback, dismissNoteFeedback, NOTE_FEEDBACK_ID, type MenuPoint } from './note_feedback';
 import { buildContentNote, noteAnchor, type NoteAnchor } from './content_note';
 import { ReadingProgress, readingLength } from './reading';
 import { readingPreview } from './reading_preview';
@@ -44,7 +46,7 @@ import type {
 
 const SIDEBAR_HOST_ID = 'context-hub-contextual-sidebar-host';
 const CLIP_TOAST_HOST_ID = 'context-hub-clip-toast-host';
-const OWN_EXTENSION_HOST_IDS = new Set([SIDEBAR_HOST_ID, CLIP_TOAST_HOST_ID]);
+const OWN_EXTENSION_HOST_IDS = new Set([SIDEBAR_HOST_ID, CLIP_TOAST_HOST_ID, NOTE_FEEDBACK_ID]);
 const CLIP_TOAST_DURATION_MS = 8_000;
 const MAX_ACTIVE_CLIP_CHARS = 12_000;
 const SPA_DEBOUNCE_MS = 800;
@@ -90,7 +92,7 @@ let selectionTimer: number | null = null;
 let lastSelectionText = '';
 let relatedItems: RelatedItem[] = [];
 let clipToastTimer: number | null = null;
-let noteMenu: NoteAnchor | undefined;
+let noteMenu: { anchor?: NoteAnchor; point: MenuPoint } | undefined;
 const revokedClipEpochs = new Map<string, number>();
 
 /**
@@ -426,6 +428,8 @@ function tick() {
   scheduleTick(ordinaryPage);
 }
 
+const pendingNavigation = new PendingNavigation();
+
 function observeLinkOrReaction(event: MouseEvent) {
   if (!event.isTrusted || !canObserve() || (event.button !== 0 && event.button !== 1)) return;
   const target = event.composedPath()[0];
@@ -444,10 +448,14 @@ function observeLinkOrReaction(event: MouseEvent) {
   if (isDomainBlocked(anchor.href, settings?.blockedDomains)) return;
   const expanded = item && /^https?:[/][/]/.test(anchor.title) &&
     !isDomainBlocked(anchor.title, settings?.blockedDomains) ? pageRef(anchor.title) : undefined;
-  void chrome.runtime.sendMessage({
+  const message = {
     type: 'NOTE_LINK', visit: sessionKey, page: pageRef(currentUrl), target: pageRef(anchor.href),
     item: item?.ref, viewSeq: item?.seq, expanded,
-  }).catch(() => {});
+  };
+  pendingNavigation.observe(event, () => {
+    if (message.visit !== sessionKey || !settings?.enabled || settings.trackLinks === false || incognito) return;
+    void chrome.runtime.sendMessage(message).catch(() => {});
+  });
 }
 
 function canObserve(): boolean {
@@ -646,11 +654,13 @@ function removeClipToast(): void {
   document.getElementById(CLIP_TOAST_HOST_ID)?.remove();
 }
 
-function showClipToast(opts: { error: string } | ({
+function showClipToast(opts: {
   sourceId: string;
   spooled?: boolean;
   activeHubUrl?: string;
-} & ({ exHash: string; clippedText: string } | { note: string }))): void {
+  exHash: string;
+  clippedText: string;
+}): void {
   removeClipToast();
   const host = document.createElement('div');
   host.id = CLIP_TOAST_HOST_ID;
@@ -681,7 +691,7 @@ function showClipToast(opts: { error: string } | ({
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: ${'spooled' in opts && opts.spooled ? '#f59e0b' : '#22c55e'};
+      background: ${opts.spooled ? '#f59e0b' : '#22c55e'};
       flex: 0 0 auto;
     }
     .sep {
@@ -714,17 +724,7 @@ function showClipToast(opts: { error: string } | ({
   dot.className = 'dot';
   const msgSpan = document.createElement('span');
   msgSpan.setAttribute('role', 'status');
-  if ('error' in opts) {
-    dot.style.background = '#f59e0b';
-    msgSpan.textContent = opts.error;
-    toast.append(dot, msgSpan);
-    shadow.append(style, toast);
-    clipToastTimer = window.setTimeout(removeClipToast, 3500);
-    return;
-  }
-  msgSpan.textContent = 'note' in opts
-    ? opts.note + (opts.spooled ? '已暂存，本机服务恢复后写入' : '已标为对我有用')
-    : opts.spooled ? '已暂存离线队列' : '已剪藏到 Raw Memory';
+  msgSpan.textContent = opts.spooled ? '已暂存离线队列' : '已剪藏到 Raw Memory';
   const sep = document.createElement('span');
   sep.className = 'sep';
   sep.textContent = '·';
@@ -733,8 +733,7 @@ function showClipToast(opts: { error: string } | ({
   undoBtn.className = 'undo-btn';
   undoBtn.textContent = '撤销';
 
-  undoBtn.addEventListener('click', (event) => {
-    if ('note' in opts && !event.isTrusted) return;
+  undoBtn.addEventListener('click', () => {
     undoBtn.disabled = true;
     undoBtn.textContent = '撤销中…';
     void chrome.runtime
@@ -744,14 +743,12 @@ function showClipToast(opts: { error: string } | ({
         activeHubUrl: opts.activeHubUrl,
       })
       .then((res) => {
-        if (res?.ok && (!('note' in opts) || res.deleted)) {
-          if ('exHash' in opts) {
-            const prevEpoch = revokedClipEpochs.get(opts.exHash) || 0;
-            revokedClipEpochs.set(opts.exHash, prevEpoch + 1);
-            excerpts = excerpts.filter((e) => e.text !== opts.clippedText);
-          }
+        if (res?.ok) {
+          const prevEpoch = revokedClipEpochs.get(opts.exHash) || 0;
+          revokedClipEpochs.set(opts.exHash, prevEpoch + 1);
+          excerpts = excerpts.filter((e) => e.text !== opts.clippedText);
           dot.style.background = '#a1a1aa';
-          msgSpan.textContent = 'note' in opts ? '已撤销本次标记' : '已撤销剪藏';
+          msgSpan.textContent = '已撤销剪藏';
           sep.remove();
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
@@ -772,27 +769,43 @@ function showClipToast(opts: { error: string } | ({
   clipToastTimer = window.setTimeout(() => removeClipToast(), CLIP_TOAST_DURATION_MS);
 }
 
-async function markNote(pageUrl: string, selectionText?: string): Promise<{ ok: boolean }> {
-  const anchor = noteMenu;
+async function markNote(pageUrl: string, selectionText?: string) {
+  const menu = noteMenu;
   noteMenu = undefined;
-  const visit = sessionKey;
-  if (!permitted() || !permitted(settings, location.href) || pageUrl !== location.href ||
+  if (incognito || !settings || pageUrl !== location.href ||
       !isSameDocumentAnchorOnlyChange(currentUrl, location.href)) return { ok: false };
-  const event = buildContentNote(anchor, {
-    visit, seq: ++captureSeq, dwell: tracker.getDwellMs(), depth: tracker.getScrollDepth(), selectionText,
-  });
-  if (!event) {
-    showClipToast({ error: feedSite(currentUrl) ? '未标记，请在单条帖子上右键' : '未标记，请重新右键选择内容' });
+
+  const receipt = beginNoteFeedback(menu?.point, menu?.anchor?.target.deref());
+  if (!permitted() || !permitted(settings, location.href)) {
+    receipt.fail('此页未开启采集，未能标记');
     return { ok: false };
   }
-  const res = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event }).catch(() => null);
-  const ok = Boolean(res?.ok || res?.spooled);
-  if (visit === sessionKey) {
-    const note = event.context.note_target === 'selection' ? '选段' : event.context.note_target === 'post' ? '帖子' : '网页';
-    showClipToast(ok ? { sourceId: event.provenance.source_id, activeHubUrl: res.activeHubUrl,
-      spooled: res.spooled, note } : { error: '未能保存 Note' });
+  try {
+    const event = buildContentNote(menu?.anchor, {
+      visit: sessionKey, seq: ++captureSeq, dwell: tracker.getDwellMs(), depth: tracker.getScrollDepth(), selectionText,
+    });
+    const target = event?.context.note_target;
+    if (!event || !target) {
+      receipt.fail(feedSite(currentUrl) ? '请在单条帖子上右键标记' : '未能标记，请重新右键选择内容');
+      return { ok: false };
+    }
+    const sourceId = event.provenance.source_id;
+    const res = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
+    const queued = res?.spooled === true && res.queued > 0;
+    if (res?.ok !== true && !queued) {
+      receipt.fail('未能保存，请重试');
+      return { ok: false };
+    }
+    const activeHubUrl = res.activeHubUrl;
+    receipt.confirm(target, queued, async () => {
+      const reply = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', sourceId, activeHubUrl });
+      return reply?.ok === true && reply.deleted === true;
+    });
+    return { ok: true, spooled: queued };
+  } catch {
+    receipt.fail('无法确认是否保存，请稍后查看');
+    return { ok: false };
   }
-  return { ok };
 }
 
 async function refreshSettingsFromBackground(): Promise<boolean> {
@@ -1379,6 +1392,7 @@ function handleRouteChange(nextUrl: string, flushCurrent = true, reset = false):
   lastSelectionText = '';
   revokedClipEpochs.clear();
   removeClipToast();
+  dismissNoteFeedback();
   tracker = new EffectiveDwellTracker({
     pageVisible: document.visibilityState === 'visible',
     windowFocused: lastWindowFocused,
@@ -1514,7 +1528,7 @@ async function init(): Promise<void> {
     const target = event.composedPath()[0];
     if (target instanceof Element && permitted() && permitted(settings, location.href)
         && isSameDocumentAnchorOnlyChange(currentUrl, location.href)) {
-      noteMenu = noteAnchor(target, sessionKey);
+      noteMenu = { anchor: noteAnchor(target, sessionKey), point: { x: event.clientX, y: event.clientY } };
     }
   }, true);
   // Some SPAs replace their bootstrap URL before the worker returns settings.
@@ -1523,6 +1537,7 @@ async function init(): Promise<void> {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') {
+      pendingNavigation.flush();
       activity('foreground');
       pause('hidden');
     }
@@ -1584,7 +1599,9 @@ async function init(): Promise<void> {
   }, true);
 
   window.addEventListener('pagehide', () => {
+    pendingNavigation.flush();
     noteMenu = undefined;
+    dismissNoteFeedback();
     activity('foreground');
     pause('pagehide');
     tracker.update({ pageVisible: false });

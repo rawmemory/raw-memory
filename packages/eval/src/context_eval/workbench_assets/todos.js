@@ -1,0 +1,937 @@
+// Pending work lives in the owner's Workbench, never in browser storage.
+(() => {
+  "use strict";
+  const root = document.getElementById("tab-todos");
+  if (!root) return;
+  const $ = selector => root.querySelector(selector);
+  const e = esc;
+  const status = {
+    self:"我来做", agent:"Agent 候选", waiting:"等待", verify:"待核实", review:"待验收",
+    reported:"报告已交付", elapsed:"时间已过",
+    sent:"已派发", accepted:"已接收", running:"执行中", blocked:"受阻", unknown:"结果未知",
+    done:"已完成", ignored:"已忽略", cancelled:"已取消", merged:"已合并", approved:"已验收", rejected:"已退回"
+  };
+  const owners = { self:"我", agent:"Agent", other:"他人", unknown:"待确认" };
+  const roles = { ...owners, automation:"自动记录", transcript:"转录", observation:"活动" };
+  const kinds = {commitment:"承诺与日程", project:"项目与等待", recurring:"反复未解", change:"新进展"};
+  const verbs = {promise:"承诺", request:"提出要求", schedule:"约定", question:"追问", wait:"等待",
+    proposal:"提议", amend:"改了要求", cancel:"取消", confirmed:"确认完成", delivery:"报告交付",
+    acknowledged:"接收", decision:"需要决定", reported_delivery:"报告交付", response:"已有回复",
+    blocked:"遇到阻碍", evidence_changed:"证据失效"};
+  const sources = {ai_chat:"AI 对话",voice:"语音","calendar.local":"日历",browser:"浏览记录",window:"窗口",
+    clipboard:"剪贴板","notes.manual":"笔记","actions.local":"执行记录"};
+  const reasons = {
+    audit_busy:"正在核对原始归档，请稍后再试。",
+    host_unavailable:"本机宿主暂不可用，请确认已安装并登录。", other_device:"原会话在其他设备上。",
+    thread_busy:"原会话仍在执行。请稍后重新预览。",thread_missing:"本机没有找到可恢复的原会话。",
+    thread_changing:"会话有了新内容。请重新预览。", unverified_thread:"无法核实会话记录。",
+    target_unavailable:"目标会话不可读。", identity_mismatch:"原生会话标识不一致。", missing_native_id:"缺少原生会话标识。",
+    wrong_workspace:"无法核实工作区。",wrong_project:"目标与事项不属于同一项目。",wrong_host:"该宿主暂不支持续做。",
+    thread_restricted:"线程含有受限记录或归属冲突，不能续做。",not_main_thread:"只能选择本机主会话。",
+    ambiguous_thread:"找到多个相同标识的记录，无法确认目标。",not_assignable:"当前状态不能派发，请先核实事项。",
+    preview_changed:"预览内容已变化，请重新选择。",preview_expired:"预览已失效，请重新预览。",
+    new_context:"项目有了新记录，请先更新清单。",inventory_incomplete:"请先完成本地整理。",
+    evidence_changed:"材料已被修改、撤回或无权读取。", timeout:"等待宿主超时。请先核对原会话。",
+    no_receipt:"没有可核实的终态回执。",unverified_receipt:"无法核对回执，未自动重发。",
+    no_artifact:"没有收到可验收的产物。",format_mismatch:"产物不符合约定的格式。",
+    unexpected_tool:"检测到非文本操作。已停止接收结果，请核对原会话。",
+    task_changed:"事项有变，已停止派发。",host_failed:"宿主未能完成本轮请求。",
+    interrupted:"执行中断，请先核对原会话。", unsafe_artifact:"产物过长或包含敏感信息，已停止保存。",
+    result_unavailable:"未能保存产物，请核对原会话。", needs_input:"需要你补充信息。",owner_stopped:"本人已结束跟踪。",
+    material_too_large_or_sensitive:"材料过长或含敏感内容，请先拆分或修订事项。",
+    "Task state invalid. Recovery required.":"本机事项文件损坏，已停止写入。请检查备份。",
+    "Result unavailable. Review again.":"产物已不可用。请核实后退回或接手。",
+    "An unambiguous authored quote is required":"请从原文选择一段只出现过一次的文字，至少 3 个字。",
+    "Review changed":"这条线索已经更新，返回清单查看最新状态。",
+    "Task changed. Refresh before continuing.":"另一处已修改此事项，请重新打开。",
+    "Merge targets must be visible, open and in the same project":"只能合并同一项目内仍可用的未关闭事项。"
+  };
+  const priority = ["unknown","blocked","review","running","accepted","sent","self","agent","waiting"];
+  const active = ["sent","accepted","running"];
+  const closed = ["done","ignored","cancelled","merged"];
+  let data=null, selected=null, current=null, mode="open", project="", kind="", query="", filter="";
+  let epoch=0, focus=0, dialogRun=0, pageSize=60, poll=null, preview=null, scanning=false, busy=false;
+  const nice = (s,len=140) => stripMarkdownForPreview(String(s||""),len);
+  const date = (ms,full=false) => {
+    if (!ms) return "未知";
+    const d=new Date(ms);
+    if (!Number.isFinite(+d)) return "未知";
+    return d.toLocaleString("zh-CN",{month:"numeric",day:"numeric",...(full?
+      {hour:"2-digit",minute:"2-digit",hour12:false}:{} )});
+  };
+  const icon = path => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true"><path d="${path}"/></svg>`;
+  const button = (act,text,style="tonal",attrs="") => `<button type="button" class="md-btn md-btn--${style}" data-td="${act}" ${attrs}>${text}</button>`;
+  const options = (choices,key) => Object.entries(choices).map(([k,v])=>`<option value="${e(k)}" ${key===k?"selected":""}>${e(v)}</option>`).join("");
+  const title = c => nice(c.title,150) || "未命名事项";
+  const triage = x => priority.includes(x.status) ? "open" : ["reported","verify"].includes(x.status) ? "verify" : "history";
+  const due = c => c.trigger || (c.due_ms ? date(c.due_ms,true) : c.due) || (c.proposed_ms?date(c.proposed_ms,true)+" · 待定":"");
+  const source = x => sources[x] || x || "未知来源";
+  const loading = text => `<div class="td-empty" role="status">${e(text)}</div>`;
+  const reason = key => reasons[key] || "当前无法操作，请重新核对。";
+  const taskPath = id => "/"+encodeURIComponent(id);
+  const fmt = v => Number(v || 0).toLocaleString("zh-CN");
+  async function api(path="",body) {
+    const opts={method:body?"POST":"GET",cache:"no-store",headers:{"X-Raw-Memory-Workbench":"todos"}};
+    if (root.dataset.trial) opts.headers["X-Local-Trial"]=location.hash.slice(1);
+    if (body) { opts.headers["Content-Type"]="application/json"; opts.body=JSON.stringify(body); }
+    let response;
+    try { response=await fetch("/api/todos"+path,opts); }
+    catch (_) { throw new Error("无法连接本机服务。恢复连接后请先核对状态。"); }
+    const value=await response.json().catch(()=>null);
+    if (!response.ok || !value) {
+      const message=reasons[value?.detail] || ({403:"无权访问。请从本机工作台打开。",404:"该事项或原文已不可用。",
+        409:"事项或依据有变动，请刷新后再试。",422:"请检查填写的内容和长度。",400:"请检查日期、条件和选择的事项。"}[response.status]);
+      throw new Error(message || "本机读取失败。请检查数据目录并重试。");
+    }
+    return value;
+  }
+  function notice(message,err=false) {
+    const n=$("#td-notice");
+    if (!n) return;
+    n.hidden=!message;
+    n.classList.toggle("td-error",err);
+    n.textContent=message;
+  }
+  function layout() {
+    root.innerHTML=`<header class="td-bar">
+      <h1>事项</h1><span id="td-fresh"></span>
+      <div class="td-tools">${button("brief","简报","text")}${button("leads","查漏","text")}${button("coverage","来源覆盖","text")}
+      ${button("sync",icon("M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1")+"更新清单","tonal")}</div>
+      </header>
+      <div id="td-notice" role="status" hidden></div>
+      <div class="td-panes">
+        <div class="td-rail md-surface-card" aria-label="事项清单">
+          <div id="td-modes"></div><div id="td-filters"></div>
+          <div id="td-list" aria-live="polite">${loading("正在核对清单…")}</div>
+        </div>
+        <article class="td-work md-surface-card" id="td-work" aria-label="事项详情">${loading("正在读取本机记录…")}</article>
+      </div><dialog class="td-dialog" aria-labelledby="td-dialog-title"></dialog>`;
+    $("dialog").addEventListener("cancel",ev=>{ev.preventDefault(); dismiss();});
+  }
+
+  const matchesQuery = c => !query ||
+    [c.title,c.project,c.latest,c.next_step,c.deliverable].join(" ").toLowerCase().includes(query.toLowerCase());
+  function shown() {
+    return (data?.items||[]).filter(c=>(!project || c.project===project) &&
+      (!kind || c.kinds.includes(kind)) && (!filter || c.status===filter) && matchesQuery(c));
+  }
+  // An incoming receipt can change a card's filters while its detail is open.
+  // Keep the same card selected without discarding filters that still match.
+  function followUpdate(c) {
+    if (mode!=="all" && triage(c)!==mode) mode=triage(c)==="history"?"all":triage(c);
+    let reset=false;
+    if (filter && filter!==c.status) { filter=""; reset=true; }
+    if (kind && !c.kinds.includes(kind)) { kind=""; reset=true; }
+    if (project && project!==c.project) { project=""; reset=true; }
+    if (!matchesQuery(c)) { query=""; reset=true; }
+    if (reset) notice("事项已更新，已清除不再匹配的筛选条件。");
+    return reset;
+  }
+  function filters() {
+    const projects=Array.from(new Set(data.items.map(c=>c.project).filter(Boolean))).sort();
+    if (!projects.includes(project)) project="";
+    $("#td-filters").innerHTML=`<div class="td-find">${icon("M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 15l5 6")}
+      <input id="td-search" type="search" maxlength="120" autocomplete="off" aria-label="搜索事项" placeholder="搜索事项和最新变化" value="${e(query)}">
+      ${data.more?"":button("lookup","查原文","text md-btn--compact")}</div>
+      <div class="td-selects">
+        <select aria-label="筛选项目" data-filter="project">${options({"":"全部项目",...Object.fromEntries(projects.map(p=>[p,p]))},project)}</select>
+        <select aria-label="筛选状态" data-filter="status">${options({"":"状态",...Object.fromEntries([...priority,"verify","reported","elapsed","done","cancelled","ignored"].map(k=>[k,status[k]]))},filter)}</select>
+        <select aria-label="筛选信号" data-filter="kind">${options({"":"类型",...kinds},kind)}</select>
+      </div>`;
+  }
+  function paintList({pick=true,reset=false}={}) {
+    if (!data || !$("#td-list")) return;
+    const all=shown();
+    const items=mode==="all"? all : all.filter(c=>triage(c)===mode);
+    const tabs=[["open","待处理"],["verify","待核实"],["all","全部"]];
+    $("#td-modes").innerHTML=`<div class="md-seg" aria-label="查看范围">${tabs.map(([key,label])=>{
+      const count=key==="all"?all.length:all.filter(c=>triage(c)===key).length;
+      return `<button type="button" class="md-seg-btn ${key===mode?"is-active":""}" data-td="mode"
+        aria-pressed="${key===mode}" data-mode="${key}">${label} <span>${count}</span></button>`;
+    }).join("")}</div>`;
+    const list=$("#td-list");
+    const pos=reset?0:list.scrollTop;
+    if (reset) pageSize=60;
+    if (mode==="open") items.sort((a,b)=>priority.indexOf(a.status)-priority.indexOf(b.status) ||
+      (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
+    if (!items.some(c=>c.id===selected)) selected=items[0]?.id||null;
+    if (!selected) root.classList.remove("td-picked");
+    pageSize=Math.max(pageSize,items.findIndex(c=>c.id===selected)+1);
+    list.innerHTML=items.slice(0,pageSize).map((c,i)=>{
+      const head=(mode==="open" && c.status!==items[i-1]?.status)?
+        `<h2 class="td-group">${e(status[c.status])} <span>${items.filter(v=>v.status===c.status).length}</span></h2>`:"";
+      const desc=due(c) || (c.next_step!==c.title ? c.next_step : c.latest!==c.title ? c.latest : "");
+      return head+`<button type="button" data-td="pick" class="td-row" data-id="${e(c.id)}" aria-current="${c.id===selected}">
+        <span class="td-row-meta"><span>${e(c.project||"未归项目")}${mode!=="open"?" · "+e(status[c.status]):""}</span>
+        <time>${e(date(c.last_ms||c.changed))}</time></span>
+        <strong>${e(title(c))}</strong>${desc?`<span class="td-snippet">${e(nice(desc,86))}</span>`:""}
+      </button>`;
+    }).join("")+(items.length>pageSize?button("next","更多事项","text"):"");
+    if (!items.length) {
+      const empty=data.more && data.processed?"还没有整理完，未处理的材料可能包含新事项。":!data.as_of_ms?"先从已授权记录整理近 30 天的事项。":
+        !data.processed?"范围内没有可读取的记录，请检查来源覆盖。":all.length?"这个分组暂时为空，还可以查看全部事项。":
+        (query||filter||kind||project)?"没有匹配的事项。":"没有提取到明确事项。请检查来源和未核实材料。";
+      list.innerHTML=loading(empty);
+    }
+    list.scrollTop=pos;
+    if (pick) showDetail(selected);
+  }
+  function stamp() {
+    const d=data;
+    if (!d) return;
+    const text=d.more?(d.processed?"整理未完成":"尚未整理"):"更新于 "+date(d.as_of_ms,true);
+    $("#td-fresh").textContent=text+(d.gaps?" · "+d.gaps+" 条原文不可读":"");
+    const btn=$('[data-td="sync"]');
+    btn.disabled=scanning;
+    if (!scanning) btn.innerHTML=icon("M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1")+(d.more?d.processed?"继续整理":"整理近 30 天":"更新清单");
+  }
+  async function reload({keep=false}={}) {
+    const run=++epoch;
+    clearTimeout(poll);
+    let response;
+    try { response=await api("?history=true"); }
+    catch(err) {
+      if (run!==epoch || STATE.tab!=="todos") return;
+      ++focus;
+      data=null; current=null; selected=null;
+      root.classList.remove("td-picked");
+      layout();
+      $("#td-list").innerHTML=loading("还没有核对到最新状态。");
+      $("#td-work").innerHTML=loading(err.message)+button("reload","重试","tonal");
+      throw err;
+    }
+    if (run!==epoch || STATE.tab!=="todos") return;
+    data=response;
+    if (!keep && !response.items.some(c=>triage(c)==="open")) mode=response.items.some(c=>triage(c)==="verify")?"verify":"all";
+    if (keep && selected) {
+      const chosen=response.items.find(c=>c.id===selected);
+      if (chosen) followUpdate(chosen);
+    }
+    stamp(); filters(); paintList();
+  }
+  async function scan(restart=false) {
+    if (scanning) return;
+    const run=++epoch;
+    scanning=true; stamp(); clearTimeout(poll);
+    notice("正在本机逐批核对可用记录…");
+    try {
+      let first=restart;
+      while(run===epoch) {
+        const result=await api("/scan",{restart:first});
+        first=false;
+        if (run!==epoch) return;
+        notice("已核对 "+fmt(result.processed)+" 条可用记录，进度保存在本机。");
+        if (!result.more) break;
+      }
+      if (run!==epoch) return;
+      scanning=false;
+      notice("");
+      await reload();
+    } finally { if (run===epoch) { scanning=false; stamp(); } }
+  }
+  function noSelection() {
+    return `<div class="td-start">${icon("M4 5h16M4 12h9M4 19h6M14 17l3 3 5-7")}
+      <h2>${data.more?(data.processed?"继续整理事项":"找出需要跟进的事"):data.processed?"查看事项和依据":"暂无可读取的记录"}</h2>
+      <p>${data.more?"在本机核对已授权的对话、记录和日程。可以随时暂停，整理不会自动派发任务。":
+        data.processed?"选一条事项，核对来源、接手或指定会话。尚未同步的来源可能还有遗漏。":"检查已连接的数据源和允许 Agent 读取的范围。"}</p>
+      ${data.more?button("sync",data.processed?"继续整理":"整理近 30 天","filled"):button("coverage","检查来源覆盖")}
+      </div>`;
+  }
+  async function showDetail(id,quiet=false) {
+    const n=++focus;
+    clearTimeout(poll);
+    const page=$("#td-work");
+    if (!page) return;
+    if (!quiet) { current=null; page.scrollTop=0; }
+    if (!id) { page.innerHTML=noSelection(); return; }
+    if (!quiet) page.innerHTML=loading("正在核对最新证据…");
+    try {
+      const c=await api(taskPath(id));
+      if (n!==focus || STATE.tab!=="todos" || selected!==id) return;
+      current=c;
+      const old=data.items.find(i=>i.id===id);
+      if (old && (old.version!==c.version || old.unavailable!==c.unavailable || old.status!==c.status)) {
+        for (const key of Object.keys(old)) old[key]=c[key];
+        if (followUpdate(c)) filters();
+        paintList({pick:false});
+      }
+      page.innerHTML=detail(c);
+      if (active.includes(c.status) || c.attempts.some(a=>active.includes(a.status))) {
+        poll=setTimeout(()=>showDetail(id,true),1200);
+      }
+    } catch(err) {
+      if(n===focus) {
+        current=null;
+        page.innerHTML=loading(err.message)+button("reload","刷新清单","tonal");
+      }
+    }
+  }
+
+  function controls(c) {
+    if (c.unavailable) return (c.evidence.length?button("repair","只用剩余证据重新核对"):"")+button("sync","更新清单","outlined")+button("ignore","忽略","text");
+    if (closed.includes(c.status)) return button("reopen","重新打开","filled");
+    if (c.busy) return button("take","我来接手","tonal")+button("cancel","撤销本项","danger");
+    const latest=c.attempts.filter(a=>!a.superseded).at(-1);
+    const original=c.targets.items.find(t=>t.mode==="original"&&!t.reason);
+    let actions="";
+    if (latest?.status==="review") {
+      actions=(latest.artifact?button("done","验收通过","filled"):"")+button("reject","退回修改","outlined");
+    } else if (c.can_dispatch) {
+      if (original) actions+=button("resume","交回原会话","filled",`data-handle="${e(original.handle)}"`);
+      actions+=button("choose",original?"指定其他会话":"选择会话",original?"tonal":"filled");
+    } else if (["verify","reported"].includes(c.status)) {
+      actions=button("confirm-fields","核实事项","filled");
+    } else if (root.dataset.trial==="local" && c.status==="agent") {
+      actions='<span class="td-meta">试用中已关闭派发</span>';
+    }
+    if (c.manual!=="taken") actions+=button("take","我来做",actions?"outlined":"filled");
+    if (latest?.status!=="review") actions+=button("done",c.status==="reported"?"我已核实完成":"标记完成","tonal");
+    actions+=button("edit","纠正","text")+button("manage","更多","text");
+    return actions;
+  }
+  function attempts(c) {
+    if (!c.attempts.length) return "";
+    return `<section class="td-section"><h3>执行记录</h3>${[...c.attempts].reverse().map(a=>{
+      const unknown=a.status==="unknown", id=`data-run="${e(a.dispatch)}"`;
+      return `<div class="td-attempt">
+        <div class="td-between"><strong>${a.superseded?"历史回执 · ":""}${e(status[a.status]||"未知")}</strong><time>${date(a.updated,true)}</time></div>
+        <p class="td-meta">${e(a.host)} · ${a.fresh?"新会话":"已有会话"} · ${a.accepted?"宿主已接收":"未证实接收"} · 第 ${a.version} 版</p>
+        ${a.reason?`<p class="td-warning">${e(reason(a.reason))}</p>`:""}
+        ${a.unavailable?'<p class="td-warning">关联依据或产物已失效。</p>':a.artifact?`<pre class="td-result">${e(a.artifact)}</pre>`:""}
+        ${unknown?`<div class="td-actions">${a.thread?button("reconcile","核对回执","tonal",id):""}${button("settle","已自行核对","text",id)}</div>`:""}
+        <details><summary>关联信息</summary><p>派发编号 ${e(a.dispatch)}<br>会话 ${e(a.thread||"尚未确认")}${a.artifact_id?`<br>产物 ${e(a.artifact_id)}`:""}</p></details>
+      </div>`;
+    }).join("")}</section>`;
+  }
+  function evidence(c) {
+    const displayed=new Set();
+    function reply(q) {
+      const id=q.related[0]?.id;
+      if (!q.response || displayed.has(id)) return "";
+      displayed.add(id);
+      return `<div class="td-reply"><strong>Agent · ${e(verbs[q.response.outcome])}${q.response.partial?" · 节选":""}</strong><p>${e(q.response.quote)}</p></div>`;
+    }
+    return `<section class="td-section"><h3>变化依据 <span>${fmt(c.evidence_count)} 条记录</span></h3>
+      <ol class="td-trail">${c.evidence.map((q,i)=>`<li>
+        <div class="td-between"><strong>${e(roles[q.role])} · ${e(verbs[q.event]||"记录")}</strong><time>${date(q.at,true)}</time></div>
+        <p class="td-quote">${e(q.quote)}</p>
+        ${reply(q)}
+        <div class="td-links"><span>${e(q.provider||source(q.source))}${q.session_id?" · "+e(q.session_id.slice(-8)):""}${q.mode==="proposal"?" · Agent 建议":""}${q.inferred?" · 项目待核":""}</span>
+          ${button("evidence","原文","text md-btn--compact",`data-i="${i}"`)}
+          ${q.session_ref&&q.source==="ai_chat"?button("exchange","前后文","text md-btn--compact",`data-i="${i}"`):""}
+          ${root.dataset.trial?"":`<button class="md-btn md-btn--text md-btn--compact" data-action="jump-source" data-source="${e(q.source)}" data-event-id="${e(q.id)}" data-session-id="${e(q.session_id)}" type="button">${q.session_id?"原会话":"来源"}</button>`}
+          ${q.related.map((r,j)=>button("related",r.contradicts?"反驳证据":q.response&&j===0?"答复全文":"相关原文","text md-btn--compact",`data-i="${i}" data-j="${j}"`)).join("")}
+        </div></li>`).join("")}</ol></section>`;
+  }
+  function originalCheck(c,incomplete) {
+    if (c.status!=="agent" || c.unavailable || incomplete) return "";
+    const original=c.targets.items.find(t=>t.mode==="original");
+    const check=c.original_check || (original ? (original.reason||"indexed") : "");
+    const note=!c.project ? "缺少项目归属。请先核实项目。"
+      : check==="indexed" ? "索引中找到了原会话。尚未核实本机工作区、宿主状态和会话可用性。"
+      : check ? reason(check) : "没有可核实的原会话。";
+    const missing=[!c.deliverable && "交付物",!c.acceptance && "验收要求"].filter(Boolean);
+    return `<p class="td-meta">${e(note)}${missing.length?`清单未单列${missing.join("和")}，可在「纠正」中补充。`:""}</p>`;
+  }
+  function detail(c) {
+    const changed=c.latest && c.latest!==c.next_step && c.latest!==c.title;
+    const incomplete=data?.more && !c.unavailable;
+    return `<div class="td-detail">
+      <div class="td-back">${button("back","‹  返回清单","text")}</div>
+      <div class="td-overline"><span>${e(c.project||"未归项目")}</span>
+        <strong class="${["unknown","blocked","verify"].includes(c.status)?"td-warning":c.status==="done"?"td-ok":""}">${e(status[c.status])}</strong></div>
+      <h2>${e(title(c))}</h2>
+      ${c.conflicts?.length?`<p class="td-warning">另一条变更可能影响这件事。请核对后再继续。</p>
+        <div class="td-actions">${c.conflicts.filter(id=>data.items.some(i=>i.id===id)).map((id,i)=>button("conflict","查看可能的变更"+(i?" "+(i+1):""),"tonal",`data-id="${e(id)}"`)).join("")}</div>`:""}
+      ${incomplete?'<p class="td-warning">材料还未核对完。请先完成整理再交给会话。</p>':""}
+      ${c.unavailable?'<p class="td-warning">有依据已失效。为避免恢复过时判断，已隐藏原来的安排。</p>':`
+        <dl class="td-facts"><dt>负责人</dt><dd>${e(owners[c.owner])}</dd>
+        <dt>${c.trigger?"等待条件":c.proposed_ms?"拟定时间":c.due_ms?"约定时间":"时间"}</dt><dd>${e(due(c)||"未约定")}${c.due && c.due_origin?` <span>据 ${date(c.due_origin)} 原文</span>`:""}</dd>
+        ${c.deliverable&&c.deliverable!==c.title?`<dt>交付物</dt><dd>${e(c.deliverable)}</dd>`:""}
+        ${c.acceptance?`<dt>验收要求</dt><dd>${e(c.acceptance)}</dd>`:""}</dl>
+        ${!closed.includes(c.status) && c.next_step&&c.next_step!==c.title?`<div class="td-next"><h3>下一步</h3><p>${e(c.next_step)}</p></div>`:""}
+        ${changed?`<p class="td-change"><strong>${e(verbs[c.reason]||"最新变化")}</strong> ${e(nice(c.latest,240))}</p>`:""}
+        ${c.status==="reported"?'<p class="td-warning">原文提到交付，尚未核对产物。请先查看依据。</p>':c.needs_review?'<p class="td-warning">责任人、状态或来源还有疑点。核实后才能交给会话。</p>':""}
+        ${c.status==="elapsed"?'<p class="td-meta">这段日程的时间已过，未核实是否参加。</p>':""}
+        ${originalCheck(c,incomplete)}
+        ${c.busy?'<p>接手或撤销会阻止回执继续推进，已经送到宿主的请求仍可能执行。</p>':""}`}
+      ${attempts(c)}
+      <div class="td-actions">${controls(c)}</div>
+      ${c.evidence.length?evidence(c):""}
+      <details class="td-section"><summary>事项历史 · 第 ${c.version} 版</summary>
+        ${[...c.history].reverse().map(h=>`<div class="td-history"><time>${date(h.at,true)}</time><span>${e(historyName(h.op))}</span><span>v${h.version}</span></div>`).join("")}
+      </details></div>`;
+  }
+  function historyName(op) {
+    return status[op] || ({observed:"提取到依据",revised:"依据有修订",proposal:"收到建议",withdrawn:"依据撤回",
+      owner_stopped:"本人结束跟踪",historical_receipt:"收到旧版回执",cancel:"本人取消",take:"本人接手",edit:"纠正",
+      merge:"合并",split:"拆分",split_from:"拆出",reopen:"重新打开",confirm:"本人核实",repair:"重新核对",
+      wait:"改为等待",ignore:"忽略",reject:"退回",flagged:"从查漏中选入",unresolved_change:"有待核实的变更"})[op] || "更新";
+  }
+
+  let modalTask=null;
+  function modal(label,body,footer="") {
+    const box=$("dialog");
+    if (!box) return;
+    ++dialogRun;
+    modalTask=current;
+    box.innerHTML=`<div class="td-between td-dhead"><h2 id="td-dialog-title">${e(label)}</h2>
+      ${button("close","关闭","text")}</div><div class="td-dbody">${body}</div>
+      <div role="alert" id="td-problem" hidden></div>
+      <div class="td-dfoot">${footer||button("close","返回","outlined")}</div>`;
+    if (!box.open) {
+      if (typeof box.showModal==="function") box.showModal();
+      else box.setAttribute("open","");
+    }
+    $(".td-dbody").scrollTop=0;
+    return dialogRun;
+  }
+  function dismiss() {
+    ++dialogRun;
+    const box=$("dialog"), pr=preview;
+    preview=null; modalTask=null; leads=null; lookup=null; briefItems=[];
+    if (pr) api(taskPath(pr.id)+"/discard",{token:pr.token}).catch(()=>{});
+    if (box?.open) {
+      if (box.close) box.close(); else box.removeAttribute("open");
+      box.replaceChildren();
+    }
+  }
+  function alertError(err) {
+    if ($("dialog")?.open && $("#td-problem")) {
+      const issue=$("#td-problem");
+      issue.hidden=false; issue.textContent=err.message;
+      if (preview) $("dialog [data-td=send]")?.setAttribute("disabled","");
+    } else notice(err.message,true);
+  }
+  async function inspect(q,paired=false) {
+    const path=q.pin?"/sources/read":q.lead?"/leads/"+q.lead+"?answer="+!!q.answer:
+      taskPath(current.id)+"/evidence?handle="+encodeURIComponent(q.id)+"&stamp="+encodeURIComponent(q.stamp);
+    const key=modal(paired?"对话前后文":"查看原文",loading("正在核对版本和权限…"),
+      q.pin?button("lookup-back","返回搜索"):q.lead?button("leads","返回查漏","tonal",`data-group="${q.group}" data-offset="${q.offset}"`):"");
+    let offset=0,full="";
+    async function readMore() {
+      const reply=q.pin?await api(path,{pin:q.pin,offset,nearby:paired}):
+        await api(path+"&offset="+offset+"&nearby="+(paired?"true":"false"));
+      if (key!==dialogRun) return;
+      const body=$(".td-dbody");
+      if (paired) {
+        const edges={end:"已到可读范围的尽头",more:"另有记录，可从原会话继续查看",boundary:"已在访问或会话边界停下",
+          budget:"中间记录超过读取范围",unordered:"无法核实先后顺序",missing_body:"原文缺失"};
+        body.innerHTML=`<p class="td-meta">之前 · ${e(edges[reply.before])}</p>`+reply.items.map(row=>`
+          <div class="td-source"><strong>${row.id===(q.pin?.id||q.id)?"当前依据 · ":""}${e(roles[row.role])} · ${date(row.t_start,true)}</strong>
+          <pre>${e(row.text)}</pre>${row.next_offset?'<p class="td-meta">此处为节选，可在原会话查看其余内容。</p>':""}</div>`).join("");
+        body.insertAdjacentHTML("beforeend",`<p class="td-meta">之后 · ${e(edges[reply.after])}</p>`);
+      } else {
+        if (reply.gap) { body.innerHTML=loading("原文文件暂时不可用，请检查本机归档。"); return; }
+        full+=reply.text;
+        const top=body.scrollTop;
+        body.innerHTML=`<div class="td-source"><strong>${e(source(reply.source))} · ${date(reply.t_start,true)}</strong>
+          <p class="td-meta">${e(reply.id)} · 修订 ${reply.revision}</p>
+          <pre>${e(full)}</pre>${reply.next_offset?button("more-raw","继续读取"):""}</div>`;
+        body.scrollTop=top;
+        offset=reply.next_offset;
+        $("[data-td=more-raw]")?.addEventListener("click",async ev=>{
+          ev.currentTarget.disabled=true;
+          try { await readMore(); } catch (err) { if (key===dialogRun) { body.replaceChildren(); full=""; alertError(err); } }
+        });
+      }
+    }
+    await readMore();
+  }
+  const footer = (act,label,attrs="",style="filled")=>button("close","取消","text")+button(act,label,style,attrs);
+  const matchNames={project:"项目标签",workspace:"工作区名称",text:"正文",title:"标题"};
+  let lookup=null;
+  async function findOriginal(term,mine=true,history=[""]) {
+    const key=modal("查原文",loading("正在从最近的记录向前查找…"));
+    term=term.trim();
+    let cursor=history.at(-1), scanned=0, unreadable=0;
+    const items=[];
+    if (term) {
+      do {
+        const response=await api("/sources/search",{query:term,mine,cursor,limit:10-items.length});
+        if (key!==dialogRun) return;
+        items.push(...response.items);
+        scanned+=response.scanned; unreadable+=response.unreadable;
+        cursor=response.cursor;
+        $(".td-dbody").innerHTML=loading("已检查 "+fmt(scanned)+" 条记录，正在继续…");
+      } while (cursor && items.length<10);
+    }
+    lookup={term,mine,history,items,cursor};
+    $(".td-dbody").innerHTML=`<p>从 ${date(data.since_ms,true)} 开始查所有项目，包含未提取为事项的记录。命中表示与关键词有关，项目归属需要另行核对。</p>
+      <label class="td-find">${icon("M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 15l5 6")}
+        <input id="td-source-query" autocomplete="off" type="search" aria-label="原文关键词" maxlength="120"
+          placeholder="项目名、工作区名或一句原话" value="${e(term)}"></label>
+      <div class="td-source-options td-between">
+        <label><input id="td-source-mine" type="checkbox" ${mine?"checked":""}>只看标为我本人的记录</label>
+        ${button("lookup-run","搜索原文","filled md-btn--compact")}
+      </div>
+      <p class="td-meta">英文按完整单词匹配。${term?"本页检查了 "+fmt(scanned)+" 条，命中 "+items.length+" 条。":""}</p>
+      ${unreadable?`<p class="td-warning">有 ${fmt(unreadable)} 条材料不可读或已经变化。</p>`:""}
+      ${term&&!items.length?loading(history.length>1?"后续没有更多匹配。":"当前可读范围内没有找到。可尝试其他关键词或扩大到所有角色。"):""}
+      ${items.map((x,i)=>`<div class="td-source td-lead">
+        <div class="td-between"><strong>${e(x.project||"未归项目")}${x.inferred?" · 推断":""}</strong><time>${date(x.at,true)}</time></div>
+        <p class="td-meta">${e(source(x.source))} · ${e(roles[x.role]||"未知")} · 命中${e(x.matches.map(k=>matchNames[k]).join("、"))}</p>
+        ${x.title?`<p class="td-meta">${e(x.title)}</p>`:""}<p>${x.offset?"…":""}${e(x.excerpt)}</p>
+        <div class="td-actions">${button("lookup-read","原文","text",`data-i="${i}"`)}
+        ${x.nearby?button("lookup-around","前后文","text",`data-i="${i}"`):""}
+        ${x.tasks.map((id,n)=>button("lookup-task","查看事项"+(x.tasks.length>1?" "+(n+1):""),"tonal",`data-id="${e(id)}"`)).join("")}
+        ${x.quote?button("lookup-pick","加入待核实","tonal",`data-i="${i}"`):""}</div>
+      </div>`).join("")}`;
+    $(".td-dfoot").innerHTML=(history.length>1?button("lookup-prev","上一页"):"")+
+      (term?`<span class="td-meta">第 ${history.length} 页</span>`:"")+
+      (cursor?button("lookup-next","继续向前查"):button("close","返回"));
+    if (!term) $("#td-source-query").focus();
+  }
+  function pickSource(i) {
+    const x=lookup.items[i];
+    modal("加入待核实",`<p>${x.reuse?"将沿用已有的单条线索和它的依据。":"只保留能在原文中唯一定位的摘录。"}加入后仍需核对项目和负责人。</p>
+      <label class="td-form">原文摘录<textarea id="td-quote" rows="5" maxlength="1200">${e(x.quote)}</textarea></label>`,
+      button("lookup-back","返回搜索","text")+button("lookup-flag","确认加入","filled",`data-i="${i}"`));
+  }
+  async function showSourceTask(id,modeName) {
+    dismiss(); selected=id; mode=modeName; project=filter=kind=query="";
+    root.classList.add("td-picked");
+    await reload({keep:true});
+    if (selected!==id) notice("原事项已有变化，请更新清单后重新核对。",true);
+  }
+  const leadTypes = {independent:"模型线索",long:"较长记录",question:"单次追问",report:"单独的交付说法"};
+  let leads=null;
+  async function reviewLeads(group="",offset=0,scope=leads?.scope||{query,project,kind}) {
+    const key=modal("查漏",loading("正在核对记录版本和可见范围…"));
+    const filtered=scope.query||scope.project||scope.kind;
+    const result=filtered?await api("/leads/search",{group,offset,...scope})
+      :await api("/leads?group="+encodeURIComponent(group)+"&offset="+offset);
+    if (key!==dialogRun) return;
+    leads={...result,group,scope};
+    const projects=Array.from(new Set([...data.items.map(c=>c.project),scope.project].filter(Boolean))).sort();
+    const steps=(g,n)=>`data-group="${e(g)}" data-offset="${n}"`;
+    const page=(label,n)=>button("leads",label,"tonal",steps(group,n));
+    const filter=(k,v,n)=>button("leads",v+" "+fmt(n),group===k?"filled":"tonal",steps(k,0));
+    const groups=Object.entries(leadTypes).filter(([k])=>result.counts[k]);
+    const summary=groups.reduce((n,[k])=>n+result.counts[k],0);
+    $(".td-dbody").innerHTML=`<p>在未列入清单的线索里查找。搜索会核对原文和答复，每条最多读前 32,000 字。</p>
+      <label class="td-find">${icon("M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M16 15l5 6")}
+        <input id="td-lead-query" autocomplete="off" type="search" aria-label="搜索线索" maxlength="120" placeholder="项目、原文或答复中的关键词" value="${e(scope.query)}"></label>
+      <div class="td-selects td-lead-filters">
+        <select id="td-lead-project" aria-label="线索项目">${options({"":"全部项目",...Object.fromEntries(projects.map(p=>[p,p]))},scope.project)}</select>
+        <select id="td-lead-kind" aria-label="线索类型">${options({"":"全部类型",...kinds},scope.kind)}</select>
+        ${filtered?button("lead-clear","重置","text md-btn--compact"):""}${button("lead-search","查线索","filled md-btn--compact")}
+        ${data.more?"":button("lookup-leads","查原文","tonal md-btn--compact")}
+      </div>
+      ${groups.length?`<div class="td-actions">${filter("","全部",summary)}${groups.map(([k,v])=>filter(k,v,result.counts[k])).join("")}</div>`:""}
+      ${result.counts.independent?'<p class="td-meta">模型独立标记的类别可能有误，需要你核实。这里只统计索引里的线索。</p>':""}
+      ${result.unavailable?`<p class="td-warning">本页有 ${fmt(result.unavailable)} 条已变化或不可用，已隐藏。</p>`:""}
+      ${result.excluded||result.clipped?`<p class="td-warning">搜索范围内有 ${fmt(result.excluded)} 条依据不可用，${fmt(result.clipped)} 条长记录仅读取了部分内容。</p>`:""}
+      ${!result.total?loading(data.more?"请先整理近 30 天，再查看查漏记录。":"这个范围没有待核对的额外线索。"):""}
+      ${result.items.map((x,i)=>`<div class="td-source td-lead">
+        <div class="td-between"><strong>${e(x.project||source(x.source))} · ${e(roles[x.role])}</strong><time>${date(x.at,true)}</time></div>
+        <p class="td-meta">${e(leadTypes[x.reason])}${x.kind?" · "+e(kinds[x.kind]):""}</p>
+        <p>${e(x.text)}${x.partial?"…":""}</p>
+        ${x.answer?`<p class="td-reply">答复节选 · ${e(x.answer)}</p>`:""}
+        <div class="td-actions">${button("lead-raw","原文","text",`data-i="${i}"`)}
+        ${x.answer?button("lead-reply","答复全文","text",`data-i="${i}"`):""}
+        ${button("lead-pick","加入待核实","tonal",`data-i="${i}"`)}</div>
+      </div>`).join("")}`;
+    $(".td-dfoot").innerHTML=(offset?page("上一页",Math.max(0,offset-10)):"")+
+      `<span class="td-meta">${result.total?Math.floor(offset/10)+1:0} / ${Math.ceil(result.total/10)} 页</span>`+
+      (offset+10<result.total?page("下一页",offset+10):button("close","返回","tonal"));
+  }
+  function chooseLead(i) {
+    const x=leads.items[i];
+    modal("加入待核实",`<p>核对后可以改标题、选负责人或合并到已有事项。此操作不会派发。</p>
+      <label class="td-form">原文摘录<textarea id="td-quote" rows="5" maxlength="1200">${e(x.text)}</textarea></label>
+      <p class="td-meta">只选原文中确切出现的文字。已有单次追问或交付记录会沿用原来的依据。</p>`,
+      button("leads","返回查漏","text",`data-group="${leads.group}" data-offset="${leads.offset}"`)+button("lead-add","确认加入","filled",`data-i="${i}"`));
+  }
+  async function flagLead(i) {
+    const quote=$("#td-quote").value.trim();
+    const result=await api("/leads/"+leads.items[i].key+"/flag",{quote});
+    dismiss(); selected=result.id; mode="verify"; project=filter=kind=query="";
+    root.classList.add("td-picked");
+    await reload({keep:true});
+  }
+  function editor(c,verify=false) {
+    const field=(key,label,max,area=false,required=false)=>`<label>${label}
+      ${area?`<textarea name="${key}" rows="2" maxlength="${max}" ${required?"required":""}>${e(c[key])}</textarea>`:
+        `<input name="${key}" maxlength="${max}" value="${e(c[key])}" ${required?"required":""}>`}</label>`;
+    modal(verify?"核实事项":"纠正事项",`<form id="td-fields" class="td-form">
+      ${field("title","事项",180,false,true)}
+      <div class="td-pair">${field("project","所属项目",120)}
+        <label>负责人<select name="owner">${options(owners,c.owner)}</select></label></div>
+      ${field("next_step","下一步",600,true,true)}
+      <div class="td-pair">${field("due","确定时间",100)}${field("trigger","等待条件",180)}</div>
+      <small>确定时间和等待条件选填一项。未约定的时间请留空。</small>
+      ${field("deliverable","交付物",240)}${field("acceptance","验收要求",500,true)}
+    </form>`,footer("save",verify?"确认并保存":"保存",`data-op="${verify?"confirm":"edit"}"`));
+    $("#td-fields").onsubmit=ev=>ev.preventDefault();
+  }
+  function manage(c) {
+    const controls=[["merge","合并到本项","选择同项目的另一条事项，保留两边的证据。"],
+      ["split","拆出一项","选择需要单独跟进的证据。"],["wait","改为等待","写下恢复工作的条件。"],
+      ["ignore","忽略","从待处理清单移出，仍可在全部事项中重开。"],
+      ["cancel","取消事项","终止这项安排，保留已发生的记录。"]];
+    modal("管理事项",controls.map(([act,label,hint])=>`<div class="td-decision">
+      <div><strong>${label}</strong><p>${hint}</p></div>${button(act,label,act==="cancel"?"danger":"outlined",
+        act==="split"&&c.evidence.length<2?"disabled":"")}</div>`).join(""));
+  }
+  function selectParts(c,split) {
+    const choices=split?c.evidence.map(q=>[q.slot,q.quote,roles[q.role]+" · "+date(q.at)]):
+      data.items.filter(x=>x.id!==c.id && x.project===c.project && !x.unavailable && !closed.includes(x.status) && !x.busy)
+        .map(x=>[x.id,x.title,status[x.status]]);
+    modal(split?"选择拆出的依据":"选择要合并的事项",choices.length?choices.map(([key,text,label])=>`
+      <label class="td-choice"><input type="${split?"checkbox":"radio"}" name="part" value="${e(key)}">
+        <span><strong>${e(label)}</strong><br>${e(nice(text,150))}</span></label>`).join(""):
+      loading("同一项目内没有可合并的其他事项。"),choices.length?footer(split?"save-split":"save-merge",split?"拆出一项":"合并"):"");
+  }
+  async function change(op,params={},card=modalTask||current) {
+    const result=await api(taskPath(card.id)+"/action",{version:card.version,op,...params});
+    dismiss();
+    if (result.other) selected=result.other;
+    if (closed.includes(op)||["cancel","ignore"].includes(op)) selected=null;
+    notice(historyName(op)+"已记录");
+    await reload({keep:true});
+  }
+
+  function targetRow(t) {
+    const label={original:"原会话",linked:"关联会话",other:"同项目会话",new:"新建独立会话"}[t.mode];
+    return `<div class="td-decision"><div><strong>${e(label)} · ${e(t.host)}</strong>
+      ${t.reason?`<p class="td-warning">${e(reason(t.reason))}</p>`:
+        `<p>${e(t.workspace)}<br>${e(t.session_id||"将在确认后新建，不继承会话历史。")}</p>`}</div>
+      ${button("resume","预览","outlined",t.reason?"disabled":`data-handle="${e(t.handle)}"`)}</div>`;
+  }
+  function choose(c) {
+    const t=c.targets;
+    modal("指定会话",`<p>${e(c.project)} · 请选择具体会话。预览时会核对本机线程。</p>
+      <div id="td-targets">${t.items.map(targetRow).join("")}</div>
+      ${!t.items.length?loading(reason(t.reason)):""}
+      ${t.more?button("more-targets","更多同项目会话","text",`data-offset="${t.next_offset}"`):""}`);
+  }
+  async function moreTargets(btn) {
+    const key=dialogRun;
+    const next=await api(taskPath(modalTask.id)+"/targets?offset="+Number(btn.dataset.offset));
+    if (key!==dialogRun) return;
+    $("#td-targets").insertAdjacentHTML("beforeend",next.items.filter(t=>t.mode==="other").map(targetRow).join(""));
+    if (next.more) btn.dataset.offset=String(next.next_offset);
+    else btn.remove();
+  }
+  async function resume(c,handle) {
+    const key=modal("核对目标",loading("正在核对本机线程、最新依据和工作区…"));
+    let result;
+    try { result=await api(taskPath(c.id)+"/preview",{version:c.version,handle}); }
+    catch(err) {
+      if (key===dialogRun) modal("未发送",`<p class="td-warning">${e(err.message)}</p><p>可以返回清单更新资料、自己接手，或重新选择可用的目标。</p>`);
+      return;
+    }
+    if (key!==dialogRun || c.id!==selected) {
+      await api(taskPath(c.id)+"/discard",{token:result.token});
+      return;
+    }
+    const packet=JSON.parse(result.material.slice(result.material.indexOf("\n{")+1));
+    preview=result;
+    const t=result.target;
+    modal(t.new?"确认新建会话":"确认交给会话",`<dl class="td-facts">
+        <dt>宿主</dt><dd>${e(t.host)} · ${e(t.project)}</dd>
+        <dt>工作区</dt><dd>${e(t.workspace)}</dd>
+        <dt>目标会话</dt><dd>${e(t.new?"确认后新建":t.session_id)}</dd>
+      </dl>
+      <div class="td-next"><h3>本轮要求</h3><p>${e(packet.next_step)}</p>
+        ${packet.deliverable?`<p>交付物 · ${e(packet.deliverable)}</p>`:""}
+        ${packet.acceptance?`<p>验收要求 · ${e(packet.acceptance)}</p>`:'<p class="td-meta">未单列验收要求，收到结果后需要你核对。</p>'}</div>
+      <section class="td-section"><h3>随任务发送的依据</h3>
+      ${packet.evidence.map(q=>`<div class="td-source"><strong>${q.source_session==="target"?"原会话":"其他来源"} · ${e(roles[q.role])} · ${date(q.at,true)}</strong>
+        <p>${e(q.quote)}</p>${q.reported_response?`<p class="td-reply">答复${q.response_partial?"节选":""} · ${e(q.reported_response)}</p>`:""}
+        ${(q.related||[]).map(r=>`<p class="td-reply"><strong>${r.contradicts?"反驳证据":"支持证据"}${r.partial?"节选":""} · ${date(r.at,true)}</strong><br>${e(r.quote)}</p>`).join("")}</div>`).join("")}</section>
+      <p class="td-warning">${root.dataset.trial==="demo"?"这是本机模拟，不会调用模型或发送到真实会话。":`只请求一次文本结果。宿主可能把这些材料${t.new?"":"和原会话历史"}发给云端模型。`}</p>
+      <details class="td-source"><summary>查看完整发送内容 · 第 ${result.version} 版</summary>
+        <pre>${e(result.material)}</pre></details>`,
+      `<span class="td-meta">3 分钟内有效</span>`+footer("send",t.new?"确认新建并发送":"确认发送"));
+  }
+  async function send(ev) {
+    const p=preview;
+    if (!p || !ev.isTrusted || window.top!==window) throw new Error("请从本机工作台亲自确认。");
+    preview=null;
+    const key=modal("正在确认",loading("正在核对材料是否变化，请勿重复提交…"));
+    try {
+      await api(taskPath(p.id)+"/confirm",{token:p.token,dispatch:p.dispatch,approved:true});
+    } catch(err) {
+      if (key===dialogRun) modal("请核对派发状态",`<p class="td-warning">${e(err.message)}</p>
+        <p>请先查看执行记录。系统不会重发或切换会话。</p>`,button("reload","刷新清单","tonal"));
+      return;
+    }
+    if (key===dialogRun) dismiss();
+    if (STATE.tab==="todos") await reload({keep:true});
+  }
+  async function reconcile(c,dispatch,checked_by_owner) {
+    await api(taskPath(c.id)+"/reconcile",{version:c.version,dispatch,checked_by_owner});
+    dismiss(); await reload({keep:true});
+  }
+  const briefLabels={
+    meeting:"日程",tentative:"待答复",all_day:"全天",tentative_day:"全天 · 待答复",due:"到期",
+    blocked:"受阻",review:"待评审",decision:"已确认",check_with_owner:"待核实"
+  };
+  let briefItems=[];
+  const briefTime=item=>{
+    if (/^\d{4}-\d{2}-\d{2}$/.test(item.at)) return item.at.slice(5).replace("-","/");
+    const start=date(Date.parse(item.at),true);
+    if (!item.until) return start;
+    const end=new Date(item.until), sameDay=end.toDateString()===new Date(item.at).toDateString();
+    return start+" – "+(sameDay?end.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false}):date(+end,true));
+  };
+  async function showBrief() {
+    briefItems=[];
+    const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
+    const summary=await api("/brief");
+    if (key!==dialogRun) return;
+    if (summary.paused) {
+      modal("简报",loading("已暂停向 Agent 提供上下文。"));
+      return;
+    }
+    briefItems=summary.items;
+    const groups=[
+      ["接下来 24 小时",["meeting","tentative","all_day","tentative_day","due"]],
+      ["项目进展",["blocked","review"]],
+      ["需要你确认",["check_with_owner"]],
+      ["已确认的决定",["decision"]]
+    ];
+    const section=([label,types])=>{
+      const rows=briefItems.map((item,i)=>{
+        if (!types.includes(item.type)) return "";
+        const meta=[briefTime(item),item.project].filter(Boolean).join(" · ");
+        return `<div class="td-brief-item">
+          <div><span class="td-brief-kind" data-kind="${e(item.type)}">${e(briefLabels[item.type])}</span>
+            <time>${e(meta)}</time>${item.overlaps?.length?'<span class="td-overlap">时间重叠</span>':""}
+            <strong>${e(item.title)}</strong></div>
+          ${button("brief-read","看依据","text",`data-i="${i}"`)}</div>`;
+      }).join("");
+      return rows?`<section class="td-brief-group"><h3>${label}</h3>${rows}</section>`:"";
+    };
+    const body=groups.map(section).join("") || loading("当前可读记录中没有符合条件的事项。可在来源覆盖里查看同步情况。");
+    const stamp=date(summary.as_of_ms,true);
+    modal("简报",`<p class="td-meta">更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
+      ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
+      button("coverage","来源覆盖","text")+button("brief","刷新简报","tonal"));
+  }
+  async function briefRead(i,offset) {
+    const item=briefItems[i];
+    if (!item) return;
+    const key=modal("核对依据",loading("正在核对记录版本…"),button("brief","返回简报"));
+    const raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset});
+    if (key!==dialogRun) return;
+    const paging=raw.next_offset!=null?
+      button("brief-read","下一段","outlined",`data-i="${i}" data-offset="${Number(raw.next_offset)}"`):"";
+    const prev=offset?button("brief-read","上一段","text",`data-i="${i}" data-offset="${Math.max(0,offset-4000)}"`):"";
+    modal("核对依据",`<p class="td-meta">${e(source(raw.source))} · ${e(briefLabels[item.type])} · ${e(briefTime(item))}</p>
+      <h3>${e(item.title)}</h3><p class="td-brief-quote">${e(raw.text||"只有标题，没有正文。")}</p>`,
+      prev+paging+button("brief","返回简报"));
+  }
+  async function coverage() {
+    const key=modal("来源覆盖",loading("正在核对连接、记录和整理进度…"));
+    const [cov,batches]=await Promise.all([api("/coverage"),api("/batches?limit=6")]);
+    if (key!==dialogRun) return;
+    const stat=(name,value)=>`<div><strong>${fmt(value)}</strong><span>${name}</span></div>`;
+    const withheld=cov.channels.reduce((n,ch)=>n+ch.withheld,0);
+    const held=Object.values(data.excluded).reduce((a,b)=>a+b,0);
+    modal("来源覆盖",`<p>${date(cov.since_ms)} 至 ${date(cov.as_of_ms)} · 记录数不代表事项数。没有观测记录的日期可能未同步，也可能没有活动。</p>
+      ${cov.channels.some(ch=>ch.source==="calendar.local" && ch.available)?"":'<p class="td-warning">近 30 天没有可读的日历记录。请检查日历权限和同步状态，其他来源的约定可能不完整。</p>'}
+      <div class="td-stats">${stat("可读记录",cov.channels.reduce((n,ch)=>n+ch.available,0))}
+        ${stat("权限受限",withheld)}${stat("索引内正文不可读",data.gaps)}</div>
+      <div class="td-section"><h3>原始归档与索引</h3>
+        <p>上面的数字只来自索引。还可以核对近 30 天的归档、索引和实际读取结果，查找未入库或已变更的记录。</p>
+        <p class="td-meta">只在本机读取，可能需要几十秒。不会改写或恢复数据。</p>
+        ${button("audit","核对原始记录","outlined")}</div>
+      <div class="td-section"><h3>整理进度</h3><p>从 ${date(data.since_ms,true)} 起，已处理 ${fmt(data.processed)} 条次，
+      ${data.more?"尚未读完":"已读到上次更新位置"}。有 ${fmt(data.triage.needs_long_review)} 条长记录需要进一步阅读，
+      ${fmt(held)} 组孤立信号未列为事项。</p>
+      <p class="td-meta">首轮为本机规则提取。可以在已授权的 Agent 中用 raw_context 查看遗漏和后续变化，用 propose_todos 逐条提交有原文依据的建议，待你核实。</p>
+      <details><summary>最近整理批次 · 共 ${batches.total} 批</summary>
+        ${batches.items.map(b=>`<p>${date(b.at,true)} · ${fmt(b.count)} 条 · 撤回 ${fmt(b.withdrawn)}
+          <br>${e(Object.entries(b.channels).map(([k,v])=>source(k)+" "+fmt(v)).join(" · "))}</p>`).join("")}</details></div>
+      <section class="td-section"><h3>近 30 天的记录</h3>
+      ${cov.channels.map(ch=>`<details class="td-coverage"><summary>${e(source(ch.source))} · ${e(ch.connector)}
+        <span>${fmt(ch.available)} 可读 · ${fmt(ch.withheld)} 受限</span></summary>
+        <p>最早可读 ${date(ch.first_ms,true)} · 最近可读 ${date(ch.latest_ms,true)} · 最近观测 ${date(ch.latest_observed_ms,true)}</p>
+        <p>未观测到记录的日期（UTC） ${ch.unobserved_days_utc.map(day=>new Date(day*86400000).toISOString().slice(5,10)).join("、")||"无"}</p>
+        </details>`).join("")||"<p>范围内没有观测到记录，覆盖情况未知。</p>"}</section>
+      <section class="td-section"><h3>采集器</h3>${cov.collectors.map(c=>`<div class="td-coverage">
+        <strong>${e(c.collector)} · ${e(c.status)}</strong><p>状态更新 ${date(c.updated_at,true)} · 检查点 ${date(c.checkpoint_ms,true)}</p></div>`).join("")||
+        "<p>没有可用的采集器状态。</p>"}</section>`,button("restart","从头核对，保留纠正","outlined")+button("close","返回","tonal"));
+  }
+
+  function save(c,op) {
+    const form=$("#td-fields");
+    if (!form.reportValidity()) return;
+    const edits={};
+    for (const [key,val] of new FormData(form)) {
+      if ((c[key]||"")!==val.trim()) edits[key]=val.trim();
+    }
+    if (op==="edit"&&!Object.keys(edits).length) { dismiss(); return; }
+    return change(op,{edits},c);
+  }
+  async function auditSources() {
+    const back=button("coverage","返回来源覆盖");
+    const key=modal("核对原始记录",loading("正在对照近 30 天归档、索引和原文…"));
+    const a=await api("/sources/audit",{});
+    if (key!==dialogRun) return;
+    $(".td-dfoot").innerHTML=back;
+    if (a.status==="unavailable" || a.status==="retry") {
+      $(".td-dbody").innerHTML=loading(a.status==="retry"?
+        "核对时归档或可见范围发生变化，结果已作废。请稍后重试。":
+        "无法完成核对。请检查本机归档、权限和索引状态。");
+      return;
+    }
+    const captions={archive_without_index_row:"归档有记录，索引缺失",readable_without_archive:"可读记录没有对应归档",
+      unlogged_deletions:"本机标记删除，归档缺少删除记录",
+      readable_tombstones:"撤回后仍可读",readable_after_restriction:"收紧权限后仍可读",
+      body_disagreement:"正文不同",time_disagreement:"记录时间不同",missing_from_stream:"索引可读但读取结果缺少",
+      unexpected_in_stream:"读取结果多出",duplicate_refs:"重复引用",unavailable_bodies:"无法读取正文"};
+    const gaps=Object.entries(a.issues).filter(([,v])=>v);
+    const split=Object.entries(a.archive_gaps_by_source||{}).map(([k,v])=>e(k==="other"?"其他":source(k))+" "+fmt(v)).join(" · ");
+    const status=a.status==="consistent"?"本次对账一致":"发现需要核对的记录";
+    $(".td-dbody").innerHTML=`<p class="td-meta">${date(a.since_ms,true)} 至 ${date(a.until_ms,true)} · 按当前权限</p>
+      <h3>${status}</h3>
+      ${gaps.map(([k,v])=>`<p class="td-warning">${e(captions[k]||"其他差异")} · ${fmt(v)}
+        ${k==="archive_without_index_row"&&split?`<br>${split}`:""}</p>`).join("")}
+      ${a.issues.unlogged_deletions?'<p class="td-warning">请保留原数据库。单独从这份归档重建可能让已删除的内容重新可读。本次核对未修复数据。</p>':""}
+      <p>索引中有 ${fmt(a.eligible_index_rows)} 条可读记录，实际读取 ${fmt(a.stream_refs)} 个不同的引用。未入索引的记录不会进入事项清单。</p>
+      <p>项目归属尚未确认 ${fmt(a.unconfirmed_project)} 条。缺少会话标识的对话记录 ${fmt(a.chat_without_session)} 条。</p>
+      <div class="td-section"><h3>如何理解这些数字</h3>
+      <p>归档有 ${fmt(a.archived_ids)} 个记录编号，包含权限受限的来源。旧编号中，同一来源正文相同的有 ${fmt(a.other_id_same_body)} 个，正文不同的有 ${fmt(a.other_id_different_body)} 个。</p>
+      <p>缺失数量不代表遗漏的事项数。对账仅覆盖本机已有资料，无法发现从未采集的对话。原始记录和事项均未改动。</p></div>`;
+  }
+  const decisions={
+    cancel:["取消这件事","保留历史和依据。已发出的请求可能继续执行，迟到的回执不会重新开启事项。","确认取消"],
+    ignore:["忽略这件事","更新记录时不再提示，可以从全部事项重新打开。","确认忽略"],
+    reject:["退回这份结果","保留本次产物，你可以修改要求后再决定是否派发。","退回修改"],
+    repair:["重新核实","将移除原来的纠正，只保留还能核实的依据。请重新核实安排。","继续核对"]
+  };
+  async function act(btn,ev) {
+    const d=btn.dataset, c=modalTask||current;
+    const op=d.td;
+    switch(op) {
+      case "mode":
+        mode=d.mode; filter=""; filters(); paintList({reset:true}); break;
+      case "pick":
+        selected=d.id;
+        root.classList.add("td-picked");
+        paintList(); break;
+      case "conflict":
+        mode="all"; project=kind=filter=query=""; selected=d.id;
+        filters(); paintList(); break;
+      case "back": root.classList.remove("td-picked"); break;
+      case "next": pageSize+=60; paintList({pick:false}); break;
+      case "close": dismiss(); break;
+      case "reload": dismiss(); await reload({keep:true}); break;
+      case "sync": await scan(); break;
+      case "restart": dismiss(); await scan(true); break;
+      case "brief": await showBrief(); break;
+      case "brief-read": await briefRead(Number(d.i),Number(d.offset||0)); break;
+      case "coverage": briefItems=[]; await coverage(); break;
+      case "audit": await auditSources(); break;
+      case "lookup": await findOriginal(query); break;
+      case "lookup-leads": await findOriginal($("#td-lead-query").value); break;
+      case "lookup-run": await findOriginal($("#td-source-query").value,$("#td-source-mine").checked); break;
+      case "lookup-back": await findOriginal(lookup.term,lookup.mine,lookup.history); break;
+      case "lookup-next": await findOriginal(lookup.term,lookup.mine,[...lookup.history,lookup.cursor]); break;
+      case "lookup-prev": await findOriginal(lookup.term,lookup.mine,lookup.history.slice(0,-1)); break;
+      case "lookup-read": case "lookup-around":
+        await inspect(lookup.items[Number(d.i)],op==="lookup-around"); break;
+      case "lookup-task": await showSourceTask(d.id,"all"); break;
+      case "lookup-pick": pickSource(Number(d.i)); break;
+      case "lookup-flag": {
+        const pin=lookup.items[Number(d.i)].pin, quote=$("#td-quote").value.trim();
+        const result=await api("/sources/flag",{pin,quote});
+        await showSourceTask(result.id,"verify"); break;
+      }
+      case "leads": await reviewLeads(d.group||"",Number(d.offset||0)); break;
+      case "lead-clear": await reviewLeads("",0,{query:"",kind:"",project:""}); break;
+      case "lead-search": await reviewLeads("",0,{query:$("#td-lead-query").value.trim(),
+        project:$("#td-lead-project").value,kind:$("#td-lead-kind").value}); break;
+      case "lead-raw": case "lead-reply":
+        await inspect({lead:leads.items[Number(d.i)].key,answer:op==="lead-reply",offset:leads.offset,group:leads.group}); break;
+      case "lead-pick": chooseLead(Number(d.i)); break;
+      case "lead-add": await flagLead(Number(d.i)); break;
+      case "evidence": case "exchange": await inspect(c.evidence[Number(d.i)],op==="exchange"); break;
+      case "related": await inspect(c.evidence[Number(d.i)].related[Number(d.j)]); break;
+      case "edit": case "confirm-fields": editor(c,op==="confirm-fields"); break;
+      case "save": await save(c,d.op); break;
+      case "manage": manage(c); break;
+      case "merge": case "split": selectParts(c,op==="split"); break;
+      case "save-merge": {
+        const other=data.items.find(x=>x.id===$("[name=part]:checked")?.value);
+        if (!other) throw new Error("请先选择另一项。");
+        await change("merge",{other:other.id,other_version:other.version}); break;
+      }
+      case "save-split": {
+        const slots=Array.from(root.querySelectorAll("[name=part]:checked"),x=>x.value);
+        if (!slots.length || slots.length>=c.evidence.length) throw new Error("请至少选择一条，并保留一条在原事项里。");
+        await change("split",{slots}); break;
+      }
+      case "wait":
+        modal("改为等待",`<label class="td-form">发生什么之后再继续？
+          <input name="trigger" maxlength="180" required value="${e(c.trigger)}"></label>`,footer("save-wait","改为等待")); break;
+      case "save-wait": {
+        const trigger=$("dialog [name=trigger]").value.trim();
+        if (!trigger) throw new Error("请填写等待条件。");
+        await change("wait",{edits:{trigger}}); break;
+      }
+      case "take": case "done": case "reopen": await change(op); break;
+      case "reject": case "cancel": case "ignore": case "repair": {
+        const [label,hint,ok]=decisions[op];
+        modal(label,`<p>${hint}</p>`,footer("decide",ok,`data-op="${op}"`,op==="cancel"?"danger":"filled")); break;
+      }
+      case "decide": await change(d.op); break;
+      case "choose": choose(c); break;
+      case "more-targets": await moreTargets(btn); break;
+      case "resume": await resume(c,d.handle); break;
+      case "send": await send(ev); break;
+      case "reconcile": await reconcile(c,d.run,false); break;
+      case "settle":
+        modal("停止跟踪这次派发","<p>请在宿主中核实原会话已停止。结束跟踪后需要重新核实事项，此操作不会取消仍在运行的请求。</p>",
+          footer("checked","我已核实，会话已停止",`data-run="${e(d.run)}"`)); break;
+      case "checked": await reconcile(c,d.run,true); break;
+    }
+  }
+  root.addEventListener("click",async ev=>{
+    const btn=ev.target.closest("[data-td]");
+    if (!btn || btn.disabled || btn.dataset.td==="more-raw") return;
+    if (btn.dataset.td==="close") { dismiss(); return; }
+    if (busy || scanning) return;
+    busy=true;
+    try { await act(btn,ev); }
+    catch(err) { if (STATE.tab==="todos") alertError(err); }
+    finally { busy=false; }
+  });
+  root.addEventListener("keydown",ev=>{
+    if (ev.target.id==="td-source-query" && ev.key==="Enter" && !ev.isComposing) {
+      ev.preventDefault(); $("[data-td=lookup-run]")?.click();
+    }
+    if (ev.target.id==="td-lead-query" && ev.key==="Enter" && !ev.isComposing) {
+      ev.preventDefault(); $("[data-td=lead-search]")?.click();
+    }
+  });
+  root.addEventListener("input",ev=>{
+    if (ev.target.id!=="td-search") return;
+    query=ev.target.value.trim(); paintList({reset:true});
+  });
+  root.addEventListener("change",ev=>{
+    const key=ev.target.dataset.filter, value=ev.target.value;
+    if (key==="project") project=value;
+    else if (key==="kind") kind=value;
+    else if (key==="status") { filter=value; if (value) mode="all"; }
+    else return;
+    paintList({reset:true});
+  });
+  window.openWorkInventory=()=>{
+    if (!$(".td-bar")) layout();
+    if (!scanning && !busy && !$("dialog")?.open) reload({keep:!!data}).catch(alertError);
+  };
+  window.closeWorkInventory=()=>{
+    ++epoch; ++focus;
+    clearTimeout(poll); dismiss();
+    scanning=false;
+    data=null; current=null; selected=null; leads=null;
+    query=project=kind=filter=""; mode="open";
+    root.classList.remove("td-picked");
+    root.replaceChildren();
+  };
+})();

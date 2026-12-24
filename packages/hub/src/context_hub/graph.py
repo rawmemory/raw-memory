@@ -408,8 +408,28 @@ _OPEN_INFERENCE_RE = re.compile(
 )
 
 
+_STRUCTURED_ANCHOR_PREFIXES = (
+    "person:",
+    "project:",
+    "work_item:",
+    "issue:",
+    "pr:",
+    "repo:",
+    "commit:",
+    "release:",
+    "meeting:",
+    "calendar_event:",
+    "thread:",
+    "doc:",
+    "session:",
+    "run:",
+)
+
+
 def _norm_token(tok: str) -> str:
     s = tok.strip().strip("'\"").casefold()
+    if s.startswith(_STRUCTURED_ANCHOR_PREFIXES):
+        return s[:128]
     if s.endswith("'s"):
         s = s[:-2]
     # Light singularization for entity/concept matching

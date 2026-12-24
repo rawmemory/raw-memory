@@ -55,7 +55,7 @@ from . import wiki_projection
 from .agent_catalog import catalog_entries
 from .atomic_io import atomic_write_json, atomic_write_text
 from .audio_highlights import highlighted_excerpt
-from .conversation_signals import OCRWindow, project_reply
+from .conversation_signals import OCRWindow, event_context, project_reply
 from .curation_safety import (
     acknowledge_annotations,
     annotation_revisions,
@@ -470,6 +470,18 @@ def _format_date_local(ts_ms: int | None) -> str:
     return datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=local_tz).strftime("%Y-%m-%d")
 
 
+def _sample_actor(row: Any) -> str:
+    actor = str(row["actor"] or "")
+    if row["source"] == "ai_chat" and actor in {"self", "user", "owner", "me"}:
+        # Legacy events can say "self" even when the actual origin is a tool.
+        ctx = event_context(row["event_json"] if "event_json" in set(row.keys()) else row)
+        if ctx.get("parent_session_id") or ctx.get("is_subagent") or ctx.get("origin") == "subagent":
+            return "subagent"
+        if ctx.get("origin") == "automation":
+            return "automation"
+    return actor
+
+
 def is_automation_or_heartbeat_episode(
     *,
     ep_title: str,
@@ -489,9 +501,9 @@ def is_automation_or_heartbeat_episode(
     pseudo_self_turns = 0
     for rr in raw_rows:
         src = str(rr["source"] or "")
-        actor = str(rr["actor"] or "")
+        actor = _sample_actor(rr)
         body = str(rr["body_text"] or "")
-        if src == "ai_chat" and actor == "self":
+        if src == "ai_chat" and actor in {"self", "user", "owner", "me"}:
             reply = project_reply(body)
             is_pseudo, _ = is_pseudo_self_turn(body if reply is None else reply.authored)
             if is_pseudo:
@@ -529,7 +541,7 @@ def pack_episode_samples(
     for rr in raw_rows:
         body_raw = str(rr["body_text"] or "")
         src = str(rr["source"] or "")
-        actor = str(rr["actor"] or "")
+        actor = _sample_actor(rr)
         questions: list[str] = []
         reply = None
         if src == "ai_chat" and actor in {"self", "user", "owner", "me"}:

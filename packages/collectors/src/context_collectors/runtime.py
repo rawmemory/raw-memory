@@ -153,6 +153,31 @@ class SyncReport:
     updated: int = 0
     deleted_skipped: int = 0
 
+    @staticmethod
+    def complete(receipt: Any, expected: int, *, allow_spool: bool = True) -> bool:
+        """Advance cursors only on complete delivery or confirmed durable local custody."""
+        if type(expected) is not int or expected < 0:
+            return False
+        if not isinstance(receipt, dict) or receipt.get("ok", True) is not True:
+            return False
+        if receipt.get("status", "ok") not in ("ok", "success"):
+            return False
+        if any(receipt.get(k) for k in ("error", "errors", "failed", "rejected", "dropped")):
+            return False
+        if not allow_spool and receipt.get("spooled"):
+            return False
+        for key in ("submitted", "accepted"):
+            if key in receipt and (type(receipt[key]) is not int or receipt[key] != expected):
+                return False
+        counts = [receipt.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped", "spooled")]
+        return all(type(n) is int and n >= 0 for n in counts) and sum(counts) == expected
+
+    def record_batch(self, receipt: dict[str, int], expected: int) -> None:
+        if not self.complete(receipt, expected):
+            raise OSError("Incomplete collector batch receipt")
+        self.events_emitted += expected
+        self.add_receipt(receipt)
+
     def add_receipt(self, receipt: dict[str, int]) -> None:
         self.created += receipt.get("created", 0)
         self.updated += receipt.get("updated", 0)
@@ -377,6 +402,8 @@ class DirectHubSink:
         if not events:
             return {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "spooled": 0}
         res = self.store.ingest_batch(events)
+        if not SyncReport.complete(res, len(events), allow_spool=False):
+            raise OSError("Incomplete local Hub receipt")
         return {
             "created": int(res.get("created", 0)),
             "updated": int(res.get("updated", 0)),
@@ -497,10 +524,9 @@ class HttpHubSink:
         res = self._request_json("POST", "/api/v2/events/batch", {"events": events})
         if not isinstance(res, dict) or res.get("ok") is False:
             raise OSError("Invalid Hub receipt")
-        counts = {k: res.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped")}
-        if any(type(n) is not int or n < 0 for n in counts.values()) or sum(counts.values()) != len(events):
+        if not SyncReport.complete(res, len(events), allow_spool=False):
             raise OSError("Incomplete Hub batch receipt")
-        return counts
+        return {k: res.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped")}
 
     def drain_spool(self, collector: str) -> int:
         return self.replay_spool(collector)[0]

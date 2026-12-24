@@ -21,7 +21,10 @@ import hashlib
 import html
 import json
 import os
+import platform
 import re
+import subprocess
+import time
 import urllib.request
 from collections.abc import Callable
 from contextlib import suppress
@@ -43,6 +46,7 @@ from .runtime import (
     is_loopback_url,
     open_loopback_aware,
 )
+from .window import sanitize_ax_document
 
 _CONCEALED_UTIS = {
     "org.nspasteboard.concealedtype",
@@ -628,6 +632,80 @@ def _item_collection_membership(
     return pinned, sorted(boards)
 
 
+_DEFAULT_STALE_AFTER_SECONDS = 300.0
+
+
+def _format_age_label(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m"
+    return f"{secs}s"
+
+
+def _humanize_bundle_name(bundle_id: str | None) -> str:
+    raw = str(bundle_id or "").strip()
+    if not raw:
+        return ""
+    if "." not in raw:
+        return raw[:120]
+    parts = [p for p in raw.split(".") if p]
+    if not parts:
+        return raw[:120]
+    tail = parts[-1]
+    if tail.lower() in {"app", "desktop", "macos", "mac", "client"} and len(parts) >= 2:
+        tail = parts[-2]
+    return tail[:120]
+
+
+def probe_clipcontext_producer() -> dict[str, Any]:
+    """Read-only macOS process & bundle probe for Clip for Agent.
+
+    Never touches pasteboard contents or archive payloads. Fails unknown (`checked=False,
+    running=None`) if `pgrep` itself cannot execute so transient OS errors never cause false alerts.
+    """
+    if platform.system() != "Darwin":
+        return {"checked": False, "running": None, "installed": False, "app_path": None}
+    home = Path.home()
+    candidates = (
+        Path("/Applications/Clip for Agent.app"),
+        home / "Applications" / "Clip for Agent.app",
+        Path("/Applications/ClipContext.app"),
+        home / "Applications" / "ClipContext.app",
+    )
+    app_path: str | None = None
+    for cand in candidates:
+        if cand.is_dir():
+            app_path = str(cand)
+            break
+    any_checked = False
+    running = False
+    for cmd in (
+        ["pgrep", "-x", "ClipContext"],
+        ["pgrep", "-f", "Clip for Agent.app/Contents/MacOS/"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5, check=False)
+            any_checked = True
+            if proc.returncode == 0 and proc.stdout.strip():
+                running = True
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return {
+        "checked": any_checked,
+        "running": running if any_checked else None,
+        "installed": app_path is not None,
+        "app_path": app_path,
+    }
+
+
 def _item_to_event(
     item: dict[str, Any],
     *,
@@ -667,6 +745,28 @@ def _item_to_event(
     if source_url:
         content["source_url"] = source_url
 
+    app_bundle = str(item.get("application") or "").strip() or None
+    explicit_src_app = str(item.get("sourceAppName") or item.get("source_app") or "").strip()
+    source_app = explicit_src_app or _humanize_bundle_name(app_bundle)
+
+    explicit_win_title = str(item.get("windowTitle") or item.get("window_title") or "").strip()
+    source_window_title = explicit_win_title[:240]
+
+    explicit_raw_doc = item.get("sourceDocument") or item.get("source_document")
+    explicit_doc_meta = sanitize_ax_document(str(explicit_raw_doc)) if isinstance(explicit_raw_doc, str) and explicit_raw_doc.strip() else None
+    source_document = (
+        (explicit_doc_meta or {}).get("document_name")
+        or ""
+    )[:160]
+    source_document_path = (
+        (explicit_doc_meta or {}).get("document_path")
+        or ""
+    )[:320]
+    source_project = (
+        (explicit_doc_meta or {}).get("document_project")
+        or ""
+    )[:80] or None
+
     is_pinned, shelf_boards = _item_collection_membership(item, pinned_ids, boards_by_item)
     is_saved = bool(is_pinned or shelf_boards)
     context: dict[str, Any] = {
@@ -675,6 +775,14 @@ def _item_to_event(
         "pinned": is_pinned,
         "is_saved": is_saved,
     }
+    if source_app:
+        context["source_app"] = source_app[:120]
+    if source_window_title:
+        context["source_window_title"] = source_window_title
+    if source_document:
+        context["source_document"] = source_document
+    if source_document_path:
+        context["source_document_path"] = source_document_path
     if shelf_boards:
         context["shelf_boards"] = shelf_boards
     if source_url:
@@ -695,6 +803,7 @@ def _item_to_event(
         t_end=t_last,
         device_id=device_id,
         actor="self",
+        project=source_project,
         content=content,
         context=context,
         provenance={
@@ -720,6 +829,9 @@ class ClipContextCollector:
         workbench_url: str | None = None,
         is_blind_copy_fn: Callable[[str], bool] | None = None,
         intercept_api_keys: bool = True,
+        producer_probe: Callable[[], dict[str, Any]] | None = None,
+        check_producer_health: bool | None = None,
+        stale_after_seconds: float = _DEFAULT_STALE_AFTER_SECONDS,
     ):
         default_snap, default_manifest = default_clipcontext_paths()
         self.snapshot_path = snapshot_path if snapshot_path is not None else default_snap
@@ -730,6 +842,45 @@ class ClipContextCollector:
         self.workbench_url = workbench_url.rstrip("/") if isinstance(workbench_url, str) and workbench_url.strip() else None
         self.is_blind_copy_fn = is_blind_copy_fn
         self.intercept_api_keys = bool(intercept_api_keys)
+        self.producer_probe = producer_probe
+        self.check_producer_health = check_producer_health
+        self.stale_after_seconds = max(0.0, float(stale_after_seconds))
+        self._uses_default_paths = (
+            self.snapshot_path == default_snap and self.raw_manifest_path == default_manifest
+        )
+
+    def _should_check_producer(self) -> bool:
+        if self.producer_probe is not None:
+            return True
+        if self.check_producer_health is not None:
+            return bool(self.check_producer_health)
+        return platform.system() == "Darwin" and self._uses_default_paths
+
+    def _probe_producer(self) -> dict[str, Any]:
+        if not self._should_check_producer():
+            return {"checked": False, "running": None, "installed": False, "app_path": None}
+        fn = self.producer_probe or probe_clipcontext_producer
+        try:
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        except Exception:  # noqa: BLE001
+            pass
+        return {"checked": False, "running": None, "installed": False, "app_path": None}
+
+    def _archive_freshness(self) -> tuple[int | None, float | None]:
+        newest_mtime_ns: int | None = None
+        for p in (self.snapshot_path, self.raw_manifest_path):
+            if p and p.is_file():
+                with suppress(OSError):
+                    mt = p.stat().st_mtime_ns
+                    if newest_mtime_ns is None or mt > newest_mtime_ns:
+                        newest_mtime_ns = mt
+        if newest_mtime_ns is None:
+            return None, None
+        mtime_ms = newest_mtime_ns // 1_000_000
+        age_sec = max(0.0, time.time() - (newest_mtime_ns / 1_000_000_000.0))
+        return mtime_ms, round(age_sec, 1)
 
     def _resolve_proposal_endpoint(self, sink: HubSink | None) -> str | None:
         base = self.workbench_url
@@ -829,8 +980,21 @@ class ClipContextCollector:
     def doctor(self) -> dict[str, Any]:
         snap_ok = bool(self.snapshot_path and self.snapshot_path.is_file())
         manifest_ok = bool(self.raw_manifest_path and self.raw_manifest_path.is_file())
+        archive_mtime_ms, archive_age_s = self._archive_freshness()
+        producer = self._probe_producer()
+        stale = bool(
+            producer.get("checked")
+            and producer.get("running") is False
+            and archive_age_s is not None
+            and archive_age_s >= self.stale_after_seconds
+        )
         info: dict[str, Any] = {
             "collector": self.name,
+            "available": snap_ok or manifest_ok,
+            "archive_mtime_ms": archive_mtime_ms,
+            "archive_age_seconds": archive_age_s,
+            "producer": producer,
+            "stale": stale,
             "snapshot": {
                 "path": str(self.snapshot_path),
                 "available": snap_ok,
@@ -981,8 +1145,9 @@ class ClipContextCollector:
         for iid in current_fps:
             if prior_fps.get(iid) == current_fps[iid]:
                 continue
+            item_obj = current_items[iid]
             ev = _item_to_event(
-                current_items[iid],
+                item_obj,
                 device_id=device_id,
                 locator_prefix="clipcontext://Agent/clipboard.json",
             )
@@ -996,9 +1161,8 @@ class ClipContextCollector:
         items_to_divert.clear()
         _withdraw(sink, device_id, set(prior_fps) - set(current_fps), report)
         if events:
-            report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
-            report.add_receipt(res)
+            report.record_batch(res, len(events))
 
         checkpoints.put(
             self.name,
@@ -1195,14 +1359,13 @@ class ClipContextCollector:
 
             # Stream chunk-by-chunk so large archives never accumulate every chunk in memory.
             if chunk_events:
-                report.events_emitted += len(chunk_events)
                 res = sink.emit_batch(self.name, chunk_events)
-                report.add_receipt(res)
+                report.record_batch(res, len(chunk_events))
 
         if dirty_collection_keys and collection_rescan_chunks:
             for chunk_path, expected_sha in collection_rescan_chunks:
                 parsed_items, _ = _verified_chunk(chunk_path, expected_sha)
-                updated_events: list[RawEventIn] = []
+                dirty_items: list[dict[str, Any]] = []
                 for item in parsed_items:
                     if _is_blocked_item(item):
                         continue
@@ -1214,6 +1377,9 @@ class ClipContextCollector:
                         continue
                     if self.intercept_api_keys and _item_contains_api_key(item):
                         continue
+                    dirty_items.append(item)
+                updated_events: list[RawEventIn] = []
+                for item in dirty_items:
                     ev = _item_to_event(
                         item,
                         device_id=device_id,
@@ -1226,9 +1392,8 @@ class ClipContextCollector:
                             ev.provenance.extra["archive_hash"] = _fingerprint(archive_id)
                         updated_events.append(ev)
                 if updated_events:
-                    report.events_emitted += len(updated_events)
                     res = sink.emit_batch(self.name, updated_events)
-                    report.add_receipt(res)
+                    report.record_batch(res, len(updated_events))
 
         # A partially synchronized archive cannot authorize a withdrawal.
         check_archive()
@@ -1276,9 +1441,41 @@ class ClipContextCollector:
                 "No ClipContext archive found yet "
                 f"(checked {self.snapshot_path} and {self.raw_manifest_path})"
             )
-        elif not report.message:
-            report.message = (
-                f"ClipContext synced: created={report.created}, existing={report.existing}, "
-                f"revoked={report.revoked}"
-            )
+        else:
+            # Anti-false-green guard: if Clip for Agent is not running and the archive has gone
+            # stale with zero new activity, degrade status instead of reporting silent `ok`.
+            # Never block pending offline spool replay on HttpHubSink; degrade once drained.
+            has_pending_fn = getattr(sink, "has_pending", None)
+            has_pending_spool = bool(callable(has_pending_fn) and has_pending_fn(self.name))
+            if (
+                report.status == "ok"
+                and not has_pending_spool
+                and report.created == 0
+                and report.updated == 0
+                and report.revoked == 0
+                and self._should_check_producer()
+            ):
+                producer = self._probe_producer()
+                _, archive_age_s = self._archive_freshness()
+                if (
+                    producer.get("checked")
+                    and producer.get("running") is False
+                    and archive_age_s is not None
+                    and archive_age_s >= self.stale_after_seconds
+                ):
+                    age_lbl = _format_age_label(archive_age_s)
+                    report.status = "degraded"
+                    marker = f"producer_stopped=true,archive_age_s={int(archive_age_s)}"
+                    report.watermark = (
+                        f"{report.watermark},{marker}" if report.watermark else marker
+                    )
+                    report.message = (
+                        f"Clip for Agent is not running (archive unchanged for {age_lbl}); "
+                        "launch Clip for Agent.app and enable Launch at Login to resume clipboard capture"
+                    )
+            if not report.message:
+                report.message = (
+                    f"ClipContext synced: created={report.created}, existing={report.existing}, "
+                    f"revoked={report.revoked}"
+                )
         return report

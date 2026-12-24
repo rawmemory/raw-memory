@@ -19,8 +19,11 @@ from context_collectors.browser import (
     BrowserHistoryCollector,
     BrowserProfileSource,
 )
-from context_collectors.chat import ChatInboxCollector, parse_chat_export_file
-from context_collectors.lark_im import parse_lark_messages
+from context_collectors.chat import (
+    ChatInboxCollector,
+    _resolve_session_policy,
+    parse_chat_export_file,
+)
 from context_collectors.registry import list_channel_specs
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import (
@@ -339,32 +342,34 @@ def test_antigravity_user_settings_change_envelope_stripped() -> None:
     assert stripped is True
 
 
-def test_channel_registry_and_lark_im_privacy_gating() -> None:
+def test_channel_registry_and_im_privacy_gating() -> None:
     specs = list_channel_specs()
     sources = {s["source"] for s in specs}
     assert {"ai_chat", "clipboard", "voice", "browser", "vault", "window", "notes.obsidian"} <= sources
     # Third-party IM platforms must be decoupled into community connector plugins, never hardcoded in core
     assert {"wechat", "im.lark", "im.telegram"}.isdisjoint(sources)
 
-    msgs = [
-        {"message_id": "om_1", "create_time": "1764200000000", "sender": {"id": "ou_self", "name": "Me"}, "content": '{"text": "确认本周接入飞书通道"}'},
-        {"message_id": "om_2", "create_time": "1764200060000", "sender": {"id": "ou_peer", "name": "Partner"}, "content": '{"text": "好的"}'},
-    ]
-    # Without allowlist -> strictly local_only
-    ev_locked = parse_lark_messages("oc_proj_1", "项目群", msgs, self_open_id="ou_self")
-    assert len(ev_locked) == 2
-    assert all(e.privacy.tier == "local_only" for e in ev_locked)
-    assert ev_locked[0].actor == "self"
-
-    # With allowlist -> promoted to shareable + mapped project
-    ev_allowed = parse_lark_messages(
-        "oc_proj_1",
-        "项目群",
-        msgs,
-        self_open_id="ou_self",
-        allowlist={"allow_sessions": ["oc_proj_1"], "default_allowed_tier": "shareable", "project_map": {"oc_proj_1": "raw-memory"}},
+    # Platform-neutral session allowlist gating: unlisted session defaults strictly to local_only
+    tier_locked, proj_locked = _resolve_session_policy(
+        session_id="sess_proj_1",
+        session_name="项目群",
+        allowlist={"allow_sessions": [], "default_allowed_tier": "shareable", "project_map": {}},
     )
-    assert all(e.privacy.tier == "shareable" and e.project == "raw-memory" for e in ev_allowed)
+    assert tier_locked == "local_only"
+    assert proj_locked is None
+
+    # Allowlisted session promotes to configured tier + mapped project
+    tier_allowed, proj_allowed = _resolve_session_policy(
+        session_id="sess_proj_1",
+        session_name="项目群",
+        allowlist={
+            "allow_sessions": ["sess_proj_1"],
+            "default_allowed_tier": "shareable",
+            "project_map": {"sess_proj_1": "raw-memory"},
+        },
+    )
+    assert tier_allowed == "shareable"
+    assert proj_allowed == "raw-memory"
 
 
 def test_vault_entities_multi_phone_cn_id_attachments_and_autofill(tmp_path: Path) -> None:

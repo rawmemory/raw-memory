@@ -484,8 +484,23 @@ def test_bookmark_pause_or_policy_change_never_creates_a_fake_removal(tmp_path: 
     browser.save_browser_config(cfg, {"sync_bookmarks": False})
     assert write([]).events_emitted == 0
     browser.save_browser_config(cfg, {"sync_bookmarks": True})
-    assert write([]).events_emitted == 0
+    assert write([]).events_emitted == 1
     assert not any(r["kind"] == "bookmark_change" for r in store.list_raw(agent=False))
+    state, = [r for r in store.list_raw(agent=False) if r["kind"] == "bookmark_reconcile"]
+    assert state["actor"] == "unknown" and state["context"]["bookmark_state"] == "absent"
+    assert state["privacy"]["tier"] == "local_only"
+    assert not any(r["kind"] == "bookmark_reconcile" for r in store.list_raw(agent=True))
+    with TestClient(create_workbench_app(hub, enable_plugin_scheduler=False)) as client:
+        objects = "/api/channels/browser/objects"
+        assert not client.get(objects, params={"state": "bookmarked"}).json()["items"]
+        old, = client.get(objects).json()["items"]
+        assert old["last_action"] is None
+        assert old["relationship"]["bookmarked"]["evidence"] == "snapshot_resume"
+        assert old["title"] == "Example"
+        assert write([]).events_emitted == 0
+        write([leaf])
+        restored, = client.get(objects, params={"state": "bookmarked"}).json()["items"]
+        assert restored["title"] == "Example"
 
 
 def test_watch_bookmark_bootstrap_prioritizes_changes_and_resumes_without_plaintext(tmp_path: Path) -> None:
@@ -583,3 +598,225 @@ def test_pending_bookmark_page_retries_only_after_durable_delivery(tmp_path: Pat
     assert _sync(hub, collector).created == 1
     assert _sync(hub, collector).events_emitted == 0
     assert len(hub.list_raw(agent=False)) == 5
+
+
+@pytest.mark.parametrize("suffix", [
+    "/token/PRIVATE_ROUTE", "/authToken%252FPRIVATE_ROUTE",
+    "/%74oken//PRIVATE_ROUTE", "/path;session_id=PRIVATE_ROUTE",
+    "?clientSecret=PRIVATE_ROUTE", "?ref=PRIVATE_ROUTE", "?r=%2Ftoken%2FPRIVATE_ROUTE",
+    "#token=PRIVATE_ROUTE",
+])
+def test_history_credentials_never_reach_the_spool_log_or_refetch(tmp_path: Path, suffix: str) -> None:
+    src = _source(tmp_path)
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    url = _PAGE + suffix
+    _insert(src, [url], int(time.time() * 1000))
+    src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": [
+        {"id": "101", "type": "url", "url": url, "name": "Item " + url},
+    ]}}}))
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub)
+    events = []
+
+    class Sink(DirectHubSink):
+        def emit_batch(self, collector, batch, **kwargs):
+            events.extend(e.model_dump() for e in batch)
+            return super().emit_batch(collector, batch, **kwargs)
+
+    report = collector.sync(Sink(store), HubCheckpointStore(store))
+    assert report.created == 2
+    assert {ev["kind"] for ev in events} == {"bookmark", "page_visit"}
+    assert "PRIVATE_ROUTE" not in json.dumps(events)
+    for agent in (True, False):
+        assert "PRIVATE_ROUTE" not in json.dumps(store.list_raw(agent=agent))
+        assert store.list_raw(q="PRIVATE_ROUTE", agent=agent) == []
+    assert all(b"PRIVATE_ROUTE" not in path.read_bytes() for path in (hub / "raw").rglob("*.jsonl"))
+    if "ref=" not in suffix:
+        assert browser.enrich_public_page_visit(
+            url, policy={}, dns_resolver=lambda _: pytest.fail("credential sent to DNS"),
+        ) is None
+    store.close()
+
+
+def test_reused_ids_detected_after_malformed_last_visit_time(tmp_path: Path) -> None:
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    _insert(src, [_PAGE, _PAGE + "/bad"], now - 100_000)
+    with closing(sqlite3.connect(src.db_path)) as conn:
+        conn.execute("UPDATE visits SET visit_time='malformed' WHERE id=2")
+        conn.commit()
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub)
+    first = _sync(store, collector)
+    assert first.created == 1 and first.profiles[0]["invalid_times"] == 1
+
+    with closing(sqlite3.connect(src.db_path)) as conn:
+        conn.executescript("DELETE FROM urls; DELETE FROM visits;")
+    _insert(src, [_PAGE], now)
+    second = _sync(store, collector)
+    assert second.created == 1 and second.updated == 0
+    assert second.profiles[0]["visit_ids_reused"] is True
+    assert {r["t_start"] for r in store.list_raw(sources=["browser"], limit=20)} == {now - 100_000, now}
+    assert _sync(store, collector).events_emitted == 0
+
+
+def test_empty_history_between_syncs_resets_cursor_for_older_synced_visit(tmp_path: Path) -> None:
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    _insert(src, [f"{_PAGE}/{i}" for i in range(3)], now)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub)
+    assert _sync(store, collector).created == 3
+
+    with closing(sqlite3.connect(src.db_path)) as conn:
+        conn.executescript("DELETE FROM urls; DELETE FROM visits;")
+    assert _sync(store, collector).events_emitted == 0
+
+    _insert(src, [f"{_PAGE}/0"], now - 60_000)
+    resumed = _sync(store, collector)
+    assert resumed.created == 1 and resumed.updated == 0
+    rows = store.list_raw(sources=["browser"], limit=20)
+    assert len(rows) == 4
+    assert {r["t_start"] for r in rows} == {now, now - 60_000}
+    assert _sync(store, collector).events_emitted == 0
+
+
+def test_reused_ids_detected_when_highest_remaining_id_is_older_synced_visit(tmp_path: Path) -> None:
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    _insert(src, [f"{_PAGE}/{i}" for i in range(3)], now - 100_000)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub)
+    assert _sync(store, collector).created == 3
+
+    with closing(sqlite3.connect(src.db_path)) as conn:
+        conn.executescript("DELETE FROM urls; DELETE FROM visits;")
+    _insert(src, [_PAGE + "/new"], now, first_id=1)
+    _insert(src, [_PAGE + "/older"], now - 120_000, first_id=2)
+    report = _sync(store, collector)
+    assert report.created == 2 and report.updated == 0
+    assert report.profiles[0]["visit_ids_reused"] is True
+    rows = store.list_raw(sources=["browser"], limit=20)
+    assert len(rows) == 5
+    assert any(r["content"]["url_norm"].endswith("/new") for r in rows)
+    assert any(r["content"]["url_norm"].endswith("/older") for r in rows)
+    assert _sync(store, collector).events_emitted == 0
+
+
+def test_partial_multipage_policy_change_retains_checkpoint_and_prevents_duplicates_after_reset(tmp_path: Path) -> None:
+    hub = tmp_path / "hub"
+    store = HubStore(hub)
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    _insert(src, [f"{_PAGE}/{i}" for i in range(5)], now - 100_000)
+    assert _sync(store, browser.BrowserHistoryCollector(sources=[src], data_dir=hub)).created == 5
+
+    with closing(sqlite3.connect(src.db_path)) as conn:
+        conn.executescript("DELETE FROM urls; DELETE FROM visits;")
+    _insert(src, [_PAGE + "/a"], now - 20_000, first_id=1)
+    _insert(src, [_PAGE + "/b"], now - 10_000, first_id=2)
+    cfg = hub / "browser_config.json"
+    browser.save_browser_config(cfg, {"enrich_public_bodies": True})
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=hub, max_events_per_source=1)
+    calls = 0
+
+    def fetch(url: str, *, policy: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            browser.save_browser_config(cfg, {"enrich_public_bodies": False})
+        return None
+
+    collector._article_fetcher = fetch
+    interrupted = _sync(store, collector)
+    assert interrupted.created == 1
+    assert interrupted.profiles[0]["status"] == "policy_changed"
+
+    _insert(src, [_PAGE + "/c"], now, first_id=3)
+    resumed = _sync(store, browser.BrowserHistoryCollector(sources=[src], data_dir=hub, max_events_per_source=1))
+    assert resumed.created == 2 and resumed.existing == 0 and resumed.updated == 0
+    assert resumed.total_events == 2
+    assert len(store.list_raw(sources=["browser"], limit=20)) == 8
+
+
+def test_history_short_ack_does_not_move_cursor_or_count_delivery(tmp_path: Path) -> None:
+    store = HubStore(tmp_path / "db")
+    src = _source(tmp_path / "profile")
+    _insert(src, [_PAGE, _PAGE + "/second"], int(time.time()) * 1000)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+
+    class Short(DirectHubSink):
+        def emit_batch(self, collector, events):
+            return {"ok": True, "created": True, "existing": 1}
+
+    cp = HubCheckpointStore(store)
+    report = collector.sync(Short(store), cp)
+    assert report.status == "degraded" and report.total_events == report.events_emitted == 0
+    assert not cp.get(collector.name, src.source_key)
+    assert _sync(store, collector).created == 2
+    assert _sync(store, collector).events_emitted == 0
+    store.close()
+
+
+@pytest.mark.parametrize("engine", _ENGINES)
+@pytest.mark.parametrize("cap", [1, 50])
+def test_repeated_search_visits_are_equivalent_across_page_sizes(tmp_path, engine, cap):
+    src = _source(tmp_path, engine)
+    store = HubStore(tmp_path / "hub")
+    at = int(time.time()) * 1000 - 60_000
+    url = "https://www.google.com/search?q=sample+query"
+    _insert(src, [url] * 3, at)
+    _insert(src, [url], at + 5000, first_id=4)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir, max_events_per_source=cap)
+    first = _sync(store, collector)
+    assert first.created == 4 and first.updated == 0
+    again = _sync(store, collector)
+    assert again.created == again.updated == 0
+    events = store.list_raw()
+    assert {e["context"]["visit_id"] for e in events} == {1, 2, 3, 4}
+    assert {e["kind"] for e in events} == {"search_query"}
+    assert len({e["provenance"]["source_id"] for e in events}) == 4
+    store.close()
+
+
+@pytest.mark.parametrize("generation", ["", "replacement-generation"])
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_daily_search_upgrade_preserves_owner_controls(tmp_path, withdrawn, generation):
+    src = _source(tmp_path)
+    store = HubStore(tmp_path / "hub")
+    at = (int(time.time()) // 86_400 - 1) * 86_400_000 + 43_200_000
+    url = "https://www.google.com/search?q=paper+kite"
+    _insert(src, [url], at)
+    _insert(src, [url], at + 20_000, first_id=2)
+    _insert(src, [url], at, first_id=3)
+    collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+    events, _, _ = collector._read_chromium(src, at - 1, policy=collector._load_policy())
+    old = events[0].model_copy(deep=True)
+    key = f"google:paper kite:{at // 86_400_000}"
+    old.provenance.source_id = hashlib.sha256(
+        f"search:{src.browser}:{src.profile}:{key}".encode()
+    ).hexdigest()[:24]
+    old.context.pop("visit_id")
+    old.context.pop("profile_ref")
+    if generation:
+        old.provenance.source_id = browser._scoped_id(old.provenance.source_id, generation)
+        store.set_collector_checkpoint("browser", src.source_key, cursor={"generation": generation})
+    store.ingest_event(old)
+    raw_id = store.list_raw()[0]["id"]
+    if withdrawn:
+        store.delete_raw(raw_id)
+    else:
+        store.update_raw_privacy(raw_id, "local_only")
+    rep = _sync(store, collector)
+    assert rep.status == "ok" and not store.list_raw(agent=True)
+    if withdrawn:
+        assert not store.list_raw() and rep.created == 0
+    else:
+        assert rep.created == 2
+        assert {e["context"]["visit_id"] for e in store.list_raw()} == {1, 2, 3}
+        assert {e["t_start"] for e in store.list_raw()} == {at, at + 20_000}
+        assert all(e["privacy"]["tier"] == "local_only" for e in store.list_raw())
+    store.close()

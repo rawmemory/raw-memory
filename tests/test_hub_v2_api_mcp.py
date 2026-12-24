@@ -77,6 +77,8 @@ def test_mcp_dual_loop_tools_resources_and_prompt(tmp_path: Path) -> None:
             "what_was_i_doing",
             "search_context",
             "get_project_state",
+            "raw_context",
+            "propose_todos",
             "list_project_profiles",
             "upsert_project_profile",
             "get_user_profile",

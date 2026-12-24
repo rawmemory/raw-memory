@@ -6,7 +6,7 @@ Raw Memory 将数据源严格划分为两层：
 
 | 渠道 | 产品名 | 核心实现 | 状态 |
 | :--- | :--- | :--- | :---: |
-| 🤖 [AI 对话历史](ai-chat/README.md) | `ai_chat` Collector | [`packages/collectors/src/context_collectors/ai_chat/`](../packages/collectors/src/context_collectors/ai_chat/) | ✅ 9 个增量采集来源（No-Echo），另支持 ChatGPT 和 Claude Web 两种归档文件导入 |
+| 🤖 [AI 对话历史](ai-chat/README.md) | `ai_chat` Collector | [`packages/collectors/src/context_collectors/ai_chat/`](../packages/collectors/src/context_collectors/ai_chat/) | ✅ 9 个增量采集来源（No-Echo），另支持 4 类归档文件导入与只读核对 |
 | 🎙️ 语音录音 | **[`Record for Agent`](https://github.com/rawmemory/record-for-agent)** | [`packages/collectors/src/context_collectors/audio/`](../packages/collectors/src/context_collectors/audio/) | ✅ 已落地（本地 SenseVoice ASR） |
 | 📋 剪贴板 | **[`Clip for Agent`](https://github.com/rawmemory/ClipContext)** | [`packages/collectors/src/context_collectors/clipcontext.py`](../packages/collectors/src/context_collectors/clipcontext.py) | ✅ 已落地（PNG 压缩 + 来源 URL） |
 | 🌐 浏览器阅读 | **`Read for Agent`** | [`browser.py`](../packages/collectors/src/context_collectors/browser.py) · [`extensions/browser/`](../extensions/browser/) | ✅ 已落地（多浏览器 WAL/书签/搜索 + MV3 v0.4.0） |

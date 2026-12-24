@@ -107,7 +107,7 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
             if kind == "link_follow":
                 action = "link_follow"
     elif history:
-        if kind in ("bookmark", "bookmark_change", "search_query"):
+        if kind in ("bookmark", "bookmark_change", "bookmark_reconcile", "search_query"):
             source = "metadata_only"
         elif kind == "page_visit":
             source = _choice(ctx.get("content_source"), {"metadata_only", "public_refetch"})
@@ -158,6 +158,10 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
         else "unknown"
     )
     details: dict[str, Any] = {}
+    if history and kind == "search_query":
+        details["search_source"] = _choice(ctx.get("search_source"), {
+            "url", "keyword_search_terms", "content_annotations",
+        })
     if extension and kind in ("page_read", "page_pin", "feed_view", "object_view", "content_note"):
         for key in ("word_count", "han_chars", "latin_words", "original_chars"):
             if (n := _number(ctx.get(key))) is not None:
@@ -204,10 +208,12 @@ def browser_evidence(event: dict[str, Any]) -> dict[str, Any]:
             details["from_visit_ref"] = digest("visit-v1", namespace, from_page, ctx["from_visit"], None)
         if ctx.get("from_item"):
             details["from_item_ref"] = digest("browser-v1", namespace, "item_ref", ctx["from_item"])
-    if history and kind in ("bookmark", "bookmark_change"):
+    if history and kind in ("bookmark", "bookmark_change", "bookmark_reconcile"):
         key = prov.get("source_id") if kind == "bookmark" else ctx.get("bookmark_ref")
         if key:
             details["bookmark_ref"] = digest("bookmark-v1", namespace, key)
+        if kind == "bookmark_reconcile":
+            details["bookmark_state"] = _choice(ctx.get("bookmark_state"), {"present", "absent"})
         if kind == "bookmark_change":
             details["bookmark_change"] = _choice(ctx.get("bookmark_change"), {"added", "removed", "moved", "edited"})
     return {
@@ -314,7 +320,7 @@ def owner_visit_details(
         connector = prov.get("connector")
         if not isinstance(sid, str) or not isinstance(connector, str):
             continue
-        if rec.get("kind") == "bookmark_change" and connector.startswith("read-for-agent/"):
+        if rec.get("kind") in ("bookmark_change", "bookmark_reconcile") and connector.startswith("read-for-agent/"):
             key = (rec.get("context") or {}).get("bookmark_ref")
             ref = browser_evidence(rec).get("bookmark_ref")
             if isinstance(key, str) and ref:
@@ -408,7 +414,7 @@ def owner_browser_target(
         return label or fallback, ctx.get("item_url") or url
     if kind in ("link_follow", "reading_progress"):
         return url, url
-    if kind == "bookmark_change" and (bookmark := details.get("bookmark")):
+    if kind in ("bookmark_change", "bookmark_reconcile") and (bookmark := details.get("bookmark")):
         return bookmark.get("title") or title, bookmark.get("url") or url
     return title, url
 

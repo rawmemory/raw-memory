@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import sqlite3
 import stat
 import time
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,7 @@ from ..runtime import (
     SyncReport,
     read_incremental_jsonl,
 )
+from .local_stores import TranscriptSnapshot, read_replica, read_session_db, replica_session
 from .parsers import (
     parse_antigravity_records,
     parse_claude_code_records,
@@ -27,9 +31,104 @@ from .parsers import (
     parse_gemini_session_file,
     parse_opencode_db,
     parse_workbuddy_or_qclaw_records,
+    sqlite_chat_progress,
 )
 
 _CODEX_SESSION_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
+_CAPTURE_ERRORS = (OSError, ValueError, TypeError, AttributeError, HTTPException, sqlite3.Error)
+
+
+@dataclass
+class AIChatSyncReport(SyncReport):
+    """Per-source counts contain neither session identifiers nor conversation text."""
+
+    provider_counts: dict[str, int] = field(default_factory=dict)
+    gaps: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def gap(self, provider: str, reason: str, count: int = 1) -> None:
+        if count > 0:
+            counts = self.gaps.setdefault(provider, {})
+            counts[reason] = counts.get(reason, 0) + count
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **super().to_dict(),
+            "provider_counts": self.provider_counts,
+            "gaps": self.gaps,
+            "has_gaps": bool(self.gaps or self.skipped_errors or self.spooled or self.status != "ok"),
+        }
+
+
+def _boundary(path: Path, *, inode: int, offset: int) -> str:
+    """Check the session header and the committed tail, with bounded I/O on append."""
+    if offset <= 0:
+        return ""
+    size = min(4096, offset)
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        if st.st_ino != inode or st.st_size < offset:
+            raise OSError("transcript changed during read")
+        head = fh.read(size)
+        fh.seek(offset - size)
+        tail = fh.read(size)
+    if len(head) != size or len(tail) != size:
+        raise OSError("incomplete transcript read")
+    return hashlib.sha256(head + tail).hexdigest()
+
+
+def _start_read(path: Path, expected_inode: int | None) -> tuple[os.stat_result, str]:
+    before = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(before.st_mode) or (
+        expected_inode is not None and before.st_ino != expected_inode
+    ):
+        raise OSError("transcript changed since discovery")
+    return before, _boundary(path, inode=before.st_ino, offset=before.st_size)
+
+
+def _verified_boundary(
+    path: Path, before: os.stat_result, original: str, *, offset: int
+) -> str:
+    """Never pair earlier parser state with the tail of a replacement transcript."""
+    boundary = _boundary(path, inode=before.st_ino, offset=offset)
+    after = path.stat(follow_symlinks=False)
+    # Live writers can append during parsing. Verify the original boundary,
+    # even when the committed offset is short of EOF (partial line or page).
+    at_original_end = (
+        boundary
+        if before.st_size == offset
+        else _boundary(path, inode=before.st_ino, offset=before.st_size)
+    )
+    if (
+        after.st_ino != before.st_ino
+        or after.st_size < max(before.st_size, offset)
+        or (after.st_size == before.st_size and after.st_mtime_ns != before.st_mtime_ns)
+        or original != at_original_end
+    ):
+        raise OSError("transcript changed during parse")
+    return boundary
+
+
+def _resume_jsonl(cp: dict[str, Any] | None, path: Path, inode: int, size: int) -> bool:
+    """A growing file can have been rewritten in place since the last scan."""
+    if not cp or cp.get("inode") != inode:
+        return False
+    cursor = cp.get("cursor") or {}
+    offset = int(cp.get("byte_offset") or 0)
+    if not 0 < offset <= size or cursor.get("malformed"):
+        return False
+    if offset == size and cp.get("mtime_ns") != path.stat().st_mtime_ns:
+        return False
+    return cursor.get("boundary") == _boundary(path, inode=inode, offset=offset)
+
+
+def _report_jsonl_gaps(report: AIChatSyncReport, provider: str, cp: dict[str, Any] | None) -> None:
+    if not cp:
+        return
+    malformed = int((cp.get("cursor") or {}).get("malformed") or 0)
+    report.skipped_errors += malformed
+    report.gap(provider, "malformed_records", malformed)
+    if int(cp.get("byte_offset") or 0) < int(cp.get("file_size") or 0):
+        report.gap(provider, "pending_tail")
 
 
 @dataclass
@@ -58,8 +157,15 @@ class AIChatPaths:
             "workbuddy",
             "qclaw",
             "deepseek",
+            "grok-bot",
+            "zcode",
+            "qwen-work",
         }
     )
+    # These providers are disabled until a transcript path is explicitly selected.
+    grok_bot_dir: Path | None = None
+    zcode_db: Path | None = None
+    qwen_work_db: Path | None = None
 
 
 def discover_default_paths(home: Path | None = None) -> AIChatPaths:
@@ -69,6 +175,15 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
     def _env_or(env_key: str, default: Path) -> Path:
         val = os.environ.get(env_key)
         return Path(val).expanduser() if val else default
+
+    def _opt_in(key: str) -> Path | None:
+        value = os.environ.get(key, "").strip()
+        if not value:
+            return None
+        if value.startswith("~/"):
+            return h / value[2:]
+        path = Path(value)
+        return path if path.is_absolute() else None
 
     antigravity_env = os.environ.get("CONTEXT_ANTIGRAVITY_BRAIN_DIR")
     antigravity_brain = (
@@ -132,6 +247,9 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
         workbuddy_dir=_env_or("CONTEXT_WORKBUDDY_DIR", h / ".workbuddy"),
         qclaw_dir=_env_or("CONTEXT_QCLAW_DIR", h / ".qclaw" / "agents"),
         deepseek_dir=_env_or("CONTEXT_DEEPSEEK_DIR", h / ".deepseek" / "sessions"),
+        grok_bot_dir=_opt_in("CONTEXT_GROK_BOT_DIR"),
+        zcode_db=_opt_in("CONTEXT_ZCODE_DB"),
+        qwen_work_db=_opt_in("CONTEXT_QWEN_WORK_DB"),
     )
 
 
@@ -484,6 +602,36 @@ class AIChatCollector:
             entries = entries[: self.max_files_per_provider]
         return entries, total
 
+    def _opt_in_stores(self) -> dict[str, Path]:
+        paths = {
+            "grok-bot": self.paths.grok_bot_dir,
+            "zcode": self.paths.zcode_db,
+            "qwen-work": self.paths.qwen_work_db,
+        }
+        return {k: p for k, p in paths.items() if p and k in self.paths.enabled_providers}
+
+    def _store_files(self, provider: str, root: Path) -> tuple[list[Path], int]:
+        if root.is_symlink():
+            raise ValueError("symlinked store")
+        if provider != "grok-bot":
+            if not root.is_file():
+                raise ValueError("missing database")
+            cutoff = self._cutoff_ns()
+            fresh = self._db_freshness(root)
+            if fresh is None:
+                raise OSError("unknown WAL state")
+            eligible = cutoff is None or max(fresh[2], fresh[5]) >= cutoff
+            return ([root] if eligible and self.max_files_per_provider != 0 else []), 1
+        # No traversal outside the selected directory or reads of other blobs.
+        files = [
+            p for p in root.iterdir()
+            if replica_session(p) and not p.is_symlink() and p.is_file()
+        ]
+        cutoff = self._cutoff_ns()
+        dated = sorted(((p.stat().st_mtime_ns, p) for p in files), reverse=True)
+        selected = [p for ts, p in dated if cutoff is None or ts >= cutoff]
+        return selected[: self.max_files_per_provider], len(files)
+
     def doctor(self) -> dict[str, Any]:
         checks: dict[str, Any] = {}
         p = self.paths
@@ -559,6 +707,14 @@ class AIChatCollector:
             "files": len(gem_entries),
             "total_files": gem_total,
         }
+        for provider, root in self._opt_in_stores().items():
+            try:
+                selected, total = self._store_files(provider, root)
+                checks[provider] = {
+                    "available": total > 0, "files": len(selected), "total_files": total,
+                }
+            except (OSError, ValueError):
+                checks[provider] = {"available": False, "error": "unreadable_store"}
         return {
             "collector": self.name,
             "filters": {
@@ -568,14 +724,11 @@ class AIChatCollector:
             "providers": checks,
         }
 
-    def _emit(self, sink: HubSink, events: list[RawEventIn], report: SyncReport) -> bool:
+    def _emit(self, sink: HubSink, events: list[RawEventIn], report: SyncReport) -> None:
         if not events:
-            return True
-        report.events_emitted += len(events)
+            return
         res = sink.emit_batch(self.name, events)
-        report.add_receipt(res)
-        # Only advance checkpoint if events were accepted or safely spooled
-        return True
+        report.record_batch(res, len(events))
 
     def _sync_incremental_jsonl(
         self,
@@ -583,17 +736,20 @@ class AIChatCollector:
         provider: str,
         path: Path,
         source_key: str,
-        error_label: str,
         parse_fn: Any,
         sink: HubSink,
         checkpoints: CheckpointBackend,
-        report: SyncReport,
+        report: AIChatSyncReport,
         provider_counts: dict[str, int],
         cp_cache: dict[str, dict[str, Any]] | None = None,
         stat_tuple: tuple[int, int, int] | None = None,
     ) -> None:
         report.sources_scanned += 1
         cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+        # Replay pre-integrity cursors once, including files with unchanged
+        # mtime. Their previous watermarks could have passed missing messages.
+        if cp and "boundary" not in (cp.get("cursor") or {}):
+            cp = None
         if stat_tuple is not None:
             st_mtime_ns, st_ino, st_size = stat_tuple
             if self._stat_matches_checkpoint(
@@ -604,17 +760,24 @@ class AIChatCollector:
                 require_full_offset=True,
             ):
                 report.sources_unchanged += 1
+                _report_jsonl_gaps(report, provider, cp)
                 return
         try:
+            before, original = _start_read(path, st_ino if stat_tuple is not None else None)
+            if not _resume_jsonl(cp, path, before.st_ino, before.st_size):
+                cp = None
+            malformed = 0
             while True:
                 prev_offset = int((cp or {}).get("byte_offset") or 0)
                 batch = read_incremental_jsonl(path, cp)
-                report.skipped_errors += batch.skipped_errors
+                malformed += batch.skipped_errors
                 if batch.unchanged:
                     report.sources_unchanged += 1
                     return
                 prev_state = {} if batch.rotated else ((cp or {}).get("cursor") or {}).get("state") or {}
                 events, next_state = parse_fn(batch.records, prev_state)
+                malformed += int(next_state.pop("malformed", 0))
+                boundary = _verified_boundary(path, before, original, offset=batch.next_offset)
                 self._emit(sink, events, report)
                 provider_counts[provider] = provider_counts.get(provider, 0) + len(events)
                 cp = checkpoints.put(
@@ -624,7 +787,10 @@ class AIChatCollector:
                     file_size=batch.file_size,
                     mtime_ns=batch.mtime_ns,
                     byte_offset=batch.next_offset,
-                    cursor={"line_no": batch.next_line_no, "state": next_state},
+                    cursor={
+                        "line_no": batch.next_line_no, "state": next_state,
+                        "boundary": boundary, "malformed": malformed,
+                    },
                 )
                 if cp_cache is not None:
                     cp_cache[source_key] = cp
@@ -634,15 +800,67 @@ class AIChatCollector:
                     or batch.next_offset >= batch.file_size
                     or batch.next_offset <= prev_offset
                 ):
+                    _report_jsonl_gaps(report, provider, cp)
                     return
-        except (OSError, ValueError) as exc:
+                before, original = _start_read(path, batch.inode)
+                if boundary != _boundary(path, inode=batch.inode, offset=batch.next_offset):
+                    raise OSError("transcript changed between batches")
+        except _CAPTURE_ERRORS as exc:
             report.skipped_errors += 1
-            report.errors.append(f"{error_label}: {exc}")
+            report.gap(provider, "read_or_delivery_error")
+            report.errors.append(f"{provider}: {type(exc).__name__}")
 
-    def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
-        report = SyncReport(collector=self.name, source=self.source)
+    def _sync_store(
+        self, provider: str, path: Path, sink: HubSink, checkpoints: CheckpointBackend,
+        report: AIChatSyncReport,
+    ) -> None:
+        # A replica's filename contains a reversible account identifier.
+        source_key = provider + ":" + hashlib.sha256(os.fsencode(path)).hexdigest()
+        report.sources_scanned += 1
+        cp = checkpoints.get(self.name, source_key)
+        cursor = (cp or {}).get("cursor") or {}
+        if provider == "grok-bot":
+            st = path.stat(follow_symlinks=False)
+            fresh = (st.st_ino, st.st_size, st.st_mtime_ns, 0, 0, 0)
+        else:
+            fresh = self._db_freshness(path)
+            if fresh is None:
+                raise OSError("unknown WAL state")
+        ino, size, mtime, wino, wsize, wmtime = fresh
+        reader_version = 2 if provider == "grok-bot" else 1
+        if cursor.get("reader_version") == reader_version and self._stat_matches_checkpoint(
+            cp, inode=ino, file_size=size, mtime_ns=mtime,
+            wal_ino=wino, wal_size=wsize, wal_mtime_ns=wmtime,
+        ):
+            report.sources_unchanged += 1
+        else:
+            snapshot = TranscriptSnapshot(provider, set(cursor.get("revisions", ())))
+            if provider == "grok-bot":
+                read_replica(path, snapshot)
+            else:
+                read_session_db(path, snapshot)
+            for start in range(0, len(snapshot.events), 100):
+                self._emit(sink, snapshot.events[start:start + 100], report)
+            counts = report.provider_counts
+            counts[provider] = counts.get(provider, 0) + len(snapshot.events)
+            cursor = {
+                "reader_version": reader_version,
+                "revisions": sorted(snapshot.current),
+                "gaps": {k: v for k, v in snapshot.gaps.items() if v},
+                "wal_ino": wino, "wal_size": wsize, "wal_mtime_ns": wmtime,
+            }
+            checkpoints.put(
+                self.name, source_key, inode=ino, file_size=size, mtime_ns=mtime, cursor=cursor,
+            )
+        for reason, count in cursor.get("gaps", {}).items():
+            report.gap(provider, reason, count)
+            if reason == "malformed_records":
+                report.skipped_errors += count
+
+    def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> AIChatSyncReport:
+        report = AIChatSyncReport(collector=self.name, source=self.source)
         enabled = self.paths.enabled_providers
-        provider_counts: dict[str, int] = {}
+        provider_counts = report.provider_counts
         get_all = getattr(checkpoints, "get_all", None)
         cp_cache: dict[str, dict[str, Any]] | None = (
             dict(get_all(self.name)) if callable(get_all) else None
@@ -656,7 +874,6 @@ class AIChatCollector:
                     provider="antigravity",
                     path=path,
                     source_key=f"antigravity:{path}",
-                    error_label=f"antigravity:{conv_id}",
                     parse_fn=lambda recs, st, cid=conv_id, p=path: parse_antigravity_records(
                         recs, conversation_id=cid, path=p, state=st
                     ),
@@ -675,6 +892,8 @@ class AIChatCollector:
                 report.sources_scanned += 1
                 source_key = f"codex:{path}"
                 cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+                if cp and "boundary" not in (cp.get("cursor") or {}):
+                    cp = None
                 is_compressed = path.suffix in {".zst", ".zstd"}
                 try:
                     if self._stat_matches_checkpoint(
@@ -685,16 +904,15 @@ class AIChatCollector:
                         require_full_offset=not is_compressed,
                     ):
                         report.sources_unchanged += 1
+                        _report_jsonl_gaps(report, "codex", cp)
                         continue
                     prev_cursor = (cp or {}).get("cursor") or {}
                     prev_state = prev_cursor.get("state") if isinstance(prev_cursor, dict) else None
-                    cp_inode = int((cp or {}).get("inode") or 0)
                     cp_offset = int((cp or {}).get("byte_offset") or 0)
+                    before, original = _start_read(path, st_ino)
                     can_resume = (
                         not is_compressed
-                        and cp is not None
-                        and cp_inode == st_ino
-                        and 0 < cp_offset <= st_size
+                        and _resume_jsonl(cp, path, before.st_ino, before.st_size)
                         and isinstance(prev_state, dict)
                         and prev_state.get("format_version") == 1
                     )
@@ -705,8 +923,6 @@ class AIChatCollector:
                         state=prev_state if can_resume else None,
                         state_out=next_state,
                     )
-                    self._emit(sink, events, report)
-                    provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
                     raw_next_offset = next_state.get("next_offset")
                     saved_offset = (
                         raw_next_offset
@@ -715,23 +931,27 @@ class AIChatCollector:
                         and raw_next_offset >= 0
                         else st_size
                     )
-                    persisted_state = {
-                        k: v for k, v in next_state.items() if k != "next_offset"
-                    }
+                    malformed = next_state.pop("malformed", 0)
+                    next_state.pop("next_offset", None)
+                    boundary = _verified_boundary(path, before, original, offset=saved_offset)
+                    self._emit(sink, events, report)
+                    provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
                     saved_cp = checkpoints.put(
                         self.name,
                         source_key,
-                        inode=st_ino,
-                        file_size=st_size,
-                        mtime_ns=mtime_ns,
+                        inode=before.st_ino,
+                        file_size=before.st_size,
+                        mtime_ns=before.st_mtime_ns,
                         byte_offset=saved_offset,
-                        cursor={"state": persisted_state},
+                        cursor={"state": next_state, "boundary": boundary, "malformed": malformed},
                     )
+                    _report_jsonl_gaps(report, "codex", saved_cp)
                     if cp_cache is not None:
                         cp_cache[source_key] = saved_cp
-                except (OSError, ValueError) as exc:
+                except _CAPTURE_ERRORS as exc:
                     report.skipped_errors += 1
-                    report.errors.append(f"codex:{path.name}: {exc}")
+                    report.gap("codex", "read_or_delivery_error")
+                    report.errors.append(f"codex: {type(exc).__name__}")
 
         # 3. Claude Code (true incremental JSONL tailing)
         if "claude" in enabled:
@@ -741,7 +961,6 @@ class AIChatCollector:
                     provider="claude",
                     path=path,
                     source_key=f"claude:{path}",
-                    error_label=f"claude:{path.name}",
                     parse_fn=lambda recs, st, p=path: parse_claude_code_records(
                         recs, path=p, state=st
                     ),
@@ -766,7 +985,6 @@ class AIChatCollector:
                     provider=prov,
                     path=path,
                     source_key=f"{prov}:{path}",
-                    error_label=f"{prov}:{path.name}",
                     parse_fn=lambda recs, st, pr=prov, p=path: parse_workbuddy_or_qclaw_records(
                         pr, recs, path=p, state=st
                     ),
@@ -786,7 +1004,6 @@ class AIChatCollector:
                     provider="deepseek",
                     path=path,
                     source_key=f"deepseek:{path}",
-                    error_label=f"deepseek:{path.name}",
                     parse_fn=lambda recs, st, p=path: parse_deepseek_records(
                         recs, path=p, state=st
                     ),
@@ -798,20 +1015,23 @@ class AIChatCollector:
                     stat_tuple=(mtime_ns, st_ino, st_size),
                 )
 
-        # 6. Cursor global state.vscdb (read-only incremental composer cursor + WAL freshness)
-        if (
-            "cursor" in enabled
-            and self.paths.cursor_global_db
-            and self.paths.cursor_global_db.is_file()
-            and self._db_within_since_days(self.paths.cursor_global_db)
-        ):
-            db_path = self.paths.cursor_global_db
+        # 6–7. SQLite stores. Save the logical cursor only after delivery and
+        # never mark an unreadable WAL as unchanged.
+        for provider, db_path in (("cursor", self.paths.cursor_global_db), ("opencode", self.paths.opencode_db)):
+            if provider not in enabled or not db_path or not db_path.is_file() or not self._db_within_since_days(db_path):
+                continue
             report.sources_scanned += 1
-            source_key = f"cursor:{db_path}"
+            source_key = f"{provider}:{db_path}"
             cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
             try:
                 fresh = self._db_freshness(db_path)
-                if fresh is not None and self._stat_matches_checkpoint(
+                cursor = (cp or {}).get("cursor") or {}
+                # Older cursors only proved that a message ID had appeared.
+                # Revisit the snapshot once to recover previously frozen replies.
+                if cursor.get("reader_version") != 2:
+                    cursor = {}
+                previous = cursor.get("progress") or {}
+                if fresh is not None and "progress" in cursor and self._stat_matches_checkpoint(
                     cp,
                     inode=fresh[0],
                     file_size=fresh[1],
@@ -821,116 +1041,45 @@ class AIChatCollector:
                     wal_mtime_ns=fresh[5],
                 ):
                     report.sources_unchanged += 1
-                else:
-                    seen_counts = ((cp or {}).get("cursor") or {}).get("composer_counts") or {}
-                    events, next_counts = parse_cursor_db(
-                        db_path,
-                        workspaces_dir=self.paths.cursor_workspaces,
-                        seen_header_counts=seen_counts,
-                    )
-                    self._emit(sink, events, report)
-                    provider_counts["cursor"] = provider_counts.get("cursor", 0) + len(events)
-                    if fresh is not None:
-                        st_ino, st_size, st_mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh
-                        saved_cp = checkpoints.put(
-                            self.name,
-                            source_key,
-                            inode=st_ino,
-                            file_size=st_size,
-                            mtime_ns=st_mtime_ns,
-                            cursor={
-                                "composer_counts": next_counts,
-                                "wal_ino": wal_ino,
-                                "wal_size": wal_size,
-                                "wal_mtime_ns": wal_mtime_ns,
-                            },
+                    report.gap(provider, "pending_bodies", previous.get("pending_bodies", 0))
+                    continue
+                if fresh and cp and cp.get("inode") not in (0, fresh[0]):
+                    previous, cursor = {}, {}
+                with sqlite_chat_progress(previous) as progress:
+                    if provider == "cursor":
+                        events, counts = parse_cursor_db(
+                            db_path, workspaces_dir=self.paths.cursor_workspaces,
+                            seen_header_counts=cursor.get("composer_counts") or {},
                         )
-                        if cp_cache is not None:
-                            cp_cache[source_key] = saved_cp
-                    elif next_counts != seen_counts:
-                        saved_cp = checkpoints.put(
-                            self.name,
-                            source_key,
-                            inode=0,
-                            file_size=0,
-                            mtime_ns=0,
-                            cursor={
-                                "composer_counts": next_counts,
-                                "wal_ino": -1,
-                                "wal_size": -1,
-                                "wal_mtime_ns": -1,
-                            },
+                        logical: dict[str, Any] = {"composer_counts": counts}
+                    else:
+                        events, next_ts = parse_opencode_db(
+                            db_path, after_time_created=int(cursor.get("max_time_created") or 0)
                         )
-                        if cp_cache is not None:
-                            cp_cache[source_key] = saved_cp
+                        logical = {"max_time_created": next_ts}
+                report.gap(provider, "pending_bodies", progress.get("pending_bodies", 0))
+                self._emit(sink, events, report)
+                provider_counts[provider] = provider_counts.get(provider, 0) + len(events)
+                inode, size, mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh or (0, 0, 0, -1, -1, -1)
+                checkpoints.put(
+                    self.name,
+                    source_key,
+                    inode=inode,
+                    file_size=size,
+                    mtime_ns=mtime_ns,
+                    cursor={
+                        **logical,
+                        "reader_version": 2,
+                        "progress": progress,
+                        "wal_ino": wal_ino,
+                        "wal_size": wal_size,
+                        "wal_mtime_ns": wal_mtime_ns,
+                    },
+                )
             except Exception as exc:  # noqa: BLE001
                 report.skipped_errors += 1
-                report.errors.append(f"cursor: {exc}")
-
-        # 7. OpenCode SQLite DB (read-only incremental time_created cursor + WAL freshness)
-        if (
-            "opencode" in enabled
-            and self.paths.opencode_db
-            and self.paths.opencode_db.is_file()
-            and self._db_within_since_days(self.paths.opencode_db)
-        ):
-            db_path = self.paths.opencode_db
-            report.sources_scanned += 1
-            source_key = f"opencode:{db_path}"
-            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-            try:
-                fresh = self._db_freshness(db_path)
-                if fresh is not None and self._stat_matches_checkpoint(
-                    cp,
-                    inode=fresh[0],
-                    file_size=fresh[1],
-                    mtime_ns=fresh[2],
-                    wal_ino=fresh[3],
-                    wal_size=fresh[4],
-                    wal_mtime_ns=fresh[5],
-                ):
-                    report.sources_unchanged += 1
-                else:
-                    after_ts = int(((cp or {}).get("cursor") or {}).get("max_time_created") or 0)
-                    events, next_ts = parse_opencode_db(db_path, after_time_created=after_ts)
-                    self._emit(sink, events, report)
-                    provider_counts["opencode"] = provider_counts.get("opencode", 0) + len(events)
-                    if fresh is not None:
-                        st_ino, st_size, st_mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh
-                        saved_cp = checkpoints.put(
-                            self.name,
-                            source_key,
-                            inode=st_ino,
-                            file_size=st_size,
-                            mtime_ns=st_mtime_ns,
-                            cursor={
-                                "max_time_created": next_ts,
-                                "wal_ino": wal_ino,
-                                "wal_size": wal_size,
-                                "wal_mtime_ns": wal_mtime_ns,
-                            },
-                        )
-                        if cp_cache is not None:
-                            cp_cache[source_key] = saved_cp
-                    elif next_ts != after_ts:
-                        saved_cp = checkpoints.put(
-                            self.name,
-                            source_key,
-                            inode=0,
-                            file_size=0,
-                            mtime_ns=0,
-                            cursor={
-                                "max_time_created": next_ts,
-                                "wal_ino": -1,
-                                "wal_size": -1,
-                                "wal_mtime_ns": -1,
-                            },
-                        )
-                        if cp_cache is not None:
-                            cp_cache[source_key] = saved_cp
-            except Exception as exc:  # noqa: BLE001
-                report.skipped_errors += 1
-                report.errors.append(f"opencode: {exc}")
+                report.gap(provider, "read_or_delivery_error")
+                report.errors.append(f"{provider}: {type(exc).__name__}")
 
         # 8. Gemini CLI local session JSONs (`~/.gemini/tmp/**/chats/session-*.json`)
         if "gemini_cli" in enabled:
@@ -940,16 +1089,27 @@ class AIChatCollector:
                 source_key = f"gemini_cli:{path}"
                 cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
                 try:
-                    if self._stat_matches_checkpoint(
+                    revisions = ((cp or {}).get("cursor") or {}).get("revisions")
+                    if isinstance(revisions, dict) and self._stat_matches_checkpoint(
                         cp, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
                     ):
                         report.sources_unchanged += 1
                         continue
-                    prev_seen = ((cp or {}).get("cursor") or {}).get("seen_source_ids") or []
-                    events, all_source_ids = parse_gemini_session_file(
-                        path,
-                        seen_source_ids=prev_seen if isinstance(prev_seen, list) else None,
-                    )
+                    # A JSON snapshot can replace a partial answer in place
+                    # without adding a message or changing its native ID.
+                    snapshot, _ = parse_gemini_session_file(path)
+                    previous = revisions if isinstance(revisions, dict) else {}
+                    current: dict[str, str] = {}
+                    events = []
+                    for ev in snapshot:
+                        key, digest = ev.provenance.source_id, ev.content["source_hash"]
+                        if key in current:
+                            if current[key] != digest:
+                                raise ValueError("ambiguous transcript revision")
+                            continue
+                        current[key] = digest
+                        if previous.get(key) != digest:
+                            events.append(ev)
                     self._emit(sink, events, report)
                     provider_counts["gemini_cli"] = provider_counts.get("gemini_cli", 0) + len(events)
                     saved_cp = checkpoints.put(
@@ -959,17 +1119,43 @@ class AIChatCollector:
                         file_size=st_size,
                         mtime_ns=mtime_ns,
                         byte_offset=st_size,
-                        cursor={"seen_source_ids": all_source_ids},
+                        cursor={"revisions": current},
                     )
                     if cp_cache is not None:
                         cp_cache[source_key] = saved_cp
-                except (OSError, ValueError) as exc:
+                except _CAPTURE_ERRORS as exc:
                     report.skipped_errors += 1
-                    report.errors.append(f"gemini_cli:{path.name}: {exc}")
+                    report.gap("gemini_cli", "read_or_delivery_error")
+                    report.errors.append(f"gemini_cli: {type(exc).__name__}")
 
-        if report.skipped_errors > 0 and report.created == 0 and report.sources_scanned > 0:
+        # Explicit desktop stores use stable message IDs and revision fingerprints.
+        for provider, root in self._opt_in_stores().items():
+            try:
+                files, total = self._store_files(provider, root)
+                if not total:
+                    report.gap(provider, "no_transcript_replicas")
+            except (OSError, ValueError) as exc:
+                report.skipped_errors += 1
+                report.gap(provider, "unreadable_store")
+                report.errors.append(f"{provider}: {type(exc).__name__}")
+                continue
+            for path in files:
+                try:
+                    self._sync_store(provider, path, sink, checkpoints, report)
+                except (*_CAPTURE_ERRORS, RecursionError) as exc:
+                    report.skipped_errors += 1
+                    report.gap(provider, "read_or_delivery_error")
+                    report.errors.append(f"{provider}: {type(exc).__name__}")
+
+        if report.skipped_errors:
             report.status = "degraded"
         summary = ", ".join(f"{k}:{v}" for k, v in sorted(provider_counts.items())) or "no new turns"
         report.watermark = f"scanned={report.sources_scanned},unchanged={report.sources_unchanged}"
         report.message = f"AI chat sync ({summary}); skipped_errors={report.skipped_errors}"
+        if report.gaps:
+            report.message += "; gaps=" + ",".join(
+                f"{provider}.{reason}:{count}"
+                for provider, reasons in sorted(report.gaps.items())
+                for reason, count in sorted(reasons.items())
+            )
         return report

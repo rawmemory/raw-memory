@@ -63,7 +63,7 @@ def smoke(dist, profile):
     from bench_browser_attention import STORY, browser_run, events, wait_for_events
 
     recipe = json.loads(profile.read_text())
-    with browser_run(dist, profile, False) as (root, page, worker, origin, _):
+    with browser_run(dist, profile, False) as (root, page, worker, origin, hub):
         def notes(rows):
             return [r for r in rows if r["kind"] == "content_note"]
 
@@ -97,15 +97,22 @@ def smoke(dist, profile):
         heading.click(button="right")
         choose(worker)
         wait_for_events(root, page, lambda rows: len(notes(rows)) >= 1)
+        page.get_by_text("已记下这个网页", exact=True).wait_for()
         heading.select_text()
         heading.click(button="right", position={"x": 24, "y": 25})
         selection = page.evaluate("getSelection().toString().trim()")
         assert selection == "Reading experiment"
         choose(worker, selectionText=selection)
         wait_for_events(root, page, lambda rows: len(notes(rows)) >= 2)
-        page.get_by_text("选段已标为对我有用").wait_for()
+        page.get_by_text("已记下这段文字", exact=True).wait_for()
+        receipt = page.locator("#context-hub-note-feedback")
+        assert receipt.count() == 1
+        bounds = receipt.bounding_box()
+        assert bounds["x"] >= 7 and bounds["y"] < 140 and bounds["width"] < 260
+        assert page.evaluate("getSelection().toString().trim()") == selection
         page.get_by_role("button", name="撤销", exact=True).click()
         wait_for_events(root, page, lambda rows: len(notes(rows)) == 1)
+        page.get_by_text("已撤销标记", exact=True).wait_for()
         assert notes(events(root))[0]["context"]["note_target"] == "page"
         heading.select_text()
         heading.click(button="right", position={"x": 24, "y": 25})
@@ -118,10 +125,12 @@ def smoke(dist, profile):
         choose(worker)
         page.wait_for_timeout(250)
         assert len(notes(events(root))) == 2
+        page.get_by_text("此页未开启采集，未能标记", exact=True).wait_for()
         visit(origin + "/home?token=PRIVATE")
         card.click(button="right", position={"x": 16, "y": 48})
         choose(worker)
         wait_for_events(root, page, lambda rows: len(notes(rows)) >= 3)
+        page.get_by_text("已记下这条帖子", exact=True).wait_for()
         page.goto("about:blank")
         rows = events(root)
         assert not any(r["kind"] == "feed_reaction" for r in rows)
@@ -138,7 +147,42 @@ def smoke(dist, profile):
             [".venv/bin/python", __file__, "--check-workbench", str(root)],
             env={**os.environ, "HOME": str(root), "CFFIXED_USER_HOME": str(root)}, check=True, timeout=30,
         )
+        # A modal makes controls outside it inert, even if their popover is visible.
+        visit(STORY)
+        page.set_viewport_size({"width": 330, "height": 245})
+        page.emulate_media(reduced_motion="reduce")
+        page.evaluate("""() => {
+            const dialog = document.createElement('dialog');
+            dialog.style.cssText = 'margin:0;inset:0;width:100%;max-width:none;height:100%;'
+              + 'max-height:none;padding:0;border:0';
+            dialog.textContent = 'Sample article';
+            document.body.append(dialog);
+            dialog.showModal();
+        }""")
+        page.mouse.click(322, 232, button="right")
+        choose(worker)
+        page.get_by_text("已记下这个网页", exact=True).wait_for()
+        bounds = receipt.bounding_box()
+        assert bounds["x"] + bounds["width"] <= 323 and bounds["y"] + bounds["height"] < 232
+        page.get_by_role("button", name="撤销", exact=True).click()
+        page.get_by_text("已撤销标记", exact=True).wait_for()
+        page.evaluate("document.querySelector('dialog').close()")
+        assert len(notes(events(root))) == 3
+
+        # The same gesture while the isolated Hub is offline must not report delivery.
+        hub.terminate()
+        hub.wait(timeout=15)
+        heading.click(button="right")
+        choose(worker)
+        page.get_by_text("已暂存，稍后自动写入", exact=True).wait_for(timeout=25_000)
+        page.get_by_role("button", name="撤销", exact=True).click()
+        page.get_by_text("已撤销标记", exact=True).wait_for(timeout=25_000)
+        assert worker.evaluate("""async () => {
+            const key = 'context_hub_event_spool_v1';
+            return !(await chrome.storage.local.get(key))[key]?.some(e => e.kind === 'content_note');
+        }""")
         print(json.dumps({"notes": len(marks), "noted_objects": 2, "site_reactions": 0, "undo_reapply": True,
+                          "modal_undo": True, "offline_undo": True,
                           "native_menu_registered": True, "menu_callback_simulated": True}))
 
 

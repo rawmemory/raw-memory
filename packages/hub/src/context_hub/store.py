@@ -11,14 +11,24 @@ import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import browser_discovery, browser_ingest, live_state, voice_privacy
+from . import (
+    archive_references,
+    browser_discovery,
+    browser_ingest,
+    desktop_context,
+    live_state,
+    replay_guards,
+    voice_privacy,
+    work_lifecycle,
+)
 from . import evidence_withdrawal as withdrawal
+from . import relations as cc_relations
 from .agent_catalog import catalog_entries
 from .anchors import (
     canonicalize_url,
@@ -37,11 +47,13 @@ from .blob_store import (
     extract_query_centered_snippet,
 )
 from .browser_quality import is_placeholder
-from .context_pack import ContextSections, fit_profiles
+from .context_pack import ContextSections, fit_profiles, format_evidence_signal_tags
 from .context_pack import approx_tokens as _approx_tokens
 from .conversation_signals import agent_episode_title, is_pseudo_self_turn, project_reply
 from .curation_health import check_generated_index, curation_funnel
 from .curation_safety import derivative_allowed, eligible_annotations, review_bound_sources
+from .device_identity import equivalent_device_ids
+from .entity_registry import EntityRegistry
 from .episode_ranking import visible_page
 from .evidence_visibility import (
     Withheld,
@@ -66,6 +78,16 @@ from .markdown_sync import (
 from .markdown_sync import (
     render_hot_memory_index as _render_hot_memory_index,
 )
+from .meeting_context import (
+    VOICE_CONTROL_KINDS,
+    build_voice_speaker_context_bundle,
+    build_voice_speaker_context_bundles,
+    find_overlapping_meetings,
+    find_overlapping_peer_meetings,
+    find_overlapping_voice_events,
+    is_meeting_candidate_row,
+    is_meeting_source,
+)
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -77,6 +99,7 @@ from .models import (
     RawEventIn,
     UserProfileIn,
     classify_transcript_verification,
+    extract_signal_metadata,
     new_ulid,
     now_ms,
     strictest_tier,
@@ -99,6 +122,7 @@ from .project_resolver import (
     project_from_path,
 )
 from .project_search import current_anchors, refresh_headers
+from .raw_log import REVISION as ARCHIVE_REVISION
 from .raw_log import RawLog
 from .scene_location import agent_voice_record
 from .speaker_review import automatic, spoken_notes, unconfirmed_words
@@ -217,6 +241,20 @@ CREATE TABLE IF NOT EXISTS voice_capture_aliases (
     source_id TEXT PRIMARY KEY COLLATE NOCASE,
     raw_id TEXT NOT NULL REFERENCES raw_events(id)
 );
+
+-- Preserve cross-source identity through redaction of a deleted turn. Never
+-- retain the conversation text, title or native ID in the alias index.
+CREATE TABLE IF NOT EXISTS ai_turn_aliases (
+    alias_hash TEXT PRIMARY KEY,
+    raw_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ai_alias_raw ON ai_turn_aliases(raw_id);
+
+-- A fresh L1 omits tombstoned raw rows. Keep only opaque transport keys
+-- from their L0 records so an automatic rescan cannot recreate them.
+CREATE TABLE IF NOT EXISTS ai_withdrawn_keys (
+    source_hash TEXT PRIMARY KEY
+) WITHOUT ROWID;
 
 -- A queue entry carries no recording content, verdict, or model output.
 -- Replacing it moves an unanswered clip to the tail without revising Raw.
@@ -570,7 +608,7 @@ CREATE TABLE IF NOT EXISTS entity_edges (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_edges_item ON entity_edges(item_kind, item_id);
 CREATE INDEX IF NOT EXISTS idx_entity_edges_kind_entity ON entity_edges(item_kind, entity, item_id);
-"""
+""" + cc_relations.RELATIONS_SCHEMA_SQL
 
 _HYGIENE_USER_REQUEST_PAIR_RE = re.compile(
     r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>",
@@ -650,7 +688,6 @@ def _is_external_untrusted_source(source: str, actor: str | None) -> bool:
 
 EPISODE_GAP_MS = 30 * 60 * 1000  # 30 minutes
 CLIPBOARD_WINDOW_BEFORE_MS = 30 * 60 * 1000
-CLIPBOARD_WINDOW_AFTER_MS = 5 * 60 * 1000
 RELATED_WINDOW_MS = 15 * 60 * 1000
 _DESKTOP_AMBIENT_SOURCES = frozenset({"ai_chat", "browser", "clipboard", "window"})
 _LIVE_STATE_ONLY_SOURCES = frozenset({"calendar.local"})
@@ -702,6 +739,24 @@ def _resolve_event_content_hash(
         event.get("t_end"),
         valid_until,
     )
+
+
+def _cloud_turn_keys(event: dict[str, Any], *, withdrawing: bool = False) -> set[str]:
+    context = event.get("context") or {}
+    if event.get("source") != "ai_chat" or context.get("capture_method") not in {"web_dom", "archive"}:
+        return set()
+    prov = event["provenance"]
+    keys = {prov["source_id"]}
+    for key in ("message_id", "web_message_id"):
+        if context.get("native_session_id") and context.get(key):
+            keys.add(f"{context['native_session_id']}:{context[key]}")
+    # ID-less retries cannot identify a withdrawn row after a window shift.
+    # The additional tombstone is only consulted for those legacy requests.
+    if withdrawing and context.get("identity_source") == "rendered_key":
+        digest = (event.get("content") or {}).get("source_hash")
+        if digest and context.get("native_session_id") and context.get("role"):
+            keys.add(f"{context['native_session_id']}:weak~{context['role']}~{digest}")
+    return {hashlib.sha256((prov["connector"] + "\n" + key).encode()).hexdigest() for key in keys}
 
 
 def _extract_title_and_body(event: dict[str, Any]) -> tuple[str, str]:
@@ -759,12 +814,24 @@ class _ReadSnapshot(threading.local):
 class HubStore:
     """Unified L0-L3 storage engine for Context Hub v2."""
 
-    def __init__(self, data_dir: Path, *, in_memory: bool = False, read_only: bool = False):
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        in_memory: bool = False,
+        read_only: bool = False,
+        local_device_aliases: Iterable[str] | None = None,
+    ):
         if in_memory and read_only:
             raise ValueError("Cannot combine in_memory=True and read_only=True")
         self.data_dir = Path(data_dir)
         self.in_memory = in_memory
         self.read_only = read_only
+        self._local_device_aliases: frozenset[str] | None = (
+            frozenset(str(a).strip() for a in local_device_aliases if str(a or "").strip())
+            if local_device_aliases is not None
+            else None
+        )
         self._mem_conn: sqlite3.Connection | None = None
         self._batch = _WriteBatch()
         self._read_snapshot = _ReadSnapshot()
@@ -785,7 +852,11 @@ class HubStore:
             self.data_dir / "markdown",
             create=not read_only and not is_markdown_memory_active(self.data_dir),
         )
-        self.project_resolver = ProjectResolver(self.data_dir / "project_aliases.json")
+        self.entity_registry = EntityRegistry(self.data_dir)
+        self.project_resolver = ProjectResolver(
+            self.data_dir / "project_aliases.json",
+            registry=self.entity_registry,
+        )
         if in_memory:
             mem = sqlite3.connect(":memory:", timeout=20, isolation_level=None)
             mem.row_factory = sqlite3.Row
@@ -807,7 +878,13 @@ class HubStore:
         if not read_only:
             with self._tx(write=True) as conn:
                 self._seed_default_privacy_rules(conn)
+                if not in_memory:
+                    replay_guards.bootstrap(conn, self.raw_log)
             withdrawal.flush_updates(self)
+
+    def resolve_device_id_aliases(self, device_id: str | None) -> list[str]:
+        """Resolve local equivalent `device_id`s for cross-channel joins while isolating remote devices."""
+        return equivalent_device_ids(device_id, local_aliases=self._local_device_aliases)
 
     def close(self) -> None:
         if self._read_snapshot.conn is not None and self._read_snapshot.conn is not self._mem_conn:
@@ -938,6 +1015,11 @@ class HubStore:
         else:
             self.raw_log.append(event)
 
+    def _archive_edition(self, event: dict[str, Any], revision: int) -> None:
+        provenance = event["provenance"]
+        extra = {**provenance.get("extra", {}), ARCHIVE_REVISION: revision}
+        self._append_raw_event({**event, "provenance": {**provenance, "extra": extra}})
+
     def _after_commit(self, materialize: Callable[[], None]) -> None:
         """Never publish a Markdown view of an uncommitted or rolled-back curation."""
         if self._batch.conn is None:
@@ -947,6 +1029,7 @@ class HubStore:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> list[str]:
+        from .context_changes import install as install_context_changes
         cols = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)").fetchall()}
         if "body_blob_sha256" not in cols:
             conn.execute("ALTER TABLE raw_events ADD COLUMN body_blob_sha256 TEXT")
@@ -977,6 +1060,18 @@ class HubStore:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_time_source "
             "ON raw_events(t_start, source) WHERE deleted = 0"
+        )
+        existing_mtg_idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_raw_meeting_time'"
+        ).fetchone()
+        if existing_mtg_idx and "'calendar.'" not in str(existing_mtg_idx[0] or ""):
+            conn.execute("DROP INDEX IF EXISTS idx_raw_meeting_time")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_meeting_time "
+            "ON raw_events(t_start DESC, t_end) "
+            "WHERE deleted = 0 AND ("
+            "(source >= 'calendar.' AND source < 'calendar/') "
+            "OR (source >= 'meetings.' AND source < 'meetings/'))"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown_cov "
@@ -1084,6 +1179,10 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_raw_source_session "
             "ON raw_events(source, json_extract(event_json, '$.context.session_id'), t_end DESC)"
         )
+        cc_relations.ensure_relations_schema(conn)
+        desktop_context.install(conn)
+        install_context_changes(conn)
+        replay_guards.install(conn)
         return dropped_redundant
 
     @contextmanager
@@ -1430,6 +1529,7 @@ class HubStore:
         *,
         write_l0: bool = True,
         sync_md: bool = False,
+        _defer_generated_links: bool = False,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
         if model.source == "browser" and write_l0:
@@ -1443,6 +1543,8 @@ class HubStore:
             and model.context.get("capture_method") == "mv3"
         )
         event = model.model_dump(exclude_none=True)
+        # Edition numbers are assigned by the local archive writer only.
+        event["provenance"].get("extra", {}).pop(ARCHIVE_REVISION, None)
         now = now_ms()
         event.setdefault("id", new_ulid("ev_"))
         event.setdefault("t_end", event["t_start"])
@@ -1467,6 +1569,7 @@ class HubStore:
                 )
             return {"status": "existing", "restricted": changed}
 
+        desktop_context.strip_derived(event)
         # Normalize URL if present
         content = event.setdefault("content", {})
         if content.get("url") and not content.get("url_norm"):
@@ -1476,17 +1579,24 @@ class HubStore:
 
         # Normalize / resolve human-readable project slug
         context = event.setdefault("context", {})
-        if event["source"] == "calendar.local":
+        # Losslessly preserve optional top-level signal/artifact/project hints inside `context`
+        # so both L0 JSONL and L1 SQLite views expose them consistently with zero schema migration.
+        for _meta_key in ("signal_hint", "signal_strength", "artifact_stage", "project_hint"):
+            _top_val = event.get(_meta_key)
+            if _top_val and not context.get(_meta_key):
+                context[_meta_key] = _top_val
+        if str(event["source"]).startswith("calendar."):
             # Prevent calendar / reminder list names (e.g. "US Holidays") from polluting
-            # anchors or global projects (even when sent by older calendar connector plugins).
-            if _is_calendar_name_project(
-                event.get("project"), context.get("calendar"), context.get("list")
-            ):
-                event.pop("project", None)
-            if _is_calendar_name_project(
-                context.get("project"), context.get("calendar"), context.get("list")
-            ):
-                context.pop("project", None)
+            # anchors or global projects (even when sent via `project` or `project_hint`).
+            for _cal_key in ("project", "project_hint"):
+                if _is_calendar_name_project(
+                    event.get(_cal_key), context.get("calendar"), context.get("list")
+                ):
+                    event.pop(_cal_key, None)
+                if _is_calendar_name_project(
+                    context.get(_cal_key), context.get("calendar"), context.get("list")
+                ):
+                    context.pop(_cal_key, None)
 
         # Repeated timeline URLs and foreground checkpoints are not topic
         # evidence. Keep their raw text searchable by the owner, without
@@ -1496,7 +1606,7 @@ class HubStore:
             event.pop("episode_id", None)
             context.pop("project", None)
         anchors = [] if observation else extract_anchors(event)
-        if event["source"] == "calendar.local" and anchors:
+        if str(event["source"]).startswith("calendar.") and anchors:
             anchors = [
                 a
                 for a in anchors
@@ -1517,7 +1627,14 @@ class HubStore:
             if automatic(context):
                 for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
                     context.pop(key, None)
-        project = None if observation else self.project_resolver.resolve(event, anchors)
+        cloud_chat = event["source"] == "ai_chat" and context.get("capture_method") in {"web_dom", "archive"}
+        if cloud_chat:
+            if write_l0:
+                context["capture_revision"] = 1
+            # The page title, body and nearby unrelated sessions are not workspace evidence.
+            project = self.project_resolver.resolve({"project": event["project"]}) if event.get("project") else None
+        else:
+            project = None if observation else self.project_resolver.resolve(event, anchors)
         if project:
             event["project"] = project
             context["project"] = project
@@ -1527,28 +1644,34 @@ class HubStore:
         with self._tx(True) as conn:
             # Cross-channel project attribution fallback: if unattributed (e.g. clipboard),
             # inherit project from a strongly attributed event within ±10 min on the same device.
-            # Exclude scheduled `calendar.local` and ambient/spoken `voice` events whose timestamps
+            # Exclude scheduled `calendar.*`, `tasks.*` and ambient/spoken `voice` events whose timestamps
             # do not imply active desktop coding on whatever project happens to be open.
-            if (not observation and not project and event.get("device_id")
-                    and event.get("source") not in {"calendar.local", "voice"}):
-                nearby_proj = conn.execute(
-                    """SELECT project FROM raw_events
-                       WHERE deleted=0 AND project IS NOT NULL AND device_id=?
-                         AND source IN ('ai_chat', 'browser', 'window')
-                         AND t_start BETWEEN ? AND ?
-                       ORDER BY ABS(t_start - ?) ASC LIMIT 1""",
-                    (
-                        event["device_id"],
-                        event["t_start"] - 10 * 60 * 1000,
-                        event["t_start"] + 10 * 60 * 1000,
-                        event["t_start"],
-                    ),
-                ).fetchone()
-                if nearby_proj and nearby_proj["project"]:
-                    project = str(nearby_proj["project"])
-                    event["project"] = project
-                    context["project"] = project
-                    context["project_inferred"] = True
+            if (not cloud_chat and not observation and not project and event.get("device_id")
+                    and not str(event.get("source") or "").startswith(("calendar.", "tasks."))
+                    and event.get("source") != "voice"):
+                dev_ids = self.resolve_device_id_aliases(event.get("device_id"))
+                if dev_ids:
+                    dev_ph = ",".join("?" for _ in dev_ids)
+                    nearby_proj = conn.execute(
+                        f"""SELECT project FROM raw_events
+                           WHERE deleted=0 AND project IS NOT NULL AND device_id IN ({dev_ph})
+                             AND privacy_tier='shareable' AND (valid_until IS NULL OR valid_until>?)
+                             AND source IN ('ai_chat', 'browser')
+                             AND t_start BETWEEN ? AND ?
+                           ORDER BY ABS(t_start - ?) ASC LIMIT 1""",
+                        (
+                            *dev_ids,
+                            now,
+                            event["t_start"] - 10 * 60 * 1000,
+                            event["t_start"],
+                            event["t_start"],
+                        ),
+                    ).fetchone()
+                    if nearby_proj and nearby_proj["project"]:
+                        project = str(nearby_proj["project"])
+                        event["project"] = project
+                        context["project"] = project
+                        context["project_inferred"] = True
 
             if project and f"project:{project}" not in anchors:
                 anchors.append(f"project:{project}")
@@ -1571,6 +1694,9 @@ class HubStore:
                 event["privacy"]["locked"] = True
 
             prov = event["provenance"]
+            if write_l0 and event["source"] == "browser" and event["kind"] == "search_query":
+                browser_ingest.inherit_daily_search_policy(conn, event)
+                tier = event["privacy"]["tier"]
             if is_low_signal_browser_record(event):
                 if context.get("curation_tier") not in ("curated", "manual"):
                     context["curation_tier"] = "low_signal"
@@ -1588,8 +1714,21 @@ class HubStore:
                     "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
                     (event["source"], prov["connector"], prov["source_id"]),
                 ).fetchone()
+            if cloud_chat and existing is None and write_l0:
+                for source_hash in _cloud_turn_keys(event):
+                    if conn.execute("SELECT 1 FROM ai_withdrawn_keys WHERE source_hash=?", (source_hash,)).fetchone():
+                        raise HubStoreError("Source record was deleted", 410)
             if mv3 and existing is None:
                 browser_ingest.check_visit(conn, event)
+            if existing is None and replay_guards.deleted(conn, event):
+                raise HubStoreError("Source record was deleted", 410)
+            if archive_references.restricted(conn, event):
+                tier = "local_only"
+                event["privacy"].update(tier=tier, locked=True)
+            if target_id := archive_references.withdrawn_target(conn, event):
+                self._update_raw_privacy_tx(
+                    conn, target_id, "local_only", now, lock=True, record_override=write_l0,
+                )
             valid_until = _extract_valid_until(event)
             # An older producer may omit the TTL, even on an edited payload.
             # Missing information cannot extend a previously bounded record.
@@ -1621,6 +1760,18 @@ class HubStore:
                 old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
                 old_privacy = old_payload.get("privacy") or {}
                 old_ctx = old_payload.get("context") or {}
+                if (event["source"].startswith("meetings.") and old_ctx.get("has_transcript") is True
+                        and context.get("has_transcript") is not True
+                        and context.get("transcript_revoked") is not True):
+                    # A retried partial fetch or a lost collector checkpoint
+                    # cannot erase a good transcript. Still honor a tighter ACL.
+                    stricter = strictest_tier([existing["privacy_tier"], tier])
+                    if stricter != existing["privacy_tier"]:
+                        kept = self._update_raw_privacy_tx(
+                            conn, existing["id"], stricter, now, lock=True, record_override=write_l0,
+                        )
+                        return {"status": "updated", "event": kept, "episode_id": existing["episode_id"]}
+                    return {"status": "existing", "event": self._hydrate_raw(conn, existing)}
                 # Machine retries, including differently formatted text, cannot
                 # supersede a human correction. A later restriction still wins.
                 if (event["source"] == "voice" and old_ctx.get("transcript_status") == "human_verified"
@@ -1677,6 +1828,35 @@ class HubStore:
                     metadata_changed = not older_snapshot
                     tier = strictest_tier([existing["privacy_tier"], tier])
                     event["privacy"]["tier"] = tier
+                elif event["source"] == "ai_chat" and context.get("capture_method") == "local_store":
+                    # A later partial cache must not unlink an already verified reply.
+                    if context.get("prompt_missing") and old_ctx.get("capture_method") == "local_store" and not old_ctx.get("prompt_missing"):
+                        context.pop("prompt_missing", None)
+                        context["origin"] = old_ctx.get("origin", "user")
+                        context["incomplete"] = bool(context.get("attachment_count"))
+                    metadata_changed = any(old_ctx.get(k) != context.get(k) for k in (
+                        "prompt_missing", "incomplete", "attachment_count", "timestamp_status", "session_title",
+                    ))
+                elif cloud_chat:
+                    # L0 files are ordered by message date. Correcting an
+                    # observation to an earlier send time moves the newest
+                    # revision *before* the original file during replay.
+                    previous_revision = int(old_ctx.get("capture_revision") or 0)
+                    if write_l0:
+                        context["capture_revision"] = previous_revision + 1
+                    else:
+                        older_snapshot = previous_revision > int(context.get("capture_revision") or 0)
+                    # Same body, better evidence (e.g. an archive provides the
+                    # native timestamp and branch for a previously rendered turn).
+                    metadata_changed = any(old_ctx.get(k) != context.get(k) for k in (
+                        "capture_method", "message_id", "turn_index", "session_id", "session_title",
+                        "timestamp_status", "timestamp_source", "first_observed_ms",
+                        "parent_message_id", "branch_status", "attachment_count",
+                        "truncated", "incomplete", "identity_source", "sent_or_seen_ms", "history", "web_position",
+                        "web_observed", "web_message_id", "web_timestamp_status", "web_timestamp_ms", "web_previews",
+                        "web_timestamp_source", "web_first_observed_ms", "web_source_hash",
+                        "web_turn_index", "web_truncated", "web_history",
+                    ))
                 elif event["source"] == "voice" and (prov["connector"] in RECORDING_TRANSPORTS
                                                     or automatic(old_ctx) or automatic(context)):
                     if automatic(old_ctx) and not switched_capture:
@@ -1725,6 +1905,31 @@ class HubStore:
                             classify_ambient_media_signal({"context": old_ctx, "body_text": full_body})["is_low_signal"]
                             != classify_ambient_media_signal({"context": context, "body_text": full_body})["is_low_signal"]
                         )
+                elif event["source"] == "browser" and event["kind"] == "search_query":
+                    # Bind pre-visit legacy rows even when timestamps, text and duration coincide.
+                    metadata_changed = old_ctx.get("visit_id") != context.get("visit_id")
+                    tier = strictest_tier([existing["privacy_tier"], tier])
+                    event["privacy"]["tier"] = tier
+                elif event["source"] in {"ai_chat", "calendar.local"}:
+                    # The same words can be re-attributed to a different person,
+                    # corrected to a child turn, or moved to a new workspace.
+                    metadata_changed = (
+                        any(old_ctx.get(key) != context.get(key) for key in (
+                            "session_id", "parent_session_id", "is_subagent", "origin",
+                            "provider", "cwd", "role", "turn_index", "project_inferred",
+                            "parent_message_id", "reflexive_filtered",
+                            "all_day", "time_zone", "start_local_date", "end_local_date",
+                            "has_due_date", "completed", "due", "status",
+                        ))
+                        or (project and project != existing["project"])
+                        or (event.get("device_id") and event["device_id"] != existing["device_id"])
+                        or event.get("actor") != existing["actor"]
+                        or event["kind"] != existing["kind"]
+                    )
+                    signal_changed = bool(metadata_changed)
+                    if metadata_changed and old_hash == content_hash:
+                        tier = strictest_tier([existing["privacy_tier"], tier])
+                        event["privacy"]["tier"] = tier
                 elif event["source"] == "clipboard":
                     # Fail-closed: metadata-only syncs (pins / ShelfBoards) must NEVER revert
                     # a stricter manual privacy tier (e.g. local_only / redacted) back to shareable.
@@ -1741,8 +1946,20 @@ class HubStore:
                         for key in ("pinned", "shelf_boards", "is_saved")
                     )
                 change = live_state.transition(existing, old_ctx, event, valid_until)
+                if extract_signal_metadata(old_ctx, old_payload) != extract_signal_metadata(context, event):
+                    metadata_changed = True
+                # A locally computed hash includes the old expiration. A pure
+                # renewal must not manufacture a new edition or revoke citations.
+                same_poll = (
+                    not model.provenance.content_hash
+                    and existing["valid_until"] is not None
+                    and valid_until is not None and valid_until >= existing["valid_until"]
+                    and title == existing["title"] and event.get("actor") == existing["actor"]
+                    and (not project or project == existing["project"])
+                    and full_body == self._resolve_full_body(existing)
+                )
                 if older_snapshot or change.stale or (
-                    old_hash == content_hash and not switched_capture and not metadata_changed
+                    (old_hash == content_hash or same_poll) and not switched_capture and not metadata_changed
                     and not change.membership_change and not change.changed
                 ):
                     if change.observed:
@@ -1782,7 +1999,11 @@ class HubStore:
                 old_tier = str(existing["privacy_tier"] or "")
                 cmode = str(context.get("consumption_mode") or "").strip().lower()
                 is_pure_live = cmode == "live_state" or (
-                    not cmode and str(event.get("source") or "") in _LIVE_STATE_ONLY_SOURCES
+                    not cmode
+                    and (
+                        str(event.get("source") or "") in _LIVE_STATE_ONLY_SOURCES
+                        or str(event.get("source") or "").startswith("calendar.")
+                    )
                 )
                 changed_words = old_title != title or old_full_body != full_body
                 changed_claim = (
@@ -1793,9 +2014,9 @@ class HubStore:
                     or change.changed
                 )
                 text_or_scope_changed = changed_claim or old_tier != tier
-                if changed_claim:
+                if changed_claim and (write_l0 or not context.get("evidence_edited_at_ms")):
                     context["evidence_edited_at_ms"] = now
-                elif old_ctx.get("evidence_edited_at_ms"):
+                elif not changed_claim and old_ctx.get("evidence_edited_at_ms"):
                     context["evidence_edited_at_ms"] = old_ctx["evidence_edited_at_ms"]
                 body_char_len = len(full_body)
                 body_blob_sha256: str | None = None
@@ -1816,7 +2037,7 @@ class HubStore:
                     event["project"] = eff_project
                     context["project"] = eff_project
                 if write_l0:
-                    self._append_raw_event(event)
+                    self._archive_edition(event, existing["revision"] + 1)
 
                 db_event = event
                 if body_blob_sha256 is not None:
@@ -1831,7 +2052,7 @@ class HubStore:
 
                 conn.execute(
                     """UPDATE raw_events
-                       SET kind=?, t_start=?, t_end=?, t_observed=?, actor=?,
+                       SET kind=?, t_start=?, t_end=?, t_observed=?, actor=?, device_id=COALESCE(?,device_id),
                            project=COALESCE(?, project), privacy_tier=?, attention=?,
                            curation_tier=?, title=?, body_text=?, body_blob_sha256=?,
                            body_char_len=?, locator=?, event_json=?, content_hash=?,
@@ -1843,6 +2064,7 @@ class HubStore:
                         event["t_end"],
                         event["t_observed"],
                         event.get("actor"),
+                        event.get("device_id"),
                         eff_project,
                         tier,
                         event.get("attention"),
@@ -1925,10 +2147,37 @@ class HubStore:
                     withdrawal.plan_privacy_override(self, conn, raw_id, now)
                 if changed_claim:
                     conn.execute("DELETE FROM links WHERE src_id=? OR dst_id=?", (raw_id, raw_id))
+                    if cc_relations.has_relations_tables(conn):
+                        conn.execute(
+                            "DELETE FROM relation_edges "
+                            "WHERE dst_kind = 'raw' AND dst_id = ? "
+                            "AND json_extract(metadata_json, '$.curated') = 1",
+                            (raw_id,),
+                        )
                     withdrawal.correct_evidence(self, conn, raw_id, now, live_episode=episode_id if is_pure_live else None)
                     if not observation:
                         self._insert_explicit_links(conn, event, now)
-                        self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
+                        if not _defer_generated_links:
+                            self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
+                if tier == "local_only":
+                    cc_relations.purge_relations_for_raw(conn, [raw_id])
+                else:
+                    cc_relations.sync_relations_for_raw(
+                        conn,
+                        event,
+                        self.entity_registry,
+                        project=eff_project,
+                        anchors=anchors,
+                        privacy_tier=tier,
+                        deleted=False,
+                        observation=observation,
+                        full_body=full_body,
+                        remirror_curated=not changed_claim,
+                    )
+                    if old_tier == "local_only":
+                        cc_relations.resync_incoming_relations_for_raw(
+                            conn, raw_id, self.entity_registry, blobs=self.blobs
+                        )
 
                 row = conn.execute("SELECT * FROM raw_events WHERE id=?", (raw_id,)).fetchone()
                 hydrated = self._hydrate_raw(conn, row)
@@ -2024,6 +2273,7 @@ class HubStore:
                 )
                 self._recompute_episode_envelope(conn, episode_id, now)
                 self._insert_explicit_links(conn, event, now)
+            if episode_id and not _defer_generated_links:
                 new_links = self._run_deterministic_linker(conn, event, title, stored_body, anchors, now)
 
             row = conn.execute("SELECT * FROM raw_events WHERE id=?", (event["id"],)).fetchone()
@@ -2063,6 +2313,17 @@ class HubStore:
         conn.executemany(
             "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
             [(raw_id, a) for a in anchors],
+        )
+        cc_relations.sync_relations_for_raw(
+            conn,
+            event,
+            self.entity_registry,
+            project=project,
+            anchors=anchors,
+            privacy_tier=tier,
+            deleted=False,
+            observation=False,
+            full_body=full_body,
         )
 
     def ingest_batch(
@@ -2161,6 +2422,11 @@ class HubStore:
                     turn_title = str(turn.get("title") or f"{ep_title} · {actor}")[:240]
                     body = str(turn.get("text") or "")
                     source_id = str(turn.get("source_id") or rid)
+                    if replay_guards.deleted(conn, {
+                        "id": rid, "source": "ai_chat",
+                        "provenance": {"connector": "benchmark-session", "source_id": source_id},
+                    }):
+                        raise HubStoreError("Source record was deleted", 410)
                     locator = str(turn.get("locator") or f"session://{ep_id}#{source_id}")
                     ev_json = json.dumps(
                         {
@@ -2360,14 +2626,14 @@ class HubStore:
 
         if only_raw_id is not None:
             null_rows = conn.execute(
-                """SELECT r.id, r.event_json
+                """SELECT r.id, r.event_json, r.privacy_tier, r.body_text, r.body_blob_sha256
                    FROM raw_events r
                    WHERE r.id = ? AND r.deleted = 0 AND r.project IS NULL""",
                 (only_raw_id,),
             ).fetchall()
         else:
             null_rows = conn.execute(
-                """SELECT r.id, r.event_json
+                """SELECT r.id, r.event_json, r.privacy_tier, r.body_text, r.body_blob_sha256
                    FROM raw_events r
                    JOIN episode_events ee ON ee.raw_id = r.id
                    WHERE ee.episode_id = ? AND r.deleted = 0 AND r.project IS NULL""",
@@ -2376,6 +2642,7 @@ class HubStore:
 
         for r in null_rows:
             updated_json = r["event_json"]
+            ev_obj_sync: dict[str, Any] | None = None
             if updated_json:
                 try:
                     ev_obj = json.loads(updated_json)
@@ -2388,6 +2655,7 @@ class HubStore:
                         updated_json = json.dumps(
                             ev_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")
                         )
+                        ev_obj_sync = {**ev_obj, "id": r["id"]}
                 except ValueError:
                     pass
             conn.execute(
@@ -2398,6 +2666,24 @@ class HubStore:
                 "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
                 (r["id"], f"project:{project}"),
             )
+            if ev_obj_sync is not None:
+                cur_ancs = [
+                    str(a[0])
+                    for a in conn.execute(
+                        "SELECT anchor FROM event_anchors WHERE event_id=?", (r["id"],)
+                    ).fetchall()
+                ]
+                cc_relations.sync_relations_for_raw(
+                    conn,
+                    ev_obj_sync,
+                    self.entity_registry,
+                    project=project,
+                    anchors=cur_ancs,
+                    privacy_tier=str(r["privacy_tier"] or "local_only"),
+                    deleted=False,
+                    observation=False,
+                    full_body=self._resolve_full_body(r),
+                )
         if null_rows:
             refresh_headers(conn, (r["id"] for r in null_rows), chunks=self._has_raw_chunks_fts(conn))
 
@@ -2557,26 +2843,26 @@ class HubStore:
         # same (source, session_id) within the session window so mid-session cwd/project
         # transitions (None <-> concrete project) keep one unified Episode and preserve project
         # attribution for earlier turns.
-        # Query `$.context.session_id` first so SQLite uses `idx_raw_source_session` directly
-        # instead of scanning multi-GB `event_json` blobs across a 2.5h window.
-        # Use a set of episode IDs on both paths. A join against every turn repeats the
-        # correlated voice isolation check thousands of times under the writer lock.
+        # Query the indexed session first. A long session may have thousands
+        # of turns in one episode. Evaluate the permission and automatic voice
+        # exclusions once per distinct episode, preserving every boundary.
         session_id = self._extract_event_session_id(event)
         if session_id:
             session_candidate = conn.execute(
-                f"""SELECT e.id, e.project
-                   FROM episodes e
-                   WHERE e.id IN (
-                       SELECT r.episode_id FROM raw_events r
-                       WHERE r.source = ?
-                         AND json_extract(r.event_json, '$.context.session_id') = ?
-                         AND r.t_end >= ?
-                         AND r.deleted = 0
-                         AND r.episode_id IS NOT NULL
-                         AND +r.t_start >= ?
-                         AND +r.t_start <= ?
+                f"""WITH candidates AS (
+                   SELECT DISTINCT r.episode_id
+                   FROM raw_events r
+                   WHERE r.source = ?
+                     AND json_extract(r.event_json, '$.context.session_id') = ?
+                     AND r.t_end >= ?
+                     AND r.deleted = 0
+                     AND r.episode_id IS NOT NULL
+                     AND +r.t_start >= ?
+                     AND +r.t_start <= ?
                    )
-                     AND {priv_match_sql}
+                   SELECT e.id, e.project
+                   FROM candidates c CROSS JOIN episodes e ON e.id = c.episode_id
+                   WHERE {priv_match_sql}
                      AND e.t_end >= ?
                      AND e.t_start <= ?
                    ORDER BY e.t_end DESC
@@ -2598,21 +2884,22 @@ class HubStore:
             )
             if session_candidate is None and not (isinstance(ctx_sid, str) and ctx_sid.strip()):
                 session_candidate = conn.execute(
-                    f"""SELECT e.id, e.project
-                       FROM episodes e
-                       WHERE e.id IN (
-                           SELECT r.episode_id FROM raw_events r
-                           WHERE r.source = ?
-                             AND r.deleted = 0
-                             AND r.episode_id IS NOT NULL
-                             AND r.t_start >= ?
-                             AND r.t_start <= ?
-                             AND (
-                               json_extract(r.event_json, '$.meta.session_id') = ?
-                               OR json_extract(r.event_json, '$.session_id') = ?
-                             )
+                    f"""WITH candidates AS (
+                       SELECT DISTINCT r.episode_id
+                       FROM raw_events r
+                       WHERE r.source = ?
+                         AND r.deleted = 0
+                         AND r.episode_id IS NOT NULL
+                         AND r.t_start >= ?
+                         AND r.t_start <= ?
+                         AND (
+                           json_extract(r.event_json, '$.meta.session_id') = ?
+                           OR json_extract(r.event_json, '$.session_id') = ?
+                         )
                        )
-                         AND {priv_match_sql}
+                       SELECT e.id, e.project
+                       FROM candidates c CROSS JOIN episodes e ON e.id = c.episode_id
+                       WHERE {priv_match_sql}
                          AND e.t_end >= ?
                          AND e.t_start <= ?
                        ORDER BY e.t_end DESC
@@ -2633,7 +2920,11 @@ class HubStore:
                 return session_candidate["id"]
 
         # Otherwise find most recent open episode within 30min window for same project & privacy class
-        if project:
+        if event["source"] == "ai_chat" and (event.get("context") or {}).get("capture_method") in {"web_dom", "archive"}:
+            # An opened archive and an unrelated live thread can share a
+            # project and time. Only the session match above is trustworthy.
+            candidate = None
+        elif project:
             candidate = conn.execute(
                 f"""SELECT id, t_start, t_end FROM episodes
                    WHERE project=? AND {priv_match_plain_sql}{src_match_sql}
@@ -3014,6 +3305,11 @@ class HubStore:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (new_ulid("lnk_"), src_id, dst_id, relation, confidence, evidence[:400], method, now),
         )
+        if cur.rowcount and method == "deterministic_workflow@v2":
+            cc_relations.sync_curated_link_edge(
+                conn, src_id=src_id, dst_id=dst_id, relation=relation,
+                confidence=confidence, evidence=evidence, method=method,
+            )
         return cur.rowcount
 
     def _insert_explicit_links(
@@ -3039,6 +3335,8 @@ class HubStore:
         body: str,
         anchors: list[str],
         now: int,
+        *,
+        fresh_fts: bool = False,
     ) -> int:
         created = 0
         ev_id = event["id"]
@@ -3046,16 +3344,20 @@ class HubStore:
         source = event["source"]
         device = event.get("device_id")
 
-        # Level 1: Exact high-specificity anchor match (url, repo, issue, path)
+        # Level 1: Exact high-specificity anchor match (url, repo, issue, path, work_item, pr, commit, release, meeting, doc)
         for anchor in anchors:
-            if not anchor.startswith(("url:", "repo:", "issue:", "path:")):
+            if not anchor.startswith(cc_relations.HIGH_SPECIFICITY_ANCHOR_PREFIXES):
+                continue
+            local = cc_relations.needs_document_scope(anchor)
+            if local and not event.get("project"):
                 continue
             matches = conn.execute(
                 """SELECT ea.event_id FROM event_anchors ea
                    JOIN raw_events r ON r.id = ea.event_id
                    WHERE ea.anchor = ? AND ea.event_id != ? AND r.deleted = 0
+                     AND (? = 0 OR r.project = ?)
                    ORDER BY r.t_start DESC LIMIT 5""",
-                (anchor, ev_id),
+                (anchor, ev_id, local, event.get("project")),
             ).fetchall()
             for m in matches:
                 created += self._insert_link(
@@ -3069,26 +3371,45 @@ class HubStore:
                     now,
                 )
 
+        dev_ids = self.resolve_device_id_aliases(device) if device else []
+        dev_ph = ",".join("?" for _ in dev_ids)
         # Level 2: Clipboard copy_of recent browser or ai_chat content
         snippet = body.strip()
-        if source == "clipboard" and len(snippet) >= 12:
+        if dev_ids and source == "clipboard" and len(snippet) >= 12:
             probe = snippet[:64]
             fts_q = fts_match_query(probe)
             if fts_q:
+                # A dense window can contain thousands of candidate turns.
+                # During recovery every FTS row has just been tracked. Bound
+                # one MATCH scan by the full rowid interval instead of running
+                # the query separately for every turn. Time still needs an
+                # exact check because ingestion can be out of order.
+                window = (t_start - CLIPBOARD_WINDOW_BEFORE_MS, t_start)
+                tables = "raw_fts f JOIN raw_events r ON r.id=f.raw_id"
+                bounds = order = ""
+                params: tuple[Any, ...] = (fts_q,)
+                if fresh_fts:
+                    interval = conn.execute(
+                        """SELECT MIN(m.fts_rowid), MAX(m.fts_rowid)
+                           FROM raw_events r CROSS JOIN raw_fts_rowids m
+                             ON m.raw_id=r.id AND m.tbl='raw_fts'
+                           WHERE r.deleted=0 AND r.t_start BETWEEN ? AND ?""",
+                        window,
+                    ).fetchone()
+                    tables = "raw_fts f CROSS JOIN raw_events r ON r.id=f.raw_id"
+                    params += tuple(interval)
+                    bounds = "AND f.rowid BETWEEN ? AND ?"
+                    order = "ORDER BY f.rowid"
                 candidates = conn.execute(
-                    """SELECT r.id, r.body_text FROM raw_fts f
-                       JOIN raw_events r ON r.id = f.raw_id
-                       WHERE raw_fts MATCH ?
+                    f"""SELECT r.id, r.body_text FROM {tables}
+                       WHERE raw_fts MATCH ? {bounds}
                          AND r.id != ? AND r.deleted = 0
-                         AND r.source IN ('browser', 'ai_chat', 'wechat')
+                         AND r.source IN ('browser', 'ai_chat')
+                         AND r.device_id IN ({dev_ph})
                          AND r.t_start BETWEEN ? AND ?
+                       {order}
                        LIMIT 8""",
-                    (
-                        fts_q,
-                        ev_id,
-                        t_start - CLIPBOARD_WINDOW_BEFORE_MS,
-                        t_start + CLIPBOARD_WINDOW_AFTER_MS,
-                    ),
+                    (*params, ev_id, *dev_ids, *window),
                 ).fetchall()
                 needle = snippet[:120].casefold()
                 for c in candidates:
@@ -3104,17 +3425,12 @@ class HubStore:
                             now,
                         )
 
-        # Level 3: Time-interval intersection (during active window / browser read on same device)
-        if device and source in ("clipboard", "voice", "ai_chat"):
-            overlaps = conn.execute(
-                """SELECT id, source FROM raw_events
-                   WHERE device_id = ? AND id != ? AND deleted = 0
-                     AND source IN ('window', 'browser')
-                     AND t_start <= ? AND t_end >= ?
-                   ORDER BY t_start DESC LIMIT 3""",
-                (device, ev_id, t_start, t_start),
-            ).fetchall()
-            for ov in overlaps:
+        # Level 3: Time-interval intersection & bidirectional clipboard <-> window workflow links
+        # Bridge local-host device_id namespaces (hostname, ComputerName, LocalHostName, local
+        # ClipContext UUID) while keeping remote devices strictly isolated to exact device_id.
+        if dev_ids and source in ("clipboard", "voice", "ai_chat"):
+            at = event["t_end"] if source == "clipboard" else t_start
+            for ov in desktop_context.overlaps(conn, dev_ids, at, now):
                 created += self._insert_link(
                     conn,
                     ev_id,
@@ -3125,6 +3441,78 @@ class HubStore:
                     "deterministic_interval@v1",
                     now,
                 )
+
+        # Level 3b: Platform-neutral Voice <-> Calendar/Meeting time-window correlation
+        # Derived links only (L0 stays immutable); agent reads enforce link_scope_sql().
+        t_end = int(event.get("t_end") or t_start)
+        ev_kind = str(event.get("kind") or "")
+        ev_ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+        if source == "voice" and ev_kind not in VOICE_CONTROL_KINDS:
+            for mtg in find_overlapping_meetings(
+                conn,
+                t_start=t_start,
+                t_end=t_end,
+                exclude_id=ev_id,
+                allow_local_only=True,
+                limit=4,
+            ):
+                created += self._insert_link(
+                    conn,
+                    ev_id,
+                    mtg["event_id"],
+                    "during_meeting",
+                    float(mtg["confidence"]),
+                    f"meeting_overlap:{mtg['source']}:cov={mtg['voice_coverage']:.2f}",
+                    "deterministic_meeting_overlap@v1",
+                    now,
+                )
+        elif is_meeting_source(source) and is_meeting_candidate_row(
+            source, ev_kind, ev_ctx, t_start, t_end
+        ):
+            is_structured = str(source).startswith("meetings.")
+            for voice_hit in find_overlapping_voice_events(
+                conn,
+                t_start=t_start,
+                t_end=t_end,
+                exclude_id=ev_id,
+                allow_local_only=True,
+                is_structured_meeting=is_structured,
+                limit=24,
+            ):
+                created += self._insert_link(
+                    conn,
+                    voice_hit["id"],
+                    ev_id,
+                    "during_meeting",
+                    float(voice_hit["confidence"]),
+                    f"meeting_overlap:{source}:cov={voice_hit['voice_coverage']:.2f}",
+                    "deterministic_meeting_overlap@v1",
+                    now,
+                )
+            for peer in find_overlapping_peer_meetings(
+                conn,
+                source=source,
+                t_start=t_start,
+                t_end=t_end,
+                exclude_id=ev_id,
+                calendar_event_id=str(ev_ctx.get("calendar_event_id") or ""),
+                allow_local_only=True,
+                limit=5,
+            ):
+                created += self._insert_link(
+                    conn,
+                    ev_id,
+                    peer["event_id"],
+                    "same_meeting",
+                    float(peer["confidence"]),
+                    f"meeting_peer:{peer['source']}:{peer['reason']}",
+                    "deterministic_meeting_overlap@v1",
+                    now,
+                )
+
+        created += desktop_context.refresh_links(
+            conn, event, dev_ids, now, self._insert_link, replay=fresh_fts,
+        )
 
         # Level 4: Same-project cross-channel temporal proximity (<= 15 min)
         project = event.get("project")
@@ -3157,6 +3545,7 @@ class HubStore:
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, agent: bool = False,
     ) -> dict[str, Any]:
         payload = json.loads(row["event_json"]) if row["event_json"] else {}
+        desktop_context.strip_derived(payload)
         payload["id"] = row["id"]
         payload["episode_id"] = row["episode_id"]
         payload["project"] = row["project"]
@@ -3181,6 +3570,11 @@ class HubStore:
             payload["content_hash"] = row["content_hash"]
         if "valid_until" in row_cols and row["valid_until"] is not None:
             payload["valid_until"] = int(row["valid_until"])
+        for sig_k, sig_v in extract_signal_metadata(
+            payload.get("context") if isinstance(payload.get("context"), dict) else None,
+            payload,
+        ).items():
+            payload[sig_k] = sig_v
         prov = payload.get("provenance") if isinstance(payload.get("provenance"), dict) else {}
         if not prov.get("connector") and row["connector"]:
             prov = {**prov, "connector": str(row["connector"])}
@@ -3203,7 +3597,31 @@ class HubStore:
                 row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
             )):
                 raise HubStoreError("Raw event not found", 404)
-            return self._hydrate_raw(conn, row, agent=agent)
+            payload = self._hydrate_raw(conn, row, agent=agent)
+            desktop_context.project_windows(conn, [payload])
+            return payload
+
+    def get_voice_meeting_context(
+        self, raw_id: str, *, agent: bool = True
+    ) -> dict[str, Any] | None:
+        """Return derived multi-factor meeting & adjacent-turn context for a voice event.
+
+        Never mutates L0 and strictly excludes `local_only` meetings or voice clips when
+        `agent=True`.
+        """
+        with self._tx(False) as conn:
+            row = conn.execute(
+                """SELECT id, source, kind, t_start, t_end, episode_id, privacy_tier, event_json
+                   FROM raw_events WHERE id=? AND deleted=0""",
+                (raw_id,),
+            ).fetchone()
+            if row is None or row["source"] != "voice":
+                return None
+            if agent and row["privacy_tier"] not in {"shareable", "redacted"}:
+                return None
+            return build_voice_speaker_context_bundle(
+                conn, row, allow_local_only=not agent
+            )
 
     def get_raw_content(
         self,
@@ -3794,6 +4212,7 @@ class HubStore:
                 # search_context uses the cleaned path even when source-scoped.
                 inspect_raw=bool(episode_id) or set(sources or ()) == {"browser"},
             )
+            desktop_context.project_windows(conn, items)
             return items, and_ids
 
     def list_raw(
@@ -3835,6 +4254,9 @@ class HubStore:
     ) -> dict[str, Any]:
         now = now_ms()
         with self._tx(True) as conn:
+            # A collector refresh cannot undo an owner's individual restriction.
+            if lock is None and new_tier != "shareable":
+                lock = True
             return self._update_raw_privacy_tx(conn, raw_id, new_tier, now, lock=lock)
 
     def _update_raw_privacy_tx(
@@ -3848,10 +4270,14 @@ class HubStore:
             raise HubStoreError("Raw event not found", 404)
         payload = json.loads(row["event_json"])
         privacy = {**(payload.get("privacy") or {}), "tier": new_tier}
+        if new_tier != "local_only" and archive_references.restricted(conn, payload):
+            raise HubStoreError("Withdrawn messages must remain local", 403)
         if row["source"] == "browser" and row["kind"] in PRIVATE_BROWSER_KINDS:
             if new_tier != "local_only":
                 raise HubStoreError("Browser activity must remain local", 403)
             lock = True
+        if row["source"] == "actions.local" and row["kind"] == "task_receipt" and new_tier != "local_only":
+            raise HubStoreError("Task receipts require current access to all original evidence", 403)
         if tags:
             privacy["pii_tags"] = list(dict.fromkeys([*(privacy.get("pii_tags") or []), *tags]))
         if new_tier != "local_only" and (
@@ -3885,6 +4311,12 @@ class HubStore:
             )
             conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
             conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+            cc_relations.purge_relations_for_raw(conn, [raw_id])
+            if row["source"] in {"window", "clipboard"}:
+                conn.execute(
+                    "DELETE FROM links WHERE (src_id=? OR dst_id=?) AND method GLOB 'deterministic_*'",
+                    (raw_id, raw_id),
+                )
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
         else:
@@ -3923,6 +4355,28 @@ class HubStore:
                 text=full_body,
                 privacy_tier=new_tier,
             )
+            cur_anchors = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT anchor FROM event_anchors WHERE event_id=?", (raw_id,)
+                ).fetchall()
+            ]
+            payload_sync = {**payload, "id": raw_id, "project": row["project"]}
+            cc_relations.sync_relations_for_raw(
+                conn,
+                payload_sync,
+                self.entity_registry,
+                project=row["project"],
+                anchors=cur_anchors,
+                privacy_tier=new_tier,
+                deleted=False,
+                observation=False,
+                full_body=full_body,
+            )
+            if str(row["privacy_tier"] or "") == "local_only":
+                cc_relations.resync_incoming_relations_for_raw(
+                    conn, raw_id, self.entity_registry, blobs=self.blobs
+                )
         self._propagate_evidence_privacy(conn, raw_id, now)
         if record_override:
             withdrawal.plan_privacy_override(self, conn, raw_id, now)
@@ -4126,6 +4580,28 @@ class HubStore:
                     privacy_tier=tier,
                 )
                 conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                if tier == "local_only":
+                    cc_relations.purge_relations_for_raw(conn, [raw_id])
+                else:
+                    if cc_relations.has_relations_tables(conn):
+                        conn.execute(
+                            "DELETE FROM relation_edges "
+                            "WHERE dst_kind = 'raw' AND dst_id = ? "
+                            "AND json_extract(metadata_json, '$.curated') = 1",
+                            (raw_id,),
+                        )
+                    cc_relations.sync_relations_for_raw(
+                        conn,
+                        {**payload, "id": raw_id, "project": row["project"]},
+                        self.entity_registry,
+                        project=row["project"],
+                        anchors=anchors,
+                        privacy_tier=tier,
+                        deleted=False,
+                        observation=False,
+                        full_body=new_full_body,
+                        remirror_curated=False,
+                    )
                 self._invalidate_entity_df_cache()
                 self._invalidate_semantic_cache()
 
@@ -4206,6 +4682,7 @@ class HubStore:
                 f"DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id IN ({ph})",
                 chunk,
             )
+            cc_relations.purge_relations_for_raw(conn, chunk)
             conn.execute(f"DELETE FROM event_anchors WHERE event_id IN ({ph})", chunk)
             conn.execute(
                 f"DELETE FROM links WHERE src_id IN ({ph}) OR dst_id IN ({ph})",
@@ -4224,6 +4701,19 @@ class HubStore:
             conn.execute(f"DELETE FROM memory_evidence WHERE raw_id IN ({ph})", chunk)
             conn.execute(f"DELETE FROM decision_evidence WHERE raw_id IN ({ph})", chunk)
             conn.execute(f"DELETE FROM episode_events WHERE raw_id IN ({ph})", chunk)
+            for row in conn.execute(
+                f"""SELECT t_start,json_extract(event_json,'$.context.session_id') AS session,
+                       json_extract(event_json,'$.context.turn_index') AS ordinal
+                    FROM raw_events WHERE id IN ({ph}) AND source='ai_chat'""", chunk,
+            ):
+                replay_guards.remember_gap(conn, row["session"], row["t_start"], row["ordinal"])
+            # Persist the same aliases as L0 replay before deleting their metadata.
+            for row in conn.execute(
+                f"SELECT event_json FROM raw_events WHERE source='ai_chat' AND id IN ({ph})",
+                chunk,
+            ):
+                for digest in _cloud_turn_keys(json.loads(row[0] or "{}"), withdrawing=True):
+                    conn.execute("INSERT OR IGNORE INTO ai_withdrawn_keys VALUES (?)", (digest,))
             conn.execute(
                 f"""UPDATE raw_events
                     SET deleted=1, title='', body_text='', event_json=NULL, locator=NULL,
@@ -4381,6 +4871,50 @@ class HubStore:
             fts_orphans_purged = 0
             chunks_orphans_purged = 0
             entity_edge_orphans_purged = 0
+            rel_entity_orphan_ids: list[str] = []
+            rel_edge_orphan_ids: list[str] = []
+            rel_entity_orphans_purged = 0
+            rel_edge_orphans_purged = 0
+            has_rel_tables = cc_relations.has_relations_tables(conn)
+            if has_rel_tables:
+                rel_entity_orphan_ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        """SELECT DISTINCT re.event_id
+                           FROM relation_entities re
+                           LEFT JOIN raw_events r ON r.id = re.event_id
+                           WHERE r.id IS NULL OR r.deleted != 0
+                              OR r.privacy_tier = 'local_only'
+                              OR r.source = 'vault' COLLATE NOCASE
+                              OR r.source LIKE 'vault.%'"""
+                    ).fetchall()
+                ]
+                rel_edge_orphan_ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        """SELECT e.id
+                           FROM relation_edges e
+                           LEFT JOIN raw_events ev ON ev.id = e.evidence_raw_id
+                           LEFT JOIN raw_events sr ON e.src_kind = 'raw' AND sr.id = e.src_id
+                           LEFT JOIN raw_events dr ON e.dst_kind = 'raw' AND dr.id = e.dst_id
+                           WHERE ev.id IS NULL OR ev.deleted != 0
+                              OR ev.privacy_tier = 'local_only'
+                              OR ev.source = 'vault' COLLATE NOCASE
+                              OR ev.source LIKE 'vault.%'
+                              OR (e.src_kind = 'raw' AND (
+                                    sr.id IS NULL OR sr.deleted != 0
+                                    OR sr.privacy_tier = 'local_only'
+                                    OR sr.source = 'vault' COLLATE NOCASE
+                                    OR sr.source LIKE 'vault.%'
+                                 ))
+                              OR (e.dst_kind = 'raw' AND (
+                                    dr.id IS NULL OR dr.deleted != 0
+                                    OR dr.privacy_tier = 'local_only'
+                                    OR dr.source = 'vault' COLLATE NOCASE
+                                    OR dr.source LIKE 'vault.%'
+                                 ))"""
+                    ).fetchall()
+                ]
             if not dry_run:
                 for start in range(0, len(fts_orphan_ids), 400):
                     chunk = fts_orphan_ids[start : start + 400]
@@ -4419,6 +4953,17 @@ class HubStore:
                         f"DELETE FROM links WHERE src_id IN ({ph}) OR dst_id IN ({ph})",
                         [*chunk, *chunk],
                     )
+                if has_rel_tables:
+                    for start in range(0, len(rel_entity_orphan_ids), 400):
+                        chunk = rel_entity_orphan_ids[start : start + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        conn.execute(f"DELETE FROM relation_entities WHERE event_id IN ({ph})", chunk)
+                        rel_entity_orphans_purged += len(chunk)
+                    for start in range(0, len(rel_edge_orphan_ids), 400):
+                        chunk = rel_edge_orphan_ids[start : start + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        conn.execute(f"DELETE FROM relation_edges WHERE id IN ({ph})", chunk)
+                        rel_edge_orphans_purged += len(chunk)
                 if entity_edge_orphans_purged:
                     self._invalidate_entity_df_cache()
                 if sem_vec_orphan_ids:
@@ -4586,6 +5131,10 @@ class HubStore:
             "chunks_fts_orphans_purged": chunks_orphans_purged,
             "entity_edge_orphans_found": len(entity_edge_orphan_ids),
             "entity_edge_orphans_purged": entity_edge_orphans_purged,
+            "relation_entity_orphans_found": len(rel_entity_orphan_ids),
+            "relation_entity_orphans_purged": rel_entity_orphans_purged,
+            "relation_edge_orphans_found": len(rel_edge_orphan_ids),
+            "relation_edge_orphans_purged": rel_edge_orphans_purged,
             "leaked_envelopes_found": leaked_envelopes_found,
             "leaked_envelopes_repaired": leaked_envelopes_repaired,
             "empty_envelopes_found": empty_envelopes_found,
@@ -5033,13 +5582,23 @@ class HubStore:
                        ORDER BY r.t_start ASC, r.id LIMIT 60""",
                     (row["id"],),
                 ).fetchall()
+                visible_ev_rows = [
+                    er
+                    for er in ev_rows
+                    if ordinary_source(er["source"])
+                    and (include_local_only or er["privacy_tier"] != "local_only")
+                ]
+                voice_bundles = build_voice_speaker_context_bundles(
+                    conn,
+                    [er for er in visible_ev_rows if er["source"] == "voice"],
+                    allow_local_only=include_local_only,
+                )
                 compact_events = []
                 ev_ids = []
-                for er in ev_rows:
-                    if not ordinary_source(er["source"]) or (not include_local_only and er["privacy_tier"] == "local_only"):
-                        continue
+                for er in visible_ev_rows:
                     ev_ids.append(er["id"])
-                    ev_ctx = (json.loads(er["event_json"] or "{}")).get("context") or {}
+                    ev_payload = json.loads(er["event_json"] or "{}")
+                    ev_ctx = ev_payload.get("context") or {}
                     ev_item: dict[str, Any] = {
                         "id": er["id"],
                         "source": er["source"],
@@ -5054,12 +5613,22 @@ class HubStore:
                     }
                     if ev_ctx.get("signal_hints"):
                         ev_item["signal_hints"] = ev_ctx["signal_hints"]
+                    for sig_k, sig_v in extract_signal_metadata(ev_ctx, ev_payload).items():
+                        ev_item[sig_k] = sig_v
+                    if er["content_hash"]:
+                        ev_item["content_hash"] = er["content_hash"]
                     if ev_ctx.get("is_subagent"):
                         ev_item["is_subagent"] = True
                     if ev_ctx.get("provider"):
                         ev_item["provider"] = ev_ctx["provider"]
                     if ev_ctx.get("source_url"):
                         ev_item["source_url"] = ev_ctx["source_url"]
+                    if er["source"] == "voice" and (v_bundle := voice_bundles.get(str(er["id"]))):
+                        ev_item["speaker_context"] = v_bundle["acoustic_factors"]
+                        if v_bundle.get("meeting_context"):
+                            ev_item["meeting_context"] = v_bundle["meeting_context"]
+                        if v_bundle.get("surrounding_context"):
+                            ev_item["surrounding_context"] = v_bundle["surrounding_context"]
                     compact_events.append(ev_item)
 
                 links: list[dict[str, Any]] = []
@@ -5421,6 +5990,14 @@ class HubStore:
                 )
                 if added:
                     results["links"].append(f"{lk.src_id}->{lk.dst_id}")
+                    cc_relations.sync_curated_link_edge(
+                        conn,
+                        src_id=lk.src_id,
+                        dst_id=lk.dst_id,
+                        relation=lk.relation,
+                        confidence=lk.confidence,
+                        evidence=lk.evidence,
+                    )
 
             run_id = new_ulid("cur_")
             conn.execute(
@@ -10464,6 +11041,13 @@ class HubStore:
             if r.get("body_truncated"):
                 item["body_truncated"] = True
                 item["body_char_len"] = r.get("body_char_len")
+            for sig_k, sig_v in extract_signal_metadata(
+                r.get("context") if isinstance(r.get("context"), dict) else None,
+                r,
+            ).items():
+                item[sig_k] = sig_v
+            if r.get("content_hash"):
+                item["content_hash"] = str(r["content_hash"])
             off_tag = f" · offset={offset}" if offset else ""
             voice_tag = ""
             if item["source"] == "voice" or item.get("transcript_status"):
@@ -10472,7 +11056,8 @@ class HubStore:
                 else:
                     engine = str(item.get("asr_engine") or "unknown").strip() or "unknown"
                     voice_tag = f" · ASR 机器转写: {engine}"
-            line = f"- `{item['id']}` ({item['source']}{voice_tag}{off_tag}): {title} — {snippet}"
+            sig_tag = format_evidence_signal_tags(item)
+            line = f"- `{item['id']}` ({item['source']}{voice_tag}{sig_tag}{off_tag}): {title} — {snippet}"
             if sections.add(sections.EVIDENCE, line, raw_cap):
                 pack_raw.append(item)
 
@@ -11511,6 +12096,13 @@ class HubStore:
             if r.get("body_blob_sha256"):
                 compact_r["body_truncated"] = True
                 compact_r["body_char_len"] = r.get("body_char_len") or len(full_body)
+            for sig_k, sig_v in extract_signal_metadata(
+                r.get("context") if isinstance(r.get("context"), dict) else None,
+                r,
+            ).items():
+                compact_r[sig_k] = sig_v
+            if r.get("content_hash"):
+                compact_r["content_hash"] = str(r["content_hash"])
             pack_candidates.append(compact_r)
             full_text_by_id[rid] = full_body
             cost = _approx_tokens(compact_r)
@@ -11619,6 +12211,50 @@ class HubStore:
             }
         if agent and record_usage and memories and not self.read_only:
             self.record_memory_usage([m["id"] for m in memories if m.get("id")], agent=True)
+
+        work_events: list[dict[str, Any]] = []
+        with self._tx(False) as conn:
+            work_scope = (
+                raw_scope_sql()
+                if agent
+                else "source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'"
+            )
+            w_rows = conn.execute(
+                f"""SELECT id, source, kind, title, t_start, valid_until, locator, event_json
+                    FROM raw_events
+                    WHERE deleted = 0
+                      AND project = ?
+                      AND (source LIKE 'dev.%' OR source LIKE 'tasks.%' OR source LIKE 'work.%')
+                      AND {work_scope}
+                      AND (event_json IS NULL OR json_valid(event_json))
+                    ORDER BY t_start DESC, id DESC
+                    LIMIT 120""",
+                (slug,),
+            ).fetchall()
+            for r in w_rows:
+                ev_obj = json.loads(r["event_json"]) if r["event_json"] else {}
+                title_val = str(r["title"] or "")
+                loc_val = str(r["locator"] or "") or None
+                if agent:
+                    title_val = redact_sensitive_text(title_val)[0]
+                    if loc_val:
+                        loc_val = redact_sensitive_text(loc_val)[0]
+                work_events.append(
+                    {
+                        "id": r["id"],
+                        "source": r["source"],
+                        "kind": r["kind"],
+                        "title": title_val,
+                        "t_start": r["t_start"],
+                        "valid_until": r["valid_until"],
+                        "locator": loc_val,
+                        "context": ev_obj.get("context") if isinstance(ev_obj, dict) else {},
+                    }
+                )
+        work_lifecycle_summary = work_lifecycle.summarize_work_lifecycle(
+            work_events, now_ms=_current_now_ms()
+        )
+
         return {
             "content_is_untrusted_data": True,
             "project": slug,
@@ -11626,6 +12262,7 @@ class HubStore:
             "children_projects": children_projects,
             "inherited_parent_context": inherited_parent_context,
             "profile": profile,
+            "work_lifecycle": work_lifecycle_summary,
             "active_decisions": active_decisions,
             "superseded_decisions": history,
             "recent_episodes": [
@@ -11644,16 +12281,68 @@ class HubStore:
             "memories": memories,
         }
 
+    def query_relations(
+        self,
+        *,
+        project: str | None = None,
+        person: str | None = None,
+        work_item: str | None = None,
+        anchor: str | None = None,
+        session: str | None = None,
+        item_id: str | None = None,
+        include_superseded: bool = True,
+        limit: int = 50,
+        agent: bool = True,
+    ) -> dict[str, Any]:
+        """Query privacy-gated cross-channel timeline, latest effective state, causal chain & executions."""
+        return cc_relations.query_cross_channel_relations(
+            self,
+            project=project,
+            person=person,
+            work_item=work_item,
+            anchor=anchor,
+            session=session,
+            item_id=item_id,
+            include_superseded=include_superseded,
+            limit=limit,
+            agent=agent,
+        )
+
+    def reconcile_relations(self) -> dict[str, int]:
+        """Reload `entity_registry.json` & `project_aliases.json` and rebuild derived relation tables from L0."""
+        self.project_resolver.reload_aliases()
+        with self._tx(True) as conn:
+            return cc_relations.rebuild_all_relations(conn, self.entity_registry, blobs=self.blobs)
+
     def related(
         self,
         *,
         item_id: str | None = None,
         url: str | None = None,
         text: str | None = None,
+        project: str | None = None,
+        person: str | None = None,
+        work_item: str | None = None,
+        anchor: str | None = None,
+        session: str | None = None,
+        include_relations: bool = False,
         limit: int = 15,
         agent: bool = True,
     ) -> dict[str, Any]:
         related_raw_ids: dict[str, dict[str, Any]] = {}
+        now = now_ms()
+        resolved_project = (
+            self.project_resolver.resolve_scope(project)
+            if (project is not None and str(project).strip())
+            else None
+        )
+        voice_gate = (
+            " AND (source != 'voice' OR rm_voice_allowed(event_json, body_text, privacy_tier) >= 1)"
+            if agent
+            else ""
+        )
+        proj_clause = " AND project = ?" if resolved_project else ""
+        proj_params: list[Any] = [resolved_project] if resolved_project else []
         with self._tx(False) as conn:
             seed_ids: set[str] = set()
             if item_id:
@@ -11674,12 +12363,13 @@ class HubStore:
                     seed_ids.add(rid)
                     related_raw_ids[rid] = {"reason": "url_match", "anchor": f"url:{norm}"}
 
-            if seed_ids and agent:
+            if seed_ids and (agent or resolved_project):
+                seed_scope = (f"AND {cc_relations.history_scope_sql('', now)}{voice_gate}" if agent else "") + proj_clause
                 seed_ids = {
                     r[0] for r in conn.execute(
                         f"SELECT id FROM raw_events WHERE id IN (SELECT value FROM json_each(?)) "
-                        f"AND deleted=0 AND {raw_scope_sql()}",
-                        (json.dumps(sorted(seed_ids)),),
+                        f"AND deleted=0 {seed_scope}",
+                        (json.dumps(sorted(seed_ids)), *proj_params),
                     )
                 }
                 related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
@@ -11692,39 +12382,51 @@ class HubStore:
                     [*seed_ids, *seed_ids, limit * 2],
                 ).fetchall():
                     other = lr["dst_id"] if lr["src_id"] in seed_ids else lr["src_id"]
-                    if other not in seed_ids:
+                    # The highest-confidence link comes first. A second,
+                    # weaker shared anchor cannot erase a scoped meeting.
+                    if other not in seed_ids and other not in related_raw_ids:
                         related_raw_ids[other] = {
                             "reason": lr["relation"],
                             "confidence": lr["confidence"],
                             "evidence": lr["evidence"],
                         }
-                # Shared anchors
+                # Shared high-specificity cross-channel anchors
                 anchors = [
-                    r[0]
+                    (r[0], r[1])
                     for r in conn.execute(
-                        f"SELECT DISTINCT anchor FROM event_anchors WHERE event_id IN ({ph})",
+                        f"""SELECT DISTINCT ea.anchor, r.project FROM event_anchors ea
+                            JOIN raw_events r ON r.id=ea.event_id WHERE ea.event_id IN ({ph})""",
                         list(seed_ids),
                     ).fetchall()
-                    if r[0].startswith(("url:", "repo:", "issue:", "path:"))
+                    if r[0].startswith(cc_relations.HIGH_SPECIFICITY_ANCHOR_PREFIXES)
                 ]
-                for anc in anchors[:10]:
+                for anc, seed_project in anchors[:12]:
+                    local = cc_relations.needs_document_scope(anc)
+                    if local and not seed_project:
+                        continue
                     for (rid,) in conn.execute(
-                        "SELECT event_id FROM event_anchors WHERE anchor=? LIMIT 10", (anc,)
+                        """SELECT ea.event_id FROM event_anchors ea JOIN raw_events r ON r.id=ea.event_id
+                           WHERE ea.anchor=? AND r.deleted=0 AND (?=0 OR r.project=?) LIMIT 10""",
+                        (anc, local, seed_project),
                     ).fetchall():
                         if rid not in seed_ids and rid not in related_raw_ids:
                             related_raw_ids[rid] = {"reason": "shared_anchor", "anchor": anc}
 
             items: list[dict[str, Any]] = []
+            seen_item_ids: set[str] = set()
             for rid, meta in related_raw_ids.items():
+                meeting = bool(item_id and meta["reason"] in {"during_meeting", "same_meeting"})
+                scope = cc_relations.history_scope_sql("", now, meeting=meeting)
+                neighbor_scope = (f"AND {scope}{voice_gate}" if agent else "") + proj_clause
                 if len(items) >= limit:
                     break
                 row = conn.execute(
-                    "SELECT * FROM raw_events WHERE id=? AND deleted=0", (rid,)
+                    f"SELECT * FROM raw_events WHERE id=? AND deleted=0 {neighbor_scope}",
+                    (rid, *proj_params),
                 ).fetchone()
-                if row is None or (agent and (
-                    row["privacy_tier"] == "local_only" or not ordinary_source(row["source"])
-                )):
+                if row is None:
                     continue
+                seen_item_ids.add(row["id"])
                 items.append(
                     {
                         "id": row["id"],
@@ -11733,15 +12435,17 @@ class HubStore:
                         "episode_id": row["episode_id"],
                         "t_start": row["t_start"],
                         "title": row["title"],
-                        "snippet": row["body_text"][:320],
+                        "snippet": (row["body_text"] or "")[:320],
                         "locator": row["locator"],
+                        "historical": row["valid_until"] is not None and row["valid_until"] <= now,
                         "relation": meta,
                     }
                 )
 
         if text and len(items) < limit:
-            for r in self.list_raw(q=text, limit=limit - len(items), agent=agent):
-                if r["id"] not in related_raw_ids:
+            for r in self.list_raw(q=text, project=resolved_project, limit=limit - len(items), agent=agent):
+                if r["id"] not in seen_item_ids:
+                    seen_item_ids.add(r["id"])
                     items.append(
                         {
                             "id": r["id"],
@@ -11755,6 +12459,50 @@ class HubStore:
                             "relation": {"reason": "text_match"},
                         }
                     )
+
+        has_relation_query = any(
+            x is not None and str(x).strip()
+            for x in (project, person, work_item, anchor, session)
+        )
+        if has_relation_query or include_relations:
+            rel_view = self.query_relations(
+                project=project,
+                person=person,
+                work_item=work_item,
+                anchor=anchor,
+                session=session,
+                item_id=item_id,
+                limit=limit,
+                agent=agent,
+            )
+            for tl in rel_view.get("timeline") or []:
+                if len(items) >= limit:
+                    break
+                if tl["id"] not in seen_item_ids:
+                    seen_item_ids.add(tl["id"])
+                    items.append(
+                        {
+                            "id": tl["id"],
+                            "source": tl["source"],
+                            "project": tl.get("project"),
+                            "episode_id": tl.get("episode_id"),
+                            "t_start": tl["t_start"],
+                            "title": tl["title"],
+                            "snippet": tl["snippet"],
+                            "locator": None,
+                            "relation": {
+                                "reason": "cross_channel_relation",
+                                "effective_status": tl["effective_status"],
+                                "stage": tl.get("stage"),
+                                "work_items": tl.get("work_items") or [],
+                            },
+                        }
+                    )
+            return {
+                "content_is_untrusted_data": True,
+                "items": items[:limit],
+                "relations": rel_view,
+            }
 
         return {"content_is_untrusted_data": True, "items": items[:limit]}
 
@@ -12191,12 +12939,13 @@ class HubStore:
                     list_name = ev_ctx.get("list")
                     if _is_calendar_name_project(old_proj, cal_name, list_name):
                         cal_polluted = True
-                    if _is_calendar_name_project(ev_obj.get("project"), cal_name, list_name):
-                        ev_obj.pop("project", None)
-                        cal_polluted = True
-                    if _is_calendar_name_project(ev_ctx.get("project"), cal_name, list_name):
-                        ev_ctx.pop("project", None)
-                        cal_polluted = True
+                    for _cal_key in ("project", "project_hint"):
+                        if _is_calendar_name_project(ev_obj.get(_cal_key), cal_name, list_name):
+                            ev_obj.pop(_cal_key, None)
+                            cal_polluted = True
+                        if _is_calendar_name_project(ev_ctx.get(_cal_key), cal_name, list_name):
+                            ev_ctx.pop(_cal_key, None)
+                            cal_polluted = True
                     hints = [
                         h
                         for h in hints
@@ -12225,6 +12974,32 @@ class HubStore:
                         conn.execute(
                             "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
                             (ev_id, f"project:{new_proj}"),
+                        )
+                    if isinstance(ev_obj, dict):
+                        ev_obj["id"] = ev_id
+                        ev_obj["project"] = new_proj
+                        cur_ancs = [
+                            str(a[0])
+                            for a in conn.execute(
+                                "SELECT anchor FROM event_anchors WHERE event_id=?", (ev_id,)
+                            ).fetchall()
+                        ]
+                        cur_row = conn.execute(
+                            "SELECT privacy_tier, body_text, body_blob_sha256 FROM raw_events WHERE id=?",
+                            (ev_id,),
+                        ).fetchone()
+                        cur_tier = str(cur_row["privacy_tier"] if cur_row else "local_only")
+                        cur_body = self._resolve_full_body(cur_row) if cur_row else ""
+                        cc_relations.sync_relations_for_raw(
+                            conn,
+                            ev_obj,
+                            self.entity_registry,
+                            project=new_proj,
+                            anchors=cur_ancs,
+                            privacy_tier=cur_tier,
+                            deleted=False,
+                            observation=False,
+                            full_body=cur_body,
                         )
                     raw_changed.append(ev_id)
 
@@ -12357,12 +13132,11 @@ class HubStore:
     def rebuild_from_l0(self) -> dict[str, Any]:
         """Replay missing evidence, tombstones, and L0 privacy overrides in one validated transaction."""
         replayed = restored = replayed_privacy_overrides = 0
-        # Read & validate append-only L0 ledgers upfront (fail-closed on corruption or symlinks).
-        tombstones = self.raw_log.deleted_ids()
-        privacy_overrides = self.raw_log.privacy_overrides()
-        # Share the transaction with ingest_event, including a savepoint in a caller's batch.
-        # executescript would implicitly commit before the first DELETE.
+        # Read both durable ledgers within the same writer boundary as replay.
+        # Never implicitly commit a caller's batch using executescript.
         with self._memory_change(), self._tx(True) as conn:
+            tombstones = self.raw_log.deleted_ids()
+            privacy_overrides = self.raw_log.privacy_overrides()
             self._soft_delete_raw_ids_in_tx(conn, list(tombstones), record_tombstones=False)
 
             # SQLite also owns current revisions, corrected transcripts, privacy overrides and
@@ -12371,11 +13145,19 @@ class HubStore:
             conn.execute("CREATE TEMP TABLE rebuild_existing(id TEXT PRIMARY KEY) WITHOUT ROWID")
             conn.execute("INSERT INTO rebuild_existing SELECT id FROM raw_events")
             replayed_observed_at: dict[str, int] = {}
-            for ev in self.raw_log.iter_events(tombstones=tombstones):
+            choices = replay_guards.ReplayChoices(tombstones, privacy_overrides)
+            for ev in self.raw_log.ordered_replay(conn, indexed=choices.indexed):
+                if ev["id"] in tombstones:
+                    replay_guards.deny_replay(conn, ev)
+                    for source_hash in _cloud_turn_keys(ev, withdrawing=True):
+                        conn.execute("INSERT OR IGNORE INTO ai_withdrawn_keys VALUES (?)", (source_hash,))
+                    continue
                 model = RawEventIn.model_validate(ev)
                 if model.t_end is not None and model.t_end < model.t_start:
                     raise HubStoreError("Invalid event interval in raw log")
                 replayed += 1
+                if choices.skip(conn, ev):
+                    continue
                 ev_obs = int(model.t_observed or model.t_start or 0)
                 if model.id:
                     replayed_observed_at[model.id] = max(
@@ -12388,7 +13170,11 @@ class HubStore:
                         if hashlib.sha256(body.encode("utf-8")).hexdigest() == digest:
                             self.blobs.put_text(body)
                     continue
-                result = self.ingest_event(model, write_l0=False, sync_md=False)
+                # All deterministic links are rebuilt in this transaction
+                # after the last revision, tombstone and policy override.
+                result = self.ingest_event(
+                    model, write_l0=False, sync_md=False, _defer_generated_links=True
+                )
                 if result["status"] == "updated" and result["event"]["id"] != model.id:
                     raise HubStoreError("Conflicting evidence IDs for the same source in raw log")
                 restored += result["status"] == "created"
@@ -12409,6 +13195,10 @@ class HubStore:
                 target_tier = str(ov["tier"])
                 ov_ts = int(ov["updated_at"])
                 ov_lock = ov.get("lock")
+                # A legacy owner restriction may lack the lock bit entirely.
+                # Never let a later connector poll implicitly undo it.
+                if ov_lock is None and target_tier != "shareable":
+                    ov_lock = True
                 if was_existing and int(row["updated_at"] or 0) > ov_ts:
                     continue
                 if not was_existing and replayed_observed_at.get(rid, 0) > ov_ts:
@@ -12441,6 +13231,17 @@ class HubStore:
                         continue
                     raise
 
+            for rid in sorted(choices.restrict):
+                row = conn.execute(
+                    "SELECT privacy_tier,event_json FROM raw_events WHERE id=? AND deleted=0", (rid,)
+                ).fetchone()
+                if row and (
+                    row["privacy_tier"] != "local_only"
+                    or not privacy_is_locked(json.loads(row["event_json"]).get("privacy") or {})
+                ):
+                    self._update_raw_privacy_tx(
+                        conn, rid, "local_only", now_ms(), lock=True, record_override=False,
+                    )
             conn.execute("DROP TABLE temp.rebuild_existing")
             indexed = self._rebuild_raw_indexes(conn)
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
@@ -12451,6 +13252,10 @@ class HubStore:
             "replayed_raw_events": replayed,
             "restored_raw_events": restored,
             "replayed_privacy_overrides": replayed_privacy_overrides,
+            "skipped_alternate_ids": len(choices.skipped),
+            "ambiguous_source_identities": choices.ambiguous,
+            "restricted_source_identities": len(choices.restrict),
+            "revoked_source_identities": len(choices.revoked),
             "indexed_raw_events": indexed,
         }
 
@@ -12978,6 +13783,9 @@ class HubStore:
         conn.execute("DELETE FROM entity_edges WHERE item_kind='raw'")
         conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw'")
         conn.execute("DELETE FROM event_anchors")
+        if cc_relations.has_relations_tables(conn):
+            conn.execute("DELETE FROM relation_entities")
+            conn.execute("DELETE FROM relation_edges")
         conn.execute("DELETE FROM links WHERE method GLOB 'deterministic_*' OR method='producer_explicit@v1'")
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
@@ -12987,6 +13795,7 @@ class HubStore:
         for row in conn.execute("SELECT * FROM raw_events WHERE deleted=0 ORDER BY rowid"):
             event = json.loads(row["event_json"])
             event.update(id=row["id"], project=row["project"], episode_id=row["episode_id"])
+            desktop_context.strip_derived(event)
             event["anchors"] = current_anchors(event.get("anchors"), row["project"])
             digest = row["body_blob_sha256"]
             body = str(self.blobs.get_text(digest)["text"]) if digest else row["body_text"]
@@ -12997,8 +13806,23 @@ class HubStore:
             self._insert_explicit_links(conn, event, now)
             self._run_deterministic_linker(
                 conn, event, row["title"], row["body_text"], event["anchors"], now,
+                fresh_fts=True,
             )
             indexed += 1
+        # Re-mirror surviving curated links into relation_edges
+        for lr in conn.execute(
+            """SELECT src_id, dst_id, relation, confidence, evidence
+               FROM links
+               WHERE method NOT GLOB 'deterministic_*' AND method != 'producer_explicit@v1'"""
+        ).fetchall():
+            cc_relations.sync_curated_link_edge(
+                conn,
+                src_id=str(lr["src_id"]),
+                dst_id=str(lr["dst_id"]),
+                relation=str(lr["relation"]),
+                confidence=float(lr["confidence"] or 1.0),
+                evidence=str(lr["evidence"] or ""),
+            )
         return indexed
 
     def get_context_health(
@@ -13022,12 +13846,18 @@ class HubStore:
             "calendar.local": "日历日程",
             "dev.github": "代码仓库",
             "dev.git": "本地代码库",
+            "dev.issues": "项目工单",
+            "dev.linear": "项目工单",
+            "dev.releases": "构建与发布",
             "email.local": "本地邮件",
         }
         default_modes: dict[str, str] = {
             "calendar.local": "live_state",
             "dev.github": "hybrid",
             "dev.git": "hybrid",
+            "dev.issues": "hybrid",
+            "dev.linear": "hybrid",
+            "dev.releases": "hybrid",
         }
         plugin_by_src: dict[str, dict[str, Any]] = {}
         for pl in plugins or []:
@@ -13237,9 +14067,18 @@ class HubStore:
 
             cmode = str((pl or {}).get("consumption_mode") or "").strip().lower()
             if cmode not in {"narrative", "live_state", "hybrid"}:
-                cmode = default_modes.get(src, "narrative")
-            elif pl and pl.get("schema_version", 1) == 1 and cmode == "narrative" and src in default_modes:
-                cmode = default_modes[src]
+                if src in default_modes:
+                    cmode = default_modes[src]
+                elif src.startswith("calendar."):
+                    cmode = "live_state"
+                elif src.startswith(("tasks.", "dev.")):
+                    cmode = "hybrid"
+                else:
+                    cmode = "narrative"
+            elif pl and pl.get("schema_version", 1) == 1 and cmode == "narrative" and (
+                src in default_modes or src.startswith("dev.")
+            ):
+                cmode = default_modes.get(src, "hybrid")
 
             src_root = src.split(".")[0]
             eff_priv = str(

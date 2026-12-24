@@ -807,7 +807,8 @@ CLOUD_MCP_TOOLS: list[dict[str, Any]] = [
         "name": "recall_memory",
         "description": (
             "Recall shareable personal memories, active project decisions, user preferences, "
-            "and bound knowledge summaries (strictly excludes local_only items and Vault secrets)."
+            "and bound knowledge summaries. Use scope=brief for a cited agenda, blockers and decisions. "
+            "Strictly excludes local_only items and Vault secrets."
         ),
         "inputSchema": {
             "type": "object",
@@ -816,7 +817,7 @@ CLOUD_MCP_TOOLS: list[dict[str, Any]] = [
                 "project": {"type": "string", "description": "Optional project slug filter"},
                 "scope": {
                     "type": "string",
-                    "enum": ["auto", "recent", "project"],
+                    "enum": ["auto", "recent", "project", "brief"],
                     "default": "auto",
                 },
                 "minutes": {"type": "integer", "default": 240, "minimum": 15, "maximum": 10080},
@@ -835,6 +836,7 @@ CLOUD_MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "Record ID to expand"},
+                "stamp": {"type": "string", "description": "Verify the raw event version from a brief, without neighbors"},
                 "kind": {
                     "type": "string",
                     "enum": ["auto", "raw", "episode", "decision", "memory"],
@@ -1021,7 +1023,15 @@ def _execute_cloud_tool(
             0,
         )
 
-    store = HubStore(Path(data_dir))
+    brief = tool_name == "recall_memory" and str(arguments.get("scope") or "").strip().lower() == "brief"
+    pinned = tool_name == "expand_evidence" and arguments.get("stamp") is not None
+    if brief or pinned:
+        from .context_brief import build_brief, paused
+        from .context_stream import RawContext
+
+        if paused(Path(data_dir)):
+            return {"paused": True, "items": []}, False, "paused", 0
+    store = HubStore(Path(data_dir), read_only=brief or pinned)
     try:
         if tool_name == "recall_memory":
             q_str = str(arguments.get("query") or "").strip()
@@ -1035,6 +1045,16 @@ def _execute_cloud_tool(
                     {"ok": False, "blocked": True, "privacy_boundary": True, "error": "Vault lookup is local only."},
                     True, "blocked_privacy", 0,
                 )
+            if brief:
+                try:
+                    raw_payload = build_brief(
+                        store, project=p_str if "project" in arguments else None, minutes=minutes,
+                        max_tokens=max_tokens, query=q_str, cloud=True, transport=True,
+                    )
+                except HubStoreError as exc:
+                    return {"ok": False, "error": str(exc)}, True, "bad_request", 0
+                payload = _sanitize_cloud_value(raw_payload)
+                return payload, False, "ok", len(payload["items"])
             if sc == "project" and p_str:
                 raw_payload = store.get_project_state(p_str, include_history=False, agent=True)
             elif sc == "recent" and not q_str and not p_str:
@@ -1104,6 +1124,16 @@ def _execute_cloud_tool(
             limit = max(200, min(int(arguments.get("limit") or 4000), 4000))
             ctx_before = max(0, min(int(arguments.get("context_before", 1)), 3))
             ctx_after = max(0, min(int(arguments.get("context_after", 1)), 3))
+
+            if pinned:
+                try:
+                    event = RawContext(store).expand(
+                        item_id, stamp=str(arguments["stamp"]), offset=offset, limit=limit, shareable_only=True,
+                    )
+                except HubStoreError as exc:
+                    return {"ok": False, "error": str(exc)}, True, "not_found", 0
+                event["cloud_privacy_boundary"] = "shareable_only"
+                return _sanitize_cloud_value(event), False, "ok", 1
 
             block_reason = _inspect_record_privacy_block(store, item_id, kind)
             if block_reason:
@@ -1948,13 +1978,19 @@ def create_remote_mcp_app(
                     latency_ms=elapsed_ms,
                     result_count=res_count,
                 )
+                if not is_err and tool_name == "recall_memory" and str(arguments.get("scope")).strip().lower() == "brief":
+                    from .context_brief import brief_text
+
+                    client_text = brief_text(result_obj)
+                else:
+                    client_text = json.dumps(result_obj, ensure_ascii=False)
                 return (
                     {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
                             "content": [
-                                {"type": "text", "text": json.dumps(result_obj, ensure_ascii=False)}
+                                {"type": "text", "text": client_text}
                             ],
                             "structuredContent": result_obj,
                             "isError": is_err,

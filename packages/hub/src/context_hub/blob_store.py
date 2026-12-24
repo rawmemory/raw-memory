@@ -452,7 +452,10 @@ class BlobStore:
         self._assert_safe_path(path)
         if not path.is_file():
             raise FileNotFoundError(f"Blob not found: {digest}")
-        full = path.read_text(encoding="utf-8")
+        # Preserve original CRLF and lone CR code points. Universal newline
+        # translation invalidates both the content digest and FTS offsets.
+        with path.open(encoding="utf-8", newline="") as fh:
+            full = fh.read()
         total = len(full)
         start = max(0, min(offset, total))
         if limit is None or limit <= 0:

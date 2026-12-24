@@ -8,9 +8,45 @@ from dataclasses import dataclass
 from typing import Any
 
 from .evidence_visibility import raw_scope_sql
+from .work_lifecycle import (
+    TERMINAL_WORK_LIFECYCLE_STAGES,
+    is_terminal_work_lifecycle,
+    normalize_work_lifecycle,
+)
 
 _DAY = 86_400_000
-_FINISHED = ("closed", "merged", "done", "completed", "cancelled", "canceled")
+_FINISHED = (
+    "closed",
+    "merged",
+    "done",
+    "completed",
+    "cancelled",
+    "canceled",
+    "declined",
+    "decline",
+    "removed",
+    "released",
+    "deployed",
+    "deployed_preview",
+    "staged",
+    "local_tag",
+    "tagged",
+    "archived",
+    "passed",
+    "success",
+    "skipped",
+    "tested",
+    "published",
+    "ready_for_sale",
+    "ready_for_distribution",
+    "live",
+    "neutral",
+    "stale",
+)
+_DECLINED = ("declined", "decline", "removed")
+_TASK_KINDS = ("reminder", "task")
+_TERMINAL_LIFECYCLE = tuple(sorted(TERMINAL_WORK_LIFECYCLE_STAGES))
+_CHECKOUT_KINDS = ("branch", "worktree")
 _WORK_KINDS = (
     "issue",
     "pull_request",
@@ -20,11 +56,54 @@ _WORK_KINDS = (
     "github_pr",
     "github_pull_request",
     "github_discussion",
+    "work_item",
+    "project",
+    "milestone",
+    "workflow_run",
+    "ci_run",
+    "release",
+    "release_tag",
+    "deployment",
+    "branch",
+    "worktree",
 )
+_WORK_SOURCE_PREFIXES = ("dev.", "tasks.", "work.")
+
+
+def _is_calendar_source(src: str) -> bool:
+    return str(src or "").startswith("calendar.")
+
+
+def _is_task_source(src: str) -> bool:
+    return str(src or "").startswith("tasks.")
 
 
 def _state(ctx: dict[str, Any]) -> str:
-    return (str(ctx.get("state") or "").strip() or str(ctx.get("status") or "").strip()).lower()
+    state_val = str(ctx.get("state") or "").strip().lower()
+    if state_val in _FINISHED:
+        return state_val
+    status_val = str(ctx.get("status") or "").strip().lower()
+    if status_val in _FINISHED:
+        return status_val
+    rsvp = (
+        str(ctx.get("rsvp_status") or "").strip()
+        or str(ctx.get("self_rsvp_status") or "").strip()
+    ).lower()
+    if rsvp in _DECLINED:
+        return rsvp
+    return state_val or status_val
+
+
+def _lifecycle(ctx: dict[str, Any]) -> str:
+    return str(ctx.get("work_lifecycle") or "").strip().lower()
+
+
+def _is_work_source(src: str, kind: str) -> bool:
+    return str(src or "").startswith(_WORK_SOURCE_PREFIXES) and str(kind or "") in _WORK_KINDS
+
+
+def _is_finished(ctx: dict[str, Any]) -> bool:
+    return _state(ctx) in _FINISHED or is_terminal_work_lifecycle(_lifecycle(ctx))
 
 
 @dataclass(frozen=True)
@@ -44,9 +123,10 @@ def transition(
     """The SDK hashes content independently of the renewable observation deadline."""
     src = row["source"]
     ctx = event.get("context") or {}
-    is_work = src == "dev.github" and row["kind"] in _WORK_KINDS
+    is_work = _is_work_source(src, row["kind"])
     if (
-        src != "calendar.local"
+        not _is_calendar_source(src)
+        and not _is_task_source(src)
         and not is_work
         and until is None
         and row["valid_until"] is None
@@ -55,20 +135,28 @@ def transition(
     ):
         return Transition()
     before, after = _state(old_ctx), _state(ctx)
-    # GitHub uses updatedAt. Calendar start times can legitimately move backwards.
+    before_lc, after_lc = _lifecycle(old_ctx), _lifecycle(ctx)
+    # Work trackers use updatedAt. Calendar start times and local git checkouts can
+    # legitimately move backwards or become dirty again without advancing HEAD commit time.
+    is_checkout = str(row["kind"] or "") in _CHECKOUT_KINDS
     if event["t_observed"] < row["t_observed"] or (
         is_work
+        and not is_checkout
         and (
             event["t_start"] < row["t_start"]
             or (
                 event["t_start"] == row["t_start"]
-                and before in _FINISHED
-                and after not in _FINISHED
+                and _is_finished(old_ctx)
+                and not _is_finished(ctx)
             )
         )
     ):
         return Transition(stale=True)
-    changed = before != after or any(row[k] != event[k] for k in ("kind", "t_start", "t_end"))
+    changed = (
+        before != after
+        or before_lc != after_lc
+        or any(row[k] != event[k] for k in ("kind", "t_start", "t_end"))
+    )
     prior = row["valid_until"]
     # Adding a TTL or shortening one is a durable restriction. A lease extension
     # can never undo a terminal state, even if a provider reuses a text digest.
@@ -97,7 +185,7 @@ def advance_observation(
         deadline is not None
         and until is not None
         and until > deadline
-        and _state(payload.get("context") or {}) not in _FINISHED
+        and not _is_finished(payload.get("context") or {})
     ):
         deadline = until
         payload["valid_until"] = until
@@ -127,7 +215,7 @@ def _scope(
         "now": now,
         "horizon": now + max(1, int(days)) * _DAY,
         "soon": now + 2 * _DAY,
-        "calendar_start": now - _DAY,
+        "calendar_start": now - 30 * _DAY,
         "gh_start": now - 30 * _DAY,
         "project": project,
     }
@@ -143,12 +231,27 @@ def _scope(
     # the final page only. Neither health nor ranking needs unbounded bodies.
     def rows(condition: str, expiry: str) -> str:
         return f"""
-            SELECT id,source,t_start,updated_at,{expiry} AS deadline,
-                LOWER(COALESCE(NULLIF(TRIM(json_extract(event_json,'$.context.state')),''),
-                               TRIM(json_extract(event_json,'$.context.status')),'')) AS state
+            SELECT id,source,kind,t_start,updated_at,{expiry} AS deadline,
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(json_extract(event_json,'$.context.state'),''))) IN {_FINISHED}
+                        THEN LOWER(TRIM(json_extract(event_json,'$.context.state')))
+                    WHEN LOWER(TRIM(COALESCE(json_extract(event_json,'$.context.status'),''))) IN {_FINISHED}
+                        THEN LOWER(TRIM(json_extract(event_json,'$.context.status')))
+                    WHEN LOWER(COALESCE(
+                        NULLIF(TRIM(COALESCE(json_extract(event_json,'$.context.rsvp_status'),'')),''),
+                        TRIM(COALESCE(json_extract(event_json,'$.context.self_rsvp_status'),''))
+                    )) IN {_DECLINED}
+                        THEN LOWER(COALESCE(
+                            NULLIF(TRIM(COALESCE(json_extract(event_json,'$.context.rsvp_status'),'')),''),
+                            TRIM(COALESCE(json_extract(event_json,'$.context.self_rsvp_status'),''))
+                        ))
+                    ELSE LOWER(COALESCE(NULLIF(TRIM(json_extract(event_json,'$.context.state')),''),
+                                        TRIM(json_extract(event_json,'$.context.status')),''))
+                END AS state,
+                LOWER(COALESCE(TRIM(json_extract(event_json,'$.context.work_lifecycle')),'')) AS work_lifecycle
             FROM raw_events
             WHERE deleted=0 AND {condition} AND {allowed}
-              AND (source!='calendar.local' OR t_start<=:horizon)
+              AND (source NOT LIKE 'calendar.%' OR kind IN {_TASK_KINDS} OR t_start<=:horizon)
               AND (source!='dev.github' OR kind IN {_WORK_KINDS})
               AND (event_json IS NULL OR json_valid(event_json))
         """
@@ -158,7 +261,8 @@ def _scope(
     ranges = [
         rows(
             legacy
-            + "source='calendar.local' AND t_start BETWEEN :calendar_start AND :horizon AND t_end>:now",
+            + f"source LIKE 'calendar.%' AND kind NOT IN {_TASK_KINDS}"
+            + " AND t_start BETWEEN :calendar_start AND :horizon AND t_end>:now",
             fallback,
         ),
         rows(legacy + "source='dev.github' AND t_start>=:gh_start", fallback),
@@ -169,10 +273,79 @@ def _scope(
         f"""WITH candidates AS ({" UNION ALL ".join(ranges)}),
         active AS (
             SELECT * FROM candidates
-            WHERE (deadline IS NULL OR deadline>:now) AND state NOT IN {_FINISHED}
+            WHERE (deadline IS NULL OR deadline>:now)
+              AND state NOT IN {_FINISHED}
+              AND work_lifecycle NOT IN {_TERMINAL_LIFECYCLE}
         )""",
         args,
     )
+
+
+def brief_rows(
+    conn: sqlite3.Connection, now: int, *, project: str | None, shareable_only: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Use the same validity and project rules as recall. Keep deadlines separate from TTL."""
+    sql, args = _scope(conn, now, days=1, project=project, agent=True)
+    shareable = "AND r.privacy_tier='shareable'" if shareable_only else ""
+    work = """((a.source LIKE 'work.%' OR a.source LIKE 'dev.%' OR a.source LIKE 'tasks.%')
+        AND a.t_start<=:now AND (
+            (a.kind IN ('workflow_run','ci_run')
+                AND LOWER(json_extract(r.event_json,'$.context.conclusion'))
+                    IN ('failure','timed_out','startup_failure','action_required'))
+            OR (a.kind IN ('issue','pull_request','pr','work_item','deployment','milestone','task') AND
+                 (a.work_lifecycle IN ('blocked','submitted_review')
+                  OR a.state IN ('blocked','failed','submitted_review')))
+        ))"""
+    # Reject known non-actionable states before the per-bucket limit. A
+    # blocked task belongs with recent work, even when it also has a due time.
+    excluded = " OR ".join(
+        f"COALESCE(json_extract(r.event_json,'$.context.{key}'),0)!=0"
+        for key in ("deleted", "completed", "cancelled", "canceled", "merged", "is_draft", "needs_review")
+    )
+    declined = " OR ".join(
+        f"LOWER(TRIM(COALESCE(json_extract(r.event_json,'$.context.{key}'),''))) IN {_FINISHED}"
+        for key in ("rsvp_status", "self_rsvp_status")
+    )
+    sql += f""", ranked AS (
+        SELECT a.id, CASE WHEN {work} THEN 0 ELSE 1 END AS agenda,
+               CASE WHEN {work} THEN -a.t_start
+                    WHEN a.kind IN ('reminder','task') THEN COALESCE(r.t_end,a.t_start)
+                    ELSE a.t_start END AS due
+        FROM candidates a CROSS JOIN raw_events r ON r.id=a.id
+        WHERE (a.deadline IS NULL OR a.deadline>:now) {shareable}
+          AND json_type(r.event_json)='object' AND json_type(r.event_json,'$.context')='object'
+          AND NOT ({excluded}) AND NOT ({declined})
+          AND a.work_lifecycle NOT IN {_TERMINAL_LIFECYCLE}
+          AND (a.state NOT IN {_FINISHED}
+               OR (a.kind IN ('workflow_run','ci_run') AND a.state='completed'))
+          AND (
+            (a.source LIKE 'calendar.%' AND a.kind='calendar_event' AND a.t_start<:horizon
+                AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_type'),'')) NOT IN ('holiday','birthday')
+                AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_kind'),'')) NOT IN ('holiday','birthday')
+                AND COALESCE(json_extract(r.event_json,'$.context.start_inferred'),0)=0
+                AND (a.t_start>:now OR r.t_end>:now))
+            OR (a.kind IN ('reminder','task') AND (a.source LIKE 'calendar.%' OR a.source LIKE 'tasks.%')
+                AND COALESCE(json_extract(r.event_json,'$.context.has_due_date'),-1)!=0
+                AND (json_extract(r.event_json,'$.context.has_due_date')=1
+                    OR (r.t_end IS NOT NULL AND (
+                        TRIM(json_extract(r.event_json,'$.context.due'))!=''
+                        OR TRIM(json_extract(r.event_json,'$.context.due_date'))!=''
+                        OR TRIM(json_extract(r.event_json,'$.context.deadline'))!='')))
+                AND ((COALESCE(r.t_end,a.t_start)>=:now AND COALESCE(r.t_end,a.t_start)<:horizon)
+                    OR (COALESCE(r.t_end,a.t_start) BETWEEN :now-172800000 AND :horizon+86400000
+                        AND (json_extract(r.event_json,'$.context.due_all_day')=1
+                            OR json_extract(r.event_json,'$.context.due_local_date') IS NOT NULL
+                            OR json_extract(r.event_json,'$.context.due_date') GLOB '????-??-??'
+                            OR json_extract(r.event_json,'$.context.due') GLOB '????-??-??'
+                            OR json_extract(r.event_json,'$.context.deadline') GLOB '????-??-??'))))
+            OR {work}
+          )
+    ), selected AS (
+        SELECT *,row_number() OVER(PARTITION BY agenda ORDER BY due,id) AS position FROM ranked
+    )
+    SELECT r.* FROM selected s CROSS JOIN raw_events r ON r.id=s.id
+    WHERE s.position<=48 ORDER BY s.agenda DESC,s.position"""
+    return sql, args
 
 
 def active_counts(conn: sqlite3.Connection, now: int) -> dict[str, int]:
@@ -191,11 +364,11 @@ def active_page(
 ) -> list[dict[str, Any]]:
     sql, args = _scope(conn, now, days=days, project=project, agent=agent)
     args["limit"] = min(50, max(1, int(limit)))
-    sql += """, ranked AS (
+    sql += f""", ranked AS (
         SELECT *, CASE
-            WHEN source='calendar.local' AND t_start<=:soon THEN 0
+            WHEN source LIKE 'calendar.%' AND kind NOT IN {_TASK_KINDS} AND t_start<=:soon THEN 0
             WHEN deadline<=:soon THEN 1
-            WHEN source='calendar.local' THEN 2
+            WHEN source LIKE 'calendar.%' AND kind NOT IN {_TASK_KINDS} THEN 2
             WHEN deadline IS NOT NULL THEN 3
             ELSE 4 END AS priority
         FROM active
@@ -206,11 +379,23 @@ def active_page(
     )
     SELECT r.id,r.source,r.kind,r.project,r.title,substr(r.body_text,1,240) AS snippet,
            r.t_start,r.t_end,p.deadline AS valid_until,r.locator,r.privacy_tier,
-           COALESCE(NULLIF(p.state,''), CASE WHEN p.source='calendar.local'
-                                            THEN 'upcoming' ELSE 'open' END) AS state
+           COALESCE(NULLIF(p.state,''), CASE WHEN p.source LIKE 'calendar.%' AND p.kind NOT IN {_TASK_KINDS}
+                                            THEN 'upcoming' ELSE 'open' END) AS state,
+           NULLIF(p.work_lifecycle,'') AS work_lifecycle
     FROM page p CROSS JOIN raw_events r ON r.id=p.id
     ORDER BY p.priority,p.ordering,p.id"""
-    return [dict(row) for row in conn.execute(sql, args)]
+    items: list[dict[str, Any]] = []
+    for row in conn.execute(sql, args):
+        item = dict(row)
+        if not item.get("work_lifecycle") and str(item.get("source") or "").startswith(
+            _WORK_SOURCE_PREFIXES
+        ):
+            item["work_lifecycle"] = normalize_work_lifecycle(
+                state=item.get("state"),
+                kind=item.get("kind"),
+            )
+        items.append(item)
+    return items
 
 
 def sync_time(last_run: dict[str, Any] | None, now: int, field: str = "at_ms") -> int | None:

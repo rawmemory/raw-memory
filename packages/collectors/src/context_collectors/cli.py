@@ -22,7 +22,7 @@ from context_hub.diagnostics_log import (
     scrub_secrets_only,
 )
 from context_hub.mcp_server import default_data_dir
-from context_hub.store import HubStore
+from context_hub.store import HubStore, HubStoreError
 
 from .ai_chat import AIChatCollector, parse_export_file
 from .audio import (
@@ -427,6 +427,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("channels", help="List all built-in Raw Memory core channel slots")
 
+    audit_p = sub.add_parser("audit", help="Offline counts for tracked browser history or Codex rollouts")
+    audit_p.add_argument("--collector", choices=("browser", "ai_chat"), required=True)
+    audit_p.add_argument("--days", type=int, default=7)
+    audit_p.add_argument("--settle-minutes", type=int, default=10)
+
     doc_p = sub.add_parser("doctor", help="Inspect local core channel availability & health without mutating state")
     doc_p.add_argument(
         "--collector",
@@ -527,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
 
     imp_p = sub.add_parser(
         "import-chat",
-        help="Import exported AI chat files (ChatGPT, Claude Web, Gemini, Codex, Claude, DeepSeek, Antigravity, ATIF, OpenCode, ACP, auto)",
+        help="Import AI web JSON/ZIP (ChatGPT, Claude, DeepSeek, Gemini) and local Agent transcripts",
     )
     imp_p.add_argument(
         "--source",
@@ -535,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
         choices=(
             "chatgpt",
             "claude-web",
+            "deepseek-web",
+            "gemini-web",
             "gemini",
             "codex",
             "claude",
@@ -596,6 +603,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "channels":
         print(json.dumps({"channels": list_channel_specs()}, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "audit":
+        from .capture_audit import compare_capture
+
+        try:
+            result = compare_capture(
+                resolved_data_dir, args.collector, days=args.days, settle_minutes=args.settle_minutes,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] in {"compared", "partial"} else 1
 
     if args.command == "service":
         if args.action == "install":
@@ -728,21 +747,34 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "import-chat":
-        totals = {"files": 0, "events": 0, "created": 0, "existing": 0, "spooled": 0, "errors": 0}
+        from collections import Counter
+
+        from .ai_chat.web_capture import save_turns
+
+        counts = ("created", "updated", "existing", "spooled", "deleted_skipped", "aligned", "conflicts")
+        totals = dict.fromkeys(("files", "events", "errors", *counts), 0)
+        warnings: Counter[str] = Counter()
         for path in args.files:
             try:
-                events = parse_export_file(path, args.source, project=args.project)
-                res = sink.emit_batch(f"import-{args.source}", events)
+                diagnostics: dict[str, int] = {}
+                events = parse_export_file(path, args.source, project=args.project, diagnostics=diagnostics)
+                warnings.update(diagnostics)
+                archive = bool(events) and events[0].context.get("capture_method") == "archive"
+                if archive:
+                    if not isinstance(sink, DirectHubSink):
+                        raise ValueError("Web AI archives require the local data store. Omit --hub-url.")
+                    res = save_turns(sink.store, events)
+                else:
+                    res = sink.emit_batch(f"import-{args.source}", events)
                 totals["files"] += 1
                 totals["events"] += len(events)
-                totals["created"] += res.get("created", 0)
-                totals["existing"] += res.get("existing", 0)
-                totals["spooled"] += res.get("spooled", 0)
-            except (OSError, ValueError) as exc:
+                for key in counts:
+                    totals[key] += res.get(key, 0)
+            except (OSError, ValueError, HubStoreError) as exc:
                 totals["errors"] += 1
                 print(f"[import-chat] skipped {path}: {exc}", file=sys.stderr)
-        print(json.dumps(totals, ensure_ascii=False, indent=2))
-        return 1 if totals["errors"] else 0
+        print(json.dumps({**totals, "warnings": warnings}, ensure_ascii=False, indent=2))
+        return 1 if totals["errors"] or totals["conflicts"] else 0
 
     if args.command == "import-im":
         al_path = args.allowlist or (default_chat_inbox_dir(resolved_data_dir) / "chat_allowlist.json")

@@ -1,0 +1,210 @@
+# Raw Context, work inventory and session continuation
+
+The local trial for REC-309 tests whether someone returning to several projects
+can find unfinished work and continue it without restating a decision made
+elsewhere. Long-term Memory is optional. The actual work list is a versioned
+consumer of the same permission-checked evidence available to other applications.
+
+## Run a private trial
+
+From a development checkout with Python 3.12 or newer, run `uv sync --frozen --extra dev`.
+A trial binds a random loopback port with a per-run credential in the URL fragment.
+Keep the URL private. Close the browser and press Ctrl+C in the launching terminal
+to stop. No collector, desktop installation or existing configuration is changed.
+
+```sh
+uv run python scripts/try_work_inventory.py --open
+```
+
+1. Select POND-87 and open 交回原会话. Check the target and cross-session
+   evidence. Session A wrote three titles. B asks to keep only the second and
+   turn it into an English question. Close the preview. There should be no attempt.
+2. Preview again, confirm, and inspect the **simulated** artifact. Approve or
+   return it. Update the list, switch to 全部 and check that there is one task.
+3. Check OAK-25. The old Friday plan remains in the source. The current requirement
+   is to wait for the new proof. View the cancelled plan in 全部.
+4. Use 查漏 to search for 打样 in the reply to a single question and promote
+   the lead. It starts in 待核实. Check its evidence and correct its owner.
+5. Try taking a task yourself while another window has an open preview. The old
+   preview must fail. All demo changes disappear when the process exits.
+6. Search for 另一套海报 in the list and select 查原文. This lookup also reads
+   authorized originals missed by both extraction passes. Check 前后文 and
+   add the overlooked statement to 待核实. Look it up again. 查看事项 should
+   open the same card. A match never implies an assignment.
+
+### Personal replay
+
+```sh
+uv run python scripts/try_work_inventory.py --source-dir "$HOME/.local/share/context-hub-v2" --open
+```
+
+Select 整理近 30 天. Inspect 来源覆盖 before interpreting a blank result.
+The initial lower bound is 30 days before the first scan. Future appointments
+can occur beyond today. Current collector visibility limits the scope. The older
+installation adapter opens SQLite with `mode=ro` and uses temporary compatibility
+tables. A new pass after completion scans again. Edits in this trial live only
+in the temporary board. The server rejects all delivery routes.
+
+Agent 候选 describes a possible owner. It grants no permission to act. Open
+the detail to see whether the original thread can be identified from currently
+permitted records. This check uses the same index rules as routing and reveals
+no alternative targets. Personal replay never opens the host session, checks
+its files, or issues a delivery token. In the regular Workbench, preview still
+has to verify the native thread and workspace. Missing deliverable and acceptance
+fields are shown as gaps. Check the evidence and use 纠正 to supply them if known.
+
+An optional `--review-pins FILE` can add independently selected local leads
+for review. The file is a JSON array of `context_hub.todo_model.Lead` with
+`reason="independent"`. It holds identifiers, versions, categories, event times
+and optional reply pins. Keep it private. No external model runs on launch.
+The current source must still authorize each pin. A hit in 查漏 is a lead,
+never a verified task. Keyword search inspects up to the first 32,000 characters
+of each eligible record and reply and reports clipping. The source viewer can
+continue beyond this limit.
+
+查原文 in either search area searches all projects from the first scan's
+lower bound. It defaults to records attributed to you. Untick the box and
+search again to include other roles. English words match on Latin letter and
+digit boundaries. Hits distinguish source project labels, workspace names,
+titles and text. No folder path is returned from workspace matching. The full
+body is searched, including text beyond 32,000 characters. Only an eligible,
+unambiguous excerpt in the supported range can become a new proposal. Open
+原文 to check longer passages. Use 更新清单 before relying on the task links.
+
+### Real host, isolated fictional threads
+
+This mode requires a signed-in local Codex CLI and two existing, idle, user-created
+main threads. Create both in the same empty absolute directory
+`TRIAL/workspace`. In A and then in B, use the two exact fictional prompts in
+`POSTER` in `scripts/try_work_inventory.py`. The replies must match the fixture.
+Set `TRIAL/sample.txt` to two newline-separated paths relative to the host
+sessions directory, A first. Secure this directory for the owner only.
+
+An existing chat collector may pick up these fictional conversations as ordinary
+history. Record the evaluation cutoff before creating sample threads. Identify
+samples by their exact source threads in a rolling comparison and report them
+separately. Keep the underlying archive intact.
+
+```sh
+uv run python scripts/try_work_inventory.py --poster-dir "$TRIAL" --open
+```
+
+The launch validates both source turns, replies and workspace. It creates no
+host thread and sends no request. Confirming delivery can use the signed-in
+account and cloud inference. Check the entire preview before confirming. For
+this experiment use A, keep the fixture workspace empty, and retain
+`TRIAL/local-board` between runs. A real returned answer should be an English
+question about the second title only. The owner accepts or returns it. A
+successful CLI exit, a thread ID or a claim of completion alone is insufficient.
+Unknown delivery outcomes require reconciliation. Never retry a pending send.
+
+The regular Workbench uses the persistent board in its hub data directory and
+the real host adapter. The adapter supports text tasks in an isolated read-only
+execution mode. It intentionally disables tools, plugins and hooks. It does not
+authorize editing repositories, publishing, paying or messaging anyone.
+
+## Verify the evidence independently
+
+Open 来源覆盖 and select 核对原始记录 to run an on-demand comparison.
+It checks a rolling 30-day interval ending at the click. The regular coverage
+counts describe the index alone. This separate check compares authorized reads
+against the index, and index membership against archived record editions.
+It groups records missing from the index by broad source category without
+exporting content or identifiers. The same report is available in the CLI.
+
+```sh
+uv run python scripts/audit_raw_context.py --source-dir "$HOME/.local/share/context-hub-v2"
+```
+
+For repeatable comparisons supply both `--since-ms` (inclusive) and
+`--until-ms` (exclusive). This owner-only audit emits aggregates and reads the
+archive and live index without migration or repair. It freezes the prefix of
+each append-only bucket next to the SQL snapshot. A concurrent replacement,
+ledger change or expiry requires another run. The time window selects events
+by occurrence using the **current** editions and permissions. It cannot recreate
+what was known on a historical date from a later database.
+
+| Result | Interpretation |
+| --- | --- |
+| `consistent` · exit 0 | The checked editions, current authorized index membership and stream agree within the tested scope. Capture completeness remains unknown. |
+| `review` · exit 1 | Inspect the issue counters. Keep the original archive intact. Do not promote an unavailable or mismatched reference. |
+| `retry` · exit 1 | Snapshot or permissions changed during the comparison. |
+| `unavailable` · exit 2 | Invalid input, unsafe path, malformed ledger or unreadable data. No empty-success fallback. |
+
+Historical IDs with the same connector identity are counted separately from
+records having no index row. Neither an equivalent body nor a similar title
+repairs an old citation. An envelope cleanup counts as explained only when
+the exact normalized digest and the stored cleanup marker agree. The broader
+archive count can include restricted sources. Never subtract stream count from
+archive count to estimate missing work. The audit cannot detect conversations a
+connector never captured. Use collector checkpoints and expected real records
+for that comparison. Test a recovery on an isolated copy before considering a
+live source operation.
+
+If `unlogged_deletions` is positive, keep the original database. Those records
+are withdrawn locally but still present in the archive without a durable marker.
+An archive-only restore can make them visible. Check the original and its
+ledgers together on an isolated copy. A writable upgrade queues missing deletion
+markers, including those from older connectors that did not bump revisions. Wait
+for committed withdrawal jobs to drain and recheck against the source before
+relying on a backup. An already-separated archive cannot prove that these
+markers were ever written. Neither the trial nor the audit upgrades the source.
+
+## Build another consumer
+
+Use the full MCP `raw_context` tool or the authenticated Hub context endpoints.
+The [subsystem contracts](subsystems/README.md) specify filters, budgets, and
+the change cursor. To maintain a derived view, use one transaction per page.
+
+```python
+from context_hub.context_stream import RawContext, Scope
+
+def update_view(store, view, lower_bound):
+    context = RawContext(store)
+    scope = Scope(since_ms=lower_bound)
+    while True:
+        page = context.page(scope, cursor=view.checkpoint(), excerpt=400)
+        with view.transaction() as tx:
+            for ref in page["withdrawn_refs"]:
+                tx.remove_dependents(ref)
+            for item in page["items"]:
+                tx.replace(item["ref"], item)  # retain gaps and the evidence version
+            tx.checkpoint(page["cursor"])
+        if not page["has_more"]:
+            return
+```
+
+Here `view` is application-owned storage. Call again after the first pass to
+drain edits made during it. On a generation mismatch re-scan from an empty
+derived view. Pin every supporting and contradicting record with `id`, `ref`
+and `stamp`. Call `current` again before showing or acting on a derived claim.
+Withhold a claim when a premise disappears. Advance on empty filtered pages
+as well. Viewer access, model access and permission to execute are distinct.
+
+## Repeat the evaluation
+
+```sh
+uv run python scripts/evaluate_work_inventory.py
+uv run pytest tests/test_context_stream.py tests/test_context_audit.py tests/test_raw_rebuild.py
+uv run pytest tests/test_todo_board.py tests/test_todo_dispatch.py tests/test_codex_resume.py tests/test_work_inventory_trial.py
+make check-all
+```
+
+The synthetic matrix covers 37 cases with 25 expected outcomes in four
+categories. Its 58 readable rows and one withheld row exercise negative
+examples as well as merges, changes and cancellation. The test also reverses
+ingestion and uses single-row pages. Automated tests use temporary fixtures
+and mock hosts. A separate live trial on CLI 0.177.4 returned three titles
+without the revision and a single question with B's constraint. A Workbench
+run initially stopped before acceptance on a disabled-capability diagnostic.
+After recognizing that exact diagnostic, a fresh isolated run reached owner
+review in the original thread. Keep that failure in the denominator.
+
+For an experience test, record important items and their state independently
+before showing the list. Compare the existing workflow and Raw Context with
+task state on equivalent tasks. Keep the same model and cutoff. Record misses,
+wrong closures, false merges, expired plans, retries, misroutes, artifact
+acceptance, manual lookups, restatements and elapsed time including corrections.
+Separate withheld and unverifiable cases. Historical Agent lists, matching IDs
+and fixture pass rates cannot establish personal recall or time saved. Do not
+commit private records, search terms, identifiers, URLs or screenshots.

@@ -50,3 +50,25 @@ export class NavigationLeads {
     };
   }
 }
+
+/** Chromium may drain microtasks between trusted event listeners. Wait for
+ * dispatch to finish before using the default action as a navigation lead.
+ * The page can disappear before timers fire, so pagehide also flushes. */
+export class PendingNavigation {
+  private pending = new Set<() => void>();
+
+  observe(event: MouseEvent, send: () => void) {
+    if (event.defaultPrevented) return;
+    const finish = () => {
+      if (!this.pending.delete(finish)) return;
+      clearTimeout(timer);
+      if (!event.defaultPrevented && event.eventPhase === 0) send();
+    };
+    const timer = setTimeout(finish, 0);
+    this.pending.add(finish);
+  }
+
+  flush() {
+    for (const finish of this.pending) finish();
+  }
+}

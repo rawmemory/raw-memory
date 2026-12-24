@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+from .atomic_io import backup_corrupt_file
+from .context_changes import digest
+
+REVISION = "_raw_memory_revision"
 
 _VALID_PRIVACY_TIERS: frozenset[str] = frozenset({"shareable", "redacted", "local_only"})
+
+
+def native_key(event: dict[str, Any]) -> str:
+    prov = event.get("provenance") or {}
+    return digest(event.get("source"), prov.get("connector"), prov.get("source_id"))
 
 
 class RawLog:
@@ -118,7 +130,11 @@ class RawLog:
                     record = json.loads(line)
                 except ValueError as exc:
                     raise ValueError(f"Invalid JSON at {path.name}:{number}") from exc
-                if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
+                if (
+                    not isinstance(record, dict)
+                    or not isinstance(record.get("id"), str)
+                    or not record["id"]
+                ):
                     raise ValueError(f"Missing record ID at {path.name}:{number}")
                 yield record
 
@@ -138,11 +154,18 @@ class RawLog:
         self._assert_safe_log_file(self.privacy_overrides_path, "privacy overrides")
         if not self.privacy_overrides_path.exists():
             return {}
+        try:
+            return self._read_privacy_overrides()
+        except (ValueError, TypeError, RecursionError) as exc:
+            backup_corrupt_file(self.privacy_overrides_path)
+            raise ValueError(f"{exc}. Recovery stopped.") from exc
+
+    def _read_privacy_overrides(self) -> dict[str, dict[str, Any]]:
         latest: dict[str, dict[str, Any]] = {}
         for record in self._records(self.privacy_overrides_path):
             tier = record.get("tier")
             updated_at = record.get("updated_at")
-            if tier not in _VALID_PRIVACY_TIERS:
+            if not isinstance(tier, str) or tier not in _VALID_PRIVACY_TIERS:
                 raise ValueError("Invalid privacy tier in _privacy_overrides.jsonl")
             if type(updated_at) is not int:
                 raise ValueError("Invalid updated_at time in _privacy_overrides.jsonl")
@@ -154,6 +177,8 @@ class RawLog:
                 "updated_at": updated_at,
                 "lock": lock_val,
             }
+        if not latest:
+            raise ValueError("Empty privacy override log")
         return latest
 
     def iter_events(self, *, tombstones: set[str] | None = None) -> Iterator[dict[str, Any]]:
@@ -171,3 +196,86 @@ class RawLog:
             for event in self._records(path):
                 if event["id"] not in tombstones:
                     yield event
+
+    def ordered_replay(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        indexed: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Replay editions in write order even after moving to another date bucket.
+
+        A backwards reschedule puts the newest line in an earlier file. Use
+        a disposable index of offsets and digests, never a second body store.
+        Older logs lack edition numbers and use observation time then file order.
+        """
+        if self.root.is_symlink():
+            raise ValueError(f"Symlinked raw log root is forbidden: {self.root}")
+        root = self.root.resolve()
+
+        def open_bucket(path: Path) -> BinaryIO:
+            if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
+                raise ValueError(f"Symlinked or escaped raw log file is forbidden: {path}")
+            return os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb")
+
+        conn.execute("""CREATE TEMP TABLE replay_order(
+            file INTEGER, offset INTEGER, hash BLOB, rev INTEGER, observed INTEGER,
+            rid TEXT, identity TEXT, restricted INTEGER)""")
+        paths = [p for p in sorted(self.root.rglob("*.jsonl")) if not p.name.startswith("_")]
+        opened: dict[int, BinaryIO] = {}
+        try:
+            for index, path in enumerate(paths):
+                with open_bucket(path) as fh:
+                    n = 0
+                    while True:
+                        position = fh.tell()
+                        line = fh.readline()
+                        if not line:
+                            break
+                        n += 1
+                        if not line.strip():
+                            continue
+                        try:
+                            ev = json.loads(line)
+                            if not isinstance(ev.get("id"), str) or not ev["id"]:
+                                raise ValueError
+                            extra = ev.get("provenance", {}).get("extra") or {}
+                            rev = extra.get(REVISION, 0)
+                            observed = ev.get("t_observed") or 0
+                            if type(rev) is not int or rev < 0 or type(observed) is not int:
+                                raise ValueError
+                            privacy = ev.get("privacy") or {}
+                            conn.execute(
+                                "INSERT INTO replay_order VALUES(?,?,?,?,?,?,?,?)",
+                                (
+                                    index,
+                                    position,
+                                    hashlib.sha256(line).digest(),
+                                    rev,
+                                    observed,
+                                    ev["id"],
+                                    native_key(ev),
+                                    privacy.get("tier") != "shareable",
+                                ),
+                            )
+                        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                            raise ValueError(f"Invalid record at {path.name}:{n}") from exc
+            if indexed:
+                indexed(conn)
+            for index, position, checksum in conn.execute(
+                "SELECT file,offset,hash FROM replay_order ORDER BY rev,observed,rowid"
+            ):
+                if index not in opened:
+                    if len(opened) >= 16:
+                        opened.pop(next(iter(opened))).close()
+                    opened[index] = open_bucket(paths[index])
+                fh = opened[index]
+                fh.seek(position)
+                line = fh.readline()
+                if hashlib.sha256(line).digest() != checksum:
+                    raise ValueError("Archive changed during recovery")
+                yield json.loads(line)
+        finally:
+            for fp in opened.values():
+                fp.close()
+            conn.execute("DROP TABLE temp.replay_order")

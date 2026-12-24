@@ -3,6 +3,16 @@
 | 接入方式 | 支持的来源 |
 | --- | --- |
 | [本地增量采集](../../packages/collectors/src/context_collectors/ai_chat/collector.py)（9 个） | Antigravity、Codex、Claude Code、Cursor、OpenCode、Gemini CLI、WorkBuddy、QClaw、DeepSeek |
-| [网页会话归档文件导入](../../packages/collectors/src/context_collectors/ai_chat/parsers.py)（2 种） | ChatGPT、Claude Web。需要用户提供导出文件，不会持续同步网页会话。 |
+| [网页会话归档导入](../../packages/collectors/src/context_collectors/ai_chat/archive.py)（4 类） | ChatGPT、Claude Web、DeepSeek、Gemini Takeout 的受支持 JSON 和 ZIP。需要自己提供导出文件。 |
 
-采集负责读取历史对话。要让助手主动召回记忆，请看 [Agent 接入指南](../../docs/AGENT_INSTALL.md)。`main` 上的 11 个预设中，9 个默认用 CLI Skill，2 个默认用 Lite MCP。其中 9 个支持自动写入 MCP 配置，DeepSeek Harness 和 WorkBuddy 需手动配置 MCP。
+在工作台「数据源 → AI 对话」按会话查看记录。日常同步检查最近 14 天内更新的本机文件。用「补齐历史」额外检查更早的本地文件。个别文件不完整时保留缺口，等来源可读后重试。
+
+在「历史导入」可先点「核对网页覆盖率」，对比同一账号、工作区和时段的记录。此操作只读取和统计。独立参考清单只能用于核对。首选有原生 ID 的会话和消息。把无法核对的 ID、正文、原始时间和顺序分别看作未知。原始节点可能为空白、附件、工具输出、分支或重复项，和可见消息的数量通常不同。部分导出仅包含提问。
+
+点「导入到本机」才会写入，单个文件上限 128 MiB。新导入的网页对话默认为 `local_only`。暂停采集时保留只读核对。出现部分完成或冲突时请先核对文件，恢复采集后可安全重试。导入结果不能证明浏览器此前已经采到，也不代表账号全量历史。
+
+```sh
+context-collectors --data-dir /path/to/local-data import-chat --source auto /path/to/conversations.zip
+```
+
+网页归档只支持直接本机写入。不要使用 `--hub-url`。跨助手读取请看 [Agent 接入指南](../../docs/AGENT_INSTALL.md) 和 [简报与证据](../../docs/context-brief.md)。

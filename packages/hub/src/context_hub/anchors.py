@@ -6,50 +6,83 @@ import json
 import re
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
-TRACKING_PARAMS = {
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_term",
-    "utm_content",
-    "utm_id",
-    "fbclid",
-    "gclid",
-    "mc_cid",
-    "mc_eid",
-    "spm",
-    "spm_id_from",
-    "vd_source",
-    "from",
-    "isappinstalled",
-    "share_source",
-}
-
-SENSITIVE_QUERY_KEYS = {
-    "token",
-    "access_token",
-    "refresh_token",
-    "auth",
-    "code",
-    "secret",
-    "api_key",
-    "apikey",
-    "key",
-    "password",
-    "passwd",
-    "session",
-    "session_id",
-    "sig",
-    "signature",
-}
+from .privacy import canonicalize_url
 
 _URL_RE = re.compile(
     r"https?://[^\s<>\"'`()\[\]{}\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+", re.I
 )
-_GH_REPO_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+_GH_REPO_RE = re.compile(r"(?:github|gitlab)\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+_GH_PR_RE = re.compile(
+    r"(?:github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)|"
+    r"gitlab\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/-/merge_requests/(\d+))",
+    re.I,
+)
+_GH_ISSUE_RE = re.compile(
+    r"(?:github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)|"
+    r"gitlab\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/-/issues/(\d+))",
+    re.I,
+)
+_GH_COMMIT_RE = re.compile(
+    r"(?:github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/commit/|"
+    r"gitlab\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/-/commit/)([0-9a-f]{7,40})\b",
+    re.I,
+)
+_GH_RELEASE_RE = re.compile(
+    r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/tag/([A-Za-z0-9_.+-]+)",
+    re.I,
+)
 _ISSUE_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
+_COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
+_REPO_PAIR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_EXPLICIT_ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}-\d{1,6}$")
+_BRANCH_ISSUE_KEY_RE = re.compile(r"(?:^|[/_\-\s])([a-zA-Z]{2,8}-\d{1,6})(?:$|[/_\-\s])")
+_NON_ISSUE_BRANCH_PREFIXES = frozenset(
+    {
+        "UTF",
+        "HTTP",
+        "HTTPS",
+        "NODE",
+        "SHA",
+        "MD",
+        "RC",
+        "BETA",
+        "ALPHA",
+        "PHASE",
+        "STEP",
+        "PR",
+        "PY",
+        "ISO",
+        "RFC",
+        "API",
+        "UI",
+        "UX",
+        "CI",
+        "CD",
+        "OS",
+        "DB",
+        "SQL",
+        "CSS",
+        "HTML",
+        "JSON",
+        "YAML",
+        "XML",
+        "TLS",
+        "SSL",
+        "SSH",
+        "TCP",
+        "UDP",
+        "DNS",
+        "IP",
+        "IPV",
+        "MAC",
+        "IOS",
+        "ARM",
+    }
+)
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _UNIX_PATH_RE = re.compile(r"(?:^|[\s`'(])(/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,})")
 
 # Platform-neutral generic feed / aggregator / homepage path patterns (never brand/site literals)
@@ -192,7 +225,9 @@ def is_low_signal_browser_record(item: Any) -> bool:
 
     if source != "browser":
         return False
-    if kind in ("bookmark", "search_query", "highlight", "annotation"):
+    if kind == "search_query":
+        return ctx_map.get("search_source") in ("keyword_search_terms", "content_annotations")
+    if kind in ("bookmark", "highlight", "annotation"):
         return False
     if c_map.get("excerpts"):
         return False
@@ -216,38 +251,6 @@ def is_low_signal_browser_record(item: Any) -> bool:
         if last_line.lower().startswith(("http://", "https://")):
             url_candidates.append(last_line)
     return any(is_low_signal_feed_url(u) for u in url_candidates)
-
-
-def canonicalize_url(raw_url: str) -> str:
-    """Normalize URL for deterministic Promnesia-style matching and strip secret/tracking params."""
-    raw_url = raw_url.strip().rstrip(".,;:!?)'\"`")
-    try:
-        parts = urlsplit(raw_url)
-        port = parts.port
-    except ValueError:
-        return raw_url
-    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-        return raw_url
-
-    host = parts.hostname.lower()
-    if host.startswith("www."):
-        host = host[4:]
-    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
-
-    path = re.sub(r"/{2,}", "/", parts.path or "/")
-    if path != "/" and path.endswith("/"):
-        path = path[:-1]
-
-    cleaned_query: list[tuple[str, str]] = []
-    for k, v in parse_qsl(parts.query, keep_blank_values=False):
-        kl = k.lower()
-        if kl in TRACKING_PARAMS or kl in SENSITIVE_QUERY_KEYS or kl.startswith("utm_"):
-            continue
-        cleaned_query.append((k, v))
-    cleaned_query.sort()
-    query = urlencode(cleaned_query)
-
-    return urlunsplit(("https", netloc, path, query, ""))
 
 
 def extract_anchors(event: dict[str, Any]) -> list[str]:
@@ -297,14 +300,189 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
         if gh:
             repo = gh.group(1).removesuffix(".git").lower()
             anchors.add(f"repo:{repo}")
+        pr_m = _GH_PR_RE.search(norm)
+        if pr_m:
+            pr_repo = (pr_m.group(1) or pr_m.group(3) or "").removesuffix(".git").lower()
+            pr_num = pr_m.group(2) or pr_m.group(4) or ""
+            if pr_repo and pr_num:
+                anchors.add(f"pr:{pr_repo}#{pr_num}")
+        iss_m = _GH_ISSUE_RE.search(norm)
+        if iss_m:
+            iss_repo = (iss_m.group(1) or iss_m.group(3) or "").removesuffix(".git").lower()
+            iss_num = iss_m.group(2) or iss_m.group(4) or ""
+            if iss_repo and iss_num:
+                anchors.add(f"issue:{iss_repo}#{iss_num}")
+        cm_m = _GH_COMMIT_RE.search(norm)
+        if cm_m:
+            anchors.add(f"commit:{cm_m.group(1)[:12].lower()}")
+        rel_m = _GH_RELEASE_RE.search(norm)
+        if rel_m:
+            rel_repo = rel_m.group(1).removesuffix(".git").lower()
+            anchors.add(f"release:{rel_repo}@{rel_m.group(2)}")
 
     for m in _ISSUE_KEY_RE.finditer(joined):
         anchors.add(f"issue:{m.group(1)}")
+
+    # Structured neutral work-item metadata in context (issue keys, repos, branches, commits, tags)
+    repo_norm = ""
+    raw_repo = context.get("repo") or context.get("repository")
+    if isinstance(raw_repo, str):
+        cand_repo = raw_repo.strip().removesuffix(".git")
+        if _REPO_SLUG_RE.match(cand_repo):
+            repo_norm = cand_repo.lower()
+            anchors.add(f"repo:{repo_norm}")
+
+    for key_field in ("issue_key", "identifier", "linked_issue"):
+        val = context.get(key_field)
+        if isinstance(val, str):
+            norm_issue = val.strip().upper()
+            if _EXPLICIT_ISSUE_KEY_RE.match(norm_issue):
+                anchors.add(f"issue:{norm_issue}")
+
+    raw_branch = context.get("branch") or context.get("head_branch")
+    if isinstance(raw_branch, str) and raw_branch.strip():
+        br = raw_branch.strip()[:120]
+        anchors.add(f"branch:{repo_norm}@{br}" if repo_norm else f"branch:{br}")
+        for m in _BRANCH_ISSUE_KEY_RE.finditer(br):
+            key = m.group(1).upper()
+            prefix = key.split("-", 1)[0]
+            if prefix not in _NON_ISSUE_BRANCH_PREFIXES:
+                anchors.add(f"issue:{key}")
+
+    for sha_field in ("commit_sha", "head_sha", "sha"):
+        raw_sha = context.get(sha_field)
+        if isinstance(raw_sha, str) and _COMMIT_SHA_RE.match(raw_sha.strip()):
+            anchors.add(f"commit:{raw_sha.strip()[:12].lower()}")
+
+    for tag_field in ("release_tag", "tag_name"):
+        raw_tag = context.get(tag_field)
+        if isinstance(raw_tag, str) and raw_tag.strip():
+            tag_s = raw_tag.strip()[:80]
+            anchors.add(f"release:{repo_norm}@{tag_s}" if repo_norm else f"release:{tag_s}")
 
     for m in _UNIX_PATH_RE.finditer(joined):
         p = m.group(1)
         if len(p) <= 180 and not p.startswith(("/api/", "/v1/", "/v2/", "/static/")):
             anchors.add(f"path:{p}")
+
+    # Structured neutral cross-channel context anchors emitted by collectors 01-08
+    known_repo: str | None = None
+    for repo_key in ("repo", "repository"):
+        rv = context.get(repo_key)
+        if isinstance(rv, str) and rv.strip():
+            rm = _REPO_PAIR_RE.match(rv.strip().removeprefix("repo:"))
+            if rm:
+                known_repo = rm.group(1).lower()
+                anchors.add(f"repo:{known_repo}")
+    if not known_repo:
+        for anc in sorted(anchors):
+            if anc.startswith("repo:"):
+                known_repo = anc[len("repo:") :].strip().lower()
+                break
+
+    for wk_key in ("work_item_key", "work_item_id"):
+        wv = context.get(wk_key)
+        if isinstance(wv, str) and wv.strip():
+            clean_w = wv.strip().removeprefix("work_item:")
+            if _ISSUE_KEY_RE.fullmatch(clean_w.upper()):
+                anchors.add(f"issue:{clean_w.upper()}")
+                anchors.add(f"work_item:{clean_w.upper()}")
+            elif clean_w:
+                anchors.add(f"work_item:{clean_w.lower()[:120]}")
+
+    for ik_key in ("issue_key", "ticket_id", "linked_issue", "identifier"):
+        iv = context.get(ik_key)
+        items_iv = iv if isinstance(iv, list) else ([iv] if iv is not None else [])
+        for raw_iv in items_iv:
+            if not isinstance(raw_iv, str) or not raw_iv.strip():
+                continue
+            clean_i = raw_iv.strip().removeprefix("issue:")
+            if _ISSUE_KEY_RE.fullmatch(clean_i.upper()):
+                anchors.add(f"issue:{clean_i.upper()}")
+            elif ik_key != "identifier" and clean_i:
+                anchors.add(f"issue:{clean_i.lower()[:120]}")
+
+    for pr_key in ("pr", "pr_key"):
+        pv = context.get(pr_key)
+        if isinstance(pv, str) and pv.strip():
+            clean_p = pv.strip().removeprefix("pr:").lower()
+            if "#" in clean_p:
+                anchors.add(f"pr:{clean_p[:140]}")
+
+    for cm_key in ("commit_sha", "commit", "head_sha", "sha"):
+        cv = context.get(cm_key)
+        if isinstance(cv, str) and _COMMIT_HEX_RE.fullmatch(cv.strip()):
+            anchors.add(f"commit:{cv.strip()[:12].lower()}")
+
+    for rel_key in ("release_tag", "release"):
+        rlv = context.get(rel_key)
+        if isinstance(rlv, str) and rlv.strip():
+            clean_rel = rlv.strip().removeprefix("release:")
+            if "@" in clean_rel:
+                anchors.add(f"release:{clean_rel[:120]}")
+            elif known_repo:
+                anchors.add(f"release:{known_repo}@{clean_rel[:80]}")
+            else:
+                anchors.add(f"release:{clean_rel[:120]}")
+
+    thread_val = context.get("thread_id")
+    if isinstance(thread_val, str) and thread_val.strip():
+        tv = thread_val.strip()
+        if tv.startswith("thread:"):
+            anchors.add(tv[:140])
+        else:
+            src_ns = str(event.get("source") or "generic").strip().lower()
+            anchors.add(f"thread:{src_ns}:{tv[:100]}")
+
+    mt_val = context.get("meeting_id")
+    if isinstance(mt_val, str) and mt_val.strip():
+        anchors.add(f"meeting:{mt_val.strip().removeprefix('meeting:')[:120]}")
+
+    cal_ev_val = context.get("calendar_event_id")
+    if isinstance(cal_ev_val, str) and cal_ev_val.strip():
+        anchors.add(f"calendar_event:{cal_ev_val.strip().removeprefix('calendar_event:')[:120]}")
+
+    fp_val = context.get("file_path")
+    if isinstance(fp_val, str) and fp_val.strip():
+        fp_clean = fp_val.strip().removeprefix("path:")
+        if fp_clean.startswith("/") and len(fp_clean) <= 180 and not fp_clean.startswith(
+            ("/api/", "/v1/", "/v2/", "/static/")
+        ):
+            anchors.add(f"path:{fp_clean}")
+        elif fp_clean:
+            anchors.add(f"doc:{fp_clean.removeprefix('doc:')[:160]}")
+
+    for doc_key in ("doc_id", "doc_path", "document_name", "source_document"):
+        dv = context.get(doc_key)
+        if isinstance(dv, str) and dv.strip():
+            anchors.add(f"doc:{dv.strip().removeprefix('doc:')[:160]}")
+
+    agent_sess = context.get("agent_session_id")
+    if not agent_sess and context.get("execution_status") and context.get("session_id"):
+        agent_sess = context.get("session_id")
+    if isinstance(agent_sess, str) and agent_sess.strip():
+        sv = agent_sess.strip().removeprefix("session:")
+        prov_name = str(context.get("provider") or "").strip().lower()
+        if prov_name and not sv.lower().startswith(f"{prov_name}:"):
+            anchors.add(f"session:{prov_name}:{sv[:100]}")
+        else:
+            anchors.add(f"session:{sv[:120]}")
+
+    run_val = context.get("run_id")
+    if isinstance(run_val, str) and run_val.strip():
+        anchors.add(f"run:{run_val.strip().removeprefix('run:')[:120]}")
+    for doc_path_key in ("document_path", "source_document_path"):
+        dp = context.get(doc_path_key)
+        if isinstance(dp, str):
+            dp_clean = dp.strip()
+            if dp_clean and len(dp_clean) <= 320 and not dp_clean.startswith(("http://", "https://")):
+                anchors.add(f"path:{dp_clean}")
+    for doc_name_key in ("document_name", "source_document"):
+        dn = context.get(doc_name_key)
+        if isinstance(dn, str):
+            dn_clean = dn.strip().lower()
+            if dn_clean and len(dn_clean) <= 160 and "/" not in dn_clean:
+                anchors.add(f"doc:{dn_clean}")
 
     project = event.get("project") or context.get("project")
     if isinstance(project, str) and project.strip():

@@ -58,6 +58,7 @@ model_policy:
   - `exchange` 要求现实中双方正在处理共同事务，例如协商时间、分工、借东西、当面交易、请人帮忙并得到回应。双方只对彼此说话。例句“换个座位行么？好，我往里面挪一个。”“Did we get any milk? Yes, I put it in the fridge.”谈论节目或采访的日常工作与正在播放的节目要分开。返回 `{"scene":"exchange","audience":"participants","verdict":"dialogue","evidence_id":"ev_…","quote_turn":1,"reply_turn":2}`。只能选相邻、声学编号不同的两轮，先开口在前。除生成当日微事件外，已核验的真实对话在 AutoDream（标记为 `[verified dialogue: tentative kind=fact only]`）中若包含具体可复用的事实、计划或明确结论，可提炼为 `kind="fact"`、`confidence="tentative"` 的候选记忆（安全进入 `needs_review=1` 待机主确认，不直接写入 `MEMORY.md`，也不得据此生成决策、档案或非 `fact` 记忆）。
   - 无法分辨真实场景、说话人或意图时返回 `{"scene":"unclear","audience":"unknown","verdict":"uncertain","evidence_id":"ev_…"}`。存疑和外放都不生成微事件、记忆、画像或决策。未展示的录音留到下一次核验。
 - `S1[0:9]#1` 表示第一位匿名说话人的第 1 轮发言，位于本段第 0 至 9 个字符（不含末端）。S1 和 #1 都不是证据编号。`quote_turn` 和 `reply_turn` 是整数。没有轮次时才逐字引用 `quote`。不编造轮次，编号和原话同时提交时必须一致。
+- 若录音下方附带 `[Meeting context (unverified candidates)]`（重叠日程/会议主题、候选参会人与关联材料）或 `[Adjacent voice turns (context only)]`（同会话相邻片段），须将其与 `S1`/`S2` 声学轮次、对话语境做多因子联合判定，用来区分真实会议讨论与背景外放；但候选参会人未经证实，**严禁把未在原话中证实的人名臆造为某轮说话人**，也**严禁**从相邻片段或会议上下文里拼凑 `verbatim_quote`。
 
 - `audio_moments` 每条都包含一段本轮语音的 `evidence_id`、`scene_title`、`headline`、`summary` 和 `verbatim_quote`。标题在 16 字内，叙述用一两句，保留重要分歧和实际结论。`verbatim_quote` **必须严格逐字取自单一已核验轮次**（`dialogue` 只能取 `quote_turn` 或 `reply_turn` 两者之一的连续原文，切勿跨两轮拼接，也不要摘取其他未核验轮次的句子；`personal_note` 只能取 `quote_turn` 内的连续原文），连数字、正负号、标点语义和大小写都要一致。无法核实的片段跳过。
 - `nightly_closings` 每天至多一条，用 `text` 和 `evidence_ids` 标记依据。仅引用同一天已选中的语音。回顾用一两句说清今天的变化，不作评价。

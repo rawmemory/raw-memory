@@ -35,7 +35,7 @@
 
 1. **在本机存储和检索。** 原始事件日志、SQLite 索引与整理后的记忆、Markdown 知识库和独立的加密私密库默认保存在本机。存储与检索无需厂商云服务。
 2. **追溯记忆来源。** 记忆与决策通过 `evidence_ids` 关联原始证据，可以查看对话上下文和决策变更记录。
-3. **跨助手复用上下文。** [AI 对话历史](channels/ai-chat/README.md)支持 9 个增量来源和 2 种文件导入（ChatGPT 和 Claude Web）。接入 CLI Skill 或 MCP 后，助手可按需召回这些内容。
+3. **跨助手复用上下文。** [AI 对话历史](channels/ai-chat/README.md)支持 9 个本地增量来源和 4 类导出文件。网页归档默认仅本机可见。通过 [CLI 或 MCP 获取简报](docs/context-brief.md)，查看可见日程、阻塞和已确认决定。
 4. **分级授权。** 加密私密库用 AES-256-GCM 逐条加密。助手可直接读取 T1 字段，读取 T2 字段需经审批。T3 凭据可用于绑定域名的盲填等操作，助手看不到凭据明文。
 
 ### 哪些内容可能离开设备
@@ -100,7 +100,7 @@ curl -fsSL https://rawmemory.app/install | bash
 
 ```text
 X for Agent 基础采集矩阵 + 开放社区连接器总线
-  ├─ AI 会话（9 个增量来源，2 种文件导入）    ├─ Record for Agent (iOS/Watch + 本地 SenseVoice Skill)
+  ├─ AI 会话（9 个增量来源，4 类文件导入）    ├─ Record for Agent (iOS/Watch + 本地 SenseVoice Skill)
   ├─ Clip for Agent (macOS 剪贴板, PNG 无损)  ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
   ├─ Focus for Agent (0ms macOS 焦点停留)     ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID 审批)
   └─ Community Connectors (.rmplugin 独立插件进程 → 开放总线 POST /api/v2/events/batch)
@@ -125,7 +125,7 @@ Raw Memory 引擎: L0 raw/ (不可变原档) + L0.5 blobs/
 | 📊 评测与调试 | **`Raw Memory Eval`** | [`packages/eval/`](packages/eval/) · `raw-memory-eval` | ✅ 运行中 | 本地调试工作台（`:8765`）、接入 Agent Studio、Feed Diffs、LoCoMo / LongMemEval / RFC-0003 反身性基准 |
 | 🔐 私密库 | **`Vault for Agent`** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ 已落地 | 逐条 AES-256-GCM 加密孤岛、T1/T2/T3 分级 Broker、Touch ID 审批、域名绑定 Blind Fill 与脱敏盲执行 |
 | 🌐 浏览器 | **`Read for Agent`** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ 已落地 | WAL 无锁浏览历史 + MV3 v0.5.0 Defuddle 正文提纯、3 层有效停留、隐私防火墙与 Vault Blind Fill |
-| 🤖 AI 会话 & 焦点 | `ai_chat` & `Focus` | [来源清单](channels/ai-chat/README.md) · [采集器](packages/collectors/src/context_collectors/) | ✅ 已落地 | 9 个本地 AI 会话增量采集来源（No-Echo），另支持 ChatGPT 和 Claude Web 两种归档文件导入，以及窗口焦点、剪贴板和音频采集 |
+| 🤖 AI 会话 & 焦点 | `ai_chat` & `Focus` | [来源清单](channels/ai-chat/README.md) · [采集器](packages/collectors/src/context_collectors/) | ✅ 已落地 | 9 个本地 AI 会话增量采集来源（No-Echo），另支持 4 类归档文件导入，以及窗口焦点、剪贴板和音频采集 |
 | 🔌 社区连接器 | **`Connector Plugins`** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ 已落地 | 类似 Magpie 的开放 `.rmplugin` 协议、Zip-Slip 校验、社区 `registry.json` 目录订阅与脚手架工具链 |
 | 🎙️ 语音配套 | **[`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336)** | iOS/watchOS + [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ 已上线 (`v1.1.3`) | Watch/iPhone 免费录音（原生 iCloud Drive 直存 + 手表后台 AAC）+ 开源零 API SenseVoice-Small / 3D-Speaker 离线声纹分轨 Skill |
 

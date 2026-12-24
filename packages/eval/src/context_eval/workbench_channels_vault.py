@@ -65,7 +65,7 @@ from context_hub.browser_evidence import (
     owner_browser_target,
     owner_visit_details,
 )
-from context_hub.browser_ingest import prepare_events
+from context_hub.browser_ingest import load_domain_policy, prepare_events, rule_domain
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import has_private_evidence
@@ -127,6 +127,7 @@ _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", "
 class SyncChannelIn(BaseModel):
     collector: str
     since_days: float = 14.0
+    all_ai_history: bool = False
 
 
 class BuiltinModuleToggleIn(BaseModel):
@@ -136,6 +137,7 @@ class BuiltinModuleToggleIn(BaseModel):
 
 
 class BrowserConfigIn(BaseModel):
+    revision: str | None = None
     blocked_domains: list[str] = Field(default_factory=list)
     local_only_domains: list[str] = Field(default_factory=list)
     disabled_browsers: list[str] = Field(default_factory=list)
@@ -1071,7 +1073,23 @@ def _humanize_warehouse_alert(
             return "待下载", f"有 {cnt:,} 份待下载的 iCloud 录音清单，打开访达下载后自动同步"
         return "待下载", "有待下载的 iCloud 录音清单，打开访达下载后自动同步"
 
+    # 1b. Clipboard producer app stopped / archive stale (prevent silent false-green outages)
+    if source == "clipboard" and (
+        "clip for agent is not running" in low
+        or "producer_stopped" in low
+        or "enable launch at login" in low
+    ):
+        return (
+            "采集端未运行",
+            "Clip for Agent 当前未运行，请启动 Clip for Agent.app 并开启「登录时启动」以恢复剪贴板持续采集",
+        )
+
     # 2. System permissions (Accessibility / Full Disk Access / Calendar / Reminders / TCC)
+    if "accessibility_trusted=false" in low:
+        return (
+            "缺少辅助功能权限",
+            "近期窗口采集未获得辅助功能权限（无法读取窗口标题与文档路径），请在系统设置「隐私与安全性 → 辅助功能」中重新勾选 Raw Memory",
+        )
     if "accessibility" in low:
         return "缺少系统权限", "需要开启系统辅助功能权限，前往授权后即可恢复同步"
     if ("calendar" in low or "eventkit" in low or "reminders" in low) and (
@@ -1149,6 +1167,71 @@ def _humanize_warehouse_alert(
         return lbl, "最近一次同步出现异常，点击查看配置与排查引导"
 
     return lbl, msg
+
+
+def _probe_window_accessibility_health(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    window_lookback_ms: int = 7 * 86_400_000,
+    sample_limit: int = 10,
+) -> dict[str, Any]:
+    """Inspect latest recent `window` events for sustained `context.accessibility_trusted == false`.
+
+    Strictly O(1) indexed lookup (`ORDER BY t_start DESC LIMIT 10`). Returns:
+      - `trusted`: True / False / None (None when no recent event explicitly reported the flag)
+      - `needs_accessibility`: True when the newest explicit `window` events report `accessibility_trusted: false`
+      - `untrusted_streak`: consecutive newest explicit events with `accessibility_trusted == false`
+      - `checked_events`: count of recent window events inspected that carried `accessibility_trusted`
+    """
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff = now - max(60_000, int(window_lookback_ms))
+    out: dict[str, Any] = {
+        "trusted": None,
+        "needs_accessibility": False,
+        "untrusted_streak": 0,
+        "checked_events": 0,
+    }
+    try:
+        rows = conn.execute(
+            """SELECT json_extract(event_json, '$.context.accessibility_trusted') AS ax_trusted
+               FROM raw_events
+               WHERE deleted = 0
+                 AND source = 'window'
+                 AND t_start >= ?
+               ORDER BY t_start DESC
+               LIMIT ?""",
+            (cutoff, max(1, int(sample_limit))),
+        ).fetchall()
+    except sqlite3.Error:
+        return out
+
+    explicit: list[bool] = []
+    for r in rows:
+        raw_val = r["ax_trusted"] if isinstance(r, sqlite3.Row) else r[0]
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, bool):
+            explicit.append(raw_val)
+        elif isinstance(raw_val, (int, float)):
+            explicit.append(bool(int(raw_val)))
+        elif isinstance(raw_val, str) and raw_val.strip().lower() in {"true", "false", "1", "0"}:
+            explicit.append(raw_val.strip().lower() in {"true", "1"})
+
+    if not explicit:
+        return out
+    out["checked_events"] = len(explicit)
+    out["trusted"] = explicit[0]
+    if explicit[0] is False:
+        streak = 0
+        for val in explicit:
+            if val is False:
+                streak += 1
+            else:
+                break
+        out["untrusted_streak"] = streak
+        out["needs_accessibility"] = True
+    return out
 
 
 def _warehouse_metrics_snapshot(
@@ -1374,6 +1457,9 @@ def _warehouse_metrics_snapshot(
                     out["collector_health"][c_source] = c_entry
                 if c_collector:
                     out["collector_health"][c_collector] = c_entry
+
+        # 5. Recent macOS Accessibility trust health from window focus events (O(1) latest-10 probe)
+        out["window_accessibility"] = _probe_window_accessibility_health(active_conn, now_ms=now)
     finally:
         if owned_conn:
             active_conn.close()
@@ -1820,14 +1906,15 @@ def _merge_ai_chat_row(
     proj = str(r["project"] or "")
     ptier = str(r["privacy_tier"] or "local_only")
     t_start = int(r["t_start"] or 0)
-    title_rank = (0 if is_user else 1, t_start, rid)
+    supplied_title = str(ctx.get("session_title") or "").strip()[:96]
+    title_rank = (-1, -t_start, -rid) if supplied_title else (0 if is_user else 1, t_start, rid)
 
     rowid_to_sid[rid] = sid
     existing = sessions_by_id.get(sid)
     if existing is None:
         raw_txt = str(r["body_head"] or r["title"] or "").strip()
         first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
-        clean_title = re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
+        clean_title = supplied_title or re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
         preview = re.sub(r"\s+", " ", raw_txt)[:140]
         sessions_by_id[sid] = {
             "session_id": sid,
@@ -1840,6 +1927,7 @@ def _merge_ai_chat_row(
             "local_only_count": 1 if ptier == "local_only" else 0,
             "first_t_start": t_start,
             "last_t_start": t_start,
+            "last_time_status": str(ctx.get("timestamp_status") or ""),
             "title_rank": title_rank,
             "title": clean_title,
             "preview": preview,
@@ -1863,10 +1951,11 @@ def _merge_ai_chat_row(
         existing["first_t_start"] = t_start
     if t_start > existing["last_t_start"]:
         existing["last_t_start"] = t_start
+        existing["last_time_status"] = str(ctx.get("timestamp_status") or "")
     if title_rank < existing["title_rank"]:
         raw_txt = str(r["body_head"] or r["title"] or "").strip()
         first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
-        existing["title"] = re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
+        existing["title"] = supplied_title or re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
         existing["preview"] = re.sub(r"\s+", " ", raw_txt)[:140]
         existing["title_rank"] = title_rank
     existing["rowids"].append(rid)
@@ -2556,6 +2645,22 @@ def build_channels_and_vault_router(
     ext_activity: dict[str, Any] = {"last_seen_ms": 0, "origin": ""}
     _EXTENSION_ONLINE_WINDOW_MS = 900_000
     _EXT_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.IGNORECASE)
+
+    # Liveness is a transient signal only. Never grant access or imply Vault pairing.
+    browser_last_contact = 0
+
+    def _note_browser_contact(request: Request) -> None:
+        nonlocal browser_last_contact
+        # Privileged MV3 GETs can omit Origin. A non-simple header distinguishes
+        # that signal from a navigation or simple cross-site GET. This is not auth.
+        origin = request.headers.get("origin")
+        tagged = (
+            origin is None and request.url.path == "/api/v2/health"
+            and request.headers.get("x-rawmemory-client") == "browser-mv3"
+        )
+        if tagged or _EXT_ORIGIN_RE.fullmatch(origin or ""):
+            with ext_pair_lock:
+                browser_last_contact = now_ms()
 
     def _mark_extension_seen(origin: str) -> None:
         clean_origin = (origin or "").strip().lower()
@@ -3512,9 +3617,27 @@ def build_channels_and_vault_router(
         Each collector publishes independently upon completion so a single TCC-blocked collector
         NEVER freezes the other 5 collectors or forces repeated re-runs of already-fresh checks.
         """
+        def _window_doctor() -> dict[str, Any]:
+            doc = WindowFocusCollector().doctor()
+            try:
+                with store._tx(False) as wconn:
+                    ax_health = _probe_window_accessibility_health(wconn)
+            except Exception:  # noqa: BLE001
+                ax_health = {
+                    "trusted": None,
+                    "needs_accessibility": False,
+                    "untrusted_streak": 0,
+                    "checked_events": 0,
+                }
+            doc["accessibility_trusted"] = ax_health["trusted"]
+            doc["accessibility_needs_permission"] = ax_health["needs_accessibility"]
+            doc["accessibility_untrusted_streak"] = ax_health["untrusted_streak"]
+            doc["accessibility_checked_events"] = ax_health["checked_events"]
+            return doc
+
         tasks: dict[str, Any] = {
             "browser": lambda: BrowserHistoryCollector(data_dir=root).doctor(),
-            "window": lambda: WindowFocusCollector().doctor(),
+            "window": _window_doctor,
             "chat": lambda: ChatInboxCollector(data_dir=root).doctor(),
             "clipcontext": lambda: ClipContextCollector().doctor(),
             "audio": lambda: AudioCollector(data_dir=root).doctor(
@@ -3859,6 +3982,9 @@ def build_channels_and_vault_router(
     # ---------------- MV3 Browser Extension Direct v2 Bridge (works on :8765 Workbench too!) ----------------
     @router.get("/api/v2/health")
     def v2_health(request: Request) -> dict[str, Any]:
+        if request.query_params.get("client") == "browser-mv3":
+            _note_browser_contact(request)
+            return {"status": "ok"}
         _note_paired_extension_activity(request)
         host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
         return {
@@ -4852,6 +4978,10 @@ def build_channels_and_vault_router(
             pulse_ro_db["cache_data"] = None
         _invalidate_warehouse_cache(hard=False)
 
+    from .workbench_ai_capture import install_ai_capture
+
+    install_ai_capture(router, store, _invalidate_event_caches)
+
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
         _note_paired_extension_activity(request)
@@ -4863,6 +4993,8 @@ def build_channels_and_vault_router(
             validated_events = prepare_events(body.events, store, request.headers.get("origin", ""))
         except HubStoreError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+        if any(event.source == "browser" for event in validated_events):
+            _note_browser_contact(request)
         for model in validated_events:
             if model.t_end is not None and model.t_end < model.t_start:
                 raise HTTPException(status_code=400, detail="t_end must be >= t_start")
@@ -5353,6 +5485,7 @@ def build_channels_and_vault_router(
         slots_7d_specs: list[tuple[str, str]] = list(snap.get("slots_7d_specs") or [])
         slots_30d_specs: list[tuple[str, str]] = [(d, d) for d in days_30_keys]
         collector_health = snap.get("collector_health") or {}
+        window_ax = snap.get("window_accessibility") if isinstance(snap.get("window_accessibility"), dict) else {}
         im_sessions_all = status_payload.get("im_sessions") or []
         doctors = status_payload.get("doctors") or {}
         audio_doc = doctors.get("audio") if isinstance(doctors, dict) else {}
@@ -5529,6 +5662,15 @@ def build_channels_and_vault_router(
                     voice_icloud_pending=voice_icloud_pending if src == "voice" else 0,
                     voice_icloud=voice_icloud if src == "voice" else None,
                 )
+            elif src == "window" and bool(window_ax.get("needs_accessibility")):
+                health_state = "warn"
+                health_kind = "permission_denied"
+                health_message = "accessibility_trusted=false"
+                health_label, health_display_message = _humanize_warehouse_alert(
+                    src,
+                    "缺少辅助功能权限",
+                    health_message,
+                )
             elif src == "voice" and voice_icloud_pending > 0:
                 health_state = "warn"
                 health_kind = "icloud_waiting"
@@ -5635,6 +5777,7 @@ def build_channels_and_vault_router(
                     },
                     "im_summary": im_summary,
                     "voice_icloud": voice_icloud if src == "voice" else None,
+                    "window_accessibility": window_ax if src == "window" else None,
                 }
             )
 
@@ -5912,15 +6055,18 @@ def build_channels_and_vault_router(
             ),
             "window": WindowFocusCollector(),
             "audio": AudioCollector(data_dir=root),
-            "ai_chat": AIChatCollector(since_days=body.since_days),
+            "ai_chat": AIChatCollector(since_days=None if body.all_ai_history else body.since_days),
             "chat": ChatInboxCollector(data_dir=root),
         }
         col = mapping.get(body.collector)
         if col is None:
             raise HTTPException(status_code=400, detail=f"Unsupported collector: {body.collector}")
         rep = run_collector(col, sink, cps)
-        if body.collector == "audio":
-            _invalidate_doctors("audio")
+        if body.collector == "ai_chat":
+            _invalidate_doctors("ai_chat")
+            _invalidate_event_caches()
+        if body.collector in {"audio", "clipcontext"}:
+            _invalidate_doctors(body.collector)
             _invalidate_warehouse_cache(hard=True)
         return {"report": rep.to_dict()}
 
@@ -6165,26 +6311,46 @@ def build_channels_and_vault_router(
         }
 
     # ---------------- Browser Channel Controls ----------------
+    browser_save_lock = threading.Lock()
+
+    def _browser_revision(config: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
     @router.get("/api/channels/browser/config")
     def browser_get_config(request: Request) -> dict[str, Any]:
         _note_paired_extension_activity(request)
+        config = load_browser_config(browser_cfg_path)
+        with ext_pair_lock:
+            last = browser_last_contact
         return {
-            "config": load_browser_config(browser_cfg_path),
+            "config": config,
+            "revision": _browser_revision(config),
             "ext_dist_path": _discover_extension_dist_path(root),
             "breakdown": _browser_breakdown(root / "hub.sqlite3"),
+            "recent_contact": bool(last and 0 <= now_ms() - last <= 180_000),
+            "last_contact_ms": last,
         }
 
     @router.post("/api/channels/browser/config")
     def browser_save_config(body: BrowserConfigIn) -> dict[str, Any]:
-        existing_cfg = load_browser_config(browser_cfg_path)
-        payload = body.model_dump()
-        if payload.get("enrich_public_bodies") is None:
-            payload["enrich_public_bodies"] = existing_cfg["enrich_public_bodies"]
-        if payload.get("max_enrich_per_sync") is None:
-            payload["max_enrich_per_sync"] = existing_cfg["max_enrich_per_sync"]
-        saved = save_browser_config(browser_cfg_path, payload)
+        with browser_save_lock:
+            raw = load_domain_policy(browser_cfg_path)
+            config = load_browser_config(browser_cfg_path)
+            if raw.get("config_error") or config.get("config_error"):
+                raise HTTPException(status_code=503, detail="隐私配置不可读，采集已暂停。请先修复配置文件。")
+            if body.revision is not None and body.revision != _browser_revision(config):
+                raise HTTPException(status_code=409, detail="隐私配置已在其他窗口更改。请重新打开后核对。")
+            changes = body.model_dump(exclude_unset=True, exclude_none=True, exclude={"revision"})
+            try:
+                for domain in body.blocked_domains + body.local_only_domains:
+                    rule_domain(domain)
+                if any(not name.strip() for name in body.disabled_browsers):
+                    raise ValueError
+            except (ValueError, UnicodeError) as exc:
+                raise HTTPException(status_code=422, detail="请填写有效的域名和浏览器名称，域名不含协议或路径。") from exc
+            saved = save_browser_config(browser_cfg_path, {**config, **changes}, existing=raw)
         _invalidate_doctors("browser")
-        return {"config": saved}
+        return {"config": saved, "revision": _browser_revision(saved)}
 
     @router.post("/api/channels/browser/enrich")
     def browser_enrich_bodies(body: BrowserEnrichIn) -> dict[str, Any]:
@@ -10661,6 +10827,7 @@ def build_channels_and_vault_router(
         q: str = "",
         project: str | None = None,
         limit: int = 80,
+        offset: int = 0,
         focus_session_id: str | None = None,
         focus_event_id: str | None = None,
     ) -> dict[str, Any]:
@@ -10797,7 +10964,8 @@ def build_channels_and_vault_router(
             filtered.append(s)
 
         filtered.sort(key=lambda s: (-int(s["last_t_start"]), s["session_id"]))
-        selected_sessions = list(filtered[:capped])
+        offset = min(max(0, offset), max(0, (len(filtered) - 1) // capped * capped))
+        selected_sessions = list(filtered[offset:offset + capped])
         if (
             resolved_sid
             and resolved_sid in all_sessions
@@ -10834,6 +11002,7 @@ def build_channels_and_vault_router(
                     "privacy_tier": "shareable" if sh_cnt > 0 else "local_only",
                     "first_t_start": int(s["first_t_start"]),
                     "last_t_start": int(s["last_t_start"]),
+                    "last_time_status": s.get("last_time_status", ""),
                 }
             )
         return {
@@ -10842,12 +11011,15 @@ def build_channels_and_vault_router(
             "by_provider": by_provider,
             "sessions": sessions,
             "resolved_session_id": resolved_sid,
+            "offset": offset,
+            "matched_sessions": len(filtered),
         }
 
     @router.get("/api/channels/ai_chat/session/{session_id}/turns")
     def ai_chat_session_turns(
         session_id: str,
         limit: int = 160,
+        offset: int = 0,
         focus_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch ordered conversation turns for a single ai_chat session via cached primary-key rowids."""
@@ -10879,7 +11051,8 @@ def build_channels_and_vault_router(
                         chunk,
                     ).fetchall()
                 )
-            parsed_rows: list[tuple[int, int, sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
+            parsed_rows: list[tuple[float, int, sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
+            windowed = False
             for r in rows:
                 try:
                     ev = json.loads(r["event_json"] or "{}")
@@ -10888,7 +11061,12 @@ def build_channels_and_vault_router(
                 content = ev.get("content") if isinstance(ev, dict) and isinstance(ev.get("content"), dict) else {}
                 ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
                 try:
-                    t_idx_sort = int(ctx.get("turn_index") or 0)
+                    sort_index = ctx.get("turn_index")
+                    if ctx.get("capture_method") == "web_dom" and "web_position" in ctx:
+                        windowed = True
+                        t_idx_sort = float(ctx["web_position"])
+                    else:
+                        t_idx_sort = int(sort_index or 0)
                 except (TypeError, ValueError):
                     t_idx_sort = 0
                 parsed_rows.append((t_idx_sort, int(r["t_start"] or 0), r, content, ctx))
@@ -10908,7 +11086,8 @@ def build_channels_and_vault_router(
                 else:
                     sliced_rows = parsed_rows[:capped]
             else:
-                sliced_rows = parsed_rows[:capped]
+                win_start = min(max(0, offset), max(0, len(parsed_rows) - 1))
+                sliced_rows = parsed_rows[win_start:win_start + capped]
             derived_map = fetch_derived_artifact_counts(
                 conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows]
             )
@@ -10933,7 +11112,25 @@ def build_channels_and_vault_router(
                     "provider": str(ctx.get("provider") or ""),
                     "project": r["project"] or "",
                     "cwd": str(ctx.get("cwd") or ""),
-                    "turn_index": ctx.get("turn_index") if ctx.get("turn_index") is not None else (win_start + idx),
+                    "capture_method": ctx.get("capture_method") or "",
+                    "history": ctx.get("capture_method") == "web_dom" and ctx.get("history") is True,
+                    "timestamp_status": ctx.get("timestamp_status") or "",
+                    "timestamp_source": ctx.get("timestamp_source") or "",
+                    "branch_status": ctx.get("branch_status") or "",
+                    "attachment_count": ctx.get("attachment_count") or 0,
+                    "prompt_missing": ctx.get("prompt_missing") is True,
+                    "preview_positions": [
+                        ref["position"] for ref in (ctx.get("web_previews") or [])
+                        if isinstance(ref, dict) and type(ref.get("position")) is int and 1 <= ref["position"] <= 6
+                    ] if isinstance(ctx.get("web_previews"), list) else [],
+                    "incomplete": bool(ctx.get("incomplete")),
+                    "truncated": bool(ctx.get("truncated")),
+                    "identity_source": ctx.get("identity_source") or "",
+                    "turn_index": (
+                        win_start + idx
+                        if windowed or ctx.get("turn_index") is None
+                        else ctx["turn_index"]
+                    ),
                     "t_start": int(r["t_start"] or 0),
                     "privacy_tier": str(r["privacy_tier"] or "local_only"),
                     "title": str(r["title"] or ""),
@@ -10945,7 +11142,7 @@ def build_channels_and_vault_router(
                     "derived_decision_count": dc["derived_decision_count"] if dc else 0,
                 }
             )
-        return {"session_id": session_id, "total_turns": total_turns, "turns": turns}
+        return {"session_id": session_id, "total_turns": total_turns, "offset": win_start, "turns": turns}
 
     @router.get("/api/channels/source/event/{event_id}/full")
     def source_event_full_text(event_id: str, offset: int = 0, limit: int = 200_000) -> dict[str, Any]:
@@ -11092,11 +11289,24 @@ def build_channels_and_vault_router(
             "voice": "COALESCE(json_extract(event_json, '$.context.asr_engine'), '')",
             "notes.obsidian": "COALESCE(json_extract(event_json, '$.context.vault'), '')",
             "dev.github": "COALESCE(json_extract(event_json, '$.context.repo'), '')",
+            "dev.git": "COALESCE(json_extract(event_json, '$.context.repo'), '')",
+            "dev.issues": "COALESCE(NULLIF(json_extract(event_json, '$.context.team'), ''), COALESCE(json_extract(event_json, '$.context.project'), ''))",
+            "dev.linear": "COALESCE(NULLIF(json_extract(event_json, '$.context.team'), ''), COALESCE(json_extract(event_json, '$.context.project'), ''))",
+            "dev.releases": "COALESCE(NULLIF(json_extract(event_json, '$.context.environment'), ''), COALESCE(json_extract(event_json, '$.context.repo'), ''))",
             "calendar.local": "COALESCE(NULLIF(json_extract(event_json, '$.context.calendar'), ''), COALESCE(json_extract(event_json, '$.context.list'), ''))",
             "tasks.things": "COALESCE(json_extract(event_json, '$.context.list'), '')",
             "email.local": "COALESCE(json_extract(event_json, '$.context.folder'), '')",
         }
         sub_expr = sub_expr_map.get(source)
+        if not sub_expr and source.startswith("dev."):
+            sub_expr = (
+                "COALESCE("
+                "NULLIF(json_extract(event_json, '$.context.repo'), ''), "
+                "NULLIF(json_extract(event_json, '$.context.team'), ''), "
+                "NULLIF(json_extract(event_json, '$.context.environment'), ''), "
+                "COALESCE(json_extract(event_json, '$.context.project'), '')"
+                ")"
+            )
         cutoff_ms: int | None = None
         if days is not None and int(days) > 0:
             cutoff_ms = now_ms() - int(days) * 86_400_000
@@ -11142,30 +11352,41 @@ def build_channels_and_vault_router(
 
             # Rich source-specific SQLite aggregations for purpose-built native UIs
             if source == "window":
-                dwell_expr = "COALESCE(CAST(json_extract(event_json, '$.context.dwell_ms') AS INTEGER), MAX(0, COALESCE(t_end, t_start) - t_start))"
+                dwell_expr = "COALESCE(CAST(json_extract(event_json, '$.context.active_dwell_ms') AS INTEGER), CAST(json_extract(event_json, '$.context.dwell_ms') AS INTEGER), MAX(0, COALESCE(t_end, t_start) - t_start))"
+                idle_expr = "COALESCE(CAST(json_extract(event_json, '$.context.idle_ms') AS INTEGER), 0)"
                 win_rows = conn.execute(
                     f"""SELECT COALESCE(NULLIF(json_extract(event_json, '$.context.app_name'), ''), title) AS app_name,
                                t_start,
                                t_end,
                                {dwell_expr} AS dwell_ms,
+                               {idle_expr} AS idle_ms,
                                privacy_tier,
-                               CASE WHEN COALESCE(TRIM(json_extract(event_json, '$.context.window_title')), '') != '' THEN 1 ELSE 0 END AS has_title
+                               CASE WHEN COALESCE(TRIM(json_extract(event_json, '$.context.window_title')), '') != '' THEN 1 ELSE 0 END AS has_title,
+                               CASE WHEN COALESCE(TRIM(json_extract(event_json, '$.context.document_name')), '') != '' THEN 1 ELSE 0 END AS has_doc
                         FROM raw_events WHERE {base_sql}""",
                     base_params,
                 ).fetchall()
                 all_intervals: list[tuple[int, int]] = []
                 per_app: dict[str, dict[str, Any]] = {}
                 raw_dwell_sum = 0
+                active_dwell_sum = 0
+                idle_sum = 0
                 titled_count = 0
+                doc_count = 0
                 for wr in win_rows:
                     app = str(wr["app_name"] or "Unknown").strip() or "Unknown"
                     t_s = int(wr["t_start"] or 0)
                     dwell = max(0, min(int(wr["dwell_ms"] or 0), 43_200_000))
+                    idle_v = max(0, min(int(wr["idle_ms"] or 0), 43_200_000))
                     t_e_raw = int(wr["t_end"] or 0)
                     t_e = t_e_raw if t_e_raw > t_s and (t_e_raw - t_s) <= 43_200_000 else t_s + dwell
                     raw_dwell_sum += max(0, t_e - t_s)
+                    active_dwell_sum += dwell
+                    idle_sum += idle_v
                     if int(wr["has_title"] or 0):
                         titled_count += 1
+                    if int(wr["has_doc"] or 0):
+                        doc_count += 1
                     if t_e > t_s:
                         all_intervals.append((t_s, t_e))
                     slot = per_app.setdefault(
@@ -11189,6 +11410,7 @@ def build_channels_and_vault_router(
                         slot["intervals"].append((t_s, t_e))
 
                 total_dwell_ms, deep_sessions = _merge_intervals_ms(all_intervals)
+                total_active_dwell_ms = min(total_dwell_ms, active_dwell_sum) if total_dwell_ms > 0 else 0
                 by_app_list: list[dict[str, Any]] = []
                 for app_name, slot in per_app.items():
                     app_dwell_ms, _ = _merge_intervals_ms(slot["intervals"])
@@ -11206,9 +11428,12 @@ def build_channels_and_vault_router(
                 stats = {
                     "sessions": len(win_rows),
                     "total_dwell_ms": total_dwell_ms,
+                    "total_active_dwell_ms": total_active_dwell_ms,
+                    "total_idle_ms": idle_sum,
                     "deduped_overlap_ms": max(0, raw_dwell_sum - total_dwell_ms),
                     "deep_sessions": deep_sessions,
                     "titled_count": titled_count,
+                    "with_document_count": doc_count,
                     "app_count": len(per_app),
                     "by_app": by_app_list[:12],
                 }

@@ -29,7 +29,7 @@ _CHANGES = {verb: (relation, index == 0) for relation, verbs in _RELATIONS.items
             for index, verb in enumerate(verbs)}
 _EVIDENCE = {"bookmark": "snapshot", "bookmark_change": "snapshot_diff", "content_note": "extension_command"}
 _KINDS = {*_ITEM, "page_read", "page_pin", "page_visit", "excerpt", "content_note", "page_activity", "reading_progress",
-          "link_follow", "bookmark", "bookmark_change", "search_query"}
+          "link_follow", "bookmark", "bookmark_change", "bookmark_reconcile", "search_query"}
 _J = dict[str, Any]
 
 
@@ -84,7 +84,7 @@ def _identity(event: _J, ev: _J, raw_id: str) -> tuple[str, str, str]:
         scope = (visit or raw_id) if source == "local" else scope
         page = urlsplit(_url(event["content"].get("url_norm")))
         key = [page.scheme, page.netloc.lower(), ev.get("item_ref") or raw_id, href]
-    elif kind in ("bookmark", "bookmark_change"):
+    elif kind in ("bookmark", "bookmark_change", "bookmark_reconcile"):
         source, item_type, key = "identifier", "bookmark", ev.get("bookmark_ref") or raw_id
     else:
         source = "page"
@@ -144,7 +144,9 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     meta = {"rank": priority, "domain_key": _key(info["domain"]) if info["domain"] else None}
     if ev["visit_ref"]:
         meta["visit_ref"] = ev["visit_ref"][:32]
-    if kind == "content_note":
+    if kind == "bookmark_reconcile":
+        fields = ("bookmark_state",)
+    elif kind == "content_note":
         # A right-click is a deliberate mark. It does not measure exposure,
         # prove a platform reaction, or supply the page clock for a post.
         fields = ("note_target",)
@@ -234,6 +236,11 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
         if kind == "bookmark":
             states.setdefault("bookmarked", {"value": True, "observed_at_ms": at, "evidence_id": rid,
                                                "evidence": "snapshot"})
+        if kind == "bookmark_reconcile":
+            value = {"present": True, "absent": False}.get(meta.get("bookmark_state"))
+            states["bookmarked"] = {"value": value, "observed_at_ms": at, "evidence_id": rid,
+                                    "evidence": "snapshot_resume"}
+            continue
         if not verb or kind == "link_follow":
             continue
         evidence = _EVIDENCE.get(kind, meta.get("reaction_evidence", "observed"))

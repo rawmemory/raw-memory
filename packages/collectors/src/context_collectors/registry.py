@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
 from context_hub.models import now_ms
 
 
@@ -52,7 +52,7 @@ CHANNEL_REGISTRY: tuple[ChannelSpec, ...] = (
         category="active",
         default_privacy="shareable",
         collector_name="ai_chat",
-        description="11-provider local AI coding/chat transcripts (Antigravity, Codex, Claude, Cursor, OpenCode, etc.) with No-Echo stripping",
+        description="Incremental local AI transcripts and offline archive import",
         tier="builtin",
         toggleable=True,
         default_enabled=True,
@@ -176,6 +176,62 @@ CHANNEL_REGISTRY: tuple[ChannelSpec, ...] = (
         ui_views=("status_only",),
     ),
     ChannelSpec(
+        channel_id="git_local",
+        product_name="Local Git Activity (Reserved)",
+        source="dev.git",
+        category="reserved",
+        default_privacy="shareable",
+        collector_name=None,
+        description="Reserved channel for read-only local Git repositories, branches, worktrees, commits & tags",
+        tier="reserved",
+        toggleable=False,
+        default_enabled=False,
+        consumption_mode="hybrid",
+        icon="code",
+    ),
+    ChannelSpec(
+        channel_id="issue_tracker",
+        product_name="Issue & Project Tracker (Reserved)",
+        source="dev.issues",
+        category="reserved",
+        default_privacy="shareable",
+        collector_name=None,
+        description="Reserved channel for issue tracker tickets, projects, milestones & work lifecycle transitions",
+        tier="reserved",
+        toggleable=False,
+        default_enabled=False,
+        consumption_mode="hybrid",
+        icon="tasks",
+    ),
+    ChannelSpec(
+        channel_id="linear",
+        product_name="Project Issues & Milestones (Reserved)",
+        source="dev.linear",
+        category="reserved",
+        default_privacy="shareable",
+        collector_name=None,
+        description="Reserved channel for issue, project & milestone lifecycle tracking (aligned with dev.issues)",
+        tier="reserved",
+        toggleable=False,
+        default_enabled=False,
+        consumption_mode="hybrid",
+        icon="tasks",
+    ),
+    ChannelSpec(
+        channel_id="releases",
+        product_name="Builds, Deployments & Releases (Reserved)",
+        source="dev.releases",
+        category="reserved",
+        default_privacy="shareable",
+        collector_name=None,
+        description="Reserved channel for CI/CD runs, deployments, review submissions & release availability",
+        tier="reserved",
+        toggleable=False,
+        default_enabled=False,
+        consumption_mode="hybrid",
+        icon="code",
+    ),
+    ChannelSpec(
         channel_id="email",
         product_name="Mail for Agent (Reserved)",
         source="email.local",
@@ -241,25 +297,25 @@ def load_builtin_modules_config(data_dir: Path) -> tuple[dict[str, Any], bool]:
     """
     cfg_path = builtin_modules_config_path(data_dir)
     raw, corrupt = read_json_dict_safe(cfg_path)
-    if corrupt:
-        return {"schema_version": 1, "modules": {}, "_corrupt": True}, True
-    if not isinstance(raw, dict):
+    if raw is None and not corrupt:
         return {"schema_version": 1, "modules": {}}, False
-    modules_raw = raw.get("modules")
-    modules: dict[str, dict[str, Any]] = {}
-    if isinstance(modules_raw, dict):
-        for src, item in modules_raw.items():
-            if not isinstance(src, str) or not isinstance(item, dict):
-                continue
-            entry: dict[str, Any] = {}
-            if "enabled" in item:
-                entry["enabled"] = bool(item["enabled"])
-            priv = item.get("privacy_tier")
-            if isinstance(priv, str) and priv in _VALID_PRIVACY_TIERS:
-                entry["privacy_tier"] = priv
-            if isinstance(item.get("updated_at_ms"), int):
-                entry["updated_at_ms"] = int(item["updated_at_ms"])
-            modules[src] = entry
+    modules_raw = (raw or {}).get("modules")
+    if corrupt or not isinstance(modules_raw, dict) or any(
+        not isinstance(item, dict)
+        or ("enabled" in item and type(item["enabled"]) is not bool)
+        or ("privacy_tier" in item and (
+            not isinstance(item["privacy_tier"], str) or item["privacy_tier"] not in _VALID_PRIVACY_TIERS
+        ))
+        for item in modules_raw.values()
+    ):
+        if not corrupt:
+            backup_corrupt_file(cfg_path)
+        return {"schema_version": 1, "modules": {}, "_corrupt": True}, True
+    modules = {
+        src: {k: v for k, v in item.items() if k in {"enabled", "privacy_tier"}
+              or (k == "updated_at_ms" and type(v) is int)}
+        for src, item in modules_raw.items()
+    }
     return {"schema_version": 1, "modules": modules}, False
 
 
@@ -290,6 +346,8 @@ def set_builtin_module_config(
     spec = get_channel_spec_by_source(source)
     if spec is None or spec.tier != "builtin":
         raise ValueError(f"Unknown built-in module source: '{source}'")
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError("Expected a boolean module toggle")
     if enabled is False and not spec.toggleable:
         raise ValueError(f"Built-in core module '{source}' cannot be disabled")
     if privacy_tier is not None and privacy_tier not in _VALID_PRIVACY_TIERS:
@@ -297,7 +355,9 @@ def set_builtin_module_config(
 
     cfg_path = builtin_modules_config_path(data_dir)
     with _BUILTIN_CFG_LOCK:
-        cfg, _corrupt = load_builtin_modules_config(data_dir)
+        cfg, corrupt = load_builtin_modules_config(data_dir)
+        if corrupt:
+            raise ValueError("Invalid module policy. Restore the saved configuration before updating it.")
         modules = dict(cfg.get("modules") or {})
         cur = dict(modules.get(spec.source) or {})
         if enabled is not None:

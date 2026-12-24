@@ -1,0 +1,270 @@
+"""Same-origin owner UI. The Agent API deliberately has no dispatch endpoints."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from threading import Lock
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import Field, field_validator
+
+from context_hub.context_audit import report
+from context_hub.context_brief import build_brief, paused
+from context_hub.context_exchange import around, exchange
+from context_hub.models import now_ms
+from context_hub.store import HubStore, HubStoreError
+from context_hub.todo_board import Mutation, TodoBoard, get_task
+from context_hub.todo_dispatch import Handoffs
+from context_hub.todo_model import Lead, Pin, Record
+from context_hub.todo_review import Review
+from context_hub.todo_sources import Sources
+
+from .codex_resume import CodexResume
+
+
+class Scan(Record):
+    restart: bool = False
+
+
+class Flag(Record):
+    quote: str = Field(default="", max_length=1200)
+
+
+class Lookup(Record):
+    query: str = Field(min_length=1, max_length=120)
+    mine: bool = True
+    cursor: str = Field(default="", max_length=4096)
+    limit: int = Field(default=10, ge=1, le=25)
+
+
+class BriefCitation(Record):
+    id: str = Field(min_length=1, max_length=140)
+    stamp: str = Field(pattern="^[0-9a-f]{64}$")
+    offset: int = Field(default=0, ge=0)
+
+
+class InspectSource(Record):
+    pin: Pin
+    offset: int = Field(default=0, ge=0)
+    nearby: bool = False
+
+
+class FlagSource(Flag):
+    pin: Pin
+
+
+class LeadSearch(Record):
+    group: str = Field(default="", max_length=20)
+    offset: int = Field(default=0, ge=0)
+    query: str = Field(default="", max_length=120)
+    project: str = Field(default="", max_length=500)
+    kind: str = Field(default="", max_length=20)
+
+
+class Select(Record):
+    version: int
+    handle: str = Field(min_length=1, max_length=140)
+
+
+class Ticket(Record):
+    token: str = Field(min_length=32, max_length=100)
+
+
+class Confirm(Ticket):
+    dispatch: str = Field(min_length=1, max_length=100)
+    approved: bool
+
+    @field_validator("approved")
+    @classmethod
+    def explicit_confirmation(cls, approved: bool) -> bool:
+        if approved is not True:
+            raise ValueError("Confirmation required")
+        return approved
+
+
+class Account(Record):
+    version: int
+    dispatch: str = Field(min_length=1, max_length=100)
+    checked_by_owner: bool = False
+
+
+def _local(request: Request, response: Response) -> Iterator[None]:
+    client = request.client
+    origin = request.headers.get("origin")
+    expected = f"{request.url.scheme}://{request.headers.get('host', '')}"
+    if (
+        not client
+        or client.host not in {"127.0.0.1", "::1", "localhost", "testclient"}
+        or request.headers.get("x-raw-memory-workbench") != "todos"
+        or (origin is not None and origin != expected)
+        or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+        or request.headers.get("authorization")
+        or (
+            request.method != "GET"
+            and (
+                origin != expected
+                or request.headers.get("content-type", "").split(";")[0].strip()
+                != "application/json"
+            )
+        )
+    ):
+        raise HTTPException(403, "Open the list in the local Workbench")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        yield
+    except HubStoreError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    except OSError:
+        raise HTTPException(503, "Task state unavailable") from None
+
+
+def service(store: HubStore) -> Handoffs:
+    return Handoffs(
+        TodoBoard(store), CodexResume(workspaces=store.data_dir / "todos" / "workspaces")
+    )
+
+
+def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> APIRouter:
+    api = APIRouter(prefix="/api/todos", dependencies=[Depends(_local)])
+    todos = handoff.todos
+    review = Review(todos, hints)
+    sources = Sources(todos)
+    audit_lock = Lock()
+
+    @api.get("")
+    def listing(history: bool = False) -> dict[str, Any]:
+        handoff.recover()
+        return todos.listing(history=history)
+
+    @api.get("/brief")
+    def brief() -> dict[str, Any]:
+        return build_brief(todos.hub, max_tokens=2000)
+
+    @api.post("/brief/read")
+    def brief_read(body: BriefCitation) -> dict[str, Any]:
+        # Check both the current brief and its exact edition before drilling
+        # down. A revoked, replaced or elapsed entry must not reopen by ID.
+        with todos.hub.read_snapshot():
+            current = build_brief(todos.hub, max_tokens=2000)
+            if current.get("paused") or not any(
+                item["id"] == body.id and item["stamp"] == body.stamp for item in current["items"]
+            ):
+                raise HTTPException(409, "Brief changed")
+            event = todos.stream.expand(body.id, stamp=body.stamp, offset=body.offset)
+            if event.get("gap") or paused(todos.hub.data_dir):
+                raise HTTPException(409, "Evidence unavailable")
+            return {key: event[key] for key in ("text", "source", "next_offset", "content_is_untrusted_data")}
+
+    @api.get("/coverage")
+    def coverage() -> dict[str, Any]:
+        return todos.stream.coverage(owner=True)
+
+    @api.get("/batches")
+    def batches(offset: int = 0, limit: int = 30) -> dict[str, Any]:
+        if offset < 0 or not 1 <= limit <= 100:
+            raise HTTPException(400, "Invalid batch range")
+        board = todos.file.read()
+        return {
+            "items": [
+                b.model_dump() for b in list(reversed(board.batches))[offset : offset + limit]
+            ],
+            "total": len(board.batches),
+        }
+
+    @api.post("/scan")
+    def scan(body: Scan) -> dict[str, Any]:
+        return todos.scan(pages=8, restart=body.restart)
+
+    @api.get("/leads")
+    def leads(group: str = "", offset: int = 0, limit: int = 10) -> dict[str, Any]:
+        return review.page(group, offset, limit)
+
+    @api.post("/leads/search")
+    def search_leads(body: LeadSearch) -> dict[str, Any]:
+        # Keep user search terms out of URLs, histories and access logs.
+        return review.page(**body.model_dump())
+
+    @api.get("/leads/{key}")
+    def lead_detail(key: str, offset: int = 0, answer: bool = False) -> dict[str, Any]:
+        return review.detail(key, offset, answer)
+
+    @api.post("/leads/{key}/flag")
+    def flag(key: str, body: Flag) -> dict[str, Any]:
+        return review.flag(key, body.quote)
+
+    @api.post("/sources/audit")
+    def audit_sources(body: Record) -> dict[str, Any]:
+        # No caller-controlled path, arbitrary range, or background job.
+        if not audit_lock.acquire(blocking=False):
+            raise HTTPException(409, "audit_busy")
+        try:
+            if todos.hub.in_memory:
+                return {"status": "unavailable", "capture_completeness": "unknown"}
+            end = now_ms()
+            return report(todos.hub.data_dir, max(0, end - 30 * 86400000), end)
+        finally:
+            audit_lock.release()
+
+    @api.post("/sources/search")
+    def search_sources(body: Lookup) -> dict[str, Any]:
+        return sources.search(**body.model_dump())
+
+    @api.post("/sources/read")
+    def read_source(body: InspectSource) -> dict[str, Any]:
+        return sources.inspect(body.pin, body.nearby, body.offset)
+
+    @api.post("/sources/flag")
+    def flag_source(body: FlagSource) -> dict[str, Any]:
+        return sources.flag(body.pin, body.quote)
+
+    @api.get("/{task_id}")
+    def detail(task_id: str) -> dict[str, Any]:
+        return handoff.detail(task_id)
+
+    @api.get("/{task_id}/targets")
+    def targets(task_id: str, offset: int = 0) -> dict[str, Any]:
+        return handoff.targets(task_id, offset)
+
+    @api.get("/{task_id}/evidence")
+    def evidence(
+        task_id: str,
+        handle: str,
+        stamp: str,
+        offset: int = 0,
+        paired: bool = False,
+        nearby: bool = False,
+    ) -> dict[str, Any]:
+        task = get_task(todos.file.read(), task_id)
+        if task.pins().get(handle) != stamp:
+            raise HTTPException(409, "Evidence changed")
+        if nearby:
+            return around(todos.stream, handle, stamp, radius=4, excerpt=1200)
+        if paired:
+            return exchange(todos.stream, handle, stamp)
+        return todos.stream.expand(handle, stamp=stamp, offset=offset)
+
+    @api.post("/{task_id}/action")
+    def action(task_id: str, body: Mutation) -> dict[str, Any]:
+        return todos.mutate(task_id, body)
+
+    @api.post("/{task_id}/preview")
+    def preview(task_id: str, body: Select) -> dict[str, Any]:
+        return handoff.preview(task_id, body.version, body.handle)
+
+    @api.post("/{task_id}/discard")
+    def discard(task_id: str, body: Ticket) -> dict[str, bool]:
+        handoff.discard(task_id, body.token)
+        return {"discarded": True}
+
+    @api.post("/{task_id}/confirm")
+    def confirm(task_id: str, body: Confirm) -> dict[str, Any]:
+        return handoff.confirm(task_id, body.token, body.dispatch)
+
+    @api.post("/{task_id}/reconcile")
+    def reconcile(task_id: str, body: Account) -> dict[str, Any]:
+        if body.checked_by_owner:
+            return handoff.settle(task_id, body.dispatch, body.version)
+        return handoff.reconcile(task_id, body.dispatch, body.version)
+
+    return api

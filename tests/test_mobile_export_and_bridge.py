@@ -1823,3 +1823,41 @@ def test_mobile_sync_dataless_manifest_does_not_thrash_and_prewarm_kicks_paralle
 
 
 
+
+
+def test_fresh_wal_export_accepts_reader_sidecar_but_rejects_real_changes(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from context_hub import mobile_export
+    from context_hub.store import HubStoreError
+
+    root = tmp_path / "hub ? snapshot"
+    store = HubStore(root)
+    cards = root / "knowledge_cards.sqlite3"
+    wal = Path(f"{cards}-wal")
+    db = sqlite3.connect(cards)
+    try:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        db.execute("CREATE TABLE knowledge_cards(id TEXT PRIMARY KEY,privacy_tier TEXT,status TEXT)")
+        db.commit()
+    finally:
+        db.close()
+    assert not wal.exists()
+    out = tmp_path / "mobile"
+    try:
+        export_mobile_snapshot(store, out)
+        assert list(out.iterdir())
+        writer = sqlite3.connect(cards)
+        try:
+            def edit(*_args, **_kw):
+                writer.execute("INSERT INTO knowledge_cards VALUES ('fixture','local_only','archived')")
+                writer.commit()
+
+            monkeypatch.setattr(mobile_export, "prewarm_owned_cloud_files", edit)
+            with pytest.raises(HubStoreError) as err:
+                export_mobile_snapshot(store, out)
+            assert err.value.status == 409
+        finally:
+            writer.close()
+    finally:
+        store.close()
