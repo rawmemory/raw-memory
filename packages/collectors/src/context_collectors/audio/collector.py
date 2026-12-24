@@ -406,6 +406,7 @@ def _build_voice_event(
     existing_tr: dict[str, Any] | None = None,
     audio_relative_path: str | None = None,
     audio_verified: bool = False,
+    fresh_asr: bool = False,
 ) -> RawEventIn:
     t_start = _parse_iso_or_ms(manifest.get("startedAt"))
     t_end = _parse_iso_or_ms(manifest.get("endedAt")) or t_start
@@ -436,7 +437,8 @@ def _build_voice_event(
     )
     title = f"[语音 {dt_label}] {snippet}" if dt_label else f"[语音] {snippet}"
 
-    is_human_verified = bool(
+    # Verification belongs to the submitted text, never a new ASR result.
+    is_human_verified = not fresh_asr and bool(
         manifest.get("humanVerified") is True or (existing_tr or {}).get("humanVerified") is True
     )
     source_device = _normalize_source_device(manifest)
@@ -1340,6 +1342,7 @@ class AudioCollector:
                     speech_seconds=speech_s,
                     estimated_snr=estimated_snr,
                     existing_tr=None if asr_succeeded else existing_tr,
+                    fresh_asr=asr_succeeded,
                 )
             )
 
@@ -1440,27 +1443,24 @@ class AudioCollector:
                 if known is not None
                 else checkpoints.get(self.name, source_key)
             )
-            stem_key = meta_path.stem.lower() if case_insensitive_fs else meta_path.stem
-            fast_assets = audio_by_stem.get(stem_key, {})
-            if (
+            cursor = (cp or {}).get("cursor") or {}
+            same_sidecar = bool(
                 cp
-                and (cp.get("cursor") or {}).get("assets", fast_assets) == fast_assets
                 and int(cp.get("inode") or 0) == st.st_ino
                 and int(cp.get("file_size") or 0) == st.st_size
                 and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-            ):
+            )
+            # An old sidecar-only checkpoint cannot attest to a sibling file.
+            # Only an explicit completion and the recorded assets prove a hit.
+            complete = same_sidecar and type(cursor.get("has_transcript")) is bool
+            previous = cursor.get("assets")
+            stem_key = meta_path.stem.lower() if case_insensitive_fs else meta_path.stem
+            if complete and previous == audio_by_stem.get(stem_key, {}):
                 report.sources_unchanged += 1
                 continue
-            # Re-verify canonical sibling_assets on the bounded non-skipped subset to guarantee
-            # 100% agreement with `_StagedInput.ready()` across case-sensitive & case-insensitive FS.
+            # Confirm case and extension matching before doing any decoding.
             assets = sibling_assets(meta_path, inbox=True)
-            if (
-                cp
-                and (cp.get("cursor") or {}).get("assets", assets) == assets
-                and int(cp.get("inode") or 0) == st.st_ino
-                and int(cp.get("file_size") or 0) == st.st_size
-                and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
-            ):
+            if complete and previous == assets:
                 report.sources_unchanged += 1
                 continue
             try:
@@ -1550,9 +1550,13 @@ class AudioCollector:
                         locator=f"record-for-agent://inbox/{rid}",
                         audio_path=audio_file,
                         audio_verified=check.verified,
+                        fresh_asr=ran_asr,
                         speech_seconds=speech_s,
                         estimated_snr=estimated_snr,
                     )
+                    # Old unconfirmed inbox gaps enter owner review locally.
+                    if same_sidecar and ran_asr and (not complete or not isinstance(previous, dict)):
+                        ev.privacy = Privacy(tier="local_only", locked=True)
                 checkpoint = dict(
                     source_key=source_key,
                     inode=st.st_ino,
@@ -1940,6 +1944,7 @@ class AudioCollector:
                     connector="record-for-agent/icloud-drive",
                     locator=f"record-for-agent://icloud/{rid}",
                     original_apple_transcript=original_apple if ran_asr else None,
+                    fresh_asr=ran_asr,
                     audio_path=audio_file,
                     audio_verified=check.verified,
                     speech_seconds=speech_s,
