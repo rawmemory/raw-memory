@@ -6,7 +6,9 @@ owner may have excluded it or enabled the channel part way through the window.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import stat
 import time
@@ -60,6 +62,65 @@ def _position(db: sqlite3.Connection, channel: str, key: str) -> sqlite3.Row | N
     ).fetchone()
 
 
+def _identity(sid: str) -> str:
+    return hashlib.sha256(sid.encode("utf-8")).hexdigest()
+
+
+def _same_file(item: tuple[int, int, int, Path]) -> bool:
+    mtime, inode, size, path = item
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(st.st_mode) and (mtime, inode, size) == (st.st_mtime_ns, st.st_ino, st.st_size)
+
+
+def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> list | str:
+    state: dict[str, Any] = {}
+    try:
+        if not _same_file(item):
+            return "changed_during_read"
+        turns = parse_codex_file(item[3], state_out=state)
+        if not _same_file(item):
+            return "changed_during_read"
+        if state.get("next_offset") != item[2]:
+            return "incomplete_read"
+        facts = []
+        for turn in turns:
+            if not start <= turn.t_start <= end:
+                continue
+            if turn.provenance.connector != "chat-history/codex" or turn.kind != "chat_turn":
+                return "read_errors"
+            facts.append([
+                _identity(turn.provenance.source_id), turn.t_start,
+                bool(turn.context.get("is_subagent")), turn.actor in ("user", "self", "owner"),
+            ])
+        return [state.get("malformed", 0), facts]
+    except FileNotFoundError:
+        return "changed_during_read"
+    except Exception:
+        # A parser exception can contain a path or verbatim source text.
+        return "read_errors"
+
+
+def _parallel(jobs: list) -> bool:
+    return (
+        os.name == "posix" and (os.cpu_count() or 1) >= 4 and len(jobs) >= 24
+        and sum(job[2] for job in jobs) >= 32 * 1024**2
+    )
+
+
+def _receipts(root: Path, jobs: list, start: int, end: int):
+    if _parallel(jobs):
+        from .capture_rollouts import ordered
+
+        yield from ordered(root, jobs, start, end)
+        return
+    for item in jobs:
+        _check(root, "ai_chat")
+        yield _inspect_file(item, start, end)
+
+
 def _codex(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
     collector = AIChatCollector(since_days=days)
     files, _, _ = collector._scan_codex_entries()
@@ -68,15 +129,21 @@ def _codex(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) 
     known = {}
     stamps = set()
     for row in db.execute(
-        """SELECT connector,source_id,kind,t_start,deleted FROM raw_events
-           WHERE source='ai_chat' AND t_start BETWEEN ? AND ?""", (start, end),
+        """SELECT source_id,kind,t_start,deleted FROM raw_events
+           WHERE source='ai_chat' AND connector='chat-history/codex' AND t_start BETWEEN ? AND ?""", (start, end),
     ):
-        connector, sid, kind, stamp, deleted = row
-        if (connector, sid) not in known or not deleted:
-            known[connector, sid] = deleted
-        stamps.add((connector, kind, stamp))
+        sid, kind, stamp, deleted = row
+        if isinstance(sid, str):
+            key = _identity(sid)
+            if key not in known or not deleted:
+                known[key] = deleted
+        if kind == "chat_turn":
+            stamps.add(stamp)
     seen = set()
-    for mtime, inode, size, path in files:
+    jobs = []
+    for index, (mtime, inode, size, path) in enumerate(files):
+        if index % 128 == 0:
+            _check(root, collector.name)
         cp = _position(db, collector.name, f"codex:{path}")
         if cp is None:
             stats["untracked"] += 1
@@ -86,43 +153,32 @@ def _codex(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) 
         ):
             stats["pending_or_changed"] += 1
             continue
-        _check(root, collector.name)
-        state: dict[str, Any] = {}
-        try:
-            pre = path.lstat()
-            if not stat.S_ISREG(pre.st_mode) or (mtime, inode, size) != (pre.st_mtime_ns, pre.st_ino, pre.st_size):
-                stats["changed_during_read"] += 1
-                continue
-            turns = parse_codex_file(path, state_out=state)
-            st = path.lstat()
-            if not stat.S_ISREG(st.st_mode) or (mtime, inode, size) != (st.st_mtime_ns, st.st_ino, st.st_size):
-                stats["changed_during_read"] += 1
-                continue
-            if state.get("next_offset") != size:
-                stats["incomplete_read"] += 1
-                continue
-        except FileNotFoundError:
-            stats["changed_during_read"] += 1
+        jobs.append((mtime, inode, size, path))
+    for job, receipt in zip(jobs, _receipts(root, jobs, start, end), strict=True):
+        if isinstance(receipt, str):
+            stats[receipt] += 1
             continue
-        except Exception:
-            # A parser exception can contain a path or verbatim source text.
+        # A result can wait for an earlier input. Do not count a stale file.
+        try:
+            if not _same_file(job):
+                stats["changed_during_read"] += 1
+                continue
+        except OSError:
             stats["read_errors"] += 1
             continue
+        malformed, entries = receipt
         stats["compared"] += 1
-        stats["malformed_lines"] += state.get("malformed", 0)
-        for turn in turns:
-            if not start <= turn.t_start <= end:
-                continue
-            key = (turn.provenance.connector, turn.provenance.source_id)
+        stats["malformed_lines"] += malformed
+        for key, stamp, subagent, owner in entries:
             if key in seen:
                 stats["duplicate"] += 1
                 continue
             seen.add(key)
-            status = _record(counts, known.get(key), (key[0], turn.kind, turn.t_start) in stamps)
-            if turn.context.get("is_subagent"):
+            status = _record(counts, known.get(key), stamp in stamps)
+            if subagent:
                 stats["subagent"] += 1
                 stats["subagent_unmatched"] += int(status == "unmatched")
-            elif turn.actor in ("user", "self", "owner") and status == "unmatched":
+            elif owner and status == "unmatched":
                 stats["owner_unmatched"] += 1
     return {"unit": "codex_turn", "counts": dict(counts), "sources": dict(stats)}
 

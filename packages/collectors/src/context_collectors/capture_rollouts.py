@@ -1,0 +1,169 @@
+"""Bounded, short-lived readers for large local receipt comparisons.
+
+Only the parent owns a SQLite connection. A pipe carries one enrolled file at a
+time; replies contain digests and role flags, never text, labels or raw IDs.
+Use the installed module in isolated mode, not fork or an import of the
+caller's main script. Unsupported installations use the serial reader.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
+
+from .capture_audit import _Blocked, _check, _inspect_file
+
+_WORKERS = 3
+_MAX_REPLY = 8 * 1024 * 1024
+_MAX_AHEAD = 48
+_TIMEOUT = 120
+_ERRORS = {"changed_during_read", "incomplete_read", "read_errors"}
+
+
+def _worker() -> None:
+    for request in sys.stdin.buffer:
+        root, start, end, mtime, inode, size, path = json.loads(request)
+        try:
+            _check(Path(root), "ai_chat")
+            result = _inspect_file((mtime, inode, size, Path(path)), start, end)
+        except _Blocked:
+            result = "paused"
+        print(json.dumps(result, separators=(",", ":")), flush=True)
+
+
+def _validate(raw: bytearray, start: int, end: int) -> list | str:
+    reply = json.loads(raw)
+    if reply == "paused":
+        raise _Blocked
+    if isinstance(reply, str) and reply in _ERRORS:
+        return reply
+    if not isinstance(reply, list) or len(reply) != 2:
+        raise ValueError
+    malformed, turns = reply
+    if type(malformed) is not int or malformed < 0 or not isinstance(turns, list):
+        raise ValueError
+    for item in turns:
+        if not isinstance(item, list) or len(item) != 4:
+            raise ValueError
+        digest, stamp, sub, owner = item
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or not set(digest) <= set("0123456789abcdef")
+            or type(stamp) is not int
+            or not start <= stamp <= end
+            or type(sub) is not bool
+            or type(owner) is not bool
+        ):
+            raise ValueError
+    return reply
+
+
+@contextmanager
+def _reader():
+    env = {
+        key: os.environ[key]
+        for key in ("HOME", "PATH", "TZ", "LANG", "TMPDIR", "CFFIXED_USER_HOME")
+        if key in os.environ
+    }
+    cmd = [sys.executable, "-I", "-B", "-m", "context_collectors.capture_rollouts"]
+    with subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+        bufsize=0,
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                # Stop any in-flight decompression in this reader's own group.
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _readers(root: Path, jobs: list, start: int, end: int) -> Iterator:
+    sent = done = ready_bytes = 0
+    active = {}
+    ready = {}
+    with ExitStack() as lifetime:
+        sel = lifetime.enter_context(selectors.DefaultSelector())
+        idle = [lifetime.enter_context(_reader()) for _ in range(min(len(jobs), _WORKERS))]
+        while done < len(jobs):
+            # A large transcript should not stall every reader. Bound both
+            # the number of out-of-order files and their serialized size.
+            while idle and sent < min(len(jobs), done + _MAX_AHEAD) and ready_bytes < _MAX_REPLY:
+                _check(root, "ai_chat")
+                proc = idle.pop()
+                mtime, inode, size, path = jobs[sent]
+                request = (
+                    json.dumps([str(root), start, end, mtime, inode, size, str(path)]).encode()
+                    + b"\n"
+                )
+                if proc.stdin.write(request) != len(request):
+                    raise OSError
+                active[proc] = (sent, bytearray(), time.monotonic())
+                sel.register(proc.stdout, selectors.EVENT_READ, proc)
+                sent += 1
+            _check(root, "ai_chat")
+            if any(time.monotonic() - t > _TIMEOUT for _, _, t in active.values()):
+                raise TimeoutError
+            for key, _ in sel.select(timeout=0.25):
+                proc = key.data
+                index, buf, _ = active[proc]
+                chunk = os.read(key.fd, 65536)
+                if not chunk or len(buf) + len(chunk) > _MAX_REPLY:
+                    raise OSError
+                buf.extend(chunk)
+                if chunk.endswith(b"\n"):
+                    ready[index] = _validate(buf, start, end), len(buf)
+                    ready_bytes += len(buf)
+                    sel.unregister(proc.stdout)
+                    del active[proc]
+                    idle.append(proc)
+            while done in ready:
+                _check(root, "ai_chat")
+                result, size = ready.pop(done)
+                ready_bytes -= size
+                yield result
+                done += 1
+
+
+def ordered(root: Path, jobs: list, start: int, end: int) -> Iterator:
+    """Commit in input order. If transport fails, resume at the first unreported file."""
+    done = 0
+    try:
+        for result in _readers(root, jobs, start, end):
+            yield result
+            done += 1
+        return
+    except (OSError, ValueError):
+        # Release pending buffers and children before re-reading locally.
+        pass
+    for item in jobs[done:]:
+        _check(root, "ai_chat")
+        yield _inspect_file(item, start, end)
+
+
+if __name__ == "__main__":
+    try:
+        _worker()
+    except Exception:
+        # A source or decoder error must never log the path, message or input.
+        raise SystemExit(1) from None
