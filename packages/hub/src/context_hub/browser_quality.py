@@ -66,7 +66,7 @@ def history_metadata_only(ctx: dict[str, Any], content: dict[str, Any]) -> bool:
 def preview(kind: str, ctx: dict[str, Any], content: dict[str, Any]) -> tuple[str, str]:
     """Return real title and body fragments without modifying the evidence."""
     raw_title = str(content.get("title") or "").strip()
-    if kind == "bookmark_change":
+    if kind in ("bookmark_change", "bookmark_reconcile"):
         # The collector labels a diff with the event type, not the bookmark name.
         return "", ""
     if kind == "excerpt":

@@ -11,9 +11,9 @@ Supported live local stores (incremental):
 - DeepSeek Harness (JSONL)
 
 Supported export archives:
-- ChatGPT (`conversations.json`)
+- ChatGPT / DeepSeek Web (JSON and ZIP, including numbered conversation shards)
 - Claude.ai Web (`conversations.json`)
-- Gemini CLI / Export JSON
+- Gemini CLI / Gemini web exports (including Takeout MyActivity.json)
 - Harbor ATIF (`ATIF-v1.x` trajectory JSON)
 - OpenCode JSON export (`opencode export`)
 - ACP (`session/update` JSON / JSONL transcripts)
@@ -27,7 +27,11 @@ import hashlib
 import json
 import math
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -338,6 +342,15 @@ def _extract_tool_primary_args(raw_args: Any, *, max_chars: int = _TOOL_ARG_MAX_
     if len(summary) > max_chars:
         summary = summary[: max_chars - 3].rstrip() + "..."
     return summary
+
+
+def _tool_time(recorded: int | None, effective: int | None) -> dict[str, str]:
+    """An adjacent timestamp preserves sort order, never the tool turn's send time."""
+    if recorded is not None:
+        return {"timestamp_status": "recorded"}
+    if effective is not None:
+        return {"timestamp_status": "missing", "timestamp_source": "inherited"}
+    return {"timestamp_status": "missing"}
 
 
 def _format_tool_call_summary(name: str, raw_args: Any) -> str:
@@ -1039,17 +1052,21 @@ def make_chat_event(
     title = f"[{provider}] {first_line}"
 
     effective_is_subagent = bool(is_subagent) or origin == "subagent" or bool(parent_session_id)
-    effective_origin = "subagent" if effective_is_subagent and origin == "user" else origin
-    computed_hints = (
-        list(signal_hints)
-        if signal_hints is not None
-        else extract_signal_hints(role, cleaned_text, step_meta=step_meta)
-    )
-    resolved_actor = (
-        "automation"
-        if (role == "user" and effective_origin == "automation")
-        else ("self" if role == "user" else provider)
-    )
+    effective_origin = "subagent" if effective_is_subagent and origin in ("user", "unknown") else origin
+    resolved_actor = provider
+    if role == "user":
+        resolved_actor = "subagent" if effective_is_subagent else (
+            "automation" if effective_origin == "automation" else "self"
+        )
+    if role == "user" and resolved_actor != "self":
+        # An agent-to-agent instruction can be phrased as a correction. Only
+        # the original human turn can establish a preference or decision.
+        computed_hints = [hint for hint in signal_hints or [] if not hint.startswith("user_")]
+    else:
+        computed_hints = (
+            list(signal_hints) if signal_hints is not None
+            else extract_signal_hints(role, cleaned_text, step_meta=step_meta)
+        )
 
     context: dict[str, Any] = {
         "session_id": session_id,
@@ -1342,6 +1359,8 @@ def parse_codex_file(
         if isinstance(k, str) and isinstance(v, str)
     }
     saw_tool_call = bool(resume_state.get("saw_tool_call"))
+    last_dialog_role = resume_state.get("last_dialog_role")
+    handoff_turn = bool(resume_state.get("handoff_turn"))
     raw_last_ts = resume_state.get("last_ts_ms")
     last_ts_ms: int | None = int(raw_last_ts) if isinstance(raw_last_ts, int) else None
 
@@ -1349,20 +1368,28 @@ def parse_codex_file(
     legacy: list[tuple[str, str, str, int | None, int, bool, str]] = []
     messages: list[tuple[str, str, str, int | None, int, bool, str]] = []
     tool_events: list[tuple[str, str, str, int | None, int, bool, str, dict[str, Any]]] = []
+    malformed = 0
+    context_lines = [line_no]
+    contexts = [(cwd, model)]
 
     def _consume_line(raw_line: bytes, number: int) -> None:
         nonlocal session, origin, cwd, model, parent_session_id, is_subagent, own
-        nonlocal saw_tool_call, last_ts_ms
+        nonlocal saw_tool_call, last_ts_ms, handoff_turn, malformed
         if not raw_line.strip():
             return
         try:
             obj = json.loads(raw_line)
         except (ValueError, UnicodeError):
+            malformed += 1
             return
         if not isinstance(obj, dict):
+            malformed += 1
             return
         tag, p = obj.get("type"), obj.get("payload")
         if not isinstance(p, dict):
+            malformed += 1
+            return
+        if tag != "session_meta" and p.get("thread_id") and p["thread_id"] != session:
             return
         rec_ts = parse_timestamp_ms(obj.get("timestamp"))
         if rec_ts is not None:
@@ -1405,23 +1432,52 @@ def parse_codex_file(
                     origin = "automation"
                 elif category == "user" or src in ("vscode", "cli", "desktop"):
                     origin = "user"
+                context_lines.append(number)
+                contexts.append((cwd, model))
             return
         if tag == "turn_context":
+            if not own:
+                return
             if isinstance(p.get("model"), str) and p["model"].strip():
                 model = p["model"].strip()
-            if not cwd and isinstance(p.get("cwd"), str) and p["cwd"].strip():
+            if isinstance(p.get("cwd"), str) and p["cwd"].strip():
                 cwd = p["cwd"].strip()
+            context_lines.append(number)
+            contexts.append((cwd, model))
             return
 
-        item = p.get("item") or {}
+        item = p.get("item")
+        if tag == "event_msg" and p.get("type") == "item_completed" and not isinstance(item, dict):
+            malformed += 1
+            return
+        item = item if isinstance(item, dict) else {}
+        # A confirmed handoff already has its own permission-bound receipt.
+        # Re-ingesting the prompt and response as ordinary conversation would
+        # lose those dependencies and turn a dispatch into a second user task.
+        if own and tag == "event_msg" and p.get("type") == "task_started":
+            handoff_turn = False
+        if own and (
+            (tag == "event_msg" and (
+                p.get("type") == "user_message" or (
+                    p.get("type") == "item_completed" and item.get("type") == "UserMessage"
+                    and p.get("thread_id") in (None, session)
+                )
+            ))
+            or (tag == "response_item" and p.get("role") == "user" and p.get("type") == "message")
+        ):
+            body = p.get("message") or extract_text_blocks(
+                item.get("content") or p.get("content"), ("text", "Text", "input_text")
+            )
+            if isinstance(body, str) and body.lstrip().startswith("<raw_memory_todo_dispatch id="):
+                handoff_turn = True
+        if handoff_turn:
+            return
         if (
             tag == "event_msg"
             and p.get("type") == "item_completed"
             and item.get("type") in ("UserMessage", "AgentMessage")
         ):
-            if (p.get("thread_id") and session != p["thread_id"]) or (
-                not p.get("thread_id") and not own
-            ):
+            if not p.get("thread_id") and not own:
                 return
             role = "user" if item["type"] == "UserMessage" else "assistant"
             text = extract_text_blocks(item.get("content"), ("text", "Text"))
@@ -1470,7 +1526,10 @@ def parse_codex_file(
                 text_hash = _normalize_codex_turn_hash(summary)
                 explicit = safe_id(p.get("id")) or (f"call-{call_id}" if call_id else None)
                 idx = _codex_turn_id(explicit, role="assistant", ts_ms=ts_ms, text_hash=text_hash)
-                extra_ctx: dict[str, Any] = {"has_tool_calls": True}
+                extra_ctx: dict[str, Any] = {
+                    "has_tool_calls": True,
+                    **_tool_time(rec_ts, ts_ms),
+                }
                 if name:
                     extra_ctx["tool_name"] = name
                     extra_ctx["tool_names"] = [name]
@@ -1498,7 +1557,7 @@ def parse_codex_file(
                     or (f"out-{call_id}" if call_id else None)
                 )
                 idx = _codex_turn_id(explicit, role="tool", ts_ms=ts_ms, text_hash=text_hash)
-                extra_ctx = {"has_tool_results": True}
+                extra_ctx = {"has_tool_results": True, **_tool_time(rec_ts, ts_ms)}
                 if tool_name:
                     extra_ctx["tool_name"] = tool_name
                     extra_ctx["tool_names"] = [tool_name]
@@ -1536,27 +1595,37 @@ def parse_codex_file(
     events: list[RawEventIn] = []
     if session:
         selected_turns: list[tuple[str, str, str, int | None, int, bool, str]] = []
-        for role in ("user", "assistant"):
-            native_turns = [v for v in native.values() if v[1] == role]
-            legacy_turns = [v for v in legacy if v[1] == role]
-            msg_turns = [v for v in messages if v[1] == role]
-            prior_mode = wire_modes.get(role)
-            if native_turns:
-                chosen = native_turns
-                wire_modes[role] = "native"
-            elif prior_mode == "native":
-                chosen = []
-            elif legacy_turns:
-                chosen = legacy_turns
-                wire_modes[role] = "legacy"
-            elif prior_mode == "legacy":
-                chosen = []
-            elif msg_turns:
-                chosen = msg_turns
-                wire_modes[role] = "messages"
-            else:
-                chosen = []
-            selected_turns.extend(chosen)
+        # Multiple wire formats coexist in one rollout. Prefer the native ID only
+        # for matching echoes, never suppress another turn by its role alone.
+        # An answer in between two identical prompts is a hard boundary.
+        # Partition cross-format echoes by the opposite speaker's timestamps.
+        stamps_by_role: dict[str, list[int]] = {"assistant": [], "user": []}
+        for batch in (native.values(), legacy, messages):
+            for _, speaker, _, at, *_ in batch:
+                if at is not None:
+                    stamps_by_role[speaker].append(at)
+        for times in stamps_by_role.values():
+            times.sort()
+        higher: dict[tuple[str, str, int], list[int]] = defaultdict(list)
+        for mode, turns in (("native", native.values()), ("legacy", legacy), ("messages", messages)):
+            current: dict[tuple[str, str, int], list[int]] = defaultdict(list)
+            for turn in turns:
+                _, role, _, ts, _, _, text_hash = turn
+                stamp = ts if ts is not None else -1
+                opposite = "assistant" if role == "user" else "user"
+                key = (role, text_hash, bisect_left(stamps_by_role[opposite], stamp))
+                window = _CODEX_DEDUP_WINDOW_MS if ts is not None else 0
+                stamps = higher.get(key, [])
+                pos = bisect_left(stamps, stamp - window)
+                if pos < len(stamps) and stamps[pos] <= stamp + window:
+                    continue
+                selected_turns.append(turn)
+                wire_modes[role] = mode
+                if mode != "messages":
+                    current[key].append(stamp)
+            for key, stamps in current.items():
+                higher[key].extend(stamps)
+                higher[key].sort()
 
         combined_turns: list[
             tuple[str, str, str, int | None, int, bool, str, dict[str, Any] | None]
@@ -1568,16 +1637,21 @@ def parse_codex_file(
             cid = extra_ctx.get("call_id") if extra_ctx else None
             dedup_key = f"{role}:{cid}:{text_hash}" if cid else f"{role}:{text_hash}"
             prev_ts = seen_turns.get(dedup_key)
-            if prev_ts is not None and (
+            dialog = extra_ctx is None and role in {"user", "assistant"}
+            same_turn = not dialog or last_dialog_role in (None, role)
+            if same_turn and prev_ts is not None and (
                 (ts_ms is None and prev_ts == -1)
                 or (ts_ms is not None and prev_ts >= 0 and abs(ts_ms - prev_ts) <= _CODEX_DEDUP_WINDOW_MS)
             ):
                 continue
+            if dialog:
+                last_dialog_role = role
             seen_turns.pop(dedup_key, None)
             seen_turns[dedup_key] = ts_ms if ts_ms is not None else -1
 
             ev_origin = "subagent" if is_subagent else ("tool" if role == "tool" else origin)
             ev_hints: list[str] | None = [] if extra_ctx is not None else None
+            message_cwd, message_model = contexts[bisect_right(context_lines, src_line_no) - 1]
             ev = make_chat_event(
                 provider="codex",
                 session_id=session,
@@ -1586,7 +1660,7 @@ def parse_codex_file(
                 text=text,
                 timestamp_ms=ts_ms,
                 project=project,
-                cwd=cwd,
+                cwd=message_cwd,
                 origin=ev_origin,
                 parent_session_id=parent_session_id,
                 is_subagent=is_subagent,
@@ -1596,8 +1670,8 @@ def parse_codex_file(
                 order=src_line_no,
                 turn_index=base_turn_index + len(events),
             )
-            if model:
-                ev.context["model"] = model
+            if message_model:
+                ev.context["model"] = message_model
             if extra_ctx:
                 ev.context.update(extra_ctx)
             events.append(ev)
@@ -1616,6 +1690,7 @@ def parse_codex_file(
         state_out.update(
             {
                 "format_version": 1,
+                "malformed": malformed,
                 "next_offset": cursor_offset,
                 "session_id": session,
                 "cwd": cwd,
@@ -1627,9 +1702,11 @@ def parse_codex_file(
                 "line_no": line_no,
                 "turn_index": base_turn_index + len(events),
                 "wire_modes": wire_modes,
+                "last_dialog_role": last_dialog_role,
                 "seen_turns": seen_turns,
                 "tool_calls_by_id": tool_calls_by_id,
                 "saw_tool_call": saw_tool_call,
+                "handoff_turn": handoff_turn,
                 "last_ts_ms": last_ts_ms,
             }
         )
@@ -1648,6 +1725,9 @@ def parse_claude_code_records(
 ) -> tuple[list[RawEventIn], dict[str, Any]]:
     meta = dict(state or {})
     turn_index = int(meta.get("turn_index") or 0)
+    session_turns = dict(meta.get("session_turns") or {})
+    session_cwds = dict(meta.get("session_cwds") or {})
+    malformed = 0
     tool_names_by_id: dict[str, str] = {
         str(k): str(v)
         for k, v in (meta.get("tool_names_by_id") or {}).items()
@@ -1665,10 +1745,25 @@ def parse_claude_code_records(
     for line_no, obj in records:
         role = obj.get("type")
         msg = obj.get("message")
-        if role not in ("user", "assistant") or not isinstance(msg, dict) or msg.get("role") != role:
+        if role not in ("user", "assistant"):
             continue
         if obj.get("isMeta") or obj.get("isCompactSummary"):
             continue
+        if not isinstance(msg, dict) or msg.get("role") != role:
+            malformed += 1
+            continue
+
+        raw_session = safe_id(obj.get("sessionId") or obj.get("session_id")) or path.stem
+        agent_id = safe_id(obj.get("agentId"))
+        session = f"{raw_session}/{agent_id}" if agent_id else raw_session
+        if meta.get("session") not in (None, session):
+            # Neither a tool result nor an untimed event can inherit authority
+            # from a different session that happened to precede it in the file.
+            tool_names_by_id.clear()
+            last_ts_ms = None
+        if not session_turns:
+            session_turns[session] = turn_index
+        meta["session"] = session
 
         raw_content = msg.get("content")
         text = extract_text_blocks(raw_content, ("text",))
@@ -1728,15 +1823,12 @@ def parse_claude_code_records(
         if not final_text:
             continue
 
-        raw_session = safe_id(obj.get("sessionId") or obj.get("session_id")) or path.stem
-        agent_id = safe_id(obj.get("agentId"))
-        session = f"{raw_session}/{agent_id}" if agent_id else raw_session
         is_subagent = bool(agent_id or obj.get("isSidechain") or in_subagents_dir)
         parent_session_id = raw_session if agent_id else None
         mid = safe_id(obj.get("uuid")) or f"line-{line_no}"
-        cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) else meta.get("cwd")
+        cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) else session_cwds.get(session)
         if cwd:
-            meta["cwd"] = cwd
+            session_cwds[session] = cwd
 
         rec_ts = parse_timestamp_ms(obj.get("timestamp"))
         if rec_ts is not None:
@@ -1772,8 +1864,13 @@ def parse_claude_code_records(
             signal_hints=ev_hints,
             locator=f"claude://{session}#{mid}",
             order=line_no,
-            turn_index=turn_index,
+            turn_index=session_turns.get(session, 0),
         )
+        session_turns[session] = session_turns.get(session, 0) + 1
+        if isinstance(msg.get("model"), str) and msg["model"].strip():
+            ev.context["model"] = msg["model"].strip()
+        if has_tool_calls or has_tool_results:
+            ev.context.update(_tool_time(rec_ts, ev_ts))
         if has_tool_calls:
             ev.context["has_tool_calls"] = True
         if has_tool_results:
@@ -1822,6 +1919,10 @@ def parse_claude_code_records(
     meta["turn_index"] = turn_index
     meta["tool_names_by_id"] = tool_names_by_id
     meta["session_projects"] = session_projects
+    meta.pop("cwd", None)
+    meta["session_turns"] = session_turns
+    meta["session_cwds"] = session_cwds
+    meta["malformed"] = malformed
     meta["last_ts_ms"] = last_ts_ms
     return events, meta
 
@@ -1993,6 +2094,22 @@ def parse_deepseek_records(
 # ----------------------------------------------------------------------
 # 6. Cursor & OpenCode Read-Only SQLite Readers (Incremental Cursors)
 # ----------------------------------------------------------------------
+_SQLITE_CHAT_PROGRESS: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_SQLITE_CHAT_PROGRESS", default=None
+)
+
+
+@contextmanager
+def sqlite_chat_progress(previous: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Keep extended checkpoints scoped to one sync, preserving standalone parser APIs."""
+    progress = dict(previous)
+    token = _SQLITE_CHAT_PROGRESS.set(progress)
+    try:
+        yield progress
+    finally:
+        _SQLITE_CHAT_PROGRESS.reset(token)
+
+
 def _cursor_workspace_map(workspaces_dir: Path | None) -> dict[str, set[str]]:
     links: dict[str, set[str]] = defaultdict(set)
     if not workspaces_dir or not workspaces_dir.is_dir():
@@ -2028,7 +2145,13 @@ def parse_cursor_db(
 ) -> tuple[list[RawEventIn], dict[str, int]]:
     """Read new visible bubbles from Cursor `globalStorage/state.vscdb` safely read-only."""
     prior_counts = dict(seen_header_counts or {})
-    next_counts = dict(prior_counts)
+    next_counts: dict[str, int] = {}
+    progress = _SQLITE_CHAT_PROGRESS.get()
+    anchors = (progress or {}).get("anchors", {})
+    next_anchors: dict[str, str] = {}
+    tails = (progress or {}).get("tails", {})
+    next_tails: dict[str, list[Any]] = {}
+    pending = 0
     links = _cursor_workspace_map(workspaces_dir)
     events: list[RawEventIn] = []
 
@@ -2049,19 +2172,28 @@ def parse_cursor_db(
             if not isinstance(headers, list):
                 continue
             prev_len = prior_counts.get(sid, 0)
-            if len(headers) <= prev_len:
-                continue
+            ids = [h.get("bubbleId") if isinstance(h, dict) else None for h in headers]
+            if prev_len > len(headers) or (progress is not None and prev_len and (
+                hashlib.sha256(json.dumps(ids[:prev_len]).encode()).hexdigest() != anchors.get(sid)
+            )):
+                prev_len = 0
+            committed = len(headers)
 
             workspace = row["workspace"]
             if not workspace and len(links[sid]) == 1:
                 workspace = next(iter(links[sid]))
 
-            start_idx = prev_len if prev_len < len(headers) else 0
-            for idx, header in enumerate(headers[start_idx:], start=start_idx):
-                if not isinstance(header, dict):
-                    continue
-                mid = safe_id(header.get("bubbleId"))
+            # A streaming reply may have a nonempty body before the next
+            # header arrives. Re-read the previous visible tail, not the
+            # entire session, and suppress only identical revisions.
+            tail = tails.get(sid)
+            if tail and tail[1] < prev_len:
+                prev_len = tail[1]
+            for idx in range(prev_len, len(headers)):
+                mid = safe_id(ids[idx])
                 if not mid:
+                    pending += 1
+                    committed = min(committed, idx)
                     continue
                 bubble = db.execute(
                     """SELECT json_extract(value,'$.bubbleId') id,
@@ -2075,17 +2207,23 @@ def parse_cursor_db(
                        FROM cursorDiskKV WHERE key=?""",
                     (f"bubbleId:{sid}:{mid}",),
                 ).fetchone()
-                if bubble is None:
+                if bubble is None or bubble["id"] not in (None, mid):
+                    pending += 1
+                    committed = min(committed, idx)
                     continue
                 role = {1: "user", 2: "assistant"}.get(bubble["role"])
                 text = bubble["text"]
-                if (
-                    role
-                    and isinstance(text, str)
-                    and not any(bubble[k] for k in ("hidden", "nudge", "synthetic"))
-                ):
+                if role and not any(bubble[k] for k in ("hidden", "nudge", "synthetic")):
+                    if not isinstance(text, str) or not text.strip():
+                        pending += 1
+                        committed = min(committed, idx)
+                        continue
                     cleaned, reflexive_filtered = sanitize_turn_text(role, text)
                     if cleaned:
+                        digest = hashlib.sha256(cleaned.encode()).hexdigest()
+                        next_tails[sid] = [mid, idx, digest]
+                        if next_tails[sid] == tail:
+                            continue
                         events.append(
                             make_chat_event(
                                 provider="cursor",
@@ -2106,7 +2244,10 @@ def parse_cursor_db(
                                 turn_index=idx,
                             )
                         )
-            next_counts[sid] = len(headers)
+            next_counts[sid] = committed
+            next_anchors[sid] = hashlib.sha256(json.dumps(ids[:committed]).encode()).hexdigest()
+    if progress is not None:
+        progress.update(anchors=next_anchors, tails=next_tails, pending_bodies=pending)
     return events, next_counts
 
 
@@ -2116,30 +2257,52 @@ def parse_opencode_db(
     after_time_created: int = 0,
     project: str | None = None,
 ) -> tuple[list[RawEventIn], int]:
-    """Read new visible turns from OpenCode SQLite DB using `time_created` watermark."""
+    """Read visible turns. Collector checkpoints also track insert order and late parts."""
     events: list[RawEventIn] = []
     max_created = after_time_created
-    per_session_turn: dict[str, int] = defaultdict(int)
+    progress = _SQLITE_CHAT_PROGRESS.get()
     with open_readonly_sqlite(db_path) as db:
+        # A timestamp alone cannot distinguish simultaneous inserts. Validate
+        # the last row before resuming, including after replacement or VACUUM.
+        rowid = int((progress or {}).get("rowid", 0))
+        if progress is not None and rowid:
+            anchor = db.execute("SELECT id FROM message WHERE rowid=?", (rowid,)).fetchone()
+            if not anchor or anchor[0] != progress.get("anchor"):
+                progress.clear()
+                rowid = max_created = 0
+        pending = (progress or {}).get("pending", {})
+        next_pending: dict[str, int] = {}
+        tails = (progress or {}).get("tails", {})
+        next_tails: dict[str, list[Any]] = {}
+        per_session_turn: dict[str, int] = defaultdict(int, (progress or {}).get("turns", {}))
         sessions = {
             row["id"]: (row["directory"] or row["project_id"], row["parent_id"])
             for row in db.execute(
                 "SELECT id, project_id, directory, parent_id FROM session"
             ).fetchall()
         }
+        predicate = "time_created > ?"
+        args: tuple[Any, ...] = (after_time_created,)
+        if progress is not None:
+            predicate = "rowid > ? OR id IN (SELECT value FROM json_each(?))"
+            # Later text parts can modify a message without touching its
+            # original message row or advancing the creation watermark.
+            revisit = set(pending) | {tail[0] for tail in tails.values()}
+            args = (rowid, json.dumps(sorted(revisit)))
         msg_rows = db.execute(
-            """SELECT id, session_id, time_created,
+            """SELECT rowid insertion, id, session_id, time_created,
                       json_extract(data,'$.role') role,
                       json_extract(data,'$.parentID') parent_id,
                       json_extract(data,'$.time.created') ts,
                       json_type(data,'$.summary') generated_summary
-               FROM message
-               WHERE time_created > ?
-               ORDER BY time_created ASC, id ASC""",
-            (after_time_created,),
+               FROM message WHERE """ + predicate + " ORDER BY time_created ASC, id ASC",
+            args,
         ).fetchall()
 
         for row_idx, row in enumerate(msg_rows):
+            if progress is not None and row["insertion"] > rowid:
+                rowid = row["insertion"]
+                progress.update(rowid=rowid, anchor=row["id"])
             created = int(row["time_created"] or 0)
             if created > max_created:
                 max_created = created
@@ -2150,6 +2313,11 @@ def parse_opencode_db(
             mid = safe_id(row["id"])
             if not sid or not mid:
                 continue
+            tail = tails.get(sid)
+            turn_idx = tail[1] if tail and tail[0] == mid else pending.get(mid)
+            if turn_idx is None:
+                turn_idx = per_session_turn[sid]
+                per_session_turn[sid] = turn_idx + 1
             parts = db.execute(
                 """SELECT json_extract(data,'$.text') FROM part
                    WHERE session_id=? AND message_id=?
@@ -2160,13 +2328,22 @@ def parse_opencode_db(
                 (sid, mid),
             ).fetchall()
             text = "\n".join(v for (v,) in parts if isinstance(v, str)).strip()
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            if sid not in next_tails or turn_idx > next_tails[sid][1]:
+                next_tails[sid] = [mid, turn_idx, digest]
+            if not text:
+                if parts or not db.execute(
+                    "SELECT 1 FROM part WHERE session_id=? AND message_id=? LIMIT 1", (sid, mid)
+                ).fetchone():
+                    next_pending[mid] = turn_idx
+                continue
+            if tail == [mid, turn_idx, digest]:
+                continue
             cleaned, reflexive_filtered = sanitize_turn_text(role, text)
             if not cleaned:
                 continue
             directory, parent_session = sessions.get(sid, (None, None))
             ts = row["ts"] if row["ts"] is not None else created
-            turn_idx = per_session_turn[sid]
-            per_session_turn[sid] = turn_idx + 1
             events.append(
                 make_chat_event(
                     provider="opencode",
@@ -2183,10 +2360,15 @@ def parse_opencode_db(
                     is_subagent=bool(parent_session),
                     reflexive_filtered=reflexive_filtered,
                     locator=f"opencode://{sid}#{mid}",
-                    order=row_idx,
+                    order=turn_idx if progress is not None else row_idx,
                     turn_index=turn_idx,
                 )
             )
+    if progress is not None:
+        progress.update(
+            turns=dict(per_session_turn), tails=next_tails,
+            pending=next_pending, pending_bodies=len(next_pending),
+        )
     return events, max_created
 
 
@@ -2194,116 +2376,15 @@ def parse_opencode_db(
 # 7. Export Archive Parsers (ChatGPT, Claude Web, Gemini, Generic)
 # ----------------------------------------------------------------------
 def parse_chatgpt_export(data: Any, *, project: str | None = None) -> list[RawEventIn]:
-    events: list[RawEventIn] = []
-    chats = data if isinstance(data, list) else [data]
-    for chat in chats:
-        if not isinstance(chat, dict):
-            continue
-        session = safe_id(chat.get("conversation_id") or chat.get("id"))
-        mapping = chat.get("mapping")
-        if not session or not isinstance(mapping, dict):
-            continue
-        visible: dict[str, tuple[str, str, Any, bool]] = {}
-        for node_id, node in mapping.items():
-            if not isinstance(node, dict):
-                continue
-            m = node.get("message") or {}
-            role = (m.get("author") or {}).get("role")
-            content = m.get("content") or {}
-            if role not in ("user", "assistant") or m.get("recipient") not in (None, "all"):
-                continue
-            if (m.get("metadata") or {}).get("is_visually_hidden_from_conversation"):
-                continue
-            if content.get("content_type") not in ("text", "multimodal_text"):
-                continue
-            text = extract_text_blocks(content.get("parts"), ("text",))
-            cleaned, filtered = sanitize_turn_text(role, text)
-            if cleaned:
-                visible[node_id] = (role, cleaned, m.get("create_time"), filtered)
-        for order, (node_id, (role, text, when, filtered)) in enumerate(visible.items()):
-            parent = mapping[node_id].get("parent")
-            seen = {node_id}
-            while parent and parent not in visible and parent in mapping:
-                if parent in seen:
-                    parent = None
-                    break
-                seen.add(parent)
-                parent = mapping[parent].get("parent")
-            events.append(
-                make_chat_event(
-                    provider="chatgpt",
-                    session_id=session,
-                    message_id=node_id,
-                    role=role,
-                    text=text,
-                    timestamp_ms=parse_timestamp_ms(when),
-                    project=project,
-                    origin="user",
-                    parent_message_id=parent if parent in visible else None,
-                    reflexive_filtered=filtered,
-                    locator=f"chatgpt://{session}#mapping:{node_id}",
-                    order=order,
-                    turn_index=order,
-                )
-            )
-    return events
+    from .archive import parse_archive_data
+
+    return parse_archive_data(data, project=project, source="chatgpt").events
 
 
 def parse_claude_web_export(data: Any, *, project: str | None = None) -> list[RawEventIn]:
-    events: list[RawEventIn] = []
-    chats = data if isinstance(data, list) else [data]
-    for chat in chats:
-        if not isinstance(chat, dict):
-            continue
-        session = safe_id(chat.get("uuid"))
-        if not session:
-            continue
-        visible: dict[str, tuple[str, str, Any, int, bool]] = {}
-        parents: dict[str, str | None] = {}
-        for order, msg in enumerate(chat.get("chat_messages") or []):
-            mid = safe_id(msg.get("uuid"))
-            if not mid:
-                continue
-            parent = msg.get("parent_message_uuid")
-            parents[mid] = None if parent == "00000000-0000-0000-0000-000000000000" else safe_id(parent)
-            role = {"human": "user", "assistant": "assistant"}.get(msg.get("sender"))
-            if not role:
-                continue
-            content = msg.get("content")
-            text = (
-                extract_text_blocks(content, ("text",))
-                if content
-                else extract_text_blocks(msg.get("text"), ())
-            )
-            cleaned, filtered = sanitize_turn_text(role, text)
-            if cleaned:
-                visible[mid] = (role, cleaned, msg.get("created_at"), order, filtered)
-        for turn_idx, (mid, (role, text, when, order, filtered)) in enumerate(visible.items()):
-            parent, seen = parents.get(mid), {mid}
-            while parent in parents and parent not in visible:
-                if parent in seen:
-                    parent = None
-                    break
-                seen.add(parent)
-                parent = parents.get(parent)
-            events.append(
-                make_chat_event(
-                    provider="claude-web",
-                    session_id=session,
-                    message_id=mid,
-                    role=role,
-                    text=text,
-                    timestamp_ms=parse_timestamp_ms(when),
-                    project=project,
-                    origin="user",
-                    parent_message_id=parent if parent in visible else None,
-                    reflexive_filtered=filtered,
-                    locator=f"claude-web://{session}#{mid}",
-                    order=order,
-                    turn_index=turn_idx,
-                )
-            )
-    return events
+    from .archive import parse_archive_data
+
+    return parse_archive_data(data, project=project, source="claude-web").events
 
 
 def parse_gemini_export(
@@ -2607,6 +2688,7 @@ def parse_atif_trajectory(data: Any, *, project: str | None = None) -> list[RawE
                 if agent_version:
                     ev.context["agent_version"] = agent_version
                 if call_summaries:
+                    ev.context.update(_tool_time(rec_ts, step_ts))
                     ev.context["has_tool_calls"] = True
                 if call_tool_names:
                     ev.context["tool_names"] = call_tool_names
@@ -2676,6 +2758,7 @@ def parse_atif_trajectory(data: Any, *, project: str | None = None) -> list[RawE
                 obs_ev.context["trajectory_format"] = "atif"
                 obs_ev.context["schema_version"] = schema_version
                 obs_ev.context["has_tool_results"] = True
+                obs_ev.context.update(_tool_time(rec_ts, step_ts))
                 if step_id is not None:
                     obs_ev.context["step_id"] = step_id
                 if src_cid:
@@ -2902,6 +2985,7 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
                 if model_id:
                     ev.context["model"] = model_id
                 if call_summaries:
+                    ev.context.update(_tool_time(rec_ts, msg_ts))
                     ev.context["has_tool_calls"] = True
                 if call_tool_names:
                     ev.context["tool_names"] = call_tool_names
@@ -2932,6 +3016,7 @@ def parse_opencode_json_export(data: Any, *, project: str | None = None) -> list
                 )
                 res_ev.context["trajectory_format"] = "opencode-json"
                 res_ev.context["has_tool_results"] = True
+                res_ev.context.update(_tool_time(rec_ts, msg_ts))
                 if cid:
                     res_ev.context["call_id"] = cid
                 if tname:
@@ -3163,6 +3248,7 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
                 )
                 ev.context["trajectory_format"] = "acp"
                 ev.context["has_tool_calls"] = True
+                ev.context.update(_tool_time(rec_ts, ev_ts))
                 ev.context["tool_name"] = title
                 ev.context["tool_names"] = [title]
                 if call_id:
@@ -3215,6 +3301,7 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
                     )
                     res_ev.context["trajectory_format"] = "acp"
                     res_ev.context["has_tool_results"] = True
+                    res_ev.context.update(_tool_time(rec_ts, ev_ts))
                     res_ev.context["tool_name"] = title
                     res_ev.context["tool_names"] = [title]
                     if call_id:
@@ -3274,6 +3361,7 @@ def parse_acp_transcript(data: Any, *, project: str | None = None) -> list[RawEv
             )
             res_ev.context["trajectory_format"] = "acp"
             res_ev.context["has_tool_results"] = True
+            res_ev.context.update(_tool_time(rec_ts, ev_ts))
             if title:
                 res_ev.context["tool_name"] = title
                 res_ev.context["tool_names"] = [title]
@@ -3342,8 +3430,33 @@ def parse_generic_transcript(data: Any, *, project: str | None = None) -> list[R
     return events
 
 
-def parse_export_file(path: Path, source: str, *, project: str | None = None) -> list[RawEventIn]:
+def parse_export_file(
+    path: Path,
+    source: str,
+    *,
+    project: str | None = None,
+    diagnostics: dict[str, int] | None = None,
+) -> list[RawEventIn]:
     """One-off parser dispatcher for CLI import (`context-collectors import-chat`)."""
+    from .archive import (
+        WEB_PROVIDERS,
+        ArchiveResult,
+        load_cli_document,
+        parse_archive_data,
+        parse_web_archive,
+    )
+    from .archive_turns import detect_provider
+
+    def archive_rows(result: ArchiveResult) -> list[RawEventIn]:
+        if diagnostics is not None:
+            diagnostics.update(result.warnings)
+        return result.events
+
+    if source in WEB_PROVIDERS or (source == "auto" and path.suffix.lower() == ".zip"):
+        if path.suffix.lower() in (".jsonl", ".zst", ".zstd"):
+            return archive_rows(parse_archive_data(load_cli_document(path), source=source, project=project))
+        return archive_rows(parse_web_archive(path, source=source, project=project))
+
     if source == "codex":
         return parse_codex_file(path, project=project)
     if source == "claude":
@@ -3374,11 +3487,7 @@ def parse_export_file(path: Path, source: str, *, project: str | None = None) ->
         )
         return events
 
-    data = _load_json_or_jsonl(path)
-    if source == "chatgpt":
-        return parse_chatgpt_export(data, project=project)
-    if source == "claude-web":
-        return parse_claude_web_export(data, project=project)
+    data = load_cli_document(path) if source == "auto" else _load_json_or_jsonl(path)
     if source == "gemini":
         return parse_gemini_export(data, project=project)
     if source == "atif":
@@ -3390,6 +3499,9 @@ def parse_export_file(path: Path, source: str, *, project: str | None = None) ->
     if source in ("transcript", "generic"):
         return parse_generic_transcript(data, project=project)
     if source == "auto":
+        sample = data.get("conversations", data) if isinstance(data, dict) else data
+        if any(detect_provider(record) for record in (sample[:10] if isinstance(sample, list) else [sample])):
+            return archive_rows(parse_archive_data(data, project=project))
         if _is_atif_payload(data):
             return parse_atif_trajectory(data, project=project)
         if _is_opencode_json_payload(data):
@@ -3417,17 +3529,9 @@ def parse_export_file(path: Path, source: str, *, project: str | None = None) ->
                 rec_list = [(i, d) for i, d in enumerate(data, 1) if isinstance(d, dict)]
                 events, _ = parse_deepseek_records(rec_list, path=path, project=project)
                 return events
-            if head and "mapping" in head[0]:
-                return parse_chatgpt_export(data, project=project)
-            if head and "chat_messages" in head[0]:
-                return parse_claude_web_export(data, project=project)
             if head and ("sessionId" in head[0] or "messages" in head[0]) and "provider" not in head[0]:
                 return parse_gemini_export(data, project=project)
         if isinstance(data, dict):
-            if "mapping" in data:
-                return parse_chatgpt_export(data, project=project)
-            if "chat_messages" in data:
-                return parse_claude_web_export(data, project=project)
             if "sessionId" in data and "messages" in data:
                 return parse_gemini_export(data, project=project)
             return parse_generic_transcript(data, project=project)

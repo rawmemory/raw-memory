@@ -428,7 +428,30 @@ def _linear_extract_xml_tag(xml_body: str, tag: str) -> str:
     return _strip_invisible_and_pua(val).strip()
 
 
-def _extract_xml_message_payload(raw_text: str, *, _depth: int = 0) -> tuple[bool, str, str | None]:
+def _unique_reference(node: ET.Element) -> str | None:
+    """A nested quote is untrusted prose. Accept only one direct, well-formed identifier."""
+    candidates = set()
+    for field in node:
+        tag = str(field.tag).casefold().split("}")[-1].replace("_", "")
+        if not tag.endswith("id"):
+            continue
+        value = (field.text or "").strip()
+        if (tag not in {"messageid", "msgid", "newmsgid", "svrid"}
+                or len(field) or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", value) or value == "0"):
+            return None
+        candidates.add(value)
+    return candidates.pop() if len(candidates) == 1 else None
+
+
+def _sender_flag(value: Any) -> bool:
+    return value is True or (type(value) is int and value == 1) or (
+        isinstance(value, str) and value.strip().casefold() in {"1", "true", "yes"}
+    )
+
+
+def _extract_xml_message_payload(
+    raw_text: str, *, _depth: int = 0, references: dict[str, str] | None = None,
+) -> tuple[bool, str, str | None]:
     """Handle raw IM XML payloads (`<sysmsg>`, `<msg>`, `<appmsg>`) without leaking XML markup.
 
     Returns `(handled, cleaned_text, extracted_url)`. When `handled=True` and `cleaned_text=""`,
@@ -494,7 +517,12 @@ def _extract_xml_message_payload(raw_text: str, *, _depth: int = 0) -> tuple[boo
         return False, raw_text, None
 
     tag_name = root.tag.casefold().split("}")[-1]
-    if tag_name == "sysmsg" or root.find(".//revokemsg") is not None:
+    recall = root.find(".//revokemsg")
+    if tag_name == "sysmsg" or recall is not None:
+        if (references is not None and tag_name == "sysmsg" and recall is not None
+                and root.findall(".//revokemsg") == [recall] and recall in list(root)
+                and (target := _unique_reference(recall))):
+            references["recalled_source_id"] = target
         return True, "", None
 
     appmsg = root if tag_name == "appmsg" else root.find(".//appmsg")
@@ -506,6 +534,15 @@ def _extract_xml_message_payload(raw_text: str, *, _depth: int = 0) -> tuple[boo
             url = None
         refer = appmsg.find("refermsg")
         if refer is not None and title:
+            if references is not None:
+                multiple = root.findall(".//refermsg") != [refer]
+                if not multiple and (target := _unique_reference(refer)):
+                    references["reply_to_id"] = target
+                    # A linked quote must follow the target's current visibility.
+                    return True, title, url
+                if multiple or any(str(f.tag).casefold().endswith("id") for f in refer.iter()):
+                    references["ambiguous_quote"] = "1"
+                    return True, title, url
             q_sender = _first_text(refer, "displayname")
             q_body = _first_text(refer, "content")
             if q_body:
@@ -540,14 +577,16 @@ def _extract_xml_message_payload(raw_text: str, *, _depth: int = 0) -> tuple[boo
     return True, "", None
 
 
-def _clean_chat_text(raw_text: str) -> tuple[str, str | None, bool]:
+def _clean_chat_text(
+    raw_text: str, *, references: dict[str, str] | None = None,
+) -> tuple[str, str | None, bool]:
     """Sanitize control/PUA/bidi artifacts, unescape explicit HTML entities, and clean raw XML envelopes.
 
     Returns `(cleaned_text, extracted_url, xml_handled)`.
     """
     if not raw_text:
         return "", None, False
-    handled, xml_clean, xml_url = _extract_xml_message_payload(raw_text)
+    handled, xml_clean, xml_url = _extract_xml_message_payload(raw_text, references=references)
     if handled:
         cleaned = _strip_invisible_only(xml_clean).strip()
         clean_url = _strip_invisible_only(xml_url).strip() if xml_url else None
@@ -585,11 +624,14 @@ def _resolve_session_policy(
     return tier, project
 
 
-def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, str | None, str]:
-    """Extract `(text, shared_url, quote_text, msg_kind)` from a WeFlow or rich WeChat message dict."""
+def _extract_rich_weflow_message(
+    msg: dict[str, Any],
+) -> tuple[str, str | None, str | None, str, dict[str, str]]:
+    """Keep native references separate from the sanitized message text."""
     msg_type = str(msg.get("type") or msg.get("msgType") or "text").strip().casefold()
     raw_base = str(msg.get("content") or msg.get("text") or "").strip()
-    base_text, xml_url, _ = _clean_chat_text(raw_base)
+    refs: dict[str, str] = {}
+    base_text, xml_url, _ = _clean_chat_text(raw_base, references=refs)
 
     # 1. Voice message transcription
     transcript = str(
@@ -640,6 +682,24 @@ def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, 
             if qc:
                 quote_text = f"{qs}: {qc}" if qs else qc
 
+    # Prefer a native link to a second copy of quoted text. Check both the
+    # JSON envelope and the embedded card before accepting an unambiguous ID.
+    targets = [msg.get(k) for k in ("replyToMessageId", "replyTo", "reply_to", "quoteId")]
+    if isinstance(refer, dict):
+        targets.extend(refer.get(k) for k in ("messageId", "platformMessageId", "serverId", "svrId", "id"))
+    targets.append(refs.get("reply_to_id"))
+    candidates = {str(t).strip() for t in targets if t is not None and t != ""}
+    if candidates or refs.get("ambiguous_quote"):
+        quote_text = None
+        if len(candidates) == 1 and not refs.get("ambiguous_quote"):
+            target = next(iter(candidates))
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,120}", target) and target not in {"0", "True", "False"}:
+                refs["reply_to_id"] = target
+            else:
+                refs["ambiguous_quote"] = "1"
+        else:
+            refs["ambiguous_quote"] = "1"
+
     # 5. Location message fields (WeFlow localType=48)
     loc_poi = str(msg.get("locationPoiname") or msg.get("locationLabel") or "").strip()
     if loc_poi and (not base_text or base_text in {"[位置]", "[Location]"}):
@@ -654,7 +714,7 @@ def _extract_rich_weflow_message(msg: dict[str, Any]) -> tuple[str, str | None, 
         if m:
             shared_url = _strip_invisible_only(m.group(0)).rstrip(".,;:!?)'\"`")
 
-    return base_text, shared_url, quote_text, msg_type or "text"
+    return base_text, shared_url, quote_text, msg_type or "text", refs
 
 
 def _extract_chatlab_records(
@@ -684,7 +744,7 @@ def _extract_chatlab_records(
         ).strip()
         members_by_id[pid] = {
             "name": dname,
-            "is_self": bool(mem.get("isSelf") or mem.get("isMe")),
+            "is_self": _sender_flag(mem.get("isSelf")) or _sender_flag(mem.get("isMe")),
         }
 
     records: list[dict[str, Any]] = []
@@ -698,9 +758,9 @@ def _extract_chatlab_records(
         sender_key = str(msg.get("sender") or msg.get("senderId") or "").strip()
         minfo = members_by_id.get(sender_key) or {}
         sender_name = str(msg.get("accountName") or msg.get("senderName") or minfo.get("name") or sender_key or "unknown")
-        is_self = bool(msg.get("isSelf") or minfo.get("is_self"))
-        text, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(msg)
-        if mtype == 1 and not text:
+        is_self = _sender_flag(msg.get("isSelf")) or _sender_flag(minfo.get("is_self"))
+        text, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(msg)
+        if mtype == 1 and not text and not refs:
             continue
         if mtype == 4 and not text and msg.get("fileName"):
             text = f"[文件] {msg['fileName']}"
@@ -721,6 +781,7 @@ def _extract_chatlab_records(
                 "url": shared_url,
                 "quote_text": quote_text,
                 "msg_type": kind_tag,
+                "references": refs,
                 "session_id": session_id,
                 "session_name": session_name,
                 "is_group": is_group,
@@ -1012,7 +1073,11 @@ def _records_to_raw_events(
     occurrence_counter: dict[tuple[str, int, str, str], int] = {}
 
     for fallback_idx, rec in enumerate(raw_records, 1):
-        text, xml_url, xml_handled = _clean_chat_text(str(rec.get("text") or ""))
+        refs = dict(rec.get("references") or {})
+        text, xml_url, xml_handled = _clean_chat_text(str(rec.get("text") or ""), references=refs)
+        recall = refs.get("recalled_source_id")
+        if recall:
+            text = "[Message withdrawn]"
         if _is_chat_noise(text):
             continue
         t_start = _parse_ts_ms(rec.get("ts"))
@@ -1023,8 +1088,8 @@ def _records_to_raw_events(
         sname = _clean_chat_label(str(rec.get("session_name") or default_session_name)) or sid
         is_grp = bool(rec.get("is_group")) if "is_group" in rec else default_is_group
         sender = _clean_chat_label(str(rec.get("sender") or "unknown")) or "unknown"
-        is_self = bool(rec.get("is_self")) or sender.casefold() in self_low
-        actor = "self" if is_self else sender
+        is_self = _sender_flag(rec.get("is_self")) or sender.casefold() in self_low
+        actor = "system" if recall else "self" if is_self else sender
         tier, resolved_proj = _resolve_session_policy(
             session_id=sid,
             session_name=sname,
@@ -1038,7 +1103,12 @@ def _records_to_raw_events(
         platform_id = str(rec.get("platform_id") or "").strip()
         local_id = str(rec.get("local_id") or "").strip() or None
         record_index = int(rec.get("record_index") or fallback_idx)
-        if platform_id:
+        if recall:
+            tier = "local_only"
+            id_kind = "withdrawal"
+            locator_anchor = f"withdrawn-{recall}"
+            source_id = f"{detected_platform}:{sid}:withdrawn:{recall}"
+        elif platform_id:
             source_id = f"{detected_platform}:{sid}:{platform_id}"
             id_kind = "platform_id"
             locator_anchor = platform_id
@@ -1076,15 +1146,22 @@ def _records_to_raw_events(
             "session_id": sid,
             "session_name": sname,
             "is_group": is_grp,
-            "reply_to": str(rec.get("reply_to") or "") or None,
+            "reply_to": None if refs.get("ambiguous_quote") else (
+                str(refs.get("reply_to_id") or rec.get("reply_to") or "") or None
+            ),
             "id_kind": id_kind,
             "import_batch_sha256": batch_sha256,
             "import_filename": import_filename,
             "record_index": record_index,
         }
+        if recall:
+            context.update(recalled=True, recalled_source_id=recall)
+            content = {"title": "Message withdrawn", "text": text}
+        elif context["reply_to"]:
+            context["reply_to_id"] = context["reply_to"]
         if local_id:
             context["local_id"] = local_id
-        if rec.get("quote_text"):
+        if rec.get("quote_text") and not recall and not context["reply_to"] and not refs.get("ambiguous_quote"):
             cleaned_quote, _, _ = _clean_chat_text(str(rec["quote_text"]))
             if cleaned_quote:
                 context["quote_text"] = cleaned_quote[:400]
@@ -1094,7 +1171,7 @@ def _records_to_raw_events(
         events.append(
             RawEventIn(
                 source=source_name,
-                kind="message",
+                kind="message_recall" if recall else "message",
                 t_start=t_start,
                 t_end=t_start,
                 actor=actor,
@@ -1320,7 +1397,7 @@ def _parse_chat_bytes(
                 or obj.get("id")
                 or ""
             ).strip()
-            text_val, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(obj)
+            text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(obj)
             raw_records.append(
                 {
                     "platform_id": pid or None,
@@ -1335,11 +1412,12 @@ def _parse_chat_bytes(
                         or obj.get("from")
                         or "unknown"
                     ),
-                    "is_self": bool(obj.get("isSelf") or obj.get("is_self") or obj.get("isSend") == 1),
+                    "is_self": any(_sender_flag(obj.get(k)) for k in ("isSelf", "is_self", "isSend")),
                     "text": text_val,
                     "url": shared_url,
                     "quote_text": quote_text,
                     "msg_type": kind_tag,
+                    "references": refs,
                     "session_id": obj.get("sessionId") or obj.get("session_id") or session_id,
                     "session_name": obj.get("sessionName") or obj.get("session_name") or session_name,
                     "reply_to": obj.get("replyToMessageId") or obj.get("replyTo") or obj.get("reply_to") or "",
@@ -1392,7 +1470,7 @@ def _parse_chat_bytes(
                 for idx, msg in enumerate(payload["messages"], 1):
                     if not isinstance(msg, dict):
                         continue
-                    text_val, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(msg)
+                    text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(msg)
                     platform_id = str(
                         msg.get("platformMessageId")
                         or msg.get("serverId")
@@ -1426,8 +1504,8 @@ def _parse_chat_bytes(
                         or "unknown"
                     )
                     is_self_msg = bool(
-                        msg.get("isSelf")
-                        or msg.get("isSend") == 1
+                        _sender_flag(msg.get("isSelf"))
+                        or _sender_flag(msg.get("isSend"))
                         or (owner_wxid and sender_id == owner_wxid)
                     )
                     raw_records.append(
@@ -1442,6 +1520,7 @@ def _parse_chat_bytes(
                             "url": shared_url,
                             "quote_text": quote_text,
                             "msg_type": kind_tag,
+                            "references": refs,
                             "session_id": session_id,
                             "session_name": session_name,
                             "is_group": is_group,
@@ -1467,7 +1546,7 @@ def _parse_chat_bytes(
                             "record_index": idx,
                             "ts": msg.get("date_unixtime") or msg.get("date"),
                             "sender": msg.get("from") or msg.get("actor") or "unknown",
-                            "is_self": bool(msg.get("is_self")),
+                            "is_self": _sender_flag(msg.get("is_self")),
                             "text": text_val,
                             "url": um.group(0) if um else None,
                             "session_id": session_id,
@@ -1480,7 +1559,7 @@ def _parse_chat_bytes(
             for idx, msg in enumerate(payload, 1):
                 if not isinstance(msg, dict):
                     continue
-                text_val, shared_url, quote_text, kind_tag = _extract_rich_weflow_message(msg)
+                text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(msg)
                 pid = str(
                     msg.get("serverId") or msg.get("msgSvrId") or msg.get("id") or ""
                 ).strip()
@@ -1491,11 +1570,12 @@ def _parse_chat_bytes(
                         "record_index": idx,
                         "ts": msg.get("createTime") or msg.get("timestamp") or msg.get("date"),
                         "sender": msg.get("senderName") or msg.get("sender") or msg.get("from") or "unknown",
-                        "is_self": bool(msg.get("isSelf") or msg.get("is_self")),
+                        "is_self": _sender_flag(msg.get("isSelf")) or _sender_flag(msg.get("is_self")),
                         "text": text_val,
                         "url": shared_url,
                         "quote_text": quote_text,
                         "msg_type": kind_tag,
+                        "references": refs,
                         "session_id": msg.get("sessionId") or msg.get("session_id") or session_id,
                         "session_name": msg.get("sessionName") or msg.get("session_name") or session_name,
                         "reply_to": msg.get("replyTo") or msg.get("reply_to") or "",
@@ -1763,12 +1843,20 @@ class ChatInboxCollector:
                 report.skipped_errors += 1
                 report.errors.append(f"{path.name}: {exc}")
                 continue
-            if events:
-                for idx in range(0, len(events), 500):
-                    chunk = events[idx : idx + 500]
-                    res = sink.emit_batch(self.name, chunk)
-                    report.events_emitted += len(chunk)
-                    report.add_receipt(res)
+            delivered = 0
+            for idx in range(0, len(events), 500):
+                chunk = events[idx : idx + 500]
+                res = sink.emit_batch(self.name, chunk)
+                if not report.complete(res, len(chunk)):
+                    report.status = "degraded"
+                    report.skipped_errors += 1
+                    report.errors.append("Incomplete message archive receipt. Retry required.")
+                    break
+                delivered += len(chunk)
+                report.events_emitted += len(chunk)
+                report.add_receipt(res)
+            if delivered != len(events):
+                continue
             checkpoints.put(
                 self.name,
                 source_key,

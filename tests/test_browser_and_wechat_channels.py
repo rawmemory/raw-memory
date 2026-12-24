@@ -631,7 +631,9 @@ def test_wechat_native_export_formats_route_b(tmp_path: Path) -> None:
     assert wf_evs[0].context["is_group"] is True
     assert wf_evs[0].actor == "陈工"
     assert wf_evs[1].actor == "self"
-    assert "回复「陈工: Vision OCR 已经切到纯内存处理」" in wf_evs[1].content["text"]
+    assert wf_evs[1].context["reply_to_id"] == "srv_1001"
+    assert wf_evs[1].content["text"] == "确认零落盘截图"
+    assert wf_evs[0].content["text"] not in wf_evs[1].model_dump_json()
     assert "[位置] 中关村软件园" in wf_evs[2].content["text"]
     assert all(e.privacy.tier == "local_only" for e in wf_evs)
 

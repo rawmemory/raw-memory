@@ -25,6 +25,7 @@ from .audio_highlights import (
     reviewed_words,
 )
 from .audio_narrative import classify_ambient_media_signal
+from .meeting_context import format_meeting_context_line, format_surrounding_context_line
 from .models import now_ms
 from .spoken_intent import personal_evidence, supports_use
 
@@ -85,8 +86,12 @@ _PUBLIC_ADDRESS = re.compile(
     r"\b(?:from (?:a |our |the )?(?:listeners?|viewers?|audience)|on (?:the |our )?show|"
     r"(?:my|our|today's) (?:special )?guests?|studio audience|before we take a break)\b|"
     r"(?:导播|镜头|连线).{0,15}(?:记者|回放|演播室|给到|切到|解说|慢动作)|"
+    r"(?:欢迎来到(?:本期|今天|这一期)?播客|欢迎收看(?:本期|今天|这一期)?视频|"
+    r"关注不迷路|记得点个?赞|下方评论区|(?:本期|这期)播客由.{0,16}赞助)|"
     r"\b(?:dear (?:listeners|viewers)|(?:listeners|viewers|subscribers)(?=[,!])|to our audience|"
-    r"back after (?:the|this) break|in this episode|leave (?:a |your )?comment)\b",
+    r"back after (?:the|this) break|in this episode|leave (?:a |your )?comment|"
+    r"thanks for tuning in|welcome to another episode|don't forget to subscribe|"
+    r"hit the (?:like|subscribe) button)\b",
     re.IGNORECASE,
 )
 
@@ -526,8 +531,14 @@ def render_sample(sample: dict[str, Any], snippet: str | None = None) -> str:
         prompts = " | ".join(q for q in questions if q)
         if prompts:
             return f"[User answers] {text}\n  [Agent questions, context only] {prompts}"
-    hint = sample.get("review_hint")
-    return f"{text}\n  ({hint})" if hint else text
+    lines = [text]
+    if hint := sample.get("review_hint"):
+        lines.append(f"  ({hint})")
+    if mtg_line := format_meeting_context_line(sample.get("meeting_context") or {}):
+        lines.append(f"  {mtg_line}")
+    if surr_line := format_surrounding_context_line(sample.get("surrounding_context") or {}):
+        lines.append(f"  {surr_line}")
+    return "\n".join(lines)
 
 
 def _locate(

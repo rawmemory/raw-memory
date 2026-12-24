@@ -81,6 +81,7 @@ const BOILERPLATE_TAGS = new Set(['nav', 'footer', 'aside']);
 const OWN_EXTENSION_IDS = new Set([
   'context-hub-contextual-sidebar-host',
   'context-hub-clip-toast-host',
+  'context-hub-note-feedback',
   'context-hub-promnesia-sidebar',
   'raw-memory-clip-toast',
 ]);

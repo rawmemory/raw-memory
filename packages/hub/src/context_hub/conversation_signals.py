@@ -37,6 +37,7 @@ _PSEUDO_SELF_PREFIXES = (
     "<external_codex_apps_open_page>",
     "<task-notification>",
     "<raw_memory_headless_dream>",
+    "<raw_memory_todo_dispatch id=",
     "Automation:",
     "A background task",
     "# AGENTS.md instructions",

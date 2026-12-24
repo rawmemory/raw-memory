@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .browser_ingest import EXTENSION_ORIGINS, prepare_events
+from .context_stream import RawContext, Scope
 from .curation_rules import (
     build_curator_prompt,
     load_curation_rules,
@@ -366,6 +367,53 @@ def create_app(
     @app.get("/api/v2/context/health")
     def context_health() -> dict[str, Any]:
         return store.get_context_health()
+
+    @app.get("/api/v2/context/coverage")
+    def context_coverage(days: int = 30, role: str = Depends(resolve_role)) -> dict[str, Any]:
+        return RawContext(store).coverage(days=days, owner=role == "owner")
+
+    @app.get("/api/v2/context/timeline")
+    def context_timeline(
+        project: str | None = None,
+        session_id: str | None = None,
+        source: str | None = None,
+        query: str | None = None,
+        since_ms: int = 0,
+        until_ms: int | None = None,
+        cursor: str | None = None,
+        limit: int = 40,
+        excerpt: int = 500,
+        _: str = Depends(resolve_role),
+    ) -> dict[str, Any]:
+        return RawContext(store).page(
+            Scope(since_ms, until_ms, project, source, session_id, query),
+            cursor=cursor, limit=limit, excerpt=excerpt,
+        )
+
+    @app.get("/api/v2/context/evidence/{raw_id}")
+    def context_evidence(
+        raw_id: str, stamp: str | None = None, offset: int = 0, limit: int = 4000,
+        _: str = Depends(resolve_role),
+    ) -> dict[str, Any]:
+        return RawContext(store).expand(raw_id, stamp=stamp, offset=offset, limit=limit)
+
+    @app.get("/api/v2/context/exchange/{raw_id}")
+    def context_exchange(
+        raw_id: str, stamp: str, excerpt: int = 1200,
+        _: str = Depends(resolve_role),
+    ) -> dict[str, Any]:
+        from .context_exchange import exchange
+
+        return exchange(RawContext(store), raw_id, stamp, excerpt)
+
+    @app.get("/api/v2/context/around/{raw_id}")
+    def context_around(
+        raw_id: str, stamp: str, radius: int = 3, excerpt: int = 600,
+        _: str = Depends(resolve_role),
+    ) -> dict[str, Any]:
+        from .context_exchange import around
+
+        return around(RawContext(store), raw_id, stamp, radius=radius, excerpt=excerpt)
 
     @app.get("/api/v2/stats")
     def stats(role: str = Depends(resolve_role)) -> dict[str, Any]:

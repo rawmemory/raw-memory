@@ -175,8 +175,15 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_diagnostics.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_knowledge.py",
         _REPO_ROOT / "packages/hub/src/context_hub/knowledge_cards.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/live_state.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/work_lifecycle.py",
         _REPO_ROOT / "packages/hub/src/context_hub/md_memory.py",
         _REPO_ROOT / "packages/hub/src/context_hub/md_memory_bridge.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/entity_registry.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/relations.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/meeting_context.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/speaker_review.py",
+        _REPO_ROOT / "packages/hub/src/context_hub/spoken_intent.py",
         _REPO_ROOT / "packages/eval/src/context_eval/workbench_md_memory.py",
         _REPO_ROOT / "packages/eval/src/context_eval/security.py",
         _REPO_ROOT / "packages/eval/src/context_eval/plugin_manager.py",
@@ -189,6 +196,9 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
         text = path.read_text(encoding="utf-8")
         m = forbidden.search(text)
         assert m is None, f"Core neutrality violation in {path.relative_to(_REPO_ROOT)}: matched {m.group(0)!r}"
+
+    # Third-party IM collectors belong exclusively in external community connector plugins
+    assert not (_REPO_ROOT / "packages/collectors/src/context_collectors/lark_im.py").exists()
 
     # macOS Desktop AppKit drag, Edit menu, app-owned TCC lifecycle & native EventKit regression guards
     wb_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/WorkbenchWebView.swift").read_text(

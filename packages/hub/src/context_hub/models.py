@@ -29,6 +29,57 @@ MemoryScope = Literal["global", "project", "ephemeral"]
 TrustLevel = Literal["user_direct", "curated_verified", "untrusted_external"]
 RuleScope = Literal["source", "connector", "project", "domain"]
 TranscriptStatus = Literal["machine_asr", "human_verified"]
+SignalHint = Literal["high", "normal", "low"]
+SignalStrength = Literal[
+    "passive",
+    "reference",
+    "annotated",
+    "authored",
+    "published",
+    "low",
+    "normal",
+    "high",
+]
+ArtifactStage = Literal[
+    "viewed",
+    "downloaded",
+    "draft",
+    "annotated",
+    "edited",
+    "exported",
+    "published",
+]
+
+VALID_SIGNAL_HINTS = frozenset({"high", "normal", "low"})
+VALID_SIGNAL_STRENGTHS = frozenset(
+    {"passive", "reference", "annotated", "authored", "published", "low", "normal", "high"}
+)
+VALID_ARTIFACT_STAGES = frozenset(
+    {"viewed", "downloaded", "draft", "annotated", "edited", "exported", "published"}
+)
+
+
+def extract_signal_metadata(
+    context: dict[str, Any] | None,
+    event: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Extract canonical platform-neutral signal grading metadata from context/event."""
+    ctx = context if isinstance(context, dict) else {}
+    ev = event if isinstance(event, dict) else {}
+    out: dict[str, str] = {}
+    for key, allowed in (
+        ("signal_strength", VALID_SIGNAL_STRENGTHS),
+        ("artifact_stage", VALID_ARTIFACT_STAGES),
+        ("signal_hint", VALID_SIGNAL_HINTS),
+    ):
+        ctx_val = str(ctx.get(key) or "").strip().lower()
+        if ctx_val in allowed:
+            out[key] = ctx_val
+            continue
+        ev_val = str(ev.get(key) or "").strip().lower()
+        if ev_val in allowed:
+            out[key] = ev_val
+    return out
 
 PRIVACY_RANK: dict[PrivacyTier, int] = {
     "local_only": 0,
@@ -162,6 +213,10 @@ class RawEventIn(BaseModel):
     context: dict[str, Any] = Field(default_factory=dict)
     anchors: list[str] = Field(default_factory=list)
     attention: float | None = Field(default=None, ge=0.0, le=1.0)
+    signal_hint: SignalHint | None = None
+    signal_strength: SignalStrength | None = None
+    artifact_stage: ArtifactStage | None = None
+    project_hint: str | None = Field(default=None, max_length=160)
     links: list[EventLinkInput] = Field(default_factory=list)
     location: dict[str, Any] | None = None
     provenance: Provenance

@@ -51,7 +51,7 @@ The [Raw Memory](https://github.com/rawmemory) project develops the local memory
 
 1. **Keep your files on disk.** Raw event logs, the SQLite search index and curated state, the Markdown Knowledge Vault and the separate encrypted Vault are local by default. Storage and retrieval require no vendor cloud.
 2. **Trace a memory to its sources.** Memories and decisions link to `evidence_ids`. Inspect the surrounding conversation and see which decisions superseded earlier ones.
-3. **Reuse context across agents.** [AI chat history](channels/ai-chat/README.md) supports 9 incremental sources and 2 archive imports (ChatGPT and Claude Web). Connect an agent via CLI Skill or MCP to recall that context.
+3. **Reuse context across agents.** [AI chat history](channels/ai-chat/README.md) supports 9 local incremental sources and 4 export formats. Web archives default to local-only. [Get a cited brief](docs/context-brief.md) via CLI or MCP for upcoming events, blockers and confirmed decisions.
 4. **Control access to private fields.** The local Vault encrypts each record with AES-256-GCM. Agents can read T1 fields. T2 fields require approval. T3 credentials support operations such as origin-bound Blind Fill without returning the plaintext to the agent.
 5. **Add a source.** Community [`.rmplugin` connectors](docs/PLUGIN_SDK.md) run in separate processes and submit events to the local Hub.
 
@@ -126,7 +126,7 @@ See **[RFC-0002: Raw Memory & Agent-as-Curator](docs/rfc/0002-hub-v2-agent-curat
 
 ```text
 Multi-Channel Capture Matrix + Open Community Connector Bus (.rmplugin)
-  ├─ AI Sessions (9 incremental, 2 imports)   ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
+  ├─ AI Sessions (9 incremental, 4 imports)   ├─ Record for Agent (iOS/Watch + local SenseVoice skill)
   ├─ Clip for Agent (macOS lossless PNG)     ├─ Read for Agent (Chrome/Arc/Safari + MV3 Defuddle + Blind Fill)
   ├─ Focus for Agent (0ms macOS focus dwell) ├─ Vault for Agent (AES-256-GCM T1/T2/T3 + Touch ID Broker)
   └─ Community Connectors (.rmplugin isolated daemons -> local bus POST /api/v2/events/batch)
@@ -152,7 +152,7 @@ Raw Memory Engine:
 | **Eval & Workbench** | [`packages/eval/`](packages/eval/) · `raw-memory-eval` | ✅ Active | Local HITL Workbench (`:8765`), Connect Agents Studio, Today Timeline, Feed Diffs, LoCoMo / LongMemEval / RFC-0003 Meta Benchmarks |
 | **Vault for Agent** | [`packages/vault/`](packages/vault/README.md) · `raw-vault` | ✅ Active | Isolated per-record AES-256-GCM SQLite vault, T1/T2/T3 broker, native Touch ID approval, origin-bound Blind Fill & redacted `raw-vault run` |
 | **Read for Agent** | [`extensions/browser/`](extensions/browser/README.md) + `browser.py` | ✅ Active | WAL lock-free browser history + MV3 v0.5.0 Defuddle reader, 3-layer dwell tracker, banking/incognito firewall & origin-bound Blind Fill |
-| **AI Sessions & Focus** | [AI chat sources](channels/ai-chat/README.md) · [collectors](packages/collectors/src/context_collectors/) | ✅ Active | 9 incremental AI chat providers (No-Echo), 2 web archive file imports (ChatGPT and Claude Web), macOS focus, clipboard and audio |
+| **AI Sessions & Focus** | [AI chat sources](channels/ai-chat/README.md) · [collectors](packages/collectors/src/context_collectors/) | ✅ Active | 9 incremental AI chat providers (No-Echo), 4 web archive file imports, macOS focus, clipboard and audio |
 | **Connector Plugins** | [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md) | ✅ Active | Open `.rmplugin` protocol, Zip-Slip hardened installer, optional community `registry.json` catalogs, `scaffold`/`validate`/`pack` CLI |
 | **Companion Apps** | [`Record for Agent`](https://apps.apple.com/us/app/record-for-agent/id6831018336) · [`record-for-agent-skill`](https://github.com/rawmemory/record-for-agent-skill) | ✅ Live (`v1.1.3`) | Free Apple Watch/iPhone voice capture (native iCloud Drive sync + Watch-side AAC) + MIT zero-API SenseVoice-Small & 3D-Speaker diarization skill |
 

@@ -4,17 +4,20 @@ Replaces opaque `workspace/<uuid>` hashes, OS/toolchain paths, `$HOME/.git` acci
 and temporary git worktree slugs with clean canonical project names via:
 1. Local git root & worktree parent-repo detection (strictly stopping below `$HOME`).
 2. Ignored system/toolchain path filtering (Xcode, `/Library`, `/usr`, `.gemini`, etc.).
-3. Exact aliases and regex `patterns` configured in `<data_dir>/project_aliases.json`.
+3. Structured project mappings in `<data_dir>/entity_registry.json` (brand names,
+   codenames, Git repos, domains, issue prefixes, local paths, regex patterns &
+   hierarchy) with seamless backward-compatible fallback to `<data_dir>/project_aliases.json`.
 """
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
+
+from .entity_registry import EntityRegistry
 
 _GENERIC_DIRS = {
     "",
@@ -325,119 +328,70 @@ def project_from_url(url: str | None) -> str | None:
 
 
 class ProjectResolver:
-    """Resolves canonical project names from explicit metadata, paths, URLs, aliases & patterns."""
+    """Resolves canonical project names from explicit metadata, paths, URLs, anchors, aliases & registry."""
 
-    def __init__(self, alias_file: Path | None = None):
+    def __init__(
+        self,
+        alias_file: Path | None = None,
+        *,
+        registry: EntityRegistry | None = None,
+        registry_file: Path | None = None,
+    ):
         self.alias_file = alias_file
+        if registry is not None:
+            self.registry = registry
+            if self.alias_file is None:
+                self.alias_file = registry.legacy_alias_path
+        else:
+            self.registry = EntityRegistry(
+                registry_file=registry_file,
+                legacy_alias_file=alias_file,
+            )
         self._aliases: dict[str, str] = {}
         self._patterns: list[tuple[re.Pattern[str], str]] = []
         self._hierarchy: dict[str, str] = {}
-        self.reload_aliases()
+        self._sync_mirrors()
+
+    def _sync_mirrors(self) -> None:
+        self._aliases = dict(self.registry._legacy_aliases)
+        for alias_key, targets in self.registry._proj_alias_map.items():
+            if len(targets) == 1:
+                self._aliases[alias_key] = next(iter(targets))
+        self._patterns = list(self.registry._proj_patterns)
+        self._hierarchy = self.registry.hierarchy_map()
 
     def reload_aliases(self) -> None:
-        self._aliases = {}
-        self._patterns = []
-        self._hierarchy = {}
-        if self.alias_file and self.alias_file.is_file():
-            try:
-                data = json.loads(self.alias_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    raw_aliases = data.get("aliases") if isinstance(data.get("aliases"), dict) else data
-                    for k, v in raw_aliases.items():
-                        if k in {"patterns", "hierarchy"}:
-                            continue
-                        if isinstance(k, str) and isinstance(v, str):
-                            nk = normalize_project_slug(k, allow_home_username=True) or k.strip().lower()
-                            nv = normalize_project_slug(v)
-                            if nk and nv:
-                                self._aliases[nk] = nv
-                    raw_patterns = data.get("patterns")
-                    if isinstance(raw_patterns, list):
-                        for item in raw_patterns:
-                            if not isinstance(item, dict):
-                                continue
-                            pat = item.get("match")
-                            target = item.get("target")
-                            if isinstance(pat, str) and isinstance(target, str):
-                                nt = normalize_project_slug(target)
-                                if nt:
-                                    try:
-                                        self._patterns.append((re.compile(pat, re.I), nt))
-                                    except re.error:
-                                        continue
-                    raw_hierarchy = data.get("hierarchy")
-                    if isinstance(raw_hierarchy, dict):
-                        pending_edges: dict[str, str] = {}
-                        for child_raw, parent_raw in raw_hierarchy.items():
-                            if not isinstance(child_raw, str) or not isinstance(parent_raw, str):
-                                continue
-                            c_norm = self.apply_alias(normalize_project_slug(child_raw) or child_raw.strip().lower())
-                            p_norm = self.apply_alias(normalize_project_slug(parent_raw) or parent_raw.strip().lower())
-                            if c_norm and p_norm and c_norm != p_norm:
-                                pending_edges[c_norm] = p_norm
-                        # Break any cycles defensively
-                        for c_slug, p_slug in pending_edges.items():
-                            seen = {c_slug}
-                            curr: str | None = p_slug
-                            acyclic = True
-                            while curr:
-                                if curr in seen:
-                                    acyclic = False
-                                    break
-                                seen.add(curr)
-                                curr = pending_edges.get(curr)
-                            if acyclic:
-                                self._hierarchy[c_slug] = p_slug
-            except (OSError, ValueError):
-                pass
+        self.registry.reload()
+        self._sync_mirrors()
 
     def parent_of(self, slug: str | None) -> str | None:
         """Return configured canonical parent project slug (if any)."""
         if not slug:
             return None
-        norm = self.apply_alias(normalize_project_slug(slug) or slug.strip().lower())
-        if not norm:
-            return None
-        return self._hierarchy.get(norm)
+        return self.registry.parent_of(slug)
 
     def children_of(self, slug: str | None) -> list[str]:
         """Return sorted direct child project slugs configured under `slug`."""
         if not slug:
             return []
-        norm = self.apply_alias(normalize_project_slug(slug) or slug.strip().lower())
-        if not norm:
-            return []
-        return sorted(c for c, p in self._hierarchy.items() if p == norm)
+        return self.registry.children_of(slug)
 
     def ancestors_of(self, slug: str | None) -> list[str]:
         """Return cycle-safe ancestor chain `[parent, grandparent, ...]`."""
-        out: list[str] = []
-        seen: set[str] = set()
-        curr = self.apply_alias(normalize_project_slug(slug) or (slug or "").strip().lower()) if slug else None
-        if curr:
-            seen.add(curr)
-        while curr:
-            parent = self._hierarchy.get(curr)
-            if not parent or parent in seen:
-                break
-            out.append(parent)
-            seen.add(parent)
-            curr = parent
-        return out
+        if not slug:
+            return []
+        return self.registry.ancestors_of(slug)
 
     def hierarchy_map(self) -> dict[str, str]:
         """Return a copy of `{child_slug: parent_slug}` mappings."""
-        return dict(self._hierarchy)
+        return self.registry.hierarchy_map()
 
     def apply_alias(self, slug: str | None) -> str | None:
         if not slug:
             return None
-        low = slug.strip().lower()
-        if low in self._aliases:
-            return self._aliases[low]
-        for regex, target in self._patterns:
-            if regex.match(low):
-                return target
+        resolved = self.registry.resolve_project_alias(slug)
+        if resolved:
+            return resolved
         return slug
 
     def _apply_alias(self, slug: str | None) -> str | None:
@@ -448,6 +402,10 @@ class ProjectResolver:
         requested = (project or "").strip()
         if not requested:
             return None
+        if reg_hit := self.registry.resolve_project_alias(requested):
+            return reg_hit
+        if reg_path := self.registry.resolve_project_by_path(requested):
+            return reg_path
         return self.resolve({"project": requested}) or requested
 
     def resolve(
@@ -468,16 +426,40 @@ class ProjectResolver:
                 context.get("workspace_path"),
                 context.get("repo_root"),
             ):
-                if isinstance(cand, str):
+                if isinstance(cand, str) and cand.strip():
+                    if reg_path := self.registry.resolve_project_by_path(cand):
+                        return reg_path
                     from_p = resolve_path(cand)
                     if from_p:
                         return self._apply_alias(from_p)
+            for cand in (
+                context.get("vault_path"),
+                context.get("file_path"),
+                context.get("doc_path"),
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    if reg_path := self.registry.resolve_project_by_path(cand):
+                        return reg_path
+                    # Avoid letting relative doc paths (e.g. "specs/auth.md") clobber explicit project slugs.
+                    if cand.strip().startswith(("/", "~", "file://")):
+                        from_p = resolve_path(cand)
+                        if from_p:
+                            return self._apply_alias(from_p)
             return None
 
         def _from_explicit() -> str | None:
-            for cand in (event.get("project"), context.get("project")):
+            for cand in (
+                event.get("project"),
+                context.get("project"),
+                event.get("project_hint"),
+                context.get("project_hint"),
+            ):
                 if isinstance(cand, str) and cand.strip():
-                    if "/" in cand and cand.startswith("/"):
+                    if reg_hit := self.registry.resolve_project_alias(cand):
+                        return reg_hit
+                    if cand.startswith(("/", "~", "file://")):
+                        if reg_path := self.registry.resolve_project_by_path(cand):
+                            return reg_path
                         from_p = resolve_path(cand)
                         if from_p:
                             return self._apply_alias(from_p)
@@ -499,7 +481,7 @@ class ProjectResolver:
             if resolved := _from_paths():
                 return resolved
 
-        # 3. URL / locator pointing to GitHub/GitLab repo
+        # 3. URL / locator / explicit repo / domain / issue key hints
         for cand in (
             content.get("url_norm"),
             content.get("url"),
@@ -507,24 +489,84 @@ class ProjectResolver:
             context.get("source_url"),
             (event.get("provenance") or {}).get("locator"),
         ):
-            if isinstance(cand, str):
+            if isinstance(cand, str) and cand.strip():
+                if reg_repo := self.registry.resolve_project_by_repo(cand):
+                    return reg_repo
+                if reg_dom := self.registry.resolve_project_by_domain(cand):
+                    return reg_dom
                 from_u = project_from_url(cand)
                 if from_u:
                     return self._apply_alias(from_u)
 
-        # 4. Anchors (`repo:owner/name` -> `project:...` -> `path:...`)
-        for anchor in anchors or []:
+        for repo_cand in (context.get("repo"), context.get("repository")):
+            if isinstance(repo_cand, str) and repo_cand.strip():
+                if reg_repo := self.registry.resolve_project_by_repo(repo_cand):
+                    return reg_repo
+                slug = normalize_project_slug(f"repo:{repo_cand}")
+                if slug:
+                    return self._apply_alias(slug)
+
+        for iss_cand in (
+            context.get("issue_key"),
+            context.get("work_item_key"),
+            context.get("work_item_id"),
+            context.get("ticket_id"),
+            context.get("linked_issue"),
+            context.get("identifier"),
+        ):
+            if (
+                isinstance(iss_cand, str)
+                and iss_cand.strip()
+                and (reg_iss := self.registry.resolve_project_by_issue(iss_cand))
+            ):
+                return reg_iss
+
+        if (
+            isinstance(context.get("domain"), str)
+            and context["domain"].strip()
+            and (reg_dom := self.registry.resolve_project_by_domain(context["domain"]))
+        ):
+            return reg_dom
+
+        # 4. Anchors (`repo:` / `pr:` -> `issue:` / `work_item:` -> `domain:` -> `project:` -> `path:`)
+        anchor_list = anchors or []
+        for anchor in anchor_list:
             if anchor.startswith("repo:"):
+                if reg_repo := self.registry.resolve_project_by_repo(anchor):
+                    return reg_repo
                 slug = normalize_project_slug(anchor)
                 if slug:
                     return self._apply_alias(slug)
-        for anchor in anchors or []:
+            elif anchor.startswith("pr:"):
+                repo_part = anchor[len("pr:") :].split("#", 1)[0]
+                if reg_repo := self.registry.resolve_project_by_repo(repo_part):
+                    return reg_repo
+                slug = normalize_project_slug(f"repo:{repo_part}")
+                if slug:
+                    return self._apply_alias(slug)
+        for anchor in anchor_list:
+            if anchor.startswith(("issue:", "work_item:")) and (
+                reg_iss := self.registry.resolve_project_by_issue(anchor)
+            ):
+                return reg_iss
+        for anchor in anchor_list:
+            if anchor.startswith("domain:") and (
+                reg_dom := self.registry.resolve_project_by_domain(anchor)
+            ):
+                return reg_dom
+        for anchor in anchor_list:
             if anchor.startswith("project:"):
+                raw_p = anchor[len("project:") :]
+                if reg_hit := self.registry.resolve_project_alias(raw_p):
+                    return reg_hit
                 slug = normalize_project_slug(anchor)
                 if slug:
                     return self._apply_alias(slug)
             elif anchor.startswith("path:"):
-                from_p = resolve_path(anchor[len("path:") :])
+                raw_path = anchor[len("path:") :]
+                if reg_path := self.registry.resolve_project_by_path(raw_path):
+                    return reg_path
+                from_p = resolve_path(raw_path)
                 if from_p:
                     return self._apply_alias(from_p)
 

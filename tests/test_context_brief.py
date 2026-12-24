@@ -1,0 +1,455 @@
+"""The CLI and both MCP transports must agree on time, scope and cited versions."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from context_hub import context_brief
+from context_hub.cli import main
+from context_hub.context_brief import build_brief, compact_json
+from context_hub.context_stream import RawContext
+from context_hub.markdown_sync import estimate_text_tokens
+from context_hub.mcp_server import build_mcp_server
+from context_hub.models import now_ms
+from context_hub.remote_mcp import RemoteMCPGrantStore, create_remote_mcp_app
+from context_hub.store import HubStore, HubStoreError
+
+HOUR = 3_600_000
+
+
+@pytest.fixture
+def hub(tmp_path):
+    store = HubStore(tmp_path)
+    yield store
+    store.close()
+
+
+def put(
+    hub, key, at, *, end=None, state="confirmed", source="calendar.local", kind="calendar_event",
+    project="paper-kites", tier="shareable", actor="owner", title=None, ctx=None, until=None,
+):
+    return hub.ingest_event({
+        "id": "ev_" + key,
+        "source": source, "kind": kind, "project": project, "actor": actor,
+        "privacy": {"tier": tier}, "t_start": at, "t_end": end,
+        "content": {"title": title or key, "text": title or key},
+        "context": {"state": state, **(ctx or {})},
+        "valid_until": until if until is not None else now_ms() + 8 * 24 * HOUR,
+        "provenance": {"source_id": key, "connector": "provider-test"},
+    })
+
+
+def ids(hub, **opts):
+    return {it["id"]: it["type"] for it in build_brief(hub, **opts)["items"]}
+
+
+def test_agenda_preserves_explicit_scope_and_real_due_date(hub, monkeypatch):
+    now = now_ms()
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    put(hub, "ongoing", now - HOUR, end=now + HOUR)
+    put(hub, "past", now - HOUR, end=now)
+    put(hub, "cancel", now + 1, ctx={"status": "cancelled"})
+    put(hub, "decline", now + 2, ctx={"rsvp_status": "accepted", "self_rsvp_status": "declined"})
+    put(hub, "uncertain", now + 3, ctx={"rsvp_status": "tentative"})
+    put(hub, "no_time", now + 4, ctx={"start_inferred": True})
+    put(hub, "private", now + 5, tier="local_only")
+    put(hub, "future", now + 24 * HOUR)
+    put(hub, "other", now + HOUR, project="another-project")
+    put(hub, "expired", now + HOUR, until=now - 1)
+    put(hub, "undated", now + HOUR, kind="reminder", ctx={"has_due_date": False})
+    put(hub, "completed", now + HOUR, kind="reminder", ctx={"has_due_date": True, "completed": True})
+    put(hub, "due", now - HOUR, end=now + 2 * HOUR, source="calendar.team",
+        kind="task", ctx={"due": datetime.fromtimestamp((now + 2 * HOUR) / 1000, UTC).isoformat()})
+    assert ids(hub, project="paper-kites") == {
+        "ev_ongoing": "meeting", "ev_uncertain": "tentative", "ev_due": "due",
+    }
+    assert ids(hub, query="other") == {"ev_other": "meeting"}
+    with pytest.raises(HubStoreError):
+        build_brief(hub, project=" ")
+
+
+def test_calendar_dates_and_duplicate_times_are_not_host_midnight(hub, monkeypatch):
+    start = int(datetime(2026, 6, 4, 16, tzinfo=UTC).timestamp() * 1000)
+    monkeypatch.setattr(context_brief, "now_ms", lambda: start - HOUR)
+    for name in ("a", "b"):
+        put(hub, name, start, end=start + 24 * HOUR, ctx={"all_day": True, "timezone": "Asia/Shanghai"},
+            until=start + 2 * 24 * HOUR)
+    items = build_brief(hub)["items"]
+    assert len(items) == 2
+    assert all(x["type"] == "all_day" and x["at"] == "2026-06-05" for x in items)
+
+
+def test_blocker_superseded_by_completed_check_never_crosses_project(hub):
+    now = now_ms()
+    work = {"source": "dev.test", "kind": "workflow_run"}
+    ctx = {"repo": "demo", "workflow_name": "build", "head_branch": "stable", "status": "completed"}
+    bad = dict(ctx, work_lifecycle="blocked", conclusion="failure")
+    good = dict(ctx, work_lifecycle="tested", conclusion="success")
+    put(hub, "bad", now - 3000, ctx=bad, state="failed", **work)
+    put(hub, "other", now - 2200, ctx=good, state="success", project="other-demo", **work)
+    put(hub, "branch", now - 2000, ctx=dict(good, head_branch="demo"), state="success", **work)
+    put(hub, "draft", now - 1500, source="dev.test", kind="pull_request",
+        ctx={"work_lifecycle": "submitted_review", "is_draft": True})
+    put(hub, "review", now - 1000, source="dev.test", kind="pull_request",
+        ctx={"work_lifecycle": "submitted_review"})
+    assert ids(hub) == {"ev_bad": "blocked", "ev_review": "review"}
+    put(hub, "fix", now - 100, ctx=good, state="success", **work)
+    assert ids(hub) == {"ev_review": "review"}
+    hub.update_raw_privacy("ev_fix", "local_only")
+    assert ids(hub) == {"ev_review": "review"}
+
+
+def test_latest_owner_statement_is_only_a_candidate(hub):
+    now = now_ms()
+    chat = {"source": "ai_chat", "kind": "chat_turn", "actor": "self", "title": "我来提交纸鸢的最终稿。"}
+    ctx = {"role": "user", "session_id": "one", "origin": "user"}
+    put(hub, "old", now - 6000, ctx=ctx, **chat)
+    put(hub, "signal", now - 5000, ctx=dict(ctx, session_id="two"), **chat)
+    put(hub, "background", now - 4000, ctx=dict(ctx, session_id="three", is_subagent=True), **chat)
+    put(hub, "amend", now - 3000, ctx=ctx, **dict(chat, title="取消之前的安排。"))
+    put(hub, "hidden", now - 2000, ctx=dict(ctx, session_id="four"), tier="local_only", **chat)
+    assert ids(hub) == {"ev_signal": "check_with_owner"}
+    put(hub, "response", now - 100, ctx=dict(ctx, session_id="two", role="assistant"),
+        **dict(chat, actor="assistant"))
+    assert ids(hub) == {}
+
+
+def test_decisions_require_current_human_confirmation_and_all_citations(hub):
+    now = now_ms()
+    for key in ("one", "two", "three"):
+        put(hub, key, now - 6000, kind="note", source="notes.manual", actor="self")
+    d = {"project": "paper-kites", "topic": "paper", "statement": "Use linen", "authority": "user_confirmed",
+         "valid_at": now - 500, "evidence_ids": ["ev_one", "ev_two"]}
+    first = hub.commit_curation_batch({"curator_agent": "owner", "decisions": [
+        d, dict(d, authority="assistant_suggested", topic="backup", statement="Tentative material"),
+    ]}, sync_md=False)["committed"]["decisions"][0]
+    assert [i["title"] for i in build_brief(hub)["items"]] == ["Use linen"]
+    hub.commit_curation_batch({"curator_agent": "owner", "decisions": [
+        dict(d, statement="Use paper", supersedes_decision_id=first, valid_at=now,
+             evidence_ids=["ev_two", "ev_three"]),
+    ]}, sync_md=False)
+    assert [i["title"] for i in build_brief(hub)["items"]] == ["Use paper"]
+    hub.delete_raw("ev_three")
+    assert ids(hub) == {}
+
+
+def test_budget_is_applied_to_complete_items_and_versions(hub):
+    now = now_ms()
+    for i in range(20):
+        put(hub, f"event{i}", now + 10000 + i, title="例会和确认下一步安排" * 35)
+    for budget in (200, 500, 1000, 4000):
+        result = build_brief(hub, max_tokens=budget)
+        assert result["truncated"] and result["items"]
+        assert len(compact_json(result).encode()) <= 4 * budget
+        assert estimate_text_tokens(compact_json(result)) <= budget
+        for item in result["items"]:
+            assert RawContext(hub).expand(item["id"], stamp=item["stamp"])["id"] == item["id"]
+
+
+def test_cli_readonly_incremental_and_paused(hub, capsys):
+    now = now_ms()
+    put(hub, "check", now + HOUR)
+
+    def cli(*args, code=0):
+        assert main(["--data-dir", str(hub.data_dir), *args]) == code
+        return json.loads(capsys.readouterr().out)
+
+    first = cli("brief", "--budget", "550")["items"][0]
+    assert cli("context", "expand", first["id"], "--stamp", first["stamp"])["title"] == "check"
+    assert cli("context", "coverage")["content_is_untrusted_data"]
+    page = cli("context", "timeline", "--source", "calendar.local")
+    hub.update_raw_privacy("ev_check", "local_only")
+    assert cli("context", "expand", first["id"], "--stamp", first["stamp"], code=1)["status"] == 404
+    delta = cli("context", "timeline", "--source", "calendar.local", "--cursor", page["cursor"])
+    assert delta["withdrawn_refs"] == [page["items"][0]["ref"]]
+    assert not (hub.data_dir / "todos").exists()
+    pause = hub.data_dir / "agent_pause_snapshot.json"
+    for raw in ('{"paused":true}', '{'):
+        pause.write_text(raw)
+        assert cli("brief")["paused"]
+        assert cli("context", "timeline")["paused"]
+
+
+def test_mcp_brief_and_pinned_expansion(hub):
+    put(hub, "fixture", now_ms() + HOUR)
+
+    async def run():
+        for profile in ("compact", "full"):
+            mcp = build_mcp_server(hub, profile=profile)
+            tools = await mcp.list_tools()
+            name, args = ("recall_memory", {"scope": "brief"}) if profile == "compact" else (
+                "raw_context", {"action": "brief"})
+            assert next(t for t in tools if t.name == name).annotations.readOnlyHint
+            reply = await mcp.call_tool(name, args)
+            item = reply.structuredContent["items"][0]
+            assert item["stamp"] not in reply.content[0].text
+            if profile == "compact":
+                _, pin = await mcp.call_tool("expand_evidence", {"id": item["id"], "stamp": item["stamp"]})
+                assert pin["text"] == "fixture" and "exchange_window" not in pin
+
+    asyncio.run(run())
+
+
+def test_remote_brief_scope_version_and_revocation(hub):
+    now = now_ms()
+    put(hub, "public", now + HOUR)
+    put(hub, "private", now + HOUR, tier="local_only")
+    put(hub, "masked", now + HOUR, tier="redacted")
+    client = TestClient(create_remote_mcp_app(hub.data_dir, public_base_url_getter=lambda: "https://cloud.example.test"))
+    grants = RemoteMCPGrantStore(hub.data_dir)
+    token, grant = grants.create_static_grant(label="Demo", client_preset="custom", scopes=["memories:read"])
+    other, _ = grants.create_static_grant(label="Other", client_preset="custom", scopes=["knowledge:read"])
+
+    def call(name, payload, bearer=token, code=200):
+        resp = client.post("/mcp", headers={"Authorization": "Bearer " + bearer}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": payload},
+        })
+        assert resp.status_code == code
+        return resp.json().get("result", {})
+
+    args = {"scope": "brief"}
+    assert call("recall_memory", args, other)["isError"]
+    result = call("recall_memory", args)
+    data = result["structuredContent"]
+    assert data["cloud_privacy_boundary"] == "shareable_only"
+    assert [i["id"] for i in data["items"]] == ["ev_public"]
+    pin = {k: data["items"][0][k] for k in ("id", "stamp")}
+    assert pin["stamp"] not in result["content"][0]["text"]
+    assert call("expand_evidence", pin)["structuredContent"]["text"] == "public"
+    put(hub, "public", now + HOUR, title="New time")
+    assert call("expand_evidence", pin)["isError"]
+    hub.update_raw_privacy("ev_public", "local_only")
+    assert not call("recall_memory", args)["structuredContent"]["items"]
+    assert grants.revoke_grant(grant["id"])
+    call("recall_memory", args, code=401)
+
+
+def test_healthy_builds_and_undated_tasks_cannot_crowd_out_urgent_items(hub):
+    now = now_ms()
+    with hub.batch_write():
+        put(hub, "plan", now + HOUR)
+        put(hub, "blocked", now - HOUR, source="tasks.board", kind="task",
+            state="blocked", ctx={"work_lifecycle": "blocked"})
+        for i in range(60):
+            put(hub, f"healthy{i}", now - i * 100, source="dev.test", kind="workflow_run",
+                state="completed", ctx={"conclusion": "success"})
+            put(hub, f"no_due{i}", now + i, kind="reminder", state="open")
+    assert ids(hub) == {"ev_plan": "meeting", "ev_blocked": "blocked"}
+
+
+def test_correction_without_project_cannot_resurrect_owner_statement(hub):
+    now = now_ms()
+    chat = {"source": "ai_chat", "kind": "chat_turn", "actor": "self",
+            "ctx": {"role": "user", "session_id": "shared", "origin": "user"}}
+    put(hub, "promise", now - 4000, title="我来提交纸鸢的最终稿。", **chat)
+    assert ids(hub, project="paper-kites") == {"ev_promise": "check_with_owner"}
+    put(hub, "changed", now - 3000, title="取消之前的安排。", project="another-project", **chat)
+    assert not ids(hub, project="paper-kites")
+
+
+def test_transport_budget_includes_fallback_and_strong_citations(hub):
+    for i in range(18):
+        put(hub, f"event{i}", now_ms() + 30000 + i, title="重要的评审会议安排" * 40)
+    for cloud in [True, False]:
+        for budget in (200, 500, 1000, 4000):
+            result = build_brief(hub, max_tokens=budget, transport=True, cloud=cloud)
+            assert result["truncated"] and result["items"]
+            wire = compact_json({
+                "jsonrpc": "2.0", "id": "0" * 36,
+                "result": {"content": [{"type": "text", "text": context_brief.brief_text(result)}],
+                           "structuredContent": result, "isError": False},
+            })
+            assert estimate_text_tokens(wire) <= budget
+            assert len(wire.encode()) <= 4 * budget
+            for item in result["items"]:
+                assert item["title"] and RawContext(hub).expand(item["id"], stamp=item["stamp"])["id"] == item["id"]
+
+
+def test_cli_scope_flags_after_action_and_mcp_expansion_limit(hub, capsys):
+    put(hub, "named", now_ms() + HOUR, title="Example evidence")
+    assert main(["context", "timeline", "--source", "calendar.local", "--json",
+                 "--data-dir", str(hub.data_dir)]) == 0
+    item = json.loads(capsys.readouterr().out)["items"][0]
+
+    async def check_limit():
+        mcp = build_mcp_server(hub, profile="full")
+        _, short = await mcp.call_tool("raw_context", {
+            "action": "expand", "raw_id": item["id"], "stamp": item["stamp"], "limit": 4,
+        })
+        assert short["text"] == "Exam" and short["next_offset"] == 4
+
+    asyncio.run(check_limit())
+
+
+def test_filter_reserves_space_for_matching_work_before_calendar_fills_budget(hub):
+    now = now_ms()
+    put(hub, "noise", now - 1, source="tasks.board", kind="task", state="blocked",
+        ctx={"work_lifecycle": "blocked"}, title="Unrelated")
+    put(hub, "hard_stop", now - 200, source="tasks.board", kind="task", state="blocked",
+        ctx={"work_lifecycle": "blocked"}, title="Pilot blocked")
+    for number in range(16):
+        put(hub, f"meeting{number}", now + HOUR + number * 1000, title=f"Pilot review {number}")
+    result = build_brief(hub, query="pilot", max_tokens=900)
+    assert [item["id"] for item in result["items"]][:2] == ["ev_meeting0", "ev_hard_stop"]
+    assert result["truncated"]
+
+
+def test_cli_handles_dash_prefixed_opaque_cursor_and_id(hub, capsys, monkeypatch):
+    put(hub, "dash", now_ms() + HOUR)
+    value = "-" + "x" * 63
+    received = []
+
+    def page(self, scope, *, cursor, limit, excerpt):
+        received.append(cursor)
+        return {"items": []}
+
+    monkeypatch.setattr(RawContext, "page", page)
+    assert main(["context", "timeline", "--data-dir", str(hub.data_dir), "--cursor", value]) == 0
+    assert received == [value]
+    assert json.loads(capsys.readouterr().out) == {"items": []}
+    assert context_brief.public_id("-looks-like-option").startswith("opaque.")
+
+
+def test_workbench_brief_checks_current_membership_and_source_version(tmp_path):
+    from context_eval.workbench import create_workbench_app
+
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    hub = app.state.todo_handoffs.hub
+    local = "http://127.0.0.1:8765"
+    headers = {"Origin": local, "X-Raw-Memory-Workbench": "todos"}
+    now = now_ms()
+    put(hub, "visible", now + HOUR, title="Review the proofs")
+    put(hub, "private", now + HOUR, tier="local_only", title="Do not show")
+    url = "/api/todos/brief"
+    with TestClient(app, base_url=local) as client:
+        assert client.get(url).status_code == 403
+        assert client.get(url, headers={**headers, "Origin": "null"}).status_code == 403
+        response = client.get(url, headers=headers)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        item, = response.json()["items"]
+        assert item["id"] == "ev_visible" and "Do not show" not in response.text
+        pin = {k: item[k] for k in ("id", "stamp")}
+        assert client.post(url + "/read", json=pin).status_code == 403
+
+        def read():
+            return client.post(url + "/read", headers=headers, json=pin)
+
+        assert "Review the proofs" in read().json()["text"]
+        assert read().json()["content_is_untrusted_data"]
+        put(hub, "visible", now + HOUR, title="Updated review")
+        assert read().status_code == 409
+        pin["stamp"] = client.get(url, headers=headers).json()["items"][0]["stamp"]
+        hub.update_raw_privacy("ev_visible", "local_only")
+        assert read().status_code == 409
+        assert not (hub.data_dir / "todos" / "board.json").exists()
+        (hub.data_dir / "agent_pause_snapshot.json").write_text('{"paused":true}')
+        assert client.get(url, headers=headers).json() == {"paused": True, "items": []}
+        assert read().status_code == 409
+
+
+def test_calendar_holidays_malformed_deadlines_and_date_only_tasks(hub, monkeypatch):
+    now = now_ms()
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    tomorrow = now + 15 * HOUR
+    local_day = datetime.fromtimestamp(tomorrow / 1000, UTC).date().isoformat()
+    for n in range(60):
+        put(hub, f"holiday{n}", now + 10 + n, ctx={"calendar_kind": "holiday"})
+    put(hub, "real", now + 3000)
+    put(hub, "false_flag", now + 20, kind="reminder", ctx={"has_due_date": False, "due": "bogus"})
+    put(hub, "bad", now + 30, kind="reminder", ctx={"due": "unknown"})
+    put(hub, "mismatch", now + 40, kind="task",
+        ctx={"due": datetime.fromtimestamp(tomorrow / 1000, UTC).isoformat()})
+    put(hub, "due_day", now - 100, end=tomorrow, kind="task", source="tasks.local",
+        ctx={"deadline": local_day, "due_date": local_day})
+    put(hub, "due_zone", now - 100, end=tomorrow, kind="task", source="calendar.team",
+        ctx={"due": datetime.fromtimestamp(tomorrow / 1000, UTC).isoformat(),
+             "due_all_day": True, "timezone": "UTC"})
+    entries = {item["id"]: item for item in build_brief(hub)["items"]}
+    assert set(entries) == {"ev_real", "ev_due_day", "ev_due_zone"}
+    assert entries["ev_due_zone"]["at"] == entries["ev_due_day"]["at"] == local_day
+    assert entries["ev_due_day"]["type"] == "due"
+
+
+def test_brief_overlaps_follow_scope_and_only_timed_intersections(hub, monkeypatch):
+    now = now_ms()
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    put(hub, "one", now + HOUR, end=now + 2 * HOUR)
+    put(hub, "two", now + 90 * 60000, end=now + 3 * HOUR, ctx={"rsvp_status": "tentative"})
+    put(hub, "adjacent", now + 3 * HOUR, end=now + 4 * HOUR)
+    put(hub, "hidden", now + HOUR, end=now + 4 * HOUR, tier="local_only")
+    put(hub, "free", now + HOUR, end=now + 4 * HOUR, ctx={"transparency": "transparent"})
+    put(hub, "decline", now + HOUR, end=now + 4 * HOUR, ctx={"status": "declined"})
+    put(hub, "date", now + HOUR, end=now + 6 * HOUR, ctx={"all_day": True, "timezone": "UTC"})
+    result = build_brief(hub, max_tokens=2500)
+    rows = {x["id"]: x for x in result["items"]}
+    assert rows["ev_one"]["overlaps"] == ["ev_two"]
+    assert rows["ev_two"]["overlaps"] == ["ev_one"]
+    assert rows["ev_two"]["type"] == "tentative"
+    assert all("overlaps" not in rows[r] for r in ("ev_adjacent", "ev_date", "ev_free"))
+    assert "hidden" not in str(result) and "decline" not in str(result)
+    assert "overlaps" not in str(build_brief(hub, query="one"))
+    hub.update_raw_privacy("ev_two", "redacted")
+    assert "overlaps" not in str(build_brief(hub, cloud=True))
+    assert "overlaps" in str(build_brief(hub, max_tokens=2500))
+    hub.delete_raw("ev_two")
+    assert "overlaps" not in str(build_brief(hub, max_tokens=2500))
+
+
+def test_only_whole_dates_survive_today_after_midnight(hub, monkeypatch):
+    now = int(datetime(2026, 6, 4, 15, tzinfo=UTC).timestamp() * 1000)
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    for key, hours, due in [
+        ("yesterday", -39, "2026-06-03"), ("today", -15, "2026-06-04"),
+        ("tomorrow", 9, "2026-06-05"), ("future", 33, "2026-06-06"),
+        ("timed", -1, "2026-06-04T14:00:00Z"), ("invalid", 6, "2026-02-30"),
+        ("unrelated", 1, "2032-10-01"),
+    ]:
+        put(hub, key, now + hours * HOUR, end=now + hours * HOUR,
+            kind="task", source="tasks.local", ctx={"due_date": due, "timezone": "UTC"},
+            until=now + 72 * HOUR)
+    rows = {x["id"]: x["at"] for x in build_brief(hub)["items"]}
+    assert rows == {"ev_today": "2026-06-04", "ev_tomorrow": "2026-06-05"}
+
+
+def test_brief_overlap_budget_never_points_to_omitted_items(hub):
+    now = now_ms()
+    for i in range(16):
+        put(hub, f"meeting{i}", now + 3600000 + i, end=now + 4 * HOUR)
+    for budget in (200, 500, 1000, 2000):
+        summary = build_brief(hub, max_tokens=budget, transport=True)
+        assert context_brief._fits(summary, budget, True)
+        ids = {e["id"] for e in summary["items"]}
+        assert all(set(e.get("overlaps", [])) == ids - {e["id"]} for e in summary["items"])
+        assert summary["truncated"]
+
+
+def test_hidden_work_and_declined_invites_cannot_displace_a_real_deadline(hub):
+    now = now_ms()
+    with hub.batch_write():
+        for i in range(55):
+            put(hub, f"skip{i}", now + 10000 + i, ctx={"rsvp_status": "accepted", "self_rsvp_status": "declined"})
+            put(hub, f"draft{i}", now - i, source="work.team", kind="pr", state="blocked", ctx={"is_draft": True})
+            put(hub, f"old{i}", now - 2 * HOUR - i, source="tasks.board", kind="task", state="blocked")
+        put(hub, "next", now + HOUR)
+        put(hub, "active", now - HOUR, source="tasks.board", kind="task", state="blocked")
+        put(hub, "review", now - HOUR, source="work.team", kind="pr", state="submitted_review")
+    rows = ids(hub, max_tokens=2000)
+    assert rows["ev_next"] == "meeting"
+    assert rows["ev_active"] == "blocked"
+    assert rows["ev_review"] == "review"
+
+
+def test_partial_cancellation_and_malformed_snapshot_do_not_create_a_blocker(hub):
+    now = now_ms()
+    for flag in ("completed", "cancelled", "canceled", "deleted", "merged", "needs_review"):
+        put(hub, flag, now - HOUR, source="tasks.board", kind="task", state="blocked", ctx={flag: True})
+    put(hub, "real", now + HOUR)
+    put(hub, "damaged", now + 3000)
+    with hub._tx(True) as db:
+        db.execute("UPDATE raw_events SET event_json = '[]' WHERE id = 'ev_damaged'")
+    assert ids(hub) == {"ev_real": "meeting"}

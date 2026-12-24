@@ -1,0 +1,320 @@
+"""Local experience harness shares the real Workbench UI and API, never a live host."""
+
+import json
+import runpy
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from context_hub import replay_guards
+
+TOOLS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/try_work_inventory.py"))
+BASE = "http://127.0.0.1:19872"
+ACCESS = {"Origin": BASE, "X-Raw-Memory-Workbench": "todos", "X-Local-Trial": "fixture"}
+
+
+def test_demo_is_scoped_to_loopback_and_one_local_trial(tmp_path):
+    app = TOOLS["create_trial"](tmp_path, "fixture")
+    with TestClient(app, base_url=BASE) as client:
+        shell = client.get("/")
+        assert 'data-trial="demo"' in shell.text
+        assert "frame-ancestors 'none'" in shell.headers["Content-Security-Policy"]
+        assert "window.openWorkInventory" in client.get("/trial.js").text
+        assert ".td-rail" in client.get("/style.css").text
+        for headers in ({}, {"X-Local-Trial": "other"}, {"Origin": "null"}, {"Host": "bad"}):
+            request = dict(ACCESS, **headers) if headers else {}
+            assert client.get("/api/todos", headers=request).status_code == 403
+        client.headers.update(ACCESS)
+        assert client.get("/api/vault/status").status_code == 404
+        assert client.get("/api/todos").headers["Cache-Control"] == "no-store"
+        result = client.post("/api/todos/leads/search", json={"query": "打样"})
+        assert result.headers["Cache-Control"] == "no-store"
+        assert result.json()["total"] == 1 and "偏暗" in result.json()["items"][0]["text"]
+        assert client.post("/api/todos/leads/search", json={"query": "x" * 121}).status_code == 422
+        items = client.get("/api/todos?history=true").json()["items"]
+        assert {c["status"] for c in items} == {"agent", "cancelled", "waiting", "verify"}
+        task = next(c for c in items if c["status"] == "agent")
+        path = "/api/todos/" + task["id"]
+        target = client.get(path).json()["targets"]["items"][0]
+        preview = client.post(
+            path + "/preview", json={"handle": target["handle"], "version": task["version"]}
+        ).json()
+        assert preview["target"]["session_id"] == "paper-A"
+        assert "只保留第二条" in preview["material"]
+        assert client.post(path + "/discard", json={"token": preview["token"]}).is_success
+        assert client.get(path).json()["attempts"] == []
+
+
+def test_poster_fixture_cannot_target_a_personal_hub_or_arbitrary_thread(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "host"))
+    sandbox = tmp_path / "poster"
+    (sandbox / "workspace").mkdir(parents=True)
+    manifest = sandbox / "sample.txt"
+    manifest.write_text("../elsewhere.jsonl\nsecond.jsonl\n")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        TOOLS["create_trial"](tmp_path, "ticket", source=tmp_path, poster=sandbox)
+    with pytest.raises(ValueError, match="Invalid poster thread path"):
+        TOOLS["poster_example"](sandbox)
+    session = tmp_path / "host" / "sessions"
+    session.mkdir(parents=True)
+    (session / "first.jsonl").write_text("{}\n")
+    (session / "second.jsonl").write_text("{}\n")
+    manifest.write_text("first.jsonl\nsecond.jsonl\n")
+    with pytest.raises(ValueError, match="example has changed"):
+        TOOLS["poster_example"](sandbox)
+    (sandbox / "workspace" / "unexpected").write_text("")
+    with pytest.raises(ValueError, match="isolated"):
+        TOOLS["poster_example"](sandbox)
+    assert not (sandbox / "local-board").exists()
+
+
+def test_filtered_handoff_keeps_the_result_on_the_selected_card(tmp_path):
+    """An Agent-filtered card gets a receipt from another window. No synthetic send."""
+    app = TOOLS["create_trial"](tmp_path, "fixture")
+    with TestClient(app, base_url=BASE, headers=ACCESS) as client:
+        listing = client.get("/api/todos?history=true").json()
+        task = next(c for c in listing["items"] if c["status"] == "agent")
+        path = "/api/todos/" + task["id"]
+        detail = client.get(path).json()
+        original = next(t for t in detail["targets"]["items"] if t["mode"] == "original")
+        preview = client.post(path + "/preview", json={
+            "handle": original["handle"], "version": task["version"],
+        }).json()
+        data = {
+            "html": client.get("/").text, "script": client.get("/trial.js").text,
+            "listing": listing, "detail": detail, "preview": preview,
+        }
+    app.state.board.hub.close()
+    root = Path(__file__).resolve().parents[1]
+    common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=root, text=True)
+    modules = [str(p / "extensions/browser") for p in (root, (root / common.strip()).resolve().parent)]
+    script = r"""
+const assert = require("node:assert/strict");
+const f = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const { JSDOM } = require(require.resolve("jsdom", {paths:f.paths}));
+const w = new JSDOM(f.html, { runScripts:"outside-only" }).window;
+const find = sel => w.document.querySelector(sel);
+let sends = 0, received = false;
+w.fetch = async path => {
+  if (path.endsWith("/confirm")) sends++;
+  const change = received ? {version:f.detail.version + 1, status:"review", can_dispatch:false} : {};
+  const card = {...f.detail, ...change};
+  if (received) card.attempts = [{status:"review", artifact:"approved sample?", accepted:true}];
+  let value;
+  if (path.endsWith("?history=true")) value = {...f.listing, items:[card]};
+  else if (path.endsWith("/preview")) value = f.preview;
+  else if (path.endsWith("/discard")) value = {discarded:true};
+  else if (path.endsWith("/"+card.id)) value = card;
+  else throw Error("Unexpected request");
+  return {ok:true, json:async()=>structuredClone(value)};
+};
+const flush = () => new Promise(r=>setImmediate(r));
+(async () => {
+  w.eval(f.script);
+  await flush();
+  for (const [key,value] of [["project",f.detail.project],["status","agent"]]) {
+    const input = find("[data-filter="+key+"]");
+    input.value=value;
+    input.dispatchEvent(new w.Event("change",{bubbles:true}));
+    await flush();
+  }
+  assert.match(find("#td-work").textContent,/Agent 候选/);
+  for (const action of ["resume","send"]) {
+    find("[data-td="+action+"]").click();
+    await flush();
+  }
+  assert.equal(sends,0);
+  assert.match(find("dialog").textContent,/亲自确认/);
+  find("dialog [data-td=close]").click();
+  await flush();
+  received=true;
+  w.openWorkInventory();
+  await flush();
+  assert.equal(find("[data-filter=status]").value,"");
+  assert.equal(find("[data-filter=project]").value,f.detail.project);
+  assert.equal(find('.td-row[aria-current="true"]').dataset.id,f.detail.id);
+  assert.equal(find(".td-result").textContent,"approved sample?");
+})().catch(err=>{ console.error(err); process.exitCode=1; }).finally(()=>w.close());
+"""
+    subprocess.run(
+        ["node", "-e", script], input=json.dumps(dict(data, paths=modules)),
+        text=True, check=True, timeout=20, cwd=root,
+    )
+
+
+def test_legacy_replay_cannot_write_to_source_or_call_any_host(tmp_path):
+    source, scratch = tmp_path / "existing", tmp_path / "trial"
+    hub = TOOLS["demonstration"](source).hub
+    hub.delete_raw("ev_sample_0")
+    hub.close()
+    with sqlite3.connect(source / "hub.sqlite3") as conn:
+        for name in ("conversation_boundaries", "context_changes", "context_cursor_key"):
+            conn.execute("DROP TABLE " + name)
+    conn.close()
+    before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    app = TOOLS["create_trial"](scratch, "fixture", source)
+    store = app.state.board.hub
+    assert store.read_only
+    with store.read_snapshot() as conn:
+        assert replay_guards.gaps(conn, "proof-A")
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM raw_events")
+    with TestClient(app, base_url=BASE, headers=ACCESS) as client:
+        assert 'data-trial="local"' in client.get("/").text
+        assert client.get("/api/todos").json()["items"] == []
+        assert client.get("/api/todos/coverage").status_code == 200
+        while client.post("/api/todos/scan", json={}).json()["more"]:
+            pass
+        tasks = client.get("/api/todos").json()["items"]
+        assert tasks and not any(t["can_dispatch"] for t in tasks)
+        task = next(t for t in tasks if "POND-87" in t["title"])
+        path = "/api/todos/" + task["id"]
+        detail = client.get(path).json()
+        assert detail["targets"]["items"] == [] and detail["original_check"] == "wrong_host"
+        for action in ("preview", "confirm", "discard", "reconcile"):
+            assert client.post(path + "/" + action, json={}).status_code == 403
+        assert client.get(path + "/targets").status_code == 403
+        assert client.post(
+            path + "/action", json={"op": "take", "version": task["version"]}
+        ).is_success
+        assert not client.post("/api/todos/scan", json={}).json()["more"]
+        assert client.get(path).json()["status"] == "self"
+    assert (scratch / "todos/board.json").exists()
+    assert all(p.read_bytes() == content for p, content in before.items())
+    assert not (source / "hub.sqlite3-journal").exists()
+    store.close()
+
+
+def test_personal_candidate_rechecks_original_without_opening_a_host(tmp_path, monkeypatch):
+    source = tmp_path / "original"
+    hub = TOOLS["demonstration"](source).hub
+    host = TOOLS["CodexResume"]
+    monkeypatch.setattr(host, "provider", TOOLS["Example"].provider)
+    monkeypatch.setattr(host, "connector", TOOLS["Example"].connector)
+    monkeypatch.setattr(host, "__init__", lambda *_a, **_k: pytest.fail("No host access"))
+    app = TOOLS["create_trial"](tmp_path / "scratch", "fixture", source)
+    with TestClient(app, base_url=BASE, headers=ACCESS) as client:
+        while client.post("/api/todos/scan", json={}).json()["more"]:
+            pass
+        task = next(t for t in client.get("/api/todos").json()["items"] if t["status"] == "agent")
+        path = "/api/todos/" + task["id"]
+        before = client.get(path).json()
+        assert before["original_check"] == "indexed" and not before["can_dispatch"]
+        assert before["targets"]["items"] == []
+        # An unrelated turn in the original host thread becomes private.
+        # A successful check must not be cached or applied to the linked thread.
+        hub.ingest_event({
+            "id": "ev_other_turn", "source": "ai_chat", "kind": "chat_turn",
+            "actor": "self", "device_id": "local", "project": before["project"],
+            "t_start": TOOLS["now_ms"](),
+            "context": {
+                "session_id": "paper-A", "provider": host.provider, "role": "user",
+                "cwd": "/sample/poster", "origin": "user", "turn_index": 15,
+            },
+            "content": {"text": "unrelated private sample"},
+            "privacy": {"tier": "local_only"},
+            "provenance": {"connector": host.connector, "source_id": "paper-A:15"},
+        })
+        after = client.get(path).json()
+        assert after["original_check"] == "thread_restricted"
+        assert "unrelated private sample" not in str(after)
+        assert not after["can_dispatch"] and after["targets"]["items"] == []
+        hub.update_raw_privacy(before["anchor_id"], "local_only")
+        withdrawn = client.get(path).json()
+        assert withdrawn["unavailable"] and "original_check" not in withdrawn
+        assert client.post(path + "/preview", json={}).status_code == 403
+    app.state.board.hub.close()
+    hub.close()
+
+
+def test_raw_search_is_owner_scoped_and_rereads_current_pins(tmp_path):
+    app = TOOLS["create_trial"](tmp_path, "fixture")
+    base = "/api/todos/sources/"
+    query = {"query": "另一套海报"}
+    with TestClient(app, base_url=BASE) as client:
+        assert client.post(base + "search", json=query).status_code == 403
+        client.headers.update(ACCESS)
+        assert client.get(base + "search").status_code == 405
+        assert client.post(base + "search", json={"query": " "}).status_code == 400
+        assert client.post(base + "search", json={"query": ".*", "limit": 26}).status_code == 422
+        result = client.post(base + "search", json=query)
+        assert result.headers["Cache-Control"] == "no-store"
+        [item] = result.json()["items"]
+        pin = item["pin"]
+        assert query["query"] in client.post(base + "read", json={"pin": pin}).json()["text"]
+        assert client.post(base + "read", json={"pin": pin, "nearby": True}).is_success
+        wrong = dict(pin, ref="0" * 64)
+        assert client.post(base + "read", json={"pin": wrong}).status_code == 409
+        body = {"pin": pin, "quote": item["quote"]}
+        assert client.post(base + "flag", json=dict(body, owner="agent")).status_code == 422
+        assert client.post(base + "flag", json=body).is_success
+        assert client.post(base + "flag", json=body).status_code == 409
+        app.state.board.hub.delete_raw(pin["id"])
+        assert client.post(base + "read", json={"pin": pin}).status_code == 409
+        assert client.post(base + "search", json=query).json()["items"] == []
+
+
+def test_owner_can_compare_archive_without_supplying_a_path_or_getting_content(
+    tmp_path, monkeypatch
+):
+    from context_eval import workbench_todos
+
+    app = TOOLS["create_trial"](tmp_path, "fixture")
+    path = "/api/todos/sources/audit"
+    with TestClient(app, base_url=BASE) as client:
+        assert client.post(path, json={}).status_code == 403
+        client.headers.update(ACCESS)
+        assert client.post(path, json={"source": "/unrelated"}).status_code == 422
+        assert client.get(path).status_code == 405
+        audit = client.post(path, json={})
+        assert audit.is_success and audit.headers["Cache-Control"] == "no-store"
+        assert audit.json()["status"] == "consistent"
+        assert audit.json()["stream_refs"] > 0
+        for term in ("POND-87", "ev_sample", "湿地展板", "workspace"):
+            assert term not in audit.text
+        original = workbench_todos.report
+
+        def concurrent(source, start, end):
+            assert source == tmp_path
+            assert end - start == 30 * 86400000
+            assert client.post(path, json={}).status_code == 409
+            return original(source, start, end)
+
+        with monkeypatch.context() as m:
+            m.setattr(workbench_todos, "report", concurrent)
+            assert client.post(path, json={}).is_success
+        assert client.post(path, json={}).is_success
+
+
+def test_cli_resolves_only_its_disposable_os_temp_root(tmp_path, monkeypatch):
+    import os
+    import sys
+    import tempfile
+
+    from context_hub.context_audit import audit
+    from context_hub.models import now_ms
+
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    checked = []
+
+    def run(server, *, sockets):
+        assert len(sockets) == 1
+        data = server.config.app.state.board.hub.data_dir
+        assert data.parent == real
+        checked.append(audit(data, 0, now_ms())["status"])
+
+    monkeypatch.setattr(tempfile, "tempdir", str(alias))
+    monkeypatch.setattr(sys, "argv", ["trial"])
+    monkeypatch.setattr(TOOLS["uvicorn"].Server, "run", run)
+    previous = os.umask(0o077)
+    try:
+        TOOLS["main"]()
+    finally:
+        os.umask(previous)
+    assert checked == ["consistent"] and not list(real.iterdir())

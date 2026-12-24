@@ -139,7 +139,7 @@ def clone_hub_for_shadow_dream(
                 fingerprint = _evidence_digest(copy, last_rowid)
             db.chmod(0o600)
             copied = []
-            names = ["project_aliases.json", "consolidation_state.json"]
+            names = ["project_aliases.json", "entity_registry.json", "consolidation_state.json"]
             if include_runner_config:
                 names.append("dream_config.json")
             for name in names:

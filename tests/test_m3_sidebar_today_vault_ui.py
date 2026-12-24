@@ -245,8 +245,8 @@ setTimeout(() => {
 """
     out = _run_jsdom_script(tmp_path, "sidebar", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["primaryTabs"] == ["today", "knowledge", "memory", "warehouse", "agents", "vault"]
-    assert out["primaryLabels"] == ["今天", "知识", "记忆全景", "数据源", "接入 Agent", "加密资料库"]
+    assert out["primaryTabs"] == ["today", "todos", "knowledge", "memory", "warehouse", "agents", "vault"]
+    assert out["primaryLabels"] == ["今天", "事项", "知识", "记忆全景", "数据源", "接入 Agent", "加密资料库"]
     assert out["cntBadges"] == 0, "Sidebar must not display noisy numeric counter badges"
     assert out["greenDots"] == 0, "Sidebar must not display noisy green indicator dots"
     assert out["cmdkBefore"] is True and out["cmdkAfter"] is False
@@ -2473,3 +2473,66 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["allRevoked"] is True
 
 
+
+
+
+def test_inventory_inert_evidence_discard_and_owner_take(tmp_path: Path) -> None:
+    script = r"""
+const {JSDOM} = require('jsdom');
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {html} = JSON.parse(fs.readFileSync(process.argv[1]));
+const bad='<img src=x onerror=fail()> & "text"';
+const task={id:'one', status:'agent',title:bad, next_step:'revise', version:1, owner:'agent', project:'exhibit',
+    kinds:['project'], can_dispatch:true, attempts:[],history:[],last_ms:1700000000000,
+    evidence:[{id:'ev_one',at:1700000000000,quote:bad,role:'self',event:'request',related:[],session_id:'s1'}],
+    targets:{items:[{mode:'original',handle:'ev_one'}]}};
+let offline=false, sent=0,discarded=0;
+const calls=[];
+const dom = new JSDOM(html,{url:'http://127.0.0.1:8765/#todos',runScripts:'dangerously',pretendToBeVisual:true,
+ beforeParse(win){
+    win.matchMedia=()=>({matches:false, addEventListener(){},removeEventListener(){}});
+    win.fetch=async (url,options={})=>{
+      const ok=value=>({ok:true,status:200,json:async()=>JSON.parse(JSON.stringify(value))});
+      if(!url.startsWith('/api/todos'))return ok({completed:true,items:[],channels:[],summary:{},agents:[]});
+      calls.push(url);
+      assert.equal(options.headers["X-Raw-Memory-Workbench"],"todos");
+      if(offline)throw Error('offline');
+      if(url.endsWith('history=true'))return ok({items:[task],more:false,processed:1,as_of_ms:1700000000000});
+      if(url.endsWith('/preview'))return ok({id:'one',version:1,target:{host:'demo',project:bad,session_id:'s1'},
+         token:'opaque',material:'instructions\n'+JSON.stringify({next_step:bad,evidence:[]})});
+      if(url.endsWith('/discard')) {discarded++;return ok({discarded:true});}
+      if(url.endsWith('/confirm')) {sent++;return ok({});}
+      if(url.endsWith('/action')){
+        const body=JSON.parse(options.body);
+        assert.equal(body.op,'take');assert.equal(body.version,1);
+        Object.assign(task,{version:2,manual:'taken',status:'self',owner:'self',can_dispatch:false});
+        return ok({id:task.id,version:2});
+      }
+      return ok(task);
+    };
+ }});
+const w=dom.window, doc=w.document, $=q=>doc.querySelector('#tab-todos '+q);
+const act=op=>$('[data-td="'+op+'"]');
+const tick=()=>new Promise(r=>setTimeout(r,25));
+(async()=>{
+ for(let n=0;n<40&&!act("resume");n++) await tick();
+ assert.ok(act("resume"));assert.ok($('.td-quote').textContent.includes(bad));assert.ok(!$('img'));
+ act("resume").click();await tick();
+ assert.ok($('dialog[open]'));assert.ok(!$('img'));
+ act('send').click();await tick();
+ assert.equal(sent,0);
+ act('close').click();await tick();assert.equal(discarded,1);
+ assert.equal($('dialog').textContent,'');
+ act('take').click();await tick();
+ assert.ok(!act('resume'));assert.equal($('.td-overline strong').textContent,'我来做');
+ assert.ok(!w.localStorage.getItem("todos"));
+ offline=true;w.openWorkInventory();await tick();
+ assert.ok(!$('.td-quote'));assert.ok(!$('.td-row'));assert.ok(act("reload"));
+ w.closeWorkInventory();
+ assert.equal(doc.getElementById('tab-todos').innerHTML,'');
+ console.log(JSON.stringify({sent,discarded,count:calls.length}));dom.window.close();process.exit(0);
+})().catch(e=>{console.error(e);process.exit(1);});
+"""
+    result = _run_jsdom_script(tmp_path, "inventory", script)
+    assert result["sent"] == 0 and result["discarded"] == 1 and result["count"] >= 7

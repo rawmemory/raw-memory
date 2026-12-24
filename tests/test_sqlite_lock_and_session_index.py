@@ -108,22 +108,33 @@ def test_session_candidate_uses_indexed_context_session_id_and_preserves_legacy_
 
         # Inspect the real lookup, including the voice isolation predicate.
         with store._tx(False) as conn:
-            statements: list[str] = []
-            conn.set_trace_callback(statements.append)
-            assert store._assign_episode(
-                conn,
-                event={
-                    "source": "ai_chat",
-                    "t_start": t0 + 14_000,
-                    "t_end": t0 + 15_000,
-                    "context": {"session_id": "sess-fast-idx-1"},
-                },
-                project="proj-a", tier="shareable", title="follow-up", now=now_ms(),
-            ) == e1["episode_id"]
-            conn.set_trace_callback(None)
-            lookup = next(sql for sql in statements if "$.context.session_id" in sql)
-            plan = conn.execute("EXPLAIN QUERY PLAN " + lookup).fetchall()
-            assert any("idx_raw_source_session" in row[3] and "t_end>?" in row[3] for row in plan)
+            traced: list[str] = []
+            conn.set_trace_callback(traced.append)
+            try:
+                matched = store._assign_episode(
+                    conn,
+                    event={
+                        "source": "ai_chat",
+                        "context": {"session_id": "sess-fast-idx-1"},
+                        "t_start": t0 + 12_000,
+                        "t_end": t0 + 13_000,
+                    },
+                    title="next",
+                    project="proj-a",
+                    tier="shareable",
+                    now=t0 + 13_000,
+                )
+            finally:
+                conn.set_trace_callback(None)
+            assert matched == e1["episode_id"]
+            # Check the production query so changes in filtering and index
+            # choice cannot leave this test exercising an obsolete SQL copy.
+            [sql] = [s for s in traced if "$.context.session_id" in s]
+            assert "SELECT DISTINCT r.episode_id" in sql
+            plan_rows = conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+            plan_text = " ".join(str(r[3]) for r in plan_rows)
+            assert "idx_raw_source_session" in plan_text
+            assert any("idx_raw_source_session" in row[3] and "t_end>?" in row[3] for row in plan_rows)
 
         # 3. Verify legacy `meta.session_id` fallback still groups matching episodes
         leg_ep = e1["episode_id"]

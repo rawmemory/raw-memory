@@ -259,3 +259,213 @@ def test_an_omitted_deadline_does_not_extend_a_bound_record(hub):
     assert changed["event"]["valid_until"] == now - 1
     assert changed["event"]["context"]["valid_until"] == now - 1
     assert not hub.get_live_working_context(now_ms=now)
+
+
+def test_calendar_namespaces_rsvp_decline_multiday_and_task_lifecycle(hub):
+    now = now_ms()
+
+    # 1. Generic calendar.* namespace shares horizon cap, priority ranking, reschedule & RSVP decline
+    ingest(
+        hub,
+        "remote-soon",
+        now + 12 * 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="",
+        until=now + 15 * 3_600_000,
+    )
+    ingest(
+        hub,
+        "remote-far",
+        now + 20 * DAY,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="confirmed",
+        until=now + 21 * DAY,
+    )
+    ingest(
+        hub,
+        "remote-declined",
+        now + 6 * 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="confirmed",
+        extra={"self_rsvp_status": "decline"},
+        until=now + 10 * 3_600_000,
+    )
+    # 2. Multi-day ongoing event started 3 days ago and ending in 2 days (legacy no valid_until)
+    hub.ingest_event(
+        dict(
+            source="calendar.local",
+            actor="owner",
+            kind="calendar_event",
+            t_start=now - 3 * DAY,
+            t_end=now + 2 * DAY,
+            content={"title": "multiday-trip", "text": "Ongoing conference."},
+            context={"status": "confirmed"},
+            privacy={"tier": "shareable"},
+            provenance={"source_id": "multiday-trip", "connector": "fixture"},
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    # 3. Undated reminder must NOT cut ahead of imminent calendar meetings
+    ingest(
+        hub,
+        "undated-rem",
+        now - 10 * DAY,
+        src="calendar.local",
+        kind="reminder",
+        state="open",
+        until=now + 14 * DAY,
+    )
+    # 4. Urgent task with deadline within 48h ranks ahead of undated reminder
+    ingest(
+        hub,
+        "urgent-task",
+        now - DAY,
+        src="tasks.work",
+        kind="task",
+        state="open",
+        until=now + 6 * 3_600_000,
+        observed=now - 100,
+    )
+
+    visible = hub.get_live_working_context(now_ms=now, limit=20)
+    assert [r["title"] for r in visible] == [
+        "multiday-trip",
+        "remote-soon",
+        "urgent-task",
+        "undated-rem",
+    ]
+    assert visible[1]["state"] == "upcoming"
+    assert hub.get_context_health(now_ms=now)["live_active_count"] == 4
+
+    # 5. Reschedule calendar.remote earlier, then decline -> immediately exits live_state
+    moved = ingest(
+        hub,
+        "remote-soon",
+        now + 4 * 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="confirmed",
+        until=now + 7 * 3_600_000,
+        observed=now + 100,
+    )
+    assert moved["status"] == "updated"
+    declined = ingest(
+        hub,
+        "remote-soon",
+        now + 4 * 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="declined",
+        until=now - 1000,
+        observed=now + 200,
+    )
+    assert declined["status"] == "updated"
+    # Stale open replay cannot resurrect declined invite
+    stale = ingest(
+        hub,
+        "remote-soon",
+        now + 12 * 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="confirmed",
+        until=now + 15 * 3_600_000,
+        observed=now + 50,
+    )
+    assert stale["status"] == "existing"
+
+    # 6. Cancel tasks.work item -> immediately exits live_state
+    canceled = ingest(
+        hub,
+        "urgent-task",
+        now - DAY,
+        src="tasks.work",
+        kind="task",
+        state="canceled",
+        until=now - 1000,
+        observed=now + 200,
+    )
+    assert canceled["status"] == "updated"
+    remaining = hub.get_live_working_context(now_ms=now, limit=20)
+    assert [r["title"] for r in remaining] == ["multiday-trip", "undated-rem"]
+    assert hub.get_context_health(now_ms=now)["by_source"]["calendar.remote"]["consumption_mode"] == "live_state"
+    assert hub.get_context_health(now_ms=now)["by_source"]["tasks.work"]["consumption_mode"] == "hybrid"
+
+
+def test_state_and_status_finished_precedence_matches_between_python_and_sql(hub):
+    now = now_ms()
+    ingest(
+        hub,
+        "mixed-flags",
+        now + 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="open",
+        extra={"status": "open"},
+        until=now + 4 * 3_600_000,
+        observed=now - 100,
+        digest="d" * 64,
+    )
+    assert len(hub.get_live_working_context(now_ms=now)) == 1
+    # Even if `state` stays "open", a finished `status` must transition & exclude identically in Python and SQL.
+    res = ingest(
+        hub,
+        "mixed-flags",
+        now + 3_600_000,
+        src="calendar.remote",
+        kind="calendar_event",
+        state="open",
+        extra={"status": "cancelled"},
+        until=now + 5 * 3_600_000,
+        observed=now,
+        digest="d" * 64,
+    )
+    assert res["status"] == "updated"
+    assert not hub.get_live_working_context(now_ms=now)
+
+
+def test_tasks_and_calendar_do_not_inherit_nearby_desktop_project(hub):
+    now = now_ms()
+    hub.ingest_event(
+        dict(
+            source="window",
+            actor="owner",
+            kind="window_focus",
+            device_id="mac-1",
+            project="active-coding-proj",
+            t_start=now,
+            t_end=now + 60_000,
+            content={"title": "IDE", "text": "Focused on active coding project"},
+            context={},
+            privacy={"tier": "shareable"},
+            provenance={"source_id": "win-1", "connector": "focus"},
+        ),
+        write_l0=False,
+        sync_md=False,
+    )
+    for src, kind, sid in (
+        ("tasks.local", "task", "task-unattributed"),
+        ("calendar.remote", "calendar_event", "cal-unattributed"),
+    ):
+        res = hub.ingest_event(
+            dict(
+                source=src,
+                actor="owner",
+                kind=kind,
+                device_id="mac-1",
+                t_start=now + 30_000,
+                t_end=now + 90_000,
+                valid_until=now + DAY,
+                content={"title": sid, "text": f"Unattributed item {sid}"},
+                context={"status": "open"},
+                privacy={"tier": "shareable"},
+                provenance={"source_id": sid, "connector": "fixture"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        assert res["event"].get("project") is None
+        assert not (res["event"].get("context") or {}).get("project_inferred")

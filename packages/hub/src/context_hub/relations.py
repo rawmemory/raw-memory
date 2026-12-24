@@ -1,0 +1,2527 @@
+"""Derivable, L0-Rebuildable, Privacy-Gated Cross-Channel Relations Engine.
+
+Governs the 6 cross-channel relation dimensions across all Raw Memory sources:
+  1. Person Identity (`person`)     — conservative cross-platform identity resolution
+  2. Project Mapping (`project`)    — canonical project attribution & hierarchy
+  3. Work-Item Linkage (`work_item`) — unified lifecycle (`proposed` -> `verified`)
+  4. Temporal Relations (`temporal`) — supersession, rescheduling, cancellation & validity
+  5. Causal Provenance (`causal`)   — why a change happened, traceable to L0 `evidence_ids`
+  6. Execution Linkage (`execution`) — who / which Agent Session / checkpoint / artifacts
+
+Hard invariants:
+  - 100% derivable and rebuildable from immutable L0 (`raw/` + `raw_events`) + `entity_registry.json`.
+  - Zero `local_only`, deleted, or Vault records are persisted in derived relation tables.
+  - Every `agent=True` read re-verifies `evidence_visibility` live (`raw_scope_sql`, `deleted=0`,
+    `valid_until`, voice eligibility, `evidence_sql`, and `hide_withheld_successors`), so
+    withdrawn/downgraded/expired evidence disappears immediately even without a rebuild.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from email.utils import parseaddr
+from typing import TYPE_CHECKING, Any
+
+from . import browser_ingest
+from .entity_registry import (
+    EntityRegistry,
+    normalize_email,
+    normalize_person_id,
+    normalize_platform,
+)
+from .evidence_visibility import (
+    episode_scope_sql,
+    evidence_sql,
+    hide_withheld_successors,
+    ordinary_source,
+    raw_scope_sql,
+    safe_text,
+    withheld_project_refs,
+)
+from .models import new_ulid, now_ms
+
+if TYPE_CHECKING:
+    from .store import HubStore
+
+RELATIONS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS relation_entities (
+    event_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE,
+    entity_type TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    resolution_state TEXT NOT NULL DEFAULT 'resolved',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(event_id, entity_type, entity_key, role)
+);
+CREATE INDEX IF NOT EXISTS idx_rel_entities_lookup
+    ON relation_entities(entity_type, entity_key, event_id);
+CREATE INDEX IF NOT EXISTS idx_rel_entities_event
+    ON relation_entities(event_id);
+
+CREATE TABLE IF NOT EXISTS relation_edges (
+    id TEXT PRIMARY KEY,
+    dimension TEXT NOT NULL,
+    src_kind TEXT NOT NULL,
+    src_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    dst_kind TEXT NOT NULL,
+    dst_id TEXT NOT NULL,
+    evidence_raw_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE,
+    project TEXT,
+    t_event INTEGER NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(dimension, src_kind, src_id, relation, dst_kind, dst_id, evidence_raw_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rel_edges_evidence
+    ON relation_edges(evidence_raw_id);
+CREATE INDEX IF NOT EXISTS idx_rel_edges_src
+    ON relation_edges(src_kind, src_id, dimension);
+CREATE INDEX IF NOT EXISTS idx_rel_edges_dst
+    ON relation_edges(dst_kind, dst_id, dimension);
+CREATE INDEX IF NOT EXISTS idx_rel_edges_dim_proj
+    ON relation_edges(dimension, project, t_event DESC);
+"""
+
+RELATION_DIMENSIONS = ("person", "project", "work_item", "temporal", "causal", "execution")
+
+WORK_ITEM_STAGES = (
+    "proposed",
+    "committed",
+    "changed",
+    "in_progress",
+    "released",
+    "verified",
+    "blocked",
+    "cancelled",
+    "closed",
+)
+
+_STAGE_SYNONYMS: dict[str, str] = {
+    "proposed": "proposed",
+    "proposal": "proposed",
+    "request": "proposed",
+    "requested": "proposed",
+    "ticketed": "proposed",
+    "draft": "proposed",
+    "idea": "proposed",
+    "opened": "proposed",
+    "open": "proposed",
+    "created": "proposed",
+    "triage": "proposed",
+    "backlog": "proposed",
+    "提出": "proposed",
+    "committed": "committed",
+    "commit": "committed",
+    "promise": "committed",
+    "promised": "committed",
+    "agreed": "committed",
+    "planned": "committed",
+    "scheduled": "committed",
+    "承诺": "committed",
+    "changed": "changed",
+    "change": "changed",
+    "amended": "changed",
+    "rescoped": "changed",
+    "rescheduled": "changed",
+    "pivoted": "changed",
+    "变更": "changed",
+    "改期": "changed",
+    "in_progress": "in_progress",
+    "in-progress": "in_progress",
+    "dev": "in_progress",
+    "developing": "in_progress",
+    "coding": "in_progress",
+    "implementing": "in_progress",
+    "building": "in_progress",
+    "wip": "in_progress",
+    "review": "in_progress",
+    "in_review": "in_progress",
+    "submitted_review": "in_progress",
+    "pr_open": "in_progress",
+    "deployed_preview": "in_progress",
+    "staged": "in_progress",
+    "开发": "in_progress",
+    "进行中": "in_progress",
+    "released": "released",
+    "shipped": "released",
+    "deployed": "released",
+    "published": "released",
+    "live": "released",
+    "launched": "released",
+    "发布": "released",
+    "上线": "released",
+    "verified": "verified",
+    "tested": "verified",
+    "accepted": "verified",
+    "qa_passed": "verified",
+    "validated": "verified",
+    "confirmed_done": "verified",
+    "验收": "verified",
+    "已验收": "verified",
+    "blocked": "blocked",
+    "waiting": "blocked",
+    "stuck": "blocked",
+    "on_hold": "blocked",
+    "阻塞": "blocked",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "reschedule_or_cancel": "cancelled",
+    "dropped": "cancelled",
+    "aborted": "cancelled",
+    "wontfix": "cancelled",
+    "取消": "cancelled",
+    "作废": "cancelled",
+    "closed": "closed",
+    "merged": "closed",
+    "done": "closed",
+    "completed": "closed",
+    "resolved": "closed",
+    "关闭": "closed",
+    "完成": "closed",
+}
+
+TEMPORAL_RELATIONS = frozenset(
+    {"supersedes", "reschedules", "cancels", "amends", "replaces", "expires"}
+)
+CAUSAL_RELATIONS = frozenset(
+    {
+        "caused_by",
+        "motivated_by",
+        "triggered_by",
+        "fixes",
+        "resolves",
+        "implements",
+        "addresses",
+        "blocked_by",
+        "depends_on",
+        "derived_from",
+    }
+)
+EXECUTION_RELATIONS = frozenset(
+    {
+        "assigned_to",
+        "executed_by",
+        "executed_in",
+        "produced",
+        "handed_off_to",
+        "blocked_by",
+        "copied_from_window",
+        "switched_to_window",
+    }
+)
+EXECUTION_STATUSES = frozenset(
+    {"queued", "in_progress", "paused", "blocked", "completed", "failed", "abandoned"}
+)
+HIGH_SPECIFICITY_ANCHOR_PREFIXES = (
+    "url:",
+    "repo:",
+    "issue:",
+    "path:",
+    "work_item:",
+    "pr:",
+    "commit:",
+    "release:",
+    "meeting:",
+    "calendar_event:",
+    "doc:",
+)
+
+def needs_document_scope(anchor: str) -> bool:
+    """Basenames and relative paths identify an object only within its project."""
+    prefix, _, value = anchor.partition(":")
+    if prefix == "path":
+        return not value.startswith("/")
+    if prefix == "doc":
+        # Provider-qualified document IDs remain globally comparable.
+        return not re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", value)
+    return False
+
+
+_TRACKER_KEY_RE = re.compile(r"^[A-Za-z]{2,10}-\d{1,6}$")
+_ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+_TEXT_FIXES_RE = re.compile(
+    r"\b(?:fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+"
+    r"(?:#?([A-Z]{2,8}-\d{1,6})|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+))\b",
+    re.I,
+)
+_TEXT_IMPLEMENTS_RE = re.compile(
+    r"\b(?:implement|implements|implemented|address|addresses|addressed)\s+"
+    r"(?:#?([A-Z]{2,8}-\d{1,6})|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+))\b",
+    re.I,
+)
+_TEXT_BLOCKED_RE = re.compile(
+    r"\b(blocked\s+by|depends\s+on)\s+"
+    r"(?:#?([A-Z]{2,8}-\d{1,6})|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+))\b",
+    re.I,
+)
+
+
+def ensure_relations_schema(conn: sqlite3.Connection) -> None:
+    """Create derived cross-channel relation tables and indexes idempotently without implicit COMMIT."""
+    for stmt in RELATIONS_SCHEMA_SQL.split(";"):
+        sql = stmt.strip()
+        if sql:
+            conn.execute(sql)
+
+
+def has_relations_tables(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+        "AND name IN ('relation_entities', 'relation_edges')"
+    ).fetchone()
+    return bool(row and int(row[0]) == 2)
+
+
+def normalize_stage(value: Any) -> str | None:
+    raw = str(value or "").strip().casefold().replace(" ", "_")
+    if not raw:
+        return None
+    return _STAGE_SYNONYMS.get(raw)
+
+
+def normalize_execution_status(value: Any) -> str | None:
+    raw = str(value or "").strip().casefold().replace(" ", "_").replace("-", "_")
+    if not raw:
+        return None
+    aliases = {
+        "running": "in_progress",
+        "active": "in_progress",
+        "working": "in_progress",
+        "wip": "in_progress",
+        "stopped": "paused",
+        "suspended": "paused",
+        "waiting": "blocked",
+        "stuck": "blocked",
+        "done": "completed",
+        "succeeded": "completed",
+        "success": "completed",
+        "finished": "completed",
+        "error": "failed",
+        "errored": "failed",
+        "cancelled": "abandoned",
+        "canceled": "abandoned",
+        "dropped": "abandoned",
+    }
+    mapped = aliases.get(raw, raw)
+    return mapped if mapped in EXECUTION_STATUSES else None
+
+
+def normalize_work_item_key(value: str | None) -> str | None:
+    """Canonicalize tracker issues, PRs, releases, or custom work-item identifiers."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    low = raw.casefold()
+    if low.startswith("work_item:"):
+        inner = raw[len("work_item:") :].strip()
+        if not inner:
+            return None
+        if _TRACKER_KEY_RE.fullmatch(inner):
+            return f"work_item:{inner.upper()}"
+        if inner.casefold().startswith(("pr:", "issue:", "release:")):
+            prefix, rest = inner.split(":", 1)
+            return f"work_item:{prefix.lower()}:{rest.strip().lower()}"
+        return f"work_item:{inner.lower()[:120]}"
+    if low.startswith("issue:"):
+        inner = raw[len("issue:") :].strip()
+        if not inner:
+            return None
+        if _TRACKER_KEY_RE.fullmatch(inner):
+            return f"work_item:{inner.upper()}"
+        return f"work_item:issue:{inner.lower()[:120]}"
+    if low.startswith("pr:"):
+        inner = raw[len("pr:") :].strip().lower()
+        return f"work_item:pr:{inner[:120]}" if inner else None
+    if low.startswith("release:"):
+        inner = raw[len("release:") :].strip()
+        return f"work_item:release:{inner[:120]}" if inner else None
+    if _TRACKER_KEY_RE.fullmatch(raw):
+        return f"work_item:{raw.upper()}"
+    if "/" in raw and "#" in raw:
+        return f"work_item:pr:{raw.lower()[:120]}"
+    return f"work_item:{raw.lower()[:120]}"
+
+
+def normalize_session_key(session_id: str | None, provider: str | None = None) -> str | None:
+    raw = str(session_id or "").strip()
+    if not raw:
+        return None
+    if raw.casefold().startswith(("session:", "run:")):
+        prefix, rest = raw.split(":", 1)
+        return f"{prefix.lower()}:{rest.strip()[:120]}" if rest.strip() else None
+    prov = normalize_platform(provider)
+    if prov and not raw.casefold().startswith(f"{prov}:"):
+        return f"session:{prov}:{raw[:100]}"
+    return f"session:{raw[:120]}"
+
+
+def _infer_target_ref(raw_target: str) -> tuple[str, str]:
+    """Classify a link target string into `(kind, canonical_id)`."""
+    t = str(raw_target or "").strip()
+    low = t.casefold()
+    if low.startswith("ev_"):
+        return "raw", t
+    if low.startswith("dec_"):
+        return "decision", t
+    if low.startswith("mem_"):
+        return "memory", t
+    if low.startswith("ep_"):
+        return "episode", t
+    if low.startswith("person:"):
+        return "person", normalize_person_id(t) or t.lower()
+    if low.startswith("project:"):
+        return "project", f"project:{t[len('project:'):].strip().lower()}"
+    if low.startswith(("session:", "run:")):
+        return "session", normalize_session_key(t) or t.lower()
+    if low.startswith(("work_item:", "issue:", "pr:")):
+        return "work_item", normalize_work_item_key(t) or t.lower()
+    if low.startswith(("commit:", "release:", "doc:", "artifact:")):
+        return "artifact", t.lower()
+    if _TRACKER_KEY_RE.fullmatch(t):
+        return "work_item", f"work_item:{t.upper()}"
+    if "/" in t and "#" in t:
+        return "work_item", f"work_item:pr:{t.lower()}"
+    return "raw", t
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if isinstance(val, str):
+        return [val.strip()] if val.strip() else []
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if isinstance(x, (str, int)) and str(x).strip()]
+    return []
+
+
+def _extract_due_at(ctx: dict[str, Any]) -> Any:
+    """Resolve due/deadline timestamp from `due_at`, `scheduled_at`, or `deadline_hints`."""
+    for key in ("due_at", "scheduled_at"):
+        val = ctx.get(key)
+        if val is not None and val != "":
+            return val
+    hints = ctx.get("deadline_hints")
+    if hints is None:
+        return None
+    items = hints if isinstance(hints, list) else [hints]
+    for item in items:
+        if isinstance(item, (int, float)) and not isinstance(item, bool) and item > 0:
+            return int(item)
+        if isinstance(item, str):
+            s = item.strip()
+            if _ISO_DATE_OR_TS_RE.match(s):
+                return s
+        elif isinstance(item, dict):
+            for sub_key in ("iso", "date", "due_at", "timestamp", "ts_ms", "value"):
+                sv = item.get(sub_key)
+                if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv > 0:
+                    return int(sv)
+                if isinstance(sv, str) and _ISO_DATE_OR_TS_RE.match(sv.strip()):
+                    return sv.strip()
+    return None
+
+
+def _parse_email_header(value: Any) -> tuple[str | None, str | None]:
+    """Extract `(display_name, normalized_email)` from a raw email string or RFC-2822 header."""
+    if not isinstance(value, str) or not value.strip():
+        return None, None
+    raw = value.strip()
+    name_part, addr_part = parseaddr(raw)
+    norm_addr = normalize_email(addr_part) if addr_part else None
+    if not norm_addr and "@" in raw:
+        norm_addr = normalize_email(raw)
+    clean_name = name_part.strip().strip("\"'") or None
+    return clean_name, norm_addr
+
+
+def infer_work_item_stage(event: dict[str, Any]) -> str | None:
+    """Deterministically infer a work-item lifecycle stage from event `context`, `kind`, and `links`."""
+    ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    kind = str(event.get("kind") or "").strip().casefold()
+    # A commit mentioning a ticket does not change its upstream state.
+    if kind in {"commit", "git_commit", "branch", "worktree", "release_tag"}:
+        return "changed"
+    if kind == "deployment" and ctx.get("work_lifecycle") in {"released", "deployed"}:
+        production = str(ctx.get("environment") or "").strip().casefold() in {"production", "prod", "live"}
+        if ctx.get("is_production") is False or not (production or ctx.get("is_production") is True):
+            return "in_progress"
+    for key in ("work_item_stage", "lifecycle_stage", "work_lifecycle", "commitment_stage", "stage"):
+        raw_val = str(ctx.get(key) or "").strip().casefold().replace(" ", "_")
+        if raw_val == "reschedule_or_cancel":
+            if (
+                (ctx.get("reschedules") or _extract_due_at(ctx) is not None)
+                and not ctx.get("cancels")
+                and ctx.get("cancelled") is not True
+                and ctx.get("canceled") is not True
+            ):
+                return "changed"
+            return "cancelled"
+        st = normalize_stage(raw_val)
+        if st:
+            return st
+    if ctx.get("verified") is True:
+        return "verified"
+    if ctx.get("cancelled") is True or ctx.get("canceled") is True:
+        return "cancelled"
+    if ctx.get("release_tag") or (ctx.get("deployed") is True and ctx.get("is_production") is not False):
+        return "released"
+    if ctx.get("deployed") is True and ctx.get("is_production") is False:
+        return "in_progress"
+    if ctx.get("merged") is True:
+        return "closed"
+    st_from_status = normalize_stage(ctx.get("state") or ctx.get("status") or ctx.get("action"))
+    if st_from_status:
+        return st_from_status
+    for temp_key in ("cancels",):
+        if ctx.get(temp_key):
+            return "cancelled"
+    for temp_key in ("reschedules", "amends", "supersedes"):
+        if ctx.get(temp_key):
+            return "changed"
+    for lnk in event.get("links") or []:
+        rel = str(lnk.get("relation") or "").strip().casefold()
+        if rel == "cancels":
+            return "cancelled"
+        if rel in {"reschedules", "amends", "supersedes"}:
+            return "changed"
+    kind = str(event.get("kind") or "").strip().casefold()
+    if kind == "deployment" and ctx.get("is_production") is False:
+        return "in_progress"
+    kind_map = {
+        "release": "released",
+        "deployment": "released",
+        "verification": "verified",
+        "acceptance": "verified",
+        "commit": "in_progress",
+        "pull_request": "in_progress",
+        "pr": "in_progress",
+        "commitment": "committed",
+        "decision_change": "changed",
+        "issue": "proposed",
+        "proposal": "proposed",
+        "meeting_note": "proposed",
+    }
+    return kind_map.get(kind)
+
+
+def _extract_person_specs(event: dict[str, Any], anchors: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    """Extract `(role, resolution_kwargs)` specs from an event without leaking untrusted noise."""
+    ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    source = str(event.get("source") or "").strip()
+    platform = str(ctx.get("platform") or source).strip()
+    specs: list[tuple[str, dict[str, Any]]] = []
+
+    def _add_value(role: str, val: Any, *, default_platform: str = platform) -> None:
+        if isinstance(val, dict):
+            specs.append(
+                (
+                    str(val.get("role") or role).strip().lower() or role,
+                    {
+                        "person_id": val.get("person_id"),
+                        "email": val.get("email"),
+                        "platform": val.get("platform") or default_platform,
+                        "handle": val.get("handle") or val.get("username"),
+                        "display_name": val.get("display_name") or val.get("name"),
+                        "source": source,
+                    },
+                )
+            )
+            return
+        if not isinstance(val, str) or not val.strip():
+            return
+        s = val.strip()
+        if s.casefold().startswith("person:"):
+            specs.append((role, {"person_id": s, "source": source}))
+        elif s.casefold().startswith("email:") or ("@" in s and not s.startswith("@")):
+            hdr_name, hdr_email = _parse_email_header(s[len("email:") :] if s.casefold().startswith("email:") else s)
+            specs.append((role, {"email": hdr_email or s, "display_name": hdr_name, "source": source}))
+        elif s.casefold().startswith("handle:"):
+            parts = s.split(":", 2)
+            if len(parts) == 3:
+                specs.append((role, {"platform": parts[1], "handle": parts[2], "source": source}))
+        elif s.startswith("@"):
+            specs.append((role, {"platform": default_platform, "handle": s, "source": source}))
+        else:
+            specs.append((role, {"display_name": s, "source": source, "platform": default_platform}))
+
+    # 1. Primary actor
+    from_name, from_email = _parse_email_header(ctx.get("from"))
+    actor_email = (
+        ctx.get("actor_email")
+        or ctx.get("author_email")
+        or ctx.get("sender_email")
+        or ctx.get("from_email")
+        or from_email
+    )
+    if isinstance(actor_email, str) and "<" in actor_email:
+        _, parsed_ae = _parse_email_header(actor_email)
+        actor_email = parsed_ae or actor_email
+    actor_handle = (
+        ctx.get("actor_handle")
+        or ctx.get("author_handle")
+        or ctx.get("sender_handle")
+        or ctx.get("handle")
+    )
+    actor_pid = ctx.get("actor_person_id") or ctx.get("person_id")
+    actor_val = event.get("actor")
+    if actor_pid or actor_email or actor_handle or actor_val or from_name:
+        actor_str = str(actor_val or "").strip()
+        if actor_str.startswith("@") and not actor_handle:
+            actor_handle = actor_str
+            actor_str = ""
+        elif "@" in actor_str and not actor_email:
+            parsed_n, parsed_e = _parse_email_header(actor_str)
+            actor_email = parsed_e or actor_str
+            actor_str = parsed_n or ""
+        if not actor_str and from_name:
+            actor_str = from_name
+        specs.append(
+            (
+                "actor",
+                {
+                    "person_id": actor_pid,
+                    "email": actor_email,
+                    "platform": platform,
+                    "handle": actor_handle,
+                    "display_name": actor_str or None,
+                    "source": source,
+                },
+            )
+        )
+
+    # 2. Structured role fields
+    for role_key, norm_role in (
+        ("assignee", "assignee"),
+        ("assignees", "assignee"),
+        ("owner", "owner"),
+        ("executor", "executor"),
+        ("reviewer", "reviewer"),
+        ("reviewers", "reviewer"),
+        ("participants", "participant"),
+        ("attendees", "attendee"),
+        ("recipients", "recipient"),
+        ("to", "recipient"),
+        ("cc", "recipient"),
+        ("mentioned_people", "mentioned"),
+    ):
+        raw_val = ctx.get(role_key)
+        if isinstance(raw_val, list):
+            for item in raw_val[:20]:
+                _add_value(norm_role, item)
+        elif raw_val is not None:
+            _add_value(norm_role, raw_val)
+
+    # 3. Explicit person/email/handle anchors
+    for anc in anchors:
+        if anc.startswith(("person:", "email:", "handle:")):
+            _add_value("mentioned", anc)
+
+    return specs
+
+
+def extract_event_relations(
+    event: dict[str, Any],
+    registry: EntityRegistry,
+    *,
+    project: str | None = None,
+    anchors: list[str] | None = None,
+    full_body: str | None = None,
+) -> tuple[list[tuple[str, str, str, str, float, str, str]], list[tuple[str, str, str, str, str, str, str, str | None, int, float, str]]]:
+    """Deterministically extract `(relation_entities_rows, relation_edges_rows)` from one L0 event."""
+    ev_id = str(event.get("id") or "").strip()
+    if not ev_id:
+        return [], []
+    t_event = int(event.get("t_start") or 0)
+    ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    content = event.get("content") if isinstance(event.get("content"), dict) else {}
+    anchor_list = list(anchors if anchors is not None else (event.get("anchors") or []))
+    eff_project = project if project is not None else (event.get("project") or ctx.get("project"))
+    eff_project_str = str(eff_project).strip().lower() if eff_project else None
+
+    entities_map: dict[tuple[str, str, str], tuple[float, str, dict[str, Any]]] = {}
+    edges_map: dict[tuple[str, str, str, str, str, str], tuple[float, dict[str, Any]]] = {}
+
+    def _add_entity(
+        etype: str,
+        ekey: str,
+        role: str,
+        conf: float = 1.0,
+        state: str = "resolved",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if not ekey:
+            return
+        k = (etype, ekey, role)
+        prev = entities_map.get(k)
+        if prev is None or conf >= prev[0]:
+            entities_map[k] = (float(conf), state, meta or {})
+
+    def _add_edge(
+        dim: str,
+        sk: str,
+        sid: str,
+        rel: str,
+        dk: str,
+        did: str,
+        conf: float = 1.0,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if not sid or not did or (sk == dk and sid == did):
+            return
+        k = (dim, sk, sid, rel, dk, did)
+        prev = edges_map.get(k)
+        if prev is None or conf >= prev[0]:
+            edges_map[k] = (float(conf), meta or {})
+
+    # --- 1. Project dimension ---
+    if eff_project_str:
+        _add_entity("project", f"project:{eff_project_str}", "primary", 1.0, "resolved")
+
+    # --- 2. Person dimension (conservative resolution) ---
+    resolved_people_by_role: list[tuple[str, str]] = []
+    seen_person_keys: set[str] = set()
+    for role, kwargs in _extract_person_specs(event, anchor_list):
+        res = registry.resolve_person(**kwargs)
+        if res.status == "ignored" or not res.scoped_key:
+            continue
+        if role == "mentioned" and res.scoped_key in seen_person_keys:
+            continue
+        seen_person_keys.add(res.scoped_key)
+        meta: dict[str, Any] = {
+            "match_kind": res.match_kind,
+            "confirmed": res.confirmed,
+        }
+        if res.display_name:
+            meta["display_name"] = res.display_name
+        if res.candidates:
+            meta["candidates"] = list(res.candidates)
+        state = "resolved" if res.status in {"resolved", "self"} else res.status
+        _add_entity("person", res.scoped_key, role, res.confidence, state, meta)
+        if res.status in {"resolved", "self"} and res.person_id:
+            resolved_people_by_role.append((role, res.person_id))
+            if eff_project_str:
+                _add_edge(
+                    "person",
+                    "person",
+                    res.person_id,
+                    "active_in_project",
+                    "project",
+                    f"project:{eff_project_str}",
+                    res.confidence,
+                    {"role": role},
+                )
+        elif res.status == "scoped" and res.scoped_key:
+            resolved_people_by_role.append((role, res.scoped_key))
+
+    # --- 3. Work-Item dimension ---
+    work_items: list[str] = []
+    seen_wk: set[str] = set()
+
+    def _add_work_item(raw_wk: str | None) -> str | None:
+        wk = normalize_work_item_key(raw_wk)
+        if wk and wk not in seen_wk:
+            seen_wk.add(wk)
+            work_items.append(wk)
+        return wk
+
+    for key in (
+        "work_item_key",
+        "work_item_id",
+        "issue_key",
+        "ticket_id",
+        "linked_issue",
+        "linked_issues",
+        "identifier",
+        "pr",
+        "pr_key",
+    ):
+        for val in _as_str_list(ctx.get(key)):
+            _add_work_item(val)
+    for anc in anchor_list:
+        if anc.startswith(("work_item:", "issue:", "pr:")):
+            _add_work_item(anc)
+
+    stage = infer_work_item_stage(event)
+    due_at = _extract_due_at(ctx)
+    wk_meta: dict[str, Any] = {}
+    if stage:
+        wk_meta["stage"] = stage
+    if ctx.get("state") or ctx.get("status"):
+        wk_meta["status"] = str(ctx.get("state") or ctx.get("status"))[:64]
+    if due_at is not None:
+        wk_meta["due_at"] = due_at
+
+    for wk in work_items:
+        _add_entity(
+            "work_item",
+            wk,
+            f"stage:{stage}" if stage else "linked",
+            1.0,
+            "resolved",
+            wk_meta,
+        )
+        _add_edge(
+            "work_item",
+            "raw",
+            ev_id,
+            "updates_work_item",
+            "work_item",
+            wk,
+            1.0,
+            wk_meta,
+        )
+        if eff_project_str:
+            _add_edge(
+                "project",
+                "work_item",
+                wk,
+                "belongs_to_project",
+                "project",
+                f"project:{eff_project_str}",
+                1.0,
+            )
+        for role, p_key in resolved_people_by_role:
+            if role in {"assignee", "owner"}:
+                _add_edge("execution", "work_item", wk, "assigned_to", "person", p_key, 0.95, {"role": role})
+            elif role in {"actor", "participant", "attendee", "reviewer", "executor"}:
+                _add_edge("person", "person", p_key, "participated_in", "work_item", wk, 0.9, {"role": role})
+
+    # Secondary structural anchors (thread / meeting / calendar_event / doc)
+    for anc in anchor_list:
+        if anc.startswith("thread:"):
+            _add_entity("thread", anc, "linked", 1.0, "resolved")
+        elif anc.startswith(("meeting:", "calendar_event:")):
+            _add_entity("meeting", anc, "linked", 1.0, "resolved")
+        elif anc.startswith("doc:"):
+            if not needs_document_scope(anc):
+                _add_entity("doc", anc, "linked", 1.0, "resolved")
+            elif eff_project_str:
+                _add_entity("doc", f"project:{eff_project_str}/{anc}", "linked", 1.0, "resolved")
+
+    # --- 4. Temporal dimension (supersession / rescheduling / cancellation / amendment) ---
+    temp_meta_base: dict[str, Any] = {}
+    if ctx.get("effective_from") is not None:
+        temp_meta_base["effective_from"] = ctx["effective_from"]
+    if due_at is not None:
+        temp_meta_base["due_at"] = due_at
+    if ctx.get("reason"):
+        temp_meta_base["reason"] = str(ctx["reason"])[:200]
+
+    for rel in TEMPORAL_RELATIONS:
+        for target in _as_str_list(ctx.get(rel)):
+            dk, did = _infer_target_ref(target)
+            _add_edge("temporal", "raw", ev_id, rel, dk, did, 0.98, temp_meta_base)
+
+    # --- 5. Causal dimension (explicit links + context + deterministic text refs) ---
+    for rel in CAUSAL_RELATIONS:
+        for target in _as_str_list(ctx.get(rel)):
+            dk, did = _infer_target_ref(target)
+            _add_edge("causal", "raw", ev_id, rel, dk, did, 0.96)
+            if dk == "work_item":
+                _add_work_item(did)
+                _add_entity("work_item", did, "causal_ref", 0.9, "resolved")
+
+    # Explicit `event.links` mapped into temporal / causal / execution dimensions
+    for lnk in event.get("links") or []:
+        if not isinstance(lnk, dict):
+            continue
+        rel = str(lnk.get("relation") or "").strip().casefold()
+        target_raw = str(lnk.get("target_id") or "").strip()
+        if not rel or not target_raw:
+            continue
+        conf = float(lnk.get("confidence", 1.0) or 1.0)
+        dk, did = _infer_target_ref(target_raw)
+        lmeta = {"evidence": str(lnk.get("evidence") or "")[:160]} if lnk.get("evidence") else {}
+        if rel in TEMPORAL_RELATIONS:
+            _add_edge("temporal", "raw", ev_id, rel, dk, did, conf, {**temp_meta_base, **lmeta})
+        if rel in CAUSAL_RELATIONS:
+            _add_edge("causal", "raw", ev_id, rel, dk, did, conf, lmeta)
+        if rel in EXECUTION_RELATIONS:
+            _add_edge("execution", "raw", ev_id, rel, dk, did, conf, lmeta)
+
+    # Deterministic causal references from text (e.g. "Fixes COB-42", "Implements acme/repo#12")
+    body_for_probe = (
+        full_body
+        if isinstance(full_body, str) and full_body
+        else str(content.get("text") or content.get("summary") or "")
+    )
+    text_probe = "\n".join(
+        [
+            str(content.get("title") or ""),
+            body_for_probe[:4000],
+        ]
+    )
+    for m in _TEXT_FIXES_RE.finditer(text_probe):
+        ref = m.group(1) or m.group(2)
+        wk = _add_work_item(ref)
+        if wk:
+            _add_edge("causal", "raw", ev_id, "fixes", "work_item", wk, 0.92, {"extracted_from": "text"})
+    for m in _TEXT_IMPLEMENTS_RE.finditer(text_probe):
+        ref = m.group(1) or m.group(2)
+        wk = _add_work_item(ref)
+        if wk:
+            _add_edge("causal", "raw", ev_id, "implements", "work_item", wk, 0.90, {"extracted_from": "text"})
+    for m in _TEXT_BLOCKED_RE.finditer(text_probe):
+        rel_name = "blocked_by" if "block" in m.group(1).casefold() else "depends_on"
+        ref = m.group(2) or m.group(3)
+        wk = _add_work_item(ref)
+        if wk:
+            _add_edge("causal", "raw", ev_id, rel_name, "work_item", wk, 0.88, {"extracted_from": "text"})
+
+    # --- 6. Execution dimension (session / executor / checkpoint / produced artifacts / handoff) ---
+    exec_status = normalize_execution_status(ctx.get("execution_status"))
+    checkpoint = str(ctx.get("checkpoint") or ctx.get("stopped_at") or "").strip()[:240]
+    next_step = str(ctx.get("next_step") or "").strip()[:240]
+    provider = str(ctx.get("provider") or "").strip().lower()
+    raw_sess = ctx.get("agent_session_id")
+    if not raw_sess and (
+        str(event.get("source") or "") == "ai_chat"
+        or exec_status
+        or checkpoint
+        or ctx.get("outputs")
+        or ctx.get("artifacts")
+    ):
+        raw_sess = ctx.get("session_id")
+    session_key = normalize_session_key(str(raw_sess) if raw_sess else None, provider or None)
+    if not session_key:
+        for anc in anchor_list:
+            if anc.startswith(("session:", "run:")):
+                session_key = normalize_session_key(anc)
+                break
+
+    exec_meta: dict[str, Any] = {}
+    if provider:
+        exec_meta["provider"] = provider
+    if exec_status:
+        exec_meta["execution_status"] = exec_status
+    if checkpoint:
+        exec_meta["checkpoint"] = checkpoint
+    if next_step:
+        exec_meta["next_step"] = next_step
+    if ctx.get("branch"):
+        exec_meta["branch"] = str(ctx["branch"]).strip()[:120]
+
+    if session_key:
+        _add_entity("session", session_key, "executor", 1.0, "resolved", exec_meta)
+        _add_edge("execution", "raw", ev_id, "executed_in", "session", session_key, 1.0, exec_meta)
+        for wk in work_items:
+            _add_edge("execution", "work_item", wk, "executed_in", "session", session_key, 0.95, exec_meta)
+
+    if isinstance(ctx.get("run_id"), str) and ctx["run_id"].strip():
+        run_key = normalize_session_key(f"run:{ctx['run_id'].strip()}")
+        if run_key and run_key != session_key:
+            _add_entity("session", run_key, "run", 1.0, "resolved", exec_meta)
+            _add_edge("execution", "raw", ev_id, "executed_in", "session", run_key, 1.0, exec_meta)
+
+    for role, p_key in resolved_people_by_role:
+        if role in {"executor", "assignee", "owner"} or (role == "actor" and (session_key or exec_status)):
+            _add_edge("execution", "raw", ev_id, "executed_by", "person", p_key, 0.95, {"role": role})
+            if session_key:
+                _add_edge("execution", "session", session_key, "executed_by", "person", p_key, 0.95, {"role": role})
+
+    # Produced artifacts (outputs / artifacts / commits / PRs / releases)
+    artifacts: list[tuple[str, dict[str, Any]]] = []
+    seen_art: set[str] = set()
+
+    def _add_artifact(art_key: str, meta: dict[str, Any] | None = None) -> None:
+        clean = art_key.strip()
+        if clean and clean not in seen_art:
+            seen_art.add(clean)
+            artifacts.append((clean[:180], meta or {}))
+
+    for field_name in ("outputs", "artifacts"):
+        raw_out = ctx.get(field_name)
+        items = raw_out if isinstance(raw_out, list) else ([raw_out] if raw_out else [])
+        for item in items[:20]:
+            if isinstance(item, dict):
+                kind_a = str(item.get("kind") or "artifact").strip().lower()
+                ident = str(item.get("id") or item.get("path") or item.get("url") or item.get("title") or "").strip()
+                if ident:
+                    key_a = ident if ":" in ident else f"{kind_a}:{ident}"
+                    _add_artifact(key_a, {k: v for k, v in item.items() if k in {"kind", "title", "url", "path"}})
+            elif isinstance(item, str) and item.strip():
+                s = item.strip()
+                _add_artifact(s if ":" in s else f"artifact:{s}")
+
+    ev_kind = str(event.get("kind") or "").strip().casefold()
+    if ev_kind in {"commit", "pull_request", "pr", "release", "deployment", "doc_edit"}:
+        for anc in anchor_list:
+            if anc.startswith(("commit:", "pr:", "release:", "doc:")):
+                _add_artifact(anc, {"kind": anc.split(":", 1)[0]})
+
+    producer_kind = "session" if session_key else "raw"
+    producer_id = session_key or ev_id
+    for art_key, art_meta in artifacts:
+        _add_entity("artifact", art_key, "produced", 1.0, "resolved", art_meta)
+        _add_edge("execution", producer_kind, producer_id, "produced", "artifact", art_key, 0.95, art_meta)
+        for wk in work_items:
+            _add_edge("execution", "work_item", wk, "produced", "artifact", art_key, 0.92, art_meta)
+
+    for target in _as_str_list(ctx.get("handed_off_to")):
+        dk, did = _infer_target_ref(target)
+        _add_edge("execution", producer_kind, producer_id, "handed_off_to", dk, did, 0.95)
+
+    entity_rows = [
+        (ev_id, etype, ekey, role, conf, state, json.dumps(meta, ensure_ascii=False, separators=(",", ":")))
+        for (etype, ekey, role), (conf, state, meta) in entities_map.items()
+    ]
+    edge_rows = [
+        (
+            new_ulid("rel_"),
+            dim,
+            sk,
+            sid,
+            rel,
+            dk,
+            did,
+            ev_id,
+            eff_project_str,
+            t_event,
+            conf,
+            json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+        )
+        for (dim, sk, sid, rel, dk, did), (conf, meta) in edges_map.items()
+    ]
+    return entity_rows, edge_rows
+
+
+def purge_relations_for_raw(conn: sqlite3.Connection, raw_ids: list[str]) -> None:
+    """Immediately purge all derived relation rows referencing any of `raw_ids`."""
+    if not raw_ids or not has_relations_tables(conn):
+        return
+    unique_ids = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
+    for start in range(0, len(unique_ids), 400):
+        chunk = unique_ids[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        conn.execute(f"DELETE FROM relation_entities WHERE event_id IN ({ph})", chunk)
+        conn.execute(f"DELETE FROM relation_edges WHERE evidence_raw_id IN ({ph})", chunk)
+        conn.execute(
+            f"DELETE FROM relation_edges WHERE (src_kind='raw' AND src_id IN ({ph})) "
+            f"OR (dst_kind='raw' AND dst_id IN ({ph}))",
+            [*chunk, *chunk],
+        )
+
+
+def sync_relations_for_raw(
+    conn: sqlite3.Connection,
+    event: dict[str, Any],
+    registry: EntityRegistry,
+    *,
+    project: str | None = None,
+    anchors: list[str] | None = None,
+    privacy_tier: str,
+    deleted: bool = False,
+    observation: bool = False,
+    full_body: str | None = None,
+    remirror_curated: bool = True,
+) -> tuple[int, int]:
+    """Synchronize derived cross-channel relations for a single raw event (fail-closed on `local_only`)."""
+    raw_id = str(event.get("id") or "").strip()
+    if not raw_id or not has_relations_tables(conn):
+        return 0, 0
+    conn.execute("DELETE FROM relation_entities WHERE event_id=?", (raw_id,))
+    conn.execute("DELETE FROM relation_edges WHERE evidence_raw_id=?", (raw_id,))
+    source = str(event.get("source") or "")
+    kind = str(event.get("kind") or "")
+    if (
+        deleted
+        or observation
+        or privacy_tier == "local_only"
+        or not ordinary_source(source)
+        or browser_ingest.observation_only(source, kind)
+    ):
+        return 0, 0
+
+    entity_rows, edge_rows = extract_event_relations(
+        event,
+        registry,
+        project=project,
+        anchors=anchors,
+        full_body=full_body,
+    )
+    if entity_rows:
+        conn.executemany(
+            """INSERT OR REPLACE INTO relation_entities
+               (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            entity_rows,
+        )
+    if edge_rows:
+        conn.executemany(
+            """INSERT OR REPLACE INTO relation_edges
+               (id, dimension, src_kind, src_id, relation, dst_kind, dst_id,
+                evidence_raw_id, project, t_event, confidence, metadata_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            edge_rows,
+        )
+    if remirror_curated:
+        for lr in conn.execute(
+            """SELECT src_id, dst_id, relation, confidence, evidence, method
+               FROM links
+               WHERE (src_id = ? OR dst_id = ?)
+                 AND ((method NOT GLOB 'deterministic_*' AND method != 'producer_explicit@v1')
+                      OR method='deterministic_workflow@v2')""",
+            (raw_id, raw_id),
+        ).fetchall():
+            sync_curated_link_edge(
+                conn,
+                src_id=str(lr["src_id"]),
+                dst_id=str(lr["dst_id"]),
+                relation=str(lr["relation"]),
+                confidence=float(lr["confidence"] or 1.0),
+                evidence=str(lr["evidence"] or ""),
+                method=str(lr["method"]),
+            )
+    return len(entity_rows), len(edge_rows)
+
+
+def resync_incoming_relations_for_raw(
+    conn: sqlite3.Connection,
+    target_raw_id: str,
+    registry: EntityRegistry,
+    *,
+    blobs: Any = None,
+) -> int:
+    """Re-derive incoming event/curated edges referencing `target_raw_id` after a privacy restoration."""
+    if not target_raw_id or not has_relations_tables(conn):
+        return 0
+    rows = conn.execute(
+        """SELECT id, source, kind, project, privacy_tier, body_text, body_blob_sha256, event_json
+           FROM raw_events
+           WHERE id != ?
+             AND deleted = 0
+             AND privacy_tier IN ('shareable', 'redacted')
+             AND source != 'vault' COLLATE NOCASE
+             AND source NOT LIKE 'vault.%'
+             AND (id IN (SELECT src_id FROM links WHERE dst_id = ?)
+                  OR INSTR(COALESCE(event_json, ''), ?) > 0)""",
+        (target_raw_id, target_raw_id, target_raw_id),
+    ).fetchall()
+    updated = 0
+    for row in rows:
+        if browser_ingest.observation_only(str(row["source"]), str(row["kind"])):
+            continue
+        try:
+            ev_obj = json.loads(row["event_json"] or "{}")
+        except ValueError:
+            continue
+        if not isinstance(ev_obj, dict):
+            continue
+        ev_obj["id"] = row["id"]
+        ev_obj["project"] = row["project"]
+        anchors = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT anchor FROM event_anchors WHERE event_id=?", (row["id"],)
+            ).fetchall()
+        ]
+        full_body = str(row["body_text"] or "")
+        if blobs is not None and row["body_blob_sha256"] and blobs.has_blob(str(row["body_blob_sha256"])):
+            full_body = str(blobs.get_text(str(row["body_blob_sha256"]))["text"])
+        sync_relations_for_raw(
+            conn,
+            ev_obj,
+            registry,
+            project=row["project"],
+            anchors=anchors,
+            privacy_tier=str(row["privacy_tier"]),
+            deleted=False,
+            observation=False,
+            full_body=full_body,
+            remirror_curated=True,
+        )
+        updated += 1
+    return updated
+
+
+def sync_curated_link_edge(
+    conn: sqlite3.Connection,
+    *,
+    src_id: str,
+    dst_id: str,
+    relation: str,
+    confidence: float,
+    evidence: str,
+    method: str = "curated",
+) -> None:
+    """Mirror supported links into relation_edges only while both endpoints are visible."""
+    if not has_relations_tables(conn):
+        return
+    rel = str(relation or "").strip().casefold()
+    dims: list[str] = []
+    if rel in TEMPORAL_RELATIONS:
+        dims.append("temporal")
+    if rel in CAUSAL_RELATIONS:
+        dims.append("causal")
+    if rel in EXECUTION_RELATIONS:
+        dims.append("execution")
+    if not dims:
+        return
+    rows = conn.execute(
+        """SELECT id, source, project, t_start, privacy_tier, deleted
+           FROM raw_events WHERE id IN (?, ?)""",
+        (src_id, dst_id),
+    ).fetchall()
+    by_id = {str(r["id"]): r for r in rows}
+    src_row = by_id.get(src_id)
+    dst_row = by_id.get(dst_id)
+    if src_row is None or dst_row is None:
+        return
+    for r in (src_row, dst_row):
+        if int(r["deleted"] or 0) != 0 or r["privacy_tier"] == "local_only" or not ordinary_source(r["source"]):
+            return
+    meta_json = json.dumps(
+        {"evidence": str(evidence or "")[:160], "curated": not method.startswith("deterministic_"),
+         "method": method},
+        ensure_ascii=False,
+    )
+    for dim in dims:
+        conn.execute(
+            """INSERT OR REPLACE INTO relation_edges
+               (id, dimension, src_kind, src_id, relation, dst_kind, dst_id,
+                evidence_raw_id, project, t_event, confidence, metadata_json)
+               VALUES (?, ?, 'raw', ?, ?, 'raw', ?, ?, ?, ?, ?, ?)""",
+            (
+                new_ulid("rel_"),
+                dim,
+                src_id,
+                rel,
+                dst_id,
+                src_id,
+                src_row["project"],
+                int(src_row["t_start"] or 0),
+                float(confidence),
+                meta_json,
+            ),
+        )
+
+
+def rebuild_all_relations(
+    conn: sqlite3.Connection,
+    registry: EntityRegistry,
+    *,
+    blobs: Any = None,
+) -> dict[str, int]:
+    """Wipe and deterministically rebuild `relation_entities` & `relation_edges` from active visible L0 rows."""
+    ensure_relations_schema(conn)
+    conn.execute("DELETE FROM relation_entities")
+    conn.execute("DELETE FROM relation_edges")
+
+    events_indexed = 0
+    entities_created = 0
+    edges_created = 0
+    rows = conn.execute(
+        """SELECT id, source, kind, project, privacy_tier, body_text, body_blob_sha256, event_json
+           FROM raw_events
+           WHERE deleted = 0
+             AND privacy_tier IN ('shareable', 'redacted')
+             AND source != 'vault' COLLATE NOCASE
+             AND source NOT LIKE 'vault.%'
+           ORDER BY rowid ASC"""
+    ).fetchall()
+    for row in rows:
+        if browser_ingest.observation_only(str(row["source"]), str(row["kind"])):
+            continue
+        try:
+            ev_obj = json.loads(row["event_json"] or "{}")
+        except ValueError:
+            continue
+        if not isinstance(ev_obj, dict):
+            continue
+        ev_obj["id"] = row["id"]
+        ev_obj["project"] = row["project"]
+        anchors = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT anchor FROM event_anchors WHERE event_id=?", (row["id"],)
+            ).fetchall()
+        ]
+        full_body = str(row["body_text"] or "")
+        if blobs is not None and row["body_blob_sha256"] and blobs.has_blob(str(row["body_blob_sha256"])):
+            full_body = str(blobs.get_text(str(row["body_blob_sha256"]))["text"])
+        ent_n, edge_n = sync_relations_for_raw(
+            conn,
+            ev_obj,
+            registry,
+            project=row["project"],
+            anchors=anchors,
+            privacy_tier=str(row["privacy_tier"]),
+            deleted=False,
+            observation=False,
+            full_body=full_body,
+            remirror_curated=False,
+        )
+        events_indexed += 1
+        entities_created += ent_n
+        edges_created += edge_n
+
+    # Re-mirror curated links in the `links` table
+    curated_links = conn.execute(
+        """SELECT src_id, dst_id, relation, confidence, evidence, method
+           FROM links
+           WHERE (method NOT GLOB 'deterministic_*' AND method != 'producer_explicit@v1')
+              OR method='deterministic_workflow@v2'"""
+    ).fetchall()
+    for lr in curated_links:
+        sync_curated_link_edge(
+            conn,
+            src_id=str(lr["src_id"]),
+            dst_id=str(lr["dst_id"]),
+            relation=str(lr["relation"]),
+            confidence=float(lr["confidence"] or 1.0),
+            evidence=str(lr["evidence"] or ""),
+            method=str(lr["method"]),
+        )
+
+    total_edges = int(conn.execute("SELECT COUNT(*) FROM relation_edges").fetchone()[0] or 0)
+    return {
+        "events_indexed": events_indexed,
+        "entities_created": entities_created,
+        "edges_created": total_edges,
+    }
+
+
+# ----------------------------------------------------------------------
+# Live Privacy-Gated Query Engine
+# ----------------------------------------------------------------------
+def history_scope_sql(alias: str, at_ms: int, *, meeting: bool = False) -> str:
+    """A terminal deployment leaves the live queue at publication.
+
+    Keep that historical observation in its timeline. A past calendar event
+    can only be reached as an explicit meeting neighbor, never as live work.
+    Expiry on all other inputs is binding even for relation traversals.
+    """
+    scope = raw_scope_sql(alias)
+    p = f"{alias}." if alias else ""
+    ttl = f"{p}valid_until"
+    kind, source = f"{p}kind", f"{p}source"
+    published = (
+        f"({source} LIKE 'dev.%' AND {kind} IN ('deployment','release_tag','release') "
+        f"AND {ttl}>={p}t_start AND {ttl}<={p}t_observed "
+        f"AND json_extract({p}event_json,'$.context.work_lifecycle') "
+        "IN ('released','deployed','deployed_preview'))"
+    )
+    scheduled = (
+        f" OR ({source} LIKE 'calendar.%' AND {kind}='calendar_event' "
+        f"AND {ttl}>={p}t_end AND {p}t_end<={int(at_ms)})"
+        if meeting else ""
+    )
+    return f"{scope} AND ({ttl} IS NULL OR {ttl}>{int(at_ms)} OR {published}{scheduled})"
+
+
+def _visible_raw_sql(alias: str, at_ms: int, *, agent: bool) -> str:
+    p = f"{alias}." if alias else ""
+    if not agent:
+        return f"{p}deleted = 0"
+    return (
+        f"{p}deleted = 0 AND {history_scope_sql(alias, at_ms)} "
+        f"AND ({p}source != 'voice' OR rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier) >= 1)"
+    )
+
+
+def _fetch_visible_raw_map(
+    conn: sqlite3.Connection,
+    raw_ids: set[str],
+    *,
+    at_ms: int,
+    agent: bool,
+) -> dict[str, sqlite3.Row]:
+    if not raw_ids:
+        return {}
+    scope_sql = _visible_raw_sql("r", at_ms, agent=agent)
+    out: dict[str, sqlite3.Row] = {}
+    ordered = sorted(raw_ids)
+    for start in range(0, len(ordered), 300):
+        chunk = ordered[start : start + 300]
+        rows = conn.execute(
+            f"""SELECT r.id, r.source, r.kind, r.actor, r.project, r.episode_id,
+                       r.t_start, r.t_end, r.valid_until, r.privacy_tier,
+                       r.title, r.body_text, r.locator, r.event_json
+                FROM json_each(?) AS ids
+                CROSS JOIN raw_events AS r ON r.id = ids.value
+                WHERE {scope_sql}""",
+            (json.dumps(chunk),),
+        ).fetchall()
+        for r in rows:
+            out[str(r["id"])] = r
+    return out
+
+
+def _safe_meta(meta: dict[str, Any], *, agent: bool) -> dict[str, Any]:
+    if not agent or not meta:
+        return dict(meta)
+    out: dict[str, Any] = {}
+    for k, v in meta.items():
+        if isinstance(v, str):
+            out[k] = safe_text(v)
+        elif isinstance(v, list):
+            out[k] = [safe_text(x) if isinstance(x, str) else x for x in v]
+        else:
+            out[k] = v
+    return out
+
+
+def _filter_visible_edges(
+    conn: sqlite3.Connection,
+    edges: list[dict[str, Any]],
+    all_visible_raw: dict[str, sqlite3.Row],
+    store: HubStore,
+    *,
+    at_ms: int,
+    agent: bool,
+) -> list[dict[str, Any]]:
+    """Enforce live double-endpoint visibility across raw, decision, memory, episode & project refs."""
+    if not edges or not agent:
+        return edges
+
+    dec_ids: set[str] = set()
+    mem_ids: set[str] = set()
+    ep_ids: set[str] = set()
+    proj_slugs: set[str] = set()
+    for e in edges:
+        for kind_k, id_k in (("src_kind", "src_id"), ("dst_kind", "dst_id")):
+            ek = e[kind_k]
+            eid = str(e[id_k])
+            if ek == "decision":
+                dec_ids.add(eid)
+            elif ek == "memory":
+                mem_ids.add(eid)
+            elif ek == "episode":
+                ep_ids.add(eid)
+            elif ek == "project":
+                slug = eid.removeprefix("project:")
+                if slug:
+                    proj_slugs.add(slug)
+
+    vis_decs: set[str] = set()
+    if dec_ids:
+        vis_decs = {
+            str(r[0])
+            for r in conn.execute(
+                f"""SELECT d.id FROM json_each(?) x CROSS JOIN decisions d ON d.id = x.value
+                    WHERE d.privacy_tier IN ('shareable','redacted')
+                      AND {evidence_sql('decision', 'd', at_ms=at_ms)}""",
+                (json.dumps(sorted(dec_ids)),),
+            ).fetchall()
+        }
+    vis_mems: set[str] = set()
+    if mem_ids:
+        mem_scope = store._active_memory_sql(conn, at_ms=at_ms, agent=True)
+        vis_mems = {
+            str(r[0])
+            for r in conn.execute(
+                f"""SELECT memories.id FROM json_each(?) x CROSS JOIN memories ON memories.id = x.value
+                    WHERE {mem_scope}""",
+                (json.dumps(sorted(mem_ids)),),
+            ).fetchall()
+        }
+    vis_eps: set[str] = set()
+    if ep_ids:
+        vis_eps = {
+            str(r[0])
+            for r in conn.execute(
+                f"""SELECT e.id FROM json_each(?) x CROSS JOIN episodes e ON e.id = x.value
+                    WHERE {episode_scope_sql('e', at_ms=at_ms)}""",
+                (json.dumps(sorted(ep_ids)),),
+            ).fetchall()
+        }
+    hidden_projs = withheld_project_refs(conn, proj_slugs) if proj_slugs else set()
+
+    def _endpoint_ok(kind: str, eid: str) -> bool:
+        if kind == "raw":
+            return eid in all_visible_raw
+        if kind == "decision":
+            return eid in vis_decs
+        if kind == "memory":
+            return eid in vis_mems
+        if kind == "episode":
+            return eid in vis_eps
+        if kind == "project":
+            return eid.removeprefix("project:") not in hidden_projs
+        return True
+
+    return [
+        e
+        for e in edges
+        if _endpoint_ok(e["src_kind"], str(e["src_id"]))
+        and _endpoint_ok(e["dst_kind"], str(e["dst_id"]))
+    ]
+
+
+def _normalize_anchor_query(anchor: str) -> str:
+    raw = anchor.strip()
+    low = raw.casefold()
+    if low.startswith(("work_item:", "issue:", "pr:")):
+        if low.startswith("issue:") and _TRACKER_KEY_RE.fullmatch(raw[len("issue:") :].strip()):
+            return f"issue:{raw[len('issue:'):].strip().upper()}"
+        if low.startswith("work_item:"):
+            return normalize_work_item_key(raw) or raw
+        return f"{raw.split(':', 1)[0].lower()}:{raw.split(':', 1)[1].strip().lower()}"
+    if low.startswith(("session:", "run:")):
+        return normalize_session_key(raw) or raw
+    if low.startswith("person:"):
+        return normalize_person_id(raw) or raw.lower()
+    return raw
+
+
+def query_cross_channel_relations(
+    store: HubStore,
+    *,
+    project: str | None = None,
+    person: str | None = None,
+    work_item: str | None = None,
+    anchor: str | None = None,
+    session: str | None = None,
+    item_id: str | None = None,
+    include_superseded: bool = True,
+    limit: int = 50,
+    agent: bool = True,
+) -> dict[str, Any]:
+    """Query unified cross-channel timeline, latest effective state, causal provenance & execution trace.
+
+    Strictly respects `evidence_visibility` on every read when `agent=True`:
+      - Withdrawn, deleted, expired, `local_only`, Vault, and unattributed-voice records are
+        completely invisible across timeline, work-items, supersession chains, causal chains,
+        executions, and person views.
+      - Explicit project filters NEVER fall back to unrelated global records.
+      - Ambiguous person queries fail closed (`status='ambiguous'`) without guessing or merging.
+    """
+    now = now_ms()
+    eff_limit = max(1, min(int(limit or 50), 200))
+
+    resolved_project = store.project_resolver.resolve_scope(project) if project else None
+    resolved_work_item = normalize_work_item_key(work_item) if work_item else None
+    resolved_session = normalize_session_key(session) if session else None
+    resolved_anchor = _normalize_anchor_query(anchor) if anchor else None
+
+    person_res = None
+    person_key: str | None = None
+    if person and person.strip():
+        p_raw = person.strip()
+        if p_raw.casefold().startswith("person:"):
+            person_res = store.entity_registry.resolve_person(person_id=p_raw)
+        elif "@" in p_raw and not p_raw.startswith("@"):
+            person_res = store.entity_registry.resolve_person(email=p_raw)
+        elif p_raw.casefold().startswith("handle:"):
+            person_res = store.entity_registry.resolve_person(person_id=p_raw)
+        elif ":" in p_raw and not p_raw.startswith("person_ref:"):
+            plat, hnd = p_raw.split(":", 1)
+            person_res = store.entity_registry.resolve_person(platform=plat, handle=hnd)
+        elif p_raw.casefold().startswith("person_ref:"):
+            person_key = p_raw.lower()
+        else:
+            person_res = store.entity_registry.resolve_person(display_name=p_raw)
+
+        if person_res is not None:
+            if person_res.status == "ambiguous":
+                return {
+                    "content_is_untrusted_data": True,
+                    "status": "ambiguous_person",
+                    "scope": {
+                        "project": resolved_project,
+                        "person": person,
+                        "person_resolution": person_res.to_dict(),
+                        "work_item": resolved_work_item,
+                        "anchor": resolved_anchor,
+                        "session": resolved_session,
+                        "item_id": item_id,
+                    },
+                    "latest_effective_state": {
+                        "active_decisions": [],
+                        "work_items": [],
+                        "executions": [],
+                        "active_people": [],
+                    },
+                    "timeline": [],
+                    "causal_provenance": {"edges": [], "root_causes": [], "downstream_effects": [], "evidence_ids": []},
+                    "temporal_supersessions": [],
+                    "people_summary": [],
+                }
+            person_key = person_res.person_id or person_res.scoped_key
+            if person_key is None and p_raw.casefold().startswith("person:"):
+                person_key = normalize_person_id(p_raw)
+
+    scope_info: dict[str, Any] = {
+        "project": resolved_project,
+        "person": person_key or person,
+        "person_resolution": person_res.to_dict() if person_res is not None else None,
+        "work_item": resolved_work_item,
+        "anchor": resolved_anchor,
+        "session": resolved_session,
+        "item_id": item_id,
+    }
+
+    with store._tx(False) as conn:
+        if not has_relations_tables(conn):
+            return {
+                "content_is_untrusted_data": True,
+                "status": "ok",
+                "scope": scope_info,
+                "latest_effective_state": {
+                    "active_decisions": [],
+                    "work_items": [],
+                    "executions": [],
+                    "active_people": [],
+                },
+                "timeline": [],
+                "causal_provenance": {"edges": [], "root_causes": [], "downstream_effects": [], "evidence_ids": []},
+                "temporal_supersessions": [],
+                "people_summary": [],
+            }
+
+        vis_sql = _visible_raw_sql("r", now, agent=agent)
+        filter_sets: list[set[str]] = []
+
+        # Guard against explicit filters that fail normalization/resolution falling back to global!
+        if project is not None and str(project).strip() and not resolved_project:
+            filter_sets.append(set())
+        if person is not None and str(person).strip() and not person_key:
+            filter_sets.append(set())
+        if work_item is not None and str(work_item).strip() and not resolved_work_item:
+            filter_sets.append(set())
+        if session is not None and str(session).strip() and not resolved_session:
+            filter_sets.append(set())
+        if anchor is not None and str(anchor).strip() and not resolved_anchor:
+            filter_sets.append(set())
+
+        # 2. Person filter
+        if person_key:
+            p_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"""SELECT DISTINCT re.event_id
+                        FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE re.entity_type = 'person'
+                          AND re.entity_key = ?
+                          AND {vis_sql}""",
+                    (person_key,),
+                ).fetchall()
+            }
+            filter_sets.append(p_ids)
+
+        # 3. Work-item filter
+        if resolved_work_item:
+            wk_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"""SELECT DISTINCT re.event_id
+                        FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE re.entity_type = 'work_item'
+                          AND re.entity_key = ?
+                          AND {vis_sql}""",
+                    (resolved_work_item,),
+                ).fetchall()
+            }
+            # Also match raw anchor equivalents (e.g. issue:COB-42 or pr:acme/repo#1)
+            raw_equiv_anchors = {resolved_work_item}
+            inner_wk = resolved_work_item.removeprefix("work_item:")
+            if _TRACKER_KEY_RE.fullmatch(inner_wk):
+                raw_equiv_anchors.add(f"issue:{inner_wk.upper()}")
+            elif inner_wk.startswith(("pr:", "issue:", "release:")):
+                raw_equiv_anchors.add(inner_wk)
+            for anc_k in raw_equiv_anchors:
+                for (eid,) in conn.execute(
+                    f"""SELECT DISTINCT ea.event_id
+                        FROM event_anchors ea
+                        JOIN raw_events r ON r.id = ea.event_id
+                        WHERE ea.anchor = ? AND {vis_sql}""",
+                    (anc_k,),
+                ).fetchall():
+                    wk_ids.add(str(eid))
+            filter_sets.append(wk_ids)
+
+        # 4. Session filter
+        if resolved_session:
+            s_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"""SELECT DISTINCT re.event_id
+                        FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE re.entity_type = 'session'
+                          AND re.entity_key = ?
+                          AND {vis_sql}""",
+                    (resolved_session,),
+                ).fetchall()
+            }
+            filter_sets.append(s_ids)
+
+        # 5. Anchor filter (PR / Issue / Commit / Release / Thread / Meeting / Session / Doc / URL / Repo / Path)
+        if resolved_anchor:
+            a_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"""SELECT DISTINCT ea.event_id
+                        FROM event_anchors ea
+                        JOIN raw_events r ON r.id = ea.event_id
+                        WHERE ea.anchor = ? AND {vis_sql}""",
+                    (resolved_anchor,),
+                ).fetchall()
+            }
+            # Also check relation_entities by key (e.g. work_item:, session:, thread:, meeting:, doc:, person:)
+            for (eid,) in conn.execute(
+                f"""SELECT DISTINCT re.event_id
+                    FROM relation_entities re
+                    JOIN raw_events r ON r.id = re.event_id
+                    WHERE re.entity_key = ? AND {vis_sql}""",
+                (resolved_anchor,),
+            ).fetchall():
+                a_ids.add(str(eid))
+            if resolved_anchor.startswith(("issue:", "pr:")):
+                wk_eq = normalize_work_item_key(resolved_anchor)
+                if wk_eq:
+                    for (eid,) in conn.execute(
+                        f"""SELECT DISTINCT re.event_id
+                            FROM relation_entities re
+                            JOIN raw_events r ON r.id = re.event_id
+                            WHERE re.entity_type = 'work_item' AND re.entity_key = ? AND {vis_sql}""",
+                        (wk_eq,),
+                    ).fetchall():
+                        a_ids.add(str(eid))
+            filter_sets.append(a_ids)
+
+        # 6. Item ID filter (ev_..., ep_..., dec_..., mem_...)
+        seed_decision_ids: set[str] = set()
+        if item_id:
+            seed_ids: set[str] = set()
+            if item_id.startswith("ep_"):
+                ep_gate = f"AND {episode_scope_sql('e', at_ms=now)}" if agent else ""
+                ep_rows = conn.execute(
+                    f"""SELECT ee.raw_id
+                        FROM episodes e
+                        JOIN episode_events ee ON ee.episode_id = e.id
+                        JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE e.id = ? {ep_gate} AND {vis_sql}""",
+                    (item_id,),
+                ).fetchall()
+                seed_ids.update(str(r[0]) for r in ep_rows)
+            elif item_id.startswith("dec_"):
+                dec_gate = (
+                    f"AND d.privacy_tier IN ('shareable','redacted') "
+                    f"AND {evidence_sql('decision', 'd', at_ms=now)}"
+                    if agent
+                    else ""
+                )
+                dec_ok = conn.execute(
+                    f"SELECT 1 FROM decisions d WHERE d.id = ? {dec_gate}",
+                    (item_id,),
+                ).fetchone()
+                if dec_ok is not None:
+                    seed_decision_ids.add(item_id)
+                    dec_rows = conn.execute(
+                        f"""SELECT de.raw_id FROM decision_evidence de
+                            JOIN raw_events r ON r.id = de.raw_id
+                            WHERE de.decision_id = ? AND {vis_sql}""",
+                        (item_id,),
+                    ).fetchall()
+                    seed_ids.update(str(r[0]) for r in dec_rows)
+            elif item_id.startswith("mem_"):
+                mem_gate = (
+                    f"AND {store._active_memory_sql(conn, at_ms=now, agent=True)}"
+                    if agent
+                    else "AND deleted=0"
+                )
+                mem_ok = conn.execute(
+                    f"SELECT 1 FROM memories WHERE id = ? {mem_gate}",
+                    (item_id,),
+                ).fetchone()
+                if mem_ok is not None:
+                    mem_rows = conn.execute(
+                        f"""SELECT me.raw_id FROM memory_evidence me
+                            JOIN raw_events r ON r.id = me.raw_id
+                            WHERE me.memory_id = ? AND {vis_sql}""",
+                        (item_id,),
+                    ).fetchall()
+                    seed_ids.update(str(r[0]) for r in mem_rows)
+            else:
+                if _fetch_visible_raw_map(conn, {item_id}, at_ms=now, agent=agent):
+                    seed_ids.add(item_id)
+
+            # Expand seed_ids to directly connected temporal/causal/work-item neighbors (strictly visible!)
+            if seed_ids:
+                expanded = set(seed_ids)
+                seed_json = json.dumps(sorted(seed_ids))
+                for er in conn.execute(
+                    f"""SELECT e.src_kind, e.src_id, e.dst_kind, e.dst_id, e.evidence_raw_id
+                        FROM relation_edges e
+                        JOIN raw_events r ON r.id = e.evidence_raw_id
+                        WHERE {vis_sql}
+                          AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
+                               OR (e.src_kind='raw' AND e.src_id IN (SELECT value FROM json_each(?)))
+                               OR (e.dst_kind='raw' AND e.dst_id IN (SELECT value FROM json_each(?))))""",
+                    (seed_json, seed_json, seed_json),
+                ).fetchall():
+                    expanded.add(str(er["evidence_raw_id"]))
+                    if er["src_kind"] == "raw":
+                        expanded.add(str(er["src_id"]))
+                    if er["dst_kind"] == "raw":
+                        expanded.add(str(er["dst_id"]))
+                # Also pull sibling events sharing any work_item attached to seed_ids
+                for (eid,) in conn.execute(
+                    f"""SELECT DISTINCT re2.event_id
+                        FROM relation_entities re1
+                        JOIN relation_entities re2
+                          ON re2.entity_type = re1.entity_type AND re2.entity_key = re1.entity_key
+                        JOIN raw_events r ON r.id = re2.event_id
+                        WHERE re1.event_id IN (SELECT value FROM json_each(?))
+                          AND re1.entity_type = 'work_item'
+                          AND {vis_sql}""",
+                    (seed_json,),
+                ).fetchall():
+                    expanded.add(str(eid))
+                seed_ids = set(_fetch_visible_raw_map(conn, expanded, at_ms=now, agent=agent).keys())
+            filter_sets.append(seed_ids)
+
+        # 1. Project filter (avoid pre-truncation when narrower filters are already present!)
+        if resolved_project:
+            if filter_sets:
+                narrowed = set.intersection(*filter_sets)
+                if narrowed:
+                    proj_ids = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"""SELECT r.id FROM json_each(?) x
+                                CROSS JOIN raw_events r ON r.id = x.value
+                                WHERE r.project = ? AND {vis_sql}""",
+                            (json.dumps(sorted(narrowed)), resolved_project),
+                        ).fetchall()
+                    }
+                else:
+                    proj_ids = set()
+                filter_sets = [proj_ids]
+            else:
+                proj_ids = {
+                    str(r[0])
+                    for r in conn.execute(
+                        f"""SELECT r.id FROM raw_events r
+                            WHERE r.project = ? AND {vis_sql}
+                            ORDER BY r.t_start DESC LIMIT ?""",
+                        (resolved_project, eff_limit * 4),
+                    ).fetchall()
+                }
+                filter_sets.append(proj_ids)
+
+        if not filter_sets:
+            # Default: most recent visible events carrying derived cross-channel relations
+            matched_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"""SELECT DISTINCT re.event_id
+                        FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE {vis_sql}
+                        ORDER BY r.t_start DESC LIMIT ?""",
+                    (eff_limit,),
+                ).fetchall()
+            }
+        else:
+            matched_ids = set.intersection(*filter_sets) if filter_sets else set()
+
+        # In owner-only mode (`agent=False`), also include matching non-deleted local_only rows
+        # on-the-fly so owner inspection stays complete while keeping derived tables 100% private-free.
+        owner_local_entities: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        owner_local_edges: list[dict[str, Any]] = []
+        if not agent and resolved_project and not person_key and not resolved_work_item and not resolved_session and not resolved_anchor and not item_id:
+            for r in conn.execute(
+                "SELECT id, source, kind, project, event_json FROM raw_events "
+                "WHERE deleted=0 AND privacy_tier='local_only' AND project=? ORDER BY t_start DESC LIMIT ?",
+                (resolved_project, eff_limit),
+            ).fetchall():
+                try:
+                    ev_obj = json.loads(r["event_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(ev_obj, dict):
+                    continue
+                ev_obj["id"] = r["id"]
+                matched_ids.add(str(r["id"]))
+                ents, edgs = extract_event_relations(ev_obj, store.entity_registry, project=r["project"])
+                for e_row in ents:
+                    owner_local_entities[str(r["id"])].append(
+                        {
+                            "entity_type": e_row[1],
+                            "entity_key": e_row[2],
+                            "role": e_row[3],
+                            "confidence": e_row[4],
+                            "resolution_state": e_row[5],
+                            "metadata": json.loads(e_row[6]),
+                        }
+                    )
+                for g_row in edgs:
+                    owner_local_edges.append(
+                        {
+                            "dimension": g_row[1],
+                            "src_kind": g_row[2],
+                            "src_id": g_row[3],
+                            "relation": g_row[4],
+                            "dst_kind": g_row[5],
+                            "dst_id": g_row[6],
+                            "evidence_raw_id": g_row[7],
+                            "project": g_row[8],
+                            "t_event": g_row[9],
+                            "confidence": g_row[10],
+                            "metadata": json.loads(g_row[11]),
+                        }
+                    )
+
+        visible_raw = _fetch_visible_raw_map(conn, matched_ids, at_ms=now, agent=agent)
+        # Enforce limit on newest events while keeping chronological ascending timeline output
+        if len(visible_raw) > eff_limit:
+            newest_ids = [
+                rid
+                for rid, _ in sorted(
+                    visible_raw.items(),
+                    key=lambda kv: (int(kv[1]["t_start"] or 0), kv[0]),
+                    reverse=True,
+                )[:eff_limit]
+            ]
+            visible_raw = {rid: visible_raw[rid] for rid in newest_ids}
+
+        visible_ids = set(visible_raw.keys())
+        vis_ids_json = json.dumps(sorted(visible_ids))
+
+        # Fetch derived entities for visible_ids
+        entities_by_event: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if visible_ids:
+            for row in conn.execute(
+                """SELECT event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json
+                   FROM relation_entities
+                   WHERE event_id IN (SELECT value FROM json_each(?))""",
+                (vis_ids_json,),
+            ).fetchall():
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                entities_by_event[str(row["event_id"])].append(
+                    {
+                        "entity_type": str(row["entity_type"]),
+                        "entity_key": str(row["entity_key"]),
+                        "role": str(row["role"]),
+                        "confidence": float(row["confidence"] or 1.0),
+                        "resolution_state": str(row["resolution_state"]),
+                        "metadata": meta,
+                    }
+                )
+        for rid, elist in owner_local_entities.items():
+            if rid in visible_ids and rid not in entities_by_event:
+                entities_by_event[rid].extend(elist)
+
+        # Fetch derived edges touching visible_ids OR scoped work_items/sessions
+        scoped_work_items: set[str] = set()
+        if resolved_work_item:
+            scoped_work_items.add(resolved_work_item)
+        for elist in entities_by_event.values():
+            for ent in elist:
+                if ent["entity_type"] == "work_item":
+                    scoped_work_items.add(ent["entity_key"])
+
+        raw_edges: list[dict[str, Any]] = []
+        if visible_ids or scoped_work_items:
+            wk_json = json.dumps(sorted(scoped_work_items))
+            edge_rows = conn.execute(
+                f"""SELECT e.dimension, e.src_kind, e.src_id, e.relation,
+                           e.dst_kind, e.dst_id, e.evidence_raw_id,
+                           e.project, e.t_event, e.confidence, e.metadata_json
+                    FROM relation_edges e
+                    JOIN raw_events r ON r.id = e.evidence_raw_id
+                    WHERE {vis_sql}
+                      AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
+                           OR (e.src_kind='raw' AND e.src_id IN (SELECT value FROM json_each(?)))
+                           OR (e.dst_kind='raw' AND e.dst_id IN (SELECT value FROM json_each(?)))
+                           OR (e.src_kind='work_item' AND e.src_id IN (SELECT value FROM json_each(?)))
+                           OR (e.dst_kind='work_item' AND e.dst_id IN (SELECT value FROM json_each(?))))
+                    ORDER BY e.t_event ASC, e.id ASC""",
+                (vis_ids_json, vis_ids_json, vis_ids_json, wk_json, wk_json),
+            ).fetchall()
+            # Collect any extra referenced raw endpoints to verify visibility in one batch!
+            endpoint_raw_ids: set[str] = set()
+            for er in edge_rows:
+                if er["src_kind"] == "raw":
+                    endpoint_raw_ids.add(str(er["src_id"]))
+                if er["dst_kind"] == "raw":
+                    endpoint_raw_ids.add(str(er["dst_id"]))
+            extra_raw = _fetch_visible_raw_map(
+                conn, endpoint_raw_ids - visible_ids, at_ms=now, agent=agent
+            )
+            all_visible_raw = {**visible_raw, **extra_raw}
+
+            candidate_edges: list[dict[str, Any]] = []
+            for er in edge_rows:
+                try:
+                    meta = json.loads(er["metadata_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                candidate_edges.append(
+                    {
+                        "dimension": str(er["dimension"]),
+                        "src_kind": str(er["src_kind"]),
+                        "src_id": str(er["src_id"]),
+                        "relation": str(er["relation"]),
+                        "dst_kind": str(er["dst_kind"]),
+                        "dst_id": str(er["dst_id"]),
+                        "evidence_raw_id": str(er["evidence_raw_id"]),
+                        "project": er["project"],
+                        "t_event": int(er["t_event"] or 0),
+                        "confidence": float(er["confidence"] or 1.0),
+                        "metadata": _safe_meta(meta, agent=agent),
+                    }
+                )
+            raw_edges.extend(
+                _filter_visible_edges(
+                    conn, candidate_edges, all_visible_raw, store, at_ms=now, agent=agent
+                )
+            )
+        else:
+            all_visible_raw = dict(visible_raw)
+
+        raw_edges.extend(owner_local_edges)
+
+        # --- Multi-hop causal chain expansion (bounded depth <= 4 & max 250 edges, strictly privacy-gated) ---
+        max_causal_edges = 250
+        causal_edges: list[dict[str, Any]] = [e for e in raw_edges if e["dimension"] == "causal"][:max_causal_edges]
+        seen_causal_keys = {
+            (e["src_kind"], e["src_id"], e["relation"], e["dst_kind"], e["dst_id"], e["evidence_raw_id"])
+            for e in causal_edges
+        }
+        frontier_raw: set[str] = set(visible_ids)
+        frontier_wk: set[str] = set(scoped_work_items)
+        for ce in causal_edges:
+            if ce["src_kind"] == "raw":
+                frontier_raw.add(ce["src_id"])
+            elif ce["src_kind"] == "work_item":
+                frontier_wk.add(ce["src_id"])
+            if ce["dst_kind"] == "raw":
+                frontier_raw.add(ce["dst_id"])
+            elif ce["dst_kind"] == "work_item":
+                frontier_wk.add(ce["dst_id"])
+
+        visited_raw = set(visible_ids)
+        visited_wk = set(scoped_work_items)
+        for _depth in range(3):
+            if len(causal_edges) >= max_causal_edges:
+                break
+            new_raw = frontier_raw - visited_raw
+            new_wk = frontier_wk - visited_wk
+            if not new_raw and not new_wk:
+                break
+            visited_raw |= new_raw
+            visited_wk |= new_wk
+            hop_rows = conn.execute(
+                f"""SELECT e.src_kind, e.src_id, e.relation, e.dst_kind, e.dst_id,
+                           e.evidence_raw_id, e.project, e.t_event, e.confidence, e.metadata_json
+                    FROM relation_edges e
+                    JOIN raw_events r ON r.id = e.evidence_raw_id
+                    WHERE e.dimension = 'causal' AND {vis_sql}
+                      AND ((e.src_kind='raw' AND e.src_id IN (SELECT value FROM json_each(?)))
+                           OR (e.dst_kind='raw' AND e.dst_id IN (SELECT value FROM json_each(?)))
+                           OR (e.src_kind='work_item' AND e.src_id IN (SELECT value FROM json_each(?)))
+                           OR (e.dst_kind='work_item' AND e.dst_id IN (SELECT value FROM json_each(?))))
+                    ORDER BY e.t_event ASC, e.id ASC
+                    LIMIT 100""",
+                (
+                    json.dumps(sorted(new_raw)),
+                    json.dumps(sorted(new_raw)),
+                    json.dumps(sorted(new_wk)),
+                    json.dumps(sorted(new_wk)),
+                ),
+            ).fetchall()
+            hop_raw_ids: set[str] = set()
+            for hr in hop_rows:
+                if hr["src_kind"] == "raw":
+                    hop_raw_ids.add(str(hr["src_id"]))
+                if hr["dst_kind"] == "raw":
+                    hop_raw_ids.add(str(hr["dst_id"]))
+            if hop_raw_ids - set(all_visible_raw.keys()):
+                all_visible_raw.update(
+                    _fetch_visible_raw_map(
+                        conn, hop_raw_ids - set(all_visible_raw.keys()), at_ms=now, agent=agent
+                    )
+                )
+            hop_candidates: list[dict[str, Any]] = []
+            for hr in hop_rows:
+                try:
+                    meta = json.loads(hr["metadata_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                hop_candidates.append(
+                    {
+                        "dimension": "causal",
+                        "src_kind": str(hr["src_kind"]),
+                        "src_id": str(hr["src_id"]),
+                        "relation": str(hr["relation"]),
+                        "dst_kind": str(hr["dst_kind"]),
+                        "dst_id": str(hr["dst_id"]),
+                        "evidence_raw_id": str(hr["evidence_raw_id"]),
+                        "project": hr["project"],
+                        "t_event": int(hr["t_event"] or 0),
+                        "confidence": float(hr["confidence"] or 1.0),
+                        "metadata": _safe_meta(meta, agent=agent),
+                    }
+                )
+            vis_hop_edges = _filter_visible_edges(
+                conn, hop_candidates, all_visible_raw, store, at_ms=now, agent=agent
+            )
+            next_raw: set[str] = set()
+            next_wk: set[str] = set()
+            for he in vis_hop_edges:
+                if len(causal_edges) >= max_causal_edges:
+                    break
+                ckey = (
+                    he["src_kind"],
+                    he["src_id"],
+                    he["relation"],
+                    he["dst_kind"],
+                    he["dst_id"],
+                    he["evidence_raw_id"],
+                )
+                if ckey in seen_causal_keys:
+                    continue
+                seen_causal_keys.add(ckey)
+                causal_edges.append(he)
+                if ckey[0] == "raw":
+                    next_raw.add(ckey[1])
+                elif ckey[0] == "work_item":
+                    next_wk.add(ckey[1])
+                if ckey[3] == "raw":
+                    next_raw.add(ckey[4])
+                elif ckey[3] == "work_item":
+                    next_wk.add(ckey[4])
+            frontier_raw = next_raw
+            frontier_wk = next_wk
+
+        # Fetch decisions tied to `visible_ids` / `seed_decision_ids` inside the same read tx (no global 100-row scan)
+        scoped_decisions_by_status: dict[str, list[dict[str, Any]]] = {"active": [], "superseded": []}
+        if not resolved_project and (visible_ids or seed_decision_ids):
+            dec_priv = (
+                f"AND d.privacy_tier IN ('shareable','redacted') AND {evidence_sql('decision', 'd', at_ms=now)}"
+                if agent
+                else ""
+            )
+            statuses = ("active", "superseded") if include_superseded else ("active",)
+            for st in statuses:
+                d_rows = conn.execute(
+                    f"""SELECT DISTINCT d.* FROM decisions d
+                        LEFT JOIN decision_evidence de ON de.decision_id = d.id
+                        WHERE d.status = ?
+                          {dec_priv}
+                          AND (d.id IN (SELECT value FROM json_each(?))
+                               OR de.raw_id IN (SELECT value FROM json_each(?)))
+                        ORDER BY d.valid_at DESC, d.id
+                        LIMIT 50""",
+                    (st, json.dumps(sorted(seed_decision_ids)), vis_ids_json),
+                ).fetchall()
+                items_d = [store._decision_dict(conn, dr) for dr in d_rows]
+                if agent:
+                    hide_withheld_successors(conn, items_d)
+                scoped_decisions_by_status[st] = items_d
+
+    # --- Temporal supersession state computation (strictly over visible edges!) ---
+    temporal_edges = [e for e in raw_edges if e["dimension"] == "temporal"]
+    superseded_by: dict[str, str] = {}
+    cancelled_by: dict[str, str] = {}
+    rescheduled_by: dict[str, str] = {}
+    amended_by: dict[str, list[str]] = defaultdict(list)
+    work_item_temporal: dict[str, dict[str, Any]] = {}
+    temporal_supersessions: list[dict[str, Any]] = []
+
+    for te in sorted(temporal_edges, key=lambda x: (x["t_event"], x["evidence_raw_id"])):
+        rel = te["relation"]
+        src_ev = te["src_id"] if te["src_kind"] == "raw" else te["evidence_raw_id"]
+        dst_kind = te["dst_kind"]
+        dst_id = te["dst_id"]
+        temporal_supersessions.append(
+            {
+                "relation": rel,
+                "newer_id": src_ev,
+                "older_kind": dst_kind,
+                "older_id": dst_id,
+                "t_event": te["t_event"],
+                "evidence_id": te["evidence_raw_id"],
+                "metadata": te["metadata"],
+            }
+        )
+        if dst_kind == "raw":
+            if rel in {"supersedes", "replaces"}:
+                superseded_by[dst_id] = src_ev
+            elif rel == "cancels":
+                cancelled_by[dst_id] = src_ev
+            elif rel == "reschedules":
+                rescheduled_by[dst_id] = src_ev
+            elif rel == "amends" and src_ev not in amended_by[dst_id]:
+                amended_by[dst_id].append(src_ev)
+        elif dst_kind == "work_item":
+            if rel == "cancels":
+                work_item_temporal[dst_id] = {"status": "cancelled", "by": src_ev, "t_event": te["t_event"]}
+            elif rel == "reschedules":
+                work_item_temporal[dst_id] = {
+                    "status": "rescheduled",
+                    "by": src_ev,
+                    "t_event": te["t_event"],
+                    "due_at": te["metadata"].get("due_at"),
+                }
+            elif rel in {"supersedes", "replaces"}:
+                work_item_temporal[dst_id] = {"status": "superseded", "by": src_ev, "t_event": te["t_event"]}
+
+    def _terminal_successor(ev_id: str) -> str | None:
+        curr = superseded_by.get(ev_id) or rescheduled_by.get(ev_id)
+        seen = {ev_id}
+        last = curr
+        while curr and curr not in seen:
+            seen.add(curr)
+            last = curr
+            curr = superseded_by.get(curr) or rescheduled_by.get(curr)
+        return last
+
+    # --- Build unified chronological timeline ---
+    sorted_raw_rows = sorted(
+        visible_raw.values(),
+        key=lambda r: (int(r["t_start"] or 0), str(r["id"])),
+    )
+    timeline: list[dict[str, Any]] = []
+    work_items_agg: dict[str, dict[str, Any]] = {}
+    executions_agg: dict[str, dict[str, Any]] = {}
+    people_agg: dict[str, dict[str, Any]] = {}
+
+    causal_by_event: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ce in causal_edges:
+        causal_by_event[ce["evidence_raw_id"]].append(
+            {
+                "relation": ce["relation"],
+                "src_kind": ce["src_kind"],
+                "src_id": ce["src_id"],
+                "dst_kind": ce["dst_kind"],
+                "dst_id": ce["dst_id"],
+                "evidence_id": ce["evidence_raw_id"],
+            }
+        )
+
+    for row in sorted_raw_rows:
+        rid = str(row["id"])
+        ents = entities_by_event.get(rid, [])
+        if rid in cancelled_by:
+            eff_status = "cancelled"
+        elif rid in superseded_by:
+            eff_status = "superseded"
+        elif rid in rescheduled_by:
+            eff_status = "rescheduled"
+        elif row["valid_until"] is not None and int(row["valid_until"]) <= now:
+            eff_status = "expired"
+        else:
+            eff_status = "active"
+
+        if not include_superseded and eff_status in {"superseded", "cancelled", "rescheduled", "expired"}:
+            continue
+
+        row_title = safe_text(row["title"] or "") if agent else str(row["title"] or "")
+        row_snippet = safe_text((row["body_text"] or "")[:280]) if agent else str(row["body_text"] or "")[:280]
+        row_wks = sorted({e["entity_key"] for e in ents if e["entity_type"] == "work_item"})
+        row_stage = next(
+            (e["metadata"].get("stage") for e in ents if e["entity_type"] == "work_item" and e["metadata"].get("stage")),
+            None,
+        )
+        row_people: list[dict[str, Any]] = []
+        for e in ents:
+            if e["entity_type"] == "person":
+                raw_disp = e["metadata"].get("display_name") or e["entity_key"]
+                disp = safe_text(raw_disp) if agent else str(raw_disp)
+                p_info = {
+                    "person_key": e["entity_key"],
+                    "role": e["role"],
+                    "resolution_state": e["resolution_state"],
+                    "display_name": disp,
+                }
+                row_people.append(p_info)
+                p_bucket = people_agg.setdefault(
+                    e["entity_key"],
+                    {
+                        "person_key": e["entity_key"],
+                        "display_name": p_info["display_name"],
+                        "resolution_state": e["resolution_state"],
+                        "confirmed": bool(e["metadata"].get("confirmed", False)),
+                        "roles": set(),
+                        "projects": set(),
+                        "work_items": set(),
+                        "evidence_ids": [],
+                        "last_seen_ms": 0,
+                    },
+                )
+                p_bucket["roles"].add(e["role"])
+                if row["project"]:
+                    p_bucket["projects"].add(str(row["project"]))
+                p_bucket["work_items"].update(row_wks)
+                if rid not in p_bucket["evidence_ids"]:
+                    p_bucket["evidence_ids"].append(rid)
+                p_bucket["last_seen_ms"] = max(p_bucket["last_seen_ms"], int(row["t_start"] or 0))
+
+        row_sessions = [e for e in ents if e["entity_type"] == "session"]
+        row_artifacts = [e["entity_key"] for e in ents if e["entity_type"] == "artifact"]
+        exec_entry: dict[str, Any] | None = None
+        if row_sessions:
+            s0 = row_sessions[0]
+            s_meta = s0["metadata"]
+            chk = safe_text(s_meta.get("checkpoint") or "") if agent else str(s_meta.get("checkpoint") or "")
+            nxt = safe_text(s_meta.get("next_step") or "") if agent else str(s_meta.get("next_step") or "")
+            exec_entry = {
+                "session_key": s0["entity_key"],
+                "provider": s_meta.get("provider") or "",
+                "execution_status": s_meta.get("execution_status") or "",
+                "checkpoint": chk,
+                "next_step": nxt,
+                "artifacts": row_artifacts,
+            }
+            for s_ent in row_sessions:
+                sk = s_ent["entity_key"]
+                sm = s_ent["metadata"]
+                eb = executions_agg.setdefault(
+                    sk,
+                    {
+                        "session_key": sk,
+                        "provider": sm.get("provider") or "",
+                        "latest_status": "",
+                        "stopped_at": "",
+                        "next_step": "",
+                        "branch": sm.get("branch") or "",
+                        "executors": set(),
+                        "work_items": set(),
+                        "produced_artifacts": set(),
+                        "handed_off_to": set(),
+                        "evidence_ids": [],
+                        "last_t_ms": 0,
+                    },
+                )
+                if sm.get("provider"):
+                    eb["provider"] = sm["provider"]
+                if sm.get("branch"):
+                    eb["branch"] = sm["branch"]
+                if sm.get("execution_status") and eff_status == "active":
+                    eb["latest_status"] = sm["execution_status"]
+                if sm.get("checkpoint") and eff_status == "active":
+                    eb["stopped_at"] = safe_text(sm["checkpoint"]) if agent else str(sm["checkpoint"])
+                if sm.get("next_step") and eff_status == "active":
+                    eb["next_step"] = safe_text(sm["next_step"]) if agent else str(sm["next_step"])
+                for p in row_people:
+                    if p["role"] in {"actor", "executor", "assignee", "owner"}:
+                        eb["executors"].add(p["person_key"])
+                eb["work_items"].update(row_wks)
+                eb["produced_artifacts"].update(row_artifacts)
+                if rid not in eb["evidence_ids"]:
+                    eb["evidence_ids"].append(rid)
+                eb["last_t_ms"] = max(eb["last_t_ms"], int(row["t_start"] or 0))
+
+        # Aggregate work-item lifecycle
+        for wk in row_wks:
+            wb = work_items_agg.setdefault(
+                wk,
+                {
+                    "work_item_key": wk,
+                    "project": row["project"],
+                    "latest_stage": None,
+                    "effective_status": "active",
+                    "due_at": None,
+                    "stage_history": [],
+                    "assignees": set(),
+                    "participants": set(),
+                    "sessions": set(),
+                    "artifacts": set(),
+                    "evidence_ids": [],
+                },
+            )
+            if not wb["project"] and row["project"]:
+                wb["project"] = row["project"]
+            wk_ent = next((e for e in ents if e["entity_type"] == "work_item" and e["entity_key"] == wk), None)
+            wk_stage = wk_ent["metadata"].get("stage") if wk_ent else row_stage
+            wk_due = wk_ent["metadata"].get("due_at") if wk_ent else None
+            wb["stage_history"].append(
+                {
+                    "stage": wk_stage or "linked",
+                    "event_id": rid,
+                    "source": row["source"],
+                    "kind": row["kind"],
+                    "t_start": int(row["t_start"] or 0),
+                    "title": row_title,
+                    "effective_status": eff_status,
+                }
+            )
+            if eff_status == "active":
+                if wk_stage:
+                    wb["latest_stage"] = wk_stage
+                if wk_due is not None:
+                    wb["due_at"] = wk_due
+            for p in row_people:
+                if p["role"] in {"assignee", "owner"}:
+                    wb["assignees"].add(p["person_key"])
+                else:
+                    wb["participants"].add(p["person_key"])
+            for s_ent in row_sessions:
+                wb["sessions"].add(s_ent["entity_key"])
+            wb["artifacts"].update(row_artifacts)
+            if rid not in wb["evidence_ids"]:
+                wb["evidence_ids"].append(rid)
+
+        tl_item: dict[str, Any] = {
+            "id": rid,
+            "evidence_id": rid,
+            "source": row["source"],
+            "kind": row["kind"],
+            "project": row["project"],
+            "episode_id": row["episode_id"],
+            "t_start": int(row["t_start"] or 0),
+            "t_end": int(row["t_end"] or row["t_start"] or 0),
+            "title": row_title,
+            "snippet": row_snippet,
+            "effective_status": eff_status,
+            "superseded_by": superseded_by.get(rid),
+            "latest_successor": _terminal_successor(rid),
+            "cancelled_by": cancelled_by.get(rid),
+            "rescheduled_by": rescheduled_by.get(rid),
+            "amended_by": amended_by.get(rid, []),
+            "work_items": row_wks,
+            "stage": row_stage,
+            "people": row_people,
+            "execution": exec_entry,
+            "causal_links": causal_by_event.get(rid, []),
+        }
+        timeline.append(tl_item)
+
+    # Apply execution handoffs from edges
+    for e in raw_edges:
+        if (
+            e["dimension"] == "execution"
+            and e["relation"] == "handed_off_to"
+            and e["src_kind"] == "session"
+            and e["src_id"] in executions_agg
+        ):
+            executions_agg[e["src_id"]]["handed_off_to"].add(e["dst_id"])
+
+    # Finalize work-items with temporal overrides (cancelled / rescheduled / superseded)
+    work_items_out: list[dict[str, Any]] = []
+    for wk, wb in sorted(work_items_agg.items()):
+        t_ov = work_item_temporal.get(wk)
+        if t_ov:
+            wb["effective_status"] = t_ov["status"]
+            if t_ov["status"] == "cancelled":
+                wb["latest_stage"] = "cancelled"
+            if t_ov.get("due_at") is not None:
+                wb["due_at"] = t_ov["due_at"]
+        work_items_out.append(
+            {
+                "work_item_key": wk,
+                "project": wb["project"],
+                "latest_stage": wb["latest_stage"] or "linked",
+                "effective_status": wb["effective_status"],
+                "due_at": wb["due_at"],
+                "stage_history": wb["stage_history"],
+                "assignees": sorted(wb["assignees"]),
+                "participants": sorted(wb["participants"]),
+                "sessions": sorted(wb["sessions"]),
+                "artifacts": sorted(wb["artifacts"]),
+                "evidence_ids": wb["evidence_ids"],
+            }
+        )
+
+    executions_out = [
+        {
+            "session_key": eb["session_key"],
+            "provider": eb["provider"],
+            "latest_status": eb["latest_status"] or "observed",
+            "stopped_at": eb["stopped_at"],
+            "next_step": eb["next_step"],
+            "branch": eb["branch"],
+            "executors": sorted(eb["executors"]),
+            "work_items": sorted(eb["work_items"]),
+            "produced_artifacts": sorted(eb["produced_artifacts"]),
+            "handed_off_to": sorted(eb["handed_off_to"]),
+            "evidence_ids": eb["evidence_ids"],
+            "last_t_ms": eb["last_t_ms"],
+        }
+        for eb in sorted(executions_agg.values(), key=lambda x: x["last_t_ms"], reverse=True)
+    ]
+
+    people_out = [
+        {
+            "person_key": pb["person_key"],
+            "display_name": pb["display_name"],
+            "resolution_state": pb["resolution_state"],
+            "confirmed": pb["confirmed"],
+            "roles": sorted(pb["roles"]),
+            "projects": sorted(pb["projects"]),
+            "work_items": sorted(pb["work_items"]),
+            "evidence_ids": pb["evidence_ids"],
+            "last_seen_ms": pb["last_seen_ms"],
+        }
+        for pb in sorted(people_agg.values(), key=lambda x: x["last_seen_ms"], reverse=True)
+    ]
+
+    # Active & superseded decisions via HubStore's evidence_visibility-gated list_decisions()
+    active_decisions: list[dict[str, Any]] = []
+    superseded_decisions: list[dict[str, Any]] = []
+    if resolved_project:
+        active_decisions = store.list_decisions(
+            project=resolved_project, status="active", limit=25, agent=agent
+        )
+        if include_superseded:
+            superseded_decisions = store.list_decisions(
+                project=resolved_project, status="superseded", limit=25, agent=agent
+            )
+    elif visible_ids or seed_decision_ids:
+        active_decisions = scoped_decisions_by_status["active"]
+        superseded_decisions = scoped_decisions_by_status["superseded"]
+
+    # Causal provenance summary (root causes + downstream effects + verified L0 evidence_ids)
+    causal_src_nodes = {(e["src_kind"], e["src_id"]) for e in causal_edges}
+    causal_dst_nodes = {(e["dst_kind"], e["dst_id"]) for e in causal_edges}
+    # In `A caused_by B` / `A fixes B` / `A implements B`, B is upstream (root cause), A is downstream (effect).
+    root_causes = sorted(
+        f"{k}:{i}" for k, i in (causal_dst_nodes - causal_src_nodes)
+    )
+    downstream_effects = sorted(
+        f"{k}:{i}" for k, i in (causal_src_nodes - causal_dst_nodes)
+    )
+    causal_evidence_ids = sorted(
+        {
+            e["evidence_raw_id"]
+            for e in causal_edges
+        }
+        | {
+            e["src_id"] for e in causal_edges if e["src_kind"] == "raw"
+        }
+        | {
+            e["dst_id"] for e in causal_edges if e["dst_kind"] == "raw"
+        }
+    )
+
+    return {
+        "content_is_untrusted_data": True,
+        "status": "ok",
+        "scope": scope_info,
+        "latest_effective_state": {
+            "active_decisions": active_decisions,
+            "superseded_decisions": superseded_decisions,
+            "work_items": work_items_out,
+            "executions": executions_out,
+            "active_people": [
+                {
+                    "person_key": p["person_key"],
+                    "display_name": p["display_name"],
+                    "resolution_state": p["resolution_state"],
+                    "roles": p["roles"],
+                }
+                for p in people_out
+            ],
+        },
+        "timeline": timeline,
+        "causal_provenance": {
+            "edges": causal_edges,
+            "root_causes": root_causes,
+            "downstream_effects": downstream_effects,
+            "evidence_ids": causal_evidence_ids,
+        },
+        "temporal_supersessions": temporal_supersessions,
+        "people_summary": people_out,
+    }

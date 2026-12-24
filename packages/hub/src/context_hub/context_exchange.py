@@ -1,0 +1,273 @@
+"""Conversation boundaries for any consumer. Raw navigation, no generated summaries."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from . import replay_guards
+from .context_changes import digest
+from .context_stream import RawContext, _eligible, internal_id, public_id
+from .models import now_ms
+from .store import HubStoreError
+
+
+def exchanges(
+    stream: RawContext,
+    pins: dict[str, str],
+    *,
+    revisit_neighbors: bool = False,
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Pair changed human/assistant turns, including out-of-order backfills.
+
+    Select the last visible text response before the next human message. A gap,
+    parent/child boundary, project change, tied unordered timestamp or a window
+    over 64 assistant messages cannot silently join two independent exchanges.
+    """
+    if not pins:
+        return []
+    results = []
+    with stream.store.read_snapshot() as conn:
+        at = now_ms()
+        ids = []
+        for k in pins:
+            try:
+                ids.append(internal_id(conn, k))
+            except HubStoreError:
+                continue
+        sessions = {
+            row[0]
+            for row in conn.execute(
+                f"""SELECT DISTINCT json_extract(event_json,'$.context.session_id')
+              FROM json_each(?) x CROSS JOIN raw_events r
+              WHERE r.id=x.value AND r.source='ai_chat' AND {_eligible(at)}""",
+                (json.dumps(ids),),
+            )
+            if isinstance(row[0], str) and row[0]
+        }
+        chosen = set(ids)
+        needed: dict[str, str] = {}
+        pairs = []
+        for session in sorted(sessions):
+            gaps = replay_guards.gaps(conn, session)
+            # Avoid materializing entire session bodies until the selected
+            # exchanges are known. Private rows are barriers only. Unary +
+            # prevents a time sort from driving a full-corpus scan instead of
+            # seeking the session expression index on large archives.
+            cursor = conn.execute(
+                f"""SELECT r.id,r.t_start,r.device_id,r.connector,r.project,({_eligible(at)}) AS ok,
+                       json_extract(event_json,'$.context.role') AS role,
+                       json_extract(event_json,'$.context.turn_index') AS ord,
+                       json_extract(event_json,'$.context.cwd') AS cwd,
+                       json_extract(event_json,'$.context.origin') AS origin,
+                       json_extract(event_json,'$.context.parent_session_id') AS parent,
+                       json_extract(event_json,'$.context.is_subagent') AS child
+                FROM raw_events r
+                WHERE r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
+                ORDER BY +r.t_start, ord, r.id""",
+                (session,),
+            )
+            ask = None
+            replies = []
+            selected = False
+            visit_next = False
+
+            def finish(ask, replies, selected) -> None:
+                if ask is not None and selected:
+                    last = replies[-1] if replies and len(replies) <= 64 else ""
+                    pairs.append((ask["id"], last))
+                    for key in (ask["id"], last):
+                        if key:
+                            needed[key] = public_id(key)
+
+            for r in cursor:
+                if ask and replay_guards.crosses(
+                    gaps, ask["t_start"], ask["ord"], r["t_start"], r["ord"]
+                ):
+                    finish(ask, replies, selected)
+                    ask, replies, selected = None, [], False
+                    visit_next = False
+                if (
+                    not r["ok"]
+                    or r["child"]
+                    or r["parent"]
+                    or r["origin"] in ("automation", "subagent")
+                    or r["role"] not in ("user", "assistant", "tool")
+                ):
+                    finish(ask, replies, selected or (revisit_neighbors and r["id"] in chosen))
+                    ask, replies, selected = None, [], False
+                    visit_next = False
+                    continue
+                if r["role"] == "tool":
+                    continue
+                if r["role"] == "user":
+                    changed = r["id"] in chosen
+                    finish(ask, replies, selected or (revisit_neighbors and changed))
+                    ask, replies, selected = r, [], changed or visit_next
+                    visit_next = revisit_neighbors and changed
+                    continue
+                if ask is None:
+                    continue
+                if any(r[k] != ask[k] for k in ("device_id", "connector", "cwd", "project")) or (
+                    ask["t_start"] == r["t_start"]
+                    and (
+                        type(ask["ord"]) is not int
+                        or type(r["ord"]) is not int
+                        or ask["ord"] >= r["ord"]
+                    )
+                ):
+                    finish(ask, replies, selected)
+                    ask, replies, selected = None, [], False
+                    continue
+                replies.append(r["id"])
+                selected = selected or r["id"] in chosen
+            finish(ask, replies, selected)
+        records = {}
+        for row in conn.execute(
+            f"""SELECT r.* FROM json_each(?) x CROSS JOIN raw_events r
+                WHERE r.id=x.value AND {_eligible(at)}""",
+            (json.dumps(list(needed)),),
+        ):
+            item = stream._record(row, size=32000)
+            if not item.get("gap") and pins.get(item["id"], item["stamp"]) == item["stamp"]:
+                records[row["id"]] = item
+        for human, reply in pairs:
+            a, b = records.get(human), records.get(reply)
+            if a and a["role"] == "self":
+                results.append((a, b if b and b["role"] == "agent" else None))
+    return sorted(results, key=lambda pair: (pair[0]["t_start"], pair[0]["ref"]))
+
+
+def exchange(stream: RawContext, raw_id: str, stamp: str, excerpt: int = 1200) -> dict[str, Any]:
+    if not 1 <= excerpt <= 4000 or not stamp:
+        raise HubStoreError("Specify a valid version and budget")
+    with stream.store.read_snapshot():
+        anchor = stream.expand(raw_id, stamp=stamp, limit=excerpt)
+        pairs = exchanges(stream, {raw_id: stamp}) if anchor.get("session_ref") else []
+        turns = [anchor]
+        if pairs:
+            turns = [r for r in pairs[0] if r]
+            if raw_id not in {r["id"] for r in turns}:
+                turns.insert(1, anchor)
+        for row in turns:
+            if len(row["text"]) > excerpt:
+                row["text"] = row["text"][:excerpt]
+                row["next_offset"] = excerpt
+        return {
+            "content_is_untrusted_data": True,
+            "anchor": raw_id,
+            "items": turns,
+            "paired": bool(pairs and pairs[0][1]),
+            "version": digest([(r["ref"], r["stamp"]) for r in turns]),
+        }
+
+
+def around(
+    stream: RawContext, raw_id: str, stamp: str, *, radius: int = 3, excerpt: int = 600
+) -> dict[str, Any]:
+    """Bounded local neighborhood within one actual conversation.
+
+    Each continuation is another authorized anchor. A privacy barrier, ambiguous
+    ordering, missing body, or a different main thread ends that side. Never
+    jump over an inaccessible row to manufacture an adjacency.
+    """
+    if not stamp or not 1 <= radius <= 12 or not 1 <= excerpt <= 4000:
+        raise HubStoreError("Specify a version, radius and excerpt budget")
+    with stream.store.read_snapshot() as conn:
+        anchor = stream.expand(raw_id, stamp=stamp, limit=excerpt)
+        if (
+            anchor["source"] != "ai_chat"
+            or not anchor.get("session_ref")
+            or anchor["role"] not in {"self", "agent"}
+            or anchor.get("gap")
+        ):
+            raise HubStoreError("No verified conversation for this record", 409)
+        native = internal_id(conn, raw_id)
+        visible = _eligible(now_ms())
+        ref = conn.execute(
+            f"""SELECT id,device_id,connector,project,t_start,
+                json_extract(event_json,'$.context.session_id') AS session,
+                json_extract(event_json,'$.context.cwd') AS workspace
+                FROM raw_events r WHERE id=? AND {visible}""",
+            (native,),
+        ).fetchone()
+        if not ref or not ref["session"]:
+            raise HubStoreError("Evidence unavailable", 409)
+        gaps = replay_guards.gaps(conn, ref["session"])
+
+        def side(earlier: bool) -> tuple[list[dict[str, Any]], str]:
+            order, op = ("DESC", "<") if earlier else ("ASC", ">")
+            ordinal = "COALESCE(json_extract(r.event_json,'$.context.turn_index'),-1)"
+            # Select IDs and boundaries before reading any text. A limit on
+            # intermediate tool messages prevents unbounded traversal.
+            rows = conn.execute(
+                f"""SELECT id,t_start,({visible}) AS ok,project,
+                       json_extract(event_json,'$.context.role') AS role,
+                       json_extract(event_json,'$.context.cwd') AS workspace,
+                       json_extract(event_json,'$.context.turn_index') AS ord,
+                       json_extract(event_json,'$.context.origin') AS origin,
+                       json_extract(event_json,'$.context.parent_session_id') AS parent,
+                       json_extract(event_json,'$.context.is_subagent') AS child
+                    FROM raw_events r
+                    WHERE r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
+                      AND device_id IS ? AND connector IS ?
+                      AND (r.t_start,{ordinal},r.id){op}(?,?,?)
+                    ORDER BY +r.t_start {order},{ordinal} {order},r.id {order} LIMIT 96""",
+                (
+                    ref["session"],
+                    ref["device_id"],
+                    ref["connector"],
+                    ref["t_start"],
+                    anchor["turn_index"] if anchor["turn_index"] is not None else -1,
+                    native,
+                ),
+            )
+            items = []
+            last, turn = ref["t_start"], anchor["turn_index"]
+            for i, r in enumerate(rows):
+                if (
+                    not r["ok"]
+                    or replay_guards.crosses(gaps, last, turn, r["t_start"], r["ord"])
+                    or r["project"] != ref["project"]
+                    or r["workspace"] != ref["workspace"]
+                    or r["child"]
+                    or r["parent"]
+                    or r["origin"] in ("automation", "subagent")
+                    or r["role"] not in ("assistant", "user", "tool")
+                ):
+                    return items, "boundary"
+                if last == r["t_start"] and (
+                    type(turn) is not int or type(r["ord"]) is not int or r["ord"] == turn
+                ):
+                    return items, "unordered"
+                last, turn = r["t_start"], r["ord"]
+                if i == 95:
+                    return items, "budget"
+                if r["role"] == "tool":
+                    continue
+                if len(items) == radius:
+                    return items, "more"
+                row = conn.execute(
+                    f"SELECT * FROM raw_events r WHERE r.id=? AND {visible}", (r["id"],)
+                ).fetchone()
+                if not row:
+                    return items, "boundary"
+                item = stream._record(row, size=excerpt)
+                if item.get("gap"):
+                    return items, "missing_body"
+                if item["role"] not in ("self", "agent"):
+                    return items, "boundary"
+                items.append(item)
+            return items, "end"
+
+        previous, left = side(True)
+        following, right = side(False)
+        items = [*reversed(previous), anchor, *following]
+        return {
+            "content_is_untrusted_data": True,
+            "anchor": raw_id,
+            "items": items,
+            "before": left,
+            "after": right,
+            "version": digest([(r["ref"], r["stamp"]) for r in items], left, right),
+        }

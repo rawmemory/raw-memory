@@ -944,7 +944,7 @@ def test_rec290_h2_browser_breakdown_cov_index_and_legacy_zero_len(tmp_path: Pat
     assert bk["mv3_connected"] is True
 
 
-def test_rec291_warehouse_chinese_alert_sanitization_and_neutrality(tmp_path: Path) -> None:
+def test_rec291_warehouse_chinese_alert_sanitization_and_neutrality(tmp_path: Path, monkeypatch) -> None:
     """REC-291: Sanitize raw English collector/debug logs into natural Chinese guidance while staying 100% platform-neutral."""
     from context_eval.workbench_channels_vault import _humanize_warehouse_alert
 
@@ -1018,7 +1018,8 @@ def test_rec291_warehouse_chinese_alert_sanitization_and_neutrality(tmp_path: Pa
     lbl_zh, msg_zh = _humanize_warehouse_alert("notes.obsidian", "同步异常", "本地知识库目录不存在，请重新选择路径")
     assert msg_zh == "本地知识库目录不存在，请重新选择路径"
 
-    # 2. End-to-end API response carries sanitized health_display_message while preserving raw health_message for diagnostics
+    # 2. Use only the synthetic collector status below, independent of the developer's iCloud inventory.
+    monkeypatch.setenv("CONTEXT_AUDIO_ICLOUD_DIR", str(tmp_path / "no-recordings"))
     HubStore(tmp_path)
     now_ms = int(time.time() * 1000)
     conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
@@ -1406,3 +1407,159 @@ function hexToMaxChannelSpread(hex) {
     assert len(out["swrFollowUpUrls"]) == 3
     assert all("include_channels=true" in u for u in out["swrFollowUpUrls"])
 
+
+
+def test_browser_config_only_updates_edited_fields_and_rejects_stale_writers(tmp_path: Path) -> None:
+    from context_collectors.browser import save_browser_config
+
+    path = tmp_path / "browser_config.json"
+    save_browser_config(path, {
+        "disabled_browsers": ["demo"], "sync_search_queries": False,
+        "enrich_timeout_s": 8.5, "enrich_batch_timeout_s": 19,
+        "blocked_domains": ["a.example"], "min_dwell_ms": 12000,
+    })
+    path.write_text(json.dumps({**json.loads(path.read_text()), "future_option": True}))
+    client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))
+    endpoint = "/api/channels/browser/config"
+    rev = client.get(endpoint).json()["revision"]
+    posted = client.post(endpoint, json={"revision": rev, "blocked_domains": ["*.b.example"]})
+    assert posted.status_code == 200
+    assert posted.json()["revision"] != rev
+    assert client.post(endpoint, json={"revision": rev, "blocked_domains": []}).status_code == 409
+    for rule in ("https://b.example/", "a,b", "", "a b", "*."):
+        assert client.post(endpoint, json={"blocked_domains": [rule]}).status_code == 422
+    data = json.loads(path.read_text())
+    assert data["blocked_domains"] == ["*.b.example"]
+    assert data["disabled_browsers"] == ["demo"] and not data["sync_search_queries"]
+    assert data["min_dwell_ms"] == 12000 and data["future_option"]
+    assert data["enrich_timeout_s"] == 8.5 and data["enrich_batch_timeout_s"] == 19
+    assert "future_option" not in posted.json()["config"]
+    path.write_text("{bad")
+    assert client.post(endpoint, json={"sync_bookmarks": True}).status_code == 503
+    assert path.read_text() == "{bad"
+    assert list(tmp_path.glob("browser_config.json.corrupt-*"))
+
+
+def test_browser_contact_expires_and_does_not_require_vault(tmp_path: Path, monkeypatch) -> None:
+    from context_eval import workbench_channels_vault as channels
+
+    tick = time.time_ns() // 1_000_000
+    client = TestClient(create_workbench_app(tmp_path, enable_plugin_scheduler=False))
+    url = "/api/v2/health?client=browser-mv3"
+    config = "/api/channels/browser/config"
+    headers = {"Origin": "chrome-extension://" + "a" * 32}
+    monkeypatch.setattr(channels, "now_ms", lambda: tick)
+    client.get(url)
+    client.get("/api/v2/health", headers=headers)
+    assert not client.get(config).json()["recent_contact"]
+    assert client.get(url, headers=headers).json() == {"status": "ok"}
+    assert client.get(config).json()["recent_contact"]
+    tick += 181_000
+    status = client.get(config).json()
+    assert not status["recent_contact"] and status["last_contact_ms"] == tick - 181_000
+    assert not status["breakdown"]["mv3_seen"]
+    signal = {"X-RawMemory-Client": "browser-mv3"}
+    client.get(url, headers={**signal, "Origin": "http://127.0.0.1:8765"})
+    assert not client.get(config).json()["recent_contact"]
+    client.get(url, headers=signal)
+    assert client.get(config).json()["recent_contact"]
+
+
+def test_browser_warehouse_controls_jsdom(tmp_path: Path) -> None:
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    html = tmp_path / "workbench.html"
+    html.write_text(TestClient(app).get("/").text)
+    script = tmp_path / "browser.cjs"
+    script.write_text(r"""
+const assert = require("node:assert/strict");
+const {JSDOM} = require("jsdom");
+const html = require("node:fs").readFileSync(process.argv[2], "utf8");
+let posts = [], recent = false, fail = false, corrupt = false;
+const config = {
+  blocked_domains: ["a.example"], local_only_domains: ["b.example"], sync_bookmarks: true,
+  sync_search_queries: false, disabled_browsers: ["demo"], min_dwell_ms: 0
+};
+const channels = {channels: [], doctors: {browser: {profiles: [
+  {browser:"Test", profile:"One", readable:true},
+  {browser:"Test", profile:"<img src=x>", readable:false, error:"Operation not permitted"}
+]}}};
+const dom = new JSDOM(html, {
+  url: "http://127.0.0.1:8765/#warehouse", runScripts:"dangerously", pretendToBeVisual:true,
+  beforeParse(w) {
+    w.matchMedia = () => ({ matches:false, addEventListener(){}, removeEventListener(){} });
+    w.fetch = async (url, opts={}) => {
+      let data = url.includes("/api/channels") ? channels : {};
+      if (url.includes("/api/channels/warehouse")) data = {sources:[]};
+      if (url === "/api/channels/browser/config") {
+        if (opts.method === "POST") {
+          posts.push(JSON.parse(opts.body));
+          if (fail) return {ok:false, json:async()=>({detail:"配置冲突"})};
+        }
+        data = {config: {...config, config_error:corrupt}, revision:"v1", breakdown:{mv3_seen:true},
+          recent_contact:recent, last_contact_ms:recent ? Date.now() : 0, ext_dist_path:'/demo/<img src=x>'};
+      }
+      return {ok:true, json:async()=>data, text:async()=>""};
+    };
+  }
+});
+const w = dom.window, doc=w.document;
+const wait = () => new Promise(res=>setTimeout(res,35));
+const el = id => doc.getElementById("whBr" + id);
+const click = name => doc.querySelector('[data-wh-cfg-action="browser-' + name + '"]').click();
+(async () => {
+  await wait();
+  w.eval("STATE").channels = channels;
+  w.openWarehouseConfig("browser");
+  await wait();
+  assert.match(el("Status").textContent, /近 3 分钟未联络，曾检测到扩展/);
+  const body = doc.getElementById("whBrowser");
+  assert.match(body.textContent, /1 \/ 2 可读/);
+  assert(body.querySelector('[data-perm="fullDiskAccess"]'));
+  assert(body.querySelector('[data-target="browser_ext"]'));
+  assert.equal(body.querySelector("img"), null);
+  assert.equal(el("MinDwell").value, "0");
+  assert.equal(el("Blocked").value, "a.example");
+  assert.equal(el("LocalOnly").value, "b.example");
+  assert(el("SyncBm").checked && !el("SyncSearch").checked);
+  el("Blocked").value = "a.example，c.example";
+  el("SyncBm").click();
+  el("SyncSearch").click();
+  recent = true;
+  click("check");
+  w._renderWarehouseConfigModal();
+  await wait();
+  assert.match(el("Status").textContent, /已连入/);
+  assert.equal(el("Blocked").value, "a.example，c.example");
+  el("MinDwell").value = "-1";
+  click("save");
+  assert.equal(posts.length,0);
+  el("MinDwell").value = "100";
+  fail = true;
+  click("save");
+  await wait();
+  assert.match(el("Result").textContent,/冲突/);
+  fail = false;
+  click("save");
+  click("save");
+  await wait();
+  assert.equal(posts.length,2);
+  assert.deepEqual(posts[1],{
+    revision:"v1",blocked_domains:["a.example","c.example"],local_only_domains:["b.example"],
+    min_dwell_ms:100,sync_bookmarks:false,sync_search_queries:true
+  });
+  assert.match(el("Result").textContent,/已保存/);
+  w.closeWarehouseConfig();
+  corrupt = true;
+  w.openWarehouseConfig("browser");
+  await wait();
+  assert.match(el("Policy").textContent,/暂停/);
+  assert(!el("Blocked"));
+  w.close();
+  process.exit(0);
+})().catch(e=>{console.error(e);process.exit(1);});
+""")
+    proc = subprocess.run(
+        ["node", str(script), str(html)], env={**os.environ, "NODE_PATH": str(_find_jsdom_node_modules())},
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

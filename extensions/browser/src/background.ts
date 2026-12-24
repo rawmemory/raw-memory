@@ -375,13 +375,28 @@ function allowed(settings: ExtensionSettings, ev: BrowserRawEvent) {
   return settings.enabled === true && mayDeliver(ev, settings);
 }
 
+const LOCAL_HUB = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+// Reuse the alarm. Signal recent contact even when no page qualifies for capture.
+// No identifiers, tab data, or pairing credentials. Never follow a redirect.
+export async function reportPresence(settings: ExtensionSettings, fetchFn: typeof fetch = fetch) {
+  const base = settings.hubUrl.replace(/\/$/, '');
+  if (settings.enabled && LOCAL_HUB.test(base)) {
+    await fetchFn(base + '/api/v2/health?client=browser-mv3', {
+      method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error',
+      headers: { 'X-RawMemory-Client': 'browser-mv3' },
+      signal: AbortSignal.timeout(3000),
+    });
+  }
+}
+
 export async function postBatchToHub(
   settings: ExtensionSettings,
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
 ): Promise<BatchPostResult> {
   const primary = settings.hubUrl.replace(/\/$/, '');
-  if (!/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(primary)) {
+  if (!LOCAL_HUB.test(primary)) {
     return { ok: false, rejected: true, status: 'invalid_endpoint' };
   }
   const endpoints = FALLBACK_URLS.includes(primary) ? new Set([primary, ...FALLBACK_URLS]) : [primary];
@@ -746,6 +761,7 @@ async function broadcastSignalState(changedWindow?: number): Promise<void> {
 if (typeof chrome !== 'undefined' && chrome.runtime?.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     void ensureAlarm();
+    void loadSettings().then(s => reportPresence(s)).catch(() => {});
     registerContextMenus();
   });
 }
@@ -753,6 +769,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onInstalled) {
 if (typeof chrome !== 'undefined' && chrome.runtime?.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     void ensureAlarm();
+    void loadSettings().then(s => reportPresence(s)).catch(() => {});
     registerContextMenus();
     void tryClaimPendingPair();
   });
@@ -768,7 +785,10 @@ if (typeof chrome !== 'undefined' && chrome.contextMenus?.onClicked) {
       const tabId = tab.id;
       void chrome.tabs.sendMessage(tabId, {
         type: 'MARK_NOTE', pageUrl: info.pageUrl, selectionText: info.selectionText,
-      }, { frameId: 0 }).then(result => flashClipBadge(tabId, result?.ok === true))
+      }, { frameId: 0 }).then(result => {
+        // A queued Note already has a local receipt. A green badge would imply Hub delivery.
+        if (!result?.spooled) return flashClipBadge(tabId, result?.ok === true);
+      })
         .catch(() => flashClipBadge(tabId, false));
     } else if (info.menuItemId === CONTEXT_MENU_CLIP_ID) {
       void handleActiveSelectionClipCommand(tab, info.selectionText);
@@ -790,6 +810,7 @@ if (typeof chrome !== 'undefined' && chrome.commands?.onCommand) {
 if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === FLUSH_ALARM) {
+      void loadSettings().then(s => reportPresence(s)).catch(() => {});
       void flushSpool();
       void tryClaimPendingPair();
     } else if (alarm.name === PAIR_CLAIM_ALARM) {

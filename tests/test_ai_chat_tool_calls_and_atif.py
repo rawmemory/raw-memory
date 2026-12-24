@@ -105,6 +105,7 @@ def test_claude_code_extracts_tool_use_and_tool_result_repro(tmp_path: Path) -> 
     assert "[tool_call: Bash]" in call_ev.content["text"]
     assert "command=pytest -q" in call_ev.content["text"]
     assert call_ev.context["has_tool_calls"] is True
+    assert call_ev.context["timestamp_status"] == "recorded"
     assert call_ev.context["tool_names"] == ["Bash"]
     assert call_ev.context.get("signal_hints") is None
 
@@ -182,6 +183,9 @@ def test_claude_code_mixed_text_and_incremental_tool_resolution(tmp_path: Path) 
     ev2, _ = parse_claude_code_records(pass2, path=jsonl, state=state1)
     assert len(ev2) == 1
     assert ev2[0].content["role"] == "tool"
+    assert ev1[0].context["timestamp_status"] == "recorded"
+    assert ev2[0].context["timestamp_status"] == "missing"
+    assert ev2[0].context["timestamp_source"] == "inherited"
     assert ev2[0].t_start == ev1[0].t_start  # inherited last_ts_ms when timestamp omitted
     assert "[tool_result: Read (exit=0)]" in ev2[0].content["text"]
     assert "def parse(): return 42" in ev2[0].content["text"]
@@ -246,7 +250,9 @@ def test_codex_extracts_function_call_and_output_repro(tmp_path: Path) -> None:
     assert "command=npm test" in call_ev.content["text"]
     assert call_ev.context["call_id"] == "call_npm_1"
     assert call_ev.context["has_tool_calls"] is True
+    assert call_ev.context["timestamp_status"] == "recorded"
 
+    assert out_ev.context["timestamp_status"] == "recorded"
     assert out_ev.content["role"] == "tool"
     assert out_ev.actor == "codex"
     assert out_ev.context["origin"] == "tool"

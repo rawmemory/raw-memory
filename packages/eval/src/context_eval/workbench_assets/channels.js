@@ -16,7 +16,7 @@ const CHANNEL_LABELS = {
 
 const CHANNEL_DESCRIPTIONS_ZH = {
   browser: "无锁同步 Chrome / Arc / Safari / Brave / Edge 浏览历史、搜索词与书签，搭配 Read for Agent 扩展记录网页摘录与高亮。",
-  ai_chat: "采集本机多款 AI 编程与对话工具的聊天记录（Antigravity、Claude Code、Codex、Cursor 等），按会话归档并自动过滤回声与重复内容。",
+  ai_chat: "按会话整理本机 AI 工具和手动导入的对话记录。",
   clipboard: "通过 Clip for Agent 伴侣同步本机剪贴板文本、代码、链接与图片元信息，自动拦截密码管理器敏感字段。",
   window: "低功耗记录 macOS 前台窗口切换与停留时长，自动过滤密码输入框与无痕浏览窗口。",
   voice: "同步 Apple Watch / iPhone 伴随录音库，或直接导入本地音频与转写稿，本机离线语音识别模型转写不上云。",
@@ -47,7 +47,8 @@ function _collectorDisplayName(collector) {
 const _PROVIDER_DISPLAY_NAMES = {
   claude_code: "Claude Code",
   "claude-code": "Claude Code",
-  claude: "Claude",
+  claude: "Claude Code",
+  "grok-bot": "Grok Bot", zcode: "ZCode", "qwen-work": "千问办公", workbuddy: "WorkBuddy",
   codex: "Codex",
   cursor: "Cursor",
   antigravity: "Antigravity",
@@ -56,7 +57,8 @@ const _PROVIDER_DISPLAY_NAMES = {
   "gemini-cli": "Gemini CLI",
   opencode: "OpenCode",
   zed: "Zed",
-  chatgpt: "ChatGPT",
+  chatgpt: "ChatGPT", "claude-web": "Claude", "gemini-web": "Gemini", "deepseek-web": "DeepSeek",
+  doubao: "豆包", kimi: "Kimi", qwen: "千问", yuanbao: "腾讯元宝",
 };
 
 function _providerDisplayName(raw) {
@@ -240,7 +242,17 @@ function _channelReadinessInfo(ch) {
     const cDoc = docs.clipcontext || {};
     const snap = cDoc.snapshot || {};
     const rawM = cDoc.raw_manifest || {};
-    const ready = Boolean(cDoc.available || snap.available || rawM.available);
+    const prod = cDoc.producer || {};
+    const hasArchive = Boolean(cDoc.available || snap.available || rawM.available);
+    const producerStopped = Boolean(prod.checked && prod.running === false);
+    if (hasArchive && producerStopped) {
+      return {
+        ready: false,
+        statusLabel: "采集端未运行",
+        hint: "检测到历史剪贴板归档，但 Clip for Agent 当前未运行。请启动 Clip for Agent.app 并在通用设置中开启「登录时启动」，避免重启后停更。",
+      };
+    }
+    const ready = hasArchive;
     return {
       ready,
       statusLabel: ready ? "已就绪" : "待配置",
@@ -248,6 +260,16 @@ function _channelReadinessInfo(ch) {
         ? ""
         : "未检测到 Clip for Agent 实时快照。请先在「应用程序」启动 Clip for Agent.app 并授予 macOS 辅助功能权限后再点击同步。",
     };
+  }
+  if (src === "window") {
+    const wDoc = docs.window || {};
+    if (wDoc.accessibility_trusted === false || wDoc.accessibility_needs_permission === true) {
+      return {
+        ready: false,
+        statusLabel: "缺少辅助功能权限",
+        hint: "近期窗口采集未获得 macOS 辅助功能权限（无法读取窗口标题与 AXDocument 文档路径）。请前往「系统设置 → 隐私与安全性 → 辅助功能」重新勾选 Raw Memory。",
+      };
+    }
   }
   return { ready: true, statusLabel: "已就绪", hint: "" };
 }
@@ -844,7 +866,14 @@ function _bindChannelsEvents(host) {
       _closeAllChannelPopovers();
       STATE.showChatConfig = false;
       renderChannels();
+    } else if (["ai-sources", "ai-import", "ai-compare"].includes(act)) {
+      _aiSourceAction(act);
+    } else if (act === "ai-list-page") {
+      loadAIChatSessions(Number(btn.dataset.offset));
+    } else if (act === "ai-turn-page") {
+      openAIChatSession(STATE.aiSelectedSessionId, false, "", Number(btn.dataset.offset));
     } else if (act === "toggle-config") {
+      STATE.aiShowSources = false;
       _closeAllChannelPopovers();
       STATE.showChatConfig = !STATE.showChatConfig;
       renderChannels();
@@ -1207,7 +1236,14 @@ function _bindChannelsEvents(host) {
   host.addEventListener("change", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element) || !host.contains(t)) return;
-    if (t.matches("#browserObjectFilters select")) {
+    if (t.id === "aiArchiveFile") {
+      STATE.aiCoverage = null;
+      STATE.aiSourceNotice = "";
+      host.querySelector("#aiCoverage")?.remove();
+      if (!STATE.aiSourceBusy) host.querySelector('[data-ch-action="ai-import"]')?.removeAttribute("disabled");
+      const notice = host.querySelector("#aiSourceNotice");
+      if (notice) notice.textContent = "";
+    } else if (t.matches("#browserObjectFilters select")) {
       browserObjectFilters(t.form);
     } else if (t.id === "voiceQuickUploadInput" || t.id === "voiceFileUpload") {
       uploadVoiceFile(t);
@@ -1663,30 +1699,64 @@ async function loadBrowserRecent() {
   }
 }
 
-async function saveBrowserConfig() {
-  const splitCsv = v => String(v || "").split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
-  const body = {
-    blocked_domains: splitCsv(document.getElementById("brBlocked")?.value),
-    local_only_domains: splitCsv(document.getElementById("brLocalOnly")?.value),
-    disabled_browsers: ((STATE.channels || {}).browser_config || {}).disabled_browsers || [],
-    sync_bookmarks: Boolean(document.getElementById("brSyncBm")?.checked),
-    sync_search_queries: Boolean(document.getElementById("brSyncSearch")?.checked),
-    min_dwell_ms: Number(document.getElementById("brMinDwell")?.value
-      ?? STATE.channels?.browser_config?.min_dwell_ms ?? 5000),
-  };
-  const duration = document.getElementById("brMinDwell");
-  if (duration && (duration.value === "" || !duration.checkValidity())) {
-    showToast("历史访问最短时长请填 0 到 600000 之间的整数");
-    return;
+function browserRules(prefix) {
+  const field = id => document.getElementById(prefix + id);
+  const dwell = field("MinDwell");
+  if (!dwell || dwell.value === "" || !dwell.checkValidity()) {
+    dwell?.focus();
+    throw new Error("历史访问最短时长请填 0 到 600000 之间的整数");
   }
-  const r = await fetch("/api/channels/browser/config", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) { showToast("保存失败"); return; }
-  await loadChannels();
-  showToast("浏览器采集与隐私规则已保存");
+  const domains = id => {
+    const input = field(id);
+    const values = input.value.split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
+    if (values.some(x => /[\s\\%/?#@*]/.test(x.replace(/^\*\./, "")))) {
+      input.focus();
+      throw new Error("请只填写域名，去掉协议、路径和空格");
+    }
+    return [...new Set(values)];
+  };
+  return {
+    blocked_domains: domains("Blocked"),
+    local_only_domains: domains("LocalOnly"),
+    sync_bookmarks: field("SyncBm").checked,
+    sync_search_queries: field("SyncSearch").checked,
+    min_dwell_ms: Number(dwell.value),
+  };
+}
+
+async function saveBrowserConfig(panel = null) {
+  const fields = panel?.querySelector("fieldset");
+  if (fields?.disabled) return;
+  const result = panel?.querySelector("#whBrResult");
+  try {
+    const body = browserRules(panel ? "whBr" : "br");
+    if (panel) {
+      body.revision = panel.dataset.revision;
+      fields.disabled = true;
+      result.textContent = "正在保存…";
+    }
+    const r = await fetch("/api/channels/browser/config", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+    });
+    const data = await r.json();
+    if (!r.ok || !data.config) {
+      throw new Error(typeof data.detail === "string" ? data.detail : "保存失败，请检查输入后重试");
+    }
+    if (!panel) {
+      await loadChannels();
+      showToast("浏览器采集与隐私规则已保存");
+    } else if (panel.isConnected) {
+      panel.dataset.revision = data.revision;
+      if (STATE.channels) STATE.channels.browser_config = data.config;
+      result.textContent = "已保存，对后续采集生效";
+    }
+  } catch (e) {
+    const message = e instanceof TypeError ? "无法保存，请检查本机服务后重试" : e.message;
+    if (result) result.textContent = message;
+    else showToast(message);
+  } finally {
+    if (fields) fields.disabled = false;
+  }
 }
 
 function _copyTextExecFallback(text) {
@@ -2235,6 +2305,7 @@ const _RAW_KIND_LABELS = {
   object_action: "内容互动",
   media_progress: "媒体播放",
   bookmark_change: "书签变化",
+  bookmark_reconcile: "恢复同步时的书签状态",
   link_follow: "链接跳转",
   page_pin: "收藏页",
   content_note: BROWSER_NOTE_LABEL,
@@ -2358,13 +2429,21 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     const r = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ collector, since_days: 14.0 }),
+      body: JSON.stringify({collector, since_days: 14.0,
+        ...(source === "ai_chat" && btnEl?.dataset.allHistory ? {all_ai_history: true} : {})}),
     });
     const res = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(res.detail || "同步失败");
     const rep = res.report || {};
     await loadChannels();
-    if (source === "ai_chat") await loadAIChatSessions();
+    if (source === "ai_chat") {
+      STATE.aiLastSync = rep;
+      await loadAIChatSessions();
+      if (rep.has_gaps || (rep.status && !["ok","idle"].includes(rep.status))) {
+        showToast("本机同步有缺口 · 新增 " + (rep.created || 0) + " 条，详情见 AI 对话设置");
+        return;
+      }
+    }
     else await loadSourceRawStream(source);
     const createdN = Number(rep.created || 0);
     const existingN = Number(rep.existing || 0);
@@ -2423,7 +2502,7 @@ function _scrollJumpTargetIntoView(source, sessionId, eventId) {
   });
 }
 
-async function loadAIChatSessions() {
+async function loadAIChatSessions(offset = 0) {
   clearTimeout(_rawQTimer);
   const reqSeq = ++_aiListReqSeq;
   const isJump = STATE.pendingJumpSource === "ai_chat" && Boolean(STATE.pendingJumpSessionId || STATE.pendingJumpEventId);
@@ -2433,6 +2512,7 @@ async function loadAIChatSessions() {
   if (!STATE.aiSessionsData) renderChannels();
   try {
     const params = new URLSearchParams({ limit: "80" });
+    if (offset > 0 && !isJump) params.set("offset", String(offset));
     if (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") params.set("provider", STATE.aiProviderFilter);
     if (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all") params.set("privacy", STATE.aiPrivacyFilter);
     if (STATE.aiQuery && STATE.aiQuery.trim()) params.set("q", STATE.aiQuery.trim());
@@ -2473,7 +2553,8 @@ async function loadAIChatSessions() {
   }
 }
 
-async function openAIChatSession(sessionId, silent, focusEventId = "") {
+async function openAIChatSession(sessionId, silent, focusEventId = "", offset = 0) {
+  if (!silent) STATE.aiShowSources = false;
   if (!sessionId) return;
   const reqSeq = ++_aiTurnReqSeq;
   const switching = STATE.aiSelectedSessionId !== sessionId;
@@ -2493,9 +2574,11 @@ async function openAIChatSession(sessionId, silent, focusEventId = "") {
   }
   try {
     const qs = new URLSearchParams({ limit: "160" });
+    if (offset > 0) qs.set("offset", String(offset));
     if (focusEventId) qs.set("focus_event_id", focusEventId);
     const res = await fetch(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}/turns?` + qs.toString()).then(r => r.json());
     if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
+      STATE.aiTurnOffset = res.offset || 0;
       STATE.aiSessionTurns = res.turns || [];
       STATE.aiSessionTotalTurns = Number(res.total_turns || STATE.aiSessionTurns.length);
     }
@@ -2570,7 +2653,7 @@ function copyAIChatThreadForAgent(title) {
     return `### ${t.role === "user" ? "我" : (t.provider || "AI")}\n${body}`;
   }).join("\n\n");
   const msg = slice.length < totalCount
-    ? `已复制最近 ${slice.length} / 共 ${totalCount} 条对话上下文到剪贴板`
+    ? `已复制本页末尾 ${slice.length} 条，会话共 ${totalCount} 条`
     : `已复制全部 ${slice.length} 条对话上下文到剪贴板`;
   copyTextVal(`# AI 对话：${title || "会话"}\n\n${text}`, msg);
 }
@@ -3304,6 +3387,20 @@ function renderFirstPartySettingsDrawer(ch) {
     const cDoc = docs.clipcontext || {};
     const snap = cDoc.snapshot || {};
     const rawM = cDoc.raw_manifest || {};
+    const prod = cDoc.producer || {};
+    const prodChecked = Boolean(prod.checked);
+    const prodRunning = prod.running === true;
+    const staleHrs = Number.isFinite(Number(cDoc.archive_age_seconds))
+      ? Math.floor(Number(cDoc.archive_age_seconds) / 3600)
+      : 0;
+    const prodChipText = !prodChecked
+      ? "待检测"
+      : prodRunning
+        ? "运行中"
+        : staleHrs >= 1
+          ? `未运行 · 已停更 ${staleHrs} 小时`
+          : "未运行";
+    const prodChipCls = !prodChecked ? "" : prodRunning ? "ok" : "amber";
     return `
       <div class="detail-head">
         <div>
@@ -3315,6 +3412,13 @@ function renderFirstPartySettingsDrawer(ch) {
       <div class="detail-scroll">
         <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
           <div class="list">
+            <div class="cfg-row">
+              <div>
+                <div style="font-size:13px;font-weight:600;">Clip for Agent 采集进程状态</div>
+                <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all;">${esc(prod.app_path || "未在应用程序目录检测到 Clip for Agent.app")}</div>
+              </div>
+              <span class="chip ${prodChipCls}">${esc(prodChipText)}</span>
+            </div>
             <div class="cfg-row">
               <div>
                 <div style="font-size:13px;font-weight:600;">Clip for Agent 实时快照源</div>
@@ -3346,7 +3450,12 @@ function renderFirstPartySettingsDrawer(ch) {
   }
 
   const doc = ch.source === "window" ? (docs.window || {}) : (docs.ai_chat || {});
-  const providers = Array.isArray(doc.providers) ? doc.providers : [];
+  const providers = Array.isArray(doc.providers) ? doc.providers
+    : Object.entries(doc.providers || {}).map(([provider, info]) => ({provider, ...info}));
+  const report = STATE.aiLastSync;
+  const reasons = {pending_tail:"文件末行尚未完成",pending_bodies:"消息正文尚未写入",malformed_records:"格式异常",read_or_delivery_error:"读取或保存失败"};
+  const gaps = Object.entries(report?.gaps || {}).flatMap(([source, details]) =>
+    Object.entries(details).map(([why, count]) => esc(_providerDisplayName(source)) + " · " + esc(reasons[why] || why) + " × " + Number(count)));
   const localizedDesc = CHANNEL_DESCRIPTIONS_ZH[ch.source] || ch.description || "";
   return `
     <div class="detail-head">
@@ -3369,7 +3478,7 @@ function renderFirstPartySettingsDrawer(ch) {
           <div class="cfg-row">
             <div>
               <div style="font-size:13px;font-weight:600;">默认隐私边界</div>
-              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">新采集条目默认采用此级别，可在任意单条详情页一键切换</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${ch.source === "ai_chat" ? "右侧为本机客户端的默认级别。网页采集与历史导入均默认仅本机可见。" : "新采集条目默认采用此级别，可在任意单条详情页一键切换"}</div>
             </div>
             <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${esc(privacyLabel(ch.default_privacy))}</span>
           </div>
@@ -3380,7 +3489,24 @@ function renderFirstPartySettingsDrawer(ch) {
             </div>
             <span class="chip mono">${esc(ch.source)}</span>
           </div>
+          ${ch.source === "window" ? `
+          <div class="cfg-row">
+            <div>
+              <div style="font-size:13px;font-weight:600;">辅助功能权限（窗口标题与 AXDocument）</div>
+              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${doc.accessibility_trusted === false || doc.accessibility_needs_permission === true ? "近期采集未获得辅助功能权限，请前往「系统设置 → 隐私与安全性 → 辅助功能」重新勾选 Raw Memory。" : "用于以平台中立方式读取前台窗口标题与当前打开文档路径。"}</div>
+            </div>
+            <span class="chip ${doc.accessibility_trusted === false || doc.accessibility_needs_permission === true ? "amber" : (doc.accessibility_trusted === true ? "ok" : "")}">${doc.accessibility_trusted === false || doc.accessibility_needs_permission === true ? "未授权 · 需重新勾选" : (doc.accessibility_trusted === true ? "已授权" : "待观测")}</span>
+          </div>
+          ` : ""}
         </div>
+        ${ch.source === "ai_chat" ? `
+          <div class="list"><div class="list-pad">
+            <strong>本机历史范围</strong>
+            <p>日常同步检查最近 14 天更新的文件。补齐历史会额外检查更早的本机文件，首次读取可能较慢。网页对话请从「历史导入」导入。</p>
+            <button class="md-btn md-btn--outlined md-btn--compact" data-ch-action="sync-first-party" data-collector="ai_chat" data-source="ai_chat" data-all-history="1">补齐本机历史</button>
+            ${report ? `<p>上次手动同步 · 新增 ${Number(report.created||0)} 条 · 更新 ${Number(report.updated||0)} 条 · 已有 ${Number(report.existing||0)} 条</p>
+              ${gaps.length ? gaps.join("<br>") : report.has_gaps || !["ok","idle"].includes(report.status) ? "同步未完成，请检查数据源状态。" : ""}` : ""}
+          </div></div>` : ""}
         ${providers.length ? `
           <div class="list">
             <div class="list-pad" style="padding-bottom:6px;"><strong style="font-size:13px;">已探测到的本机 AI 对话客户端</strong></div>
@@ -3741,6 +3867,8 @@ function browserEvidenceDetails(ev, visit, folder) {
   if (ev.bookmark_ref) refs.push("书签 " + ev.bookmark_ref.slice(0, 6));
   if (folder) fields.push("收藏夹 " + folder);
   if (visit?.bookmark?.folder) fields.push("最近快照在 " + visit.bookmark.folder);
+  if (ev.bookmark_state === "absent") fields.push("恢复同步后的快照中未见此书签");
+  if (ev.bookmark_state === "present") fields.push("恢复同步后的快照中仍有此书签");
   if (changes[ev.bookmark_change]) fields.push("对比书签文件发现" + changes[ev.bookmark_change]);
   if (incoming.from_visit_ref) {
     fields.push(incoming.navigation_source === "opener_tab" ? "新标签打开" : "同标签跳转");
@@ -4233,7 +4361,7 @@ function renderBrowserWorkspace(ch) {
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
-                              ${["content_note", "page_activity", "reading_progress", "feed_view", "feed_reaction", "object_view", "object_action", "media_progress", "bookmark_change", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
+                              ${["content_note", "page_activity", "reading_progress", "feed_view", "feed_reaction", "object_view", "object_action", "media_progress", "bookmark_change", "bookmark_reconcile", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
                               <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
                               <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
                                 <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
@@ -4432,6 +4560,182 @@ function _groupVoiceSpansIntoParagraphs(spans) {
   return out;
 }
 
+function _aiCoverageReport(data) {
+  if (!data) return "";
+  const ratio = (matched, total, empty = "无可比 ID") => total
+    ? matched + " / " + total + "（" + Math.floor(matched * 1000 / total) / 10 + "%）"
+    : empty;
+  const line = (unit, row) => `<p><b>${unit}匹配　${esc(ratio(row.matched, row.reference))}</b><br>
+    文件中未匹配 ${esc(String(row.export_only))} · 仅网页 ${esc(String(row.web_only))}</p>`;
+  const summary = ({sessions, messages: m}) => {
+    const details = [
+      "未匹配消息中，已有本地归档但无同 ID 网页证据 " + m.stored_archive_only + " 条",
+      "可比 ID 中，网页缺可靠时间 " + m.web_undated + " 条（含冲突 " + m.time_conflict + " 条），文件缺时间 " + m.export_undated + " 条",
+      "匹配消息中，网页缺可靠时间 " + m.matched_undated + " 条",
+      "无可比 ID 的消息，网页 " + m.web_without_id + " 条，文件 " + m.export_without_id + " 条",
+      "排除其他分支 " + m.alternate + " 条及已删除或过期 " + m.withdrawn + " 条",
+      "文件中分支不明 " + m.unknown_branch + " 条，网页 ID 有歧义 " + m.ambiguous_web_id + " 条",
+      "网页同一位置出现多条消息，无法核实顺序 " + m.order_conflict + " 条",
+    ];
+    const checks = [["角色", "role"], ["正文", "body"], ["时间", "time"], ["顺序", "order"]];
+    return `${line("会话", sessions)}${line("消息", m)}
+      <p><b>逐条核实　${esc(ratio(m.verified, m.visible_reference, "无可核对消息"))}</b></p>
+      <ul>${checks.map(([name,key]) => {
+        const checked = m[key + "_checked"], mismatch = m[key + "_mismatch"];
+        return "<li>" + esc(name + "可核对 " + checked + " 条，不符 " + mismatch + " 条，未核验 " + (m.visible_reference - checked) + " 条") + "</li>";
+      }).join("")}</ul>
+      <details><summary>查看缺口与排除项</summary><ul>${details.map(s => "<li>" + esc(s) + "</li>").join("")}</ul></details>`;
+  };
+  const warnings = Object.entries(data.warnings || {}).map(([k, n]) => (_aiWarnings[k] || k) + " " + n);
+  const sites = Object.entries(data.by_provider || {});
+  const scope = data.reference_type === "archive" && data.archive_scope;
+  const inventory = scope ? `<p>已识别原始记录 ${esc(String(scope.records))} 条，其中空记录 ${esc(String(scope.empty_records))} 条，共 ${esc(String(scope.nodes))} 个原始节点。节点可能重复、隐藏或包含多条消息。</p>
+    <p>去重后有正文 ${esc(String(scope.body_turns))} 条，仅附件 ${esc(String(scope.attachment_only))} 条，正文无法确认 ${esc(String(scope.ambiguous_body))} 条。后两类只参与核对，不导入正文。</p>` : "";
+  return `<div id="aiCoverage" role="status" class="md-surface-card" style="padding:16px">
+    <strong>${esc(data.providers.map(_providerDisplayName).join("、"))} · ${data.reference_type === "archive" ? "导出文件" : "独立清单"}核对</strong>
+    ${inventory}
+    ${summary(data)}
+    ${sites.length > 1 ? sites.map(([site, report]) => `<details><summary>${esc(_providerDisplayName(site))}</summary>${summary(report)}</details>`).join("") : ""}
+    ${warnings.length ? `<p>文件解析提示 · ${esc(warnings.join(" · "))}</p>` : ""}
+    <p>匹配率按文件中的可比原生 ID 计算。消息还需会话和角色相同。逐条核实也计入缺少 ID 或正文待确认的消息。只有当前分支、ID、角色、脱敏后正文、原始时间（相差不超过 1 秒）和可见位置都能核对且一致，才算核实。</p>
+    <p>缺少独立网页证据的字段保留为未核验。结果只反映所选文件的范围，不能证明完整账号历史、附件或脱敏前的内容。</p>
+  </div>`;
+}
+
+function _aiWebPanel() {
+  const busy = STATE.aiSourceBusy ? "disabled" : "";
+  return `
+    <div class="detail-head ch-dhead">
+      <div class="ch-dhead-l">
+        <div class="ch-dhead-title"><span class="ch-dhead-title-txt">历史导入</span><span class="chip amber">仅本机</span></div>
+        <div class="ch-dhead-sub">选择导出文件在本机核对。导入前可先查看缺失和重复的记录。</div>
+      </div>
+      <button class="ch-ghost-btn" data-ch-action="ai-sources">返回会话</button>
+    </div>
+    <div class="detail-scroll">
+      <div style="display:grid;gap:16px;max-width:690px;margin:auto;padding:22px;line-height:1.65">
+        <section class="md-surface-card" style="padding:20px">
+          <strong>核对或导入历史对话</strong>
+          <p>选择 ChatGPT、Claude、DeepSeek 或 Gemini Takeout 导出的 JSON 或 ZIP，最大 128 MiB。文件在本机解析，重复导入会核对已有消息。部分导出只含提问。</p>
+          <p>核对时只统计差异，不导入。请选同一账号、工作区和时间范围的文件。本机按平台汇总，其他账号或新增会话可能计入「仅网页」。</p>
+          <details>
+            <summary>没有官方导出文件时，如何用独立清单核对？</summary>
+            <p>将其他来源的当前分支记录整理成以下 JSON 文件。请勿使用本机采集结果作为参考。清单只用于核对。</p>
+            <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{"schema":"ai-chat-reference-v1","sessions":[{"provider":"chatgpt","session_id":"sample","messages":[{"id":"sample-1","role":"user","text":"示例","at":1700000000000,"index":0}]}]}</pre>
+            <p>站点可填 chatgpt、claude-web、deepseek-web、gemini-web、doubao、kimi、qwen、yuanbao。每个会话填写一次。只核对会话时，messages 填 []。</p>
+            <p>每条消息必填角色 user 或 assistant。原生消息 ID、正文、原始发送时间（毫秒）和从 0 开始的可见位置缺失时省略，缺失字段不会计为已核实。</p>
+          </details>
+          <input style="display:block;margin:12px 0;max-width:100%;color:inherit" type="file" id="aiArchiveFile" accept=".zip,.json" aria-label="选择历史对话文件" ${busy}>
+          <button class="md-btn md-btn--tonal md-btn--compact" data-ch-action="ai-compare" ${busy}>核对网页覆盖率</button>
+          <button class="md-btn md-btn--tonal md-btn--compact" data-ch-action="ai-import" ${STATE.aiCoverage?.reference_type === "ai-chat-reference-v1" ? "disabled" : busy}>导入到本机</button>
+        </section>
+        ${_aiCoverageReport(STATE.aiCoverage)}
+        <div role="status" id="aiSourceNotice">${esc(STATE.aiSourceNotice || "")}</div>
+      </div>
+    </div>`;
+}
+
+async function _aiSourceAction(action) {
+  const root = "/api/channels/ai_chat/";
+  if (action === "ai-sources") {
+    STATE.aiShowSources = !STATE.aiShowSources;
+    STATE.showChatConfig = false;
+    renderChannels();
+    return;
+  }
+  if (STATE.aiSourceBusy) return;
+  const compare = action === "ai-compare";
+  if (action !== "ai-import" && !compare) return;
+  const input = document.getElementById("aiArchiveFile");
+  const file = input?.files?.[0];
+  if (!file || !file.size || file.size > 128 * 1024 * 1024) { showToast("请选择不超过 128 MiB 的 JSON 或 ZIP 文件"); return; }
+  const opts = {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file};
+  STATE.aiSourceBusy = true;
+  STATE.aiCoverage = null;
+  STATE.aiSourceNotice = "正在本机解析并核对历史消息…";
+  renderChannels();
+  try {
+    const response = await fetch(root + (compare ? "archive/coverage" : "archive"), opts);
+    if (!response.ok) {
+      if (compare) {
+        STATE.aiSourceNotice = response.status === 422
+          ? "无法核对，请检查文件格式、重复项和大小。"
+          : "核对失败，未导入任何记录。请检查本机服务后重试。";
+        return;
+      }
+      STATE.aiSourceNotice = (response.status === 422 ? "没有找到可导入的对话。请检查官方导出文件。独立清单仅供核对。" : "导入未完成。可用同一文件重试，已保存的消息会去重。");
+      return;
+    }
+    const data = await response.json();
+    if (compare) {
+      if (!Array.isArray(data.providers) || !data.messages || !data.sessions) throw new Error();
+      STATE.aiCoverage = data;
+      STATE.aiSourceNotice = data.reference_type === "archive"
+        ? "已完成只读核对。需要补入记录时，请另点「导入到本机」。"
+        : "已完成只读核对。独立清单不会写入本机对话库。";
+    } else {
+      const warnings = Object.entries(data.warnings || {}).map(([key,n]) => (_aiWarnings[key] || key) + " " + n);
+      STATE.aiSourceNotice = [
+        (data.providers || []).map(_providerDisplayName).join("、") + " · " + data.sessions + " 个会话",
+        "新增 " + (data.created || 0), "更新 " + (data.updated || 0), "已存在 " + (data.existing || 0),
+        "已删除跳过 " + (data.deleted_skipped || 0), "冲突 " + (data.conflicts || 0), ...warnings
+      ].join(" · ");
+      await loadAIChatSessions().catch(() => { STATE.aiSourceNotice += " · 请刷新会话列表"; });
+    }
+  } catch {
+    STATE.aiSourceNotice = "本机服务无响应，请检查连接后重试。";
+  } finally {
+    STATE.aiSourceBusy = false;
+    renderChannels();
+    // A comparison does not import. Keep the owner's exact selection for
+    // an explicit follow-up without ever persisting a File in global state.
+    if (compare && input) document.getElementById("aiArchiveFile")?.replaceWith(input);
+  }
+}
+
+const _aiWarnings = {
+  attachments_omitted: "未导入附件", missing_timestamp: "缺少发送时间", unrecognized_record: "未识别记录",
+  duplicate_message: "文件内重复", missing_thread_id: "缺少会话 ID", missing_activity_reply: "仅含提问",
+  missing_active_branch: "未提供当前分支", missing_session_id: "缺少会话 ID", missing_message_id: "缺少消息 ID",
+  missing_parent: "缺少上文", parent_cycle: "分支引用异常", redacted_turn: "隐私过滤",
+  invalid_node: "异常消息", unsupported_role: "不支持的角色", unsupported_content: "不支持的内容",
+  empty_or_filtered: "空白或已过滤", unsupported_fragment: "不支持的内容片段", unrecognized_activity: "未识别的活动",
+};
+
+function _aiTime(t, status) {
+  if (status === "conflict") return "原始时间冲突";
+  if (!t || status === "missing") return "时间未知";
+  const prefix = status === "observed_only" ? "首次看到 " : status === "activity" ? "活动记录 " : "";
+  return prefix + fmtTimeShort(t);
+}
+
+function _aiEvidence(t) {
+  if (!t.capture_method) return "";
+  const flags = [t.capture_method === "archive" ? "导出文件" : t.capture_method === "local_store" ? "本机记录" : t.history ? "网页历史同步" : "网页可见内容"];
+  if (t.timestamp_status === "recorded") {
+    if (t.timestamp_source === "web_dom") flags.push("网页标注时间");
+    if (t.timestamp_source === "web_rendered") flags.push("消息创建时间");
+  }
+  if (t.branch_status === "alternate") flags.push("其他分支");
+  if (t.truncated) flags.push("正文已截断");
+  const saved = t.preview_positions?.length || 0;
+  if (saved) flags.push("本机图片预览 " + saved + " 张");
+  if (t.attachment_count > saved) flags.push("附件未保存 " + (t.attachment_count - saved) + " 项");
+  if (t.prompt_missing) flags.push("未找到对应提问");
+  else if (t.incomplete && !t.truncated && !t.attachment_count) flags.push("有缺口");
+  return '<div style="font-size:11px;color:var(--muted);margin-bottom:6px">' + flags.join(" · ") + '</div>';
+}
+
+function _aiPager(kind, offset, size, total) {
+  if (total <= size) return "";
+  const link = (value, text, disabled) => `<button class="ch-ghost-btn" data-ch-action="${kind}" data-offset="${value}" ${disabled ? "disabled" : ""}>${text}</button>`;
+  return `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px">
+    ${link(Math.max(0,offset-size), "上一页", !offset)}
+    <span class="mono">${offset+1}–${Math.min(total,offset+size)} / ${total}</span>
+    ${link(offset+size, "下一页", offset+size >= total)}</div>`;
+}
+
+
 function renderAIChatWorkspace(ch) {
   const sData = STATE.aiSessionsData || { total_sessions: 0, total_turns: (ch.counts || {}).total || 0, by_provider: {}, sessions: [] };
   const sessions = sData.sessions || [];
@@ -4441,7 +4745,9 @@ function renderAIChatWorkspace(ch) {
   const turns = cur && cur.session_id === STATE.aiSelectedSessionId ? (STATE.aiSessionTurns || []) : [];
 
   let rightHtml = "";
-  if (STATE.showChatConfig) {
+  if (STATE.aiShowSources) {
+    rightHtml = _aiWebPanel();
+  } else if (STATE.showChatConfig) {
     rightHtml = renderFirstPartySettingsDrawer(ch);
   } else if (cur) {
     const isMixed = cur.privacy_state === "mixed" || ((cur.shareable_count || 0) > 0 && (cur.local_only_count || 0) > 0);
@@ -4467,7 +4773,7 @@ function renderAIChatWorkspace(ch) {
             <span class="ai-turn-who">
               <span>${isUser ? "我" : esc(_providerDisplayName(t.provider || cur.provider || "AI"))}</span>
               <span class="mono" style="font-weight:400;color:var(--muted);">#${Number(t.turn_index ?? idx) + 1}</span>
-              <span class="mono" style="font-weight:400;color:var(--muted);">${esc(fmtTimeShort(t.t_start))}</span>
+              <span class="mono" style="font-weight:400;color:var(--muted);">${esc(_aiTime(t.t_start, t.timestamp_status))}</span>
               ${isMixed ? `<span class="chip ${tIsLocal ? "amber" : "ok"}" style="height:17px;font-size:10px;padding:0 5px;">${tIsLocal ? "仅本机" : "已放行"}</span>` : ""}
               ${_renderDerivedMemoryBadge(t, { compact: true })}
             </span>
@@ -4479,7 +4785,11 @@ function renderAIChatWorkspace(ch) {
               </span>
             </div>
           </div>
+          ${_aiEvidence(t)}
           ${bodyHtml}
+          ${(t.preview_positions || []).filter(i => Number.isInteger(i) && i >= 1 && i <= 6).map(i =>
+            `<figure style="margin:8px 0"><img loading="lazy" referrerpolicy="no-referrer" style="max-width:100%;max-height:440px" src="/api/channels/ai_chat/preview/${encodeURIComponent(t.id)}/${i}" alt="图片 ${i} 预览不可用"><figcaption>图片 ${i} · 本机预览</figcaption></figure>`
+          ).join("")}
         </article>`;
     };
 
@@ -4537,7 +4847,7 @@ function renderAIChatWorkspace(ch) {
           <div class="ch-dhead-sub">
             <span>共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次提问）</span>
             <span>·</span>
-            <span>最近 ${esc(fmtTimeShort(cur.last_t_start))}</span>
+            <span>${esc(_aiTime(cur.last_t_start, cur.last_time_status))}</span>
             <span>·</span>
             <span>${isMixed ? `已放行 ${fmtNum(cur.shareable_count || 0)} / 仅本机 ${fmtNum(cur.local_only_count || 0)}` : (isAllow ? "已对 Agent 生效" : "仅本机私密隔离")}</span>
           </div>
@@ -4560,7 +4870,7 @@ function renderAIChatWorkspace(ch) {
         ${STATE.aiSessionLoading && !turns.length
           ? _rmSkeletonDetailHtml("正在加载对话上下文…")
           : (turns.length
-              ? `<div class="ai-thread">${threadBlocks.join("")}</div>`
+              ? `<div class="ai-thread">${_aiPager("ai-turn-page", STATE.aiTurnOffset || 0, 160, STATE.aiSessionTotalTurns || 0)}${threadBlocks.join("")}${_aiPager("ai-turn-page", STATE.aiTurnOffset || 0, 160, STATE.aiSessionTotalTurns || 0)}</div>`
               : `<div class="empty">该会话暂无可展示的对话消息</div>`)}
       </div>
     `;
@@ -4604,6 +4914,7 @@ function renderAIChatWorkspace(ch) {
               <span class="ch-rail-cnt mono">${STATE.aiSessionLoading && !sData.total_sessions && !sessions.length ? "…" : fmtCompact(sData.total_sessions || sessions.length)}</span>
             </div>
             <div class="ch-rail-acts">
+              <button type="button" class="ch-ghost-btn is-primary" data-ch-action="ai-sources" aria-expanded="${!!STATE.aiShowSources}">历史导入</button>
               <button type="button" class="ch-icon-btn ${STATE.showChatConfig ? "is-active" : ""}" data-ch-action="toggle-config" aria-label="AI 对话设置" title="AI 对话设置">${_CH_SVG.gear}</button>
               ${_buildSyncButtonHtml(ch)}
             </div>
@@ -4623,12 +4934,13 @@ function renderAIChatWorkspace(ch) {
                 ${aiPrivacyPopHtml}
               </div>`}
         </div>
+        ${_aiPager("ai-list-page", sData.offset || 0, 80, sData.matched_sessions || 0)}
         <div class="mid-scroll">
           ${STATE.aiSessionLoading && !sessions.length
             ? _rmSkeletonListHtml(6)
             : (sessions.length
                 ? sessions.map(s => {
-                    const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig;
+                    const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig && !STATE.aiShowSources;
                     const isMixed = s.privacy_state === "mixed" || ((s.shareable_count || 0) > 0 && (s.local_only_count || 0) > 0);
                     const isAllow = s.privacy_tier !== "local_only";
                     const rowTitle = _cleanDisplayTitle(s.title);
@@ -4640,8 +4952,8 @@ function renderAIChatWorkspace(ch) {
                         </div>
                         <div class="ch-mid-preview">${esc(_cleanInlineDisplayText(s.preview || ""))}</div>
                         <div class="ch-mid-foot">
-                          <span class="ch-mid-foot-l">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 轮${isMixed ? " · 混合" : ""}</span>
-                          <span class="mono" style="flex:none;">${esc(fmtTimeShort(s.last_t_start))}</span>
+                          <span class="ch-mid-foot-l">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 条${isMixed ? " · 混合" : ""}</span>
+                          <span class="mono" style="flex:none;">${esc(_aiTime(s.last_t_start, s.last_time_status))}</span>
                         </div>
                       </button>`;
                   }).join("")
@@ -6737,6 +7049,12 @@ function _bindWarehouseConfigEvents() {
     } else if (act === "reveal-path") {
       const target = btn.dataset.target || "audio_icloud";
       if (typeof revealChannelPath === "function") await revealChannelPath(target);
+    } else if (act === "browser-check") {
+      await _checkBrowserConnection();
+    } else if (act === "browser-save") {
+      await saveBrowserConfig(btn.closest("#whBrowser"));
+    } else if (act === "browser-copy-page" || act === "browser-copy-path") {
+      await copyTextVal(btn.dataset.value || "chrome://extensions", "已复制");
     } else if (act === "voice-toggle-auto-download") {
       await _saveVoiceICloudPolicy({ auto_download_recent: btn.dataset.next === "1" });
     } else if (act === "voice-toggle-auto-evict") {
@@ -7006,6 +7324,103 @@ function _resolveVoiceICloudState(ws) {
   };
 }
 
+function _browserWarehousePanel() {
+  const doc = STATE.channels?.doctors?.browser || {};
+  const profiles = Array.isArray(doc.profiles) ? doc.profiles : [];
+  const readable = profiles.filter(p => p.readable).length;
+  const permission = doc.pending_permission || profiles.some(p =>
+    !p.readable && /permission|not permitted|access denied|权限|拒绝/i.test(p.error || ""));
+  return `<div class="wh-browser" id="whBrowser">
+    <section class="wh-cfg-sec">
+      <div class="wh-cfg-sec-hd">
+        <span>Read for Agent</span>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="browser-check">重新检测</button>
+      </div>
+      <div id="whBrStatus" role="status">正在检测扩展…</div>
+      <details id="whBrSetup"><summary>从本机加载扩展</summary>
+        <div id="whBrDist"></div>
+        <p>在浏览器地址栏打开 <code>chrome://extensions</code>，开启开发者模式。点「加载已解压的扩展程序」，选中 <code>dist</code> 文件夹，再回到这里重新检测。</p>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="browser-copy-page">复制扩展管理页地址</button>
+      </details>
+    </section>
+    <div id="whBrPolicy" class="wh-cfg-sec"></div>
+    <section class="wh-cfg-sec">
+      <div class="wh-cfg-sec-hd">
+        <span>本机历史档案 · ${readable} / ${profiles.length} 可读</span>
+        ${permission ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="open-perm" data-perm="fullDiskAccess">检查磁盘权限</button>` : ""}
+      </div>
+      ${profiles.map(p => `<div class="wh-br-row">
+        <span>${esc(p.browser)} · ${esc(p.profile)}${p.bookmarks_available ? " · 含书签" : ""}</span>
+        <span class="chip ${p.readable ? "ok" : "amber"}">${p.readable ? "可读" : "不可读"}</span>
+      </div>`).join("") || (doc.pending_permission ? "正在等待系统授权。" : "暂未发现本机历史档案。")}
+    </section>
+  </div>`;
+}
+
+function _browserPolicyFields(config) {
+  return `<fieldset>
+    <legend>隐私与历史同步</legend>
+    <div class="wh-br-domains">
+      <label>屏蔽域名
+        <input type="text" id="whBrBlocked" spellcheck="false" autocomplete="off" value="${esc(config.blocked_domains.join(", "))}">
+      </label>
+      <label>仅本机域名
+        <input type="text" id="whBrLocalOnly" spellcheck="false" autocomplete="off" value="${esc(config.local_only_domains.join(", "))}">
+      </label>
+    </div>
+    <div class="settings-row-s">多个域名用逗号隔开。规则包含子域名，屏蔽优先。已有记录保持原状。</div>
+    <div class="wh-br-options">
+      <label><input type="checkbox" id="whBrSyncBm" ${config.sync_bookmarks ? "checked" : ""}>同步书签</label>
+      <label><input type="checkbox" id="whBrSyncSearch" ${config.sync_search_queries ? "checked" : ""}>同步搜索词</label>
+      <label>历史访问最短时长 <input type="number" id="whBrMinDwell" min="0" max="600000" step="1" required value="${esc(String(config.min_dwell_ms))}"> 毫秒</label>
+    </div>
+    <div class="wh-br-row">
+      <span id="whBrResult" role="status"></span>
+      <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="browser-save">保存规则</button>
+    </div>
+  </fieldset>`;
+}
+
+async function _checkBrowserConnection() {
+  const panel = document.getElementById("whBrowser");
+  if (!panel || panel.dataset.checking) return;
+  const status = panel.querySelector("#whBrStatus");
+  const policy = panel.querySelector("#whBrPolicy");
+  const button = panel.querySelector('[data-wh-cfg-action="browser-check"]');
+  panel.dataset.checking = "1";
+  button.disabled = true;
+  status.textContent = "正在检测扩展…";
+  try {
+    const r = await fetch("/api/channels/browser/config", { cache: "no-store" });
+    if (!r.ok) throw new Error();
+    const data = await r.json();
+    if (!panel.isConnected || STATE.warehouseConfigSource !== "browser") return;
+    const last = data.last_contact_ms ? new Date(data.last_contact_ms).toLocaleTimeString("zh-CN", {hour12: false}) : "";
+    status.textContent = data.recent_contact ? `最近已连入 · 上次联络 ${last}` :
+      (last || data.breakdown?.mv3_seen ? "近 3 分钟未联络，曾检测到扩展。" : "暂未检测到扩展。启用后请等一分钟再检测。");
+    const path = data.ext_dist_path;
+    panel.querySelector("#whBrDist").innerHTML = path ? `
+      <p class="mono">${esc(path)}</p>
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-cfg-action="reveal-path" data-target="browser_ext">在访达中打开</button>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="browser-copy-path" data-value="${esc(path)}">复制路径</button>` :
+      "未找到本机扩展目录。请先解压 Read for Agent 安装包。";
+    if (!data.config || data.config.config_error) {
+      policy.textContent = "隐私配置不可读，采集已暂停。请修复配置后重新检测。";
+    } else if (!policy.querySelector("fieldset")) {
+      panel.dataset.revision = data.revision;
+      policy.innerHTML = _browserPolicyFields(data.config);
+      policy.querySelector("fieldset").addEventListener("input", () => {
+        policy.querySelector("#whBrResult").textContent = "尚未保存";
+      });
+    }
+  } catch {
+    status.textContent = "检测失败，请检查本机服务后重试。";
+  } finally {
+    delete panel.dataset.checking;
+    button.disabled = false;
+  }
+}
+
 function openWarehouseConfig(source) {
   _bindWarehouseConfigEvents();
   _stopVoiceBackfillPoll();
@@ -7023,6 +7438,7 @@ function openWarehouseConfig(source) {
 function closeWarehouseConfig() {
   _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = null;
+  document.getElementById("whBrowser")?.remove();
   const modal = document.getElementById("whConfigModal");
   if (modal) modal.classList.add("hidden");
 }
@@ -7176,6 +7592,8 @@ function _renderWarehouseConfigModal() {
           </div>
         </div>
       </div>`;
+  } else if (src === "browser") {
+    bodySection = _browserWarehousePanel();
   } else if (src === "calendar.local") {
     bodySection = `
       <div class="wh-cfg-sec">
@@ -7278,14 +7696,23 @@ function _renderWarehouseConfigModal() {
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="sync-one" data-source="${esc(src)}">立即同步</button>
       </div>
     </div>
-    <div class="wh-cfg-kpis">
+    ${src === "browser" ? "" : `<div class="wh-cfg-kpis">
       <div class="wh-cfg-kv"><div class="wh-cfg-k">有效 Context</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.effective : 0))} 条</div></div>
       <div class="wh-cfg-kv"><div class="wh-cfg-k">原始入仓</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.total : 0))} 条</div></div>
       <div class="wh-cfg-kv"><div class="wh-cfg-k">有效率</div><div class="wh-cfg-v">${ws && ws.total > 0 ? `${rate}%` : "—"}</div></div>
-    </div>
+    </div>`}
     ${bodySection}
   `;
+  // Periodic warehouse refresh must not discard a privacy draft, selection or focus.
+  const draft = src === "browser" && body.querySelector("#whBrowser");
+  if (draft) {
+    const top = document.createElement("template");
+    top.innerHTML = html;
+    body.querySelector(".wh-cfg-top").replaceWith(top.content.querySelector(".wh-cfg-top"));
+    return;
+  }
   patchInnerHtmlPreservingState(body, html);
+  if (src === "browser") _checkBrowserConnection();
 }
 
 // ==================== Debug Mode Only: L0 Raw Ingestion Inspector ====================

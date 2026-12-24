@@ -88,6 +88,10 @@
       }
     },
     "anchors": {"type": "array", "items": {"type": "string"}},
+    "signal_hint": {"enum": ["high", "normal", "low"]},
+    "signal_strength": {"enum": ["passive", "reference", "annotated", "authored", "published", "low", "normal", "high"]},
+    "artifact_stage": {"enum": ["viewed", "downloaded", "draft", "annotated", "edited", "exported", "published"]},
+    "project_hint": {"type": "string", "maxLength": 160},
     "attention": {"type": "number", "minimum": 0, "maximum": 1},
     "episode_id": {"type": "string", "description": "Optional behavior episode / workflow identifier"},
     "links": {

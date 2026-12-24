@@ -19,11 +19,13 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from context_hub.models import RawEventIn, now_ms
+from context_hub.privacy import sanitize_origin_path_url
 
 from .runtime import (
     CheckpointBackend,
@@ -97,6 +99,341 @@ _IDE_APPS = frozenset(
     }
 )
 _HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
+_HOME_USER_RE = re.compile(r"^/Users/[^/]+(?P<rest>/.*)?$")
+_DOC_EXT_RE = re.compile(r"^[a-z0-9]{1,16}$")
+_SENSITIVE_DOC_FILENAMES = frozenset(
+    {
+        ".env",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials",
+        "vault.sqlite3",
+        "login data",
+        "cookies",
+        "keychain.db",
+        "login.keychain-db",
+    }
+)
+_SENSITIVE_DOC_EXTENSIONS = frozenset(
+    {
+        "pem",
+        "key",
+        "p12",
+        "pfx",
+        "kdbx",
+        "keychain",
+        "keychain-db",
+        "1pux",
+        "opvault",
+    }
+)
+_SENSITIVE_DOC_PATH_SEGMENTS = frozenset(
+    {
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        "keychains",
+        "passwords",
+        "secrets",
+        "credentials",
+    }
+)
+_SENSITIVE_DOC_URL_DOMAINS = (
+    "1password.com",
+    "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "pass.proton.me",
+)
+_GENERIC_PATH_DIRS = frozenset(
+    {
+        "",
+        "/",
+        "~",
+        "users",
+        "home",
+        "desktop",
+        "documents",
+        "downloads",
+        "library",
+        "applications",
+        "movies",
+        "music",
+        "pictures",
+        "public",
+        "mobile documents",
+        "com~apple~clouddocs",
+        "icloud drive",
+        "src",
+        "source",
+        "sources",
+        "packages",
+        "package",
+        "pkg",
+        "lib",
+        "app",
+        "apps",
+        "docs",
+        "doc",
+        "tests",
+        "test",
+        "scripts",
+        "bin",
+        "dist",
+        "build",
+        "out",
+        "assets",
+        "resources",
+        "native",
+        "web",
+        "frontend",
+        "backend",
+        "server",
+        "client",
+        "internal",
+        "cmd",
+        "config",
+        "configs",
+        "data",
+        "tmp",
+        "private",
+        "var",
+        "etc",
+        "opt",
+        "usr",
+        "volumes",
+        "projects",
+        "project",
+        "code",
+        "dev",
+        "developer",
+        "workspace",
+        "workspaces",
+        "work",
+        "repos",
+        "repo",
+        "git",
+        "github",
+        "gitlab",
+        "worktrees",
+        ".worktrees",
+        "orca",
+    }
+)
+_PROJECT_CONTAINER_DIRS = frozenset(
+    {
+        "workspaces",
+        "workspace",
+        "projects",
+        "project",
+        "repos",
+        "repo",
+        "code",
+        "developer",
+        "dev",
+        "github",
+        "gitlab",
+        "work",
+    }
+)
+
+
+def _infer_project_from_doc_path(norm_path: str) -> str:
+    """Infer a candidate project/workspace name from a sanitized normalized path (`~/...`)."""
+    if not norm_path or norm_path.startswith(("http://", "https://")):
+        return ""
+    parts = [p for p in norm_path.split("/") if p]
+    if len(parts) < 2:
+        return ""
+    dir_parts = parts[:-1]  # exclude filename
+    # Priority 1: folder immediately after a known workspace/repo container
+    for idx, seg in enumerate(dir_parts[:-1]):
+        if seg.casefold() in _PROJECT_CONTAINER_DIRS:
+            cand = dir_parts[idx + 1].strip()
+            if cand and not cand.startswith(".") and cand.casefold() not in _GENERIC_PATH_DIRS:
+                return cand[:80]
+    # Priority 2: closest non-generic parent directory (skipping src/packages/docs/etc.)
+    for seg in reversed(dir_parts):
+        clean = seg.strip()
+        if not clean or clean.startswith("."):
+            continue
+        if clean.casefold() not in _GENERIC_PATH_DIRS:
+            return clean[:80]
+    return ""
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def is_sensitive_document_name(name: str) -> bool:
+    """Return True if a standalone filename looks like a secret, key, credential, or keychain."""
+    cleaned = name.strip()
+    if not cleaned or _has_control_chars(cleaned):
+        return True
+    low = cleaned.lower()
+    if (
+        low in _SENSITIVE_DOC_FILENAMES
+        or low in _SENSITIVE_DOC_PATH_SEGMENTS
+        or low.startswith(".env.")
+        or low.endswith(".env")
+        or "password" in low
+        or "secret" in low
+        or "credential" in low
+    ):
+        return True
+    if "." in cleaned and not cleaned.startswith("."):
+        raw_ext = cleaned.rsplit(".", 1)[-1].lower()
+        if raw_ext in _SENSITIVE_DOC_EXTENSIONS:
+            return True
+    elif cleaned.startswith(".") and cleaned.lstrip(".").lower() in _SENSITIVE_DOC_EXTENSIONS:
+        return True
+    return False
+
+
+def sanitize_ax_document(raw: str | None) -> dict[str, str] | None:
+    """Sanitize a macOS Accessibility `AXDocument` string (`file://`, POSIX path, or `http(s)://`).
+
+    Fail-closed on sensitive files, credentials, keychains, private temp directories, and
+    web password-manager domains. Replaces `/Users/<name>/` with `~/` to avoid leaking OS usernames.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or _has_control_chars(s) or len(s) > 4096:
+        return None
+
+    low = s.lower()
+    if low.startswith(("http://", "https://")):
+        sanitized = sanitize_origin_path_url(s)
+        if not sanitized:
+            return None
+        parsed = urllib.parse.urlsplit(sanitized)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host or any(host == d or host.endswith("." + d) for d in _SENSITIVE_DOC_URL_DOMAINS):
+            return None
+        path_segs = [urllib.parse.unquote(seg).strip() for seg in (parsed.path or "").split("/") if seg]
+        if any(_has_control_chars(seg) or is_sensitive_document_name(seg) for seg in path_segs):
+            return None
+        doc_name = path_segs[-1][:160] if path_segs else host[:160]
+        ext = ""
+        if "." in doc_name:
+            cand_ext = doc_name.rsplit(".", 1)[-1].lower()
+            if _DOC_EXT_RE.fullmatch(cand_ext):
+                ext = cand_ext
+        return {
+            "document_path": sanitized[:320],
+            "document_name": doc_name,
+            "document_ext": ext,
+            "document_project": "",
+        }
+
+    # file:// URI or bare POSIX path
+    if low.startswith("file://"):
+        try:
+            parsed = urllib.parse.urlsplit(s)
+        except ValueError:
+            return None
+        path_str = urllib.parse.unquote(parsed.path or "")
+    elif s.startswith(("/", "~/")):
+        path_str = urllib.parse.unquote(s.split("?", 1)[0].split("#", 1)[0])
+    else:
+        return None
+
+    # Validate decoded path AFTER percent-decoding so %00 / %0A / trailing %20 cannot bypass rules.
+    if _has_control_chars(path_str):
+        return None
+    path_str = re.sub(r"/{2,}", "/", path_str.strip()).rstrip("/")
+    if not path_str or path_str in {"/", "~"}:
+        return None
+
+    # Normalize home prefix to ~/ so local OS usernames never leak
+    home_str = str(Path.home()).rstrip("/")
+    if home_str and (path_str == home_str or path_str.startswith(home_str + "/")):
+        norm_path = "~" + path_str[len(home_str) :]
+    else:
+        m_home = _HOME_USER_RE.match(path_str)
+        norm_path = "~" + (m_home.group("rest") or "") if m_home else path_str
+
+    # Reject ephemeral system temp / keychain / secret locations fail-closed
+    norm_low = norm_path.lower()
+    if norm_low.startswith(("/private/var/folders/", "/var/folders/", "/tmp/", "/private/tmp/")):
+        return None
+    segs = [seg.strip() for seg in norm_path.split("/") if seg.strip()]
+    if not segs:
+        return None
+    # Check ALL segments including the leaf so opening Finder on ~/.ssh or ~/.aws fails closed.
+    if any(seg.lower() in _SENSITIVE_DOC_PATH_SEGMENTS for seg in segs):
+        return None
+    filename = segs[-1]
+    if is_sensitive_document_name(filename):
+        return None
+    ext = ""
+    if "." in filename and not filename.startswith("."):
+        cand_ext = filename.rsplit(".", 1)[-1].lower()
+        if _DOC_EXT_RE.fullmatch(cand_ext):
+            ext = cand_ext
+
+    return {
+        "document_path": norm_path[:320],
+        "document_name": filename[:160],
+        "document_ext": ext,
+        "document_project": _infer_project_from_doc_path(norm_path),
+    }
+
+
+def is_macos_screen_locked() -> bool:
+    """Return True when the macOS user session screen is currently locked (non-blocking)."""
+    if platform.system() != "Darwin":
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+
+        cg_path = ctypes.util.find_library("CoreGraphics")
+        cf_path = ctypes.util.find_library("CoreFoundation")
+        if not cg_path or not cf_path:
+            return False
+        cg = ctypes.CDLL(cg_path)
+        cf = ctypes.CDLL(cf_path)
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        session_dict = cg.CGSessionCopyCurrentDictionary()
+        if not session_dict:
+            return False
+        key_ref = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100)
+        try:
+            if not key_ref:
+                return False
+            val_ref = cf.CFDictionaryGetValue(session_dict, key_ref)
+            if not val_ref:
+                return False
+            if cf.CFGetTypeID(val_ref) == cf.CFBooleanGetTypeID():
+                return bool(cf.CFBooleanGetValue(val_ref))
+            return False
+        finally:
+            if key_ref:
+                cf.CFRelease(key_ref)
+            cf.CFRelease(session_dict)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 @dataclass(slots=True)
@@ -108,10 +445,29 @@ class WindowSample:
     t_end: int
     idle_seconds: float = 0.0
     source_kind: str = "macos_native"
+    idle_ms: int = 0
+    document_path: str = ""
+    document_name: str = ""
+    document_ext: str = ""
+    document_project: str = ""
+    flickers_skipped: int = 0
+    from_app: str = ""
+    from_window_title: str = ""
+    from_document: str = ""
+    accessibility_trusted: bool | None = None
+
+    @property
+    def wall_dwell_ms(self) -> int:
+        return max(0, self.t_end - self.t_start)
+
+    @property
+    def active_dwell_ms(self) -> int:
+        wall = self.wall_dwell_ms
+        return max(0, wall - min(wall, max(0, self.idle_ms)))
 
     @property
     def dwell_ms(self) -> int:
-        return max(0, self.t_end - self.t_start)
+        return self.active_dwell_ms
 
 
 def is_blocked_window(app_name: str, app_bundle: str, title: str) -> bool:
@@ -132,8 +488,20 @@ def privacy_for_window(app_name: str, app_bundle: str) -> dict[str, Any]:
     return {"tier": "shareable", "pii_tags": []}
 
 
-def infer_project_from_window(app_name: str, title: str) -> str | None:
-    """Infer a candidate workspace/project slug from common IDE window title conventions."""
+def infer_project_from_window(
+    app_name: str,
+    title: str,
+    *,
+    document_path: str | None = None,
+    document_project: str | None = None,
+) -> str | None:
+    """Infer a candidate workspace/project slug from `AXDocument` path or IDE window title."""
+    if document_project and document_project.strip():
+        return document_project.strip()[:80]
+    if document_path and document_path.strip():
+        inferred = _infer_project_from_doc_path(document_path.strip())
+        if inferred:
+            return inferred
     if not title.strip():
         return None
     if app_name.strip().casefold() not in _IDE_APPS:
@@ -176,8 +544,10 @@ def sample_macos_idle_seconds() -> float:
 
 
 def sample_macos_active_window() -> WindowSample | None:
-    """Sample frontmost macOS app & window title via zero-dependency `osascript`."""
+    """Sample frontmost macOS app, window title, and standard `AXDocument` URL via `osascript`."""
     if platform.system() != "Darwin":
+        return None
+    if is_macos_screen_locked():
         return None
     idle = sample_macos_idle_seconds()
     script = (
@@ -189,10 +559,18 @@ def sample_macos_active_window() -> WindowSample | None:
         "    set bundleId to bundle identifier of frontApp\n"
         "  end try\n"
         '  set winTitle to ""\n'
+        '  set axDoc to ""\n'
         "  try\n"
-        "    set winTitle to name of front window of frontApp\n"
+        "    set fw to front window of frontApp\n"
+        "    try\n"
+        "      set winTitle to name of fw\n"
+        "    end try\n"
+        "    try\n"
+        '      set docVal to value of attribute "AXDocument" of fw\n'
+        "      if docVal is not missing value then set axDoc to docVal as text\n"
+        "    end try\n"
         "  end try\n"
-        '  return appName & "\t" & bundleId & "\t" & winTitle\n'
+        '  return appName & "\t" & bundleId & "\t" & winTitle & "\t" & axDoc\n'
         "end tell"
     )
     try:
@@ -214,8 +592,13 @@ def sample_macos_active_window() -> WindowSample | None:
     app_name = parts[0].strip() if len(parts) > 0 else ""
     app_bundle = parts[1].strip() if len(parts) > 1 else ""
     win_title = parts[2].strip() if len(parts) > 2 else ""
+    raw_doc = parts[3].strip() if len(parts) > 3 else ""
     if not app_name:
         return None
+    # Fail closed on blocked windows BEFORE exposing any title or AXDocument metadata
+    if is_blocked_window(app_name, app_bundle, win_title):
+        return None
+    doc_meta = sanitize_ax_document(raw_doc) if raw_doc else None
     ts = now_ms()
     return WindowSample(
         app_name=app_name,
@@ -225,6 +608,10 @@ def sample_macos_active_window() -> WindowSample | None:
         t_end=ts,
         idle_seconds=idle,
         source_kind="macos_native",
+        document_path=(doc_meta or {}).get("document_path", ""),
+        document_name=(doc_meta or {}).get("document_name", ""),
+        document_ext=(doc_meta or {}).get("document_ext", ""),
+        document_project=(doc_meta or {}).get("document_project", ""),
     )
 
 
@@ -299,52 +686,192 @@ def fetch_activitywatch_window_samples(
     return samples
 
 
+def _sample_identity(sample: WindowSample) -> tuple[str, str, str]:
+    return (sample.app_name, sample.window_title, sample.document_path)
+
+
+def _clone_sample(s: WindowSample) -> WindowSample:
+    return WindowSample(
+        app_name=s.app_name,
+        app_bundle=s.app_bundle,
+        window_title=s.window_title,
+        t_start=s.t_start,
+        t_end=s.t_end,
+        idle_seconds=s.idle_seconds,
+        source_kind=s.source_kind,
+        idle_ms=max(0, int(s.idle_ms)),
+        document_path=s.document_path,
+        document_name=s.document_name,
+        document_ext=s.document_ext,
+        document_project=s.document_project,
+        flickers_skipped=max(0, int(s.flickers_skipped)),
+        from_app=s.from_app,
+        from_window_title=s.from_window_title,
+        from_document=s.from_document,
+        accessibility_trusted=s.accessibility_trusted,
+    )
+
+
+def _is_shareable_window(sample: WindowSample) -> bool:
+    return privacy_for_window(sample.app_name, sample.app_bundle).get("tier") == "shareable"
+
+
 def coalesce_window_samples(
     samples: list[WindowSample],
     *,
     max_gap_ms: int = 45_000,
     min_dwell_ms: int = 10_000,
+    flicker_max_ms: int = 2_000,
 ) -> list[WindowSample]:
-    """Merge consecutive identical `(app_name, window_title)` samples and drop short flickers."""
+    """Merge identical consecutive window samples, collapse Cmd+Tab flickers, and preserve switch trails."""
     if not samples:
         return []
-    ordered = sorted(samples, key=lambda s: s.t_start)
-    merged: list[WindowSample] = []
+    ordered = sorted(samples, key=lambda s: (s.t_start, s.t_end))
+    # Pass 1: filter blocked/AFK windows and coalesce adjacent identical (app, title, document) segments.
+    # Never merge across an intervening blocked window (e.g. password manager) or pure-idle AFK stretch.
+    merged: list[tuple[WindowSample, bool]] = []
+    interrupted = False
     for s in ordered:
         if is_blocked_window(s.app_name, s.app_bundle, s.window_title):
+            interrupted = True
+            continue
+        if s.wall_dwell_ms > 0 and s.active_dwell_ms == 0:
+            interrupted = True
             continue
         if (
-            merged
-            and merged[-1].app_name == s.app_name
-            and merged[-1].window_title == s.window_title
-            and s.t_start - merged[-1].t_end <= max_gap_ms
+            not interrupted
+            and merged
+            and _sample_identity(merged[-1][0]) == _sample_identity(s)
+            and s.t_start - merged[-1][0].t_end <= max_gap_ms
         ):
-            merged[-1].t_end = max(merged[-1].t_end, s.t_end)
+            prev_s = merged[-1][0]
+            prev_s.t_end = max(prev_s.t_end, s.t_end)
+            prev_s.idle_ms += max(0, int(s.idle_ms))
+            prev_s.flickers_skipped += max(0, int(s.flickers_skipped))
+            if not prev_s.app_bundle and s.app_bundle:
+                prev_s.app_bundle = s.app_bundle
+            if not prev_s.document_name and s.document_name:
+                prev_s.document_name = s.document_name
+            if not prev_s.document_ext and s.document_ext:
+                prev_s.document_ext = s.document_ext
+            if not prev_s.document_project and s.document_project:
+                prev_s.document_project = s.document_project
         else:
-            merged.append(
-                WindowSample(
-                    app_name=s.app_name,
-                    app_bundle=s.app_bundle,
-                    window_title=s.window_title,
-                    t_start=s.t_start,
-                    t_end=s.t_end,
-                    idle_seconds=s.idle_seconds,
-                    source_kind=s.source_kind,
-                )
-            )
-    return [m for m in merged if m.dwell_ms >= min_dwell_ms]
+            merged.append((_clone_sample(s), interrupted))
+            interrupted = False
+
+    # Pass 2: collapse high-frequency Cmd+Tab flickers (< min_dwell_ms) without fragmenting
+    # continuous focus blocks (A -> flicker -> A) and while preserving cross-app switch trails (A -> B).
+    bridge_flicker_budget_ms = max(flicker_max_ms * 3, min_dwell_ms)
+    collapsed: list[WindowSample] = []
+    pending_flickers: list[WindowSample] = []
+    pending_interrupted = False
+    for seg, had_interrupt in merged:
+        if had_interrupt:
+            pending_interrupted = True
+        if seg.active_dwell_ms < min_dwell_ms:
+            pending_flickers.append(seg)
+            continue
+
+        if pending_flickers:
+            flicker_span_ms = sum(f.wall_dwell_ms for f in pending_flickers)
+            if (
+                not pending_interrupted
+                and collapsed
+                and _sample_identity(collapsed[-1]) == _sample_identity(seg)
+                and (seg.t_start - collapsed[-1].t_end) <= max_gap_ms
+                and flicker_span_ms <= bridge_flicker_budget_ms
+            ):
+                # Re-join uninterrupted focus across brief Cmd+Tab bounce; count away gap as idle_ms
+                away_gap = max(0, seg.t_start - collapsed[-1].t_end)
+                collapsed[-1].t_end = max(collapsed[-1].t_end, seg.t_end)
+                collapsed[-1].idle_ms += seg.idle_ms + away_gap
+                collapsed[-1].flickers_skipped += len(pending_flickers) + seg.flickers_skipped
+                pending_flickers.clear()
+                pending_interrupted = False
+                continue
+            seg.flickers_skipped += len(pending_flickers)
+            pending_flickers.clear()
+
+        # Also re-merge if consecutive surviving segments share identity within max_gap_ms without interruption
+        if (
+            not pending_interrupted
+            and collapsed
+            and _sample_identity(collapsed[-1]) == _sample_identity(seg)
+            and (seg.t_start - collapsed[-1].t_end) <= max_gap_ms
+        ):
+            collapsed[-1].t_end = max(collapsed[-1].t_end, seg.t_end)
+            collapsed[-1].idle_ms += seg.idle_ms
+            collapsed[-1].flickers_skipped += seg.flickers_skipped
+            continue
+
+        if collapsed and not seg.from_app:
+            prev_stable = collapsed[-1]
+            # Fail-closed privacy: never leak a blocked or local_only window into a shareable window event
+            if (
+                not is_blocked_window(prev_stable.app_name, prev_stable.app_bundle, prev_stable.window_title)
+                and (_is_shareable_window(prev_stable) or not _is_shareable_window(seg))
+            ):
+                seg.from_app = prev_stable.app_name
+                seg.from_window_title = prev_stable.window_title[:240]
+                seg.from_document = prev_stable.document_name[:160]
+
+        pending_interrupted = False
+        collapsed.append(seg)
+
+    return [m for m in collapsed if m.active_dwell_ms >= min_dwell_ms]
 
 
 def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -> RawEventIn:
     """Convert a coalesced `WindowSample` into a `RawEventIn` (`source='window'`)."""
     dev = device_id or default_device_id()
-    title = f"{sample.app_name}: {sample.window_title}" if sample.window_title else sample.app_name
-    project = infer_project_from_window(sample.app_name, sample.window_title)
-    dwell_sec = round(sample.dwell_ms / 1000.0, 1)
+    doc_label = sample.document_name.strip()
+    if sample.window_title:
+        title = f"{sample.app_name}: {sample.window_title}"
+    elif doc_label:
+        title = f"{sample.app_name}: {doc_label}"
+    else:
+        title = sample.app_name
+    project = infer_project_from_window(
+        sample.app_name,
+        sample.window_title,
+        document_path=sample.document_path or None,
+        document_project=sample.document_project or None,
+    )
+    active_ms = sample.active_dwell_ms
+    wall_ms = sample.wall_dwell_ms
+    idle_ms = max(0, wall_ms - active_ms)
+    dwell_sec = round(active_ms / 1000.0, 1)
     source_id = hashlib.sha256(
-        f"{sample.source_kind}:{sample.app_name}:{sample.window_title}:{sample.t_start}".encode()
+        f"{sample.source_kind}:{sample.app_name}:{sample.window_title}:{sample.document_path}:{sample.t_start}".encode()
     ).hexdigest()[:24]
-    attention = min(1.0, round(0.3 + min(sample.dwell_ms, 600_000) / 800_000, 3))
+    attention = min(1.0, round(0.3 + min(active_ms, 600_000) / 800_000, 3))
+    doc_suffix = f" · doc={doc_label}" if doc_label and doc_label not in sample.window_title else ""
+    idle_suffix = f", idle {round(idle_ms / 1000.0, 1)}s" if idle_ms >= 1000 else ""
+    context: dict[str, Any] = {
+        "app_name": sample.app_name,
+        "app_bundle": sample.app_bundle,
+        "window_title": sample.window_title[:240],
+        "dwell_ms": active_ms,
+        "active_dwell_ms": active_ms,
+        "idle_ms": idle_ms,
+        "wall_dwell_ms": wall_ms,
+        "capture_backend": sample.source_kind,
+    }
+    if sample.document_name:
+        context["document_name"] = sample.document_name[:160]
+    if sample.document_path:
+        context["document_path"] = sample.document_path[:320]
+    if sample.document_ext:
+        context["document_ext"] = sample.document_ext[:16]
+    if sample.flickers_skipped > 0:
+        context["flickers_skipped"] = int(sample.flickers_skipped)
+    # A window can be withdrawn independently. Never spool a previous
+    # window's labels on this event, even when both are currently public.
+    if sample.accessibility_trusted is not None:
+        context["accessibility_trusted"] = bool(sample.accessibility_trusted)
+
+    summary_target = f"{sample.app_name} ({doc_label})" if doc_label else sample.app_name
     return RawEventIn(
         source="window",
         kind="window_focus",
@@ -356,16 +883,10 @@ def sample_to_raw_event(sample: WindowSample, *, device_id: str | None = None) -
         attention=attention,
         content={
             "title": title[:240],
-            "text": f"[{sample.app_name}] {sample.window_title} (focus {dwell_sec}s)".strip(),
-            "summary": f"Focused {sample.app_name} for {dwell_sec}s",
+            "text": f"[{sample.app_name}] {sample.window_title}{doc_suffix} (focus {dwell_sec}s{idle_suffix})".strip(),
+            "summary": f"Focused {summary_target} for {dwell_sec}s",
         },
-        context={
-            "app_name": sample.app_name,
-            "app_bundle": sample.app_bundle,
-            "window_title": sample.window_title[:240],
-            "dwell_ms": sample.dwell_ms,
-            "capture_backend": sample.source_kind,
-        },
+        context=context,
         provenance={
             "connector": f"focus-for-agent/{sample.source_kind}",
             "source_id": source_id,
@@ -388,14 +909,20 @@ class WindowFocusCollector:
         min_dwell_ms: int = 10_000,
         max_open_session_ms: int = 300_000,
         max_idle_seconds: float = 120.0,
+        idle_pause_seconds: float = 30.0,
+        flicker_max_ms: int = 2_000,
         native_sampler: Any | None = None,
+        screen_lock_checker: Callable[[], bool] | None = None,
         sample_log_path: Path | None = None,
     ):
         self.activitywatch_url = activitywatch_url.rstrip("/")
         self.min_dwell_ms = max(0, min_dwell_ms)
         self.max_open_session_ms = max(self.min_dwell_ms, max_open_session_ms)
         self.max_idle_seconds = max_idle_seconds
+        self.idle_pause_seconds = max(5.0, min(idle_pause_seconds, max_idle_seconds))
+        self.flicker_max_ms = max(0, flicker_max_ms)
         self._native_sampler = native_sampler or sample_macos_active_window
+        self._screen_lock_checker = screen_lock_checker or is_macos_screen_locked
         self._sample_log_path = sample_log_path
 
     def _activitywatch_available(self) -> bool:
@@ -408,21 +935,105 @@ class WindowFocusCollector:
     def doctor(self) -> dict[str, Any]:
         aw_ok = self._activitywatch_available()
         native_sample = None
+        screen_locked = False
         if platform.system() == "Darwin":
-            native_sample = self._native_sampler()
+            screen_locked = bool(self._screen_lock_checker())
+            if not screen_locked:
+                native_sample = self._native_sampler()
         return {
             "collector": self.name,
             "source": self.source,
-            "available": aw_ok or native_sample is not None,
+            "available": aw_ok or native_sample is not None or screen_locked,
             "activitywatch_reachable": aw_ok,
             "activitywatch_url": self.activitywatch_url,
             "native_macos_available": native_sample is not None,
             "native_sample_app": native_sample.app_name if native_sample else None,
+            "native_sample_document": native_sample.document_name if (native_sample and native_sample.document_name) else None,
+            "screen_locked": screen_locked,
+        }
+
+    @staticmethod
+    def _prev_dict_to_sample(prev: dict[str, Any], *, custom_end_ms: int | None = None) -> WindowSample:
+        t_start = int(prev.get("t_start") or 0)
+        t_end = int(custom_end_ms if custom_end_ms is not None else (prev.get("t_end") or t_start))
+        if t_end < t_start:
+            t_end = t_start
+        return WindowSample(
+            app_name=str(prev.get("app_name") or ""),
+            app_bundle=str(prev.get("app_bundle") or ""),
+            window_title=str(prev.get("window_title") or ""),
+            t_start=t_start,
+            t_end=t_end,
+            idle_ms=max(0, int(prev.get("idle_ms") or 0)),
+            document_path=str(prev.get("document_path") or ""),
+            document_name=str(prev.get("document_name") or ""),
+            document_ext=str(prev.get("document_ext") or ""),
+            document_project=str(prev.get("document_project") or ""),
+            flickers_skipped=max(0, int(prev.get("flickers_skipped") or 0)),
+            from_app=str(prev.get("from_app") or ""),
+            from_window_title=str(prev.get("from_window_title") or ""),
+            from_document=str(prev.get("from_document") or ""),
+            source_kind="macos_native",
+        )
+
+    @staticmethod
+    def _new_open_session(
+        cur: WindowSample,
+        *,
+        t_start: int | None = None,
+        prev_stable: dict[str, Any] | None = None,
+        flickers_skipped: int = 0,
+    ) -> dict[str, Any]:
+        from_app = ""
+        from_title = ""
+        from_doc = ""
+        if isinstance(prev_stable, dict) and prev_stable.get("app_name"):
+            prev_app = str(prev_stable.get("app_name") or "")
+            prev_bundle = str(prev_stable.get("app_bundle") or "")
+            prev_title = str(prev_stable.get("window_title") or "")
+            prev_doc = str(prev_stable.get("document_name") or "")
+            same_as_prev = (
+                prev_app == cur.app_name
+                and prev_title == cur.window_title
+                and prev_doc == cur.document_name
+            )
+            prev_priv = privacy_for_window(prev_app, prev_bundle)
+            cur_priv = privacy_for_window(cur.app_name, cur.app_bundle)
+            if (
+                not same_as_prev
+                and not is_blocked_window(prev_app, prev_bundle, prev_title)
+                and (prev_priv.get("tier") == "shareable" or cur_priv.get("tier") != "shareable")
+            ):
+                from_app = prev_app[:120]
+                from_title = prev_title[:240]
+                from_doc = prev_doc[:160]
+        return {
+            "app_name": cur.app_name,
+            "app_bundle": cur.app_bundle,
+            "window_title": cur.window_title,
+            "document_path": cur.document_path,
+            "document_name": cur.document_name,
+            "document_ext": cur.document_ext,
+            "document_project": cur.document_project,
+            "t_start": t_start if t_start is not None else cur.t_start,
+            "t_end": cur.t_end,
+            "idle_ms": 0,
+            "last_idle_sec": float(cur.idle_seconds),
+            "flickers_skipped": max(0, int(flickers_skipped)),
+            "from_app": from_app,
+            "from_window_title": from_title,
+            "from_document": from_doc,
         }
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
         samples: list[WindowSample] = []
+
+        # A transient delivery failure must leave both native and bridge intervals retryable.
+        pending: dict[str, dict[str, Any]] = {}
+
+        def stage(key: str, *, cursor: dict[str, Any]) -> None:
+            pending[key] = cursor
 
         # 1. ActivityWatch bridge if running locally
         if self._activitywatch_available():
@@ -437,8 +1048,7 @@ class WindowFocusCollector:
                 samples.extend(aw_samples)
                 if aw_samples:
                     max_ts = max(s.t_end for s in aw_samples)
-                    checkpoints.put(
-                        self.name,
+                    stage(
                         f"aw:{self.activitywatch_url}",
                         cursor={"last_ts_ms": max_ts},
                     )
@@ -456,6 +1066,23 @@ class WindowFocusCollector:
                     continue
                 try:
                     obj = json.loads(line)
+                    raw_doc = obj.get("document_url") or obj.get("ax_document") or obj.get("document_path")
+                    raw_doc_str = str(raw_doc).strip() if raw_doc is not None else ""
+                    doc_meta = sanitize_ax_document(raw_doc_str) if raw_doc_str else None
+                    # Fail-closed: if a path/URL was supplied and rejected by sanitize_ax_document,
+                    # NEVER fall back to unsanitized document_name/ext/project fields!
+                    if raw_doc_str and doc_meta is None:
+                        doc_path = doc_name = doc_ext = doc_proj = ""
+                    else:
+                        doc_path = (doc_meta or {}).get("document_path", "")
+                        cand_name = (doc_meta or {}).get("document_name") or str(obj.get("document_name") or "").strip()
+                        doc_name = "" if (cand_name and is_sensitive_document_name(cand_name)) else cand_name[:160]
+                        doc_ext = (doc_meta or {}).get("document_ext") or (
+                            str(obj.get("document_ext") or "").strip()[:16] if doc_name else ""
+                        )
+                        doc_proj = (doc_meta or {}).get("document_project") or (
+                            str(obj.get("document_project") or "").strip()[:80] if doc_name else ""
+                        )
                     samples.append(
                         WindowSample(
                             app_name=str(obj["app_name"]),
@@ -464,6 +1091,11 @@ class WindowFocusCollector:
                             t_start=int(obj["t_start"]),
                             t_end=int(obj.get("t_end") or obj["t_start"]),
                             idle_seconds=float(obj.get("idle_seconds") or 0.0),
+                            idle_ms=max(0, int(obj.get("idle_ms") or 0)),
+                            document_path=doc_path,
+                            document_name=doc_name,
+                            document_ext=doc_ext,
+                            document_project=doc_proj,
                             source_kind=str(obj.get("source_kind") or "macos_native"),
                         )
                     )
@@ -471,72 +1103,139 @@ class WindowFocusCollector:
                     report.skipped_errors += 1
         elif not samples and platform.system() == "Darwin":
             report.sources_scanned += 1
-            cur = self._native_sampler()
-            if cur is not None and cur.idle_seconds <= self.max_idle_seconds:
-                cp = checkpoints.get(self.name, "macos_native:active")
-                prev = ((cp or {}).get("cursor") or {}).get("open_session")
-                if (
+            cp = checkpoints.get(self.name, "macos_native:active")
+            cursor = dict((cp or {}).get("cursor") or {})
+            prev = cursor.get("open_session")
+            prev_stable = cursor.get("prev_stable")
+            pending_flickers = int(cursor.get("pending_flickers") or 0)
+
+            locked = bool(self._screen_lock_checker())
+            cur = None if locked else self._native_sampler()
+
+            if locked or cur is None or cur.idle_seconds > self.max_idle_seconds:
+                # Screen lock or AFK threshold reached: flush any open session truncated at last real input
+                # and clear prev_stable so multi-hour sleep/lock breaks do not leak stale trails.
+                if isinstance(prev, dict):
+                    end_ms = int(prev.get("t_end") or 0)
+                    if cur is not None and cur.idle_seconds > self.max_idle_seconds:
+                        last_active = cur.t_start - int(cur.idle_seconds * 1000)
+                        end_ms = min(max(end_ms, last_active), cur.t_start)
+                    flushed = self._prev_dict_to_sample(prev, custom_end_ms=end_ms)
+                    samples.append(flushed)
+                    stage(
+                        "macos_native:active",
+                        cursor={
+                            "open_session": None,
+                            "prev_stable": None,
+                            "pending_flickers": 0,
+                        },
+                    )
+                elif prev_stable is not None or pending_flickers:
+                    stage(
+                        "macos_native:active",
+                        cursor={
+                            "open_session": None,
+                            "prev_stable": None,
+                            "pending_flickers": 0,
+                        },
+                    )
+            else:
+                same_window = (
                     isinstance(prev, dict)
                     and prev.get("app_name") == cur.app_name
                     and prev.get("window_title") == cur.window_title
+                    and str(prev.get("document_path") or "") == cur.document_path
                     and cur.t_start - int(prev.get("t_end") or 0) <= 90_000
-                ):
+                )
+                if same_window and isinstance(prev, dict):
+                    prev_end = int(prev.get("t_end") or cur.t_start)
+                    dt_ms = max(0, cur.t_end - prev_end)
+                    prev_idle_sec = float(prev.get("last_idle_sec") or 0.0)
+                    # Accumulate idle pauses beyond idle_pause_seconds without double-counting
+                    if cur.idle_seconds >= self.idle_pause_seconds:
+                        if prev_idle_sec < self.idle_pause_seconds:
+                            delta_idle_ms = min(
+                                dt_ms,
+                                int((cur.idle_seconds - self.idle_pause_seconds) * 1000),
+                            )
+                        elif cur.idle_seconds >= prev_idle_sec:
+                            delta_idle_ms = min(
+                                dt_ms,
+                                int((cur.idle_seconds - prev_idle_sec) * 1000),
+                            )
+                        else:
+                            delta_idle_ms = 0
+                        prev["idle_ms"] = int(prev.get("idle_ms") or 0) + max(0, delta_idle_ms)
                     prev["t_end"] = cur.t_end
+                    prev["last_idle_sec"] = float(cur.idle_seconds)
+
                     if int(prev["t_end"]) - int(prev.get("t_start") or 0) >= self.max_open_session_ms:
-                        samples.append(
-                            WindowSample(
-                                app_name=str(prev["app_name"]),
-                                app_bundle=str(prev.get("app_bundle") or ""),
-                                window_title=str(prev.get("window_title") or ""),
-                                t_start=int(prev["t_start"]),
-                                t_end=int(prev["t_end"]),
-                                source_kind="macos_native",
-                            )
-                        )
-                        prev = {
-                            "app_name": cur.app_name,
-                            "app_bundle": cur.app_bundle,
-                            "window_title": cur.window_title,
-                            "t_start": cur.t_end,
-                            "t_end": cur.t_end,
-                        }
-                    checkpoints.put(self.name, "macos_native:active", cursor={"open_session": prev})
-                else:
-                    if isinstance(prev, dict):
-                        samples.append(
-                            WindowSample(
-                                app_name=str(prev["app_name"]),
-                                app_bundle=str(prev.get("app_bundle") or ""),
-                                window_title=str(prev.get("window_title") or ""),
-                                t_start=int(prev["t_start"]),
-                                t_end=int(prev["t_end"]),
-                                source_kind="macos_native",
-                            )
-                        )
-                    checkpoints.put(
-                        self.name,
+                        flushed = self._prev_dict_to_sample(prev)
+                        samples.append(flushed)
+                        if (
+                            flushed.active_dwell_ms >= self.min_dwell_ms
+                            and not is_blocked_window(flushed.app_name, flushed.app_bundle, flushed.window_title)
+                        ):
+                            prev_stable = {
+                                "app_name": flushed.app_name,
+                                "app_bundle": flushed.app_bundle,
+                                "window_title": flushed.window_title,
+                                "document_name": flushed.document_name,
+                            }
+                        prev = self._new_open_session(cur, t_start=cur.t_end, prev_stable=None)
+                    stage(
                         "macos_native:active",
                         cursor={
-                            "open_session": {
-                                "app_name": cur.app_name,
-                                "app_bundle": cur.app_bundle,
-                                "window_title": cur.window_title,
-                                "t_start": cur.t_start,
-                                "t_end": cur.t_end,
+                            "open_session": prev,
+                            "prev_stable": prev_stable,
+                            "pending_flickers": 0,
+                        },
+                    )
+                else:
+                    if isinstance(prev, dict):
+                        flushed = self._prev_dict_to_sample(prev)
+                        if (
+                            flushed.active_dwell_ms >= self.min_dwell_ms
+                            and not is_blocked_window(flushed.app_name, flushed.app_bundle, flushed.window_title)
+                        ):
+                            samples.append(flushed)
+                            prev_stable = {
+                                "app_name": flushed.app_name,
+                                "app_bundle": flushed.app_bundle,
+                                "window_title": flushed.window_title,
+                                "document_name": flushed.document_name,
                             }
+                            pending_flickers = 0
+                        else:
+                            # Sub-threshold switch (e.g. brief Cmd+Tab pass-through); preserve chain count
+                            pending_flickers += 1 + flushed.flickers_skipped
+                    new_open = self._new_open_session(
+                        cur,
+                        prev_stable=prev_stable,
+                        flickers_skipped=pending_flickers,
+                    )
+                    stage(
+                        "macos_native:active",
+                        cursor={
+                            "open_session": new_open,
+                            "prev_stable": prev_stable,
+                            "pending_flickers": 0,
                         },
                     )
 
-        coalesced = coalesce_window_samples(samples, min_dwell_ms=self.min_dwell_ms)
+        coalesced = coalesce_window_samples(
+            samples,
+            min_dwell_ms=self.min_dwell_ms,
+            flicker_max_ms=self.flicker_max_ms,
+        )
         if coalesced:
             events = [sample_to_raw_event(s) for s in coalesced]
             res = sink.emit_batch(self.name, events)
-            report.events_emitted = len(events)
-            report.created = res.get("created", 0)
-            report.existing = res.get("existing", 0)
-            report.spooled = res.get("spooled", 0)
+            report.record_batch(res, len(events))
             report.watermark = str(max(s.t_end for s in coalesced))
         elif report.sources_scanned == 0:
             report.status = "unconfigured"
             report.message = "Neither ActivityWatch nor native macOS window sampler is available"
+        for key, value in pending.items():
+            checkpoints.put(self.name, key, cursor=value)
         return report

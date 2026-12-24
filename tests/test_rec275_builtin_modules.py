@@ -650,3 +650,35 @@ const dom = new JSDOM(payload.html, {
     assert res["errs"] == []
     assert res["hasNativeCalSync"] is True
     assert res["hasLegacyPluginSyncDispatch"] is True
+
+
+@pytest.mark.parametrize("malformed", [
+    {"modules": {"browser": {"enabled": "false"}}},
+    {"modules": {"ai_chat": {"enabled": 0}}},
+    {"modules": {"ai_chat": {"privacy_tier": "not-a-tier"}}},
+    {"modules": {"window": None}}, {"modules": []}, {"module": {}},
+])
+def test_invalid_module_policy_never_enables_capture_or_resets_other_choices(tmp_path, malformed):
+    from context_collectors.registry import set_builtin_module_config
+
+    path = builtin_modules_config_path(tmp_path)
+    original = json.dumps(malformed)
+    path.write_text(original)
+    path.chmod(0o644)
+    assert not is_builtin_module_enabled(tmp_path, "browser")
+    assert not is_builtin_module_enabled(tmp_path, "ai_chat")
+    with pytest.raises(ValueError):
+        set_builtin_module_config(tmp_path, "window", enabled=True)
+    assert path.read_text() == original
+    copies = list(tmp_path.glob("*.corrupt-*"))
+    assert len(copies) == 1
+    assert copies[0].stat().st_mode & 0o777 == 0o600
+
+
+def test_linked_or_non_regular_module_config_is_not_a_missing_file(tmp_path):
+    path = builtin_modules_config_path(tmp_path)
+    path.mkdir()
+    assert not is_builtin_module_enabled(tmp_path, "browser")
+    path.rmdir()
+    path.symlink_to(tmp_path / "missing.json")
+    assert not is_builtin_module_enabled(tmp_path, "browser")

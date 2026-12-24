@@ -85,6 +85,7 @@ from .dream_backfill import (
 )
 from .dream_checkpoints import digest
 from .evidence_visibility import curation_rows, eligible_voice
+from .meeting_context import attach_voice_speaker_context
 from .models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -1142,6 +1143,8 @@ def prepare_daily_dream_brief(
                     samples.sort(key=lambda s: s["t_start"])
                 if not samples:
                     continue
+                if any(s.get("source") == "voice" for s in samples):
+                    attach_voice_speaker_context(conn, samples, allow_local_only=allow_local_only)
                 # Never leak the title of a private, screened or deferred segment.
                 ep_title = str(ep["title"] or "")
                 if (
@@ -1312,6 +1315,7 @@ def prepare_daily_dream_brief(
             for sp in dlg_samples:
                 sp.pop("review_hint", None)
                 sp["voice_dialogue_l3_pending"] = True
+            attach_voice_speaker_context(conn, dlg_samples, allow_local_only=allow_local_only)
             if dep_id in packed_ep_map:
                 existing_ep = packed_ep_map[dep_id]
                 existing_by_id = {s["id"]: s for s in existing_ep["samples"]}

@@ -38,12 +38,14 @@ from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.browser_ingest import host_matches_rule as _host_matches_rule
 from context_hub.browser_ingest import load_domain_policy
 from context_hub.models import RawEventIn
-from context_hub.privacy import sanitize_http_url
+from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
+from .ai_chat.web_capture import WEB_HOSTS
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 from .web_reader import fetch_public_article
 
 _CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000
+_AI_PAGE_HOSTS = frozenset().union(*WEB_HOSTS.values())
 _SAFARI_EPOCH_OFFSET_SEC = 978_307_200.0
 # Upper bound for dates representable as a Python datetime (year 10,000).
 _UNIX_END_MS = 253_402_300_800_000
@@ -193,7 +195,9 @@ def load_browser_config(path: Path | None) -> dict[str, Any]:
     return cfg
 
 
-def save_browser_config(path: Path, config: dict[str, Any]) -> dict[str, Any]:
+def save_browser_config(
+    path: Path, config: dict[str, Any], *, existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     normalized = {
@@ -216,7 +220,8 @@ def save_browser_config(path: Path, config: dict[str, Any]) -> dict[str, Any]:
             config.get("enrich_batch_timeout_s"), default=25.0, low=3.0, high=60.0
         ),
     }
-    atomic_write_json(target, normalized, mode=0o600)
+    # Keep forward-compatible fields on partial API updates, never return them to clients.
+    atomic_write_json(target, {**(existing or {}), **normalized}, mode=0o600)
     return normalized
 
 
@@ -443,6 +448,9 @@ def _is_noise_url(
     if parsed.scheme not in {"http", "https"} or parsed.username is not None or "\\" in parsed.netloc:
         return True
     host = (parsed.hostname or "").casefold().rstrip(".")
+    if host in _AI_PAGE_HOSTS:
+        # Chat titles and thread URLs must follow the separate opt-in policy.
+        return True
     if not host or "%" in host or any(c.isspace() for c in host) or host in _NOISE_HOSTS or host.endswith(".local"):
         return True
     if any(host.startswith(pref) for pref in _NOISE_HOST_PREFIXES):
@@ -518,30 +526,35 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
 def _snapshot_sqlite_run(
     db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None
 ) -> Any:
-    """Copy SQLite DB (+ WAL/SHM if present) into temp dir and run callback `fn(conn)` read-only."""
+    """Snapshot regular files only. SQLite rebuilds the transient WAL index in private storage."""
+    def copy_regular(src: Path, dest: Path) -> None:
+        before = os.lstat(src)
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("Non-regular browser database")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(src, flags), "rb") as reader:
+            actual = os.fstat(reader.fileno())
+            if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(before, actual):
+                raise OSError("Browser database replaced")
+            with dest.open("xb") as writer:
+                shutil.copyfileobj(reader, writer, length=1024 * 1024)
+
     ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix="raw-mem-browser-") as td:
-        tmp_db = Path(td) / db_path.name
-        shutil.copy2(db_path, tmp_db)
-        wal_failed = False
+        tmp_db = Path(td) / "history.sqlite3"
+        copy_regular(db_path, tmp_db)
         wal_side = Path(f"{db_path}-wal")
+        tmp_wal = Path(f"{tmp_db}-wal")
         try:
-            wst = os.stat(wal_side)
-            if stat.S_ISREG(wst.st_mode):
-                shutil.copy2(wal_side, Path(f"{tmp_db}-wal"))
+            copy_regular(wal_side, tmp_wal)
         except FileNotFoundError:
             pass
         except OSError:
-            wal_failed = True
-            if meta is not None:
-                meta["wal_copy_failed"] = True
-        if not wal_failed:
-            shm_side = Path(f"{db_path}-shm")
-            with suppress(OSError):
-                sst = os.stat(shm_side)
-                if stat.S_ISREG(sst.st_mode):
-                    shutil.copy2(shm_side, Path(f"{tmp_db}-shm"))
-        conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True, timeout=5)
+            tmp_wal.unlink(missing_ok=True)
+            if meta is None:
+                raise
+            meta["wal_copy_failed"] = True
+        conn = sqlite3.connect(tmp_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
         try:
             return fn(conn)
@@ -559,27 +572,43 @@ def _visit_rows(
 ) -> list[sqlite3.Row]:
     """Check the last native row before trusting a high ID after history deletion or DB replacement."""
     after_id = int((meta or {}).get("last_visit_id") or 0)
-    if after_id and meta and meta.get("anchor_raw") and not meta.get("wal_copy_failed"):
+    if after_id and meta and not meta.get("wal_copy_failed"):
         table, stamp = {
             "chromium": ("visits", "visit_time"),
             "safari": ("history_visits", "visit_time"),
             "firefox": ("moz_historyvisits", "visit_date"),
         }[engine]
-        anchor = conn.execute(
-            f"SELECT id, {stamp} FROM {table} WHERE id <= ? ORDER BY id DESC LIMIT 1",
+        # Keep a bounded tail of numeric positions. A deleted final visit is
+        # not a reset, and the replacement may itself be a backdated sync.
+        rows = conn.execute(
+            f"SELECT id, {stamp} FROM {table} WHERE id<=? ORDER BY id DESC LIMIT 32",
             (after_id,),
-        ).fetchone()
-        # Ordinary expiry of old rows must not trigger a replay. A reused id
-        # or a newer visit below the previous id proves the sequence rewound.
-        if anchor and isinstance(anchor[1], (int, float)) and (
-            (anchor[0] == after_id and anchor[1] != meta["anchor_raw"])
-            or (anchor[0] < after_id and (meta.get("database_replaced") or anchor[1] > meta["anchor_raw"]))
-        ):
-            meta["reset"] = hashlib.sha256(f"{anchor[0]}:{anchor[1]}".encode()).hexdigest()[:16]
-            after_id = 0
-            meta["last_visit_id"] = 0
-            if not meta.get("database_replaced") and anchor[1] > meta["anchor_raw"]:
-                since = max(since, meta["anchor_raw"])
+        ).fetchall()
+        saved = meta.get("positions") or {}
+        anchor = meta.get("anchor_raw")
+        high = meta.get("last_visit_raw") or anchor
+        changed = []
+        shared = 0
+        if not rows and not conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+            changed.append(f"empty:{after_id}:{anchor}")
+        for vid, value in rows:
+            if not isinstance(value, (int, float)) or not 0 < value < _NATIVE_END[engine]:
+                continue
+            prev = saved.get(str(vid), anchor if vid == after_id else None)
+            if prev == value:
+                shared = vid
+                break
+            if (prev is not None or vid == after_id or meta.get("database_replaced")
+                    or (isinstance(high, (int, float)) and value > high)):
+                changed.append(f"{vid}:{value}")
+        if changed:
+            meta["reset"] = hashlib.sha256(changed[-1].encode()).hexdigest()[:16]
+            after_id = shared
+            # With a legacy checkpoint, ordinary expiry may have removed all
+            # comparable records. Preserve its time floor unless replacement is proven.
+            if not shared and rows and not saved and not meta.get("database_replaced") and high:
+                since = max(since, high)
+            meta.update(last_visit_id=after_id, anchor_raw=None, positions={})
     return conn.execute(sql, (since, after_id, limit)).fetchall()
 
 
@@ -617,6 +646,11 @@ def _record_visit(meta: dict[str, Any] | None, row: sqlite3.Row, engine: str) ->
         # also catch newly inserted visits with older timestamps.
         meta["last_visit_id"] = int(row["visit_id"])
         meta["anchor_raw"] = stamp if valid else None
+        if valid:
+            positions = meta.setdefault("positions", {})
+            positions[str(row["visit_id"])] = stamp
+            if len(positions) > 32:
+                positions.pop(next(iter(positions)))
         meta["rows_scanned"] = meta.get("rows_scanned", 0) + 1
         if not valid:
             meta["invalid_times"] = meta.get("invalid_times", 0) + 1
@@ -625,7 +659,7 @@ def _record_visit(meta: dict[str, Any] | None, row: sqlite3.Row, engine: str) ->
 
 def _search_event(
     src: BrowserProfileSource, url: str, history: dict[str, Any], t_start: int,
-    *, seen: set[str], local_only_domains: list[str], device_id: str,
+    *, local_only_domains: list[str], device_id: str,
     dwell_ms: int = 0, keyword: str = "", annotation: str = "",
 ) -> RawEventIn | None:
     """A search URL or history annotation is evidence of a visit, not a typed input."""
@@ -634,11 +668,15 @@ def _search_event(
     if len(term) < 2:
         return None
     engine = parsed[0] if parsed else (urlparse(url).hostname or "search")
+    origin = "url" if parsed else "keyword_search_terms" if keyword else "content_annotations"
+    # A URL-level keyword can be attached to many visits. Keep evidence of
+    # each navigation without attributing typing or intent to the owner.
+    label = {"url": "网址中的搜索词", "keyword_search_terms": "网址关联词", "content_annotations": "访问标注词"}[origin]
     key = f"{engine}:{term.casefold()}:{t_start // 86_400_000}"
-    if key in seen:
-        return None
-    seen.add(key)
     sid = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
+    # The legacy day key alone caused later pages to overwrite earlier
+    # searches. Keep it as a prefix to honor prior deletions and restrictions.
+    sid += f":v{history['visit_id']}"
     url_norm = canonicalize_url(url)
     return RawEventIn(
         source="browser",
@@ -647,18 +685,18 @@ def _search_event(
         t_end=t_start + min(dwell_ms, 600_000),
         actor="self",
         device_id=device_id,
-        attention=0.65,
+        attention=0.65 if parsed else 0.12,
         content={
-            "title": f"搜索：{term}"[:240], "url": url, "url_norm": url_norm,
-            "text": f"[{engine}] {term}", "summary": f"在 {engine} 搜索：{term}",
+            "title": f"{label}：{term}"[:240], "url": url, "url_norm": url_norm,
+            "text": f"[{engine}] {label}：{term}", "summary": f"{engine} 的{label}：{term}",
         },
         context={
             **history,
             "search_engine": engine,
             "dwell_ms": dwell_ms,
             "search_query": term,
-            "search_source": "url" if parsed else "keyword_search_terms" if keyword else "content_annotations",
-            "curation_tier": "auto_curated",
+            "search_source": origin,
+            "curation_tier": "auto_curated" if parsed else "low_signal",
         },
         provenance={
             "connector": f"read-for-agent/{src.browser}-search", "source_id": sid, "locator": url_norm,
@@ -950,7 +988,11 @@ _SYNC_READ_CTX: ContextVar[tuple[int | float | None, dict[str, Any] | None]] = C
 
 
 def _scoped_id(source_id: str, namespace: str) -> str:
-    return hashlib.sha256(f"{namespace}:{source_id}".encode()).hexdigest()[:24] if namespace else source_id
+    if not namespace:
+        return source_id
+    daily = re.fullmatch(r"([0-9a-f]{24})(:v-?[0-9]+)", source_id)
+    base, suffix = daily.groups() if daily else (source_id, "")
+    return hashlib.sha256(f"{namespace}:{base}".encode()).hexdigest()[:24] + suffix
 
 
 def _scope_events(events: list[RawEventIn], namespace: str) -> None:
@@ -963,8 +1005,11 @@ def _scope_events(events: list[RawEventIn], namespace: str) -> None:
         if normalized:
             safe = sanitize_http_url(normalized)
             ev.content["url"] = ev.content["url_norm"] = ev.provenance.locator = safe
-            if safe != normalized:
-                ev.content["text"] = ev.content["text"].replace(normalized, safe)
+            for bag in (ev.content, ev.context):
+                for key in ("title", "text", "summary", "folder", "search_query"):
+                    value = bag.get(key)
+                    if isinstance(value, str):
+                        bag[key] = scrub_inline_urls(value.replace(normalized, safe))
 
 
 def _bookmark_digest(*values: Any) -> str:
@@ -974,6 +1019,7 @@ def _bookmark_digest(*values: Any) -> str:
 
 def _bookmark_delta(
     src: BrowserProfileSource, events: list[RawEventIn], before: dict[str, Any] | None, mtime_ns: int,
+    *, observed: int, resumed: bool, pending: set[str],
 ) -> tuple[list[RawEventIn], dict[str, list[str]]]:
     """Compare complete snapshots, never infer a user action from the baseline.
 
@@ -982,7 +1028,6 @@ def _bookmark_delta(
     """
     after: dict[str, list[str]] = {}
     emitted: list[RawEventIn] = []
-    observed = int(time.time() * 1000)
     for ev in events:
         key = ev.provenance.source_id
         ctx = ev.context
@@ -997,7 +1042,7 @@ def _bookmark_delta(
         return emitted, after
     for key in sorted(before.keys() | after.keys()):
         old, new = before.get(key), after.get(key)
-        if old == new:
+        if old == new or (resumed and key in pending and new is None):
             continue
         if old is None:
             change = "added"
@@ -1007,20 +1052,31 @@ def _bookmark_delta(
             change = "moved"
         else:
             change = "edited"
+        # A full snapshot after a pause only establishes present-day state.
+        # Do not invent a move, removal or click in an unobserved interval.
+        if resumed and old and new:
+            continue
         page = (new or old)[0]
+        if resumed:
+            evidence = {"bookmark_state": "present" if new else "absent", "time_source": "snapshot_resume"}
+        else:
+            evidence = {"bookmark_change": change, "time_source": "snapshot_diff"}
         emitted.append(RawEventIn(
-            source="browser", kind="bookmark_change", t_start=observed, t_end=observed,
+            source="browser", kind="bookmark_reconcile" if resumed else "bookmark_change",
+            t_start=observed, t_end=observed,
             device_id=default_device_id(), actor="unknown",
-            content={"title": "浏览器书签变化", "text": ""},
+            content={"title": "恢复同步时的书签状态" if resumed else "浏览器书签变化", "text": ""},
             context={
                 "browser": src.browser, "engine": "chromium", "profile_ref": src.profile_ref,
                 "page_ref": page, "capture_method": "history", "content_source": "metadata_only",
-                "bookmark_ref": key, "bookmark_change": change, "time_source": "snapshot_diff",
+                "bookmark_ref": key, **evidence,
                 "curation_tier": "raw",
             },
             provenance={
                 "connector": f"read-for-agent/{src.browser}-bookmarks",
-                "source_id": "delta-" + _bookmark_digest(src.profile_ref, key, mtime_ns, old, new),
+                "source_id": ("resume-" if resumed else "delta-") + _bookmark_digest(
+                    src.profile_ref, key, mtime_ns, old, new,
+                ),
             },
             privacy={"tier": "local_only", "locked": True},
         ))
@@ -1265,7 +1321,11 @@ class BrowserHistoryCollector:
                     ).fetchall():
                         term = str(kr["term"] or "").strip()
                         if term:
-                            kw_map[int(kr["url_id"])] = term
+                            # Several providers may attach different terms to the
+                            # same URL. A visit cannot disambiguate those rows.
+                            uid = int(kr["url_id"])
+                            if kw_map.setdefault(uid, term) != term:
+                                kw_map[uid] = ""
             return rows, kw_map, has_more_rows
 
         rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta)
@@ -1277,7 +1337,6 @@ class BrowserHistoryCollector:
 
         # Do not coalesce distinct routes, intervening navigations, or synced and local visits.
         previous: RawEventIn | None = None
-        seen_search_keys: set[str] = set()
 
         for r in rows:
             if len(events) >= self.max_events_per_source:
@@ -1309,7 +1368,7 @@ class BrowserHistoryCollector:
 
             if self.include_searches:
                 search = _search_event(
-                    src, url, history, t_start, seen=seen_search_keys, local_only_domains=local_only_domains,
+                    src, url, history, t_start, local_only_domains=local_only_domains,
                     device_id=device_id, dwell_ms=dwell_ms, keyword=kw_map.get(int(r["url_id"]), ""),
                     annotation=str(r["ann_search_terms"] or "").strip(),
                 )
@@ -1444,7 +1503,6 @@ class BrowserHistoryCollector:
         max_raw = since_mac_sec
         device_id = default_device_id()
         truncated = False
-        seen_search_keys: set[str] = set()
 
         for r in rows:
             if len(events) >= self.max_events_per_source:
@@ -1466,7 +1524,7 @@ class BrowserHistoryCollector:
             history = _history_context(src, r, url)
             if self.include_searches:
                 search = _search_event(
-                    src, url, history, t_start, seen=seen_search_keys,
+                    src, url, history, t_start,
                     local_only_domains=local_only_domains, device_id=device_id,
                 )
                 if search:
@@ -1568,7 +1626,6 @@ class BrowserHistoryCollector:
         max_raw = since_us
         device_id = default_device_id()
         truncated = False
-        seen_search_keys: set[str] = set()
 
         for r in rows:
             if len(events) >= self.max_events_per_source:
@@ -1590,7 +1647,7 @@ class BrowserHistoryCollector:
             history = _history_context(src, r, url)
             if self.include_searches:
                 search = _search_event(
-                    src, url, history, t_start, seen=seen_search_keys,
+                    src, url, history, t_start,
                     local_only_domains=local_only_domains, device_id=device_id,
                 )
                 if search:
@@ -1662,8 +1719,10 @@ class BrowserHistoryCollector:
         bm_key = f"browser_bookmarks:{src.browser}:{src.profile}:{src.bookmarks_path}"
         cp = checkpoints.get(self.name, bm_key)
         if not self.include_bookmarks:
-            if cp and (cp.get("cursor") or {}).get("state") is not None:
-                checkpoints.put(self.name, bm_key, cursor={"paused": True})
+            prior = (cp or {}).get("cursor") or {}
+            if prior.get("state") is not None and not prior.get("paused"):
+                # Hashes only. Retain scope and roots to reject partial or policy-filtered baselines.
+                checkpoints.put(self.name, bm_key, cursor={**prior, "paused": True})
             return
         if not src.bookmarks_path.is_file():
             return
@@ -1685,7 +1744,7 @@ class BrowserHistoryCollector:
             budget = max(0, budget - sum(p.get("bookmarks_imported", 0) for p in report.profiles))
         requested = None
         if (
-            state is not None and cp
+            state is not None and cp and not cursor.get("paused")
             and cp.get("inode") == bst.st_ino
             and cp.get("file_size") == bst.st_size
             and cp.get("mtime_ns") == bst.st_mtime_ns
@@ -1732,6 +1791,10 @@ class BrowserHistoryCollector:
             for k, v in state.items()
         ):
             state = None
+        last = cursor.get("observed_ms")
+        observed = int(time.time() * 1000)
+        if type(last) is int and 0 < last <= observed + 60_000:
+            observed = max(observed, last + 1)
         _scope_events(bm_events, namespace)
         snapshots = bm_events
         if requested is not None:
@@ -1742,7 +1805,10 @@ class BrowserHistoryCollector:
                 return
             bm_events, after = [], state
         else:
-            bm_events, after = _bookmark_delta(src, snapshots, state, bst.st_mtime_ns)
+            bm_events, after = _bookmark_delta(
+                src, snapshots, state, bst.st_mtime_ns, observed=observed,
+                resumed=bool(cursor.get("paused")), pending=set(pending) if state else set(),
+            )
         # Track the complete source separately from what has already reached the
         # Hub. Changes go first. Re-read pending snapshots from the current file,
         # never from stale plaintext or a positional offset in a reordered tree.
@@ -1768,8 +1834,8 @@ class BrowserHistoryCollector:
                     return
                 batch = bm_events[offset:offset + self.max_events_per_source]
                 res = sink.emit_batch(self.name, batch)
-                counts = [res.get(k, 0) for k in ("created", "updated", "existing", "deleted_skipped", "spooled")]
-                if not all(type(n) is int and n >= 0 for n in counts) or sum(counts) != len(batch):
+                if not report.complete(res, len(batch)):
+                    report.status = "degraded"
                     report.skipped_errors += 1
                     report.errors.append("Incomplete bookmark delivery receipt. Retry required.")
                     return
@@ -1783,7 +1849,7 @@ class BrowserHistoryCollector:
             file_size=bst.st_size,
             mtime_ns=bst.st_mtime_ns,
             cursor={"bookmarks": len(after), "scope": signature, "roots": roots_digest,
-                    "state": after, "pending": pending},
+                    "state": after, "pending": pending, "observed_ms": observed},
         )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> BrowserSyncReport:
@@ -1889,6 +1955,7 @@ class BrowserHistoryCollector:
             after_id = int(cursor.get("last_visit_id") or 0)
             anchor_raw = cursor.get("anchor_raw")
             generation = cursor.get("generation", "")
+            positions = dict(cursor.get("positions") or {})
             floor_ms = default_since_ms if after_id else since_ms
             floor_raw = None if after_id else orig_raw
             if has_backlog:
@@ -1906,6 +1973,8 @@ class BrowserHistoryCollector:
                 page_meta: dict[str, Any] = {
                     "last_visit_id": after_id,
                     "anchor_raw": anchor_raw,
+                    "positions": positions,
+                    "last_visit_raw": cur_raw,
                     "database_replaced": profile.get("database_replaced", False),
                 }
                 ctx_tok = _SYNC_READ_CTX.set((floor_raw, page_meta))
@@ -1942,13 +2011,18 @@ class BrowserHistoryCollector:
                     cur_since, cur_raw = floor_ms, floor_raw
                 observed_ms = max(observed_ms, max_ms)
                 anchor_raw = page_meta.get("anchor_raw")
+                positions = page_meta["positions"]
                 profile["rows_scanned"] += page_meta.get("rows_scanned", 0)
                 for key in ("filtered_short", "grouped_visits"):
                     profile[key] = profile.get(key, 0) + page_meta.get(key, 0)
                 if page_meta.get("invalid_times"):
                     profile["invalid_times"] = profile.get("invalid_times", 0) + page_meta["invalid_times"]
                 if page_meta.get("wal_copy_failed"):
-                    sig = None
+                    # The main file may predate a privacy deletion in the WAL.
+                    # Do not emit its stale rows or advance this profile.
+                    profile["status"] = "wal_unreadable"
+                    profile_failed = True
+                    break
 
                 if events:
                     if enrich_budget > 0:
@@ -1967,6 +2041,14 @@ class BrowserHistoryCollector:
                         report.errors.append("Browser policy changed during sync. Retry required.")
                         break
                     _scope_events(events, namespace + generation)
+                    res = sink.emit_batch(self.name, events)
+                    if not report.complete(res, len(events)):
+                        report.status = "degraded"
+                        profile["status"] = "incomplete_receipt"
+                        report.skipped_errors += 1
+                        report.errors.append("Incomplete browser delivery receipt. Retry required.")
+                        profile_failed = True
+                        break
                     for ev in events:
                         if ev.kind in {"page_visit", "page_read", "page_pin"}:
                             report.total_events += 1
@@ -1983,7 +2065,6 @@ class BrowserHistoryCollector:
                                 ext = str(ev.context.get("extractor") or "").strip()
                                 if ext:
                                     report.extractor_counts[ext] = report.extractor_counts.get(ext, 0) + 1
-                    res = sink.emit_batch(self.name, events)
                     report.events_emitted += len(events)
                     profile["events_emitted"] += len(events)
                     report.add_receipt(res)
@@ -1997,11 +2078,39 @@ class BrowserHistoryCollector:
                 next_id = int(page_meta["last_visit_id"])
                 if next_id <= after_id and max_ms <= cur_since and not raw_advanced:
                     has_more = False
-                    break
                 after_id = next_id
                 cur_since = max(cur_since, max_ms)
                 if raw_advanced:
                     cur_raw = new_raw
+
+                # Commit each acknowledged page so a later failed page cannot
+                # discard the generation assigned when native visit IDs rewound.
+                signature = sig or {}
+                cursor_payload: dict[str, Any] = {
+                    "observed_ms": observed_ms,
+                    "last_visit_ms": cur_since,
+                    "last_visit_id": after_id,
+                    "anchor_raw": anchor_raw,
+                    "generation": generation,
+                    "positions": positions,
+                    "wal_ino": signature.get("wal_ino", -1),
+                    "wal_size": signature.get("wal_size", -1),
+                    "wal_mtime_ns": signature.get("wal_mtime_ns", -1),
+                    "has_more": has_more,
+                    "config_sig": config_sig,
+                }
+                if has_more:
+                    cursor_payload.update(floor_ms=floor_ms, floor_raw=floor_raw)
+                if cur_raw is not None:
+                    cursor_payload["last_visit_raw"] = cur_raw
+                if sig is not None or cursor_payload != cursor:
+                    checkpoints.put(
+                        self.name, src.source_key,
+                        inode=signature.get("inode", 0),
+                        file_size=signature.get("file_size", 0),
+                        mtime_ns=signature.get("mtime_ns", 0),
+                        cursor=cursor_payload,
+                    )
 
             if profile_failed:
                 continue
@@ -2011,31 +2120,6 @@ class BrowserHistoryCollector:
             profile["status"] = "backlog" if has_more else "caught_up"
             if sig is None:
                 profile["status"] = "wal_unreadable"
-            signature = sig or {}
-            cursor_payload: dict[str, Any] = {
-                "observed_ms": observed_ms,
-                "last_visit_ms": cur_since,
-                "last_visit_id": after_id,
-                "anchor_raw": anchor_raw,
-                "generation": generation,
-                "wal_ino": signature.get("wal_ino", -1),
-                "wal_size": signature.get("wal_size", -1),
-                "wal_mtime_ns": signature.get("wal_mtime_ns", -1),
-                "has_more": has_more,
-                "config_sig": config_sig,
-            }
-            if has_more:
-                cursor_payload.update(floor_ms=floor_ms, floor_raw=floor_raw)
-            if cur_raw is not None:
-                cursor_payload["last_visit_raw"] = cur_raw
-            if sig is not None or cursor_payload != cursor:
-                checkpoints.put(
-                    self.name, src.source_key,
-                    inode=signature.get("inode", 0),
-                    file_size=signature.get("file_size", 0),
-                    mtime_ns=signature.get("mtime_ns", 0),
-                    cursor=cursor_payload,
-                )
             self._sync_bookmarks(src, sink, checkpoints, report, policy=policy, namespace=namespace, profile=profile)
 
         if permission_skipped and readable_sources == 0:

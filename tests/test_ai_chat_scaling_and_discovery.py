@@ -651,3 +651,44 @@ def test_codex_large_rollout_incremental_append_latency_under_50ms(tmp_path: Pat
     rep2 = run_collector(col, sink, cps)
     assert rep2.created == 2
     assert rep2.skipped_errors == 0
+
+
+def test_interleaved_repeated_correction_and_delegation_across_checkpoints(tmp_path: Path) -> None:
+    from context_hub.dream_backfill import is_automation_or_heartbeat_episode, pack_episode_samples
+
+    rollout = tmp_path / "rollout.jsonl"
+    header = _jsonl_line({"type": "session_meta", "payload": {"id": "fixture", "source": "cli"}})
+
+    def message(offset, role, key, body):
+        return _jsonl_line({
+            "type": "event_msg", "timestamp": 1_790_000_000_000 + offset,
+            "payload": {"type": "item_completed", "thread_id": "fixture",
+                        "item": {"type": role, "id": key, "content": [{"type": "text", "text": body}]}},
+        })
+
+    prompt = "不对，改成深蓝色，就用这个"
+    first = message(100, "UserMessage", "first", prompt)
+    reply = message(900, "AgentMessage", "reply", "Draft two")
+    again = message(3000, "UserMessage", "second", prompt)
+    rollout.write_text(header + first + reply)
+    checkpoint = {}
+    before = parse_codex_file(rollout, state_out=checkpoint)
+    rollout.write_text(header + first + reply + again)
+    after = parse_codex_file(rollout, byte_offset=checkpoint["next_offset"], state=checkpoint)
+    whole = parse_codex_file(rollout)
+    assert [e.provenance.source_id for e in whole] == ["fixture:first", "fixture:reply", "fixture:second"]
+    assert [e.provenance.source_id for e in before + after] == [e.provenance.source_id for e in whole]
+    assert "user_correction" in after[0].context["signal_hints"]
+    child = _jsonl_line({"type": "session_meta", "payload": {
+        "id": "fixture", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}},
+    }})
+    rollout.write_text(child + first)
+    delegated, = parse_codex_file(rollout)
+    assert delegated.actor == "subagent"
+    assert not delegated.context.get("signal_hints")
+    # Replay a legacy self label with current lineage. It cannot establish a user task.
+    row = {"id": "old", "actor": "self", "source": "ai_chat", "body_text": prompt,
+           "event_json": delegated.model_dump_json(), "title": "", "kind": "chat_turn",
+           "t_start": delegated.t_start}
+    assert is_automation_or_heartbeat_episode(ep_title="", primary_source="ai_chat", raw_rows=[row])[0]
+    assert pack_episode_samples([row])[0][0]["actor"] == "subagent"

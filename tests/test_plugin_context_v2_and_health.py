@@ -1250,6 +1250,15 @@ def test_upgrade_from_legacy_db_without_content_hash_or_valid_until(tmp_path: Pa
         )
         """
     )
+    stamp = now_ms() - 120_000
+    conn.execute(
+        """INSERT INTO raw_events
+           (id,schema_version,source,connector,source_id,device_id,t_start,kind,
+            privacy_tier,title,body_text,event_json,created_at,updated_at)
+           VALUES ('ev_legacy','2.0','calendar.team','demo','old','fixture',?,
+                   'calendar_event','shareable','Session','Synthetic entry','{}',?,?)""",
+        (stamp, stamp, stamp),
+    )
     conn.commit()
     conn.close()
 
@@ -1258,11 +1267,24 @@ def test_upgrade_from_legacy_db_without_content_hash_or_valid_until(tmp_path: Pa
         with store._tx(False) as rconn:
             cols = {row[1] for row in rconn.execute("PRAGMA table_info(raw_events)").fetchall()}
             assert "content_hash" in cols
+            assert "t_observed" in cols
+            row = rconn.execute("SELECT * FROM raw_events WHERE id='ev_legacy'").fetchone()
+            assert row["t_observed"] is None
+            assert row["event_json"] == "{}" and row["t_start"] == stamp
+            from context_hub.live_state import transition
+
+            first_observation = {**dict(row), "t_observed": stamp + 1000}
+            assert transition(row, {}, first_observation, None).observed
+            assert rconn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_raw_coverage'").fetchone()
             assert "valid_until" in cols
             idx = rconn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_raw_valid_until'"
             ).fetchone()
             assert idx is not None
+        from context_hub.context_stream import RawContext
+
+        channel = RawContext(store).coverage()["channels"][0]
+        assert channel["latest_observed_ms"] is None and channel["latest_ms"] == stamp
     finally:
         store.close()
 

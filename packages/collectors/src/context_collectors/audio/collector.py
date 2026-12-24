@@ -306,6 +306,8 @@ def _send_private_window(
         privacy=Privacy(tier="local_only", locked=True),
     )
     result = sink.emit_batch("audio", [marker])
+    if not report.complete(result, 1):
+        raise OSError("Incomplete private interval receipt")
     report.spooled += result.get("spooled", 0)
 
 
@@ -327,7 +329,10 @@ def _send_coverage(sink: HubSink, report: SyncReport, receipts: list[RawEventIn 
     batch = [r for r in receipts if r is not None]
     if batch:
         # As with private windows, these do not count as emitted voice events.
-        report.spooled += sink.emit_batch("audio", batch).get("spooled", 0)
+        result = sink.emit_batch("audio", batch)
+        if not report.complete(result, len(batch)):
+            raise OSError("Incomplete recording coverage receipt")
+        report.spooled += result.get("spooled", 0)
 
 
 def _check_sidecar(
@@ -1339,9 +1344,8 @@ class AudioCollector:
             )
 
         if events:
-            report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
-            report.add_receipt(res)
+            report.record_batch(res, len(events))
         elif handled_this_pass == 0:
             report.sources_unchanged += 1
 
@@ -1571,9 +1575,8 @@ class AudioCollector:
         ready = [(ev, cp) for staged, ev, cp in pending if staged.ready(sink, report, stats)]
         events = [ev for ev, _ in ready if ev is not None]
         if events:
-            report.events_emitted += len(events)
             res = sink.emit_batch(self.name, events)
-            report.add_receipt(res)
+            report.record_batch(res, len(events))
         # Failed sends must never consume the retry cursor.
         for _, checkpoint in ready:
             checkpoints.put(self.name, **checkpoint)
@@ -1985,9 +1988,8 @@ class AudioCollector:
         winner_events = [w["event"] for w in winners]
         l0_committed = False
         if winner_events:
-            report.events_emitted += len(winner_events)
             res = sink.emit_batch(self.name, winner_events)
-            report.add_receipt(res)
+            report.record_batch(res, len(winner_events))
             spooled = int(res.get("spooled", 0))
             acked = (
                 int(res.get("created", 0))

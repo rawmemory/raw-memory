@@ -14,6 +14,18 @@ def approx_tokens(obj: Any) -> int:
     return max(1, len(text) // 3)
 
 
+def format_evidence_signal_tags(item: dict[str, Any]) -> str:
+    """Format optional artifact stage / signal strength tags for Markdown context packs."""
+    parts: list[str] = []
+    stage = str(item.get("artifact_stage") or "").strip().lower()
+    strength = str(item.get("signal_strength") or "").strip().lower()
+    if stage:
+        parts.append(f"stage={stage}")
+    if strength:
+        parts.append(f"signal={strength}")
+    return f" · {' · '.join(parts)}" if parts else ""
+
+
 def fit_profiles(
     user_profile: dict[str, Any] | None,
     project_profiles_out: list[dict[str, Any]],

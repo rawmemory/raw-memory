@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from .anchors import canonicalize_url
 from .models import PrivacyTier, RawEventIn, strictest_tier
 from .scene_location import agent_voice_record
 
 # These are observations of personal behaviour. A friendly privacy rule,
 # a revision, or a replay of L0 cannot turn them into shareable records.
 PRIVATE_BROWSER_KINDS = frozenset({
-    "page_activity", "reading_progress", "feed_view", "feed_reaction", "link_follow", "bookmark_change",
+    "page_activity", "reading_progress", "feed_view", "feed_reaction", "link_follow", "bookmark_change", "bookmark_reconcile",
     "object_view", "object_action", "media_progress", "content_note",
 })
 
@@ -191,6 +190,49 @@ SENSITIVE_DOMAINS: tuple[str, ...] = (
     "1password.com",
     "bitwarden.com",
 )
+
+TRACKING_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "fbclid",
+    "gclid",
+    "mc_cid",
+    "mc_eid",
+    "spm",
+    "spm_id_from",
+    "vd_source",
+    "from",
+    "ref",
+    "ref_src",
+    "ref_url",
+    "dclid",
+    "msclkid",
+    "yclid",
+    "isappinstalled",
+    "share_source",
+}
+
+SENSITIVE_QUERY_KEYS = {
+    "token",
+    "access_token",
+    "refresh_token",
+    "auth",
+    "code",
+    "secret",
+    "api_key",
+    "apikey",
+    "key",
+    "password",
+    "passwd",
+    "session",
+    "session_id",
+    "sig",
+    "signature",
+}
 
 EXTRA_SENSITIVE_URL_QUERY_KEYS: frozenset[str] = frozenset(
     {
@@ -402,16 +444,7 @@ def sanitize_origin_path_url(raw_url: str) -> str:
     host_fmt = f"[{host}]" if ":" in host else host
     default_port = 443 if scheme == "https" else 80
     netloc = f"{host_fmt}:{port}" if (port and port != default_port) else host_fmt
-    raw_path = parts.path or "/"
-    clean_segments: list[str] = []
-    for seg in raw_path.split("/"):
-        if not seg:
-            continue
-        if detect_secrets(seg):
-            clean_segments.append("[REDACTED]")
-        else:
-            clean_segments.append(seg)
-    clean_path = "/" + "/".join(clean_segments) if clean_segments else "/"
+    clean_path = re.sub(r"/{2,}", "/", sanitize_url_path(parts.path or "/")).rstrip("/") or "/"
     return urlunsplit((scheme, netloc, clean_path, "", ""))
 
 
@@ -512,34 +545,111 @@ def redact_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def sanitize_http_url(raw_url: str) -> str:
-    """Canonicalize HTTP(S) URLs and strip userinfo, fragments, tracking & sensitive auth params."""
-    stripped = raw_url.strip()
-    if not stripped:
-        return raw_url
+# Keep this contract aligned with the browser sanitizer. Compare decoded
+# components, but never reinterpret an encoded slash in a stored route.
+_CREDENTIAL_SEGMENT = re.compile(
+    r"(?:(?:(?:access|refresh|private|id|auth)[-_]?)?token|api[-_]?key|"
+    r"(?:client[-_]?)?secret|signature|(?:reset[-_]?)?password|password[-_]?reset|passwd)",
+    re.I,
+)
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?:^|[?#&;/])(?:[\w-]*token|api[-_]?key|password|passwd|(?:client[-_]?)?secret|"
+    r"signature|auth|session(?:[-_]?id)?)=", re.I,
+)
+_INLINE_URL = re.compile(r"""https?://[^\s<>"'\x60)]+""", re.I)
+
+
+def sanitize_url_path(path: str) -> str:
+    private_next = False
+    safe = []
+    for segment in path.split("/"):
+        if not segment:
+            safe.append("")
+            continue
+        decoded = unquote(unquote(segment)) if "%" in segment else segment
+        parts = decoded.replace("\\", "/").split("/")
+        private = (
+            private_next or detect_secrets(decoded) or _CREDENTIAL_ASSIGNMENT.search(decoded)
+            or any(_CREDENTIAL_SEGMENT.fullmatch(part) for part in parts[:-1])
+        )
+        safe.append("[REDACTED]" if private else segment)
+        private_next = bool(_CREDENTIAL_SEGMENT.fullmatch(parts[-1]))
+    return "/".join(safe)
+
+
+def sensitive_url_param(key: str, value: str, *, tracking: bool = False) -> bool:
+    name = re.sub(r"^(?:amp;)+", "", unquote(key).strip(), flags=re.I)
+    plain = name.lower()
+    camel = re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower()
+    decoded = unquote(value)
+    return bool(
+        (tracking and (plain in TRACKING_PARAMS or plain.startswith("utm_")))
+        or any(k in SENSITIVE_QUERY_KEYS or k in EXTRA_SENSITIVE_URL_QUERY_KEYS
+               or SENSITIVE_URL_KEY_RE.search(k) for k in (plain, camel))
+        or _CREDENTIAL_SEGMENT.fullmatch(name) or detect_secrets(name)
+        or re.search(r"://[^/\s]+@", decoded) or sanitize_url_path(decoded) != decoded
+    )
+
+
+def scrub_inline_urls(text: str) -> str:
+    """Preserve benign article URLs. Strip credentials even in titles or Markdown."""
+    def clean(match: re.Match[str]) -> str:
+        url = match.group()
+        try:
+            parts = urlsplit(url)
+            if not parts.hostname:
+                return "[REDACTED]"
+            _ = parts.port
+        except ValueError:
+            return "[REDACTED]"
+        path = sanitize_url_path(parts.path)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        query = [(k, v) for k, v in pairs if not sensitive_url_param(k, v, tracking=True)]
+        fragment = unquote(parts.fragment)
+        unsafe = any(c in fragment for c in "?=&") or sanitize_url_path(fragment) != fragment
+        return urlunsplit((
+            parts.scheme, parts.netloc.rsplit("@", 1)[-1], path,
+            parts.query if len(query) == len(pairs) else urlencode(query),
+            "" if unsafe else parts.fragment,
+        ))
+    return _INLINE_URL.sub(clean, text) if "://" in text else text
+
+
+def canonicalize_url(raw_url: str) -> str:
+    """Normalize URL for deterministic Promnesia-style matching and strip secret/tracking params."""
+    raw_url = raw_url.strip().rstrip(".,;:!?)'\"`")
     try:
-        initial = urlsplit(stripped)
+        parts = urlsplit(raw_url)
+        port = parts.port
     except ValueError:
+        return "" if raw_url.lower().startswith(("http://", "https://")) else raw_url
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
         return raw_url
-    if initial.scheme.lower() not in ("http", "https") or not initial.hostname:
-        return raw_url
-    norm = canonicalize_url(stripped)
-    try:
-        parts = urlsplit(norm)
-    except ValueError:
-        return norm
-    if not parts.query:
-        return norm
-    kept: list[tuple[str, str]] = []
+
+    host = parts.hostname.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    host = f"[{host}]" if ":" in host else host
+    netloc = host if port in (None, 80, 443) else f"{host}:{port}"
+
+    path = re.sub(r"/{2,}", "/", sanitize_url_path(parts.path or "/"))
+    if path != "/" and path.endswith("/"):
+        path = path[:-1]
+
+    cleaned_query: list[tuple[str, str]] = []
     for k, v in parse_qsl(parts.query, keep_blank_values=False):
-        kl = k.lower()
-        if kl in EXTRA_SENSITIVE_URL_QUERY_KEYS or SENSITIVE_URL_KEY_RE.search(kl):
+        if sensitive_url_param(k, v, tracking=True):
             continue
-        if detect_secrets(v):
-            continue
-        kept.append((k, v))
-    kept.sort()
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+        cleaned_query.append((k, v))
+    cleaned_query.sort()
+    query = urlencode(cleaned_query)
+
+    return urlunsplit(("https", netloc, path, query, ""))
+
+
+def sanitize_http_url(raw_url: str) -> str:
+    """Use the same privacy policy before capture, indexing and retrieval."""
+    return canonicalize_url(raw_url) if raw_url.strip().lower().startswith(("http://", "https://")) else raw_url
 
 
 def sanitize_browser_source_id(value: str) -> str:

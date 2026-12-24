@@ -41,7 +41,7 @@ _ACTIONS = frozenset({"link_click", "button_click", "control_click", "scroll", "
 
 def observation_only(source: str, kind: str) -> bool:
     """No topic, project or episode can be inferred from these local signals."""
-    return source == "browser" and (kind in _OBSERVATIONS or kind == "bookmark_change")
+    return source == "browser" and (kind in _OBSERVATIONS or kind in ("bookmark_change", "bookmark_reconcile"))
 
 
 def load_domain_policy(path: Path | None) -> dict[str, Any]:
@@ -68,7 +68,7 @@ def load_domain_policy(path: Path | None) -> dict[str, Any]:
                 raise ValueError
             if key != "disabled_browsers":
                 for rule in values:
-                    _rule_domain(rule)
+                    rule_domain(rule)
         for key in ("sync_bookmarks", "sync_search_queries", "enrich_public_bodies"):
             if key in raw and not isinstance(raw[key], bool):
                 raise ValueError
@@ -85,20 +85,23 @@ def load_domain_policy(path: Path | None) -> dict[str, Any]:
     return raw
 
 
-def _rule_domain(rule: str) -> str:
+def rule_domain(rule: str) -> str:
     value = rule.strip().casefold().removeprefix("*.").strip(".")
     if not value or re.search(r"[\s\\%/?#@*]", value):
         raise ValueError("Invalid browser domain rule")
     parts = urlsplit("//" + value)
     if not parts.hostname or parts.port == 0:
         raise ValueError("Invalid browser domain rule")
-    return parts.hostname.rstrip(".").encode("idna").decode("ascii")
+    domain = parts.hostname.rstrip(".").encode("idna").decode("ascii")
+    if ":" not in domain and not re.fullmatch(r"[a-z0-9_-]+(?:[.][a-z0-9_-]+)*", domain):
+        raise ValueError("Invalid browser domain rule")
+    return domain
 
 
 def host_matches_rule(host: str, rule: str) -> bool:
     try:
         host = host.strip().casefold().rstrip(".").encode("idna").decode("ascii")
-        domain = _rule_domain(rule)
+        domain = rule_domain(rule)
     except ValueError:
         return False
     # Browser canonical URLs lose a leading www. Preserve an explicit rule for it.
@@ -481,3 +484,35 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
         _reject("Immutable browser observation conflict", 409)
     # Pins, excerpts, navigations and interactions are immutable observations.
     return event["kind"] != "page_read" or current["capture_seq"] <= previous["capture_seq"]
+
+
+def inherit_daily_search_policy(conn: sqlite3.Connection, event: dict[str, Any]) -> None:
+    """Respect tombstones and audience choices on legacy per-day search rows."""
+    from .models import strictest_tier
+    from .replay_guards import deleted
+
+    prov = event["provenance"]
+    ctx = event["context"]
+    match = re.fullmatch(r"([0-9a-f]{24}):v(-?[0-9]+)", prov["source_id"])
+    if not match or ctx.get("capture_method") != "history" or str(ctx.get("visit_id")) != match[2]:
+        return
+    legacy_id = match[1]
+    prior = conn.execute(
+        """SELECT t_start,deleted,privacy_tier,event_json FROM raw_events
+           WHERE source='browser' AND connector=? AND source_id=? AND kind='search_query'""",
+        (prov["connector"], legacy_id),
+    ).fetchone()
+    legacy = {**event, "provenance": {**prov, "source_id": legacy_id}}
+    if (prior and prior["deleted"]) or deleted(conn, legacy):
+        _reject("Source record was deleted", 410)
+    if prior is None:
+        return
+    privacy = event["privacy"]
+    tier = strictest_tier([privacy["tier"], prior["privacy_tier"]])
+    if tier != "shareable":
+        privacy.update(tier=tier, locked=True)
+    # Reuse the old identity for the original observation. Match timestamp
+    # only on legacy records which predate visit IDs.
+    old = json.loads(prior["event_json"]).get("context") or {}
+    if old.get("visit_id") in (None, ctx["visit_id"]) and prior["t_start"] == event["t_start"]:
+        prov["source_id"] = legacy_id

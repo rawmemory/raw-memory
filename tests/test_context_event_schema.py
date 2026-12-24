@@ -32,6 +32,7 @@ def test_all_emitted_raw_lines_validate(tmp_path):
     rich = emit(
         "rich", project="garden", tz="UTC", tz_source="recorded",
         device_id="fixture", actor="self", attention=0.8, episode_id="ep_fixture",
+        signal_hint="high", signal_strength="annotated", artifact_stage="edited", project_hint="garden",
         location={"place_name": "Lab"}, anchors=["topic:colour"],
         links=[{"target_id": basic, "relation": "related", "evidence": "Sample"}],
         context={"valid_until": START + 60_000},
@@ -74,6 +75,8 @@ def test_all_emitted_raw_lines_validate(tmp_path):
     # Detect additions to the model even before a fixture exercises the new field.
     assert set(events[rich]) == set(RawEventIn.model_fields)
     for invalid in (
+        {**events[rich], "signal_strength": "bogus"}, {**events[rich], "project_hint": "a" * 161},
+        {**events[rich], "artifact_stage": "bogus"}, {**events[rich], "signal_hint": "medium"},
         {"id": basic}, {"id": basic, "deleted_at": "now"},
         {**events[rich], "deleted_at": START}, {**events[basic], "unknown_field": True},
         {**events[basic], "privacy": {}}, {**events[basic], "valid_until": "tomorrow"},

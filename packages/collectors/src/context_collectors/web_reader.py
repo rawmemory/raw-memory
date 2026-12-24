@@ -39,7 +39,14 @@ from html.parser import HTMLParser
 from typing import Any
 
 from context_hub.browser_ingest import host_matches_rule
-from context_hub.privacy import EXTRA_SENSITIVE_URL_QUERY_KEYS, SENSITIVE_URL_KEY_RE, detect_secrets
+from context_hub.privacy import (
+    EXTRA_SENSITIVE_URL_QUERY_KEYS,
+    SENSITIVE_URL_KEY_RE,
+    detect_secrets,
+    sanitize_url_path,
+    scrub_inline_urls,
+    sensitive_url_param,
+)
 
 _MAX_EXTRACTED_CHARS = 40_000
 _DEFAULT_MAX_BYTES = 1_500_000
@@ -224,7 +231,7 @@ _UNSAFE_URL_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob
 
 
 def redact_inline_secrets(text: str) -> str:
-    out = text
+    out = scrub_inline_urls(text)
     for pat in _INLINE_SECRET_RES:
         out = pat.sub("[REDACTED_SECRET]", out)
     return out
@@ -354,6 +361,9 @@ def _validate_and_resolve_public_url(
         pass
 
     low_url = raw.lower()
+    raw_path = urllib.parse.urlsplit(raw).path
+    if sanitize_url_path(raw_path) != raw_path or "[redacted]" in urllib.parse.unquote(raw_path).lower():
+        return False, "credentials_in_path", []
     path = (parsed.path or "").lower()
     if any(marker in path for marker in noise_path_markers):
         return False, "auth_or_noise_path", []
@@ -370,7 +380,7 @@ def _validate_and_resolve_public_url(
 
     for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
         kl = qk.strip().lower()
-        if kl in _SENSITIVE_QUERY_KEYS or SENSITIVE_URL_KEY_RE.search(kl):
+        if kl in _SENSITIVE_QUERY_KEYS or SENSITIVE_URL_KEY_RE.search(kl) or sensitive_url_param(qk, qv):
             return False, "sensitive_query_param", []
         if qv and detect_secrets(qv):
             return False, "secret_in_query_value", []

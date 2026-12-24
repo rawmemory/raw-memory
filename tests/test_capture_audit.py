@@ -1,0 +1,269 @@
+"""The evidence comparator never reads an untracked source or writes an event."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from context_collectors import browser, capture_audit, cli
+from context_collectors.ai_chat import AIChatCollector, AIChatPaths
+from context_collectors.ai_chat.parsers import parse_codex_file
+from context_collectors.capture_audit import compare_capture
+from context_collectors.registry import set_builtin_module_config
+from context_collectors.runtime import DirectHubSink, HubCheckpointStore
+from context_hub.store import HubStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    hub = HubStore(tmp_path / "hub")
+    try:
+        yield hub
+    finally:
+        hub.close()
+
+
+@pytest.fixture
+def history(tmp_path, monkeypatch):
+    path = tmp_path / "private-profile"
+    now = int(time.time() * 1000) - 3_600_000
+    stamp = (now + 11_644_473_600_000) * 1000
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+        CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER);
+        CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER,visit_duration INTEGER);
+        INSERT INTO urls VALUES(1,'https://example.org/paper', 'Private article', 7);
+        INSERT INTO urls VALUES(2,'https://example.org/b', 'Private note', 2);
+        """)
+        db.executemany("INSERT INTO visits VALUES(?,?,?,?)", [
+            (1, 1, stamp, 10_000_000), (2, 1, stamp + 30_000_000, 10_000_000),
+            (3, 2, stamp + 40_000_000, 12_000_000),
+        ])
+        db.commit()
+    src = browser.BrowserProfileSource("chrome", "chromium", "TestProfile", path)
+    monkeypatch.setattr(browser, "discover_browser_sources", lambda _: [src])
+    return src
+
+
+def _tripwire(*args, **kwargs):
+    pytest.fail("unexpected sync, fetch, write or private source read")
+
+
+def _jsonl(session: str, at: int) -> str:
+    timestamp = datetime.fromtimestamp(at / 1000, UTC).isoformat()
+    return "".join(json.dumps(line) + "\n" for line in (
+        {"type": "session_meta", "timestamp": timestamp, "payload": {"id": session}},
+        {"type": "event_msg", "timestamp": timestamp, "payload": {
+            "type": "item_completed", "thread_id": session,
+            "item": {"id": "m", "type": "UserMessage", "content": [{"type": "text", "text": "Synthetic secret"}]},
+        }},
+    ))
+
+
+def _tracked(store: HubStore, path: Path, delta=0):
+    st = path.stat()
+    store.set_collector_checkpoint(
+        "ai_chat", f"codex:{path}", inode=st.st_ino, file_size=st.st_size,
+        mtime_ns=st.st_mtime_ns, byte_offset=st.st_size - delta,
+    )
+
+
+def test_codex_audit_confidence_and_settling(store, tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "local-sessions"
+    folder.mkdir()
+    paths = []
+    now = int(time.time() * 1000) - 3_600_000
+    for n, offset in enumerate((0, 0, 1000, 2000, 3_600_000, 4000, 5000)):
+        path = folder / f"rollout-{n}.jsonl"
+        path.write_text(_jsonl(f"demo-project-{n}", now + offset))
+        paths.append(path)
+        if n != 6:
+            _tracked(store, path, delta=int(n == 5))
+    for n in (0, 2):
+        event, = parse_codex_file(paths[n])
+        store.ingest_event(event)
+    victim = next(e["id"] for e in store.list_raw() if e["t_start"] == now + 1000)
+    store.delete_raw(victim)
+    collector = AIChatCollector(paths=AIChatPaths(codex_sessions=folder))
+    monkeypatch.setattr(capture_audit, "AIChatCollector", lambda **kw: collector)
+    monkeypatch.setattr(cli, "_build_sink_and_checkpoints", _tripwire)
+
+    def parse(path, **kw):
+        assert path not in paths[5:]
+        return parse_codex_file(path, **kw)
+
+    monkeypatch.setattr(capture_audit, "parse_codex_file", parse)
+    before = store.list_collector_checkpoints()
+    assert cli.main(["--data-dir", str(store.data_dir), "audit", "--collector", "ai_chat"]) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("Synthetic", str(tmp_path), "demo-project", "local-sessions", "rollout-"))
+    result = json.loads(raw)
+    assert result["status"] == "partial"
+    assert result["counts"] == dict(eligible=4, matched=1, time_only=1, deleted=1, unmatched=1)
+    assert result["sources"]["owner_unmatched"] == 1
+    assert result["sources"]["untracked"] == result["sources"]["pending_or_changed"] == 1
+    assert store.list_collector_checkpoints() == before
+
+
+def test_browser_groups_tombstones_unmatched_and_no_fetch(store, history, monkeypatch):
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    rep = b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    assert rep.created == 2
+    victim = next(e for e in store.list_raw() if e["context"]["visit_id"] == 3)
+    store.delete_raw(victim["id"])
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("INSERT INTO visits SELECT 4,1,visit_time+180000000,45000000 FROM visits WHERE id=3")
+        db.commit()
+    before = store.list_collector_checkpoints()
+    monkeypatch.setattr(browser, "enrich_public_page_visit", _tripwire)
+    monkeypatch.setattr(browser.BrowserHistoryCollector, "sync", _tripwire)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["status"] == "compared"
+    assert result["counts"] == dict(eligible=4, matched=2, deleted=1, time_only=0, unmatched=1)
+    assert result["sources"]["long_unmatched"] == 1
+    assert result["sources"]["grouped_visits"] == 1
+    assert all(word not in json.dumps(result) for word in ("TestProfile", "Private", "example.org", history.profile_ref))
+    assert store.list_collector_checkpoints() == before
+
+
+def test_browser_skips_untracked_and_unstable_input(store, history, monkeypatch):
+    def unstable(self, src, since_ms, **kw):
+        src.db_path.touch()
+        return [], 0, False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(browser.BrowserHistoryCollector, "_read_chromium", _tripwire)
+        assert compare_capture(store.data_dir, "browser")["status"] == "no_comparable_source"
+    store.set_collector_checkpoint("browser", history.source_key)
+    monkeypatch.setattr(browser.BrowserHistoryCollector, "_read_chromium", unstable)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["status"] == "no_comparable_source"
+    assert result["sources"]["changed_during_read"] == 1
+
+
+@pytest.mark.parametrize("mode", ["disabled", "paused", "malformed", "changed"])
+def test_audit_privacy_before_and_during_discovery(store, history, mode, monkeypatch):
+    path = store.data_dir / "privacy_pause.json"
+    if mode == "disabled":
+        set_builtin_module_config(store.data_dir, "browser", enabled=False)
+    elif mode == "paused":
+        path.write_text('{"paused":true}')
+    elif mode == "malformed":
+        path.write_text("{")
+    else:
+        def pause(self, src, since_ms, **kw):
+            path.write_text('{"paused":true}')
+            return [], 0, False
+
+        store.set_collector_checkpoint("browser", history.source_key)
+        monkeypatch.setattr(browser.BrowserHistoryCollector, "_read_chromium", pause)
+    if mode != "changed":
+        monkeypatch.setattr(browser, "discover_browser_sources", _tripwire)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["status"] == "disabled_or_paused" and "counts" not in result
+
+
+def test_missing_archive_does_not_create_hub(tmp_path):
+    folder = tmp_path / "no-such-archive"
+    assert compare_capture(folder, "browser")["status"] == "archive_unavailable"
+    assert not folder.exists()
+    with pytest.raises(ValueError):
+        compare_capture(folder, "browser", days=0)
+    with pytest.raises(ValueError):
+        compare_capture(folder, "ai_chat", days=1, settle_minutes=1440)
+
+
+def test_one_native_visit_can_have_page_and_search_evidence(store, history, monkeypatch):
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT)")
+        db.execute("INSERT INTO keyword_search_terms VALUES(1,'fictional')")
+        db.commit()
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    result = compare_capture(store.data_dir, "browser")
+    assert result["unit"] == "visit_evidence"
+    assert result["sources"]["distinct_visits"] == result["sources"]["fully_matched_visits"] == 3
+    assert result["counts"]["eligible"] == result["counts"]["matched"] == 5
+    assert result["by_kind"]["page_visit"]["matched"] == 3
+    assert result["by_kind"]["search_query"]["matched"] == 2
+    assert result["sources"]["any_matched_visits"] == 3
+    assert result["sources"]["search_keyword_search_terms"] == 2
+    assert result["sources"]["search_url"] == result["sources"]["search_content_annotations"] == 0
+    terms = [e for e in store.list_raw() if e["kind"] == "search_query"]
+    assert all(e["context"]["curation_tier"] == "low_signal" and e["attention"] <= 0.12 for e in terms)
+    assert {e["content"]["title"] for e in terms} == {"网址关联词：fictional"}
+
+
+def test_ambiguous_url_keywords_never_override_per_visit_evidence(store, history):
+    from context_hub.browser_evidence import browser_evidence
+
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'a term'),(1,'another term'),(1,'a term');
+        CREATE TABLE content_annotations(visit_id INTEGER, search_terms TEXT);
+        INSERT INTO content_annotations VALUES(2,'observed');
+        """)
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir)
+    b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    result = compare_capture(store.data_dir, "browser")
+    assert result["sources"]["search_keyword_search_terms"] == 0
+    assert result["sources"]["search_content_annotations"] == 1
+    term, = (e for e in store.list_raw() if e["kind"] == "search_query")
+    assert term["context"]["visit_id"] == 2 and term["context"]["curation_tier"] == "low_signal"
+    assert browser_evidence(term)["search_source"] == "content_annotations"
+    term["context"]["search_source"] = "fabricated input"
+    assert browser_evidence(term)["search_source"] == "unknown"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_linked_history_sidecar_is_not_followed(store, history, monkeypatch, suffix):
+    store.set_collector_checkpoint("browser", history.source_key)
+    unknown = store.data_dir / "other-file"
+    unknown.write_text("Out of scope")
+    Path(str(history.db_path) + suffix).symlink_to(unknown)
+    monkeypatch.setattr(browser.BrowserHistoryCollector, "_read_chromium", _tripwire)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["status"] == "no_comparable_source"
+    assert result["sources"]["read_errors"] == 1
+    assert unknown.read_text() == "Out of scope"
+
+
+def test_no_stale_page_or_checkpoint_from_an_unreadable_wal(store, history):
+    wal = Path(str(history.db_path) + "-wal")
+    wal.symlink_to(history.db_path.parent / "vanished")
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[history])
+    receipt = b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    assert receipt.profiles[0]["status"] == "wal_unreadable"
+    assert not store.list_raw()
+    assert store.get_collector_checkpoint("browser", history.source_key) is None
+    wal.unlink()
+    assert b.sync(DirectHubSink(store), HubCheckpointStore(store)).created == 2
+
+
+@pytest.mark.parametrize("mismatch", ["profile", "device", "connector", "method", "malformed"])
+def test_history_identity_is_scoped_even_for_identical_timestamps(store, history, mismatch):
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[history])
+    events, _, _ = b._read_chromium(history, 0, policy=b._load_policy())
+    for event in events:
+        if mismatch == "profile":
+            event.context["profile_ref"] = "another-profile"
+        elif mismatch == "device":
+            event.device_id = "another-device"
+        elif mismatch == "connector":
+            event.provenance.connector = "read-for-agent/another"
+        elif mismatch == "method":
+            event.context["capture_method"] = "other"
+        else:
+            event.context["profile_ref"] = ["untrusted"]
+    for event in events:
+        store.ingest_event(event)
+    store.set_collector_checkpoint("browser", history.source_key)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["status"] == "compared"
+    assert result["counts"]["unmatched"] == 3 and result["counts"]["matched"] == 0

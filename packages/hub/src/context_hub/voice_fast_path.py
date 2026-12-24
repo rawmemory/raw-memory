@@ -75,6 +75,7 @@ from .dream_runner import (
     resolve_cli_model_for_stage,
 )
 from .evidence_visibility import eligible_voice
+from .meeting_context import attach_voice_speaker_context
 from .mobile_sync import sync_if_enabled
 from .models import now_ms
 from .speaker_review import (
@@ -569,6 +570,8 @@ def _prepare_voice_fast_path_brief(
 
     with store._tx(False) as conn:
         revs = evidence_revisions(conn, set(valid_ids))
+        for ep in episodes_packed:
+            attach_voice_speaker_context(conn, ep["samples"], allow_local_only=False)
 
     skill = get_skill_entry("audio-narrative", store.data_dir) or {}
     skill_md = str(skill.get("body_markdown") or "").strip()[:5000]
@@ -612,6 +615,10 @@ def _prepare_voice_fast_path_brief(
         "turn (preserve numbers, signs, punctuation, and case). Always supply a crisp, concrete `scene_title` "
         "(<= 36 chars, never leave empty), `headline` <= 16 chars, and `summary` 1-2 crisp sentences with zero AI filler.\n"
         "5. Never emit `audio_moments` for `ambient_media` or `uncertain` clips.\n"
+        "   If `[Meeting context (unverified candidates)]` or `[Adjacent voice turns (context only)]` appears below a clip, "
+        "use it ONLY as auxiliary multi-factor context together with acoustic slots (`S1`, `S2`) — NEVER fabricate or "
+        "assign unverified candidate participant names to anonymous turns and NEVER copy `verbatim_quote` from meeting context "
+        "or adjacent turns.\n"
         "6. Optionally emit concise `nightly_closings` (0 or 1 item per day, `<= 120` chars) grounded strictly in "
         "accepted `dialogue`/`personal_note` `evidence_ids` from this batch; do not invent dates or deadlines not "
         "present in the cited clips (leave `[]` if no clips were accepted).\n\n"
