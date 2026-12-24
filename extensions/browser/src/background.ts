@@ -30,6 +30,8 @@ import {
 } from './types';
 import { attributeTab, captureContext, newVisitId, pageRef } from './page_evidence';
 import { VaultPairingStore } from './vault_pairing';
+import { changeReader, hasReaderAccess, readerController } from './store/controller';
+import { activeReader, damaged, readerPopup, readerSettings, readerVisibility, WEB_ORIGINS } from './store/policy';
 import { feedSite } from './feed_recipe';
 import { admissible, forgetTab, invalidateLeads, mayDeliver, noteLink, registerDocument, validateObservations } from './observations';
 
@@ -41,7 +43,17 @@ const CONTEXT_MENU_NOTE_ID = 'raw-memory-note';
 const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
 const storageAdapter = chromeLocalStorageAdapter();
 const spool = new EventSpool(storageAdapter);
-const pairingStore = new VaultPairingStore(storageAdapter);
+let pairingStore: VaultPairingStore;
+if (!__READER_STORE__) pairingStore = new VaultPairingStore(storageAdapter);
+let reader: ReturnType<typeof readerController>;
+if (__READER_STORE__) {
+  reader = readerController(SETTINGS_KEY, spool, registerContextMenus);
+  chrome.permissions.onRemoved.addListener(change => {
+    if (change.origins?.length) void hasReaderAccess().then(active => {
+      if (!active) return reader.disable(false);
+    }).catch(() => {});
+  });
+}
 
 const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
 const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
@@ -159,12 +171,16 @@ async function queryLiveSignalState(tab?: chrome.tabs.Tab) {
 
 async function loadSettings(): Promise<ExtensionSettings> {
   const res = await chrome.storage.local.get(SETTINGS_KEY);
+  if (__READER_STORE__) return readerSettings(res[SETTINGS_KEY], await hasReaderAccess());
   return parseSettings(res[SETTINGS_KEY]) ?? { ...DEFAULT_SETTINGS, enabled: false };
 }
 
 async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
   const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY];
   const current = parseSettings(stored);
+  if (__READER_STORE__ && !readerSettings(stored, await hasReaderAccess()).enabled) {
+    throw new Error('Reading is not active');
+  }
   const next = parseSettings({ ...(current ?? { ...DEFAULT_SETTINGS, enabled: false }), ...patch });
   if (!next) throw new Error('Invalid browser capture settings');
   if (!current) {
@@ -187,7 +203,7 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
 async function checkEndpointHealth(baseUrl: string): Promise<boolean> {
   try {
     const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
-      method: 'GET',
+      method: 'GET', redirect: 'error', credentials: 'omit',
     });
     return resp.ok;
   } catch {
@@ -401,6 +417,14 @@ export async function postBatchToHub(
   }
   const endpoints = FALLBACK_URLS.includes(primary) ? new Set([primary, ...FALLBACK_URLS]) : [primary];
   for (const base of endpoints) {
+    if (__READER_STORE__) {
+      const current = await loadSettings();
+      if (!current.readerSession || current.readerSession !== settings.readerSession
+          || !events.every(e => allowed(current, e))) {
+        return { ok: false, rejected: true, status: 'disabled' };
+      }
+      for (const event of events) readerVisibility(event, current);
+    }
     let resp: Response;
     try {
       resp = await fetchFn(base + '/api/v2/events/batch', {
@@ -456,7 +480,7 @@ export async function revokeEventFromHub(params: {
       error: 'sourceId is required',
     };
   }
-  const removedFromSpool = await params.spool.removeBySourceId(sourceId);
+  const { removed: removedFromSpool, needsReceipt } = await params.spool.withdraw(sourceId);
   const fetchFn = params.fetchFn || fetch;
   const endpoints = Array.from(
     new Set(
@@ -474,21 +498,23 @@ export async function revokeEventFromHub(params: {
   };
   let hubReachable = false;
   for (const base of endpoints) {
+    if (!LOCAL_HUB.test(base) || (__READER_STORE__ && !FALLBACK_URLS.includes(base))) continue;
     try {
       const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8000),
         headers: authHeaders(params.settings),
         body: JSON.stringify(payload),
       });
       if (resp.ok) {
         hubReachable = true;
         const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
           deleted?: boolean;
           id?: string;
           raw_id?: string;
         };
-        const revokedOnHub = Boolean(data.deleted);
-        if (revokedOnHub || endpoints.length === 1) {
+        const revokedOnHub = data.ok !== false && data.deleted === true;
+        if (revokedOnHub) {
           return {
             ok: true,
             deleted: revokedOnHub || removedFromSpool,
@@ -503,7 +529,7 @@ export async function revokeEventFromHub(params: {
       // Try next local endpoint
     }
   }
-  if (hubReachable || removedFromSpool) {
+  if (removedFromSpool && !needsReceipt) {
     return {
       ok: true,
       deleted: removedFromSpool,
@@ -514,9 +540,9 @@ export async function revokeEventFromHub(params: {
   return {
     ok: false,
     deleted: false,
-    removedFromSpool: false,
+    removedFromSpool,
     revokedOnHub: false,
-    error: 'Local Raw Memory hub is unreachable',
+    error: hubReachable ? 'No deletion receipt' : 'Local Raw Memory hub is unreachable',
   };
 }
 
@@ -597,10 +623,12 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   const settings = await loadSettings();
   return spool.flush(async (batch) => {
     const latest = await loadSettings();
+    if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return false;
     if (!batch.every(ev => allowed(latest, ev))) return false;
     const result = await postBatchToHub(latest, batch);
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
+    if (result.status === 'disabled') return false;
     if (result.status === 'deleted_skipped') return 'deleted';
     return result.rejected ? 'rejected' : result.ok;
   }, 25, ev => allowed(settings, ev));
@@ -611,8 +639,21 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
 let drainingObservations = false;
 let needDrain = false;
 let retryAfter = 0;
-async function queueObservations(events: BrowserRawEvent[]) {
-  await spool.enqueueMany(events);
+async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings) {
+  if (!__READER_STORE__) return spool.enqueueMany(events);
+  // A response arriving after revocation must not refill the retry queue,
+  // even when the user has since started a different consent session.
+  return changeReader(async () => {
+    const current = await loadSettings();
+    if (!current.readerSession || current.readerSession !== settings.readerSession ||
+        !events.every(event => allowed(current, event))) return 0;
+    for (const event of events) readerVisibility(event, current);
+    return spool.enqueueMany(events);
+  });
+}
+
+async function queueObservations(events: BrowserRawEvent[], settings: ExtensionSettings) {
+  if (!await queueBatch(events, settings)) return;
   needDrain = true;
   if (drainingObservations || Date.now() < retryAfter) return;
   drainingObservations = true;
@@ -627,16 +668,21 @@ async function queueObservations(events: BrowserRawEvent[]) {
   })().catch(() => {});
 }
 
-function registerContextMenus(): void {
+async function registerContextMenus() {
   if (typeof chrome === 'undefined' || !chrome.contextMenus) return;
-  chrome.contextMenus.removeAll(() => {
+  // Do not let late callbacks recreate menus after access was revoked.
+  await new Promise<void>(resolve => chrome.contextMenus.removeAll(() => {
     void chrome.runtime.lastError;
+    resolve();
+  }));
+  await Promise.all([new Promise<void>(resolve => {
     chrome.contextMenus.create({
       id: CONTEXT_MENU_NOTE_ID,
       title: 'Note · 对我有用',
       contexts: ['page', 'selection', 'link', 'image', 'video', 'audio'],
       documentUrlPatterns: ['http://*/*', 'https://*/*'],
-    }, () => { void chrome.runtime.lastError; });
+    }, () => { void chrome.runtime.lastError; resolve(); });
+  }), new Promise<void>(resolve => {
     chrome.contextMenus.create(
       {
         id: CONTEXT_MENU_CLIP_ID,
@@ -645,9 +691,10 @@ function registerContextMenus(): void {
       },
       () => {
         void chrome.runtime.lastError;
+        resolve();
       },
     );
-  });
+  })]);
 }
 
 async function flashClipBadge(tabId: number | undefined, ok: boolean): Promise<void> {
@@ -691,7 +738,7 @@ async function handleActiveSelectionClipCommand(
   const postRes = await postBatchToHub(settings, [ev]);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
-    await spool.enqueue(ev);
+    await queueBatch([ev], settings);
   } else {
     void flushSpool();
   }
@@ -762,7 +809,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
     void ensureAlarm();
     void loadSettings().then(s => reportPresence(s)).catch(() => {});
-    registerContextMenus();
+    if (__READER_STORE__) void reader.start().catch(() => {});
+    else registerContextMenus();
   });
 }
 
@@ -770,8 +818,11 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
     void ensureAlarm();
     void loadSettings().then(s => reportPresence(s)).catch(() => {});
-    registerContextMenus();
-    void tryClaimPendingPair();
+    if (__READER_STORE__) void reader.start().catch(() => {});
+    else {
+      registerContextMenus();
+      void tryClaimPendingPair();
+    }
   });
 }
 
@@ -812,8 +863,8 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
     if (alarm.name === FLUSH_ALARM) {
       void loadSettings().then(s => reportPresence(s)).catch(() => {});
       void flushSpool();
-      void tryClaimPendingPair();
-    } else if (alarm.name === PAIR_CLAIM_ALARM) {
+      if (!__READER_STORE__) void tryClaimPendingPair();
+    } else if (!__READER_STORE__ && alarm.name === PAIR_CLAIM_ALARM) {
       void tryClaimPendingPair();
     }
   });
@@ -825,7 +876,7 @@ if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
     windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
     lastFocusedWindowId = windowFocused ? windowId : null;
     void broadcastSignalState();
-    if (windowFocused) {
+    if (!__READER_STORE__ && windowFocused) {
       void chrome.tabs
         .query({ active: true, windowId })
         .then(([tab]) => reportChromeTabIfEligible(tab, { force: true }))
@@ -839,12 +890,10 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
     void (async () => {
       await queryLiveSignalState();
       void broadcastSignalState(activeInfo.windowId);
-      if (!windowFocused || (lastFocusedWindowId !== null && activeInfo.windowId !== lastFocusedWindowId)) {
-        return;
-      }
-      const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
-      if (tab) {
-        await reportChromeTabIfEligible(tab, { force: true });
+      if (!__READER_STORE__ && windowFocused &&
+          (lastFocusedWindowId === null || activeInfo.windowId === lastFocusedWindowId)) {
+        const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
+        if (tab) await reportChromeTabIfEligible(tab, { force: true });
       }
     })();
   });
@@ -995,7 +1044,7 @@ async function pollAndApplyPendingBlindFill(
   };
 }
 
-if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
+if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!tab.active || tab.incognito || !tab.url) {
       return;
@@ -1034,35 +1083,79 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       void ensureAlarm().catch(() => { ensuredAlarm = false; });
     }
     const isIncognito = Boolean(sender.tab?.incognito);
+    let granted: ExtensionSettings | undefined;
+    if (__READER_STORE__) {
+      const popup = readerPopup(sender);
+      if (msg?.type === 'READER_STATE') {
+        const settings = await loadSettings();
+        const repair = popup && damaged((await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY]);
+        const enabled = settings.enabled && !isIncognito;
+        sendResponse({ enabled, repair, readerSession: enabled && !popup ? settings.readerSession : undefined });
+        return;
+      }
+      if (msg?.type === 'READER_REPAIR' && popup) {
+        sendResponse({ ok: await reader.repair() });
+        return;
+      }
+      if (msg?.type === 'READER_ENABLE' && popup) {
+        // Chrome closes a toolbar popup before the native permission
+        // dialog returns. Keep this gesture and its continuation together.
+        const granted = await chrome.permissions.request({ origins: WEB_ORIGINS });
+        if (!granted) {
+          sendResponse({ ok: false, reason: 'permission_denied' });
+          return;
+        }
+        const ok = await reader.enable(msg);
+        if (ok) void loadSettings().then(s => reportPresence(s)).catch(() => {});
+        sendResponse({ ok });
+        return;
+      }
+      if (msg?.type === 'READER_DISABLE' && popup) {
+        await reader.disable();
+        sendResponse({ ok: true });
+        return;
+      }
+      // Keep the original consent bound to this request even if a new one
+      // starts while attribution, spooling or delivery is in progress.
+      granted = await loadSettings();
+      if (isIncognito || msg?.type === 'SAVE_CONFIG' ||
+          (!popup && ['GET_STATUS', 'BLOCK_DOMAIN', 'FLUSH_SPOOL'].includes(msg?.type)) ||
+          !activeReader(granted, popup, msg?.readerSession)) {
+        sendResponse({ ok: false, reason: 'disabled' });
+        return;
+      }
+    }
 
     switch (msg?.type) {
       case 'NOTE_LINK': {
-        sendResponse({ ok: noteLink(msg, sender, await loadSettings()) });
+        sendResponse({ ok: noteLink(msg, sender, granted ?? await loadSettings()) });
         return;
       }
       case 'OBSERVATIONS': {
-        const ok = await validateObservations(msg.events, sender, await loadSettings(), matchesSender);
-        if (ok) await queueObservations(msg.events);
+        const settings = granted ?? await loadSettings();
+        const ok = await validateObservations(msg.events, sender, settings, matchesSender);
+        if (ok) await queueObservations(msg.events, settings);
         sendResponse({ ok });
         return;
       }
       case 'BEGIN_VISIT': {
-        const follow = await registerDocument(msg.visit, msg.page, sender, await loadSettings());
-        if (follow) await queueObservations([follow]);
+        const settings = granted ?? await loadSettings();
+        const follow = await registerDocument(msg.visit, msg.page, sender, settings);
+        if (follow) await queueObservations([follow], settings);
         sendResponse({ ok: true });
         return;
       }
       case 'GET_CONFIG': {
-        const [settings, sig] = await Promise.all([loadSettings(), queryLiveSignalState(sender.tab)]);
+        const [settings, sig] = await Promise.all([granted ?? loadSettings(), queryLiveSignalState(sender.tab)]);
         if (sender.tab?.active && sender.tab.id !== undefined) {
           activeByWindow.set(sender.tab.windowId, sender.tab.id);
         }
         if (msg.visit && msg.page) {
           const follow = await registerDocument(msg.visit, msg.page, sender, settings);
-          if (follow) await queueObservations([follow]);
+          if (follow) await queueObservations([follow], settings);
         }
         sendResponse({
-          settings: sender.tab ? { ...settings, ownerToken: '', vaultExtensionToken: '' } : settings,
+          settings: !__READER_STORE__ && sender.tab ? { ...settings, ownerToken: '', vaultExtensionToken: '' } : settings,
           windowFocused: sig.windowFocused,
           userActive: sig.userActive,
           incognito: isIncognito,
@@ -1080,14 +1173,15 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           sendResponse({ ok: false });
           return;
         }
-        const cur = await loadSettings();
-        const set = new Set(cur.blockedDomains.map((d) => d.trim().toLowerCase()));
-        if (msg.unblock) {
-          set.delete(domain);
-        } else {
-          set.add(domain);
-        }
-        const settings = await saveSettings({ blockedDomains: Array.from(set).sort() });
+        const save = async () => {
+          const cur = await loadSettings();
+          if (__READER_STORE__ && cur.readerSession !== granted?.readerSession) throw new Error('Reading scope changed');
+          const set = new Set(cur.blockedDomains.map((d) => d.trim().toLowerCase()));
+          if (msg.unblock) set.delete(domain);
+          else set.add(domain);
+          return saveSettings({ blockedDomains: Array.from(set).sort() });
+        };
+        const settings = await (__READER_STORE__ ? changeReader(save) : save());
         sendResponse({ ok: true, domain, settings });
         return;
       }
@@ -1096,7 +1190,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           sendResponse({ ok: false, reason: 'incognito_blocked' });
           return;
         }
-        const settings = await loadSettings();
+        const settings = granted ?? await loadSettings();
         if (!settings.enabled) {
           sendResponse({ ok: false, reason: 'disabled' });
           return;
@@ -1117,7 +1211,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           return;
         }
         if (!postRes.ok) {
-          const queued = await spool.enqueue(ev);
+          const queued = await queueBatch([ev], settings);
+          if (__READER_STORE__ && !queued) return sendResponse({ ok: false, reason: 'disabled' });
           sendResponse({
             ok: false,
             spooled: true,
@@ -1138,7 +1233,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         return;
       }
       case 'REVOKE_EVENT': {
-        const settings = await loadSettings();
+        const settings = granted ?? await loadSettings();
         const result = await revokeEventFromHub({
           settings,
           spool,
@@ -1147,28 +1242,18 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           connector: typeof msg.connector === 'string' ? msg.connector : 'browser-mv3',
           activeHubUrl: typeof msg.activeHubUrl === 'string' ? msg.activeHubUrl : undefined,
         });
+        if (result.deleted && Number.isSafeInteger(msg.clipTabId) && readerPopup(sender)) {
+          // A popup can close at any time. Update only the original document's
+          // clip epoch after a confirmed withdrawal, without passing any text.
+          await chrome.tabs.sendMessage(msg.clipTabId, {
+            type: 'CLIP_REVOKED', sourceId: msg.sourceId,
+          }, { frameId: 0 }).catch(() => {});
+        }
         sendResponse(result);
         return;
       }
-      case 'REPORT_ACTIVE_TAB': {
-        const res = await handleReportActiveTabMessage(
-          msg as Record<string, unknown>,
-          sender,
-        );
-        sendResponse(res);
-        return;
-      }
-      case 'GET_RELATED': {
-        if (isIncognito) {
-          sendResponse({ items: [], hubOnline: true });
-          return;
-        }
-        const related = await fetchRelated(String(msg.url || ''), sender.tab?.id);
-        sendResponse(related);
-        return;
-      }
       case 'GET_STATUS': {
-        const settings = await loadSettings();
+        const settings = granted ?? await loadSettings();
         const [activeHubUrl, queued] = await Promise.all([
           resolveActiveHubUrl(settings),
           spool.list(),
@@ -1187,201 +1272,233 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         sendResponse(result);
         return;
       }
-      case 'VAULT_PAIR_STATUS': {
-        await tryClaimPendingPair();
-        const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
-        const endpoints = await resolveVaultWorkbenchUrls(settings);
-        interface PairStatusResp {
-          paired?: boolean;
-          matched_origin?: boolean;
-          token_valid?: boolean;
-          label?: string;
-        }
-        let pairInfo: PairStatusResp | null = null;
-        for (const base of endpoints) {
-          try {
-            const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
-              method: 'POST',
-              headers: vaultExtensionHeaders(settings),
-              body: '{}',
-            });
-            if (resp.ok) {
-              pairInfo = (await resp.json().catch(() => ({}))) as PairStatusResp;
-              break;
-            }
-          } catch {
-            // try next endpoint
-          }
-        }
-        sendResponse({
-          online: pairInfo !== null,
-          paired: Boolean(pairInfo?.matched_origin && pairInfo?.token_valid),
-          pending: Boolean(pendingPair),
-        });
-        return;
-      }
-      case 'VAULT_PAIR_START': {
-        const existingPending = await pairingStore.load();
-        if (existingPending) {
-          const claimed = await tryClaimPendingPair();
-          if (claimed.status === 'paired') {
-            sendResponse({ ok: true, alreadyPaired: true });
-            return;
-          }
-          if (claimed.status === 'pending') {
-            await schedulePairClaimPoll();
-            await chrome.tabs.create({ url: existingPending.approveUrl }).catch(() => {});
-            sendResponse({
-              ok: true,
-              pairId: existingPending.pairId,
-              approveUrl: existingPending.approveUrl,
-            });
-            return;
-          }
-        }
-        const settings = await loadSettings();
-        const endpoints = await resolveVaultWorkbenchUrls(settings);
-        let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
-        for (const base of endpoints) {
-          try {
-            const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ label: 'Read for Agent' }),
-            });
-            if (resp.ok) {
-              const data = (await resp.json().catch(() => ({}))) as { pair_id?: string; approve_url?: string };
-              if (data.pair_id) {
-                started = { ...data, baseUrl: base };
-                break;
-              }
-            }
-          } catch {
-            // try next endpoint
-          }
-        }
-        if (!started?.pair_id || !started.baseUrl) {
-          sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
-          return;
-        }
-        const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
-        await pairingStore.save({
-          pairId: started.pair_id,
-          baseUrl: started.baseUrl,
-          approveUrl,
-          expiresAt: Date.now() + 300_000,
-        });
-        await schedulePairClaimPoll();
-        await chrome.tabs.create({ url: approveUrl }).catch(() => {});
-        sendResponse({ ok: true, pairId: started.pair_id, approveUrl });
-        return;
-      }
-      case 'VAULT_POLL_PENDING_FILL': {
-        const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
-        if (targetTabId === undefined) {
-          sendResponse({ ok: false, error: 'No active tab to blind-fill' });
-          return;
-        }
-        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-        if (!tab?.url || tab.incognito) {
-          sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
-          return;
-        }
-        const selMap = msg.selectorMap && typeof msg.selectorMap === 'object' ? msg.selectorMap : {};
-        const res = await pollAndApplyPendingBlindFill(targetTabId, tab.url, selMap);
-        sendResponse(res);
-        return;
-      }
-      case 'VAULT_BLIND_FILL': {
-        const token = String(msg.grantToken || '').trim();
-        if (!token) {
-          sendResponse({ ok: false, error: 'grantToken is required' });
-          return;
-        }
-        const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
-        if (targetTabId === undefined) {
-          sendResponse({ ok: false, error: 'No active tab to blind-fill' });
-          return;
-        }
-        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-        if (!tab?.url || tab.incognito) {
-          sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
-          return;
-        }
-        let currentOrigin = '';
-        try {
-          const parsed = new URL(tab.url);
-          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-            currentOrigin = parsed.origin;
-          }
-        } catch {
-          currentOrigin = '';
-        }
-        if (!currentOrigin) {
-          sendResponse({ ok: false, error: 'Blind fill only supports http/https pages' });
-          return;
-        }
-        const settings = await loadSettings();
-        const endpoints = Array.from(
-          new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
-        );
-        let redeemed: { ok?: boolean; fields?: Record<string, unknown>; bound_origin?: string; detail?: string } | null = null;
-        for (const base of endpoints) {
-          try {
-            const resp = await fetch(`${base}/api/vault/grants/redeem`, {
-              method: 'POST',
-              headers: vaultExtensionHeaders(settings),
-              body: JSON.stringify({
-                grant_token: token,
-                current_origin: currentOrigin,
-                actor: 'mv3_blind_fill',
-              }),
-            });
-            const data = (await resp.json().catch(() => ({}))) as {
-              ok?: boolean;
-              fields?: Record<string, unknown>;
-              bound_origin?: string;
-              detail?: string;
-            };
-            if (resp.ok && data.ok && data.fields) {
-              redeemed = data;
-              break;
-            }
-            if (resp.status === 403 || resp.status === 404 || resp.status === 400) {
-              sendResponse({ ok: false, error: data.detail || `Vault rejected grant (HTTP ${resp.status})` });
-              return;
-            }
-          } catch {
-            // Try next local endpoint
-          }
-        }
-        if (!redeemed?.fields) {
-          sendResponse({ ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' });
-          return;
-        }
-        const fillRes = await chrome.tabs
-          .sendMessage(targetTabId, {
-            type: 'APPLY_BLIND_FILL',
-            fields: redeemed.fields,
-            selectorMap: (msg.selectorMap && typeof msg.selectorMap === 'object') ? msg.selectorMap : {},
-          })
-          .catch(() => null);
-        if (!fillRes) {
-          sendResponse({ ok: false, error: 'Content script unavailable — refresh this page and retry' });
-          return;
-        }
-        sendResponse({
-          ok: true,
-          boundOrigin: redeemed.bound_origin || currentOrigin,
-          filledFields: fillRes.filledFields || [],
-          skippedFields: fillRes.skippedFields || [],
-        });
-        return;
-      }
-      default:
-        sendResponse({ ok: false, error: 'unknown_message' });
     }
+
+    if (__READER_STORE__) sendResponse({ ok: false, error: 'unknown_message' });
+    else await desktopMessage(msg, sender, sendResponse);
   })().catch(() => sendResponse({ ok: false, error: 'delivery_failed' }));
   return true;
 });
+}
+
+// Only the desktop companion supports pairing, fill and active-tab lookup.
+async function desktopMessage(
+  msg: Record<string, unknown>,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response: unknown) => void,
+) {
+  const isIncognito = Boolean(sender.tab?.incognito);
+  switch (msg?.type) {
+    case 'REPORT_ACTIVE_TAB': {
+      const res = await handleReportActiveTabMessage(
+        msg as Record<string, unknown>,
+        sender,
+      );
+      sendResponse(res);
+      return;
+    }
+    case 'GET_RELATED': {
+      if (isIncognito) {
+        sendResponse({ items: [], hubOnline: true });
+        return;
+      }
+      const related = await fetchRelated(String(msg.url || ''), sender.tab?.id);
+      sendResponse(related);
+      return;
+    }
+    case 'VAULT_PAIR_STATUS': {
+      await tryClaimPendingPair();
+      const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
+      const endpoints = await resolveVaultWorkbenchUrls(settings);
+      interface PairStatusResp {
+        paired?: boolean;
+        matched_origin?: boolean;
+        token_valid?: boolean;
+        label?: string;
+      }
+      let pairInfo: PairStatusResp | null = null;
+      for (const base of endpoints) {
+        try {
+          const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
+            method: 'POST',
+            headers: vaultExtensionHeaders(settings),
+            body: '{}',
+          });
+          if (resp.ok) {
+            pairInfo = (await resp.json().catch(() => ({}))) as PairStatusResp;
+            break;
+          }
+        } catch {
+          // try next endpoint
+        }
+      }
+      sendResponse({
+        online: pairInfo !== null,
+        paired: Boolean(pairInfo?.matched_origin && pairInfo?.token_valid),
+        pending: Boolean(pendingPair),
+      });
+      return;
+    }
+    case 'VAULT_PAIR_START': {
+      const existingPending = await pairingStore.load();
+      if (existingPending) {
+        const claimed = await tryClaimPendingPair();
+        if (claimed.status === 'paired') {
+          sendResponse({ ok: true, alreadyPaired: true });
+          return;
+        }
+        if (claimed.status === 'pending') {
+          await schedulePairClaimPoll();
+          await chrome.tabs.create({ url: existingPending.approveUrl }).catch(() => {});
+          sendResponse({
+            ok: true,
+            pairId: existingPending.pairId,
+            approveUrl: existingPending.approveUrl,
+          });
+          return;
+        }
+      }
+      const settings = await loadSettings();
+      const endpoints = await resolveVaultWorkbenchUrls(settings);
+      let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
+      for (const base of endpoints) {
+        try {
+          const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ label: 'Read for Agent' }),
+          });
+          if (resp.ok) {
+            const data = (await resp.json().catch(() => ({}))) as { pair_id?: string; approve_url?: string };
+            if (data.pair_id) {
+              started = { ...data, baseUrl: base };
+              break;
+            }
+          }
+        } catch {
+          // try next endpoint
+        }
+      }
+      if (!started?.pair_id || !started.baseUrl) {
+        sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
+        return;
+      }
+      const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
+      await pairingStore.save({
+        pairId: started.pair_id,
+        baseUrl: started.baseUrl,
+        approveUrl,
+        expiresAt: Date.now() + 300_000,
+      });
+      await schedulePairClaimPoll();
+      await chrome.tabs.create({ url: approveUrl }).catch(() => {});
+      sendResponse({ ok: true, pairId: started.pair_id, approveUrl });
+      return;
+    }
+    case 'VAULT_POLL_PENDING_FILL': {
+      const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
+      if (targetTabId === undefined) {
+        sendResponse({ ok: false, error: 'No active tab to blind-fill' });
+        return;
+      }
+      const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+      if (!tab?.url || tab.incognito) {
+        sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
+        return;
+      }
+      const selMap = msg.selectorMap && typeof msg.selectorMap === 'object'
+        ? msg.selectorMap as Record<string, string> : {};
+      const res = await pollAndApplyPendingBlindFill(targetTabId, tab.url, selMap);
+      sendResponse(res);
+      return;
+    }
+    case 'VAULT_BLIND_FILL': {
+      const token = String(msg.grantToken || '').trim();
+      if (!token) {
+        sendResponse({ ok: false, error: 'grantToken is required' });
+        return;
+      }
+      const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
+      if (targetTabId === undefined) {
+        sendResponse({ ok: false, error: 'No active tab to blind-fill' });
+        return;
+      }
+      const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+      if (!tab?.url || tab.incognito) {
+        sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
+        return;
+      }
+      let currentOrigin = '';
+      try {
+        const parsed = new URL(tab.url);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          currentOrigin = parsed.origin;
+        }
+      } catch {
+        currentOrigin = '';
+      }
+      if (!currentOrigin) {
+        sendResponse({ ok: false, error: 'Blind fill only supports http/https pages' });
+        return;
+      }
+      const settings = await loadSettings();
+      const endpoints = Array.from(
+        new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
+      );
+      let redeemed: { ok?: boolean; fields?: Record<string, unknown>; bound_origin?: string; detail?: string } | null = null;
+      for (const base of endpoints) {
+        try {
+          const resp = await fetch(`${base}/api/vault/grants/redeem`, {
+            method: 'POST',
+            headers: vaultExtensionHeaders(settings),
+            body: JSON.stringify({
+              grant_token: token,
+              current_origin: currentOrigin,
+              actor: 'mv3_blind_fill',
+            }),
+          });
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            fields?: Record<string, unknown>;
+            bound_origin?: string;
+            detail?: string;
+          };
+          if (resp.ok && data.ok && data.fields) {
+            redeemed = data;
+            break;
+          }
+          if (resp.status === 403 || resp.status === 404 || resp.status === 400) {
+            sendResponse({ ok: false, error: data.detail || `Vault rejected grant (HTTP ${resp.status})` });
+            return;
+          }
+        } catch {
+          // Try next local endpoint
+        }
+      }
+      if (!redeemed?.fields) {
+        sendResponse({ ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' });
+        return;
+      }
+      const fillRes = await chrome.tabs
+        .sendMessage(targetTabId, {
+          type: 'APPLY_BLIND_FILL',
+          fields: redeemed.fields,
+          selectorMap: (msg.selectorMap && typeof msg.selectorMap === 'object') ? msg.selectorMap : {},
+        })
+        .catch(() => null);
+      if (!fillRes) {
+        sendResponse({ ok: false, error: 'Content script unavailable — refresh this page and retry' });
+        return;
+      }
+      sendResponse({
+        ok: true,
+        boundOrigin: redeemed.bound_origin || currentOrigin,
+        filledFields: fillRes.filledFields || [],
+        skippedFields: fillRes.skippedFields || [],
+      });
+      return;
+    }
+    default:
+      sendResponse({ ok: false, error: 'unknown_message' });
+  }
 }

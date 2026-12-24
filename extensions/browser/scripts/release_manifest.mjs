@@ -41,3 +41,31 @@ export function releaseManifest(dist) {
   validateManifest(manifest);
   return manifest;
 }
+
+// Audit the emitted files, not just the build flag. A valid desktop build
+// would otherwise be easy to upload as the optional-access store edition.
+export function validateReader(dist, manifest) {
+  const exact = (items, allowed) => Array.isArray(items) && items.length === allowed.length &&
+    allowed.every(item => items.includes(item));
+  if ('content_scripts' in manifest || manifest.incognito !== 'not_allowed' ||
+      !exact(manifest.permissions, ['storage', 'scripting', 'idle', 'alarms', 'contextMenus']) ||
+      !exact(manifest.host_permissions, ['http://127.0.0.1:8765/*', 'http://127.0.0.1:8741/*']) ||
+      !exact(manifest.optional_host_permissions, ['http://*/*', 'https://*/*']) ||
+      'optional_permissions' in manifest || 'externally_connectable' in manifest) {
+    throw new Error('Review changed reader permissions');
+  }
+  const read = file => readFileSync(resolve(dist, file), 'utf8');
+  for (const file of files.filter(name => /\.(?:js|html)$/.test(name))) {
+    if (/\/api\/vault\/|VAULT_(?:PAIR|POLL|BLIND)|APPLY_BLIND_FILL|REPORT_ACTIVE_TAB|browser\/active-tab|X-RawMemory-Extension-Token|vaultExtensionToken|blindGrantToken|vaultSection/.test(read(file))) {
+      throw new Error('Unexpected desktop feature in ' + file);
+    }
+  }
+  for (const [file, markers] of [
+    ['background.js', ['registerContentScripts', 'unregisterContentScripts', 'READER_DISABLE', 'permissions.request']],
+    ['content.js', ['READER_STATE']],
+    ['popup.js', ['READER_ENABLE', 'READER_DISABLE']],
+  ]) {
+    const data = read(file);
+    if (!markers.every(marker => data.includes(marker))) throw new Error('Missing reader gate in ' + file);
+  }
+}

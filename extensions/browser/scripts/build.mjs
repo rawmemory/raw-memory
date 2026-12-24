@@ -1,26 +1,27 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { loadProfiles } from './feed_profiles.mjs';
 import { build } from 'esbuild';
 
 const root = resolve(import.meta.dirname, '..');
-const dist = resolve(root, 'dist');
+const store = process.argv.includes('--store');
+const dist = resolve(root, store ? 'dist-store' : 'dist');
 const profiles = loadProfiles(process.env, { release: process.argv.includes('--release') });
-const define = { __BROWSER_FEED_PROFILES__: JSON.stringify(profiles) };
+const define = { __READER_STORE__: String(store), __BROWSER_FEED_PROFILES__: JSON.stringify(profiles) };
 mkdirSync(dist, { recursive: true });
 
 await Promise.all([
   build({
-    entryPoints: [resolve(root, 'src/background.ts')],
+    entryPoints: [resolve(root, store ? 'src/store/worker.ts' : 'src/background.ts')],
     define,
     bundle: true,
     minify: true,
-    format: 'esm',
+    format: store ? 'iife' : 'esm',
     target: 'chrome120',
     outfile: resolve(dist, 'background.js'),
   }),
   build({
-    entryPoints: [resolve(root, 'src/content.ts')],
+    entryPoints: [resolve(root, store ? 'src/store/content.ts' : 'src/content.ts')],
     define,
     bundle: true,
     minify: true,
@@ -29,7 +30,7 @@ await Promise.all([
     outfile: resolve(dist, 'content.js'),
   }),
   build({
-    entryPoints: [resolve(root, 'src/popup.ts')],
+    entryPoints: [resolve(root, store ? 'src/store/popup.ts' : 'src/popup.ts')],
     define,
     bundle: true,
     minify: true,
@@ -39,9 +40,24 @@ await Promise.all([
   }),
 ]);
 
-copyFileSync(resolve(root, 'manifest.json'), resolve(dist, 'manifest.json'));
+if (store) {
+  const local = JSON.parse(readFileSync(resolve(root, 'manifest.json'), 'utf8'));
+  const { content_scripts, ...common } = local;
+  const manifest = {
+    ...common,
+    minimum_chrome_version: '120',
+    incognito: 'not_allowed',
+    permissions: ['storage', 'scripting', 'idle', 'alarms', 'contextMenus'],
+    host_permissions: ['http://127.0.0.1:8765/*', 'http://127.0.0.1:8741/*'],
+    optional_host_permissions: ['http://*/*', 'https://*/*'],
+    description: 'Save pages, highlights and reading progress to Raw Memory on your Mac. Select what to collect before enabling site access.',
+  };
+  writeFileSync(resolve(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+} else {
+  copyFileSync(resolve(root, 'manifest.json'), resolve(dist, 'manifest.json'));
+}
 for (const file of ['popup.html', 'popup.css']) {
-  copyFileSync(resolve(root, file), resolve(dist, file));
+  copyFileSync(resolve(root, store ? 'src/store' : '.', file), resolve(dist, file));
 }
 
 const iconsSrc = resolve(root, 'icons');
@@ -55,4 +71,4 @@ if (existsSync(iconsSrc)) {
   }
 }
 
-console.log('Built Read for Agent MV3 extension into dist/');
+console.log('Built Read for Agent MV3 extension into ' + (store ? 'dist-store/' : 'dist/'));

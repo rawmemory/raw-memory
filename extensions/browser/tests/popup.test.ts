@@ -124,7 +124,7 @@ it('keeps a selection inert and revokes only its explicit clip', async () => {
   expect(el('undoClipBtn').hidden).toBe(false);
   el('undoClipBtn').click();
   await settle();
-  expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
+  expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip', clipTabId: 7 }));
 });
 
 it('marks an already saved page only on explicit request and sends the note', async () => {

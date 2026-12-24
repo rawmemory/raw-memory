@@ -6,6 +6,7 @@
   "scripts": {
     "build": "tsc --noEmit && node scripts/build.mjs",
     "package": "tsc --noEmit && node scripts/package.mjs",
+    "package:store": "tsc --noEmit && node scripts/package.mjs --store",
     "test": "vitest run",
     "bench:markdown": "npm --prefix lab run bench --"
   },

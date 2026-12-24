@@ -12,6 +12,7 @@ import {
   buildActiveClipEvent,
   buildExcerptEvent,
   clipActiveSelection,
+  recordClipUndo,
   isSameDocumentAnchorOnlyChange,
   shouldEmitMarkdownUpgrade,
   SpaSettlementWatcher,
@@ -750,6 +751,74 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
     expect(await spool.list()).toEqual([]);
   });
 
+  it('waits for a concurrent retry before requesting a deletion receipt', async () => {
+    const spool = new EventSpool(memoryStorage());
+    const clip = buildFallbackActiveClipEvent({ url: 'https://reading.example/', selectionText: 'Sample' });
+    await spool.enqueue(clip);
+    let begin!: () => void, complete!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const awaiting = new Promise<void>(resolve => { complete = resolve; });
+    let delivered = false;
+    const flushing = spool.flush(async () => {
+      begin();
+      await awaiting;
+      delivered = true;
+      return true;
+    });
+    await started;
+    const undo = revokeEventFromHub({
+      settings: DEFAULT_SETTINGS, spool, sourceId: clip.provenance.source_id,
+      fetchFn: async () => {
+        const deleted = delivered;
+        delivered = false;
+        return new Response(JSON.stringify({ ok: true, deleted }));
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    complete();
+    await flushing;
+    const result = await undo;
+    expect(delivered).toBe(false);
+    expect(result.revokedOnHub).toBe(true);
+    expect(await spool.list()).toEqual([]);
+  });
+
+  it('does not confuse local removal with proof of undo during a retry', async () => {
+    const spool = new EventSpool(memoryStorage());
+    const clip = buildFallbackActiveClipEvent({ url: 'https://reading.example/', selectionText: 'Test' });
+    const other = buildFallbackActiveClipEvent({ url: 'https://reading.example/', selectionText: 'Other' });
+    await spool.enqueueMany([clip, other]);
+    let begin!: () => void, complete!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const awaiting = new Promise<void>(resolve => { complete = resolve; });
+    const flushing = spool.flush(async () => { begin(); await awaiting; return true; }, 1);
+    await started;
+    const withdraw = (event: BrowserRawEvent) => revokeEventFromHub({
+      settings: DEFAULT_SETTINGS, spool, sourceId: event.provenance.source_id,
+      fetchFn: async () => new Response(JSON.stringify({ deleted: false })),
+    });
+    // Removing a different pending clip must not wait for the network.
+    expect(await withdraw(other)).toMatchObject({ ok: true, removedFromSpool: true, revokedOnHub: false });
+    const undo = withdraw(clip);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    complete();
+    await flushing;
+    expect(await undo).toMatchObject({ ok: false, removedFromSpool: true, revokedOnHub: false });
+    expect(await spool.list()).toEqual([]);
+  });
+
+  it('does not confirm an empty or unverified revoke response', async () => {
+    for (const body of [{}, { deleted: false }, { deleted: 'false' }, { ok: false, deleted: true }]) {
+      const result = await revokeEventFromHub({
+        settings: DEFAULT_SETTINGS,
+        spool: new EventSpool(memoryStorage()),
+        sourceId: 'fixture',
+        fetchFn: async () => new Response(JSON.stringify(body), { status: 200 }),
+      });
+      expect(result.ok).toBe(false);
+    }
+  });
+
   it('clipActiveSelection dispatches INGEST_EVENT immediately, mounts Shadow-DOM Undo toast, and revokes cleanly on click', async () => {
     const sentMessages: Array<Record<string, unknown>> = [];
     const origChrome = (globalThis as Record<string, unknown>).chrome;
@@ -830,6 +899,15 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
       expect(second.ok).toBe(true);
       expect(second.sourceId).not.toBe(first.sourceId);
       expect(second.sourceId).toContain('-r1');
+      // A popup acknowledgement belongs to this tab, visit and epoch only.
+      expect(recordClipUndo('mv3:other#clip-aaaaaaaaaaaaaaaa')).toBe(false);
+      expect(recordClipUndo(first.sourceId!)).toBe(false);
+      expect(recordClipUndo(second.sourceId!)).toBe(true);
+      expect(recordClipUndo(second.sourceId!)).toBe(false);
+      const third = await clipActiveSelection(
+        'Immediate clip without waiting for dwell timer.', undefined, 'https://docs.example.org/spec?page=1',
+      );
+      expect(third.sourceId).toContain('-r2');
       host?.remove();
     } finally {
       if (origChrome === undefined) {
