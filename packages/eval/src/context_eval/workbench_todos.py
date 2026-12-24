@@ -20,6 +20,7 @@ from context_hub.todo_model import Lead, Pin, Record
 from context_hub.todo_review import Review
 from context_hub.todo_sources import Sources
 
+from . import workbench_capture_audit as capture
 from .codex_resume import CodexResume
 
 
@@ -130,7 +131,9 @@ def service(store: HubStore) -> Handoffs:
     )
 
 
-def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> APIRouter:
+def build_todo_router(
+    handoff: Handoffs, *, hints: tuple[Lead, ...] = (), source_checks: bool = False
+) -> APIRouter:
     api = APIRouter(prefix="/api/todos", dependencies=[Depends(_local)])
     todos = handoff.todos
     review = Review(todos, hints)
@@ -157,7 +160,8 @@ def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> API
 
     @api.get("/coverage")
     def coverage() -> dict[str, Any]:
-        return todos.stream.coverage(owner=True)
+        result = todos.stream.coverage(owner=True)
+        return {**result, "capture_windows": capture.capture_windows(todos.hub, source_checks)}
 
     @api.get("/batches")
     def batches(offset: int = 0, limit: int = 30) -> dict[str, Any]:
@@ -202,6 +206,17 @@ def build_todo_router(handoff: Handoffs, *, hints: tuple[Lead, ...] = ()) -> API
                 return {"status": "unavailable", "capture_completeness": "unknown"}
             end = now_ms()
             return report(todos.hub.data_dir, max(0, end - 30 * 86400000), end)
+        finally:
+            audit_lock.release()
+
+    @api.post("/sources/compare")
+    def compare_source(body: capture.CompareSource) -> dict[str, Any]:
+        if body.collector not in capture.capture_windows(todos.hub, source_checks):
+            raise HTTPException(403, "Unavailable for this archive")
+        if not audit_lock.acquire(blocking=False):
+            raise HTTPException(409, "audit_busy")
+        try:
+            return capture.compare(todos.hub, body.collector)
         finally:
             audit_lock.release()
 

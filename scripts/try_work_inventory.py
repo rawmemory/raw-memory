@@ -260,7 +260,9 @@ def create_trial(
         raise ValueError("Missing local trial key")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.board = service.todos
-    app.include_router(workbench_todos.build_todo_router(service, hints=hints))
+    app.include_router(
+        workbench_todos.build_todo_router(service, hints=hints, source_checks=source is not None)
+    )
     assets = Path(workbench_todos.__file__).with_name("workbench_assets")
 
     @app.middleware("http")

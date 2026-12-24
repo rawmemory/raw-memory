@@ -57,6 +57,10 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
   Never accept a pin absent from this client's latest brief. Recheck its visibility, edition,
   current membership and pause on every page. The Workbench shares this read contract.
+  In the 24-hour brief, bound each of work, deadlines, all-day, informational and occupied
+  entries to 48 candidates. Prioritize the nearest occupied slot, the first overlapping pair
+  and the earliest due item only after project, visibility and query filtering. A collision
+  requires both citations on the same page. Availability always remains unknown.
   The compact profile keeps its existing tools. Owner health includes withheld counts, collector
   status and last checkpoint. Days without observations do not prove a missed event.
 - Pin scope (`since_ms` inclusive, `until_ms` exclusive, canonical project, source,
@@ -145,6 +149,16 @@ most one 30-day comparison per Workbench at a time. The owner UI and
 Only aggregates are returned. Neither route performs a migration or repairs
 an index. Recheck ledger stability after the last stream page too. A moving
 archive or an expiry during the scan requires a retry.
+
+`POST /api/todos/sources/compare` is an explicit, same-origin owner action on
+the configured local data root. Share the audit lock and call the CLI's
+`capture_audit.compare_capture` for just one tracked source. In
+`workbench_capture_audit.py`, fix the windows to 7/30/90/90 days for browser,
+local conversation, voice and clipboard with a ten-minute settling period.
+Accept no paths or time ranges. Return a closed set of states and named integer
+counts. Keep missing samples, unreadable sources, partial comparisons,
+withdrawals and time-only matches distinct. No live source checks in sample
+or foreign archives. Test with `uv run pytest tests/test_owner_capture.py`.
 
 `context_hub/todo_routing.py` verifies project, workspace, device and
 whole-thread eligibility. It constructs the exact, size-limited text shown

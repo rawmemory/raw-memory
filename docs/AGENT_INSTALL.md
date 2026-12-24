@@ -219,6 +219,7 @@ or omit the project for an overview. Use the `id` and `stamp` from the same item
 `structuredContent` with `expand_evidence(id=..., stamp=..., offset=0)`. Every refresh
 replaces the session's citations. Refresh after a refusal. This profile exposes neither
 mutation tools nor resources. Keep the default installation mode unless asked to change it.
+Treat `availability: unknown` as a reminder to verify the original calendar before scheduling.
 For a one-off read use `raw-memory brief --budget 1000`. See the [brief guide](context-brief.md).
 
 ### Option 4D · On-Demand CLI Consumption & Transparent Audit / Clean-Room Pause

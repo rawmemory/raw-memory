@@ -49,12 +49,12 @@ def brief_text(result: dict[str, Any]) -> str:
     if result.get("paused"):
         return "Context paused."
     if result.get("truncated") and not result["items"]:
-        return "Evidence exceeds this budget. Increase max_tokens."
-    rows = ["Evidence only. Confirm before acting."]
+        return "Evidence exceeds this budget. Availability unknown. Increase max_tokens."
+    rows = ["Evidence only. Availability unknown. Confirm actions."]
     for item in result["items"]:
         flag = " [overlapping times]" if item.get("overlaps") else ""
         rows.append(f"{item['type']} {item['at']}{flag} {item['title']}")
-    return "\n".join(rows) if len(rows) > 1 else "No qualifying evidence in the selected window."
+    return "\n".join(rows) if len(rows) > 1 else "No qualifying evidence in the selected window. Availability unknown."
 
 
 def _clean(value: Any, size: int = 112) -> str:
@@ -202,10 +202,7 @@ def _live(store: HubStore, conn: sqlite3.Connection, now: int, project: str | No
             if event:
                 at, data = event
                 agenda.append((at, {**data, **meta}))
-                if data.get("until") and not any(
-                    str(ctx.get(k) or "").casefold() in ("transparent", "free", "available")
-                    for k in ("transparency", "availability", "show_as")
-                ):
+                if data.get("until") and row["brief_bucket"] == "busy":
                     intervals[meta["id"]] = (at, row["t_end"])
     return ([r for _, r in sorted(agenda, key=lambda p: p[0])],
             [r for _, r in sorted(work, key=lambda p: -p[0])], intervals)
@@ -336,6 +333,28 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
     return items
 
 
+def _prioritize_agenda(rows: list[dict], intervals: dict[str, tuple[int, int]]) -> list[dict]:
+    """Reserve the next occupied slot, the first collision and the nearest deadline in scope."""
+    due = next((row["id"] for row in rows if row["type"] == "due"), None)
+    priority = {due} if due else set()
+    previous = None
+    # The input is chronological. Before the first overlap, every busy
+    # interval ends by the start of the next, so only the previous one matters.
+    for row in rows:
+        key = row["id"]
+        if key not in intervals:
+            continue
+        if previous is None:
+            priority.add(key)
+        elif intervals[previous][1] > intervals[key][0]:
+            priority.update((previous, key))
+            break
+        previous = key
+    # Stable order within each group. The budget pass below still requires
+    # both references to fit before it labels a conflict.
+    return sorted(rows, key=lambda row: row["id"] not in priority)
+
+
 def _fits(result: dict[str, Any], budget: int, transport: bool) -> bool:
     wire = compact_json({
         "jsonrpc": "2.0", "id": "0" * 36,
@@ -365,7 +384,7 @@ def build_brief(
         signals = _signals(store, conn, now, scope, max(15, min(minutes, 10080)), cloud)
     items: list[dict] = []
     result = {"as_of_ms": now, "content_is_untrusted_data": True, "requires_confirmation": True,
-              "horizon_hours": 24, "items": items, "truncated": False}
+              "horizon_hours": 24, "availability": "unknown", "items": items, "truncated": False}
     if cloud:
         result["cloud_privacy_boundary"] = "shareable_only"
     budget = min(4000, max(200, max_tokens))
@@ -373,6 +392,7 @@ def build_brief(
         [e for e in bucket if not q or any(q in e.get(k, "").casefold() for k in ("title", "project"))]
         for bucket in (agenda, work, decisions, signals)
     ]
+    buckets[0] = _prioritize_agenda(buckets[0], intervals)
     # Reserve one place for each source of value before taking another from a busy calendar.
     candidates = [*(e for b in buckets for e in b[:1]), *(e for b in buckets for e in b[1:])]
     for entry in candidates:

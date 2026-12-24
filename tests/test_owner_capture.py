@@ -1,0 +1,332 @@
+"""The owner may compare current sources from a trusted local dashboard, never a demo."""
+
+import runpy
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from context_collectors import capture_audit
+from context_hub.store import HubStore
+
+TRIAL = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/try_work_inventory.py"))
+BASE = "http://127.0.0.1:19872"
+ACCESS = {"Origin": BASE, "X-Raw-Memory-Workbench": "todos"}
+ENDPOINT = "/api/todos/sources/compare"
+WINDOWS = {"browser": 7, "ai_chat": 30, "voice": 90, "clipboard": 90}
+
+
+def counts(n):
+    return {"eligible": n, "matched": n, "deleted": 0, "time_only": 0, "unmatched": 0}
+
+
+def example(source):
+    return {
+        "collector": source,
+        "status": "partial",
+        "through_ms": 10000,
+        "counts": counts(2),
+        "sources": {"compared": 1, "untracked": 1},
+        "by_kind": {"page_visit": counts(2), "search_query": counts(0)},
+    }
+
+
+@pytest.fixture
+def personal(tmp_path, monkeypatch):
+    root = tmp_path / "source"
+    HubStore(root).close()
+    monkeypatch.setenv("CONTEXT_HUB_DATA_DIR", str(root))
+    app = TRIAL["create_trial"](tmp_path / "scratch", "fixture", root)
+    try:
+        with TestClient(
+            app, base_url=BASE, headers={**ACCESS, "X-Local-Trial": "fixture"}
+        ) as client:
+            yield client, root
+    finally:
+        app.state.board.hub.close()
+
+
+def test_owner_only_and_fixed_scope(personal, monkeypatch):
+    client, root = personal
+    calls = []
+
+    def compare(path, source, *, days, settle_minutes):
+        calls.append((path, source, days, settle_minutes))
+        return example(source)
+
+    monkeypatch.setattr(capture_audit, "compare_capture", compare)
+    assert client.get("/api/todos/coverage").json()["capture_windows"] == WINDOWS
+    body = {"collector": "browser"}
+    for header in (
+        {"Origin": "https://example.invalid"},
+        {"X-Local-Trial": "other"},
+        {"X-Raw-Memory-Workbench": "unknown"},
+        {"Authorization": "Bearer fixture"},
+        {"sec-fetch-site": "cross-site"},
+        {"Content-Type": "text/plain"},
+    ):
+        assert client.post(ENDPOINT, headers=header, json=body).status_code == 403
+    assert client.get(ENDPOINT).status_code == 405
+    for invalid in (
+        {},
+        {"collector": "all"},
+        {"collector": 1},
+        {**body, "path": "other"},
+        {**body, "days": 1},
+    ):
+        assert client.post(ENDPOINT, json=invalid).status_code == 422
+    assert not calls
+    for name in WINDOWS:
+        res = client.post(ENDPOINT, json={"collector": name})
+        assert res.is_success and res.headers["Cache-Control"] == "no-store"
+        report = res.json()
+        assert report["status"] == "partial" and report["counts"] == counts(2)
+        assert report["sources"]["untracked"] == 1
+        assert ("by_kind" in report) == (name == "browser")
+    assert calls == [(root, name, days, 10) for name, days in WINDOWS.items()]
+
+
+def test_no_local_discovery_from_a_demo_or_unrelated_archive(personal, monkeypatch, tmp_path):
+    def trap(*args, **kwargs):
+        pytest.fail("Unexpected source scan")
+
+    monkeypatch.setattr(capture_audit, "compare_capture", trap)
+    client, _ = personal
+    demo = tmp_path / "sample"
+    monkeypatch.setenv("CONTEXT_HUB_DATA_DIR", str(demo))
+    app = TRIAL["create_trial"](demo, "fixture")
+    try:
+        with TestClient(app, base_url=BASE, headers={**ACCESS, "X-Local-Trial": "fixture"}) as fake:
+            for caller in (fake, client):
+                assert not caller.get("/api/todos/coverage").json()["capture_windows"]
+                assert caller.post(ENDPOINT, json={"collector": "voice"}).status_code == 403
+    finally:
+        app.state.board.hub.close()
+
+
+def test_fixed_projection_and_shared_lock(personal, monkeypatch):
+    client, _ = personal
+    obj = example("browser")
+    for d in [obj, obj["counts"], obj["sources"], obj["by_kind"], obj["by_kind"]["page_visit"]]:
+        d["arbitrary"] = "untrusted"
+    body = {"collector": "browser"}
+
+    def slow(*args, **kwargs):
+        assert client.post("/api/todos/sources/audit", json={}).status_code == 409
+        assert client.post(ENDPOINT, json=body).status_code == 409
+        return obj
+
+    monkeypatch.setattr(capture_audit, "compare_capture", slow)
+    res = client.post(ENDPOINT, json=body)
+    assert res.is_success and "arbitrary" not in res.text and "untrusted" not in res.text
+    assert res.json()["by_kind"]["page_visit"] == counts(2)
+
+    def fail(*args, **kwargs):
+        raise OSError("untrusted")
+
+    monkeypatch.setattr(capture_audit, "compare_capture", fail)
+    assert client.post(ENDPOINT, json=body).json() == {"status": "comparison_failed"}
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: obj)
+    for bad in (True, -1, 3, "untrusted", 2**60):
+        obj["counts"]["unmatched"] = bad
+        assert client.post(ENDPOINT, json=body).json() == {"status": "comparison_failed"}
+    obj["status"] = "disabled_or_paused"
+    assert client.post(ENDPOINT, json=body).json() == {"status": "disabled_or_paused"}
+    obj["status"] = "untrusted"
+    assert client.post(ENDPOINT, json=body).json() == {"status": "comparison_failed"}
+
+
+def test_owner_capture_gates_live_workbench(tmp_path, monkeypatch):
+    from context_eval.workbench import create_workbench_app
+
+    root = tmp_path / "personal"
+    monkeypatch.setenv("CONTEXT_HUB_DATA_DIR", str(root))
+    app = create_workbench_app(root, enable_plugin_scheduler=False)
+    body = {"collector": "voice"}
+    with TestClient(app, base_url=BASE) as client:
+        assert client.post(ENDPOINT, json=body).status_code == 403
+        client.headers.update(ACCESS)
+        assert client.get("/api/todos/coverage").json()["capture_windows"] == WINDOWS
+        called = []
+
+        def check(*args, **kwargs):
+            called.append(args)
+            return {
+                "collector": "voice",
+                "status": "no_comparable_source",
+                "sources": {"compared": 0, "untracked": 1},
+            }
+
+        monkeypatch.setattr(capture_audit, "compare_capture", check)
+        for headers in (
+            {"Origin": "chrome-extension://" + "a" * 32},
+            {"Origin": "null"},
+            {"Host": "invalid.example"},
+        ):
+            assert client.post(ENDPOINT, headers=headers, json=body).status_code in (400, 403)
+        assert not called
+        res = client.post(ENDPOINT, json=body)
+        assert res.is_success
+        assert res.json()["status"] == "no_comparable_source" and "counts" not in res.json()
+        assert called == [(root, "voice")]
+
+
+def test_comparison_is_explicit_and_late_results_do_not_reopen(personal):
+    import json
+    import subprocess
+
+    client, _ = personal
+    f = {
+        name: client.get("/api/todos" + path).json()
+        for name, path in (
+            ("list", "?history=true"),
+            ("coverage", "/coverage"),
+            ("batches", "/batches?limit=6"),
+        )
+    }
+    f.update(html=client.get("/").text, script=client.get("/trial.js").text)
+    script = r"""
+const assert=require('node:assert/strict');
+const f=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+const w=new (require("jsdom").JSDOM)(f.html,{runScripts:"outside-only"}).window;
+let request=[];
+w.fetch=async(path,opts)=>{
+  if(path.endsWith('/sources/compare')) return new Promise(resolve=>{
+    assert.equal(opts.method,'POST');
+    assert.equal(opts.headers['X-Raw-Memory-Workbench'],'todos');
+    request.push({body:JSON.parse(opts.body),send:value=>resolve({ok:true,json:async()=>value})});
+  });
+  const value=path.includes("batches")?f.batches:path.endsWith("/coverage")?f.coverage:f.list;
+  return {ok:true,json:async()=>value};
+};
+const find=s=>w.document.querySelector(s);
+const click=k=>find('[data-td="'+k+'"]').click();
+const prompt=()=>find("dialog").textContent;
+const next=()=>new Promise(resolve=>setImmediate(resolve));
+(async()=>{
+  w.eval(f.script); await next();
+  click("coverage"); await next();
+  assert.equal(request.length,0);
+  const select=k=>find('[data-td="compare"][data-collector="'+k+'"]').click();
+  assert.equal(w.document.querySelectorAll('[data-td="compare"]').length,4);
+  select('browser'); await next();
+  assert.deepEqual(request[0].body,{collector:'browser'});
+  click('close'); await next();
+  const sample={status:'partial',through_ms:1700000000000,counts:{eligible:16,matched:8,unmatched:6,time_only:1,deleted:1},
+    sources:{compared:1,profiles:2,untracked:1,distinct_visits:12,any_matched_visits:7,fully_matched_visits:5},
+    by_kind:{page_visit:{matched:7,eligible:11},search_query:{matched:1,eligible:5}}};
+  request[0].send(sample); await next();
+  assert(!find("dialog").open);
+  click('coverage'); await next(); select('browser'); await next();
+  request[1].send(sample); await next();
+  assert.match(prompt(),/搜索.*1\s*\/\s*5/);
+  assert.match(prompt(),/仅时间相近.*1|1.*仅时间相近/);
+  assert.match(prompt(),/已撤回.*1|1.*已撤回/);
+  assert.match(prompt(),/5 次.*齐全/);
+  find('dialog [data-td="coverage"]').click(); await next();
+  select('clipboard');await next();
+  request[2].send({status:'no_comparable_source',sources:{compared:0,untracked:1}}); await next();
+  assert.match(prompt(),/没有可核对/);assert.doesNotMatch(prompt(),/100%|0\s*\/\s*0/);
+  find('dialog [data-td="coverage"]').click(); await next();select('voice');await next();
+  request[3].send({status:'disabled_or_paused',counts:{matched:999},sources:{compared:999}});
+  await next();assert.match(prompt(),/暂停/);assert.doesNotMatch(prompt(),/999/);
+  click('close'); f.coverage.capture_windows={};await next();click('coverage');await next();
+  assert(!find('[data-td="compare"]'));
+  w.close();
+})().catch(err=>{console.error(err);process.exit(1);});
+"""
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(
+        ["node", "-e", script],
+        check=True,
+        timeout=20,
+        cwd=root / "extensions" / "browser",
+        input=json.dumps(f),
+        text=True,
+    )
+
+
+def test_paused_and_symlinked_roots_do_not_discover_sources(personal, monkeypatch, tmp_path):
+    client, root = personal
+    body = {"collector": "ai_chat"}
+
+    def stop(*args, **kwargs):
+        pytest.fail("Paused comparison must not enumerate local sessions")
+
+    monkeypatch.setattr(capture_audit.AIChatCollector, "_scan_codex_entries", stop)
+    (root / "privacy_pause.json").write_text('{"paused":true}')
+    assert client.post(ENDPOINT, json=body).json() == {"status": "disabled_or_paused"}
+    pointer = tmp_path / "pointer"
+    pointer.symlink_to(root, target_is_directory=True)
+    monkeypatch.setenv("CONTEXT_HUB_DATA_DIR", str(pointer))
+    assert client.post(ENDPOINT, json=body).status_code == 403
+    other = TRIAL["create_trial"](tmp_path / "other", "fixture", pointer)
+    try:
+        with TestClient(
+            other, base_url=BASE, headers={**ACCESS, "X-Local-Trial": "fixture"}
+        ) as alt:
+            assert alt.post(ENDPOINT, json=body).status_code == 403
+    finally:
+        other.state.board.hub.close()
+
+
+def test_real_collector_compares_tracked_synthetic_conversation_in_preview(
+    personal, monkeypatch, tmp_path
+):
+    import json
+    import time
+    from datetime import UTC, datetime
+
+    from context_collectors.ai_chat import AIChatCollector
+
+    client, root = personal
+    f = tmp_path / "rollout-fixture.jsonl"
+    stamp = datetime.fromtimestamp(time.time() - 3600, UTC).isoformat()
+    f.write_text(
+        "".join(
+            json.dumps(obj) + "\n"
+            for obj in (
+                {"type": "session_meta", "timestamp": stamp, "payload": {"id": "fictional-scan"}},
+                {
+                    "type": "event_msg",
+                    "timestamp": stamp,
+                    "payload": {
+                        "type": "item_completed",
+                        "thread_id": "fictional-scan",
+                        "item": {
+                            "id": "m",
+                            "type": "UserMessage",
+                            "content": [{"type": "text", "text": "not in owner comparison"}],
+                        },
+                    },
+                },
+            )
+        )
+    )
+    st = f.stat()
+    monkeypatch.setattr(
+        AIChatCollector,
+        "_scan_codex_entries",
+        lambda self: ([(st.st_mtime_ns, st.st_ino, st.st_size, f)], 0, 0),
+    )
+    check = {"collector": "ai_chat"}
+    result = client.post(ENDPOINT, json=check)
+    assert result.json()["status"] == "no_comparable_source"
+    assert result.json()["sources"]["untracked"] == 1
+    current = HubStore(root)
+    try:
+        current.set_collector_checkpoint(
+            "ai_chat",
+            f"codex:{f}",
+            inode=st.st_ino,
+            file_size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            byte_offset=st.st_size,
+        )
+    finally:
+        current.close()
+    result = client.post(ENDPOINT, json=check)
+    assert result.json()["counts"]["unmatched"] == 1
+    assert result.json()["sources"]["owner_unmatched"] == 1
+    for secret in ("fictional-scan", "not in owner comparison", "rollout-fixture", str(tmp_path)):
+        assert secret not in result.text

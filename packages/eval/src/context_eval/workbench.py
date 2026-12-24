@@ -327,7 +327,7 @@ def create_workbench_app(
     app.include_router(ch_vault_router)
     app.include_router(build_feed_diffs_router(store))
     app.state.todo_handoffs = todo_service(store)
-    app.include_router(build_todo_router(app.state.todo_handoffs))
+    app.include_router(build_todo_router(app.state.todo_handoffs, source_checks=True))
     app.include_router(build_diagnostics_router(root))
     app.include_router(build_dream_router(store))
     app.include_router(knowledge_router)

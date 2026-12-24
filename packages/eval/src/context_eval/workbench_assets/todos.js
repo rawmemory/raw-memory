@@ -21,7 +21,7 @@
   const sources = {ai_chat:"AI 对话",voice:"语音","calendar.local":"日历",browser:"浏览记录",window:"窗口",
     clipboard:"剪贴板","notes.manual":"笔记","actions.local":"执行记录"};
   const reasons = {
-    audit_busy:"正在核对原始归档，请稍后再试。",
+    audit_busy:"上一次核对仍在进行，请稍后再试。",
     host_unavailable:"本机宿主暂不可用，请确认已安装并登录。", other_device:"原会话在其他设备上。",
     thread_busy:"原会话仍在执行。请稍后重新预览。",thread_missing:"本机没有找到可恢复的原会话。",
     thread_changing:"会话有了新内容。请重新预览。", unverified_thread:"无法核实会话记录。",
@@ -694,6 +694,19 @@
     const end=new Date(item.until), sameDay=end.toDateString()===new Date(item.at).toDateString();
     return start+" – "+(sameDay?end.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false}):date(+end,true));
   };
+  const meeting=item=>item?.type==="meeting" || item?.type==="tentative";
+  function overlapLabel(item,items) {
+    if (!meeting(item) || !item.overlaps?.length) return "";
+    const peers=items.filter(p=>meeting(p) && p.id!==item.id && item.overlaps.includes(p.id) && p.overlaps?.includes(item.id));
+    if (!peers.length) return "";
+    if (peers.length>1) return `与 ${peers.length} 项时间重叠`;
+    const from=new Date(Math.max(Date.parse(item.at),Date.parse(peers[0].at)));
+    const to=new Date(Math.min(Date.parse(item.until),Date.parse(peers[0].until)));
+    if (!(from<to) || from.toDateString()!==to.toDateString() || from.getTimezoneOffset()!==to.getTimezoneOffset())
+      return "时间重叠";
+    const clock=t=>t.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+    return `重叠 ${clock(from)}–${clock(to)}`;
+  }
   async function showBrief() {
     briefItems=[];
     const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
@@ -715,10 +728,11 @@
     const section=([label,types])=>{
       const rows=briefItems.map((item,i)=>{
         if (!types.includes(item.type)) return "";
-        const meta=[briefTime(item),item.project].filter(Boolean).join(" · ");
+        const meta=[briefTime(item),item.project!==scope && item.project].filter(Boolean).join(" · ");
+        const overlap=overlapLabel(item,briefItems);
         return `<div class="td-brief-item">
           <div><span class="td-brief-kind" data-kind="${e(item.type)}">${e(briefLabels[item.type])}</span>
-            <time>${e(meta)}</time>${item.overlaps?.length?'<span class="td-overlap">时间重叠</span>':""}
+            <time>${e(meta)}</time>${overlap?`<span class="td-overlap">${e(overlap)}</span>`:""}
             <strong>${e(item.title)}</strong></div>
           ${button("brief-read","看依据","text",`data-i="${i}"`)}</div>`;
       }).join("");
@@ -726,7 +740,10 @@
     };
     const body=groups.map(section).join("") || loading("当前可读记录中没有符合条件的事项。可在来源覆盖里查看同步情况。");
     const stamp=date(summary.as_of_ms,true);
-    modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅显示 Agent 可读的记录。未确认的内容不会自动派发。</p>${body}
+    const schedule=briefItems.some(meeting)?"只比较本页展示的日程。":"本页未列出定时日程。";
+    const scopeNote=scope?"跨项目请切回「全部项目」。":"约时间前请核对原日历。";
+    modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅列出 Agent 可读的记录，不会自动派发。</p>
+      <p class="td-meta">${schedule}${scopeNote}</p>${body}
       ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
       button("coverage","来源覆盖","text")+button("brief","刷新简报","tonal"));
   }
@@ -743,6 +760,79 @@
       <h3>${e(item.title)}</h3><p class="td-brief-quote">${e(raw.text||"只有标题，没有正文。")}</p>`,
       prev+paging+button("brief","返回简报"));
   }
+  const captureNames={browser:"浏览器",ai_chat:"Codex",voice:"录音",clipboard:"剪贴板"};
+  function sourceChecks(windows={}) {
+    const actions=Object.entries(captureNames).filter(([id])=>Number.isInteger(windows[id]))
+      .map(([id,name])=>button("compare",name+" · "+windows[id]+" 天","outlined",
+        `data-collector="${id}" data-days="${windows[id]}"`)).join("");
+    if (!actions) return "";
+    return `<section class="td-section"><h3>采集核对</h3>
+      <p>选择一个来源，与索引逐条对照。只核对本机已开启且有进度的来源，跳过最近 10 分钟。</p>
+      <div class="td-compare-actions">${actions}</div>
+      <p class="td-meta">只返回汇总数，不会上传、补采或恢复记录。较大的来源可能需要几分钟。</p></section>`;
+  }
+  function captureResult(id,days,a) {
+    const s=a.sources||{}, c=a.counts;
+    const warning={archive_unavailable:"无法读取本机索引。",disabled_or_paused:"采集已关闭、暂停或配置不可读。",
+      comparison_failed:"本次核对未完成，结果未知。",no_comparable_source:"当前没有可核对的来源。"};
+    if (a.status==="no_comparable_source" && (s.read_errors||s.incomplete_read||s.changed_during_read)) {
+      return loading("这次未能读完来源，无法核对。请检查访问权限或稍后重试。");
+    }
+    if (a.status==="no_comparable_source" && s.untracked) {
+      return loading("当前没有可核对的来源。请先检查本机是否已完成首次同步。");
+    }
+    if (Object.hasOwn(warning,a.status)) return loading(warning[a.status]);
+    if (!["compared","partial"].includes(a.status)||!c) return loading(warning.comparison_failed);
+    const row=(name,value)=>`<dt>${e(name)}</dt><dd>${e(value)}</dd>`;
+    const labels={browser:"访问和搜索证据",ai_chat:"本地对话轮次",voice:"已明确产出文本的收件记录",clipboard:"归档保留的条目"};
+    const status=c.eligible?`${fmt(c.matched)} / ${fmt(c.eligible)}`:"没有符合条件的样本";
+    const facts=[["未匹配",c.unmatched],["仅时间相近",c.time_only],["已撤回",c.deleted]]
+      .map(([k,n])=>`<div><dt>${k}</dt><dd>${fmt(n)}</dd></div>`).join("");
+    let detail="",hint="";
+    if (id==="browser") {
+      detail=row("已核对档案",fmt(s.compared)+" / "+fmt(s.profiles));
+      for (const [key,label] of [["page_visit","页面匹配"],["search_query","搜索匹配"]]) {
+        const b=a.by_kind[key];
+        detail+=row(label,b.eligible?fmt(b.matched)+" / "+fmt(b.eligible):"无样本");
+      }
+      hint=`${fmt(s.distinct_visits)} 次访问中，${fmt(s.any_matched_visits)} 次有记录，${fmt(s.fully_matched_visits)} 次证据齐全。一次访问可能同时产生页面和搜索证据。`;
+    } else if (id==="ai_chat") {
+      detail=row("已核对文件",fmt(s.compared))+row("本人未匹配",fmt(s.owner_unmatched))+row("子助手未匹配",fmt(s.subagent_unmatched));
+      hint="只比较本机已跟踪的 Codex 对话，不含其他对话服务。";
+    } else if (id==="voice") {
+      detail=row("明确无转写",fmt(s.no_transcript))+row("旧版结果未知",fmt(s.legacy))+
+        row("其中缺少文本记录",fmt(s.legacy_without_text))+row("缺少文件指纹",fmt(s.missing_asset_signature));
+      hint="仅核对收件箱元数据，不播放或转写。缺少文件指纹与旧版结果未知可能重叠。";
+    } else if (id==="clipboard") {
+      const age=s.manifest_age_minutes;
+      detail=row("已核对分片",fmt(s.compared)+" / "+fmt(s.chunks))+row("已过滤",fmt(s.filtered))+
+        row("清单距今",Number.isInteger(age)?Math.floor(age/60)+" 小时 "+(age%60)+" 分钟":"未知");
+      hint=age>=1440?"清单已超过一天未更新。若近期有复制操作，请检查采集进程。":"仅核对归档中的标识，不读取当前剪贴板。";
+    }
+    const flags={untracked:"没有进度",pending_or_changed:"待处理或已变动",changed_during_read:"读取时有变化",
+      incomplete_read:"读取不完整",read_errors:"读取异常",truncated:"达到上限",malformed_lines:"格式异常行",
+      invalid_times:"无效时间",backlog:"积压",duplicate:"重复输入"};
+    const cautions=Object.entries(flags).filter(([key])=>s[key]>0)
+      .map(([key,k])=>k+" "+fmt(s[key])).join(" · ");
+    return `<div role="status"><p class="td-meta">近 ${fmt(days)} 天 · 截至 ${e(date(a.through_ms,true))}${a.status==="partial"?" · 部分可核对":""}</p>
+      <p class="td-compare-summary"><strong>${status}</strong><span>${labels[id]} · 已匹配</span></p>
+      ${c.eligible?`<meter class="td-compare-meter" aria-label="样本匹配" value="${Number(c.matched)}" max="${Number(c.eligible)}"></meter>`:""}</div>
+      <dl class="td-compare-reasons">${facts}</dl><div class="td-section">
+      <dl class="td-facts">${detail}</dl><p>${e(hint)}</p>
+      ${cautions?`<p class="td-meta">留意 · ${e(cautions)}</p>`:""}
+      <p class="td-meta">匹配只说明索引中有对应记录。未匹配可能来自同步延迟、格式差异或旧版标识。是否可供 Agent 读取还要看权限。</p></div>`;
+  }
+  async function compareSource(id,days) {
+    if (!Object.hasOwn(captureNames,id)) return;
+    const back=button("coverage","返回来源覆盖");
+    const key=modal("采集核对 · "+captureNames[id],loading("正在本机核对，较大的来源可能需要几分钟。关闭此页后，本次核对仍会完成。"),back);
+    try {
+      const result=await api("/sources/compare",{collector:id});
+      if (key===dialogRun) $(".td-dbody").innerHTML=captureResult(id,days,result);
+    } catch (err) {
+      if (key===dialogRun) $(".td-dbody").innerHTML=loading(err.message);
+    }
+  }
   async function coverage() {
     const key=modal("来源覆盖",loading("正在核对连接、记录和整理进度…"));
     const [cov,batches]=await Promise.all([api("/coverage"),api("/batches?limit=6")]);
@@ -750,12 +840,14 @@
     const stat=(name,value)=>`<div><strong>${fmt(value)}</strong><span>${name}</span></div>`;
     const withheld=cov.channels.reduce((n,ch)=>n+ch.withheld,0);
     const held=Object.values(data.excluded).reduce((a,b)=>a+b,0);
+    const hasCalendar=cov.channels.some(ch=>ch.source?.startsWith("calendar.") && ch.available>0);
     modal("来源覆盖",`<p>${date(cov.since_ms)} 至 ${date(cov.as_of_ms)} · 记录数不代表事项数。没有观测记录的日期可能未同步，也可能没有活动。</p>
-      ${cov.channels.some(ch=>ch.source==="calendar.local" && ch.available)?"":'<p class="td-warning">近 30 天没有可读的日历记录。请检查日历权限和同步状态，其他来源的约定可能不完整。</p>'}
+      <p class="td-meta">${hasCalendar?"":"过去 30 天未读到已开始的日历记录，可检查权限和同步状态。"}这里不统计未来的安排，接下来 24 小时的记录请看简报。</p>
       <div class="td-stats">${stat("可读记录",cov.channels.reduce((n,ch)=>n+ch.available,0))}
         ${stat("权限受限",withheld)}${stat("索引内正文不可读",data.gaps)}</div>
+      ${sourceChecks(cov.capture_windows)}
       <div class="td-section"><h3>原始归档与索引</h3>
-        <p>上面的数字只来自索引。还可以核对近 30 天的归档、索引和实际读取结果，查找未入库或已变更的记录。</p>
+        <p>核对近 30 天的归档、索引和实际读取结果，查找已归档但未入库或已变更的记录。</p>
         <p class="td-meta">只在本机读取，可能需要几十秒。不会改写或恢复数据。</p>
         ${button("audit","核对原始记录","outlined")}</div>
       <div class="td-section"><h3>整理进度</h3><p>从 ${date(data.since_ms,true)} 起，已处理 ${fmt(data.processed)} 条次，
@@ -845,6 +937,7 @@
       case "brief": await showBrief(); break;
       case "brief-read": await briefRead(Number(d.i),Number(d.offset||0)); break;
       case "coverage": briefItems=[]; await coverage(); break;
+      case "compare": void compareSource(d.collector,Number(d.days)); break;
       case "audit": await auditSources(); break;
       case "lookup": await findOriginal(query); break;
       case "lookup-leads": await findOriginal($("#td-lead-query").value); break;
