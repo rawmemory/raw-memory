@@ -23,6 +23,7 @@ from . import (
     browser_ingest,
     desktop_context,
     live_state,
+    local_turns,
     replay_guards,
     voice_privacy,
     work_lifecycle,
@@ -1726,6 +1727,13 @@ class HubStore:
                     "SELECT * FROM raw_events WHERE source=? AND connector=? AND source_id=?",
                     (event["source"], prov["connector"], prov["source_id"]),
                 ).fetchone()
+            valid_until = _extract_valid_until(event)
+            if (
+                write_l0 and event["source"] == "ai_chat"
+                and prov["connector"] == "chat-history/antigravity"
+            ):
+                existing, valid_until = local_turns.resolve_step(conn, event, existing, valid_until)
+                tier = event["privacy"]["tier"]
             if cloud_chat and existing is None and write_l0:
                 for source_hash in _cloud_turn_keys(event):
                     if conn.execute("SELECT 1 FROM ai_withdrawn_keys WHERE source_hash=?", (source_hash,)).fetchone():
@@ -1741,7 +1749,6 @@ class HubStore:
                 self._update_raw_privacy_tx(
                     conn, target_id, "local_only", now, lock=True, record_override=write_l0,
                 )
-            valid_until = _extract_valid_until(event)
             # An older producer may omit the TTL, even on an edited payload.
             # Missing information cannot extend a previously bounded record.
             if existing is not None and valid_until is None:

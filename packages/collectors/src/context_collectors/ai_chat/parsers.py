@@ -434,6 +434,14 @@ _SYSTEM_MESSAGE_BLOCK_RE = re.compile(
 )
 _REFLEXIVE_PAIRED_TAG_RES: tuple[re.Pattern[str], ...] = (
     _SYSTEM_MESSAGE_BLOCK_RE,
+    # The wire copy of a displayed answer may contain private reference
+    # metadata. Strip the structured envelope before hashing the two copies.
+    # Protect unfinished blocks without erasing literal mentions of the tag.
+    re.compile(
+        r"<oai-mem-citation\s*>(?=\s*<(?:citation_entries|rollout_ids)\b)"
+        r".*?(?:</oai-mem-citation\s*>|\Z)",
+        re.IGNORECASE | re.DOTALL,
+    ),
     re.compile(r"<CONTEXT_SUMMARY\b[^>]*>.*?</CONTEXT_SUMMARY>", re.IGNORECASE | re.DOTALL),
     re.compile(r"<ADDITIONAL_METADATA\b[^>]*>.*?</ADDITIONAL_METADATA>", re.IGNORECASE | re.DOTALL),
     re.compile(r"<USER_SETTINGS_CHANGE\b[^>]*>.*?</USER_SETTINGS_CHANGE>", re.IGNORECASE | re.DOTALL),
