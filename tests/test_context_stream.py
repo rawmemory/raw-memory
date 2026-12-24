@@ -600,3 +600,75 @@ def test_a_recollected_id_cannot_evade_a_sibling_withdrawal(tmp_path, existing, 
             assert report["restricted_source_identities"] == 1
             assert hub.get_raw("ev_late")["privacy"]["locked"] is True
     hub.close()
+
+
+def test_snapshot_latest_window_with_live_visibility_and_no_cursor(tmp_path):
+    hub = HubStore(tmp_path)
+    now = now_ms()
+    for key, age, context in (
+        ("initial", 8, {}),
+        ("keeper", 7, {}),
+        ("other", 6, {"project": "another"}),
+        ("later", 5, {}),
+        ("expired", 4, {"valid_until": now - 1}),
+        ("personal", 3, {"tier": "local_only"}),
+        ("future", -60000, {}),
+    ):
+        hub.ingest_event(ev(key, now - age, key, **context))
+    stream = RawContext(hub)
+    result = stream.snapshot(Scope(project="paper-kites"), limit=2)
+    assert result["phase"] == "snapshot" and result["truncated"] and "cursor" not in result
+    assert [x["id"] for x in result["items"]] == ["ev_later", "ev_keeper"]
+    assert stream.snapshot(Scope(project="paper-kites", query="initial"), limit=2)["items"] == []
+    assert "ev_initial" in json.dumps(stream.snapshot(Scope(query="initial")))
+    assert stream.snapshot(Scope(source="calendar.local"))["items"] == []
+    assert stream.snapshot(Scope(since_ms=now - 6, until_ms=now - 5))["items"][0]["id"] == "ev_other"
+    assert stream.snapshot(Scope(session_id="test-none"))["items"] == []
+    for opts in ({"limit": 0}, {"limit": 251}, {"excerpt": -1}, {"scope": Scope(project=" ")}):
+        with pytest.raises(HubStoreError):
+            stream.snapshot(**opts)
+
+    async def full():
+        server = build_mcp_server(hub, profile="full")
+        _, response = await server.call_tool("raw_context", {"action": "snapshot", "project": "paper-kites", "limit": 2})
+        assert response["items"] == result["items"]
+        hub.update_raw_privacy("ev_later", "local_only")
+        _, again = await server.call_tool("raw_context", {"action": "snapshot", "project": "paper-kites", "limit": 2})
+        assert [it["id"] for it in again["items"]] == ["ev_keeper", "ev_initial"]
+        assert not again["truncated"]
+        assert "personal" not in json.dumps(again)
+
+    asyncio.run(full())
+    hub.close()
+
+
+def test_legacy_cli_snapshot_preserves_schema_and_never_fakes_a_delta(tmp_path, capsys):
+    import sqlite3
+
+    from context_hub.cli import main
+
+    hub = HubStore(tmp_path)
+    hub.ingest_event(ev("staged", now_ms() - 1000))
+    hub.close()
+    db = tmp_path / "hub.sqlite3"
+    # Reproduce a store without a change index in the synthetic fixture.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE context_cursor_key")
+        version = conn.execute("PRAGMA schema_version").fetchone()
+
+    def read(*cmd, status=0):
+        assert main(["--data-dir", str(tmp_path), "context", *cmd]) == status
+        return json.loads(capsys.readouterr().out)
+
+    response = read("timeline", status=1)
+    assert response["status"] == 409 and "snapshot" in response["error"]
+    result = read("snapshot", "--source", "ai_chat", "--limit", "1", "--excerpt", "4")
+    assert "cursor" not in result and "withdrawn_refs" not in result
+    record = result["items"][0]
+    assert record["text"] == "pick"
+    assert read("expand", record["id"], "--stamp", record["stamp"])["text"] == "pick a title"
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA schema_version").fetchone() == version
+        assert not conn.execute("SELECT name FROM sqlite_schema WHERE name='context_cursor_key'").fetchone()
+    (tmp_path / "agent_pause_snapshot.json").write_text('{"paused":true}')
+    assert read("snapshot") == {"paused": True, "items": []}

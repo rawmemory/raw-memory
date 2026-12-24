@@ -75,6 +75,10 @@ def test_decision_citing_denied_voice_evidence_is_withheld(hub):
     with pytest.raises(HubStoreError) as exc:
         RawContext(hub).expand("ev_voice_denied")
     assert exc.value.status == 404
+    stream = RawContext(hub)
+    assert stream.coverage()["channels"] == []
+    assert stream.coverage(owner=True)["channels"][0]["withheld"] == 1
+    assert stream.snapshot()["items"] == []
     assert build_brief(hub)["items"] == []
 
 

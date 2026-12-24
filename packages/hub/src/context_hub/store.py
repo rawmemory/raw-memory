@@ -1061,6 +1061,13 @@ class HubStore:
             "CREATE INDEX IF NOT EXISTS idx_raw_active_time_source "
             "ON raw_events(t_start, source) WHERE deleted = 0"
         )
+        # Inventory only needs the metadata below. Audio keeps the stricter
+        # live body check, so it deliberately uses a separate index range.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_coverage "
+            "ON raw_events(t_start, source, connector, t_observed, privacy_tier, valid_until) "
+            "WHERE deleted=0 AND source!='voice'"
+        )
         existing_mtg_idx = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_raw_meeting_time'"
         ).fetchone()

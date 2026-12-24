@@ -25,16 +25,20 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     coverage = actions.add_parser("coverage", help="Visible counts by source, with observed gaps")
     coverage.add_argument("--days", type=int, default=30)
     page = actions.add_parser("timeline", help="Read a page, reuse the cursor with identical filters")
-    for field in ("project", "source", "session-id", "query", "cursor"):
-        page.add_argument("--" + field)
-    page.add_argument("--since-ms", type=int, default=0)
-    page.add_argument("--until-ms", type=int)
-    page.add_argument("--limit", type=int, default=20)
-    page.add_argument("--excerpt", type=int, default=400)
+    recent = actions.add_parser("snapshot", help="Newest visible evidence without incremental state")
+    page.add_argument("--cursor")
+    for listing in (page, recent):
+        for field in ("project", "source", "session-id"):
+            listing.add_argument("--" + field)
+        listing.add_argument("--query", help="Filter text inside the selected window")
+        listing.add_argument("--since-ms", type=int, default=0)
+        listing.add_argument("--until-ms", type=int)
+        listing.add_argument("--limit", type=int, default=20)
+        listing.add_argument("--excerpt", type=int, default=400)
     expand = actions.add_parser("expand", help="Read a cited event at its pinned version")
     exchange = actions.add_parser("exchange", help="Read one question and its response")
     around = actions.add_parser("around", help="Read nearby messages in the same authorized thread")
-    for action in (coverage, page, expand, around, exchange):
+    for action in (coverage, page, recent, expand, around, exchange):
         action.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
         action.add_argument("--json", dest="as_json", action="store_true", help="Compact JSON (default)")
     for action in (expand, around, exchange):
@@ -65,13 +69,15 @@ def _read(store: HubStore, args: argparse.Namespace) -> dict:
         from .context_exchange import exchange
 
         return exchange(stream, args.id, args.stamp, args.excerpt)
+    scope = Scope(args.since_ms, args.until_ms, args.project, args.source, args.session_id, args.query)
+    if args.action == "snapshot":
+        return stream.snapshot(scope, limit=args.limit, excerpt=args.excerpt)
     with store.read_snapshot() as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_cursor_key'").fetchone():
-            raise HubStoreError("Timeline requires an upgraded local Hub. No changes made.", 409)
-        return stream.page(
-            Scope(args.since_ms, args.until_ms, args.project, args.source, args.session_id, args.query),
-            cursor=args.cursor, limit=args.limit, excerpt=args.excerpt,
-        )
+            raise HubStoreError(
+                "Timeline requires an upgraded local Hub. Try raw-memory context snapshot for a one-time read.", 409,
+            )
+        return stream.page(scope, cursor=args.cursor, limit=args.limit, excerpt=args.excerpt)
 
 
 def run(args: argparse.Namespace) -> int:

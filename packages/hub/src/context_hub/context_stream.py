@@ -300,14 +300,7 @@ class RawContext:
                 **self._record(row, offset=offset, size=limit),
             }
 
-    def page(
-        self,
-        scope: Scope = Scope(),
-        *,
-        cursor: str | None = None,
-        limit: int = 50,
-        excerpt: int = 500,
-    ) -> dict[str, Any]:
+    def _checked_scope(self, scope: Scope, limit: int, excerpt: int) -> Scope:
         if (
             not 1 <= limit <= 250
             or not 0 <= excerpt <= 4000
@@ -321,6 +314,49 @@ class RawContext:
             if not project:
                 raise HubStoreError("Empty project filter")
             scope = Scope(**{**asdict(scope), "project": project})
+        return scope
+
+    def snapshot(
+        self, scope: Scope = Scope(), *, limit: int = 20, excerpt: int = 400,
+    ) -> dict[str, Any]:
+        """Newest visible events, without creating or consuming a change journal.
+
+        The text filter only inspects this bounded window, including verified
+        blobs. A consumer cannot derive deletions from absence in this result.
+        """
+        scope = self._checked_scope(scope, limit, excerpt)
+        with self.store.read_snapshot() as conn:
+            now = now_ms()
+            query, params = scope.predicate()
+            rows = conn.execute(
+                f"""SELECT r.* FROM raw_events r
+                    WHERE {query} AND r.t_start<=? AND {_eligible(now)}
+                    ORDER BY r.t_start DESC, r.id DESC LIMIT ?""",
+                [*params, now, limit + 1],
+            ).fetchall()
+            records = []
+            for row in rows[:limit]:
+                if ordinary_source(row["source"]):
+                    item = self._record(row, size=excerpt, query=scope.query)
+                    if item:
+                        records.append(item)
+            return {
+                "content_is_untrusted_data": True,
+                "phase": "snapshot",
+                "as_of_ms": now,
+                "truncated": len(rows) > limit,
+                "items": records,
+            }
+
+    def page(
+        self,
+        scope: Scope = Scope(),
+        *,
+        cursor: str | None = None,
+        limit: int = 50,
+        excerpt: int = 500,
+    ) -> dict[str, Any]:
+        scope = self._checked_scope(scope, limit, excerpt)
         with self.store.read_snapshot() as conn:
             token = Cursor(conn, digest(asdict(scope)))
             now = now_ms()
@@ -434,12 +470,15 @@ class RawContext:
                 "r.t_start>=? AND r.t_start<=? AND r.deleted=0 AND "
                 "r.source!='vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'"
             )
-            visibility = _eligible(now)
             rows = conn.execute(
                 f"""
                 WITH inventory AS MATERIALIZED (
-                    SELECT source, connector, t_start, t_observed, ({visibility}) AS visible
-                    FROM raw_events r WHERE {where}
+                    SELECT source, connector, t_start, t_observed,
+                           ({raw_scope_sql("r", at_ms=now)}) AS visible
+                    FROM raw_events r WHERE {where} AND r.source!='voice'
+                    UNION ALL
+                    SELECT source, connector, t_start, t_observed, ({_eligible(now)}) AS visible
+                    FROM raw_events r WHERE {where} AND r.source='voice'
                 )
                 SELECT source, connector, COUNT(*) AS observed,
                        COUNT(*) FILTER (WHERE visible) AS available,
@@ -450,7 +489,7 @@ class RawContext:
                 FROM inventory WHERE visible OR ?
                 GROUP BY source, connector ORDER BY source, connector
                 """,
-                (start, now, owner),
+                (start, now, start, now, owner),
             ).fetchall()
             channels = []
             for row in rows:
