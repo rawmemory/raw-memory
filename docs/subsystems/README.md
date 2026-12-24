@@ -160,6 +160,17 @@ counts. Keep missing samples, unreadable sources, partial comparisons,
 withdrawals and time-only matches distinct. No live source checks in sample
 or foreign archives. Test with `uv run pytest tests/test_owner_capture.py`.
 
+For explicit Codex comparisons, `capture_audit.py` enrolls files with complete,
+matching checkpoints. On POSIX with at least four logical CPUs, 24 enrolled files
+and 32 MiB of total input, `capture_rollouts.py` uses up to three temporary
+readers. Only the parent holds the database snapshot. Use the normal parser
+and redaction in each reader. Replies carry only counts, source ID digests,
+timestamps and role flags. Recheck file identity in input order before counting.
+Stop the reader groups on pause, including any decompression children, and
+discard results. On a transport failure resume serially at the first
+unreported file. Small archives stay serial. Verify with
+`uv run pytest tests/test_receipt_workers.py tests/test_capture_audit.py`.
+
 `context_hub/todo_routing.py` verifies project, workspace, device and
 whole-thread eligibility. It constructs the exact, size-limited text shown
 in the preview. `todo_dispatch.py` ties a three-minute in-memory nonce to
