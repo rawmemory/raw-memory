@@ -189,14 +189,18 @@ def finish_voice_episodes(
     deferred: dict[str, Any] | set[str] | None = None,
 ) -> None:
     """Finish purely automatic voice episodes once every eligible clip has a verdict."""
+    from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_row_body
+
     now = now_ms()
     skip_ids = set(deferred or ())
+    eff_blobs = blob_store_for_conn(conn)
+    blob_col = ", r.body_blob_sha256" if has_raw_blob_col(conn) else ""
     for ep in episode_ids:
         if ep in skip_ids:
             continue
         verdicts: set[str] = set()
         rows = conn.execute(
-            """SELECT r.source, r.privacy_tier, r.event_json, r.body_text
+            f"""SELECT r.source, r.privacy_tier, r.event_json, r.body_text{blob_col}
                FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
                WHERE ee.episode_id=? AND r.deleted=0
                  AND (r.valid_until IS NULL OR r.valid_until>?)""",
@@ -211,9 +215,10 @@ def finish_voice_episodes(
             if ctx.get("voice_fast_path_l3_pending") is True:
                 break
             value = ctx.get("speaker_assessment")
+            full_body = resolve_row_body(row, eff_blobs) or ""
             if value in ("personal_note", "dialogue", "ambient_media", "uncertain"):
                 verdicts.add(value)
-            elif not classify_ambient_media_signal({"body_text": row["body_text"], "context": ctx})[
+            elif not classify_ambient_media_signal({"body_text": full_body, "context": ctx})[
                 "is_low_signal"
             ]:
                 break
@@ -472,9 +477,10 @@ def _valid_dialogue_turn_pairs(
     return pairs
 
 
-def review_hint(row: Any, excerpt: str) -> str:
+def review_hint(row: Any, excerpt: str, *, blobs: Any = None) -> str:
     """Return only system-generated slot numbers and code point offsets, never a second transcript."""
-    if "event_json" not in set(row.keys()):
+    keys = set(row.keys())
+    if "event_json" not in keys:
         return ""
     try:
         payload = json.loads(row["event_json"])
@@ -489,7 +495,15 @@ def review_hint(row: Any, excerpt: str) -> str:
     )
     valid = ["uncertain", "ambient_media"]
     exchange = ""
-    original = row["body_text"] if "body_text" in set(row.keys()) else excerpt
+    if "body_text" in keys:
+        if blobs is not None:
+            from .evidence_visibility import resolve_row_body
+
+            original = resolve_row_body(row, blobs) or ""
+        else:
+            original = row["body_text"] or ""
+    else:
+        original = excerpt
     marked = _supports_note(payload, original)
     valid_pairs = _valid_dialogue_turn_pairs(payload, excerpt, original)
     if _PUBLIC_ADDRESS.search(original):
@@ -699,8 +713,12 @@ def apply_reviews(
             and j["evidence_id"] in samples
         ):
             claims[j["evidence_id"]].append(j)
+    from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_row_body
+
+    eff_blobs = blob_store_for_conn(conn)
+    blob_col = ",r.body_blob_sha256" if has_raw_blob_col(conn) else ""
     rows = conn.execute(
-        """SELECT r.id,r.body_text,r.event_json,r.privacy_tier,r.revision
+        f"""SELECT r.id,r.body_text{blob_col},r.event_json,r.privacy_tier,r.revision
            FROM json_each(?) ids CROSS JOIN raw_events r WHERE r.id=ids.value AND r.source='voice'""",
         (json.dumps(sorted(ids)),),
     ).fetchall()
@@ -715,10 +733,11 @@ def apply_reviews(
         ctx = payload.get("context") or {}
         if not automatic(ctx):
             continue
+        full_body = resolve_row_body(row, eff_blobs) or ""
         if not ctx.get("speaker_assessment") and len(claims[key]) == 1:
             ranges: list[list[int]] = []
             verdict = _judge(
-                claims[key][0], payload, samples[key], row["body_text"] or "", ranges=ranges
+                claims[key][0], payload, samples[key], full_body, ranges=ranges
             )
             if verdict:
                 ctx["speaker_assessment"] = verdict
@@ -752,9 +771,9 @@ def apply_reviews(
                     "INSERT OR REPLACE INTO voice_review_retries(raw_id, episode_id) VALUES(?,?)",
                     (key, presented[key]),
                 )
-        if not supported_assessment(payload, row["body_text"] or "", purpose="moment"):
+        if not supported_assessment(payload, full_body, purpose="moment"):
             moments.discard(key)
-        if not supported_assessment(payload, row["body_text"] or "", purpose="memory"):
+        if not supported_assessment(payload, full_body, purpose="memory"):
             durable.discard(key)
     return durable, moments, revisions
 
@@ -767,8 +786,12 @@ def spoken_notes(conn: sqlite3.Connection, refs: set[str]) -> dict[str, str]:
     """
     if not refs:
         return {}
+    from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_row_body
+
+    eff_blobs = blob_store_for_conn(conn)
+    blob_col = ", r.body_blob_sha256" if has_raw_blob_col(conn) else ""
     rows = conn.execute(
-        """SELECT r.id, r.event_json, r.body_text FROM json_each(?) x
+        f"""SELECT r.id, r.event_json, r.body_text{blob_col} FROM json_each(?) x
            CROSS JOIN raw_events r ON r.id=x.value
            WHERE r.source='voice' AND r.deleted=0""",
         (json.dumps(sorted(refs)),),
@@ -779,7 +802,7 @@ def spoken_notes(conn: sqlite3.Connection, refs: set[str]) -> dict[str, str]:
         ctx = payload.get("context") or {}
         if not automatic(ctx) or ctx.get("speaker_assessment") != "personal_note":
             continue
-        original = row["body_text"] or ""
+        original = resolve_row_body(row, eff_blobs) or ""
         reviewed = reviewed_words(ctx, original)
         if reviewed is None:
             turns = marked_turns(ctx, (payload.get("content") or {}).get("spans"), original)

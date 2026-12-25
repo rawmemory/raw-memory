@@ -9,15 +9,51 @@ export const SUPPORTED_SCOPES = ["memories:read", "knowledge:read", "memories:wr
 export const DEFAULT_SCOPES = ["memories:read", "knowledge:read"];
 
 const SECRET_PATTERNS = [
-  /\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9_-]{12,}\b/i,
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_-]{12,}\b/i,
   /\bsk-[A-Za-z0-9_-]{16,}\b/,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
+  /\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b/,
+  /\blin_api_[A-Za-z0-9]{20,}\b/,
+  /\bsbp_[A-Za-z0-9_-]{20,}\b/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/i,
   /\bAIza[0-9A-Za-z_-]{20,}\b/,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-  /\b(?:\d[ -]?){13,19}\b/,
   /\b(?:password|passwd|passphrase|secret[\s_-]*key|api[\s_-]*key|access[\s_-]*token|cvv|cvc)\s*[:=]\s*\S+/i,
 ];
+
+const CARD_CANDIDATE_RE = /(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
+
+function passesLuhn(digits) {
+  if (digits.length < 13 || digits.length > 19) return false;
+  let sum = 0;
+  let doubleDigit = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let d = digits.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) return false;
+    if (doubleDigit) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    doubleDigit = !doubleDigit;
+  }
+  return sum % 10 === 0;
+}
+
+function isPlausiblePaymentCard(digits) {
+  const len = digits.length;
+  const matchesNetwork =
+    (/^4/.test(digits) && (len === 13 || len === 16 || len === 19)) ||
+    (/^(?:5[1-5]|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720)/.test(digits) && len === 16) ||
+    (/^3[47]/.test(digits) && len === 15) ||
+    (/^(?:6011|64[4-9]|65|62)/.test(digits) && len >= 16 && len <= 19) ||
+    (/^(?:352[89]|35[3-8]\d)/.test(digits) && len >= 16 && len <= 19) ||
+    (/^(?:30[0-5]|36|38|39)/.test(digits) && len >= 14 && len <= 19) ||
+    (/^(?:50|5[6-9]|6)/.test(digits) && len >= 14 && len <= 19);
+  return matchesNetwork && passesLuhn(digits);
+}
 
 const LOCAL_HOME_PATH_RE = /\/(?:Users|home)\/[A-Za-z0-9._-]+(?=\/|$)/g;
 const WIN_HOME_PATH_RE = /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?=\\|$)/g;
@@ -222,7 +258,14 @@ export async function readBoundedText(response, maxBytes) {
 
 export function containsSensitiveSecret(text) {
   const str = String(text || "");
-  return SECRET_PATTERNS.some((re) => re.test(str));
+  if (SECRET_PATTERNS.some((re) => re.test(str))) return true;
+  CARD_CANDIDATE_RE.lastIndex = 0;
+  let match;
+  while ((match = CARD_CANDIDATE_RE.exec(str)) !== null) {
+    const digits = match[0].replace(/[ -]/g, "");
+    if (isPlausiblePaymentCard(digits)) return true;
+  }
+  return false;
 }
 
 export function scrubOutboundText(text) {

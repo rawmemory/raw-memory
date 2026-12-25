@@ -1,7 +1,7 @@
 import { feedAllowed, feedProfiles, feedSite } from './feed_recipe';
 import { BROWSER_LABELS, pageRef } from './page_evidence';
 import { extractDomain, isDomainBlocked } from './sanitizer';
-import type { ClipPrivacySetting, ClipSelectionResult, ExtensionSettings, PageLiveStatus } from './types';
+import { DEFAULT_SETTINGS, isLocalHubUrl, type ClipPrivacySetting, type ClipSelectionResult, type ExtensionSettings, type PageLiveStatus } from './types';
 
 const el = (id: string) => document.getElementById(id)!;
 const input = (id: string) => el(id) as HTMLInputElement;
@@ -209,7 +209,8 @@ async function refresh() {
     if (version !== refreshVersion) return;
     if (!res?.settings) throw new Error('status unavailable');
     settings = res.settings;
-    workbench = String(res.activeHubUrl || settings.hubUrl).replace(/\/+$/, '');
+    const candidateWorkbench = String(res.activeHubUrl || settings.hubUrl).trim().replace(/\/+$/, '');
+    workbench = isLocalHubUrl(candidateWorkbench) ? candidateWorkbench : DEFAULT_SETTINGS.hubUrl;
     status.textContent = res.online ? '本机在线' : '本机离线';
     status.dataset.state = res.online ? 'online' : 'offline';
     showConnection(!!res.online);

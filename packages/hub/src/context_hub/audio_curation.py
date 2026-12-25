@@ -121,7 +121,7 @@ def save_audio_moments(
             ):
                 _record_drop(drop_reasons, "not_eligible_or_stale")
                 continue
-            if row and (event := voice_event(row)):
+            if row and (event := voice_event(row, blobs=store.blobs)):
                 voices.append(event)
             else:
                 _record_drop(drop_reasons, "not_eligible_or_stale")

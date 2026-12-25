@@ -206,9 +206,9 @@ const STATE = {
   imProjectDraft: "",
   sessionFilter: "all",
   sessionQuery: "",
-  wxSurface: "chat",
-  wxFeeds: null,
-  wxSelectedFeedId: null,
+  connectorSurface: "chat",
+  connectorFeeds: null,
+  connectorSelectedFeedId: null,
   plugins: null,
   contextHealth: null,
   pluginsSub: "market",
@@ -2692,7 +2692,7 @@ async function reloadAll(announce) {
     });
     const pMem = loadMemoryLibrary();
     const pWf = fetch("/api/channels/chat/feeds?surface=all&limit=100").then(r => r.json()).then(wf => {
-      STATE.wxFeeds = wf;
+      STATE.connectorFeeds = wf;
       const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
       const isIm = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
       const inDebugRaw = STATE.tab === "debug" && STATE.debugSub === "raw";
@@ -2732,14 +2732,19 @@ async function reloadAll(announce) {
         }
       }
     });
-    const pVt = fetch("/api/vault/status").then(r => r.json()).then(vt => {
+    const pVt = fetch("/api/vault/status", {
+      headers: typeof _vaultOwnerAuthHeaders === "function" ? _vaultOwnerAuthHeaders() : {},
+      credentials: "same-origin",
+    }).then(r => r.json()).then(vt => {
       STATE.vault = vt;
       if (STATE.tab === "vault") safeRender(renderVault, "tab-vault");
       if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") {
         renderTodayRailSlot();
       }
       scheduleSidebarRender();
-      if (vt && vt.unlocked) loadAutofillPreview();
+      if (vt && vt.unlocked && !(typeof _needsVaultOwnerReauth === "function" && _needsVaultOwnerReauth(vt))) {
+        loadAutofillPreview();
+      }
     });
     const pBm = fetch("/api/debug/benchmarks").then(r => r.json()).then(bm => {
       STATE.benchmarks = bm;
@@ -3414,18 +3419,19 @@ function renderFeedbackModal() {
     { key: "feature", label: "功能建议" },
   ];
   const res = FEEDBACK_UI.result;
+  const safeResIssueUrl = res && res.githubIssueUrl ? safeExternalUrl(res.githubIssueUrl) : "";
   const resultHtml = res
     ? (res.ok
       ? `<div class="fb-result ok">
            <div><strong>✓ 已收到反馈（编号 <code>${esc(res.id)}</code>）</strong></div>
            <div style="margin-top:4px;">已实时同步给开发团队，我们会尽快跟进。</div>
-           ${res.githubIssueUrl ? `<div style="margin-top:6px;"><a href="${esc(res.githubIssueUrl)}" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600;">查看公开 GitHub Issue 追踪进度 ↗</a></div>` : ""}
+           ${safeResIssueUrl ? `<div style="margin-top:6px;"><a href="${esc(safeResIssueUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-weight:600;">查看公开 GitHub Issue 追踪进度 ↗</a></div>` : ""}
          </div>`
       : `<div class="fb-result err">
            <div><strong>暂时无法连接反馈服务器</strong>（${esc(res.error || "网络波动")}）</div>
            <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;">
              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fb-action="copy-fallback">复制脱敏报告</button>
-             <a class="md-btn md-btn--filled md-btn--compact" href="https://github.com/rawmemory/context-instrumentality-project/issues/new" target="_blank" rel="noopener" style="text-decoration:none;">前往 GitHub 提 Issue ↗</a>
+             <a class="md-btn md-btn--filled md-btn--compact" href="https://github.com/rawmemory/raw-memory/issues/new" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">前往 GitHub 提 Issue ↗</a>
            </div>
          </div>`)
     : "";
@@ -3476,14 +3482,17 @@ function renderFeedbackModal() {
       ${FEEDBACK_UI.history && FEEDBACK_UI.history.length ? `
         <div class="fb-diag-box" style="gap:5px;">
           <div style="font-size:11.5px;font-weight:650;color:var(--fg-2);">本机最近提交记录（你的 AI Agent 也可查询）</div>
-          ${FEEDBACK_UI.history.slice(0, 4).map(h => `
+          ${FEEDBACK_UI.history.slice(0, 4).map(h => {
+            const safeHistUrl = h && h.github_issue_url ? safeExternalUrl(h.github_issue_url) : "";
+            return `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--muted);">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 <code>${esc(h.id || "")}</code> · ${esc((h.summary || "").slice(0, 48))}
               </span>
-              ${h.github_issue_url ? `<a href="${esc(h.github_issue_url)}" target="_blank" rel="noopener" style="color:var(--accent);flex:none;text-decoration:none;">GitHub ↗</a>` : ""}
+              ${safeHistUrl ? `<a href="${esc(safeHistUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);flex:none;text-decoration:none;">GitHub ↗</a>` : ""}
             </div>
-          `).join("")}
+          `;
+          }).join("")}
         </div>
       ` : ""}
 

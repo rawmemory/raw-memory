@@ -2990,7 +2990,7 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
             ).fetchone()[0]
         )
         core_sources = frozenset(
-            {"browser", "clipboard", "window", "ai_chat", "audio", "vault", "notes.manual"}
+            {"browser", "clipboard", "window", "ai_chat", "voice", "audio", "vault", "notes.manual"}
         )
         for src_val, pt_val, cnt_val in conn.execute(
             """SELECT source, privacy_tier, COUNT(*)
@@ -3156,34 +3156,59 @@ def test_mcp_stdio_handshake(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
             env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(requests_payload)
+        proc.stdin.write(requests_payload.encode("utf-8"))
         proc.stdin.flush()
         deadline = time.monotonic() + timeout_s
         import select
 
+        stdout_fd = proc.stdout.fileno()
+        stdout_buf = bytearray()
+
+        def _consume_line(raw_line: bytes) -> None:
+            text_line = raw_line.decode("utf-8", errors="replace").strip()
+            if not text_line.startswith("{"):
+                return
+            try:
+                msg = json.loads(text_line)
+            except json.JSONDecodeError:
+                return
+            if isinstance(msg, dict) and isinstance(msg.get("id"), int):
+                responses[msg["id"]] = msg
+
+        def _drain_complete_lines() -> None:
+            while len(responses) < 3:
+                nl_idx = stdout_buf.find(b"\n")
+                if nl_idx < 0:
+                    break
+                raw_line = bytes(stdout_buf[:nl_idx])
+                del stdout_buf[: nl_idx + 1]
+                _consume_line(raw_line)
+
         while time.monotonic() < deadline and len(responses) < 3:
+            _drain_complete_lines()
+            if len(responses) >= 3:
+                break
             remaining = max(0.05, deadline - time.monotonic())
-            ready_r, _, _ = select.select([proc.stdout], [], [], min(0.25, remaining))
+            ready_r, _, _ = select.select([stdout_fd], [], [], min(0.25, remaining))
             if not ready_r:
                 if proc.poll() is not None:
                     break
                 continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
             try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(msg, dict) and isinstance(msg.get("id"), int):
-                responses[msg["id"]] = msg
+                chunk = os.read(stdout_fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            stdout_buf.extend(chunk)
+        _drain_complete_lines()
+        if stdout_buf and len(responses) < 3:
+            _consume_line(bytes(stdout_buf))
+            stdout_buf.clear()
         with contextlib.suppress(OSError):
             proc.stdin.close()
         try:
@@ -3195,7 +3220,12 @@ def test_mcp_stdio_handshake(
             except subprocess.TimeoutExpired:
                 proc.kill()
         if proc.stderr is not None:
-            stderr_out = (proc.stderr.read() or "").strip()
+            stderr_out = (proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        if proc.stderr is not None:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
     except OSError as exc:
         return {"ok": False, "error": str(exc), "command": cmd}
 

@@ -80,14 +80,52 @@ def curation_funnel(
     return result
 
 
-def check_generated_index(markdown: MarkdownSync, protected: set[str]) -> tuple[int, int]:
+def check_generated_index(
+    markdown: MarkdownSync,
+    protected: set[str],
+    *,
+    memory_dir: Path | None = None,
+) -> tuple[int, int]:
     """Inspect managed memory views without following symlinks. Match entire identifiers."""
+    lines = 0
+    found: set[str] = set()
+
+    if memory_dir is not None and not memory_dir.is_symlink() and memory_dir.is_dir():
+        root_resolved = memory_dir.resolve()
+        toc_path = memory_dir / "MEMORY.md"
+        scan_files: list[tuple[bool, Path]] = []
+        if toc_path.is_file() and not toc_path.is_symlink():
+            scan_files.append((True, toc_path))
+        if protected:
+            for sub in ("user", "projects", "decisions"):
+                sub_dir = memory_dir / sub
+                if not sub_dir.is_dir() or sub_dir.is_symlink():
+                    continue
+                for md_file in sorted(sub_dir.rglob("*.md")):
+                    if md_file.is_symlink() or not md_file.is_file():
+                        continue
+                    try:
+                        if not md_file.resolve().is_relative_to(root_resolved):
+                            continue
+                    except OSError:
+                        continue
+                    scan_files.append((False, md_file))
+        for is_toc, path in scan_files:
+            try:
+                with path.open(encoding="utf-8", errors="ignore") as stream:
+                    for line in stream:
+                        if is_toc:
+                            lines += 1
+                        if protected:
+                            found.update(protected.intersection(re.findall(r"[a-zA-Z0-9_-]+", line)))
+            except OSError:
+                continue
+        return lines, len(found)
+
     paths = [Path("MEMORY.md")]
     mem_dir = markdown.managed_path(Path("memories"))
     if protected and mem_dir and mem_dir.is_dir():
         paths.extend(Path("memories") / file.name for file in mem_dir.glob("*.md"))
-    lines = 0
-    found: set[str] = set()
     for rel in paths:
         path = markdown.managed_path(rel)
         if not path or not path.is_file():

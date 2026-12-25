@@ -194,6 +194,21 @@ it('retries the disabled record after freeing space, never drops the corrupt bac
   expect(state.web).toBe(false);
 });
 
+it('supports callback-only chrome.contextMenus.removeAll (Chrome 120-122) during revoke', async () => {
+  const { control, state } = fixture(valid);
+  state.menu = true;
+  let callbackInvoked = false;
+  chrome.contextMenus.removeAll = ((cb?: () => void) => {
+    state.menu = false;
+    callbackInvoked = true;
+    cb?.();
+    return undefined as unknown as Promise<void>;
+  }) as typeof chrome.contextMenus.removeAll;
+  await control.disable();
+  expect(callbackInvoked).toBe(true);
+  expect(state.menu).toBe(false);
+});
+
 it('retires a stale consent scope before showing opt-in after a missed permission change', async () => {
   const { state, control, local, spool } = fixture({ ...valid, readerShare: true });
   state.web = false;

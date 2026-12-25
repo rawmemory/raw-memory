@@ -21,6 +21,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import read_json_dict_safe
+
 DEFAULT_MANIFEST_URL = "https://rawmemory.app/install-assets/RELEASE_MANIFEST.json"
 DEFAULT_GITHUB_LATEST_URL = (
     "https://api.github.com/repos/rawmemory/context-instrumentality-project/releases/latest"
@@ -94,13 +96,10 @@ def _cache_path(data_dir: Path) -> Path:
 
 def _read_cache(data_dir: Path) -> dict[str, Any]:
     path = _cache_path(data_dir)
-    if not path.is_file():
+    raw, corrupt = read_json_dict_safe(path)
+    if corrupt or not isinstance(raw, dict):
         return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
+    return raw
 
 
 def _write_cache_atomic(data_dir: Path, payload: dict[str, Any]) -> None:

@@ -12,10 +12,13 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 from pathlib import Path
 from typing import Any
+
+from packaging.version import InvalidVersion, Version
 
 from context_hub.dream_runner import load_dream_config
 from context_hub.mcp_server import default_data_dir
@@ -107,6 +110,51 @@ def _should_install_audio_asr(data_dir: Path) -> bool:
     return platform.system() == "Darwin"
 
 
+def _wheel_version_key(wheel_path: Path) -> tuple[int, Version, int, str]:
+    """Sort wheels by PEP 440 version (so 0.5.0b10 > 0.5.0b9) instead of lexicographically."""
+    parts = wheel_path.name.split("-")
+    ver_str = parts[1] if len(parts) >= 2 else ""
+    try:
+        parsed = Version(ver_str)
+        valid = 1
+    except InvalidVersion:
+        parsed = Version("0")
+        valid = 0
+    try:
+        mtime_ns = wheel_path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return (valid, parsed, mtime_ns, wheel_path.name)
+
+
+def _atomic_write_plist(plist_path: Path, plist_obj: dict[str, Any]) -> None:
+    """Atomically write a LaunchAgent plist, rejecting symlinked targets (L6)."""
+    if plist_path.is_symlink():
+        raise OSError(f"Refusing to overwrite symlinked LaunchAgent plist: {plist_path}")
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML)
+    with tempfile.NamedTemporaryFile(
+        dir=plist_path.parent,
+        prefix=f".{plist_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    try:
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, plist_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def install_isolated_runtime(
     *,
     data_dir: Path,
@@ -132,7 +180,11 @@ def install_isolated_runtime(
 
     # Prefer freshly built wheel if available; otherwise install from repo root cleanly
     wheel_dir = root / "dist" / "deliverables" / "python"
-    wheels = sorted(wheel_dir.glob("context_instrumentality-*.whl")) if wheel_dir.is_dir() else []
+    wheels = (
+        sorted(wheel_dir.glob("context_instrumentality-*.whl"), key=_wheel_version_key)
+        if wheel_dir.is_dir()
+        else []
+    )
     install_target = str(wheels[-1]) if wheels else str(root)
 
     if not runtime_py.is_file():
@@ -330,8 +382,7 @@ def sync_dream_launchagent(
         runtime_bin_dir=effective_bin,
     )
     plist_path = resolved_agents / f"{DREAM_LABEL}.plist"
-    with plist_path.open("wb") as fh:
-        plistlib.dump(plist_obj, fh, fmt=plistlib.FMT_XML)
+    _atomic_write_plist(plist_path, plist_obj)
 
     entry: dict[str, Any] = {
         "label": DREAM_LABEL,
@@ -514,8 +565,7 @@ def install_macos_services(
             # launchd.plist(5): KeepAlive (including SuccessfulExit) implicitly implies RunAtLoad=true.
             # Disable both so macOS login never races Raw Memory.app on :8765 while keeping the plist refreshed.
             plist_obj = {**plist_obj, "RunAtLoad": False, "KeepAlive": False}
-        with plist_path.open("wb") as fh:
-            plistlib.dump(plist_obj, fh, fmt=plistlib.FMT_XML)
+        _atomic_write_plist(plist_path, plist_obj)
         entry: dict[str, Any] = {
             "label": label,
             "plist": str(plist_path),
@@ -638,11 +688,13 @@ def _hub_inventory(data_dir: Path) -> dict[str, Any]:
     db_path = data_dir / "hub.sqlite3"
     if not db_path.is_file():
         return {"db_exists": False, "by_source": {}, "episodes": 0}
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
     conn.row_factory = sqlite3.Row
     by_source: dict[str, dict[str, Any]] = {}
     episodes = 0
     try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 2000")
         for row in conn.execute(
             """SELECT source, kind, privacy_tier, COUNT(*) AS cnt
                FROM raw_events WHERE deleted = 0

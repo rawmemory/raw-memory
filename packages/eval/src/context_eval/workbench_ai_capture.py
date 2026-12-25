@@ -15,6 +15,7 @@ from context_collectors.ai_chat.archive import MAX_UPLOAD_BYTES, parse_web_archi
 from context_collectors.ai_chat.coverage import archive_coverage, parse_coverage_file
 from context_collectors.ai_chat.web_capture import save_turns
 from context_collectors.ai_chat.web_previews import read_preview
+from context_hub.atomic_io import ensure_valid_tempdir
 from context_hub.dream_runner import is_capture_privacy_paused
 from context_hub.store import HubStore, HubStoreError
 
@@ -75,6 +76,7 @@ def install_ai_capture(router: APIRouter, store: HubStore, invalidate: Callable[
             raise HTTPException(423, "采集已暂停，恢复后可重试导入。")
         if request.headers.get("content-type", "").split(";")[0] != "application/octet-stream":
             raise HTTPException(415)
+        ensure_valid_tempdir()
         with tempfile.TemporaryDirectory(prefix="rm-ai-import-") as directory:
             path = Path(directory) / "conversations.json"
             size = 0

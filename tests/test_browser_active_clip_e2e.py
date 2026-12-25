@@ -418,11 +418,35 @@ def test_workbench_extension_origin_revoke_least_privilege_guard(tmp_path: Path)
     chrome_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     moz_origin = "moz-extension://12345678-abcd-ef01-2345-6789abcdef01"
 
-    # 1. Chrome extension origin SUCCEEDS on source="browser", connector="browser-mv3"
-    r_ok = client.post(
+    # 0. Unpaired extension origin MUST be rejected with 403 before pairing
+    r_unpaired = client.post(
         "/api/v2/events/revoke",
         json={"source": "browser", "connector": "browser-mv3", "source_id": "ext-mv3-clip-1"},
         headers={"Origin": chrome_origin},
+    )
+    assert r_unpaired.status_code == 403
+
+    # Pair Chrome extension via owner approval flow
+    p_start = client.post(
+        "/api/vault/extension/pair/start",
+        json={"label": "Read for Agent"},
+        headers={"Origin": chrome_origin},
+    )
+    assert p_start.status_code == 200
+    pair_id = p_start.json()["pair_id"]
+    assert client.post("/api/vault/extension/pair/approve", json={"pair_id": pair_id, "approve": True}).status_code == 200
+    ext_tok = client.post(
+        "/api/vault/extension/pair/claim",
+        json={"pair_id": pair_id},
+        headers={"Origin": chrome_origin},
+    ).json()["extension_token"]
+    paired_hdrs = {"Origin": chrome_origin, "X-RawMemory-Extension-Token": ext_tok}
+
+    # 1. Paired Chrome extension origin SUCCEEDS on source="browser", connector="browser-mv3"
+    r_ok = client.post(
+        "/api/v2/events/revoke",
+        json={"source": "browser", "connector": "browser-mv3", "source_id": "ext-mv3-clip-1"},
+        headers=paired_hdrs,
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["ok"] is True
@@ -433,7 +457,7 @@ def test_workbench_extension_origin_revoke_least_privilege_guard(tmp_path: Path)
     r_voice = client.post(
         "/api/v2/events/revoke",
         json={"source": "voice", "connector": "record-for-agent", "source_id": "voice-seg-1"},
-        headers={"Origin": chrome_origin},
+        headers=paired_hdrs,
     )
     assert r_voice.status_code == 403
     assert store.get_raw(voice_ev["event"]["id"], agent=False)["id"] == voice_ev["event"]["id"]
@@ -442,7 +466,7 @@ def test_workbench_extension_origin_revoke_least_privilege_guard(tmp_path: Path)
     r_other_conn = client.post(
         "/api/v2/events/revoke",
         json={"source": "browser", "connector": "browser-history", "source_id": "hist-visit-1"},
-        headers={"Origin": chrome_origin},
+        headers=paired_hdrs,
     )
     assert r_other_conn.status_code == 403
     assert store.get_raw(hist_ev["event"]["id"], agent=False)["id"] == hist_ev["event"]["id"]

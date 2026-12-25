@@ -16,6 +16,7 @@ from typing import Any
 
 from .audio_highlights import reviewed_words
 from .curation_safety import citations
+from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_row_body
 from .recording_calendar import recording_zone
 from .temporal import _resolve_relative_match
 
@@ -293,15 +294,17 @@ def date_conflicts(
             refs.update(ids)
     if not checks:
         return set()
+    eff_blobs = blob_store_for_conn(conn)
+    blob_col = ",r.body_blob_sha256" if has_raw_blob_col(conn) else ""
     sources = {}
     for row in conn.execute(
-        """SELECT r.id,r.body_text,r.event_json,r.t_start,r.t_end FROM json_each(?) x
+        f"""SELECT r.id,r.body_text{blob_col},r.event_json,r.t_start,r.t_end FROM json_each(?) x
            CROSS JOIN raw_events r ON r.id=x.value WHERE r.source='voice' AND r.deleted=0""",
         (json.dumps(sorted(refs)),),
     ):
         sources[row["id"]] = supported_dates(
             {
-                "body_text": row["body_text"] or "",
+                "body_text": resolve_row_body(row, eff_blobs) or "",
                 "t_start": row["t_start"],
                 "t_end": row["t_end"],
                 "context": json.loads(row["event_json"]).get("context") or {},

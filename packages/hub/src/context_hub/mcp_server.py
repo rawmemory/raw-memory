@@ -50,7 +50,7 @@ MCP_INSTRUCTIONS = (
     "When the user states a Vault rule in natural language (e.g. always ask before using a card, use a bound login directly, switch to strict Touch ID), call `vault_request(action='set_preference', ...)`. "
     "For T2 `approval_required` plaintext fields (phone, ID number, bank account), call `vault_request(action='request_fields', ...)` for owner approval. "
     "Maintenance (AutoDream / Agent-as-Curator): use consolidate_memory (or get_curation_rules + get_curation_queue + commit_curation_batch) "
-    "to distill pending episodes, convert relative dates to YYYY-MM-DD, merge duplicates, and keep MEMORY.md <= 200 lines."
+    "to distill pending episodes, convert relative dates to YYYY-MM-DD, merge duplicates, and keep MEMORY.md <= 50 lines."
 )
 
 
@@ -74,6 +74,246 @@ def _brief_result(result: dict[str, Any], *, text_pins: tuple[tuple[str, str], .
     )
 
 
+def _json_tokens(obj: Any) -> int:
+    if obj is None:
+        return 0
+    return estimate_text_tokens(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
+def _trim_live_context_to_budget(
+    items: list[dict[str, Any]], token_budget: int
+) -> list[dict[str, Any]]:
+    if token_budget <= 0 or not items:
+        return []
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        cand = [*kept, item]
+        if _json_tokens(cand) > token_budget:
+            break
+        kept = cand
+    return kept
+
+
+def _trim_knowledge_vault_to_budget(
+    kv: dict[str, Any] | None, token_budget: int
+) -> dict[str, Any] | None:
+    if not kv or token_budget <= 0:
+        return None
+    trimmed = dict(kv)
+    if isinstance(trimmed.get("hits"), list):
+        trimmed["hits"] = list(trimmed["hits"])
+    if isinstance(trimmed.get("top_topics"), list):
+        trimmed["top_topics"] = list(trimmed["top_topics"])
+    while _json_tokens(trimmed) > token_budget and isinstance(trimmed.get("hits"), list) and trimmed["hits"]:
+        trimmed["hits"].pop()
+    while _json_tokens(trimmed) > token_budget and isinstance(trimmed.get("top_topics"), list) and trimmed["top_topics"]:
+        trimmed["top_topics"].pop()
+    return trimmed if _json_tokens(trimmed) <= token_budget else None
+
+
+def _trim_markdown_memory_to_budget(
+    md_pack: dict[str, Any] | None, token_budget: int
+) -> dict[str, Any] | None:
+    if not md_pack or token_budget <= 0:
+        return None
+    if _json_tokens(md_pack) <= token_budget:
+        return md_pack
+    mm: dict[str, Any] = dict(md_pack)
+    if isinstance(mm.get("projects"), list):
+        mm["projects"] = list(mm["projects"])
+    if isinstance(mm.get("cards"), list):
+        mm["cards"] = [dict(c) if isinstance(c, dict) else c for c in mm["cards"]]
+    if isinstance(mm.get("project_readme"), dict):
+        mm["project_readme"] = dict(mm["project_readme"])
+
+    def _over() -> bool:
+        return _json_tokens(mm) > token_budget
+
+    while _over() and isinstance(mm.get("projects"), list) and mm["projects"]:
+        mm["projects"].pop()
+    if _over() and mm.get("user_profile") is not None:
+        mm["user_profile"] = None
+    while _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) > 1:
+        mm["cards"].pop()
+    if _over() and isinstance(mm.get("project_readme"), dict):
+        pr = mm["project_readme"]
+        if len(str(pr.get("body") or "")) > 80:
+            pr["body"] = str(pr["body"])[:80].rstrip() + "…"
+            pr["body_truncated"] = True
+    if _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) == 1:
+        c0 = mm["cards"][0]
+        if isinstance(c0, dict) and len(str(c0.get("body") or "")) > 60:
+            c0["body"] = str(c0["body"])[:60].rstrip() + "…"
+            c0["body_truncated"] = True
+        if _over():
+            mm["cards"].pop()
+    if _over() and mm.get("project_readme") is not None:
+        mm["project_readme"] = None
+    if _over() or (
+        not mm.get("cards")
+        and not mm.get("projects")
+        and mm.get("user_profile") is None
+        and mm.get("project_readme") is None
+    ):
+        return None
+    return mm
+
+
+def _clip_str_to_tokens(text: str, max_tok: int) -> str:
+    if max_tok <= 0 or not text:
+        return ""
+    if estimate_text_tokens(text) <= max_tok:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_text_tokens(text[:mid] + "…") <= max_tok:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[:lo].rstrip() + "…") if lo > 0 else ""
+
+
+def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -> None:
+    """Guarantee total serialized recall output stays within `total_budget` (single unified cap)."""
+    if total_budget <= 0:
+        return
+
+    def _over() -> bool:
+        return _json_tokens(payload) > total_budget
+
+    # 1. Trim optional supplemental sections first (knowledge_vault, live_context).
+    if _over() and isinstance(payload.get("knowledge_vault"), dict):
+        kv = payload["knowledge_vault"]
+        while _over() and isinstance(kv.get("hits"), list) and kv["hits"]:
+            kv["hits"].pop()
+        while _over() and isinstance(kv.get("top_topics"), list) and kv["top_topics"]:
+            kv["top_topics"].pop()
+        if _over():
+            payload.pop("knowledge_vault", None)
+
+    if _over() and isinstance(payload.get("live_context"), list):
+        while _over() and payload["live_context"]:
+            payload["live_context"].pop()
+
+    # 2. Trim verbose SQLite / project-state lists BEFORE cutting into `markdown_memory.cards`
+    # so `scope="project"` with many episodes does not starve canonical Markdown memory.
+    for key in (
+        "superseded_decisions",
+        "recent_episodes",
+        "raw_evidence",
+        "raw_hits",
+        "episodes",
+        "children_projects",
+    ):
+        lst = payload.get(key)
+        if _over() and isinstance(lst, list):
+            while _over() and lst:
+                lst.pop()
+
+    if _over() and isinstance(payload.get("cross_channel_relations"), dict):
+        ccr = payload["cross_channel_relations"]
+        for subkey in ("temporal_supersessions", "executions", "active_people", "work_items"):
+            sub = ccr.get(subkey)
+            if _over() and isinstance(sub, list):
+                while _over() and sub:
+                    sub.pop()
+
+    if _over() and isinstance(payload.get("inherited_parent_context"), dict):
+        ipc = payload["inherited_parent_context"]
+        for subkey in ("memories", "active_decisions"):
+            sub = ipc.get(subkey)
+            if _over() and isinstance(sub, list):
+                while _over() and sub:
+                    sub.pop()
+        if _over():
+            payload["inherited_parent_context"] = None
+
+    if _over() and isinstance(payload.get("work_lifecycle"), dict):
+        wl = payload["work_lifecycle"]
+        for subkey in list(wl):
+            sub = wl.get(subkey)
+            if _over() and isinstance(sub, list):
+                while _over() and sub:
+                    sub.pop()
+        if _over():
+            payload["work_lifecycle"] = {}
+
+    for key in (
+        "memories",
+        "procedural_memories",
+        "active_decisions",
+        "decisions",
+        "project_profiles",
+    ):
+        lst = payload.get(key)
+        if _over() and isinstance(lst, list):
+            while _over() and lst:
+                lst.pop()
+            if key == "project_profiles" and not lst and "project_profile" in payload:
+                payload["project_profile"] = None
+
+    # 3. Trim markdown_memory metadata/tail cards if still over budget.
+    if _over() and isinstance(payload.get("markdown_memory"), dict):
+        mm = payload["markdown_memory"]
+        while _over() and isinstance(mm.get("projects"), list) and mm["projects"]:
+            mm["projects"].pop()
+        if _over() and mm.get("user_profile") is not None:
+            mm["user_profile"] = None
+        while _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) > 1:
+            mm["cards"].pop()
+        if _over() and isinstance(mm.get("project_readme"), dict):
+            pr = mm["project_readme"]
+            if len(str(pr.get("body") or "")) > 80:
+                pr["body"] = str(pr["body"])[:80].rstrip() + "…"
+                pr["body_truncated"] = True
+        if _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) == 1:
+            c0 = mm["cards"][0]
+            if isinstance(c0, dict) and len(str(c0.get("body") or "")) > 60:
+                c0["body"] = str(c0["body"])[:60].rstrip() + "…"
+                c0["body_truncated"] = True
+            if _over():
+                mm["cards"].pop()
+        if _over() and mm.get("project_readme") is not None:
+            mm["project_readme"] = None
+
+    # 4. Trim duplicated Markdown render fields & profiles if structured envelope still exceeds budget.
+    for md_key in ("dynamic_tail_markdown", "rendered_markdown", "stable_prefix_markdown"):
+        if _over() and isinstance(payload.get(md_key), str) and payload[md_key]:
+            excess = _json_tokens(payload) - total_budget
+            cur_tok = estimate_text_tokens(payload[md_key])
+            target_tok = max(0, cur_tok - excess - 2)
+            payload[md_key] = _clip_str_to_tokens(payload[md_key], target_tok)
+
+    if _over() and payload.get("user_profile") is not None:
+        payload["user_profile"] = None
+    if _over() and payload.get("project_profile") is not None:
+        payload["project_profile"] = None
+    if _over() and payload.get("profile") is not None:
+        payload["profile"] = None
+    if _over() and isinstance(payload.get("markdown_memory"), dict):
+        mm = payload["markdown_memory"]
+        if (
+            not mm.get("cards")
+            and not mm.get("projects")
+            and mm.get("user_profile") is None
+            and mm.get("project_readme") is None
+        ):
+            payload.pop("markdown_memory", None)
+    if _over() and isinstance(payload.get("workbench_urls"), dict):
+        urls = dict(payload["workbench_urls"])
+        for k in list(urls):
+            if not _over():
+                break
+            urls.pop(k, None)
+            payload["workbench_urls"] = urls
+
+    if "max_tokens" in payload:
+        payload["max_tokens"] = total_budget
+    if "approx_tokens" in payload:
+        payload["approx_tokens"] = _json_tokens(payload)
+
+
 def execute_recall(
     store: HubStore,
     *,
@@ -87,15 +327,18 @@ def execute_recall(
 ) -> dict[str, Any]:
     """Shared privacy-filtered (`agent=True`) recall helper for MCP (`lite`/`compact`) and CLI."""
     sc = (scope or "auto").strip().lower()
+    total_budget = max(64, int(max_tokens or 1000))
     if sc == "brief":
         from .context_brief import build_brief
 
-        return build_brief(store, query=query, project=project, minutes=minutes, max_tokens=max_tokens, transport=True)
+        return build_brief(store, query=query, project=project, minutes=minutes, max_tokens=total_budget, transport=True)
     wb_url = (workbench_url or default_workbench_url()).rstrip("/")
     q_str = (query or "").strip()
     p_str = store.project_resolver.resolve_scope(project) or ""
 
-    def _attach_knowledge_vault(target: dict[str, Any]) -> None:
+    def _attach_knowledge_vault(target: dict[str, Any], remaining_budget: int) -> None:
+        if remaining_budget <= 0:
+            return
         from .knowledge_vault import KnowledgeVaultManager
 
         with contextlib.suppress(Exception):
@@ -104,34 +347,45 @@ def execute_recall(
                 project=p_str or None,
                 limit=4,
             )
-            if kv:
-                target["knowledge_vault"] = kv
+            trimmed = _trim_knowledge_vault_to_budget(kv, remaining_budget)
+            if trimmed:
+                target["knowledge_vault"] = trimmed
 
-    def _attach_markdown_memory(target: dict[str, Any]) -> None:
+    def _fetch_markdown_memory(budget: int) -> dict[str, Any]:
+        if budget <= 0:
+            return {}
         from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
 
         if not is_markdown_memory_active(store.data_dir):
-            return
-        md_pack = recall_markdown_memory(
+            return {}
+        return recall_markdown_memory(
             store.data_dir,
             query=q_str or None,
             project=p_str or None,
             scope=sc,
             limit=8,
-            max_tokens=max_tokens,
+            max_tokens=budget,
         )
-        if md_pack:
-            target["markdown_memory"] = md_pack
-            urls = target.get("workbench_urls")
-            if isinstance(urls, dict):
-                urls["memory_index_file"] = md_pack.get("memory_index_path")
+
+    def _attach_markdown_pack(target: dict[str, Any], md_pack: dict[str, Any]) -> None:
+        if not md_pack:
+            return
+        target["markdown_memory"] = md_pack
+        urls = target.get("workbench_urls")
+        if isinstance(urls, dict):
+            urls["memory_index_file"] = md_pack.get("memory_index_path")
 
     if is_vault_lookup(q_str):
         return redact_agent_payload(store.get_context_pack(
-            query=q_str, project=p_str or None, max_tokens=max_tokens, agent=True,
+            query=q_str, project=p_str or None, max_tokens=total_budget, agent=True,
         ))
 
     if sc == "project" and p_str:
+        from .md_memory_bridge import is_markdown_memory_active
+
+        # Budget markdown_memory upfront on scope="project" so large project histories never starve it.
+        md_active = is_markdown_memory_active(store.data_dir)
+        md_pack = _fetch_markdown_memory(max(48, int(total_budget * 0.50))) if md_active else {}
         res: dict[str, Any] = store.get_project_state(p_str, include_history=False, agent=True)
         rel_summary = store.query_relations(project=p_str, limit=25, agent=True)
         eff_state = rel_summary.get("latest_effective_state") or {}
@@ -145,39 +399,82 @@ def execute_recall(
             "project": f"{wb_url}/#/projects/{res.get('project') or p_str}",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
-        _attach_markdown_memory(res)
-        _attach_knowledge_vault(res)
+        _attach_markdown_pack(res, md_pack)
+        rem = max(0, total_budget - _json_tokens(res))
+        _attach_knowledge_vault(res, rem)
+        _enforce_unified_recall_budget(res, total_budget)
         return _redact_expanded_payload(res) if redact_outbound else res
 
     if sc == "recent" and not q_str and not p_str:
-        recent = store.what_was_i_doing(minutes=minutes, agent=True, max_tokens=max_tokens)
+        from .md_memory_bridge import is_markdown_memory_active
+
+        md_active = is_markdown_memory_active(store.data_dir)
+        md_pack = _fetch_markdown_memory(max(48, int(total_budget * 0.30))) if md_active else {}
+        rem_for_recent = max(48, total_budget - _json_tokens(md_pack))
+        recent = store.what_was_i_doing(minutes=minutes, agent=True, max_tokens=rem_for_recent)
         recent["user_profile"] = store.get_user_profile(agent=True)
         recent["workbench_urls"] = {
             "home": f"{wb_url}/",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
-        _attach_markdown_memory(recent)
+        _attach_markdown_pack(recent, md_pack)
+        _enforce_unified_recall_budget(recent, total_budget)
         return _redact_expanded_payload(recent) if redact_outbound else recent
+
+    # Unified single-budget allocation across markdown_memory, SQLite context pack, live_context, and knowledge_vault.
+    # HubStore.get_context_pack budgets its rendered content (`approx_tokens <= pack_budget`) while also returning
+    # structured mirrors (`raw_evidence`, `memories`, `project_profiles`); preserve that contract without double-spending
+    # by subtracting each section's actual consumed tokens from the shared `total_budget`.
+    from .md_memory_bridge import is_markdown_memory_active
+
+    md_active = is_markdown_memory_active(store.data_dir)
+    md_cap = max(0, total_budget - 64)
+    md_budget = min(max(48, int(total_budget * 0.35)), md_cap) if (md_active and md_cap > 0) else 0
+    md_pack = (
+        _trim_markdown_memory_to_budget(_fetch_markdown_memory(md_budget), md_cap)
+        if md_budget > 0
+        else None
+    )
+    md_tokens = _json_tokens(md_pack) if md_pack else 0
+    pack_budget = max(64, total_budget - md_tokens)
 
     pack = store.get_context_pack(
         query=q_str or None,
         project=p_str or None,
         minutes=minutes,
-        max_tokens=max_tokens,
+        max_tokens=pack_budget,
         agent=True,
         workbench_base_url=wb_url,
     )
     if p_str:
         profiles = pack.get("project_profiles") or []
         pack["project_profile"] = profiles[0] if profiles else None
+
+    base_tokens = int(pack.get("approx_tokens") or 0)
+    rendered_est = estimate_text_tokens(str(pack.get("rendered_markdown") or ""))
+    consumed_base = max(base_tokens, rendered_est)
+    if md_pack and consumed_base + md_tokens > total_budget:
+        md_pack = _trim_markdown_memory_to_budget(md_pack, max(0, total_budget - consumed_base))
+        md_tokens = _json_tokens(md_pack) if md_pack else 0
+    _attach_markdown_pack(pack, md_pack or {})
+
+    remaining = max(0, total_budget - consumed_base - md_tokens)
+    live_tokens = 0
     if sc in ("auto", "recent"):
-        pack["live_context"] = store.get_live_working_context(
+        live_items = store.get_live_working_context(
             limit=12,
             project=p_str or None,
             agent=True,
         )
-    _attach_markdown_memory(pack)
-    _attach_knowledge_vault(pack)
+        trimmed_live = _trim_live_context_to_budget(live_items, remaining)
+        pack["live_context"] = trimmed_live
+        live_tokens = _json_tokens(trimmed_live) if trimmed_live else 0
+        remaining = max(0, remaining - live_tokens)
+    _attach_knowledge_vault(pack, remaining)
+    kv_tokens = _json_tokens(pack["knowledge_vault"]) if pack.get("knowledge_vault") else 0
+
+    pack["max_tokens"] = total_budget
+    pack["approx_tokens"] = base_tokens + md_tokens + live_tokens + kv_tokens
     return _redact_expanded_payload(pack) if redact_outbound else pack
 
 
@@ -295,6 +592,7 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                 component == "mcp" and not strict_vault and tool_name != "get_curation_rules"
                 and getattr(t_kwargs.get("annotations"), "readOnlyHint", False)
             )
+            _consolidate_read_actions = frozenset({"queue", "status", "lifecycle", "lint"})
 
             @functools.wraps(fn)
             def _guarded(*args: Any, **kwargs: Any):
@@ -302,10 +600,18 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                 try:
                     # Removing a client config cannot stop an existing stdio process.
                     action = kwargs.get("action") if tool_name == "raw_context" else None
-                    if memory_read and paused(data_dir):
+                    is_paused_read = memory_read
+                    if not is_paused_read and component == "mcp" and tool_name == "consolidate_memory":
+                        cons_act = str(
+                            kwargs.get("action")
+                            if "action" in kwargs
+                            else (args[0] if args else "status")
+                        ).strip().lower() or "status"
+                        is_paused_read = cons_act in _consolidate_read_actions
+                    if is_paused_read and paused(data_dir):
                         return paused_result(action)
                     res = fn(*args, **kwargs)
-                    if memory_read and paused(data_dir):
+                    if is_paused_read and paused(data_dir):
                         return paused_result(action)
                 except Exception as exc:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
@@ -657,7 +963,12 @@ def build_mcp_server(
         user_profile: dict[str, Any] | None = None,
         notes: str = "",
     ) -> dict[str, Any]:
+        from .agent_pause import paused as _agent_paused
+        from .agent_pause import paused_result as _agent_paused_result
+
         act = (action or "status").strip().lower()
+        if act in {"queue", "status", "lifecycle", "lint"} and _agent_paused(store.data_dir):
+            return _agent_paused_result()
         if act == "status":
             from .md_memory import MarkdownMemoryStore
             from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
@@ -1292,11 +1603,12 @@ def build_mcp_server(
             return redact_agent_payload(pack)
         from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
 
+        resolved_proj = store.project_resolver.resolve_scope(project) if project else None
         if is_markdown_memory_active(store.data_dir):
             md_pack = recall_markdown_memory(
                 store.data_dir,
                 query=(query or "").strip() or None,
-                project=(project or "").strip() or None,
+                project=resolved_proj,
                 limit=8,
                 max_tokens=max_tokens,
             )
@@ -1307,7 +1619,7 @@ def build_mcp_server(
         with contextlib.suppress(Exception):
             kv = KnowledgeVaultManager(Path(store.data_dir), hub_store=store).recall_for_mcp(
                 query=(query or "").strip() or None,
-                project=(project or "").strip() or None,
+                project=resolved_proj,
                 limit=4,
             )
             if kv:
@@ -1676,7 +1988,23 @@ def run_stdio_mcp(
     profile: MCPProfile = "compact",
     allow_local_only_curation: bool = False,
 ) -> None:
-    store = HubStore(data_dir or default_data_dir(), read_only=profile == "brief")
+    import tempfile
+
+    from .atomic_io import ensure_valid_tempdir
+
+    target_dir = Path(data_dir or default_data_dir()).expanduser()
+    cold_tmp: tempfile.TemporaryDirectory[str] | None = None
+    if profile == "brief" and not (target_dir / "hub.sqlite3").is_file():
+        ensure_valid_tempdir()
+        cold_tmp = tempfile.TemporaryDirectory(prefix="rm_brief_cold_")
+        store = HubStore(Path(cold_tmp.name), in_memory=True)
+        store.data_dir = target_dir
+        store.db_path = target_dir / "hub.sqlite3"
+        store.read_only = True
+        if store._mem_conn is not None:
+            store._mem_conn.execute("PRAGMA query_only=ON")
+    else:
+        store = HubStore(target_dir, read_only=profile == "brief")
     try:
         server = build_mcp_server(
             store,
@@ -1686,3 +2014,5 @@ def run_stdio_mcp(
         server.run(transport="stdio")
     finally:
         store.close()
+        if cold_tmp is not None:
+            cold_tmp.cleanup()

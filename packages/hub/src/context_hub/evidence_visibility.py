@@ -5,12 +5,113 @@ from __future__ import annotations
 import json
 import sqlite3
 from enum import IntEnum
+from pathlib import Path
 from typing import Any
 
 from .audio_narrative import classify_ambient_media_signal
+from .blob_store import BlobStore
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .speaker_review import supported_assessment
+
+
+def blob_store_for_conn(conn: sqlite3.Connection | None) -> BlobStore | None:
+    """Derive a non-creating BlobStore from a SQLite connection (file-backed or in-memory)."""
+    if conn is None:
+        return None
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                return BlobStore(Path(str(row[2])).parent / "blobs", create=False)
+    except sqlite3.Error:
+        pass
+    try:
+        root_row = conn.execute("SELECT rm_blob_root()").fetchone()
+        if root_row and root_row[0]:
+            return BlobStore(Path(str(root_row[0])), create=False)
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def has_raw_blob_col(conn: sqlite3.Connection) -> bool:
+    """Check whether `raw_events` exposes the `body_blob_sha256` column (legacy DB safe)."""
+    try:
+        return any(
+            str(r[1]) == "body_blob_sha256"
+            for r in conn.execute("PRAGMA table_info(raw_events)").fetchall()
+        )
+    except sqlite3.Error:
+        return False
+
+
+def _extract_blob_sha(
+    body_blob_sha256: str | None = None,
+    event_json: str | dict[str, Any] | None = None,
+) -> str:
+    digest = str(body_blob_sha256 or "").strip()
+    if digest:
+        return digest
+    if event_json is None:
+        return ""
+    try:
+        obj = json.loads(event_json) if isinstance(event_json, str) else event_json
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    content = obj.get("content")
+    if isinstance(content, dict):
+        return str(content.get("body_blob_sha256") or "").strip()
+    return ""
+
+
+def resolve_raw_body(
+    body_text: str | None,
+    body_blob_sha256: str | None = None,
+    blobs: BlobStore | Path | str | None = None,
+    *,
+    event_json: str | dict[str, Any] | None = None,
+    strict: bool = False,
+) -> str | None:
+    """Resolve full verbatim raw body from L0.5 blob store when tiered, else inline `body_text`.
+
+    When `strict=True` and a blob digest is present alongside a `BlobStore`, returns `None` if
+    the blob file is missing, symlinked, or fails SHA-256 verification (fail closed).
+    """
+    inline = str(body_text or "")
+    digest = _extract_blob_sha(body_blob_sha256, event_json)
+    if not digest or blobs is None:
+        return inline
+    store_obj = blobs if isinstance(blobs, BlobStore) else BlobStore(Path(blobs), create=False)
+    verified = store_obj.verify_blob_text(digest)
+    if verified is not None:
+        return verified
+    if strict:
+        return None
+    return inline
+
+
+def resolve_row_body(
+    row: sqlite3.Row | dict[str, Any],
+    blobs: BlobStore | Path | str | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    strict: bool = False,
+) -> str | None:
+    """Resolve full body text from a `raw_events` row or dict, reading L0.5 blobs when present."""
+    keys = set(row.keys())
+    body_text = row["body_text"] if "body_text" in keys else ""
+    blob_sha = row["body_blob_sha256"] if "body_blob_sha256" in keys else None
+    ev_json = row["event_json"] if "event_json" in keys else None
+    eff_blobs = blobs if blobs is not None else blob_store_for_conn(conn)
+    return resolve_raw_body(
+        body_text,
+        blob_sha,
+        eff_blobs,
+        event_json=ev_json,
+        strict=strict,
+    )
 
 
 def ordinary_source(value: Any) -> bool:
@@ -52,7 +153,12 @@ def link_scope_sql(*, history: bool = False) -> str:
     )
 
 
-def eligible_voice(row: sqlite3.Row | dict[str, Any], *, purpose: str = "memory") -> dict[str, Any] | None:
+def eligible_voice(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    purpose: str = "memory",
+    blobs: BlobStore | Path | str | None = None,
+) -> dict[str, Any] | None:
     try:
         payload = json.loads(row["event_json"])
         ctx = payload.get("context", {})
@@ -60,32 +166,118 @@ def eligible_voice(row: sqlite3.Row | dict[str, Any], *, purpose: str = "memory"
         return None
     if not isinstance(ctx, dict) or row["privacy_tier"] not in {"shareable", "redacted"}:
         return None
-    voice = {"body_text": row["body_text"], "context": ctx}
-    if not supported_assessment(payload, row["body_text"] or "", purpose=purpose):
+    keys = set(row.keys())
+    blob_sha = row["body_blob_sha256"] if "body_blob_sha256" in keys else None
+    digest = _extract_blob_sha(blob_sha, payload)
+    if digest and blobs is not None:
+        full_text = resolve_raw_body(row["body_text"], digest, blobs, event_json=payload, strict=True)
+        if full_text is None:
+            return None
+    else:
+        full_text = str(row["body_text"] or "")
+    voice = {"body_text": full_text, "context": ctx}
+    if not supported_assessment(payload, full_text, purpose=purpose):
         return None
     if classify_ambient_media_signal(voice)["is_low_signal"]:
         return None
     return ctx
 
 
-def _voice_allowed(event_json: str | None, text: str | None, tier: str) -> int:
-    row = {"event_json": event_json, "body_text": text, "privacy_tier": tier}
-    if eligible_voice(row) is not None:
+def _voice_allowed(
+    event_json: str | None,
+    text: str | None,
+    tier: str,
+    body_blob_sha256: str | None = None,
+    *,
+    blobs: BlobStore | Path | str | None = None,
+) -> int:
+    row: dict[str, Any] = {
+        "event_json": event_json,
+        "body_text": text,
+        "privacy_tier": tier,
+    }
+    if body_blob_sha256:
+        row["body_blob_sha256"] = body_blob_sha256
+    if eligible_voice(row, blobs=blobs) is not None:
         return 2
-    ctx = eligible_voice(row, purpose="moment")
+    ctx = eligible_voice(row, purpose="moment", blobs=blobs)
     if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
         return 1
     return 0
 
 
-def _voice_in_index(event_json: str | None, text: str | None, tier: str) -> int:
-    row = {"event_json": event_json, "body_text": text, "privacy_tier": tier}
-    return int(eligible_voice(row, purpose="index") is not None)
+def _voice_in_index(
+    event_json: str | None,
+    text: str | None,
+    tier: str,
+    body_blob_sha256: str | None = None,
+    *,
+    blobs: BlobStore | Path | str | None = None,
+) -> int:
+    row: dict[str, Any] = {
+        "event_json": event_json,
+        "body_text": text,
+        "privacy_tier": tier,
+    }
+    if body_blob_sha256:
+        row["body_blob_sha256"] = body_blob_sha256
+    return int(eligible_voice(row, purpose="index", blobs=blobs) is not None)
 
 
-def register_evidence_policy(conn: sqlite3.Connection) -> None:
-    conn.create_function("rm_voice_allowed", 3, _voice_allowed, deterministic=True)
-    conn.create_function("rm_voice_in_index", 3, _voice_in_index, deterministic=True)
+def is_voice_recall_eligible(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    blobs: BlobStore | Path | str | None = None,
+) -> bool:
+    """Return True iff a voice row is visible for agent recall (manual, personal_note, or dialogue)."""
+    keys = set(row.keys())
+    return (
+        _voice_allowed(
+            row["event_json"] if "event_json" in keys else None,
+            row["body_text"] if "body_text" in keys else None,
+            str(row["privacy_tier"] if "privacy_tier" in keys else ""),
+            row["body_blob_sha256"] if "body_blob_sha256" in keys else None,
+            blobs=blobs,
+        )
+        >= 1
+    )
+
+
+def register_evidence_policy(
+    conn: sqlite3.Connection,
+    *,
+    blobs: BlobStore | Path | str | None = None,
+) -> None:
+    eff_blobs: BlobStore | None
+    if isinstance(blobs, BlobStore):
+        eff_blobs = blobs
+    elif blobs is not None:
+        eff_blobs = BlobStore(Path(blobs), create=False)
+    else:
+        eff_blobs = blob_store_for_conn(conn)
+
+    def _allowed_3(event_json: str | None, text: str | None, tier: str) -> int:
+        return _voice_allowed(event_json, text, tier, blobs=eff_blobs)
+
+    def _allowed_4(
+        event_json: str | None, text: str | None, tier: str, blob_sha: str | None
+    ) -> int:
+        return _voice_allowed(event_json, text, tier, blob_sha, blobs=eff_blobs)
+
+    def _in_index_3(event_json: str | None, text: str | None, tier: str) -> int:
+        return _voice_in_index(event_json, text, tier, blobs=eff_blobs)
+
+    def _in_index_4(
+        event_json: str | None, text: str | None, tier: str, blob_sha: str | None
+    ) -> int:
+        return _voice_in_index(event_json, text, tier, blob_sha, blobs=eff_blobs)
+
+    blob_root_str = str(eff_blobs.root) if eff_blobs is not None else ""
+    conn.create_function("rm_voice_allowed", 3, _allowed_3, deterministic=True)
+    conn.create_function("rm_voice_allowed", 4, _allowed_4, deterministic=True)
+    conn.create_function("rm_voice_in_index", 3, _in_index_3, deterministic=True)
+    conn.create_function("rm_voice_in_index", 4, _in_index_4, deterministic=True)
+    conn.create_function("rm_blob_root", 0, lambda: blob_root_str, deterministic=True)
 
 
 def lookup_only_ids(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> set[str]:
@@ -93,12 +285,17 @@ def lookup_only_ids(conn: sqlite3.Connection, items: list[dict[str, Any]]) -> se
     ids = {eid for item in items for eid in item.get("evidence_ids", [])}
     if not ids:
         return set()
+    voice_pred = (
+        "rm_voice_in_index(r.event_json,r.body_text,r.privacy_tier,r.body_blob_sha256)"
+        if has_raw_blob_col(conn)
+        else "rm_voice_in_index(r.event_json,r.body_text,r.privacy_tier)"
+    )
     blocked = {
         row[0]
         for row in conn.execute(
-            """SELECT r.id FROM json_each(?) x CROSS JOIN raw_events r
+            f"""SELECT r.id FROM json_each(?) x CROSS JOIN raw_events r
                WHERE r.id=x.value AND r.source='voice'
-               AND NOT rm_voice_in_index(r.event_json,r.body_text,r.privacy_tier)""",
+               AND NOT {voice_pred}""",
             (json.dumps(sorted(ids)),),
         )
     }
@@ -241,14 +438,21 @@ def _visible_evidence_ids(
 ) -> set[str]:
     source = sorted(ids)
     allowed: set[str] = set()
+    eff_blobs = blob_store_for_conn(conn)
+    has_blob = has_raw_blob_col(conn)
+    blob_col_sql = (
+        ", CASE WHEN r.source='voice' THEN r.body_blob_sha256 END AS body_blob_sha256"
+        if has_blob
+        else ""
+    )
     for start in range(0, len(source), 250):
         chunk = source[start : start + 250]
         # A long IN list plus privacy predicates can make SQLite walk the entire
         # visibility index. Drive a point lookup per citation, even without ANALYZE.
         rows = conn.execute(
-            """SELECT r.id, r.source, r.privacy_tier,
+            f"""SELECT r.id, r.source, r.privacy_tier,
                       CASE WHEN r.source='voice' THEN r.event_json END AS event_json,
-                      CASE WHEN r.source='voice' THEN r.body_text END AS body_text
+                      CASE WHEN r.source='voice' THEN r.body_text END AS body_text{blob_col_sql}
                FROM json_each(?) AS refs CROSS JOIN raw_events AS r
                WHERE r.id=refs.value AND r.deleted=0
                  AND r.privacy_tier IN ('shareable','redacted')
@@ -257,9 +461,16 @@ def _visible_evidence_ids(
             (json.dumps(chunk), now_ms()),
         ).fetchall()
         for row in rows:
+            blob_sha = row["body_blob_sha256"] if has_blob else None
             if (
                 row["source"] != "voice"
-                or _voice_allowed(row["event_json"], row["body_text"], row["privacy_tier"])
+                or _voice_allowed(
+                    row["event_json"],
+                    row["body_text"],
+                    row["privacy_tier"],
+                    blob_sha,
+                    blobs=eff_blobs,
+                )
                 >= (1 if allow_dialogue_fact else 2)
             ):
                 allowed.add(row["id"])
@@ -356,24 +567,39 @@ def safe_text(value: Any) -> str:
     return redact_sensitive_text(str(value or ""))[0]
 
 
-def screened_rows(rows: list[sqlite3.Row], *, review_voice: bool = False) -> list[sqlite3.Row]:
+def screened_rows(
+    rows: list[sqlite3.Row] | list[dict[str, Any]],
+    *,
+    review_voice: bool = False,
+    blobs: BlobStore | Path | str | None = None,
+) -> list[Any]:
     """Apply identical voice policy before sampling in daily and historical curation."""
     purpose = "review" if review_voice else "memory"
-    return [row for row in rows if row["source"] != "voice" or eligible_voice(row, purpose=purpose) is not None]
+    return [
+        row
+        for row in rows
+        if row["source"] != "voice" or eligible_voice(row, purpose=purpose, blobs=blobs) is not None
+    ]
 
 
-def voice_event(row: sqlite3.Row) -> dict[str, Any] | None:
-    ctx = eligible_voice(row, purpose="moment")
+def voice_event(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    blobs: BlobStore | Path | str | None = None,
+) -> dict[str, Any] | None:
+    ctx = eligible_voice(row, purpose="moment", blobs=blobs)
     if ctx is None:
         return None
-    content = json.loads(row["event_json"]).get("content")
+    payload = json.loads(row["event_json"])
+    content = payload.get("content")
     spans = content.get("spans") if isinstance(content, dict) else None
+    full_body = resolve_row_body(row, blobs) or ""
     return {
         "id": row["id"],
         "source_id": str(row["source_id"] or ""),
         "t_start": row["t_start"],
         "t_end": row["t_end"],
-        "body_text": row["body_text"] or "",
+        "body_text": full_body,
         "context": ctx,
         "spans": spans if isinstance(spans, list) else [],
         "privacy_tier": row["privacy_tier"],
@@ -386,7 +612,7 @@ def curation_rows(
     *,
     allow_local_only: bool = False,
     review_voice: bool = False,
-) -> list[sqlite3.Row]:
+) -> list[Any]:
     """Screen evidence before selecting the head, corrections and final feedback.
 
     A LIMIT on ascending rows discarded the user's last word on long sessions.
@@ -396,11 +622,19 @@ def curation_rows(
     events without a source episode, use one stable linked episode.
     """
     privacy = "" if allow_local_only else "AND r.privacy_tier IN ('redacted','shareable')"
+    has_blob = has_raw_blob_col(conn)
+    eff_blobs = blob_store_for_conn(conn)
+    blob_col_sql = ", r.body_blob_sha256" if has_blob else ""
+    ai_chat_json_cond = (
+        "(r.source='ai_chat' AND (r.body_text GLOB '[QA]: *' OR r.body_blob_sha256 IS NOT NULL))"
+        if has_blob
+        else "(r.source='ai_chat' AND r.body_text GLOB '[QA]: *')"
+    )
     rows = conn.execute(
-        f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start,
+        f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text{blob_col_sql}, r.t_start,
                    r.privacy_tier, r.episode_id, CASE WHEN r.source='voice'
                      OR r.kind IN ('ocr','chat_ocr','screen_ocr','visible_message')
-                     OR (r.source='ai_chat' AND r.body_text GLOB '[QA]: *') THEN r.event_json END AS event_json
+                     OR {ai_chat_json_cond} THEN r.event_json END AS event_json
             FROM episode_events ee CROSS JOIN raw_events r ON r.id = ee.raw_id
             WHERE ee.episode_id = ? AND r.deleted = 0 AND r.source != 'vault' AND r.source NOT LIKE 'vault.%'
               AND (r.episode_id = ee.episode_id OR (COALESCE(r.episode_id,'')='' AND ee.episode_id=(
@@ -409,8 +643,27 @@ def curation_rows(
               AND (r.valid_until IS NULL OR r.valid_until > ?) {privacy}
             ORDER BY +r.t_start ASC, r.rowid ASC""",
         (episode_id, now_ms()),
-    )
-    return screened_rows(rows.fetchall(), review_voice=review_voice)
+    ).fetchall()
+    screened = screened_rows(rows, review_voice=review_voice, blobs=eff_blobs)
+    if not has_blob or eff_blobs is None:
+        return screened
+    hydrated: list[Any] = []
+    for row in screened:
+        blob_sha = row["body_blob_sha256"]
+        if blob_sha:
+            full_text = resolve_raw_body(
+                row["body_text"],
+                blob_sha,
+                eff_blobs,
+                event_json=row["event_json"],
+            )
+            if full_text != row["body_text"]:
+                item = dict(row)
+                item["body_text"] = full_text
+                hydrated.append(item)
+                continue
+        hydrated.append(row)
+    return hydrated
 
 
 def unchanged_index_inputs(

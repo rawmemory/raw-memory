@@ -530,10 +530,24 @@ def test_request_attachment_scoped_file_watermark_ttl_lock_and_startup_sweep(
     assert res_blind_deny["ok"] is False
     assert res_blind_deny["status_code"] == 403
 
-    # B. request_attachment via MCP fails closed before approval: zero temp files created, zero bytes returned!
+    # B. Watermarked PDF request fails closed (refuses unwatermarked delivery when watermark=True)
+    res_pdf_wm_deny = execute_vault_request(
+        action="request_attachment",
+        attachment_ids=[att_pdf["attachment_id"]],
+        delivery_mode="scoped_file",
+        ttl_seconds=90,
+        watermark=True,
+        watermark_text="VERIFY ONLY 2026",
+        purpose="KYC PDF with unsupported watermark",
+        wait_seconds=0,
+    )
+    assert res_pdf_wm_deny["ok"] is False
+    assert res_pdf_wm_deny["status_code"] == 400
+
+    # B2. request_attachment via MCP fails closed before approval: zero temp files created, zero bytes returned!
     res_req = execute_vault_request(
         action="request_attachment",
-        attachment_ids=[att_front["attachment_id"], att_pdf["attachment_id"]],
+        attachment_ids=[att_front["attachment_id"]],
         delivery_mode="scoped_file",
         ttl_seconds=90,
         watermark=True,
@@ -548,13 +562,13 @@ def test_request_attachment_scoped_file_watermark_ttl_lock_and_startup_sweep(
     assert req_obj["mode"] == RequestMode.SCOPED_FILE.value
     assert req_obj["status"] == "pending"
     assert req_obj["watermark"] is True
-    assert len(req_obj["attachment_summaries"]) == 2
+    assert len(req_obj["attachment_summaries"]) == 1
     assert req_obj["attachment_summaries"][0]["slot"] == "id_front"
     assert base64.b64encode(png_orig).decode("ascii") not in json.dumps(res_req)
     # Zero temp files materialized while pending
     assert not (vdir / "ephemeral_deliveries" / req_obj["id"]).exists()
 
-    # C. Owner approves -> 0o700 dir, 0o400 files, PNG watermarked on copy ONLY, original .enc untouched, PDF explicit watermarked=False
+    # C. Owner approves -> 0o700 dir, 0o400 files, PNG watermarked on copy ONLY, original .enc untouched
     dec = owner.post(
         f"/api/vault/requests/{req_obj['id']}/decide",
         json={"approve": True, "passphrase": pw, "decider": "native_macos_owner"},
@@ -565,17 +579,13 @@ def test_request_attachment_scoped_file_watermark_ttl_lock_and_startup_sweep(
     assert consumed["consumed"] is True
     delivery = consumed["delivery"]
     assert delivery["status"] == "approved"
-    assert len(delivery["files"]) == 2
+    assert len(delivery["files"]) == 1
 
-    f_png = next(f for f in delivery["files"] if f["attachment_id"] == att_front["attachment_id"])
-    f_pdf = next(f for f in delivery["files"] if f["attachment_id"] == att_pdf["attachment_id"])
-
+    f_png = delivery["files"][0]
     p_png = Path(f_png["path"])
-    p_pdf = Path(f_pdf["path"])
-    assert p_png.is_file() and p_pdf.is_file()
+    assert p_png.is_file()
     assert stat.S_IMODE(p_png.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(p_png.stat().st_mode) == 0o400
-    assert stat.S_IMODE(p_pdf.stat().st_mode) == 0o400
 
     # Watermark modifies delivered PNG copy only; stored .enc & decrypted original remain 100% intact!
     assert f_png["watermarked"] is True
@@ -586,7 +596,25 @@ def test_request_attachment_scoped_file_watermark_ttl_lock_and_startup_sweep(
     _, still_orig = vault.get_attachment_bytes(pw, att_front["attachment_id"])
     assert still_orig == png_orig
 
-    # PDF explicitly reports watermarked=False and keeps PDF bytes intact
+    # Unwatermarked PDF delivery (watermark=False) succeeds with 0o400 perms and keeps PDF bytes intact
+    res_pdf_req = execute_vault_request(
+        action="request_attachment",
+        attachment_ids=[att_pdf["attachment_id"]],
+        delivery_mode="scoped_file",
+        ttl_seconds=90,
+        watermark=False,
+        purpose="KYC PDF without watermark",
+        wait_seconds=0,
+    )
+    assert res_pdf_req["ok"] is True
+    pdf_req_id = res_pdf_req["request"]["id"]
+    assert owner.post(
+        f"/api/vault/requests/{pdf_req_id}/decide",
+        json={"approve": True, "passphrase": pw, "decider": "native_macos_owner"},
+    ).status_code == 200
+    f_pdf = execute_vault_request(action="check_status", request_id=pdf_req_id, wait_seconds=0)["delivery"]["files"][0]
+    p_pdf = Path(f_pdf["path"])
+    assert p_pdf.is_file() and stat.S_IMODE(p_pdf.stat().st_mode) == 0o400
     assert f_pdf["watermarked"] is False
     assert p_pdf.read_bytes() == pdf_orig
 

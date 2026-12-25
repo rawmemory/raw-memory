@@ -33,7 +33,12 @@ from typing import Any, Literal
 
 import yaml
 
-from .atomic_io import atomic_write_json, read_json_dict_safe
+from .atomic_io import (
+    atomic_write_json,
+    atomic_write_text,
+    exclusive_file_lock,
+    read_json_dict_safe,
+)
 from .curation_rules import _safe_model_token
 from .dream_runner import (
     CLI_RUNNER_ORDER,
@@ -1061,6 +1066,8 @@ def _build_vault_cli_invocation(
         ]
         if mdl:
             argv.extend(["-m", mdl])
+        if read_only:
+            argv.extend(["--sandbox", "--approval-mode", "plan"])
         return argv, None
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
 
@@ -1241,7 +1248,7 @@ class KnowledgeVaultManager:
         for rel, content in defaults.items():
             fp = root / rel
             if not fp.exists():
-                fp.write_text(content, encoding="utf-8")
+                atomic_write_text(fp, content)
                 created_files.append(rel)
 
         cfg = save_vault_config(self.root, {"vault_path": str(root)})
@@ -1264,8 +1271,18 @@ class KnowledgeVaultManager:
         return rows[:limit]
 
     def _append_trigger_run(self, entry: dict[str, Any]) -> None:
-        with contextlib.suppress(OSError), self.runs_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        lock_path = self.root / ".vault_trigger_runs.lock"
+        with contextlib.suppress(OSError), exclusive_file_lock(lock_path):
+            self.runs_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(self.runs_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                with contextlib.suppress(OSError):
+                    os.chmod(self.runs_path, 0o600)
 
     def get_daily_trigger_budget(self, *, now_ts_ms: int | None = None) -> dict[str, Any]:
         cfg = self.get_config()
@@ -2049,6 +2066,10 @@ class KnowledgeVaultManager:
         if vault_root is None:
             raise ValueError("尚未绑定 Vault 目录，请先在设置中绑定或初始化 Vault")
 
+        if allow_local_only:
+            raise ValueError(
+                "privacy_blocked: local_only contexts cannot be staged into an external Knowledge Vault"
+            )
         hub_conn = self.kstore._connect_hub_ro()
         if hub_conn is None:
             raise ValueError("本地 Hub 数据库不存在")
@@ -2059,13 +2080,19 @@ class KnowledgeVaultManager:
                 session_id=session_id,
                 voice_cluster_id=voice_cluster_id,
                 raw_id=raw_id,
-                allow_local_only=allow_local_only,
+                allow_local_only=False,
             )
         finally:
             hub_conn.close()
 
         if not source_key or not meta or not events:
             raise ValueError("未找到可用的原始上下文")
+        if str(meta.get("privacy_tier") or "") == "local_only" or any(
+            str(e.get("privacy_tier") or "") == "local_only" for e in events
+        ):
+            raise ValueError(
+                "privacy_blocked: local_only contexts cannot be staged into an external Knowledge Vault"
+            )
 
         clean_events = _filter_relevant_events(events)
         t_ref = max(int(e.get("t_end") or e.get("t_start") or 0) for e in clean_events) or now_ms()
@@ -2127,7 +2154,7 @@ class KnowledgeVaultManager:
 
         fm_yaml = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
         full_md = f"---\n{fm_yaml}\n---\n\n" + "\n".join(sections).strip() + "\n"
-        target_path.write_text(full_md, encoding="utf-8")
+        atomic_write_text(target_path, full_md)
         rel_out = target_path.relative_to(vault_root).as_posix()
         self._record_staged_source(
             vault_root,
@@ -2168,12 +2195,40 @@ class KnowledgeVaultManager:
         if trigger_source != "manual" and budget["remaining"] <= 0:
             return {"ok": True, "skipped": True, "reason": "daily_budget_reached", "budget": budget}
 
-        # Validate target paths stay strictly inside vault_root
+        # Validate target paths stay strictly inside vault_root and block any local_only staged content
+        # from being dispatched to remote cloud CLI runners.
+        def _file_is_local_only(fp: Path) -> bool:
+            try:
+                if not fp.is_file() or fp.is_symlink():
+                    return False
+                head = fp.read_text(encoding="utf-8", errors="replace")[:1200]
+            except OSError:
+                return False
+            return bool(
+                re.search(r"^\s*privacy_tier\s*:\s*['\"]?local_only['\"]?\s*$", head, re.I | re.M)
+            )
+
         safe_targets: list[str] = []
         for tp in target_paths or []:
             resolved = _resolve_vault_subpath(vault_root, tp)
             if resolved.exists():
+                if _file_is_local_only(resolved):
+                    return {
+                        "ok": False,
+                        "error": "privacy_blocked",
+                        "detail": "Blocked dispatching cloud CLI runner over local_only vault content",
+                    }
                 safe_targets.append(resolved.relative_to(vault_root).as_posix())
+        if not safe_targets:
+            raw_rm_dir = vault_root / "raw" / "rawmemory"
+            if raw_rm_dir.is_dir():
+                for staged_fp in raw_rm_dir.rglob("*.md"):
+                    if _file_is_local_only(staged_fp):
+                        return {
+                            "ok": False,
+                            "error": "privacy_blocked",
+                            "detail": "Blocked dispatching cloud CLI runner while local_only staged files exist in raw/rawmemory/",
+                        }
 
         # Fast 0-token lint path when lint is run in dry_run or as preflight
         counts_info = self.get_lightweight_counts(vault_root)

@@ -84,7 +84,7 @@ def _last_reply(conn, signal: Signal, project, tails):
     return raw
 
 
-def _eligible(conn, task, signal, records, raw, now):
+def _eligible(conn, task, signal, records, raw, now, *, blobs=None):
     view = project_task(task, records)
     if view["unavailable"] or view["status"] not in {"verify", "reported"} or view["progress"] != signal.outcome:
         return None
@@ -100,7 +100,7 @@ def _eligible(conn, task, signal, records, raw, now):
         or not now - _WINDOW <= ask["t_start"] < reply["t_start"] <= now
     ):
         return None
-    if _superseded_ticket(conn, raw, content(ask), now):
+    if _superseded_ticket(conn, raw, content(ask), now, blobs=blobs):
         return None
     # A valid board can still carry an obsolete classification or span from
     # an earlier rule set. Recompute the exact pair from approved live text.
@@ -288,7 +288,7 @@ def _verified(
         records = stream.current(pins, excerpt=32000)
         candidates = []
         for task, signal, raw in options:
-            pair = _eligible(conn, task, signal, records, raw, now)
+            pair = _eligible(conn, task, signal, records, raw, now, blobs=getattr(store, "blobs", None))
             if not pair:
                 continue
             ask, reply = pair

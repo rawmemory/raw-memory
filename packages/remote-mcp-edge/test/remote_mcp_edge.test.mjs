@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import worker, { McpAuthStore, McpWorkspaceStore } from "../src/index.js";
-import { sha256Base64Url } from "../src/security.js";
+import { containsSensitiveSecret, sha256Base64Url } from "../src/security.js";
 
 function createFakeSqlStorage() {
   const db = new DatabaseSync(":memory:");
@@ -947,5 +947,188 @@ describe("rawmemory-remote-mcp edge worker", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("P1-18: includes validated redirect_uri origin in OAuth authorize CSP form-action on GET and error re-render", async () => {
+    const env = createEnv();
+    const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+    const regResp = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "CSP Redirect Client",
+          redirect_uris: [redirectUri, "http://127.0.0.1:43210/cb"],
+          token_endpoint_auth_method: "none",
+        }),
+      }),
+      env,
+    );
+    const client = await regResp.json();
+    const challenge = await sha256Base64Url("csp-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz");
+
+    // Non-OAuth pages stay strictly form-action 'self'
+    const landing = await worker.fetch(new Request("https://mcp.rawmemory.app/"), env);
+    assert.match(landing.headers.get("content-security-policy") || "", /form-action 'self';/);
+
+    // GET /oauth/authorize includes validated HTTPS redirect_uri origin
+    const authUrl = new URL("https://mcp.rawmemory.app/oauth/authorize");
+    authUrl.searchParams.set("client_id", client.client_id);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "st-csp");
+
+    const getAuth = await worker.fetch(new Request(authUrl.toString()), env);
+    assert.equal(getAuth.status, 200);
+    const getCsp = getAuth.headers.get("content-security-policy") || "";
+    assert.match(getCsp, /form-action 'self' https:\/\/chatgpt\.com;/);
+
+    // Failed sign-in re-render retains validated redirect_uri origin in CSP
+    const csrfCookie = extractCookie(getAuth, "rm_mcp_csrf");
+    const html = await getAuth.text();
+    const fd = new FormData();
+    fd.set("consent_id", extractHidden(html, "consent_id"));
+    fd.set("csrf_token", extractHidden(html, "csrf_token"));
+    fd.set("action", "signin_and_approve");
+    fd.set("email", "nobody@example.com");
+    fd.set("password", "wrong-password-123");
+    const failedPost = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/authorize", {
+        method: "POST",
+        headers: { cookie: csrfCookie, origin: "https://mcp.rawmemory.app" },
+        body: fd,
+      }),
+      env,
+    );
+    assert.equal(failedPost.status, 401);
+    assert.match(
+      failedPost.headers.get("content-security-policy") || "",
+      /form-action 'self' https:\/\/chatgpt\.com;/,
+    );
+
+    // Loopback callback origin preserves exact scheme+host+port
+    authUrl.searchParams.set("redirect_uri", "http://127.0.0.1:43210/cb");
+    const localAuth = await worker.fetch(new Request(authUrl.toString()), env);
+    assert.equal(localAuth.status, 200);
+    assert.match(
+      localAuth.headers.get("content-security-policy") || "",
+      /form-action 'self' http:\/\/127\.0\.0\.1:43210;/,
+    );
+  });
+
+  it("P2: expands secret detection while preventing Unix timestamp / non-Luhn false positives", async () => {
+    for (const secret of [
+      "AKIAIOSFODNN7EXAMPLE",
+      "github_pat_11AAAAAA0123456789abcdefghijk",
+      ["rk", "live", "51AbCdEfGhIjKlMnOpQrStUv"].join("_"),
+      "lin_api_1234567890abcdefghij123456",
+      ["sbp", "0123456789abcdef0123456789abcdef01234567"].join("_"),
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      "Card 4111-1111-1111-1111",
+      "Amex 3782 822463 10005",
+    ]) {
+      assert.equal(containsSensitiveSecret(secret), true, `expected secret rejection for ${secret}`);
+    }
+
+    for (const benign of [
+      "timestamp=1735140000000",
+      "event at 1766678400123 ms",
+      "ISBN 9780134685991",
+      "Order 4111-1111-1111-1112",
+      "Tracking 1234567890123456",
+    ]) {
+      assert.equal(containsSensitiveSecret(benign), false, `expected benign allow for ${benign}`);
+    }
+  });
+
+  it("P2: isolates login rate limits by email+IP and prunes stale unused oauth_clients", async () => {
+    const env = createEnv();
+    const authDO = env.MCP_AUTH.get(env.MCP_AUTH.idFromName("global"));
+
+    const signup = await authDO.fetch("https://do.internal/users/signup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "victim@example.com", password: "correct-password-123" }),
+    });
+    assert.equal(signup.status, 201);
+
+    // Attacker IP exhausts 10 bad attempts for victim@example.com
+    for (let i = 0; i < 10; i += 1) {
+      const r = await authDO.fetch("https://do.internal/users/signin", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "victim@example.com",
+          password: "wrong-password",
+          client_ip: "203.0.113.10",
+        }),
+      });
+      assert.equal(r.status, 401);
+    }
+    const attackerLocked = await authDO.fetch("https://do.internal/users/signin", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "victim@example.com",
+        password: "correct-password-123",
+        client_ip: "203.0.113.10",
+      }),
+    });
+    assert.equal(attackerLocked.status, 429);
+
+    // Victim signing in from their own IP is NOT locked out
+    const victimOk = await authDO.fetch("https://do.internal/users/signin", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "victim@example.com",
+        password: "correct-password-123",
+        client_ip: "198.51.100.42",
+      }),
+    });
+    assert.equal(victimOk.status, 200);
+
+    // Stale unused oauth_clients are pruned in _pruneExpired while fresh ones survive
+    const ctxSql = createFakeSqlStorage();
+    const directDO = new McpAuthStore({ storage: { sql: ctxSql } }, {});
+    const oldSec = Math.floor((Date.now() - 120 * 24 * 3600 * 1000) / 1000);
+    const freshSec = Math.floor(Date.now() / 1000);
+    ctxSql.exec(
+      "INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, token_endpoint_auth_method, client_secret_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "rmc_stale_unused",
+      "Stale",
+      "[\"https://example.com/cb\"]",
+      "none",
+      null,
+      oldSec,
+    );
+    ctxSql.exec(
+      "INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, token_endpoint_auth_method, client_secret_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "rmc_stale_active",
+      "Active",
+      "[\"https://example.com/cb\"]",
+      "none",
+      null,
+      oldSec,
+    );
+    ctxSql.exec(
+      "INSERT INTO tokens (token_hash, token_type, user_id, client_id, scope, resource, expires_at, revoked_at) VALUES (?, 'refresh', 'u1', 'rmc_stale_active', 'memories:read', 'https://mcp.rawmemory.app/mcp', ?, NULL)",
+      "tok_active_hash",
+      Date.now() + 60_000,
+    );
+    ctxSql.exec(
+      "INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, token_endpoint_auth_method, client_secret_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "rmc_fresh",
+      "Fresh",
+      "[\"https://example.com/cb\"]",
+      "none",
+      null,
+      freshSec,
+    );
+    directDO._pruneExpired(Date.now());
+    const remaining = ctxSql.exec("SELECT client_id FROM oauth_clients ORDER BY client_id").toArray().map((r) => r.client_id);
+    assert.deepEqual(remaining, ["rmc_fresh", "rmc_stale_active"]);
   });
 });

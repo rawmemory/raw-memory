@@ -118,6 +118,8 @@ async function refresh() {
   detail.textContent = t('此页面未采集', 'This page is excluded.');
   el('pin').classList.remove('primary');
   if (!domain || seen?.id === undefined || isDomainBlocked(url, settings.blockedDomains.filter(d => d !== domain))) return;
+  const feed = feedSite(url);
+  if (feed && !settings.trackFeed) return;
   blocked = settings.blockedDomains.includes(domain);
   el('block').hidden = false;
   el('block').textContent = blocked ? t('恢复本站', 'Resume this site') : t('暂停本站', 'Pause this site');
@@ -125,8 +127,6 @@ async function refresh() {
     detail.textContent = t('扩展已暂停本站。桌面历史同步独立管理。', 'Paused here. Desktop history sync is separate.');
     return;
   }
-  const feed = feedSite(url);
-  if (feed && !settings.trackFeed) return;
   const page: PageLiveStatus | null = await chrome.tabs.sendMessage(seen.id, { type: 'GET_PAGE_STATUS' }).catch(() => null);
   if (version !== revision) return;
   if (!page?.url || pageRef(page.url) !== pageRef(url)) {

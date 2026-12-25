@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from context_hub.atomic_io import read_json_dict_safe
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
 
@@ -62,13 +63,8 @@ def _review_state_path(store: HubStore) -> Path:
 
 def _load_review_state(store: HubStore) -> dict[str, Any]:
     path = _review_state_path(store)
-    if not path.is_file():
-        return {"acknowledged_through_ms": 0, "acknowledged_ids": []}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"acknowledged_through_ms": 0, "acknowledged_ids": []}
-    if not isinstance(raw, dict):
+    raw, corrupt = read_json_dict_safe(path)
+    if corrupt or not isinstance(raw, dict):
         return {"acknowledged_through_ms": 0, "acknowledged_ids": []}
     try:
         through_ms = max(0, int(raw.get("acknowledged_through_ms") or 0))

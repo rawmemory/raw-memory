@@ -1492,12 +1492,21 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def connect(self) -> None:
         last_err: OSError | None = None
         for ip in self._pinned_ips:
+            raw_sock: socket.socket | None = None
             try:
                 raw_sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
                 self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
                 return
             except OSError as exc:
+                if raw_sock is not None:
+                    with contextlib.suppress(OSError):
+                        raw_sock.close()
                 last_err = exc
+            except BaseException:
+                if raw_sock is not None:
+                    with contextlib.suppress(OSError):
+                        raw_sock.close()
+                raise
         raise last_err or OSError("Failed to connect to validated public IP")
 
 

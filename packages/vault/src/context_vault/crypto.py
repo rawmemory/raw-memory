@@ -14,14 +14,30 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-SCRYPT_N = 2**14
+LEGACY_SCRYPT_N = 2**14
+SCRYPT_N = 2**17
 SCRYPT_R = 8
 SCRYPT_P = 1
-SCRYPT_MAXMEM = 64 * 1024 * 1024
+SCRYPT_MAXMEM = 256 * 1024 * 1024
 KEY_LEN = 32
 NONCE_LEN = 12
 SALT_LEN = 16
 API_KEY_FINGERPRINT_INFO = b"raw-memory:vault:api-key-fingerprint:v1"
+
+DEFAULT_KDF_PARAMS: dict[str, Any] = {
+    "algorithm": "scrypt",
+    "v": 2,
+    "n": SCRYPT_N,
+    "r": SCRYPT_R,
+    "p": SCRYPT_P,
+}
+LEGACY_KDF_PARAMS: dict[str, Any] = {
+    "algorithm": "scrypt",
+    "v": 1,
+    "n": LEGACY_SCRYPT_N,
+    "r": SCRYPT_R,
+    "p": SCRYPT_P,
+}
 
 
 class VaultAuthError(ValueError):
@@ -32,16 +48,49 @@ def generate_salt() -> bytes:
     return os.urandom(SALT_LEN)
 
 
-def derive_master_key(passphrase: str, salt: bytes) -> bytes:
+def _validate_scrypt_params(n: int, r: int, p: int) -> tuple[int, int, int]:
+    if not isinstance(n, int) or isinstance(n, bool) or n < LEGACY_SCRYPT_N or n > 2**20 or (n & (n - 1)) != 0:
+        raise VaultAuthError(f"Unsupported scrypt cost parameter n={n!r}")
+    if not isinstance(r, int) or isinstance(r, bool) or r < 1 or r > 32:
+        raise VaultAuthError(f"Unsupported scrypt block size r={r!r}")
+    if not isinstance(p, int) or isinstance(p, bool) or p < 1 or p > 16:
+        raise VaultAuthError(f"Unsupported scrypt parallelization p={p!r}")
+    return n, r, p
+
+
+def parse_kdf_params(raw_json: str | None) -> tuple[int, int, int]:
+    """Parse versioned `vault_meta.kdf_params_json`, falling back to legacy v1 (`2**14`) when absent."""
+    if raw_json is None or not str(raw_json).strip():
+        return LEGACY_SCRYPT_N, SCRYPT_R, SCRYPT_P
+    try:
+        obj = json.loads(str(raw_json))
+    except json.JSONDecodeError as exc:
+        raise VaultAuthError("Corrupted KDF parameters in vault_meta") from exc
+    if not isinstance(obj, dict) or str(obj.get("algorithm") or "").lower() != "scrypt":
+        raise VaultAuthError("Unsupported KDF algorithm in vault_meta")
+    return _validate_scrypt_params(obj.get("n"), obj.get("r"), obj.get("p"))  # type: ignore[arg-type]
+
+
+def derive_master_key(
+    passphrase: str,
+    salt: bytes,
+    *,
+    n: int = SCRYPT_N,
+    r: int = SCRYPT_R,
+    p: int = SCRYPT_P,
+) -> bytes:
     if not passphrase:
         raise VaultAuthError("Vault passphrase must not be empty")
+    nv, rv, pv = _validate_scrypt_params(n, r, p)
+    required_mem = 128 * rv * nv * 2
+    maxmem = min(512 * 1024 * 1024, max(SCRYPT_MAXMEM, required_mem))
     return hashlib.scrypt(
         passphrase.encode("utf-8"),
         salt=salt,
-        n=SCRYPT_N,
-        r=SCRYPT_R,
-        p=SCRYPT_P,
-        maxmem=SCRYPT_MAXMEM,
+        n=nv,
+        r=rv,
+        p=pv,
+        maxmem=maxmem,
         dklen=KEY_LEN,
     )
 

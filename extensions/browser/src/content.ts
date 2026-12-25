@@ -32,7 +32,7 @@ import {
   redactInlineSecrets,
   stableShortHash,
 } from './sanitizer';
-import { DEFAULT_SETTINGS, parseSettings } from './types';
+import { DEFAULT_SETTINGS, isLocalHubUrl, parseSettings } from './types';
 import type {
   BrowserRawEvent,
   ClipPrivacySetting,
@@ -772,8 +772,8 @@ function showClipToast(opts: {
     undoBtn.textContent = '撤销失败 · 重试';
     clipToastTimer = window.setTimeout(removeClipToast, 4000);
   };
-  undoBtn.addEventListener('click', () => {
-    if (!host.isConnected || undoBtn.disabled) return;
+  undoBtn.addEventListener('click', (event) => {
+    if (!event.isTrusted || !host.isConnected || undoBtn.disabled) return;
     if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
     clipToastTimer = null;
     undoBtn.disabled = true;
@@ -1217,7 +1217,7 @@ function sourceLabel(src?: string): string {
   return src || 'context';
 }
 
-function mountSidebar(items: RelatedItem[], hubUrl: string): void {
+export function mountSidebar(items: RelatedItem[], hubUrl: string): void {
   removeSidebar();
   if (!items.length) return;
 
@@ -1230,7 +1230,7 @@ function mountSidebar(items: RelatedItem[], hubUrl: string): void {
   document.documentElement.appendChild(host);
 
   const shadow = host.attachShadow({ mode: 'open' });
-  const base = hubUrl.replace(/\/$/, '');
+  const base = isLocalHubUrl(hubUrl) ? hubUrl.trim().replace(/\/$/, '') : DEFAULT_SETTINGS.hubUrl;
   const style = document.createElement('style');
   style.textContent = `
     .wrap { display: flex; flex-direction: column; align-items: flex-end; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -1786,8 +1786,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     }
     if (!__READER_STORE__ && msg?.type === 'APPLY_BLIND_FILL') {
       // Navigation can also finish after the worker's last tab check.
+      const boundOrigin = typeof msg.boundOrigin === 'string'
+        ? msg.boundOrigin
+        : (typeof msg.expectedOrigin === 'string' ? msg.expectedOrigin : '');
+      const expectedOrigin = typeof msg.expectedOrigin === 'string' ? msg.expectedOrigin : boundOrigin;
       if (window.top !== window || _sender.id !== chrome.runtime.id ||
-          document.hidden || msg.boundOrigin !== location.origin) {
+          document.hidden || !boundOrigin || boundOrigin !== location.origin || expectedOrigin !== location.origin) {
         sendResponse(null);
         return true;
       }

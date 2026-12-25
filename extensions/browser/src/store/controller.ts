@@ -25,6 +25,31 @@ async function removeRegistration() {
   if (await registered()) await chrome.scripting.unregisterContentScripts({ ids: [READER_ID] });
 }
 
+function removeAllContextMenus(): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const maybePromise = (
+      chrome.contextMenus.removeAll as unknown as (cb?: () => void) => Promise<void> | undefined
+    )(() => {
+      void chrome.runtime?.lastError;
+      done();
+    });
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      maybePromise.then(done, fail);
+    }
+  });
+}
+
 export function readerController(key: string, spool: EventSpool, menus: () => Promise<void>) {
   async function read() {
     return (await chrome.storage.local.get(key))[key];
@@ -56,7 +81,7 @@ export function readerController(key: string, spool: EventSpool, menus: () => Pr
         await persist(raw, stopped);
       }
     } finally {
-      const cleanup = [forgetVisits(), removeRegistration(), chrome.contextMenus.removeAll()];
+      const cleanup = [forgetVisits(), removeRegistration(), removeAllContextMenus()];
       if (release) cleanup.push(chrome.permissions.remove({ origins: WEB_ORIGINS }).then(() => {}));
       const results = await Promise.allSettled(cleanup);
       if (results.some(r => r.status === 'rejected')) throw new Error('Reader cleanup incomplete');

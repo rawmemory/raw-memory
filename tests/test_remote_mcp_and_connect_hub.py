@@ -288,6 +288,7 @@ def _complete_oauth_flow(
             "client_name": client_name,
             "redirect_uris": [redirect_uri],
             "token_endpoint_auth_method": token_endpoint_auth_method,
+            "scope": scope,
         },
     )
     assert reg.status_code == 201, reg.text
@@ -324,6 +325,7 @@ def _complete_oauth_flow(
         data={
             "consent_id": consent_id,
             "csrf_token": csrf_token,
+            "owner_token": client.app.state.oauth_owner_secret,
             "decision": "approve",
         },
         follow_redirects=False,
@@ -469,7 +471,12 @@ def test_oauth21_discovery_dcr_pkce_audience_and_refresh_rotation(tmp_path: Path
     csrf2 = re.search(r'name="csrf_token" value="([^"]+)"', consent2.text).group(1)  # type: ignore[union-attr]
     appr2 = client.post(
         "/oauth/authorize",
-        data={"consent_id": c_id2, "csrf_token": csrf2, "decision": "approve"},
+        data={
+            "consent_id": c_id2,
+            "csrf_token": csrf2,
+            "owner_token": app.state.oauth_owner_secret,
+            "decision": "approve",
+        },
         follow_redirects=False,
     )
     code2 = parse_qs(urlparse(appr2.headers["location"]).query)["code"][0]
@@ -1353,7 +1360,12 @@ def test_cloud_agent_compat_hardening_oauth_sse_batch_and_tunnel_429(
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', cg.text).group(1)  # type: ignore[union-attr]
     appr = client.post(
         "/oauth/authorize",
-        data={"consent_id": con_id, "csrf_token": csrf, "decision": "approve"},
+        data={
+            "consent_id": con_id,
+            "csrf_token": csrf,
+            "owner_token": app.state.oauth_owner_secret,
+            "decision": "approve",
+        },
         follow_redirects=False,
     )
     assert appr.status_code == 302

@@ -9,6 +9,7 @@
 
 import { isLocalHub } from './local_hub';
 import type { KeyValueStorage } from './spool';
+import { isLocalHubUrl, isSafeLocalHubPageUrl } from './types';
 
 export const PENDING_PAIR_STORAGE_KEY = 'context_hub_vault_pending_pair_v1';
 
@@ -39,9 +40,9 @@ export class VaultPairingStore {
     }
     const rec = raw as Record<string, unknown>;
     const pairId = typeof rec.pairId === 'string' ? rec.pairId.trim() : '';
-    const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
+    const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim().replace(/\/$/, '') : '';
     const expiresAt = typeof rec.expiresAt === 'number' ? rec.expiresAt : 0;
-    if (!pairId || !isLocalHub(baseUrl) || !Number.isFinite(expiresAt)) {
+    if (!pairId || !baseUrl || !isLocalHub(baseUrl) || !Number.isFinite(expiresAt)) {
       await this.clear();
       return null;
     }
@@ -58,7 +59,19 @@ export class VaultPairingStore {
   }
 
   async save(state: PendingPairState): Promise<void> {
-    await this.storage.set(PENDING_PAIR_STORAGE_KEY, state);
+    const pairId = state.pairId.trim();
+    const baseUrl = state.baseUrl.trim().replace(/\/$/, '');
+    const approveUrl = state.approveUrl.trim();
+    if (!pairId || !isLocalHubUrl(baseUrl) || (approveUrl && !isSafeLocalHubPageUrl(approveUrl))) {
+      await this.clear();
+      return;
+    }
+    await this.storage.set(PENDING_PAIR_STORAGE_KEY, {
+      ...state,
+      pairId,
+      baseUrl,
+      approveUrl: `${baseUrl}/#/vault?pair=${encodeURIComponent(pairId)}`,
+    });
   }
 
   async clear(): Promise<void> {
@@ -84,6 +97,10 @@ export class VaultPairingStore {
     const state = await this.load(now);
     if (!state) {
       return { ok: false, status: 'none' };
+    }
+    if (!isLocalHubUrl(state.baseUrl)) {
+      await this.clear();
+      return { ok: false, status: 'rejected', error: 'Invalid local hub URL' };
     }
 
     const doFetch = opts.fetchFn ?? fetch;

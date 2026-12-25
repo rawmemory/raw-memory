@@ -115,6 +115,14 @@ describe('owner-selected visible transcript', () => {
     ]) expect(fileRoute(value, [])).toBe(false);
     expect(aiSession('https://claude.ai/code/session_example')).toBe('session_example');
     expect(fileRoute('https://gemini.google.com/app/gem/garden/map-1', [])).toBe(true);
+    // P2 #9: Qwen workbench allowlisted session/conversation query params are accepted, while secret values stay blocked
+    expect(fileRoute('https://www.qianwen.com/chat/workbench?session_id=abc123', [])).toBe(true);
+    expect(fileRoute('https://www.qianwen.com/chat/workbench?sessionId=abc123', [])).toBe(true);
+    expect(fileRoute('https://www.qianwen.com/chat/workbench?conversation_id=conv_9', [])).toBe(true);
+    expect(fileRoute('https://www.qianwen.com/chat/workbench?conversationId=conv_9', [])).toBe(true);
+    expect(
+      fileRoute('https://www.qianwen.com/chat/workbench?session_id=sk-proj-abcdefghijklmnopqrstuvwxyz123456', []),
+    ).toBe(false);
   });
 
   it('requires an enabled readable policy, including parent rules for exact subdomains', () => {

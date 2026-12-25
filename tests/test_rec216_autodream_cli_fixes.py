@@ -583,7 +583,7 @@ def test_defect2_agy_standard_25_episodes_subbatches_without_timeout_and_dedups(
         batch_prompt_lens: list[int] = []
 
         def _fake_agy_standard(argv: list[str], **_kw: Any):
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             eps_in_prompt = re.findall(r"### Episode `(ep_[0-9A-Za-z_]+)`", prompt)
             batch_ep_counts.append(len(eps_in_prompt))
             batch_prompt_lens.append(len(prompt))
@@ -766,7 +766,7 @@ def test_defect2_reactive_timeout_split_and_concurrent_append_withdrawal_invaria
 
         def _fake_timeout_over_3(argv: list[str], **_kw: Any):
             nonlocal appended_once
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             eps = re.findall(r"### Episode `(ep_[0-9A-Za-z_]+)`", prompt)
             seen_sizes.append(len(eps))
             if len(eps) > 3:
@@ -851,7 +851,7 @@ def test_defect2_reactive_timeout_split_and_concurrent_append_withdrawal_invaria
         def _fake_withdraw_mid_run(argv: list[str], **_kw: Any):
             nonlocal calls_b
             calls_b += 1
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             eps = re.findall(r"### Episode `(ep_[0-9A-Za-z_]+)`", prompt)
             eps_in_call_1.extend(eps)
             # Withdraw privacy on an episode during sub-batch 1
@@ -1175,7 +1175,7 @@ def test_review_finding3_runner_wall_clock_deadline_and_split_cap_failover(
         cap_sizes: list[int] = []
 
         def _always_timeout(argv: list[str], **_kw: Any):
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             cap_sizes.append(len(re.findall(r"### Episode `(ep_[0-9A-Za-z_]+)`", prompt)))
             return (-1, "", "timed out", True)
 

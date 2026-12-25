@@ -151,6 +151,14 @@ def clone_hub_for_shadow_dream(
             md = src / "markdown"
             if md.is_dir() and not md.is_symlink():
                 shutil.copytree(md, temp / "before_markdown", ignore=_skip_links)
+            blobs_dir = src / "blobs"
+            if blobs_dir.is_dir() and not blobs_dir.is_symlink():
+                shutil.copytree(blobs_dir, temp / "blobs", ignore=_skip_links)
+                copied.append("blobs")
+            mem_dir = src / "memory"
+            if mem_dir.is_dir() and not mem_dir.is_symlink():
+                shutil.copytree(mem_dir, temp / "memory", ignore=_skip_links)
+                copied.append("memory")
             atomic_write_json(
                 temp / _MARKER,
                 {

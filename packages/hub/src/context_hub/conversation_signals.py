@@ -92,9 +92,22 @@ class ReplyView:
         return f"[Agent question] {question[:170]}" if question else "[User answer]"
 
 
-def project_reply(text: str, event: Any = None, *, filtered: bool = False) -> ReplyView | None:
+def project_reply(
+    text: str,
+    event: Any = None,
+    *,
+    filtered: bool = False,
+    blobs: Any = None,
+) -> ReplyView | None:
     """Read legacy envelopes or a collector's normalized Q&A. Leave manual Q&A alone."""
-    body = (text or "").strip()
+    raw_text = text or ""
+    if blobs is not None and event is not None:
+        from .evidence_visibility import resolve_raw_body
+
+        resolved = resolve_raw_body(raw_text, None, blobs, event_json=event)
+        if resolved is not None:
+            raw_text = resolved
+    body = raw_text.strip()
     if _OPEN not in body.lower():
         if not body.startswith(("Q: ", "A: ")):
             return None

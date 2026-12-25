@@ -118,7 +118,7 @@ class Review:
         kind: str = "",
     ) -> dict[str, Any]:
         if (
-            group not in {"", "question", "long", "report", "independent"}
+            group not in {"", "question", "hold", "long", "report", "independent"}
             or kind not in {"", "commitment", "project", "recurring", "change"}
             or len(query) > 120
             or len(project) > 500

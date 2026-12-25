@@ -265,7 +265,7 @@ def test_skill_driven_agentic_planner_constructs_and_executes_goal_plan(tmp_path
         calls: list[dict] = []
 
         def _fake_agent_planner_and_exec(argv, **_kw):
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             mdl = argv[argv.index("--model") + 1] if "--model" in argv else ""
             is_planner = "Raw Memory Extraction Planner" in prompt
             calls.append({"is_planner": is_planner, "model": mdl, "prompt": prompt})
@@ -396,7 +396,7 @@ def test_planner_auth_failure_fails_over_immediately_without_double_invoking(tmp
             invoked_exes.append(exe)
             if exe == "claude":
                 return (-2, '{"error_status":401,"error":"authentication_failed"}\n', "", False)
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             if "Raw Memory Extraction Planner" in prompt:
                 plan = {
                     "goal_interpretation": "聚焦两条工程记录",
@@ -456,7 +456,7 @@ def test_tiered_autodream_two_stage_and_stage1_short_circuit(tmp_path: Path, mon
         calls: list[dict] = []
 
         def _fake_run_two_stage(argv, **_kw):
-            prompt = argv[argv.index("-p") + 1]
+            prompt = str(_kw.get("stdin_text") or "")
             has_model = "--model" in argv
             mdl = argv[argv.index("--model") + 1] if has_model else ""
             calls.append({"model": mdl, "prompt_len": len(prompt)})

@@ -81,6 +81,21 @@ def _hash_event_json(event_json: str | None) -> str:
     return hashlib.sha256((event_json or "").encode("utf-8")).hexdigest()
 
 
+def _resolve_raw_row_body(store: HubStore, row: sqlite3.Row) -> dict[str, Any]:
+    """Resolve full body text via L0.5 `body_blob_sha256` so slim-index blobs preserve voice verification."""
+    data = dict(row)
+    sha = str(data.get("body_blob_sha256") or "").strip()
+    if sha:
+        try:
+            blob = store.blobs.get_text(sha)
+            txt = blob.get("text")
+            if isinstance(txt, str):
+                data["body_text"] = txt
+        except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
+            pass
+    return data
+
+
 def _fetch_raw_guard_rows(
     conn: sqlite3.Connection, raw_ids: set[str]
 ) -> dict[str, tuple[sqlite3.Row, tuple[Any, ...]]]:
@@ -90,8 +105,8 @@ def _fetch_raw_guard_rows(
         chunk = ordered[start : start + 250]
         rows = conn.execute(
             """SELECT r.id, r.source, r.source_id, r.t_start, r.t_end, r.body_text,
-                      r.deleted, r.privacy_tier, r.valid_until, r.revision,
-                      r.content_hash, r.updated_at,
+                      r.body_blob_sha256, r.deleted, r.privacy_tier, r.valid_until,
+                      r.revision, r.content_hash, r.updated_at,
                       CASE WHEN r.source='voice' THEN r.event_json END AS event_json
                FROM json_each(?) refs
                CROSS JOIN raw_events r ON r.id = refs.value""",
@@ -302,6 +317,7 @@ class _SnapshotGuard:
     exported_project_slugs_non_withheld: frozenset[str]
     watched_file_stats: dict[Path, tuple[Any, ...]]
     missing_cited_at_capture: bool = False
+    markdown_memory_active: bool = False
 
     def verify(self, conn: sqlite3.Connection, store: HubStore) -> None:
         publish_now = now_ms()
@@ -325,13 +341,13 @@ class _SnapshotGuard:
                     or (row["valid_until"] is not None and int(row["valid_until"]) <= publish_now)
                 ):
                     raise HubStoreError(_CONFLICT_MSG, 409)
-                if rid in self.exported_voice_ids and voice_event(row) is None:
+                if rid in self.exported_voice_ids and voice_event(_resolve_raw_row_body(store, row)) is None:  # type: ignore[arg-type]
                     raise HubStoreError(_CONFLICT_MSG, 409)
 
         if _curated_table_fingerprints(conn, store) != self.curated_fingerprints:
             raise HubStoreError(_CONFLICT_MSG, 409)
 
-        if self.exported_memory_ids:
+        if not self.markdown_memory_active and self.exported_memory_ids:
             m_cols = store._memory_columns(conn)
             mem_where = [
                 "m.deleted=0",
@@ -369,10 +385,10 @@ class _SnapshotGuard:
             }
             if actual_cv != self.exported_commitment_versions:
                 raise HubStoreError(_CONFLICT_MSG, 409)
-        elif self.exported_commitment_versions:
+        elif not self.markdown_memory_active and self.exported_commitment_versions:
             raise HubStoreError(_CONFLICT_MSG, 409)
 
-        if self.exported_user_profile_keys:
+        if not self.markdown_memory_active and self.exported_user_profile_keys:
             up_keys = sorted(self.exported_user_profile_keys)
             up_rows = conn.execute(
                 """SELECT u.* FROM json_each(?) refs
@@ -382,7 +398,7 @@ class _SnapshotGuard:
             if len(up_rows) != len(up_keys) or len(visible_profiles(conn, up_rows)) != len(up_keys):
                 raise HubStoreError(_CONFLICT_MSG, 409)
 
-        if self.exported_decision_ids:
+        if not self.markdown_memory_active and self.exported_decision_ids:
             dec_count = 0
             dec_ids = sorted(self.exported_decision_ids)
             for start in range(0, len(dec_ids), 250):
@@ -600,14 +616,19 @@ def _load_shareable_knowledge_cards(
                     continue
                 if hub_conn.execute(
                     """SELECT 1 FROM json_each(?) refs CROSS JOIN raw_events r
-                       WHERE r.id=refs.value AND COALESCE(
-                           json_extract(r.event_json,'$.context.transcript_edited_at_ms'),
-                           json_extract(r.event_json,'$.context.evidence_edited_at_ms'),
+                       WHERE r.id=refs.value AND NULLIF(MAX(
+                           COALESCE(CAST(json_extract(r.event_json,'$.context.transcript_edited_at_ms') AS INTEGER), 0),
+                           COALESCE(CAST(json_extract(r.event_json,'$.context.evidence_edited_at_ms') AS INTEGER), 0),
                            CASE WHEN r.source='voice'
                                 AND json_extract(r.event_json,'$.context.raw_asr_transcript') IS NOT NULL
-                                THEN COALESCE(json_extract(r.event_json,'$.context.verified_at_ms'), r.updated_at)
+                                THEN COALESCE(
+                                    CAST(json_extract(r.event_json,'$.context.verified_at_ms') AS INTEGER),
+                                    r.updated_at,
+                                    0
+                                )
+                                ELSE 0
                            END
-                       ) >= ?
+                       ), 0) >= ?
                        LIMIT 1""",
                     (json.dumps(card_ev_ids), reviewed_at),
                 ).fetchone():
@@ -808,6 +829,10 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
     # snapshot_index, and _SnapshotGuard capture so torn reads across tables are impossible,
     # then release the read snapshot before staging files or prewarming iCloud files.
     with store.read_snapshot() as conn:
+        from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore, _is_expired_date
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        md_active = is_markdown_memory_active(store.data_dir)
         shareable_projects = [
             p
             for p in store.list_projects(agent=True)
@@ -817,35 +842,123 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         raw_project_profiles = store.list_project_profiles(agent=True)
         raw_user_profile = store.get_user_profile(agent=True)
 
-        m_cols = store._memory_columns(conn)
-        mem_where = ["deleted=0", "needs_review=0", "privacy_tier IN ('shareable', 'redacted')"]
-        mem_params: list[Any] = []
-        if "decayed" in m_cols:
-            mem_where.append("COALESCE(decayed, 0) = 0")
-        if "expires_at" in m_cols:
-            mem_where.append("(expires_at IS NULL OR expires_at > ?)")
-            mem_params.append(now)
-
-        # Evaluate original links in this read transaction, before trimming
-        # history. Revoked or unreviewed items must not consume a visible slot.
-        mem_where.append(evidence_sql("memory", at_ms=now))
-        mem_rows = conn.execute(
-            f"""SELECT * FROM memories WHERE {' AND '.join(mem_where)}
-                ORDER BY updated_at DESC, id LIMIT 600""",
-            mem_params,
-        ).fetchall()
-        safe_memories = [store._memory_dict(conn, r) for r in mem_rows]
-        exported_memories_digest = _memory_rows_digest(mem_rows)
-        task_versions = commitment_versions(conn, safe_memories)
-        safe_decisions = [
-            store._decision_dict(conn, r)
-            for r in conn.execute(
-                f"""SELECT * FROM decisions
-                    WHERE status='active' AND privacy_tier IN ('shareable', 'redacted')
-                      AND {evidence_sql("decision", at_ms=now)}
-                    ORDER BY updated_at DESC, id LIMIT 200"""
+        if md_active:
+            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+            watched_file_stats[ms.manifest_path] = _stat_token(ms.manifest_path)
+            watched_file_stats[ms.toc_path] = _stat_token(ms.toc_path)
+            safe_memories = []
+            safe_decisions = []
+            md_project_cards: list[dict[str, Any]] = []
+            md_profile_card = None
+            for card in ms.list_cards():
+                if (
+                    card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                    or card.status != "active"
+                    or _is_expired_date(card.expires_at)
+                ):
+                    continue
+                ev_ids = [str(e).strip() for e in card.evidence_ids if str(e).strip()]
+                if ev_ids and _has_private_evidence(conn, ev_ids):
+                    continue
+                card_file = ms.root / card.rel_path
+                watched_file_stats[card_file] = _stat_token(card_file)
+                rev_int = int(
+                    hashlib.sha256(
+                        f"{card.id}|{card.updated_at}|{card.title}|{card.body}".encode(
+                            "utf-8", errors="ignore"
+                        )
+                    ).hexdigest()[:8],
+                    16,
+                )
+                ts_ms = now
+                if card.rel_path == "user/profile.md" or card.kind == "user_profile":
+                    md_profile_card = card
+                elif card.kind == "project" and card.project:
+                    md_project_cards.append(
+                        {
+                            "project": card.project,
+                            "display_name": card.title or card.project,
+                            "summary": card.summary or card.body[:240],
+                            "evidence_ids": ev_ids,
+                            "updated_at": ts_ms,
+                        }
+                    )
+                    shareable_proj_names.add(card.project)
+                elif card.kind == "decision":
+                    safe_decisions.append(
+                        {
+                            "id": card.id,
+                            "project": card.project or "global",
+                            "topic": card.title,
+                            "statement": card.body or card.summary,
+                            "evidence_ids": ev_ids,
+                            "updated_at": ts_ms,
+                        }
+                    )
+                else:
+                    safe_memories.append(
+                        {
+                            "id": card.id,
+                            "title": card.title,
+                            "body": card.body or card.summary,
+                            "kind": card.kind,
+                            "project": card.project,
+                            "tags": list(card.tags),
+                            "evidence_ids": ev_ids,
+                            "revision": rev_int,
+                            "updated_at": ts_ms,
+                        }
+                    )
+            exported_memories_digest = ""
+            # Only bind commitment versions for commitments backed by real L0 evidence IDs
+            task_versions = commitment_versions(
+                conn,
+                [m for m in safe_memories if m["kind"] == "commitment" and m["evidence_ids"]],
             )
-        ]
+            if md_profile_card is not None:
+                raw_user_profile = {
+                    "profile_key": "self",
+                    "static_traits": [
+                        ln.lstrip("-* ").strip()
+                        for ln in (md_profile_card.body or "").splitlines()
+                        if ln.strip() and not ln.strip().startswith("#")
+                    ],
+                    "dynamic_focus": [],
+                    "evidence_ids": list(md_profile_card.evidence_ids),
+                }
+            else:
+                raw_user_profile = None
+            raw_project_profiles = md_project_cards
+        else:
+            m_cols = store._memory_columns(conn)
+            mem_where = ["deleted=0", "needs_review=0", "privacy_tier IN ('shareable', 'redacted')"]
+            mem_params: list[Any] = []
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                mem_params.append(now)
+
+            # Evaluate original links in this read transaction, before trimming
+            # history. Revoked or unreviewed items must not consume a visible slot.
+            mem_where.append(evidence_sql("memory", at_ms=now))
+            mem_rows = conn.execute(
+                f"""SELECT * FROM memories WHERE {' AND '.join(mem_where)}
+                    ORDER BY updated_at DESC, id LIMIT 600""",
+                mem_params,
+            ).fetchall()
+            safe_memories = [store._memory_dict(conn, r) for r in mem_rows]
+            exported_memories_digest = _memory_rows_digest(mem_rows)
+            task_versions = commitment_versions(conn, safe_memories)
+            safe_decisions = [
+                store._decision_dict(conn, r)
+                for r in conn.execute(
+                    f"""SELECT * FROM decisions
+                        WHERE status='active' AND privacy_tier IN ('shareable', 'redacted')
+                          AND {evidence_sql("decision", at_ms=now)}
+                        ORDER BY updated_at DESC, id LIMIT 200"""
+                )
+            ]
         lookup_only = lookup_only_ids(conn, safe_memories + safe_decisions)
         ep_rows = conn.execute(
             f"""SELECT * FROM episodes
@@ -932,7 +1045,8 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         cutoff_ms = now - max(1, max_days) * 86_400_000
         with closing(
             conn.execute(
-                """SELECT id, source, source_id, t_start, t_end, title, body_text, event_json, privacy_tier
+                """SELECT id, source, source_id, t_start, t_end, title, body_text,
+                          body_blob_sha256, event_json, privacy_tier
                    FROM raw_events
                    WHERE deleted=0 AND source='voice'
                      AND privacy_tier IN ('shareable', 'redacted')
@@ -942,7 +1056,11 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 (now, cutoff_ms),
             )
         ) as cursor:
-            reviewed = (event for row in cursor if (event := voice_event(row)))
+            reviewed = (
+                event
+                for row in cursor
+                if (event := voice_event(_resolve_raw_row_body(store, row)))  # type: ignore[arg-type]
+            )
             voice_events = list(islice(reviewed, 10_000))
         voice_events.reverse()
 
@@ -1153,9 +1271,8 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 people.append({**item, "markdown_path": person_md_rel})
             elif kind == "commitment":
                 completed = "completed" in {t.lower() for t in item["tags"]}
-                commitments.append(
-                    {**item, "completed": completed, **task_versions[item["id"]].export()}
-                )
+                ver_export = task_versions[item["id"]].export() if item["id"] in task_versions else {}
+                commitments.append({**item, "completed": completed, **ver_export})
             elif kind in {"preference", "procedure", "workflow"} and not item["project"]:
                 about_me.append(item)
             else:
@@ -1268,6 +1385,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
             ),
             watched_file_stats=watched_file_stats,
             missing_cited_at_capture=len(raw_fetched) != len(cited_raw_ids),
+            markdown_memory_active=md_active,
         )
 
     # All SQLite reads complete and WAL read snapshot released; materialize staged files.

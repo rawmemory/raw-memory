@@ -13,7 +13,7 @@ set -euo pipefail
 
 DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
 PORT="${RAWMEMORY_PORT:-8765}"
-OUT_PATH="/tmp/rawmemory-diagnostics-$(date +%Y%m%d-%H%M%S).txt"
+OUT_PATH=""
 NO_COPY=0
 PRINT_STDOUT=0
 
@@ -52,6 +52,13 @@ elif command -v python3 >/dev/null 2>&1; then
 else
   echo "[error] python3 is required to run privacy-scrubbed diagnostics." >&2
   exit 1
+fi
+
+if [ -z "$OUT_PATH" ]; then
+  OLD_UMASK="$(umask)"
+  umask 077
+  OUT_PATH="$(mktemp "/tmp/rawmemory-diagnostics-$(date +%Y%m%d-%H%M%S).XXXXXX")"
+  umask "$OLD_UMASK"
 fi
 
 "$PY_BIN" - "$DATA_DIR" "$PORT" "$OUT_PATH" <<'PYEOF'
@@ -115,9 +122,12 @@ def run_cmd(args, timeout=5.0):
         return 1, "", str(exc)
 
 
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(url: str, timeout=2.5):
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(url, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         return 0, {"error": scrub(str(exc))}
@@ -299,7 +309,18 @@ text_out = (
     + json.dumps(report, ensure_ascii=False, indent=2)
     + "\n=== END DIAGNOSTICS ===\n"
 )
-out_path.write_text(text_out, encoding="utf-8")
+out_path.parent.mkdir(parents=True, exist_ok=True)
+nofollow = getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fd = -1
+        fh.write(text_out)
+        fh.flush()
+finally:
+    if fd >= 0:
+        os.close(fd)
 PYEOF
 
 chmod 600 "$OUT_PATH" 2>/dev/null || true

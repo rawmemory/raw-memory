@@ -7,7 +7,8 @@ import sqlite3
 from collections.abc import Iterable
 from typing import Any
 
-from .blob_store import chunk_text
+from .blob_store import BlobStore, chunk_text
+from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_raw_body
 from .tokenizer import index_tokens
 
 
@@ -65,11 +66,19 @@ def _headers(conn: sqlite3.Connection, keys: list[str], table: str) -> dict[str,
     return tracked
 
 
-def refresh_headers(conn: sqlite3.Connection, changed: Iterable[str], *, chunks: bool) -> None:
-    """Update derivatives under the caller's transaction, even on a shadow with no blob files."""
+def refresh_headers(
+    conn: sqlite3.Connection,
+    changed: Iterable[str],
+    *,
+    chunks: bool,
+    blobs: BlobStore | None = None,
+) -> None:
+    """Update derivatives under the caller's transaction, resolving L0.5 blobs when available."""
     keys = sorted(set(changed))
     if not keys:
         return
+    eff_blobs = blobs if blobs is not None else blob_store_for_conn(conn)
+    has_blob = has_raw_blob_col(conn)
     heads = _headers(conn, keys, "raw_fts")
     long_keys = (
         [
@@ -80,20 +89,22 @@ def refresh_headers(conn: sqlite3.Connection, changed: Iterable[str], *, chunks:
                 (json.dumps(keys),),
             )
         ]
-        if chunks
+        if (chunks and has_blob)
         else []
     )
     long_heads = _headers(conn, long_keys, "raw_chunks_fts")
+    blob_col = ",r.body_blob_sha256" if has_blob else ""
     rows = conn.execute(
-        """SELECT r.id,r.title,r.body_text,r.project,
+        f"""SELECT r.id,r.title,r.body_text{blob_col},r.project,
            (SELECT json_group_array(anchor) FROM event_anchors WHERE event_id=r.id) AS anchors
            FROM json_each(?) x CROSS JOIN raw_events r WHERE r.id=x.value AND r.deleted=0""",
         (json.dumps(keys),),
     )
     for row in rows:
         key = row["id"]
-        # The inline prefix holds 4096 characters, including the first 1200-character segment.
-        first = (chunk_text(row["body_text"] or "", max_chunks=1) or [""])[0]
+        blob_sha = row["body_blob_sha256"] if has_blob else None
+        full_body = resolve_raw_body(row["body_text"], blob_sha, eff_blobs) or ""
+        first = (chunk_text(full_body, max_chunks=1) or [""])[0]
         title = row["title"] or ""
         project = row["project"] or ""
         if key in heads:

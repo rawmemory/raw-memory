@@ -35,6 +35,7 @@ from .entity_registry import (
 from .evidence_visibility import (
     episode_scope_sql,
     evidence_sql,
+    has_raw_blob_col,
     hide_withheld_successors,
     ordinary_source,
     raw_scope_sql,
@@ -1318,13 +1319,20 @@ def history_scope_sql(alias: str, at_ms: int, *, meeting: bool = False) -> str:
     return f"{scope} AND ({ttl} IS NULL OR {ttl}>{int(at_ms)} OR {published}{scheduled})"
 
 
-def _visible_raw_sql(alias: str, at_ms: int, *, agent: bool) -> str:
+def _visible_raw_sql(
+    alias: str, at_ms: int, *, agent: bool, has_blob_col: bool = False
+) -> str:
     p = f"{alias}." if alias else ""
     if not agent:
         return f"{p}deleted = 0"
+    voice_call = (
+        f"rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier, {p}body_blob_sha256)"
+        if has_blob_col
+        else f"rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier)"
+    )
     return (
         f"{p}deleted = 0 AND {history_scope_sql(alias, at_ms)} "
-        f"AND ({p}source != 'voice' OR rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier) >= 1)"
+        f"AND ({p}source != 'voice' OR {voice_call} >= 1)"
     )
 
 
@@ -1337,7 +1345,9 @@ def _fetch_visible_raw_map(
 ) -> dict[str, sqlite3.Row]:
     if not raw_ids:
         return {}
-    scope_sql = _visible_raw_sql("r", at_ms, agent=agent)
+    has_blob = has_raw_blob_col(conn)
+    scope_sql = _visible_raw_sql("r", at_ms, agent=agent, has_blob_col=has_blob)
+    blob_col = ", r.body_blob_sha256" if has_blob else ""
     out: dict[str, sqlite3.Row] = {}
     ordered = sorted(raw_ids)
     for start in range(0, len(ordered), 300):
@@ -1345,7 +1355,7 @@ def _fetch_visible_raw_map(
         rows = conn.execute(
             f"""SELECT r.id, r.source, r.kind, r.actor, r.project, r.episode_id,
                        r.t_start, r.t_end, r.valid_until, r.privacy_tier,
-                       r.title, r.body_text, r.locator, r.event_json
+                       r.title, r.body_text{blob_col}, r.locator, r.event_json
                 FROM json_each(?) AS ids
                 CROSS JOIN raw_events AS r ON r.id = ids.value
                 WHERE {scope_sql}""",

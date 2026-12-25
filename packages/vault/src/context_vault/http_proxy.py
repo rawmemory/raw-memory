@@ -17,17 +17,18 @@ Security invariants (fail-closed):
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import json
 import re
 import secrets
 import socket
+import ssl
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from context_hub.models import now_ms
 
@@ -44,6 +45,20 @@ _VALID_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
 _LOCAL_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_BLOCKED_REQUEST_HEADERS: frozenset[str] = frozenset(
+    {
+        "host",
+        "transfer-encoding",
+        "content-length",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+    }
+)
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 HttpTransport = Callable[
     [str, str, dict[str, str], bytes | None, float],
@@ -51,9 +66,54 @@ HttpTransport = Callable[
 ]
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
+def _is_blocked_request_header(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low in _BLOCKED_REQUEST_HEADERS or low.startswith("proxy-")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to an already-validated IP address (eliminates DNS rebinding TOCTOU)."""
+
+    def __init__(self, host: str, port: int, *, pinned_ip: str, timeout: float) -> None:
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a validated IP while preserving TLS SNI, cert verification, and Host header."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_ip: str,
+        timeout: float,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        ssl_ctx = context or ssl.create_default_context()
+        super().__init__(host, port=port, timeout=timeout, context=ssl_ctx)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except BaseException:
+            with suppress(OSError):
+                raw_sock.close()
+            raise
 
 
 def _has_ctl_chars(text: str) -> bool:
@@ -61,8 +121,17 @@ def _has_ctl_chars(text: str) -> bool:
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_blocked_ip(ip.ipv4_mapped)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_ip(ip.ipv4_mapped)
+        if ip in _NAT64_WELL_KNOWN_NET or ip in _NAT64_LOCAL_NET:
+            return True
+        if ip.sixtofour is not None and _is_blocked_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if _is_blocked_ip(server_ip) or _is_blocked_ip(client_ip):
+                return True
     return bool(
         ip.is_private
         or ip.is_loopback
@@ -79,13 +148,15 @@ def _is_local_hostname(hostname: str) -> bool:
     return h in _LOCAL_HOSTNAMES or any(h.endswith(sfx) for sfx in _LOCAL_SUFFIXES)
 
 
-def _verify_public_hostname(hostname: str, port: int) -> None:
+def _verify_public_hostname(hostname: str, port: int) -> list[str]:
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise PermissionError(f"DNS resolution failed for '{hostname}' (fail-closed)") from exc
     if not infos:
         raise PermissionError(f"DNS returned no addresses for '{hostname}' (fail-closed)")
+    pinned_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         sockaddr = info[4]
         raw_ip = str(sockaddr[0]).split("%", 1)[0]
@@ -97,6 +168,24 @@ def _verify_public_hostname(hostname: str, port: int) -> None:
             raise PermissionError(
                 f"Blocked non-public resolved IP '{ip_obj}' for host '{hostname}' (SSRF guard)"
             )
+        ip_str = str(ip_obj)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            pinned_ips.append(ip_str)
+    if not pinned_ips:
+        raise PermissionError(f"DNS returned no usable addresses for '{hostname}' (fail-closed)")
+    return pinned_ips
+
+
+def _resolve_hostname_allow_private(hostname: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise PermissionError(f"DNS resolution failed for '{hostname}'") from exc
+    ips = list(dict.fromkeys(str(info[4][0]).split("%", 1)[0] for info in infos))
+    if not ips:
+        raise PermissionError(f"DNS returned no addresses for '{hostname}'")
+    return ips
 
 
 def validate_proxy_target(
@@ -201,6 +290,8 @@ def validate_http_templates(
         hv = str(v)
         if not _HEADER_NAME_RE.match(hk) or _has_ctl_chars(hv) or "\n" in hv or "\r" in hv:
             raise ValueError(f"Invalid or unsafe HTTP header {hk!r}")
+        if _is_blocked_request_header(hk):
+            raise PermissionError(f"Blocked forbidden HTTP request header {hk!r} (fail-closed)")
         _scan(hv)
     if body is not None:
         _scan(str(body))
@@ -542,12 +633,15 @@ def execute_allowlisted_http_request(
     rendered_headers: dict[str, str] = {}
     secret_header_values: list[str] = []
     for hk, hv in (headers or {}).items():
+        hk_str = str(hk)
+        if _is_blocked_request_header(hk_str):
+            raise PermissionError(f"Blocked forbidden HTTP request header {hk_str!r} (fail-closed)")
         hv_str = str(hv)
         has_var = bool(_VALID_PLACEHOLDER_RE.search(hv_str))
         rendered_val = _sub(hv_str, url_encode=False)
         if _has_ctl_chars(rendered_val) or "\r" in rendered_val or "\n" in rendered_val:
             raise ValueError(f"Rendered header {hk!r} contains unsafe control characters")
-        rendered_headers[str(hk)] = rendered_val
+        rendered_headers[hk_str] = rendered_val
         if has_var:
             secret_header_values.append(rendered_val)
 
@@ -603,8 +697,12 @@ def execute_allowlisted_http_request(
     if uploaded_raw_blobs:
         needles.extend(_expand_attachment_redaction_needles(uploaded_raw_blobs, cap))
 
-    if transport is None and not allow_private_network:
-        _verify_public_hostname(target["hostname"], int(target["port"]))
+    pinned_ips: list[str] = []
+    if transport is None:
+        if allow_private_network:
+            pinned_ips = _resolve_hostname_allow_private(target["hostname"], int(target["port"]))
+        else:
+            pinned_ips = _verify_public_hostname(target["hostname"], int(target["port"]))
 
     status_code = 0
     raw_resp_headers: dict[str, str] = {}
@@ -626,30 +724,51 @@ def execute_allowlisted_http_request(
             safe_err = redact_secrets(str(exc), needles)
             raise RuntimeError(f"Controlled HTTP proxy transport error: {safe_err}") from None
     else:
-        req = Request(
-            rendered_url,
-            data=body_bytes,
-            headers=rendered_headers,
-            method=target["method"],
-        )
-        opener = build_opener(ProxyHandler({}), _NoRedirect())
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                status_code = int(getattr(resp, "status", 200) or 200)
-                raw_resp_headers = {str(k): str(v) for k, v in resp.headers.items()}
-                raw_resp_bytes = resp.read(cap + 1)
-        except HTTPError as exc:
-            status_code = int(exc.code)
-            redirect_blocked = 300 <= status_code < 400
-            raw_resp_headers = {str(k): str(v) for k, v in (exc.headers.items() if exc.headers else [])}
+        parsed_rendered = urlsplit(rendered_url)
+        req_target = parsed_rendered.path or "/"
+        if parsed_rendered.query:
+            req_target = f"{req_target}?{parsed_rendered.query}"
+        last_exc: Exception | None = None
+        connected_ok = False
+        for pinned_ip in pinned_ips:
+            conn: http.client.HTTPConnection
+            if target["scheme"] == "https":
+                conn = _PinnedHTTPSConnection(
+                    target["hostname"],
+                    int(target["port"]),
+                    pinned_ip=pinned_ip,
+                    timeout=timeout,
+                )
+            else:
+                conn = _PinnedHTTPConnection(
+                    target["hostname"],
+                    int(target["port"]),
+                    pinned_ip=pinned_ip,
+                    timeout=timeout,
+                )
             try:
-                raw_resp_bytes = exc.read(cap + 1)
-            except Exception:
-                raw_resp_bytes = b""
+                conn.request(
+                    target["method"],
+                    req_target,
+                    body=body_bytes,
+                    headers=rendered_headers,
+                )
+                resp = conn.getresponse()
+                status_code = int(resp.status)
+                redirect_blocked = 300 <= status_code < 400
+                raw_resp_headers = {str(k): str(v) for k, v in resp.getheaders()}
+                raw_resp_bytes = resp.read(cap + 1)
+                connected_ok = True
+                break
+            except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
+                last_exc = exc
+                if isinstance(exc, ssl.SSLError):
+                    break
             finally:
-                exc.close()
-        except (URLError, OSError, TimeoutError) as exc:
-            safe_err = redact_secrets(str(exc), needles)
+                with suppress(Exception):
+                    conn.close()
+        if not connected_ok:
+            safe_err = redact_secrets(str(last_exc or "connection failed"), needles)
             raise RuntimeError(f"Controlled HTTP proxy request failed: {safe_err}") from None
 
     truncated = len(raw_resp_bytes) > cap

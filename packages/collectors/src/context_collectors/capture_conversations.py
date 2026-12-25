@@ -210,12 +210,33 @@ def _batches(root: Path, provider: str, job: Job):
         # No need to read .project_root for this comparison.
         yield parsers.parse_gemini_export(json.loads(path.read_bytes())), 0, 0
     elif provider in _DATABASES:
-        with parsers.sqlite_chat_progress({}) as progress:
-            if provider == "cursor":
-                turns, _ = parsers.parse_cursor_db(path, workspaces_dir=None)
-            else:
-                turns, _ = parsers.parse_opencode_db(path)
-        yield turns, 0, progress.get("pending_bodies", 0)
+        copy_meta: dict[str, object] = {}
+
+        def _read_snapshot(snapshot: sqlite3.Connection) -> tuple[list[RawEventIn], int]:
+            if copy_meta.get("wal_copy_failed"):
+                raise EOFError("SQLite WAL snapshot incomplete")
+            snapshot.execute("PRAGMA query_only = ON")
+            if stop := audit._stop.get():
+                snapshot.set_progress_handler(stop.is_set, 4096)
+
+            def _check_cancel() -> None:
+                audit._check(root, "ai_chat")
+
+            _check_cancel()
+            with parsers.sqlite_chat_progress({}) as progress:
+                if provider == "cursor":
+                    turns, _ = parsers.parse_cursor_db(
+                        path, workspaces_dir=None, conn=snapshot, check_cancel=_check_cancel,
+                    )
+                else:
+                    turns, _ = parsers.parse_opencode_db(
+                        path, conn=snapshot, check_cancel=_check_cancel,
+                    )
+            _check_cancel()
+            return turns, progress.get("pending_bodies", 0)
+
+        turns, pending_bodies = audit._snapshot_sqlite_run(path, _read_snapshot, meta=copy_meta)
+        yield turns, 0, pending_bodies
     else:
         yield from _transcript(root, provider, path, size)
 
@@ -262,6 +283,8 @@ def _others(
         except FileNotFoundError:
             yield "changed_during_read"
         except Exception:
+            # Propagate cancellation/pause (e.g. sqlite3.OperationalError from progress handler).
+            audit._check(root, "ai_chat")
             # Neither parser exceptions nor source paths are owner results.
             yield "read_errors"
 

@@ -432,10 +432,19 @@ def test_nearby_turns_refuse_tied_unordered_borders_and_foreign_project(tmp_path
     raw = RawContext(hub)
     hub.ingest_event(ev("a", 1))
     hub.ingest_event(ev("b", 1))
-    hub.ingest_event(ev("c", 2, project="elsewhere"))
-    pin = raw.expand("ev_b")
+    hub.ingest_event(ev("m", 2))
+    hub.ingest_event(ev("c", 3, project="elsewhere"))
+
+    # A tied anchor without turn_index must not use storage ID ('ev_a' < 'ev_b') to order either side.
+    pin_tied = raw.expand("ev_b")
+    view_tied = around(raw, pin_tied["id"], pin_tied["stamp"])
+    assert [i["id"] for i in view_tied["items"]] == ["ev_b"]
+    assert (view_tied["before"], view_tied["after"]) == ("unordered", "unordered")
+
+    # An ordered anchor stops at an earlier tied unordered border and at a later foreign-project boundary.
+    pin = raw.expand("ev_m")
     view = around(raw, pin["id"], pin["stamp"])
-    assert [i["id"] for i in view["items"]] == ["ev_b"]
+    assert [i["id"] for i in view["items"]] == ["ev_m"]
     assert (view["before"], view["after"]) == ("unordered", "boundary")
 
 

@@ -39,9 +39,31 @@ from typing import Any
 from context_hub.atomic_io import ensure_valid_tempdir
 
 from ..runtime import CheckpointBackend
+from .icloud import INBOX_AUDIO_SUFFIXES
 
 PACKET_SUFFIX = ".ctxaudio.zip"
 DEFAULT_AAC_BITRATE = 48_000  # ~360 KB/min, ~31x smaller than 11.25 MB/min 48kHz Float32 CAF
+_MAX_PACKET_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
+_MAX_PACKET_AUDIO_BYTES = 128 * 1024 * 1024  # 128 MiB
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    """Decompress a single ZIP member with a strict uncompressed byte cap (anti zip-bomb)."""
+    info = zf.getinfo(name)
+    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+        raise ValueError(f"Symlink member rejected in audio packet: {name}")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"Audio packet member exceeds maximum allowed size ({max_bytes} bytes)")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _sha256_file(path: Path) -> str:
@@ -199,9 +221,19 @@ def unpack_audio_packet(packet_bytes: bytes, inbox_dir: Path) -> dict[str, Any]:
             names = zf.namelist()
             if "manifest.json" not in names:
                 raise ValueError("Packet missing manifest.json")
-            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            manifest_raw = _read_zip_member_bounded(zf, "manifest.json", _MAX_PACKET_MANIFEST_BYTES)
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("Invalid manifest object in audio packet")
             seg_id = str(manifest.get("id") or "").strip()
-            if not seg_id or "/" in seg_id or "\\" in seg_id or ".." in seg_id:
+            if (
+                not seg_id
+                or seg_id.startswith(".")
+                or "/" in seg_id
+                or "\\" in seg_id
+                or ".." in seg_id
+                or any(ord(ch) < 32 for ch in seg_id)
+            ):
                 raise ValueError("Invalid segment ID in packet manifest")
             audio_name = Path(str(manifest.get("fileName") or "")).name
             if not audio_name or audio_name not in names:
@@ -210,13 +242,16 @@ def unpack_audio_packet(packet_bytes: bytes, inbox_dir: Path) -> dict[str, Any]:
                 if not other:
                     raise ValueError("Packet missing audio payload")
                 audio_name = other[0]
-            audio_bytes = zf.read(audio_name)
-            expected_sha = manifest.get("sha256")
-            actual_sha = hashlib.sha256(audio_bytes).hexdigest()
+            audio_suffix = Path(audio_name).suffix.lower()
+            if audio_suffix not in INBOX_AUDIO_SUFFIXES:
+                raise ValueError(f"Unsupported audio suffix in packet: {audio_suffix or '(none)'}")
+            audio_bytes = _read_zip_member_bounded(zf, audio_name, _MAX_PACKET_AUDIO_BYTES)
+            expected_sha = str(manifest.get("sha256") or "").strip().lower()
+            actual_sha = hashlib.sha256(audio_bytes).hexdigest().lower()
             if expected_sha and actual_sha != expected_sha:
                 raise ValueError(f"Audio SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
 
-            safe_audio_name = f"{seg_id}{Path(audio_name).suffix or '.m4a'}"
+            safe_audio_name = f"{seg_id}{audio_suffix}"
             manifest["fileName"] = safe_audio_name
             manifest["sha256"] = actual_sha
             manifest["byteCount"] = len(audio_bytes)
@@ -520,6 +555,7 @@ class GoogleDriveAudioTransport:
             report.elapsed_ms = round((time.perf_counter() - t0) * 1000)
             return report
 
+        had_error = False
         for f in files:
             name = str(f.get("name") or "")
             fid = str(f.get("id") or "")
@@ -532,22 +568,26 @@ class GoogleDriveAudioTransport:
             try:
                 raw = self._request("GET", f"{self.DRIVE_API}/files/{fid}?alt=media")
                 if f.get("sha256Checksum"):
-                    actual = hashlib.sha256(raw).hexdigest()
-                    if actual != f["sha256Checksum"]:
+                    actual = hashlib.sha256(raw).hexdigest().lower()
+                    if actual != str(f["sha256Checksum"]).strip().lower():
                         raise ValueError("Google Drive sha256Checksum mismatch")
                 unpack_audio_packet(raw, inbox_dir)
                 seen_ids[fid] = checksum
                 report.downloaded += 1
             except Exception as exc:  # noqa: BLE001
+                had_error = True
                 report.errors.append(f"{name}: {exc}")
 
+        # Never advance change_token past failed files — retain prior token so failed files retry,
+        # while persisting seen_ids for files that succeeded.
+        saved_token = change_token if had_error else next_token
         if checkpoints is not None:
             checkpoints.put(
                 "audio_cloud",
                 cp_key,
-                cursor={"change_token": next_token, "seen_ids": seen_ids},
+                cursor={"change_token": saved_token, "seen_ids": seen_ids},
             )
-        report.cursor = next_token
+        report.cursor = saved_token
         report.elapsed_ms = round((time.perf_counter() - t0) * 1000)
         return report
 
@@ -698,7 +738,11 @@ def build_audio_soak_report(
         companion_info["status_parse_error"] = status_parse_error
 
     # 2. Inbox segments integrity, compression ratio, latency & sequence gaps
-    sidecars = sorted(p for p in inbox.glob("*.json") if p.is_file() and not p.is_symlink()) if inbox.is_dir() else []
+    sidecars = (
+        sorted(p for p in inbox.glob("*.json") if p.is_file() and not p.is_symlink())
+        if (inbox.is_dir() and not inbox.is_symlink())
+        else []
+    )
     missing_audio: list[str] = []
     sha_mismatches: list[str] = []
     parse_errors: list[str] = []
@@ -719,7 +763,7 @@ def build_audio_soak_report(
         seg_id = str(m.get("id") or meta_path.stem)
         fname = str(m.get("fileName") or f"{seg_id}.m4a")
         audio_path = inbox / Path(fname).name
-        if not audio_path.is_file():
+        if audio_path.is_symlink() or not audio_path.is_file():
             missing_audio.append(seg_id)
             continue
 

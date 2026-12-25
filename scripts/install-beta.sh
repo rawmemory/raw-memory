@@ -8,9 +8,16 @@
 
 set -euo pipefail
 
-RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-v0.5.0-beta.9}"
-BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/rawmemory/raw-memory/releases/download/${RELEASE_TAG}}"
+RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/context-instrumentality-project}"
+DEFAULT_RELEASE_TAG="v0.5.0-beta.9"
+RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-${DEFAULT_RELEASE_TAG}}"
+BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}}"
+FALLBACK_EXPLICIT=0
+if [ -n "${RAWMEMORY_FALLBACK_BASE_URL+x}" ]; then FALLBACK_EXPLICIT=1; fi
 FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
+if [ "$RELEASE_TAG" != "$DEFAULT_RELEASE_TAG" ] && [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
+  FALLBACK_BASE_URL=""
+fi
 LOCAL_DIR=""
 WHEELHOUSE=""
 DATA_DIR="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
@@ -24,7 +31,8 @@ NO_LAUNCH=0
 DRY_RUN=0
 
 WHEEL_FILE="context_instrumentality-0.5.0b9-py3-none-any.whl"
-MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
+LEGACY_MV3_FILE="read-for-agent-mv3-v0.5.0.zip"
+MV3_FILE="${RAWMEMORY_MV3_FILE:-${LEGACY_MV3_FILE}}"
 DMG_FILE="RawMemory-v0.5.0-beta.9-darwin-arm64.dmg"
 CLIP_FILE="Clip-for-Agent-v0.1.5-darwin-arm64.zip"
 CLIP_EXPECTED_VERSION="0.1.5"
@@ -36,15 +44,52 @@ derive_release_filenames() {
   local tag="$1"
   local clean="${tag#v}"
   local pep440="$clean"
+  local semver_core=""
   if [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
-    pep440="${BASH_REMATCH[1]}b${BASH_REMATCH[2]}"
+    semver_core="${BASH_REMATCH[1]}"
+    pep440="${semver_core}b${BASH_REMATCH[2]}"
   elif [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-alpha\.([0-9]+)$ ]]; then
-    pep440="${BASH_REMATCH[1]}a${BASH_REMATCH[2]}"
+    semver_core="${BASH_REMATCH[1]}"
+    pep440="${semver_core}a${BASH_REMATCH[2]}"
   elif [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-rc\.([0-9]+)$ ]]; then
-    pep440="${BASH_REMATCH[1]}rc${BASH_REMATCH[2]}"
+    semver_core="${BASH_REMATCH[1]}"
+    pep440="${semver_core}rc${BASH_REMATCH[2]}"
+  elif [[ "$clean" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    semver_core="${BASH_REMATCH[1]}"
   fi
   WHEEL_FILE="context_instrumentality-${pep440}-py3-none-any.whl"
   DMG_FILE="RawMemory-${tag}-darwin-arm64.dmg"
+  if [ -z "${RAWMEMORY_MV3_FILE:-}" ] && [ -n "$semver_core" ]; then
+    MV3_FILE="read-for-agent-mv3-v${semver_core}.zip"
+  fi
+}
+
+derive_mv3_from_local_manifest() {
+  local dir="$1"
+  local manifest_path=""
+  if [ -n "${RAWMEMORY_MV3_FILE:-}" ]; then
+    return 0
+  fi
+  if [ -f "$dir/MANIFEST.json" ]; then
+    manifest_path="$dir/MANIFEST.json"
+  elif [ -f "$(dirname "$dir")/MANIFEST.json" ]; then
+    manifest_path="$(dirname "$dir")/MANIFEST.json"
+  fi
+  if [ -n "$manifest_path" ] && command -v python3 >/dev/null 2>&1; then
+    local found_mv3=""
+    found_mv3="$(python3 - "$manifest_path" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+for art in data.get("artifacts") or []:
+    if isinstance(art, dict) and art.get("kind") == "browser_mv3_zip" and art.get("path"):
+        print(pathlib.Path(str(art["path"])).name)
+        break
+PY
+)"
+    if [ -n "$found_mv3" ] && [[ "$found_mv3" =~ ^read-for-agent-mv3-[A-Za-z0-9._-]+\.zip$ ]]; then
+      MV3_FILE="$found_mv3"
+    fi
+  fi
 }
 derive_release_filenames "$RELEASE_TAG"
 
@@ -72,16 +117,23 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --tag)
       RELEASE_TAG="$2"
-      BASE_URL="https://github.com/rawmemory/context-instrumentality-project/releases/download/${RELEASE_TAG}"
+      BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}"
+      if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
+        FALLBACK_BASE_URL=""
+      fi
       derive_release_filenames "$RELEASE_TAG"
       shift 2
       ;;
     --base-url)
       BASE_URL="${2%/}"
+      if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
+        FALLBACK_BASE_URL=""
+      fi
       shift 2
       ;;
     --local-dir)
       LOCAL_DIR="$2"
+      derive_mv3_from_local_manifest "$LOCAL_DIR"
       shift 2
       ;;
     --wheelhouse)
@@ -336,9 +388,11 @@ fetch_asset() {
   fi
 
   log "Downloading ${filename}..."
+  local asset_source_url="$BASE_URL"
   if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${BASE_URL}/${filename}"; then
     if [ -n "${FALLBACK_BASE_URL:-}" ] && [ "$FALLBACK_BASE_URL" != "$BASE_URL" ]; then
       warn "Primary download failed for ${filename}; retrying via rawmemory.app edge mirror..."
+      asset_source_url="$FALLBACK_BASE_URL"
       if ! curl --http1.1 -fL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 15 --speed-time 15 --speed-limit 4096 --max-time 120 -o "$dst" "${FALLBACK_BASE_URL}/${filename}"; then
         if [ "$required" -eq 1 ]; then
           fail "Failed to download required asset: ${filename}"
@@ -352,8 +406,7 @@ fetch_asset() {
       return 1
     fi
   fi
-  if curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${BASE_URL}/${filename}.sha256" 2>/dev/null \
-    || curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${FALLBACK_BASE_URL}/${filename}.sha256" 2>/dev/null; then
+  if curl --http1.1 -fsL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 20 -o "$sha_dst" "${asset_source_url}/${filename}.sha256" 2>/dev/null; then
     verify_sha256 "$dst" "$sha_dst"
   else
     fail "No SHA-256 for downloaded asset: $filename"
@@ -396,7 +449,13 @@ RUNTIME_PY="$RUNTIME_DIR/bin/python"
 
 # Preflight the complete required download before touching any previous runtime.
 WHEEL_PATH="$(fetch_asset "$WHEEL_FILE" 1)"
-MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
+if [ "$MV3_FILE" != "$LEGACY_MV3_FILE" ]; then
+  if ! MV3_ZIP="$(fetch_asset "$MV3_FILE" 0)"; then
+    MV3_ZIP="$(fetch_asset "$LEGACY_MV3_FILE" 1)"
+  fi
+else
+  MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
+fi
 EXT_DST="$DATA_DIR/extensions/browser/dist"
 prepare_slot "$EXT_DST"
 EXT_SLOT="$SLOT"

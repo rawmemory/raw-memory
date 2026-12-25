@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   python-and-guards:
     runs-on: ubuntu-latest
@@ -18,12 +21,14 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
       - name: Install Python dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
       - name: Install browser extension deps for JSDOM UI smoke
         working-directory: extensions/browser
         run: npm ci
       - name: Lint with ruff
         run: uv run ruff check .
+      - name: Syntax-check shell scripts
+        run: bash -n scripts/*.sh native/RawMemoryApp/scripts/build_app.sh
       - name: Syntax-check modular Workbench JS assets
         run: |
           for f in packages/eval/src/context_eval/workbench_assets/*.js; do
@@ -31,18 +36,40 @@ jobs:
           done
       - name: Run full pytest suite (incl. security, neutrality & JSDOM guards)
         run: uv run pytest -q
-      - name: Verify Python wheel build includes workbench_assets
+      - name: Verify Python wheel build includes workbench_assets, bundled skills & benchmarks
         run: |
+          rm -rf dist/ci-wheel
           uv build --wheel --out-dir dist/ci-wheel
           python3 -c '
-          import zipfile, glob
+          import glob, pathlib, zipfile
           whl = glob.glob("dist/ci-wheel/*.whl")[0]
           with zipfile.ZipFile(whl) as zf:
               names = set(zf.namelist())
           assert "context_eval/workbench_assets/index.html" in names
           assert "context_eval/workbench_assets/channels.js" in names
+          assert "context_eval/bundled_benchmarks/rawmemory_bench_v1.json" in names
+          assert "context_eval/bundled_benchmarks/manifest.json" in names
+          assert "context_hub/agent_assets/context-recall/SKILL.md" in names
+          for skill_md in pathlib.Path("skills").glob("*/SKILL.md"):
+              expected = f"context_hub/bundled_skills/{skill_md.parent.name}/SKILL.md"
+              assert expected in names, f"Missing {expected} in {whl}"
           print("Wheel verified:", whl)
           '
+
+  remote-mcp-edge:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/remote-mcp-edge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax-check & test remote-mcp-edge
+        run: |
+          npm run check
+          npm test
 
   macos-app:
     runs-on: macos-15

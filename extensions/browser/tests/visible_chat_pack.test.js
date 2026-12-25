@@ -22,6 +22,9 @@ it('only adds a manual file reader to a staged desktop copy, without expanding o
     cpSync(join(dir, 'dist'), join(dir, 'manual'), { recursive: true });
     const extra = await addManualSaving(dir, join(dir, 'manual'));
     const output = JSON.parse(read('manual', 'manifest.json'));
+    const { validateManifest } = await import('../scripts/release_manifest.mjs');
+    expect(() => validateManifest(output, [...files, ...extra])).not.toThrow();
+    expect(() => validateManifest({ ...output, description: 'x'.repeat(133) }, [...files, ...extra])).toThrow();
     expect(extra).toEqual(['visible-content.js', 'visible-popup.js']);
     expect(files).toHaveLength(9);
     expect(output.permissions).toEqual(desktop.permissions);

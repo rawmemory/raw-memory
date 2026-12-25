@@ -6,12 +6,14 @@ import json
 import re
 import sqlite3
 from datetime import UTC, date, datetime, time
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import live_state
 from .agent_catalog import is_vault_lookup
 from .agent_pause import paused as paused
+from .blob_store import BlobStore
 from .context_stream import RawContext, _eligible, event_stamp, public_id
 from .evidence_visibility import ordinary_source, raw_scope_sql
 from .markdown_sync import estimate_text_tokens
@@ -254,12 +256,121 @@ def _live(store: HubStore, conn: sqlite3.Connection, now: int, project: str | No
             [r for _, r in sorted(work, key=lambda p: -p[0])], intervals)
 
 
+def _card_valid_at_ms(card: Any, fallback_ms: int) -> int:
+    as_of = str(getattr(card, "as_of", None) or "").strip()
+    if as_of:
+        try:
+            if len(as_of) == 10 and as_of[4] == "-" and as_of[7] == "-":
+                d = date.fromisoformat(as_of)
+                # Align date-only `as_of` with md_memory._today_iso() (local civil date).
+                return int(datetime.combine(d, time.min).astimezone().timestamp() * 1000)
+            dt = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            return int(dt.timestamp() * 1000)
+        except ValueError:
+            pass
+    return fallback_ms
+
+
+def _has_markdown_memory_dir(data_dir: Path | str) -> bool:
+    """Stdlib-only check matching `is_markdown_memory_active` so cold-start reads skip YAML/bridge imports."""
+    mem_dir = Path(data_dir).expanduser() / "memory"
+    if mem_dir.is_symlink() or not mem_dir.is_dir():
+        return False
+    for marker in ("MEMORY.md", ".raw-memory-manifest.json"):
+        p = mem_dir / marker
+        if p.is_file() and not p.is_symlink():
+            return True
+    for sub in ("user", "projects", "decisions"):
+        sub_dir = mem_dir / sub
+        if (
+            sub_dir.is_dir()
+            and not sub_dir.is_symlink()
+            and any(p.is_file() and not p.is_symlink() for p in sub_dir.rglob("*.md"))
+        ):
+            return True
+    return False
+
+
 def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool, query: str):
+    from .evidence_visibility import lookup_only_ids
+
+    candidates: list[dict[str, Any]] = []
+    md_cards: list[Any] | None = None
+    if not store.in_memory and _has_markdown_memory_dir(store.data_dir):
+        from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
+
+        if is_markdown_memory_active(store.data_dir):
+            md_cards = load_active_markdown_cards(
+                store.data_dir,
+                kind="decision",
+                allow_local_only=False,
+                conn=conn,
+            )
+    if md_cards is not None:
+        sql_by_id: dict[str, sqlite3.Row] = {}
+        if md_cards:
+            card_ids = [c.id for c in md_cards]
+            for r in conn.execute(
+                """SELECT id, authority, valid_at, invalid_at, superseded_by, status, privacy_tier
+                   FROM decisions
+                   WHERE id IN (SELECT value FROM json_each(?))""",
+                (compact_json(card_ids),),
+            ).fetchall():
+                sql_by_id[str(r["id"])] = r
+        for card in md_cards:
+            if cloud and str(card.privacy_tier or "").strip().lower() != "shareable":
+                continue
+            if project:
+                c_proj = store.project_resolver.resolve_scope(card.project) if card.project else None
+                if c_proj != project and card.project != project:
+                    continue
+            sql_row = sql_by_id.get(card.id)
+            if sql_row is not None:
+                if (
+                    sql_row["authority"] != "user_confirmed"
+                    or sql_row["status"] != "active"
+                    or sql_row["valid_at"] > now
+                    or sql_row["superseded_by"]
+                    or (sql_row["invalid_at"] is not None and sql_row["invalid_at"] <= now)
+                    or (cloud and sql_row["privacy_tier"] != "shareable")
+                ):
+                    continue
+                valid_at_val: int | None = int(sql_row["valid_at"])
+                sort_ts = valid_at_val
+            else:
+                # Manual / Markdown-only decision cards are owner/agent-recorded; require non-future timestamp.
+                valid_at_val = None
+                sort_ts = _card_valid_at_ms(card, 0)
+            stmt = (card.body or card.summary or card.title or "").strip()
+            candidates.append(
+                {
+                    "id": card.id,
+                    "statement": stmt,
+                    "project": card.project,
+                    "evidence_ids": list(card.evidence_ids),
+                    "valid_at": valid_at_val,
+                    "_card": card,
+                    "_sort_key": (sort_ts, str(card.updated_at or ""), str(card.id)),
+                }
+            )
+        # Order Markdown decisions newest-first (matching SQLite `ORDER BY valid_at DESC`) before capping at 5.
+        candidates.sort(key=lambda item: item["_sort_key"], reverse=True)
+    else:
+        for d in store.list_decisions(project=project, status="active", limit=30, agent=True, for_index=True):
+            if (d["authority"] != "user_confirmed" or d["valid_at"] > now or d.get("superseded_by")
+                    or (d["invalid_at"] is not None and d["invalid_at"] <= now)
+                    or (cloud and d["privacy_tier"] != "shareable")):
+                continue
+            candidates.append(d)
+
+    # Enforce index-level voice policy (`rm_voice_in_index`) consistently across SQLite and Markdown cards.
+    blocked_voice_ids = lookup_only_ids(conn, candidates) if candidates else set()
+
     items = []
-    for d in store.list_decisions(project=project, status="active", limit=30, agent=True, for_index=True):
-        if (d["authority"] != "user_confirmed" or d["valid_at"] > now or d.get("superseded_by")
-                or (d["invalid_at"] is not None and d["invalid_at"] <= now)
-                or (cloud and d["privacy_tier"] != "shareable")):
+    for d in candidates:
+        if d["id"] in blocked_voice_ids:
             continue
         ids = d["evidence_ids"]
         if not ids or len(ids) > 32 or not _matches(query, d["statement"], d["project"]):
@@ -282,17 +393,39 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
             continue
         # Entire decision is checked. Carry one pinned starting point for optional expansion.
         row = rows[0]
+        valid_at = d["valid_at"]
+        if valid_at is None:
+            valid_at = _card_valid_at_ms(d.get("_card"), int(row["t_start"]))
+            if valid_at > now:
+                continue
         items.append({
             "type": "decision", "title": _clean(d["statement"]), "project": _clean(d["project"], 64),
             "decision_id": public_id(d["id"]), "id": public_id(row["id"]), "stamp": event_stamp(row),
-            "at": _iso(d["valid_at"]),
+            "at": _iso(valid_at),
         })
         if len(items) == 5:
             break
     return items
 
 
-def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, now: int) -> bool:
+def _blobs_for_conn(conn: sqlite3.Connection) -> BlobStore | None:
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                return BlobStore(Path(str(row[2])).parent / "blobs", create=False)
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    return None
+
+
+def _superseded_ticket(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    text: str,
+    now: int,
+    *,
+    blobs: BlobStore | None = None,
+) -> bool:
     """Another thread may supersede the last ask. Suppression never reveals its content."""
     from .todo_signals import ticket_refs
 
@@ -301,17 +434,39 @@ def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, no
         return False
     if len(tickets) != 1 or not row["project"]:
         return True
+    ticket = next(iter(tickets))
     # Only validated [A-Z0-9-] reaches GLOB. Use the same token boundaries
     # as extraction so an update to JOB-120 cannot suppress JOB-12.
-    pattern = f"*[^A-Za-z0-9]{next(iter(tickets))}[^A-Za-z0-9]*"
-    return bool(conn.execute(
+    pattern = f"*[^A-Za-z0-9]{ticket}[^A-Za-z0-9]*"
+    if conn.execute(
         """SELECT 1 FROM raw_events WHERE project=? AND id<>? AND t_start BETWEEN ? AND ?
            AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
-           AND ((' ' || upper(title) || ' ') GLOB ? OR (' ' || upper(body_text) || ' ') GLOB ?
-                OR NULLIF(body_blob_sha256,'') IS NOT NULL)
+           AND ((' ' || upper(title) || ' ') GLOB ? OR (' ' || upper(body_text) || ' ') GLOB ?)
            LIMIT 1""",
         (row["project"], row["id"], row["t_start"], now, pattern, pattern),
-    ).fetchone())
+    ).fetchone():
+        return True
+    blob_rows = conn.execute(
+        """SELECT body_blob_sha256 FROM raw_events WHERE project=? AND id<>? AND t_start BETWEEN ? AND ?
+           AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
+           AND NULLIF(body_blob_sha256,'') IS NOT NULL""",
+        (row["project"], row["id"], row["t_start"], now),
+    ).fetchall()
+    if not blob_rows:
+        return False
+    blob_store = blobs if blobs is not None else _blobs_for_conn(conn)
+    for br in blob_rows:
+        sha = str(br["body_blob_sha256"] or "").strip()
+        if not sha:
+            continue
+        if blob_store is None:
+            return True
+        resolved = blob_store.verify_blob_text(sha)
+        if resolved is None:
+            return True
+        if ticket in ticket_refs(resolved.upper()):
+            return True
+    return False
 
 
 def _signals(
@@ -371,7 +526,7 @@ def _signals(
         if signals[0].event == "wait" and signals[0].kind == "change":
             continue
         authored = content(item)
-        if _superseded_ticket(conn, r, owner_prose(authored), now):
+        if _superseded_ticket(conn, r, owner_prose(authored), now, blobs=store.blobs):
             continue
         left, right = signals[0].quote
         if not _matches(query, authored[left:right], r["project"] if cloud and project else None):

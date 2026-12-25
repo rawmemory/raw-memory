@@ -311,7 +311,20 @@ def extract_meeting_metadata(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any
             out["location"] = loc
     if "valid_until" in keys and row["valid_until"] is not None:
         out["_valid_until"] = int(row["valid_until"])
+    out["_kind"] = kind
     return out
+
+
+def _is_historical_calendar_meta(meta: dict[str, Any], now: int) -> bool:
+    vu = meta.get("_valid_until")
+    t_end = int(meta.get("t_end") or 0)
+    return (
+        vu is not None
+        and str(meta.get("source") or "").startswith("calendar.")
+        and str(meta.get("_kind") or "") == "calendar_event"
+        and vu >= t_end
+        and t_end <= now
+    )
 
 
 def _rank_overlapping_meetings(
@@ -322,14 +335,21 @@ def _rank_overlapping_meetings(
     exclude_id: str,
     grace_ms: int,
     limit: int,
+    at_ms: int | None = None,
+    include_historical_calendar: bool = False,
 ) -> list[dict[str, Any]]:
     eff_end = max(t_start + 1_000, int(t_end or t_start))
+    now = now_ms() if at_ms is None else int(at_ms)
     matched: list[dict[str, Any]] = []
     for meta in candidates:
         if meta["event_id"] == exclude_id:
             continue
         vu = meta.get("_valid_until")
-        if vu is not None and vu < t_start:
+        if (
+            vu is not None
+            and vu <= now
+            and not (include_historical_calendar and _is_historical_calendar_meta(meta, now))
+        ):
             continue
         is_structured = str(meta["source"]).startswith("meetings.")
         ov = compute_time_overlap(
@@ -365,19 +385,32 @@ def _fetch_meeting_candidates_in_window(
     win_end: int,
     allow_local_only: bool,
     limit: int = 128,
+    at_ms: int | None = None,
+    include_historical_calendar: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Fetch meeting candidates in window and report whether raw SQL rows hit the cap before filtering."""
+    now = now_ms() if at_ms is None else int(at_ms)
     privacy_sql = "" if allow_local_only else "AND +privacy_tier IN ('shareable', 'redacted')"
+    if include_historical_calendar:
+        ttl_sql = (
+            "AND (valid_until IS NULL OR valid_until > ? "
+            f"OR ({CALENDAR_PREFIX_SQL} AND kind = 'calendar_event' AND valid_until >= t_end AND t_end <= ?))"
+        )
+        ttl_params: tuple[int, ...] = (now, now)
+    else:
+        ttl_sql = "AND (valid_until IS NULL OR valid_until > ?)"
+        ttl_params = (now,)
     rows = conn.execute(
         f"""SELECT id, source, kind, t_start, t_end, title, locator, privacy_tier, valid_until, event_json
             FROM raw_events
             WHERE deleted = 0
               AND {MEETING_SOURCE_SQL}
               AND t_start >= ? AND t_start <= ?
+              {ttl_sql}
               {privacy_sql}
             ORDER BY t_start DESC
             LIMIT ?""",
-        (win_start, win_end, limit + 1),
+        (win_start, win_end, *ttl_params, limit + 1),
     ).fetchall()
     truncated = len(rows) > limit
     out: list[dict[str, Any]] = []
@@ -397,6 +430,7 @@ def find_overlapping_meetings(
     allow_local_only: bool = False,
     grace_ms: int = MEETING_OVERLAP_GRACE_MS,
     limit: int = 3,
+    include_historical_calendar: bool = False,
 ) -> list[dict[str, Any]]:
     """Find visible `calendar.*` and `meetings.*` events overlapping `[t_start, t_end]`."""
     if t_start <= 0 or limit <= 0:
@@ -408,6 +442,7 @@ def find_overlapping_meetings(
         win_end=eff_end + grace_ms,
         allow_local_only=allow_local_only,
         limit=64,
+        include_historical_calendar=include_historical_calendar,
     )
     return _rank_overlapping_meetings(
         candidates,
@@ -416,6 +451,7 @@ def find_overlapping_meetings(
         exclude_id=exclude_id,
         grace_ms=grace_ms,
         limit=limit,
+        include_historical_calendar=include_historical_calendar,
     )
 
 
@@ -438,6 +474,7 @@ def find_overlapping_voice_events(
         if t_end and t_end > t_start
         else t_start + (60_000 if is_structured_meeting else 30 * 60_000)
     )
+    now = now_ms()
     privacy_sql = "" if allow_local_only else "AND +privacy_tier IN ('shareable', 'redacted')"
     rows = conn.execute(
         f"""SELECT id, kind, t_start, t_end
@@ -448,6 +485,7 @@ def find_overlapping_voice_events(
               AND id != ?
               AND t_start >= ? AND t_start <= ?
               AND t_end >= ?
+              AND (valid_until IS NULL OR valid_until > ?)
               {privacy_sql}
             ORDER BY t_start DESC
             LIMIT 128""",
@@ -456,6 +494,7 @@ def find_overlapping_voice_events(
             t_start - MEETING_SEARCH_PADDING_MS,
             eff_end + grace_ms,
             t_start - grace_ms - 1_000,
+            now,
         ),
     ).fetchall()
 
@@ -486,13 +525,24 @@ def find_overlapping_peer_meetings(
     calendar_event_id: str = "",
     allow_local_only: bool = False,
     limit: int = 5,
+    include_historical_calendar: bool = False,
 ) -> list[dict[str, Any]]:
     """Correlate `meetings.*` records with their scheduled `calendar.*` counterparts (and vice versa)."""
     src = str(source or "").strip().lower()
     if not is_meeting_source(src) or t_start <= 0:
         return []
+    now = now_ms()
     peer_filter = CALENDAR_PREFIX_SQL if src.startswith("meetings.") else MEETINGS_PREFIX_SQL
     privacy_sql = "" if allow_local_only else "AND +privacy_tier IN ('shareable', 'redacted')"
+    if include_historical_calendar and src.startswith("meetings."):
+        ttl_sql = (
+            "AND (valid_until IS NULL OR valid_until > ? "
+            f"OR ({CALENDAR_PREFIX_SQL} AND kind = 'calendar_event' AND valid_until >= t_end AND t_end <= ?))"
+        )
+        ttl_params: tuple[int, ...] = (now, now)
+    else:
+        ttl_sql = "AND (valid_until IS NULL OR valid_until > ?)"
+        ttl_params = (now,)
     eff_end = max(t_start + 60_000, int(t_end or t_start))
     rows = conn.execute(
         f"""SELECT id, source, kind, t_start, t_end, title, locator, privacy_tier, valid_until, event_json
@@ -501,10 +551,11 @@ def find_overlapping_peer_meetings(
               AND {peer_filter}
               AND id != ?
               AND t_start >= ? AND t_start <= ?
+              {ttl_sql}
               {privacy_sql}
             ORDER BY t_start DESC
             LIMIT 32""",
-        (exclude_id, t_start - MEETING_SEARCH_PADDING_MS, eff_end + MEETING_OVERLAP_GRACE_MS),
+        (exclude_id, t_start - MEETING_SEARCH_PADDING_MS, eff_end + MEETING_OVERLAP_GRACE_MS, *ttl_params),
     ).fetchall()
 
     peers: list[dict[str, Any]] = []
@@ -536,10 +587,55 @@ def find_overlapping_peer_meetings(
     return peers[:limit]
 
 
-def _prepare_voice_neighbor_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any] | None:
+def _has_voice_sql_func(conn: sqlite3.Connection) -> bool:
+    """Probe whether `rm_voice_allowed` is registered on `conn` (HubStore connections register it)."""
+    try:
+        conn.execute("SELECT rm_voice_allowed('{}', '', 'local_only')").fetchone()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def _voice_neighbor_gate_sql(
+    conn: sqlite3.Connection,
+    *,
+    allow_local_only: bool,
+    allow_review_voice: bool,
+    has_blob_col: bool,
+) -> str:
+    if allow_local_only or not _has_voice_sql_func(conn):
+        return ""
+    fn = (
+        "rm_voice_allowed(event_json, body_text, privacy_tier, body_blob_sha256)"
+        if has_blob_col
+        else "rm_voice_allowed(event_json, body_text, privacy_tier)"
+    )
+    if allow_review_voice:
+        return (
+            f"AND ({fn} >= 1 "
+            "OR COALESCE(json_extract(event_json, '$.context.speaker_assessment'), '') = '')"
+        )
+    return f"AND {fn} >= 1"
+
+
+def _prepare_voice_neighbor_record(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    blobs: Any = None,
+    require_voice_gate: bool = False,
+    allow_review_voice: bool = False,
+) -> dict[str, Any] | None:
     if str(row["kind"] or "") in VOICE_CONTROL_KINDS:
         return None
-    body = str(row["body_text"] or "").strip()
+    if blobs is not None:
+        from .evidence_visibility import resolve_row_body
+
+        resolved = resolve_row_body(row, blobs, strict=True)
+        if resolved is None:
+            return None
+        body = str(resolved).strip()
+    else:
+        body = str(row["body_text"] or "").strip()
     if not body:
         return None
     try:
@@ -555,6 +651,13 @@ def _prepare_voice_neighbor_record(row: sqlite3.Row | dict[str, Any]) -> dict[st
         or classify_ambient_media_signal({"body_text": body, "context": ctx})["is_low_signal"]
     ):
         return None
+    if require_voice_gate:
+        from .evidence_visibility import eligible_voice, is_voice_recall_eligible
+
+        if not is_voice_recall_eligible(row, blobs=blobs) and not (
+            allow_review_voice and eligible_voice(row, purpose="review", blobs=blobs) is not None
+        ):
+            return None
     excerpt = _safe_redact(body, 140)
     if not excerpt:
         return None
@@ -636,6 +739,7 @@ def find_adjacent_voice_context(
     episode_id: str = "",
     session_id: str = "",
     allow_local_only: bool = False,
+    allow_review_voice: bool = False,
     window_ms: int = ADJACENT_VOICE_WINDOW_MS,
 ) -> dict[str, Any]:
     """Fetch immediately preceding and succeeding visible voice clips via two indexed boundary queries."""
@@ -643,10 +747,21 @@ def find_adjacent_voice_context(
         return {}
     eff_end = max(t_start, int(t_end or t_start))
     now = now_ms()
+    from .evidence_visibility import blob_store_for_conn, has_raw_blob_col
+
+    eff_blobs = blob_store_for_conn(conn)
+    has_blob = has_raw_blob_col(conn)
+    blob_col = ", body_blob_sha256" if has_blob else ""
     privacy_sql = "" if allow_local_only else "AND +privacy_tier IN ('shareable', 'redacted')"
+    voice_sql = _voice_neighbor_gate_sql(
+        conn,
+        allow_local_only=allow_local_only,
+        allow_review_voice=allow_review_voice,
+        has_blob_col=has_blob,
+    )
 
     prev_rows = conn.execute(
-        f"""SELECT id, kind, t_start, t_end, body_text, episode_id, event_json
+        f"""SELECT id, kind, t_start, t_end, privacy_tier, body_text{blob_col}, episode_id, event_json
             FROM raw_events
             WHERE deleted = 0
               AND source = 'voice'
@@ -655,12 +770,13 @@ def find_adjacent_voice_context(
               AND t_start >= ? AND t_start <= ?
               AND (valid_until IS NULL OR valid_until > ?)
               {privacy_sql}
+              {voice_sql}
             ORDER BY t_start DESC
             LIMIT 16""",
         (raw_id, t_start - window_ms, t_start, now),
     ).fetchall()
     next_rows = conn.execute(
-        f"""SELECT id, kind, t_start, t_end, body_text, episode_id, event_json
+        f"""SELECT id, kind, t_start, t_end, privacy_tier, body_text{blob_col}, episode_id, event_json
             FROM raw_events
             WHERE deleted = 0
               AND source = 'voice'
@@ -669,6 +785,7 @@ def find_adjacent_voice_context(
               AND t_start > ? AND t_start <= ?
               AND (valid_until IS NULL OR valid_until > ?)
               {privacy_sql}
+              {voice_sql}
             ORDER BY t_start ASC
             LIMIT 16""",
         (raw_id, t_start, eff_end + window_ms, now),
@@ -676,14 +793,24 @@ def find_adjacent_voice_context(
 
     out: dict[str, Any] = {}
     for row in prev_rows:
-        cand = _prepare_voice_neighbor_record(row)
+        cand = _prepare_voice_neighbor_record(
+            row,
+            blobs=eff_blobs,
+            require_voice_gate=not allow_local_only,
+            allow_review_voice=allow_review_voice,
+        )
         if cand is not None and _neighbor_matches_scope(
             cand, episode_id=episode_id, session_id=session_id
         ):
             out["prev"] = cand["compact"]
             break
     for row in next_rows:
-        cand = _prepare_voice_neighbor_record(row)
+        cand = _prepare_voice_neighbor_record(
+            row,
+            blobs=eff_blobs,
+            require_voice_gate=not allow_local_only,
+            allow_review_voice=allow_review_voice,
+        )
         if cand is not None and _neighbor_matches_scope(
             cand, episode_id=episode_id, session_id=session_id
         ):
@@ -773,6 +900,7 @@ def build_voice_speaker_context_bundle(
     row: sqlite3.Row | dict[str, Any],
     *,
     allow_local_only: bool = False,
+    allow_review_voice: bool = False,
 ) -> dict[str, Any]:
     """Build a unified multi-factor context pack for speaker review & Agent curation."""
     keys = set(row.keys())
@@ -805,6 +933,7 @@ def build_voice_speaker_context_bundle(
         episode_id=episode_id,
         session_id=session_id,
         allow_local_only=allow_local_only,
+        allow_review_voice=allow_review_voice,
     )
     return {
         "voice_event_id": raw_id,
@@ -819,13 +948,21 @@ def build_voice_speaker_context_bundles(
     rows: list[sqlite3.Row | dict[str, Any]],
     *,
     allow_local_only: bool = False,
+    allow_review_voice: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Batch-build multi-factor speaker context bundles with O(1) window prefetching."""
     if not rows:
         return {}
     if len(rows) == 1:
         r0 = rows[0]
-        return {str(r0["id"]): build_voice_speaker_context_bundle(conn, r0, allow_local_only=allow_local_only)}
+        return {
+            str(r0["id"]): build_voice_speaker_context_bundle(
+                conn,
+                r0,
+                allow_local_only=allow_local_only,
+                allow_review_voice=allow_review_voice,
+            )
+        }
 
     parsed_rows: list[tuple[str, int, int, str, str, dict[str, Any]]] = []
     min_start: int | None = None
@@ -868,9 +1005,20 @@ def build_voice_speaker_context_bundles(
             limit=128,
         )
         now = now_ms()
+        from .evidence_visibility import blob_store_for_conn, has_raw_blob_col
+
+        eff_blobs = blob_store_for_conn(conn)
+        has_blob = has_raw_blob_col(conn)
+        blob_col = ", body_blob_sha256" if has_blob else ""
         privacy_sql = "" if allow_local_only else "AND +privacy_tier IN ('shareable', 'redacted')"
+        voice_sql = _voice_neighbor_gate_sql(
+            conn,
+            allow_local_only=allow_local_only,
+            allow_review_voice=allow_review_voice,
+            has_blob_col=has_blob,
+        )
         v_rows = conn.execute(
-            f"""SELECT id, kind, t_start, t_end, body_text, episode_id, event_json
+            f"""SELECT id, kind, t_start, t_end, privacy_tier, body_text{blob_col}, episode_id, event_json
                 FROM raw_events
                 WHERE deleted = 0
                   AND source = 'voice'
@@ -878,6 +1026,7 @@ def build_voice_speaker_context_bundles(
                   AND t_start >= ? AND t_start <= ?
                   AND (valid_until IS NULL OR valid_until > ?)
                   {privacy_sql}
+                  {voice_sql}
                 ORDER BY t_start ASC
                 LIMIT 257""",
             (min_start - ADJACENT_VOICE_WINDOW_MS, max_end + ADJACENT_VOICE_WINDOW_MS, now),
@@ -887,7 +1036,15 @@ def build_voice_speaker_context_bundles(
             prefetched_neighbors = [
                 cand
                 for vr in v_rows
-                if (cand := _prepare_voice_neighbor_record(vr)) is not None
+                if (
+                    cand := _prepare_voice_neighbor_record(
+                        vr,
+                        blobs=eff_blobs,
+                        require_voice_gate=not allow_local_only,
+                        allow_review_voice=allow_review_voice,
+                    )
+                )
+                is not None
             ]
 
     bundles: dict[str, dict[str, Any]] = {}
@@ -929,6 +1086,7 @@ def build_voice_speaker_context_bundles(
                 episode_id=ep_id,
                 session_id=sess_id,
                 allow_local_only=allow_local_only,
+                allow_review_voice=allow_review_voice,
             )
         bundles[raw_id] = {
             "voice_event_id": raw_id,
@@ -952,16 +1110,20 @@ def attach_voice_speaker_context(
     if not voice_samples:
         return
     ids = list(dict.fromkeys(str(s["id"]) for s in voice_samples))
+    now = now_ms()
     privacy_sql = "" if allow_local_only else "AND +privacy_tier IN ('shareable', 'redacted')"
     rows = conn.execute(
         f"""SELECT id, source, kind, t_start, t_end, episode_id, event_json
             FROM raw_events
             WHERE id IN (SELECT value FROM json_each(?))
               AND deleted = 0
+              AND (valid_until IS NULL OR valid_until > ?)
               {privacy_sql}""",
-        (json.dumps(ids),),
+        (json.dumps(ids), now),
     ).fetchall()
-    bundles = build_voice_speaker_context_bundles(conn, rows, allow_local_only=allow_local_only)
+    bundles = build_voice_speaker_context_bundles(
+        conn, rows, allow_local_only=allow_local_only, allow_review_voice=True
+    )
     for sp in voice_samples:
         bundle = bundles.get(str(sp["id"]))
         if bundle is None:

@@ -87,9 +87,9 @@ def _start_read(path: Path, expected_inode: int | None) -> tuple[os.stat_result,
     return before, _boundary(path, inode=before.st_ino, offset=before.st_size)
 
 
-def _verified_boundary(
+def _verified_boundary_stat(
     path: Path, before: os.stat_result, original: str, *, offset: int
-) -> str:
+) -> tuple[str, os.stat_result]:
     """Never pair earlier parser state with the tail of a replacement transcript."""
     boundary = _boundary(path, inode=before.st_ino, offset=offset)
     after = path.stat(follow_symlinks=False)
@@ -107,6 +107,13 @@ def _verified_boundary(
         or original != at_original_end
     ):
         raise OSError("transcript changed during parse")
+    return boundary, after
+
+
+def _verified_boundary(
+    path: Path, before: os.stat_result, original: str, *, offset: int
+) -> str:
+    boundary, _ = _verified_boundary_stat(path, before, original, offset=offset)
     return boundary
 
 
@@ -310,21 +317,26 @@ class AIChatCollector:
 
     @staticmethod
     def _db_freshness(db_path: Path) -> tuple[int, int, int, int, int, int] | None:
-        st = db_path.stat()
+        st = os.stat(db_path, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("symlinked or non-regular SQLite store rejected")
         wal_ino = 0
         wal_size = 0
         wal_mtime_ns = 0
-        wal_path = Path(f"{db_path}-wal")
-        try:
-            wst = os.stat(wal_path)
-            if wst.st_size > 0:
-                wal_ino = wst.st_ino
-                wal_size = wst.st_size
-                wal_mtime_ns = wst.st_mtime_ns
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return None
+        for suffix in ("-wal", "-shm", "-journal"):
+            side_path = Path(f"{db_path}{suffix}")
+            try:
+                sst = os.stat(side_path, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            if not stat.S_ISREG(sst.st_mode):
+                raise OSError(f"symlinked or non-regular SQLite sidecar rejected: {suffix}")
+            if suffix == "-wal" and sst.st_size > 0:
+                wal_ino = sst.st_ino
+                wal_size = sst.st_size
+                wal_mtime_ns = sst.st_mtime_ns
         return st.st_ino, st.st_size, st.st_mtime_ns, wal_ino, wal_size, wal_mtime_ns
 
     @staticmethod
@@ -841,15 +853,17 @@ class AIChatCollector:
                 prev_state = {} if batch.rotated else ((cp or {}).get("cursor") or {}).get("state") or {}
                 events, next_state = parse_fn(batch.records, prev_state)
                 malformed += int(next_state.pop("malformed", 0))
-                boundary = _verified_boundary(path, before, original, offset=batch.next_offset)
+                boundary, after = _verified_boundary_stat(path, before, original, offset=batch.next_offset)
                 self._emit(sink, events, report)
                 provider_counts[provider] = provider_counts.get(provider, 0) + len(events)
+                saved_size = after.st_size if batch.next_offset > batch.file_size else batch.file_size
+                saved_mtime = after.st_mtime_ns if batch.next_offset > batch.file_size else batch.mtime_ns
                 cp = checkpoints.put(
                     self.name,
                     source_key,
                     inode=batch.inode,
-                    file_size=batch.file_size,
-                    mtime_ns=batch.mtime_ns,
+                    file_size=saved_size,
+                    mtime_ns=saved_mtime,
                     byte_offset=batch.next_offset,
                     cursor={
                         "line_no": batch.next_line_no, "state": next_state,
@@ -861,7 +875,7 @@ class AIChatCollector:
                 # Continue draining within this pass if the file exceeded the per-batch line cap
                 if (
                     len(batch.records) < 5000
-                    or batch.next_offset >= batch.file_size
+                    or batch.next_offset >= saved_size
                     or batch.next_offset <= prev_offset
                 ):
                     _report_jsonl_gaps(report, provider, cp)
@@ -1006,15 +1020,17 @@ class AIChatCollector:
                     )
                     malformed = next_state.pop("malformed", 0)
                     next_state.pop("next_offset", None)
-                    boundary = _verified_boundary(path, before, original, offset=saved_offset)
+                    boundary, after = _verified_boundary_stat(path, before, original, offset=saved_offset)
                     self._emit(sink, events, report)
                     provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
+                    saved_size = after.st_size if saved_offset > before.st_size else before.st_size
+                    saved_mtime = after.st_mtime_ns if saved_offset > before.st_size else before.st_mtime_ns
                     saved_cp = checkpoints.put(
                         self.name,
                         source_key,
                         inode=before.st_ino,
-                        file_size=before.st_size,
-                        mtime_ns=before.st_mtime_ns,
+                        file_size=saved_size,
+                        mtime_ns=saved_mtime,
                         byte_offset=saved_offset,
                         cursor={"state": next_state, "boundary": boundary, "malformed": malformed},
                     )
@@ -1091,7 +1107,21 @@ class AIChatCollector:
         # 6–7. SQLite stores. Save the logical cursor only after delivery and
         # never mark an unreadable WAL as unchanged.
         for provider, db_path in (("cursor", self.paths.cursor_global_db), ("opencode", self.paths.opencode_db)):
-            if provider not in enabled or not db_path or not db_path.is_file() or not self._db_within_since_days(db_path):
+            if provider not in enabled or not db_path:
+                continue
+            try:
+                is_sym = stat.S_ISLNK(os.stat(db_path, follow_symlinks=False).st_mode)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                is_sym = False
+            if is_sym:
+                report.sources_scanned += 1
+                report.skipped_errors += 1
+                report.gap(provider, "read_or_delivery_error")
+                report.errors.append(f"{provider}: SymlinkRejected")
+                continue
+            if not db_path.is_file() or not self._db_within_since_days(db_path):
                 continue
             report.sources_scanned += 1
             source_key = f"{provider}:{db_path}"

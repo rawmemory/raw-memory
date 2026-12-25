@@ -1,7 +1,7 @@
 # Raw Memory — Unified Engineering & Release Makefile (inspired by yetone/magpie)
 # Run from repo root: `make check-all`, `make test-ui`, `make app`, `make deploy-local`
 
-.PHONY: lint test test-ui guard check-all wheel app app-install deploy-local ext-test clean-dist
+.PHONY: lint shell-check test test-ui guard check-all wheel app app-install deploy-local ext-test edge-test clean-dist
 
 WORKBENCH_JS := $(wildcard packages/eval/src/context_eval/workbench_assets/*.js)
 SIGN_IDENTITY ?= -
@@ -9,6 +9,9 @@ LOCAL_SIGN_IDENTITY ?= auto
 
 lint:
 	uv run ruff check .
+
+shell-check:
+	bash -n scripts/*.sh native/RawMemoryApp/scripts/build_app.sh
 
 test:
 	uv run pytest -q
@@ -23,9 +26,13 @@ test-ui:
 ext-test:
 	cd extensions/browser && npm test && npm run build
 
-check-all: lint test-ui test
+edge-test:
+	cd packages/remote-mcp-edge && npm run check && npm test
+
+check-all: lint shell-check test-ui edge-test test
 
 wheel:
+	rm -f dist/deliverables/python/*.whl dist/deliverables/python/*.whl.sha256
 	uv build --wheel --out-dir dist/deliverables/python
 
 app:

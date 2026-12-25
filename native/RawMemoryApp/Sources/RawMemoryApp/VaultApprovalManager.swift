@@ -326,42 +326,84 @@ enum VaultKeychainHelper {
     }
 
     static func hasStoredPassphrase(account: String) -> Bool {
+        let ctx = LAContext()
+        ctx.interactionNotAllowed = true
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnAttributes as String: true,
+            kSecUseAuthenticationContext as String: ctx,
         ]
         var result: AnyObject?
-        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
     }
 
     static func hasBlindDelegatePassphrase(account: String) -> Bool {
+        let ctx = LAContext()
+        ctx.interactionNotAllowed = true
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: blindDelegateService,
             kSecAttrAccount as String: account,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnAttributes as String: true,
+            kSecUseAuthenticationContext as String: ctx,
         ]
         var result: AnyObject?
-        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return status == errSecSuccess || status == errSecInteractionNotAllowed
+    }
+
+    private static func addKeychainItem(
+        service itemService: String,
+        account: String,
+        data: Data,
+        accessFlags: SecAccessControlCreateFlags
+    ) -> Bool {
+        var accessErr: Unmanaged<CFError>?
+        if let accessControl = SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            accessFlags,
+            &accessErr
+        ) {
+            let hardenedAttrs: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: itemService,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessControl as String: accessControl,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+                kSecValueData as String: data,
+            ]
+            if SecItemAdd(hardenedAttrs as CFDictionary, nil) == errSecSuccess {
+                return true
+            }
+        }
+        // Clean fallback for ad-hoc / unsigned local builds without Data Protection Keychain entitlements
+        let fallbackAttrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecValueData as String: data,
+        ]
+        return SecItemAdd(fallbackAttrs as CFDictionary, nil) == errSecSuccess
     }
 
     @discardableResult
     static func savePassphrase(_ passphrase: String, account: String) -> Bool {
         guard let data = passphrase.data(using: .utf8), !data.isEmpty else { return false }
         deletePassphrase(account: account)
-        let attrs: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
-            kSecValueData as String: data,
-        ]
-        return SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+        return addKeychainItem(
+            service: service,
+            account: account,
+            data: data,
+            accessFlags: .userPresence
+        )
     }
 
     static func deletePassphrase(account: String) {
@@ -377,15 +419,12 @@ enum VaultKeychainHelper {
     static func saveBlindDelegatePassphrase(_ passphrase: String, account: String) -> Bool {
         guard let data = passphrase.data(using: .utf8), !data.isEmpty else { return false }
         deleteBlindDelegatePassphrase(account: account)
-        let attrs: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: blindDelegateService,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
-            kSecValueData as String: data,
-        ]
-        let ok = SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess
+        let ok = addKeychainItem(
+            service: blindDelegateService,
+            account: account,
+            data: data,
+            accessFlags: []
+        )
         if ok {
             setBlindDelegateEnabled(true, account: account)
         }
@@ -464,6 +503,7 @@ enum VaultKeychainHelper {
             kSecAttrAccount as String: account,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnData as String: true,
+            kSecUseAuthenticationContext as String: ctx,
         ]
         var item: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -537,6 +577,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     private var isSleeping: Bool = false
     private var userFullLocked: Bool = false
     private var serverDisarmedByOwner: Bool = false
+    private var hasSyncedServerState: Bool = false
     private var autoArmAuthRejected: Bool = false
     private var lastAutoArmAttemptAt: Date = .distantPast
     private var panel: NSPanel?
@@ -592,6 +633,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         let token = UUID()
         watchTaskToken = token
         consecutivePollFailures = 0
+        hasSyncedServerState = false
         updateWatcherState(status: "reconnecting", watching: true, reason: "start")
         watchTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -639,13 +681,18 @@ final class VaultApprovalCoordinator: ObservableObject {
         let ok = VaultKeychainHelper.savePassphrase(passphrase, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         if ok && alsoEnableBlindDelegate {
-            _ = VaultKeychainHelper.saveBlindDelegatePassphrase(passphrase, account: keychainAccount)
-            blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
-            userFullLocked = false
-            serverDisarmedByOwner = false
-            autoArmAuthRejected = false
+            let acct = keychainAccount
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Never auto-arm blind delegate in strict `touch_id` mode (fail-closed if mode unreadable).
+                guard let mode = await self.fetchBlindApprovalMode(), mode != "touch_id" else {
+                    return
+                }
+                _ = VaultKeychainHelper.saveBlindDelegatePassphrase(passphrase, account: acct)
+                self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
+                self.userFullLocked = false
+                self.serverDisarmedByOwner = false
+                self.autoArmAuthRejected = false
                 let res = await self.postBlindDelegateArm(passphrase: passphrase)
                 if res.ok {
                     self.blindDelegateArmed = true
@@ -664,7 +711,8 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     /// Silently arms RAM-only T3 non-plaintext blind delegation if the owner previously opted in.
-    /// NEVER unlocks plaintext Vault UI (`unlock_ui: false`), and strictly respects explicit owner full-lock/disarm.
+    /// NEVER unlocks plaintext Vault UI (`unlock_ui: false`), NEVER auto-arms when `blind_approval_mode == "touch_id"`,
+    /// and strictly respects explicit owner full-lock/disarm.
     func autoArmBlindDelegateIfConfigured(force: Bool = false) async {
         blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
         guard blindDelegateEnabledInKeychain,
@@ -677,6 +725,11 @@ final class VaultApprovalCoordinator: ObservableObject {
             return
         }
         lastAutoArmAttemptAt = now
+        // Fail-closed: check current server blind_approval_mode before arming; never auto-arm in `touch_id` mode.
+        guard let mode = await fetchBlindApprovalMode(), mode != "touch_id" else {
+            return
+        }
+        guard !userFullLocked, !serverDisarmedByOwner, !autoArmAuthRejected else { return }
         guard let pw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount)
         else { return }
         let res = await postBlindDelegateArm(passphrase: pw)
@@ -773,23 +826,31 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     func disableBlindDelegate() async -> Bool {
+        let storedDelegatePw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount)
         VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
         blindDelegateEnabledInKeychain = false
         userFullLocked = true
-        let url = engine.baseURL.appendingPathComponent("api/vault/blind-delegate/disarm")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        do {
-            let (_, resp) = try await longPollSession.data(for: req)
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            if ok {
-                blindDelegateArmed = false
-                serverDisarmedByOwner = true
+        serverDisarmedByOwner = true
+
+        if let pw = storedDelegatePw, !pw.isEmpty {
+            let url = engine.baseURL.appendingPathComponent("api/vault/blind-delegate/disarm")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["passphrase": pw])
+            do {
+                let (_, resp) = try await longPollSession.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+                if code == 200 {
+                    blindDelegateArmed = false
+                    serverDisarmedByOwner = true
+                    return true
+                }
+            } catch {
+                // Fall through to full lock fallback below
             }
-            return ok
-        } catch {
-            return false
         }
+        return await lockVault(fullLock: true)
     }
 
     func lockVault(fullLock: Bool = false) async -> Bool {
@@ -817,7 +878,7 @@ final class VaultApprovalCoordinator: ObservableObject {
 
     private func runWatchLoop(taskToken: UUID) async {
         while !Task.isCancelled && !isSleeping && watchTaskToken == taskToken {
-            if !blindDelegateArmed && !userFullLocked && !serverDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
+            if hasSyncedServerState && !blindDelegateArmed && !userFullLocked && !serverDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
                 await self.autoArmBlindDelegateIfConfigured()
                 guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
             }
@@ -828,15 +889,20 @@ final class VaultApprovalCoordinator: ObservableObject {
             guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
             if let res = result {
                 self.consecutivePollFailures = 0
+                self.hasSyncedServerState = true
                 self.updateWatcherState(status: "active", watching: true, reason: "connected")
                 self.lastSeq = res.seq
                 self.vaultUnlocked = res.vaultUnlocked
                 self.blindDelegateArmed = res.blindDelegateArmed
-                self.serverDisarmedByOwner = res.blindDelegateDisarmedByOwner
+                if res.blindDelegateDisarmedByOwner {
+                    self.serverDisarmedByOwner = true
+                } else if res.blindDelegateArmed {
+                    self.serverDisarmedByOwner = false
+                }
                 self.pendingRequests = res.pending
                 self.hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
                 self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
-                if !res.blindDelegateArmed && !userFullLocked && !res.blindDelegateDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
+                if !res.blindDelegateArmed && !userFullLocked && !self.serverDisarmedByOwner && !res.blindDelegateDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
                     await self.autoArmBlindDelegateIfConfigured()
                     guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
                 }
@@ -848,10 +914,11 @@ final class VaultApprovalCoordinator: ObservableObject {
                     dismissPanel()
                 }
             } else {
-                // Engine offline or restarting: reset sequence & stale server-side disarm state, then retry with bounded 2s-5s backoff.
+                // Engine offline or transient poll failure: reset sequence & require fresh sync,
+                // but NEVER clear `serverDisarmedByOwner` (respect owner disarm across transient errors).
                 self.consecutivePollFailures += 1
                 self.lastSeq = 0
-                self.serverDisarmedByOwner = false
+                self.hasSyncedServerState = false
                 self.updateWatcherState(status: "reconnecting", watching: true, reason: "poll_failed")
                 let backoffNs: UInt64 = self.consecutivePollFailures <= 3
                     ? Self.initialReconnectBackoffNs
@@ -1220,15 +1287,96 @@ final class VaultApprovalCoordinator: ObservableObject {
         }
     }
 
-    func denyRequest(_ req: VaultPendingRequest) async {
+    func denyRequest(_ req: VaultPendingRequest, manualPassphrase: String = "") async {
         guard !isDeciding else { return }
         isDeciding = true
         errorMessage = ""
         defer { isDeciding = false }
-        _ = await submitDecision(requestId: req.id, approve: false, passphrase: nil, approvedFields: nil, trustOrigin: false)
+
+        var passphraseToSend: String? = manualPassphrase.isEmpty ? nil : manualPassphrase
+        var usedBiometrics = false
+
+        if passphraseToSend == nil,
+           let delegatePw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount),
+           !delegatePw.isEmpty
+        {
+            passphraseToSend = delegatePw
+        }
+
+        if passphraseToSend == nil {
+            hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+            if hasKeychainPassphrase {
+                capturePreviousFrontmostAppIfNeeded(refresh: true)
+                let bio = await VaultKeychainHelper.retrieveWithBiometrics(
+                    account: keychainAccount,
+                    reason: "验证身份以拒绝 \(req.formattedAgentName) 的资料访问请求"
+                )
+                guard let pw = bio.passphrase, !pw.isEmpty else {
+                    errorMessage = bio.error ?? "Touch ID 验证失败，请输入主口令后重试"
+                    yieldMainAppFocusWhileKeepingPanelFloating()
+                    return
+                }
+                passphraseToSend = pw
+                usedBiometrics = true
+            }
+        }
+
+        guard let pw = passphraseToSend, !pw.isEmpty else {
+            errorMessage = "请输入 Vault 主口令以确认拒绝该请求"
+            return
+        }
+
+        let res = await submitDecision(
+            requestId: req.id,
+            approve: false,
+            passphrase: pw,
+            approvedFields: nil,
+            trustOrigin: false
+        )
+        if !res.ok {
+            if !usedBiometrics && manualPassphrase.isEmpty {
+                hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+                if hasKeychainPassphrase {
+                    capturePreviousFrontmostAppIfNeeded(refresh: true)
+                    let bio = await VaultKeychainHelper.retrieveWithBiometrics(
+                        account: keychainAccount,
+                        reason: "验证身份以拒绝 \(req.formattedAgentName) 的资料访问请求"
+                    )
+                    if let bioPw = bio.passphrase, !bioPw.isEmpty {
+                        let retry = await submitDecision(
+                            requestId: req.id,
+                            approve: false,
+                            passphrase: bioPw,
+                            approvedFields: nil,
+                            trustOrigin: false
+                        )
+                        if retry.ok {
+                            pendingRequests.removeAll { $0.id == req.id }
+                            if pendingRequests.isEmpty && approvedGrantFields.isEmpty {
+                                dismissPanel()
+                            } else {
+                                yieldMainAppFocusWhileKeepingPanelFloating()
+                            }
+                            return
+                        }
+                        errorMessage = retry.error.isEmpty ? "拒绝失败（请确认主口令是否正确）" : retry.error
+                        yieldMainAppFocusWhileKeepingPanelFloating()
+                        return
+                    }
+                }
+            }
+            errorMessage = res.error.isEmpty ? "拒绝失败（请确认主口令是否正确）" : res.error
+            if usedBiometrics {
+                yieldMainAppFocusWhileKeepingPanelFloating()
+            }
+            return
+        }
+
         pendingRequests.removeAll { $0.id == req.id }
         if pendingRequests.isEmpty && approvedGrantFields.isEmpty {
             dismissPanel()
+        } else if usedBiometrics {
+            yieldMainAppFocusWhileKeepingPanelFloating()
         }
     }
 
@@ -1287,6 +1435,28 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     // MARK: - Loopback HTTP Calls
+
+    private func fetchBlindApprovalMode() async -> String? {
+        let url = engine.baseURL.appendingPathComponent("api/vault/status")
+        do {
+            let (data, resp) = try await longPollSession.data(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["initialized"] as? Bool) == true
+            else { return nil }
+            if (obj["blind_delegate_disarmed_by_owner"] as? Bool) == true {
+                self.serverDisarmedByOwner = true
+                return nil
+            }
+            guard let settings = obj["blind_settings"] as? [String: Any],
+                  let mode = settings["blind_approval_mode"] as? String,
+                  !mode.isEmpty
+            else { return nil }
+            return mode
+        } catch {
+            return nil
+        }
+    }
 
     private func postBlindDelegateArm(passphrase: String) async -> (ok: Bool, statusCode: Int, error: String) {
         let url = engine.baseURL.appendingPathComponent("api/vault/blind-delegate/arm")
@@ -1404,7 +1574,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body: [String: Any] = [
             "approve": approve,
-            "keep_unlocked": true,
+            "keep_unlocked": false,
             "trust_origin": trustOrigin,
             "decider": "native_macos_owner",
         ]
@@ -1947,7 +2117,7 @@ private struct VaultApprovalPanelView: View {
 
                 HStack(spacing: 12) {
                     Button {
-                        Task { await coordinator.denyRequest(req) }
+                        Task { await coordinator.denyRequest(req, manualPassphrase: passphrase) }
                     } label: {
                         Text("拒绝")
                             .font(.system(size: 12, weight: .semibold))
@@ -1981,7 +2151,7 @@ private struct VaultApprovalPanelView: View {
             } else {
                 HStack(spacing: 8) {
                     Button {
-                        Task { await coordinator.denyRequest(req) }
+                        Task { await coordinator.denyRequest(req, manualPassphrase: passphrase) }
                     } label: {
                         Text("拒绝")
                     }

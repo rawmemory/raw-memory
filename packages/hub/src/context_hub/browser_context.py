@@ -10,9 +10,11 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .blob_store import BlobStore
 from .browser_evidence import browser_evidence, digest
 from .browser_ingest import OBJECT_KINDS
 from .browser_quality import preview
@@ -504,6 +506,16 @@ def _decode(cursor: str | None, key: str) -> tuple[int, str] | None:
     return int(parts[1]), parts[2]
 
 
+def _blobs_for_conn(conn: sqlite3.Connection) -> BlobStore | None:
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main" and row[2]:
+                return BlobStore(Path(str(row[2])).parent / "blobs", create=False)
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    return None
+
+
 def _public(row: sqlite3.Row) -> _J:
     summary = json.loads(row["summary"])
     raw = json.loads(row["event_json"])
@@ -516,13 +528,17 @@ def _public(row: sqlite3.Row) -> _J:
     ev = browser_evidence(raw)
     _, item_type, source = _identity(raw, ev, row["best_id"])
     summary["attention"].update({k: ev.get(k) for k in ("word_count", "han_chars", "latin_words")})
+    cols = row.keys()
+    body_char_len = int(row["body_char_len"] or 0) if "body_char_len" in cols else 0
+    has_blob = bool(str(row["body_blob_sha256"] or "").strip()) if "body_blob_sha256" in cols else False
+    full_len = max(body_char_len, len(str(raw["content"].get("text") or "")))
     return {
         **{k: ev.get(k) for k in ("profile_ref", "browser", "engine", "capture_method")},
         "type": item_type, "object_source": source,
         "quality": {"level": ("hidden", "title_only", "content" if row["reason"] == "body" else "action")[row["level"]],
                     "reason": row["reason"]},
         **summary, **info, "id": row["oid"], "content_evidence_id": row["best_id"],
-        "truncated": ev.get("truncated", False) or len(str(raw["content"].get("text") or "")) > 512,
+        "truncated": ev.get("truncated", False) or full_len > 512 or (has_blob and body_char_len == 0),
         "page_ref": ev.get("page_ref"), "published_at_ms": ev.get("item_published_at_ms"),
     }
 
@@ -571,21 +587,52 @@ def list_objects(
         target = "(a.oid=o.oid OR a.origin=o.oid)" if action == "link_follow" else "a.oid=o.oid"
         where.append(f"EXISTS (SELECT 1 FROM browser_fact a WHERE {target} AND a.at_ms>=? AND a.action=?)")
         args.extend((since, action))
-    if q:
-        where.append("""EXISTS (
-            SELECT 1 FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
-            WHERE f.oid=o.oid AND f.meta IS NOT NULL AND x.deleted=0 AND (
-                (f.fields & 1 AND instr(lower(x.title), lower(?))) OR
-                (f.fields & 2 AND instr(lower(x.body_text),lower(?))) OR
-                instr(lower(x.locator),lower(?)) OR instr(lower(json_extract(x.event_json,'$.content.author')), lower(?)) OR
-                instr(lower(json_extract(x.event_json,'$.context.item_url')),lower(?))))""")
-        args.extend([q] * 5)
 
     def load():
+        q_where = list(where)
+        q_args = list(args)
+        if q:
+            blob_matched_oids: set[str] = set()
+            blobs = _blobs_for_conn(conn)
+            if blobs is not None:
+                q_low = q.lower()
+                blob_rows = conn.execute(
+                    """SELECT DISTINCT f.oid, x.body_blob_sha256
+                       FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
+                       WHERE f.meta IS NOT NULL AND (f.fields & 2) != 0
+                         AND x.deleted=0 AND x.source='browser'
+                         AND NULLIF(x.body_blob_sha256, '') IS NOT NULL"""
+                ).fetchall()
+                blob_cache: dict[str, bool] = {}
+                for br in blob_rows:
+                    oid = str(br["oid"])
+                    if oid in blob_matched_oids:
+                        continue
+                    sha = str(br["body_blob_sha256"])
+                    matched = blob_cache.get(sha)
+                    if matched is None:
+                        try:
+                            txt = str(blobs.get_text(sha).get("text") or "")
+                            matched = q_low in txt.lower()
+                        except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
+                            matched = False
+                        blob_cache[sha] = matched
+                    if matched:
+                        blob_matched_oids.add(oid)
+            q_where.append("""(EXISTS (
+                SELECT 1 FROM browser_fact f JOIN raw_events x ON x.id=f.raw_id
+                WHERE f.oid=o.oid AND f.meta IS NOT NULL AND x.deleted=0 AND (
+                    (f.fields & 1 AND instr(lower(x.title), lower(?))) OR
+                    (f.fields & 2 AND instr(lower(x.body_text),lower(?))) OR
+                    instr(lower(x.locator),lower(?)) OR instr(lower(json_extract(x.event_json,'$.content.author')), lower(?)) OR
+                    instr(lower(json_extract(x.event_json,'$.context.item_url')),lower(?))))
+                OR o.oid IN (SELECT value FROM json_each(?)))""")
+            q_args.extend([q] * 5 + [json.dumps(sorted(blob_matched_oids))])
         rows = conn.execute(f"""
-            SELECT o.*,r.event_json FROM browser_object o JOIN raw_events r ON r.id=o.best_id
-            WHERE {' AND '.join(where)} ORDER BY o.level DESC,o.{col} DESC,o.oid DESC LIMIT ?""",
-            (*args, limit + 1),
+            SELECT o.*,r.event_json,r.body_blob_sha256,r.body_char_len
+            FROM browser_object o JOIN raw_events r ON r.id=o.best_id
+            WHERE {' AND '.join(q_where)} ORDER BY o.level DESC,o.{col} DESC,o.oid DESC LIMIT ?""",
+            (*q_args, limit + 1),
         ).fetchall()
         tail = rows[limit - 1] if len(rows) > limit else None
         quality = dict(conn.execute("SELECT * FROM browser_quality_v3").fetchone())
@@ -605,15 +652,17 @@ def object_detail(
     bounds = _decode(cursor, key)
 
     def load():
+        blobs = _blobs_for_conn(conn)
         summary = conn.execute(
-            """SELECT o.*,r.event_json FROM browser_object o JOIN raw_events r ON r.id=o.best_id
+            """SELECT o.*,r.event_json,r.body_blob_sha256,r.body_char_len
+               FROM browser_object o JOIN raw_events r ON r.id=o.best_id
                WHERE o.oid=? AND r.deleted=0 AND r.source='browser'""", (object_id,),
         ).fetchone()
         if not summary:
             return None
         cutoff = bounds or (2**63 - 1, "")
         rows = conn.execute(
-            """SELECT f.*,r.event_json FROM (
+            """SELECT f.*,r.event_json,r.body_blob_sha256,r.body_char_len FROM (
                  SELECT * FROM browser_fact WHERE oid=? AND meta IS NOT NULL AND (at_ms,raw_id)<(?,?)
                  UNION ALL
                  SELECT * FROM browser_fact WHERE origin=? AND (at_ms,raw_id)<(?,?)
@@ -631,7 +680,18 @@ def object_detail(
                 # another observation supplies the object's list preview.
                 info["note_target"] = ev.get("note_target")
                 if info["note_target"] == "selection":
-                    info["text"] = str(event["content"].get("text") or "")[:4096]
+                    sha = str(r["body_blob_sha256"] or "").strip()
+                    resolved_text: str | None = None
+                    if sha and blobs is not None:
+                        try:
+                            resolved_text = str(blobs.get_text(sha, offset=0, limit=4096).get("text") or "")
+                        except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
+                            resolved_text = None
+                    info["text"] = (
+                        resolved_text
+                        if resolved_text is not None
+                        else str(event["content"].get("text") or "")[:4096]
+                    )
             history.append({
                 **info, "kind": r["kind"], "evidence_id": r["raw_id"],
                 "at_ms": r["at_ms"], "end_ms": r["end_ms"], "action": r["action"] or None,

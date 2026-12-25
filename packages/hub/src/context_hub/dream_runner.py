@@ -16,6 +16,7 @@ Architecture invariants (100% faithful to AGENTS.md):
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import datetime
 import json
@@ -40,6 +41,7 @@ from .atomic_io import (
     atomic_write_json,
     atomic_write_text,
     backup_corrupt_file,
+    ensure_valid_tempdir,
     exclusive_file_lock,
     read_json_dict_safe,
 )
@@ -84,7 +86,7 @@ from .dream_backfill import (
     run_historical_dream_backfill as run_historical_dream_backfill,
 )
 from .dream_checkpoints import digest
-from .evidence_visibility import curation_rows, eligible_voice
+from .evidence_visibility import curation_rows, eligible_voice, has_raw_blob_col, resolve_row_body
 from .meeting_context import attach_voice_speaker_context
 from .models import (
     CurationBatchIn,
@@ -1277,8 +1279,10 @@ def prepare_daily_dream_brief(
             dep_id = str(dep["id"])
             if dep_id not in packed_ep_map and added_dialogue_eps >= dialogue_ep_cap:
                 continue
+            has_blob = has_raw_blob_col(conn)
+            blob_col = ", r.body_blob_sha256" if has_blob else ""
             cand_rows = conn.execute(
-                """SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text, r.t_start,
+                f"""SELECT r.id, r.source, r.kind, r.actor, r.title, r.body_text{blob_col}, r.t_start,
                           r.privacy_tier, r.episode_id, r.event_json
                    FROM raw_events r
                    WHERE r.id IN (
@@ -1300,15 +1304,27 @@ def prepare_daily_dream_brief(
                 if ep_k != dep_id
                 for s in (ep_v.get("samples") or [])
             }
-            dlg_rows = [
-                r
-                for r in cand_rows
-                if str(r["id"]) not in dialogue_l3_evidence_ids
-                and str(r["id"]) not in packed_elsewhere
-                and (ctx := eligible_voice(r, purpose="moment")) is not None
-                and ctx.get("speaker_assessment") == "dialogue"
-                and ctx.get("voice_dialogue_l3_pending") is True
-            ]
+            dlg_rows: list[Any] = []
+            for r in cand_rows:
+                if (
+                    str(r["id"]) in dialogue_l3_evidence_ids
+                    or str(r["id"]) in packed_elsewhere
+                ):
+                    continue
+                ctx = eligible_voice(r, purpose="moment", blobs=store.blobs)
+                if (
+                    ctx is not None
+                    and ctx.get("speaker_assessment") == "dialogue"
+                    and ctx.get("voice_dialogue_l3_pending") is True
+                ):
+                    if has_blob and r["body_blob_sha256"]:
+                        full_b = resolve_row_body(r, store.blobs)
+                        if full_b is not None and full_b != r["body_text"]:
+                            rd = dict(r)
+                            rd["body_text"] = full_b
+                            dlg_rows.append(rd)
+                            continue
+                    dlg_rows.append(r)
             if not dlg_rows:
                 continue
             dlg_samples, dlg_outcome = pack_episode_samples(
@@ -1388,17 +1404,112 @@ def prepare_daily_dream_brief(
 
         all_evidence_ids.update(link_submitted_turns(conn, episodes_packed, window_start_ms, window_end_ms))
         revisions = evidence_revisions(conn, all_evidence_ids)
+        attached_meeting_ids = {
+            mid.strip()
+            for ep in episodes_packed
+            for sp in (ep.get("samples") or ())
+            for mid in ((sp.get("meeting_context") or {}).get("meeting_event_ids") or ())
+            if isinstance(mid, str) and mid.strip()
+        }
+        meeting_context_revisions = (
+            evidence_revisions(conn, attached_meeting_ids) if attached_meeting_ids else {}
+        )
 
     pending_annotations = eligible_annotations(store, 20)
     dream_status = store.get_dream_status(agent=not allow_local_only)
     lifecycle_snapshot = store.get_memory_lifecycle_summary(agent=True)
-    existing_memories = store.list_memories(limit=40, agent=not allow_local_only)
-    existing_decisions = store.list_decisions(status="active", limit=25, agent=not allow_local_only)
+    from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
 
-    if not allow_local_only:
+    existing_profiles: list[dict[str, Any]] = []
+    if not store.in_memory and is_markdown_memory_active(store.data_dir):
         with store._tx(False) as conn:
-            existing_memories = [m for m in existing_memories if derivative_allowed(conn, "memory", m["id"])]
-            existing_decisions = [d for d in existing_decisions if derivative_allowed(conn, "decision", d["id"])]
+            md_cards = load_active_markdown_cards(
+                store.data_dir,
+                allow_local_only=allow_local_only,
+                conn=conn,
+            )
+            mem_card_ids = [
+                c.id
+                for c in md_cards
+                if c.kind not in {"decision", "project", "user_profile"} and c.rel_path != "user/profile.md"
+            ]
+            dec_card_ids = [c.id for c in md_cards if c.kind == "decision"]
+            sql_mem_by_id: dict[str, dict[str, Any]] = {}
+            if mem_card_ids:
+                for row in conn.execute(
+                    """SELECT id, revision, origin, manual_edited FROM memories
+                       WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0""",
+                    (json.dumps(mem_card_ids),),
+                ).fetchall():
+                    rid = str(row["id"])
+                    if allow_local_only or derivative_allowed(conn, "memory", rid):
+                        sql_mem_by_id[rid] = dict(row)
+            sql_dec_by_id: dict[str, dict[str, Any]] = {}
+            if dec_card_ids:
+                for row in conn.execute(
+                    """SELECT id, revision, curated_by FROM decisions
+                       WHERE id IN (SELECT value FROM json_each(?)) AND status='active'""",
+                    (json.dumps(dec_card_ids),),
+                ).fetchall():
+                    rid = str(row["id"])
+                    if allow_local_only or derivative_allowed(conn, "decision", rid):
+                        sql_dec_by_id[rid] = dict(row)
+        existing_memories = []
+        existing_decisions = []
+        for card in md_cards:
+            if card.kind == "decision":
+                sql_d = sql_dec_by_id.get(card.id)
+                existing_decisions.append(
+                    {
+                        "id": card.id,
+                        "project": card.project,
+                        "topic": card.title,
+                        "statement": card.body or card.summary,
+                        "curated_by": sql_d.get("curated_by") if sql_d else card.author,
+                        "revision": sql_d["revision"] if sql_d else None,
+                    }
+                )
+            elif card.kind == "user_profile" or card.rel_path == "user/profile.md":
+                existing_profiles.append(
+                    {
+                        "id": card.id,
+                        "kind": "user_profile",
+                        "project": "global",
+                        "title": card.title,
+                        "body": card.body or card.summary,
+                    }
+                )
+            elif card.kind == "project":
+                existing_profiles.append(
+                    {
+                        "id": card.project or card.id,
+                        "kind": "project_profile",
+                        "project": card.project or "global",
+                        "title": card.title,
+                        "body": card.summary or card.body,
+                    }
+                )
+            else:
+                sql_m = sql_mem_by_id.get(card.id)
+                existing_memories.append(
+                    {
+                        "id": card.id,
+                        "kind": card.kind,
+                        "project": card.project,
+                        "title": card.title,
+                        "body": card.body or card.summary,
+                        "origin": sql_m.get("origin") if sql_m else "manual",
+                        "manual_edited": bool(sql_m.get("manual_edited")) if sql_m else True,
+                        "revision": sql_m["revision"] if sql_m else None,
+                    }
+                )
+    else:
+        existing_memories = store.list_memories(limit=40, agent=not allow_local_only)
+        existing_decisions = store.list_decisions(status="active", limit=25, agent=not allow_local_only)
+        if not allow_local_only:
+            with store._tx(False) as conn:
+                existing_memories = [m for m in existing_memories if derivative_allowed(conn, "memory", m["id"])]
+                existing_decisions = [d for d in existing_decisions if derivative_allowed(conn, "decision", d["id"])]
     visible = {x["id"] for x in (*existing_memories, *existing_decisions)}
 
     # Render compact Markdown Daily Brief
@@ -1419,8 +1530,12 @@ def prepare_daily_dream_brief(
             )
         lines.append("")
 
-    if existing_memories or existing_decisions:
+    if existing_memories or existing_decisions or existing_profiles:
         lines.append("## 2. Existing Active Memory & Decision Inventory (Avoid Duplicates)")
+        for prof in existing_profiles[:15]:
+            lines.append(
+                f"- [{prof['kind']} `{prof['id']}`] ({prof.get('project') or 'global'}) {prof['title']}: {_clean_excerpt(prof['body'], 180)}"
+            )
         for d in existing_decisions[:20]:
             lines.append(f"- [decision `{d['id']}`] ({d.get('project') or 'global'}) {d['topic']}: {_clean_excerpt(d['statement'], 160)}")
         for m in existing_memories[:30]:
@@ -1566,14 +1681,28 @@ def prepare_daily_dream_brief(
         "pending_annotation_diff_ids": [str(a["id"]) for a in pending_annotations],
         "valid_evidence_ids": sorted(all_evidence_ids),
         "evidence_revisions": revisions,
+        "meeting_context_revisions": meeting_context_revisions,
         "episode_revisions": episode_revisions,
         "episode_snapshots": episode_snapshots,
-        "memory_revisions": {m["id"]: m["revision"] for m in existing_memories[:30]},
-        "decision_revisions": {d["id"]: d["revision"] for d in existing_decisions[:20]},
-        "inventory_memory_ids": [m["id"] for m in existing_memories[:30]
-                                 if m.get("origin") != "manual" and not m.get("manual_edited")],
-        "inventory_decision_ids": [d["id"] for d in existing_decisions[:20]
-                                   if str(d.get("curated_by") or "").casefold() not in {"owner", "manual"}],
+        "memory_revisions": {
+            m["id"]: m["revision"] for m in existing_memories[:30] if m.get("revision") is not None
+        },
+        "decision_revisions": {
+            d["id"]: d["revision"] for d in existing_decisions[:20] if d.get("revision") is not None
+        },
+        "inventory_memory_ids": [
+            m["id"]
+            for m in existing_memories[:30]
+            if m.get("revision") is not None
+            and m.get("origin") != "manual"
+            and not m.get("manual_edited")
+        ],
+        "inventory_decision_ids": [
+            d["id"]
+            for d in existing_decisions[:20]
+            if d.get("revision") is not None
+            and str(d.get("curated_by") or "").casefold() not in {"owner", "manual"}
+        ],
         "audio_review_samples": DAILY_REVIEW_LIMIT - audio_remaining,
         "audio_review_deferred": audio_deferred,
         "dialogue_l3_evidence_ids": sorted(dialogue_l3_evidence_ids),
@@ -1862,8 +1991,13 @@ def is_scheduled_dream_retry_due(
         ).fetchone()
         if has_ep:
             return True
+        voice_allowed_sql = (
+            "rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier, r.body_blob_sha256) >= 1"
+            if has_raw_blob_col(conn)
+            else "rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1"
+        )
         has_dlg_ep = conn.execute(
-            """SELECT 1 FROM episodes e
+            f"""SELECT 1 FROM episodes e
                WHERE e.primary_source = 'voice'
                  AND e.status = 'curated'
                  AND e.privacy_tier IN ('shareable', 'redacted')
@@ -1880,7 +2014,7 @@ def is_scheduled_dream_retry_due(
                            AND (r.valid_until IS NULL OR r.valid_until > ?)
                            AND json_extract(r.event_json, '$.context.speaker_assessment') = 'dialogue'
                            AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
-                           AND rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1
+                           AND {voice_allowed_sql}
                      )
                      OR EXISTS (
                          SELECT 1 FROM raw_events r
@@ -1891,7 +2025,7 @@ def is_scheduled_dream_retry_due(
                            AND (r.valid_until IS NULL OR r.valid_until > ?)
                            AND json_extract(r.event_json, '$.context.speaker_assessment') = 'dialogue'
                            AND json_extract(r.event_json, '$.context.voice_dialogue_l3_pending') = 1
-                           AND rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1
+                           AND {voice_allowed_sql}
                      )
                  )
                LIMIT 1""",
@@ -1956,33 +2090,58 @@ def _run_subprocess_with_pgkill(
     timeout_seconds: int,
     fast_abort_markers: tuple[str, ...] = _FAST_ABORT_AUTH_MARKERS,
 ) -> tuple[int, str, str, bool]:
+    tmpdir = ensure_valid_tempdir()
+    eff_env = dict(env)
+    eff_env.setdefault("TMPDIR", tmpdir)
+    if eff_env.get("TMPDIR") and not Path(eff_env["TMPDIR"]).is_dir():
+        eff_env["TMPDIR"] = tmpdir
+
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        bufsize=0,
         cwd=str(cwd),
-        env=env,
+        env=eff_env,
         start_new_session=True,
     )
-    if stdin_text is not None and proc.stdin is not None:
-        with contextlib.suppress(BrokenPipeError, OSError):
-            proc.stdin.write(stdin_text)
-        with contextlib.suppress(OSError):
-            proc.stdin.close()
 
     sel = selectors.DefaultSelector()
+    stdin_view: memoryview | None = None
+    stdin_pos = 0
+    if stdin_text is not None and proc.stdin is not None:
+        stdin_bytes = stdin_text.encode("utf-8")
+        if stdin_bytes:
+            stdin_view = memoryview(stdin_bytes)
+            os.set_blocking(proc.stdin.fileno(), False)
+            sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
     if proc.stdout is not None:
+        os.set_blocking(proc.stdout.fileno(), False)
         sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
     if proc.stderr is not None:
+        os.set_blocking(proc.stderr.fileno(), False)
         sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
 
+    out_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    err_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     out_chunks: list[str] = []
     err_chunks: list[str] = []
+    out_tail = ""
+    err_tail = ""
     deadline = time.monotonic() + float(max(5, int(timeout_seconds)))
     timed_out = False
     fast_aborted = False
+
+    def _close_registered(stream: Any) -> None:
+        with contextlib.suppress(KeyError, ValueError):
+            sel.unregister(stream)
+        with contextlib.suppress(OSError):
+            stream.close()
 
     try:
         while sel.get_map():
@@ -1993,23 +2152,62 @@ def _run_subprocess_with_pgkill(
             events = sel.select(timeout=min(0.5, remaining))
             for key, _ in events:
                 stream = key.fileobj
-                line = stream.readline()
-                if not line:
-                    sel.unregister(stream)
+                if key.data == "stdin":
+                    assert stdin_view is not None
+                    try:
+                        written = os.write(
+                            stream.fileno(),
+                            stdin_view[stdin_pos : stdin_pos + 65536],
+                        )
+                        if written > 0:
+                            stdin_pos += written
+                        if stdin_pos >= len(stdin_view):
+                            _close_registered(stream)
+                    except BlockingIOError:
+                        pass
+                    except (BrokenPipeError, OSError):
+                        _close_registered(stream)
+                    continue
+
+                try:
+                    raw = os.read(stream.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    raw = b""
+                if not raw:
+                    _close_registered(stream)
                     continue
                 if key.data == "stdout":
-                    out_chunks.append(line)
+                    piece = out_decoder.decode(raw)
+                    out_chunks.append(piece)
+                    if fast_abort_markers:
+                        window = (out_tail + piece).lower()
+                        if any(m in window for m in fast_abort_markers):
+                            fast_aborted = True
+                            break
+                        out_tail = window[-128:]
                 else:
-                    err_chunks.append(line)
-                if fast_abort_markers:
-                    low = line.lower()
-                    if any(m in low for m in fast_abort_markers):
-                        fast_aborted = True
-                        break
+                    piece = err_decoder.decode(raw)
+                    err_chunks.append(piece)
+                    if fast_abort_markers:
+                        window = (err_tail + piece).lower()
+                        if any(m in window for m in fast_abort_markers):
+                            fast_aborted = True
+                            break
+                        err_tail = window[-128:]
             if fast_aborted:
                 break
     finally:
+        for key in list(sel.get_map().values()):
+            _close_registered(key.fileobj)
         sel.close()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        out_chunks.append(out_decoder.decode(b"", final=True))
+        err_chunks.append(err_decoder.decode(b"", final=True))
 
     if timed_out or fast_aborted:
         _terminate_pg(proc.pid)
@@ -2025,40 +2223,12 @@ def _run_subprocess_with_pgkill(
     return int(rc or 0), "".join(out_chunks), "".join(err_chunks), False
 
 
-def _write_ephemeral_mcp_config(
-    run_dir: Path,
-    *,
-    data_dir: Path,
-    allow_local_only: bool,
-) -> Path:
-    base_argv = _resolve_raw_memory_argv(data_dir)
-    cmd = base_argv[0]
-    args = [*base_argv[1:], "--data-dir", str(Path(data_dir).expanduser()), "mcp", "--profile", "compact"]
-    if allow_local_only:
-        args.append("--allow-local-only-curation")
-    cfg = {
-        "mcpServers": {
-            "raw-memory": {
-                "command": cmd,
-                "args": args,
-                "env": {
-                    "CONTEXT_HUB_DATA_DIR": str(Path(data_dir).expanduser()),
-                    "RAW_MEMORY_HEADLESS_DREAM": "1",
-                },
-            }
-        }
-    }
-    cfg_path = run_dir / "mcp_curator.json"
-    atomic_write_json(cfg_path, cfg, mode=0o600)
-    return cfg_path
-
-
 def _build_cli_invocation(
     runner_kind: str,
     *,
     executable: str,
     prompt_text: str,
-    mcp_config_path: Path,
+    mcp_config_path: Path | None = None,
     timeout_seconds: int,
     model: str | None = None,
     effort: str | None = None,
@@ -2103,18 +2273,17 @@ def _build_cli_invocation(
         argv = [
             executable,
             "-p",
-            prompt_text,
+            "",
             "--output-format",
             "json",
         ]
         if mdl:
             argv.extend(["-m", mdl])
-        return argv, None
+        return argv, prompt_text
     if runner_kind == "agy":
         argv = [
             executable,
             "-p",
-            prompt_text,
             "--sandbox",
             "--disable-slash-commands",
             "--output-format",
@@ -2126,7 +2295,7 @@ def _build_cli_invocation(
             argv.extend(["--model", mdl])
         if eff:
             argv.extend(["--effort", eff])
-        return argv, None
+        return argv, prompt_text
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
 
 
@@ -2336,7 +2505,7 @@ def _run_cli_with_model_fallback(
     *,
     executable: str,
     prompt_text: str,
-    mcp_config_path: Path,
+    mcp_config_path: Path | None = None,
     timeout_seconds: int,
     run_dir: Path,
     env: dict[str, str],
@@ -3527,6 +3696,23 @@ def _validate_daily_inputs(
         revisions = brief["evidence_revisions"]
         if set(revisions) != set(brief["valid_evidence_ids"]):
             raise StaleCurationError("Curation evidence changed. Prepare a fresh run.")
+        mtg_revs = brief.get("meeting_context_revisions") or {}
+        if mtg_revs:
+            now_v = now_ms()
+            if evidence_revisions(conn, set(mtg_revs)) != mtg_revs:
+                raise StaleCurationError("Attached meeting context changed during inference. Prepare a fresh run.")
+            mtg_rows = conn.execute(
+                """SELECT id, deleted, privacy_tier, valid_until FROM raw_events
+                   WHERE id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(sorted(mtg_revs)),),
+            ).fetchall()
+            if len(mtg_rows) != len(mtg_revs) or any(
+                int(r["deleted"] or 0) != 0
+                or (not allow_local_only and r["privacy_tier"] not in ("shareable", "redacted"))
+                or (r["valid_until"] is not None and int(r["valid_until"]) <= now_v)
+                for r in mtg_rows
+            ):
+                raise StaleCurationError("Attached meeting context visibility or validity changed during inference.")
         deferred = check_curation_inputs(
             conn, evidence=revisions, episodes=brief["episode_revisions"],
             memories=brief["memory_revisions"], decisions=brief["decision_revisions"],
@@ -3605,15 +3791,16 @@ def _commit_daily_dream(
         dialogue_candidates = ((moment_ev | dialogue_l3_ids) - valid_ev) - skipped_ev_ids
         dialogue_fact_ev: set[str] = set()
         if dialogue_candidates:
+            blob_col = ", body_blob_sha256" if has_raw_blob_col(conn) else ""
             for row in conn.execute(
-                """SELECT id, privacy_tier, body_text, event_json
+                f"""SELECT id, privacy_tier, body_text{blob_col}, event_json
                    FROM raw_events
                    WHERE id IN (SELECT value FROM json_each(?))
                      AND source = 'voice' AND deleted = 0
                      AND (valid_until IS NULL OR valid_until > ?)""",
                 (json.dumps(sorted(dialogue_candidates)), now_ms()),
             ).fetchall():
-                ctx = eligible_voice(row, purpose="moment")
+                ctx = eligible_voice(row, purpose="moment", blobs=store.blobs)
                 if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
                     dialogue_fact_ev.add(str(row["id"]))
         review_bound = review_bound_sources(conn, valid_ev)
@@ -4365,11 +4552,7 @@ def run_daily_dream(
             return {"ok": False, "status": "runner_missing", "run": done, "message": reason, "lifecycle": lifecycle}
 
         run_dir = Path(brief["brief_path"]).parent
-        mcp_cfg = _write_ephemeral_mcp_config(
-            run_dir,
-            data_dir=data_dir,
-            allow_local_only=bool(cfg["allow_local_only"]),
-        )
+        tmpdir = ensure_valid_tempdir()
 
         winning_runner: str | None = None
         summary_msg = ""
@@ -4456,6 +4639,7 @@ def run_daily_dream(
             env = {
                 **os.environ,
                 "PATH": _extended_search_path(),
+                "TMPDIR": tmpdir,
                 "CONTEXT_HUB_DATA_DIR": str(data_dir),
                 "RAW_MEMORY_HEADLESS_DREAM": "1",
             }
@@ -4511,18 +4695,26 @@ def run_daily_dream(
                     runner_kind=cand_kind,
                     available_models=avail_models,
                 )
-                p_rc, p_out, p_err, p_timed_out, p_used, p_u = _run_cli_with_model_fallback(
-                    cand_kind,
-                    before_send=before_send,
-                    executable=cand_exe,
-                    prompt_text=p_prompt,
-                    mcp_config_path=mcp_cfg,
-                    timeout_seconds=min(int(cfg["timeout_seconds"]), 120),
-                    run_dir=run_dir,
-                    env=env,
-                    model=p_model,
-                    effort=p_effort,
-                )
+                try:
+                    p_rc, p_out, p_err, p_timed_out, p_used, p_u = _run_cli_with_model_fallback(
+                        cand_kind,
+                        before_send=before_send,
+                        executable=cand_exe,
+                        prompt_text=p_prompt,
+                        mcp_config_path=None,
+                        timeout_seconds=min(int(cfg["timeout_seconds"]), 120),
+                        run_dir=run_dir,
+                        env=env,
+                        model=p_model,
+                        effort=p_effort,
+                    )
+                except OSError as exc:
+                    err_msg = f"{cand_kind} 启动失败：{exc}"
+                    stage_log_chunks.append(_redact_only(f"--- PLANNER OSERROR ---\n{exc}\n"))
+                    atomic_write_text(per_log, "\n".join(stage_log_chunks))
+                    failed_attempts.append({"runner": cand_kind, "code": "runner_failed", "message": err_msg})
+                    attempt_logs.append(f"=== {cand_kind} PLANNER OSERROR ===\n{exc}")
+                    continue
                 stage_log_chunks.append(
                     _redact_only(
                         f"--- PLANNER ({p_used}, rc={p_rc}) STDOUT ---\n{p_out[:6000]}\n--- PLANNER STDERR ---\n{p_err[:2000]}\n"
@@ -4620,23 +4812,32 @@ def run_daily_dream(
                             "episodes_packed": s1_chunk,
                             "raw_episodes_md": _render_episodes_markdown(s1_chunk, plan=active_plan),
                         }
-                    s1_rc, s1_out, s1_err, s1_timed_out, s1_used, s1_u = _run_cli_with_model_fallback(
-                        cand_kind,
-                        before_send=before_send,
-                        executable=cand_exe,
-                        prompt_text=_build_stage1_digest_prompt(
-                            s1_brief,
-                            goal=active_goal,
-                            plan=active_plan,
-                            skill=curator_skill,
-                        ),
-                        mcp_config_path=mcp_cfg,
-                        timeout_seconds=min(int(cfg["timeout_seconds"]), 180),
-                        run_dir=run_dir,
-                        env=env,
-                        model=s1_model,
-                        effort=s1_effort,
-                    )
+                    try:
+                        s1_rc, s1_out, s1_err, s1_timed_out, s1_used, s1_u = _run_cli_with_model_fallback(
+                            cand_kind,
+                            before_send=before_send,
+                            executable=cand_exe,
+                            prompt_text=_build_stage1_digest_prompt(
+                                s1_brief,
+                                goal=active_goal,
+                                plan=active_plan,
+                                skill=curator_skill,
+                            ),
+                            mcp_config_path=None,
+                            timeout_seconds=min(int(cfg["timeout_seconds"]), 180),
+                            run_dir=run_dir,
+                            env=env,
+                            model=s1_model,
+                            effort=s1_effort,
+                        )
+                    except OSError as exc:
+                        err_msg = f"{cand_kind} 启动失败：{exc}"
+                        stage_log_chunks.append(_redact_only(f"--- STAGE1 OSERROR ---\n{exc}\n"))
+                        atomic_write_text(per_log, "\n".join(stage_log_chunks))
+                        failed_attempts.append({"runner": cand_kind, "code": "runner_failed", "message": err_msg})
+                        attempt_logs.append(f"=== {cand_kind} STAGE1 OSERROR ===\n{exc}")
+                        s1_abort_runner = True
+                        break
                     s1_tag = f"STAGE1 {s1_idx}/{len(s1_chunks)}" if len(s1_chunks) > 1 else "STAGE1"
                     stage_log_chunks.append(
                         _redact_only(
@@ -4827,18 +5028,25 @@ def run_daily_dream(
                         total_batches=total_planned_now,
                     )
                 call_timeout = min(per_call_timeout, max(1, int(remaining_s)))
-                rc, out, err, timed_out, batch_used, batch_u = _run_cli_with_model_fallback(
-                    cand_kind,
-                    before_send=before_send,
-                    executable=cand_exe,
-                    prompt_text=batch_prompt,
-                    mcp_config_path=mcp_cfg,
-                    timeout_seconds=call_timeout,
-                    run_dir=run_dir,
-                    env=env,
-                    model=req_model,
-                    effort=req_effort,
-                )
+                try:
+                    rc, out, err, timed_out, batch_used, batch_u = _run_cli_with_model_fallback(
+                        cand_kind,
+                        before_send=before_send,
+                        executable=cand_exe,
+                        prompt_text=batch_prompt,
+                        mcp_config_path=None,
+                        timeout_seconds=call_timeout,
+                        run_dir=run_dir,
+                        env=env,
+                        model=req_model,
+                        effort=req_effort,
+                    )
+                except OSError as exc:
+                    stage_log_chunks.append(_redact_only(f"--- FINAL OSERROR ---\n{exc}\n"))
+                    batch_fail_code = "runner_failed"
+                    batch_fail_msg = f"{cand_kind} 启动失败：{exc}"
+                    batch_fail_tag = "OSERROR"
+                    break
                 for k in stage_usage_acc:
                     stage_usage_acc[k] += int(batch_u.get(k) or 0)
                 if batch_used and batch_used not in final_used_models:

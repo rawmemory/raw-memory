@@ -513,11 +513,12 @@ def test_clipcontext_base64_chromium_source_url_anchors_and_raw_revocation(tmp_p
         r["provenance"]["source_id"]: r
         for r in store.list_raw(sources=["clipboard"], limit=20)
     }
+    expected_source_url = "https://github.com/BENZEMA216/ClipContext/issues/42"
     utf16_row = rows["mac-dev-2:raw-utf16-source-url"]
     assert utf16_row["body_text"] == utf16_text
     assert utf16_row["content"]["clip_type"] == "text"
-    assert utf16_row["content"]["source_url"] == source_url
-    assert utf16_row["context"]["source_url"] == source_url
+    assert utf16_row["content"]["source_url"] == expected_source_url
+    assert utf16_row["context"]["source_url"] == expected_source_url
     assert utf16_row["context"]["origin_history_id"] == "hist-1"
     assert "url:https://github.com/BENZEMA216/ClipContext/issues/42" in utf16_row["anchors"]
     assert "domain:github.com" in utf16_row["anchors"]
@@ -526,7 +527,7 @@ def test_clipcontext_base64_chromium_source_url_anchors_and_raw_revocation(tmp_p
     img_row = rows["mac-dev-2:raw-image-with-source-url"]
     assert img_row["content"]["clip_type"] == "image_meta"
     assert img_row["content"]["has_image"] is True
-    assert img_row["content"]["source_url"] == source_url
+    assert img_row["content"]["source_url"] == expected_source_url
     assert "url:https://github.com/BENZEMA216/ClipContext/issues/42" in img_row["anchors"]
 
     # Re-chunk: move raw-image-with-source-url into chunk0-repacked, drop chunk1 (raw-drop-me)

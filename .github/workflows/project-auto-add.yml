@@ -6,10 +6,13 @@ on:
   pull_request_target:
     types: [opened, reopened]
 
+permissions: {}
+
 jobs:
   add-to-project:
     name: Add item to Open Context Project Board
     runs-on: ubuntu-latest
+    permissions: {}
     # 仅在仓库已配置 vars.PROJECT_URL 时执行，避免 Fork/未配置报错
     if: vars.PROJECT_URL != ''
     steps:

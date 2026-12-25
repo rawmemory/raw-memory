@@ -54,12 +54,20 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
     # 4. Browser extension Origin is strictly allowlisted to minimal MV3 endpoints
     ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert client.get("/api/v2/health", headers={"Origin": ext_origin}).status_code == 200
-    assert client.get("/api/channels/browser/config", headers={"Origin": ext_origin}).status_code == 200
-    assert client.get("/api/v2/related", params={"q": "test"}, headers={"Origin": ext_origin}).status_code == 200
+    # Unpaired extension MUST be rejected on personal context, privacy config, and revoke routes
+    assert client.get("/api/channels/browser/config", headers={"Origin": ext_origin}).status_code == 403
+    assert client.get("/api/v2/related", params={"q": "test"}, headers={"Origin": ext_origin}).status_code == 403
     assert (
         client.post("/api/v2/events/batch", json={"events": []}, headers={"Origin": ext_origin}).status_code
         in {200, 201}
     )
+    # LocalhostSecurityMiddleware is outermost: OPTIONS preflight on non-allowlisted /api/vault/* is 403
+    r_opt_vault = client.options(
+        "/api/vault/status",
+        headers={"Origin": ext_origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert r_opt_vault.status_code == 403
+    assert "access-control-allow-origin" not in {k.lower() for k in r_opt_vault.headers}
     # Must NOT allow reading browser history, mutating browser config, or reading vault/plugins
     assert client.get("/api/channels/browser/recent", headers={"Origin": ext_origin}).status_code == 403
     assert client.post("/api/channels/browser/config", json={}, headers={"Origin": ext_origin}).status_code == 403
@@ -79,6 +87,21 @@ def test_localhost_security_middleware_blocks_dns_rebinding_and_cross_origin(tmp
         client.post(
             "/api/vault/grants/pull",
             json={"current_origin": "https://example.com"},
+            headers={"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_tok},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/api/channels/browser/config",
+            headers={"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_tok},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/api/v2/related",
+            params={"q": "test"},
             headers={"Origin": ext_origin, "X-RawMemory-Extension-Token": ext_tok},
         ).status_code
         == 200

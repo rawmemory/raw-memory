@@ -9,8 +9,10 @@ import { files, releaseManifest, validateManifest, validateReader } from '../scr
 const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
 
 it('keeps the shipped metadata within the store limits', () => {
+  expect(manifest.incognito).toBe('not_allowed');
   expect(() => validateManifest(manifest)).not.toThrow();
   expect(() => validateManifest({ ...manifest, name: 'n'.repeat(75), description: 'a'.repeat(132) })).not.toThrow();
+  expect(() => validateManifest({ ...manifest, content_scripts: [{ js: ['content.js'] }, { js: ['visible-content.js'] }] }, [...files, 'visible-content.js'])).not.toThrow();
   for (const change of [
     { name: 'a'.repeat(76) }, { description: 'a'.repeat(133) }, { description: ' ' },
     { version: '1.04' }, { version: '0' }, { version: '65536' }, { version: '../extra' },
@@ -42,7 +44,7 @@ it('includes just the reviewed assets and refuses symlinks, including linked ico
   }
 });
 
-it('builds a reader with only optional web access and no desktop pairing or autofill', () => {
+it('builds a reader with only optional web access and no desktop pairing or autofill', async () => {
   // Exercise the real compiler flags in isolation. Do not overwrite an unpacked
   // extension or require private files or network access in CI.
   const root = new URL('../', import.meta.url);
@@ -59,6 +61,92 @@ it('builds a reader with only optional web access and no desktop pairing or auto
     expect(() => validateReader(dist, output)).not.toThrow();
     expect(output.content_scripts).toBeUndefined();
     expect(output.permissions).not.toContain('tabs');
+    // P1-21: Verify compiled store worker refuses fallback context-menu clip on an unloaded pre-consent tab
+    const workerCode = readFileSync(join(dist, 'background.js'), 'utf8');
+    let menuClickHandler;
+    const badgeCalls = [];
+    const fetchCalls = [];
+    const localData = {
+      context_hub_settings_v1: {
+        hubUrl: 'http://127.0.0.1:8765',
+        ownerToken: '',
+        browserLabel: '',
+        enabled: true,
+        sidebarEnabled: false,
+        trackReading: true,
+        trackObjects: false,
+        trackFeed: false,
+        trackLinks: false,
+        recordActivity: false,
+        minDwellMs: 30000,
+        blockedDomains: [],
+        clipPrivacyTier: 'local_only',
+        readerDisclosure: 1,
+        readerSession: 'aaaaaaaa-1234-4567-8888-123456789abc',
+        readerShare: false,
+      },
+    };
+    const origChrome = globalThis.chrome;
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (...args) => { fetchCalls.push(args); return new Response('{}'); };
+      globalThis.chrome = {
+        runtime: {
+          id: 'store-ext',
+          getURL: p => `chrome-extension://store-ext/${p}`,
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+          onMessage: { addListener: () => {} },
+        },
+        permissions: { contains: async () => true, onRemoved: { addListener: () => {} } },
+        storage: {
+          local: {
+            get: async k => ({ [k]: structuredClone(localData[k]) }),
+            set: async obj => Object.assign(localData, structuredClone(obj)),
+          },
+          session: { get: async () => ({}), set: async () => {}, clear: async () => {} },
+        },
+        alarms: { get: async () => null, create: () => {}, clear: async () => true, onAlarm: { addListener: () => {} } },
+        idle: { setDetectionInterval: () => {}, queryState: async () => 'active', onStateChanged: { addListener: () => {} } },
+        windows: { WINDOW_ID_NONE: -1, get: async () => ({}), getLastFocused: async () => ({}), onFocusChanged: { addListener: () => {} }, onRemoved: { addListener: () => {} } },
+        tabs: {
+          sendMessage: async () => { throw new Error('Receiving end does not exist'); },
+          query: async () => [],
+          onActivated: { addListener: () => {} },
+          onRemoved: { addListener: () => {} },
+          onUpdated: { addListener: () => {} },
+        },
+        contextMenus: {
+          removeAll: cb => cb?.(),
+          create: (_p, cb) => cb?.(),
+          onClicked: { addListener: fn => { menuClickHandler = fn; } },
+        },
+        commands: { onCommand: { addListener: () => {} } },
+        action: {
+          setBadgeText: async arg => { badgeCalls.push(arg); },
+          setBadgeBackgroundColor: async () => {},
+        },
+      };
+      new Function(workerCode)();
+      expect(typeof menuClickHandler).toBe('function');
+      menuClickHandler(
+        {
+          menuItemId: 'raw-memory-clip-selection',
+          editable: false,
+          frameId: 0,
+          pageUrl: 'https://preconsent.example/doc',
+          selectionText: 'Sensitive pre-consent text',
+        },
+        { id: 77, url: 'https://preconsent.example/doc', title: 'Pre-consent', incognito: false },
+      );
+      await new Promise(r => setTimeout(r, 25));
+      expect(fetchCalls).toEqual([]);
+      expect(localData.context_hub_event_spool_v1).toBeUndefined();
+      expect(badgeCalls).toContainEqual({ tabId: 77, text: '!' });
+    } finally {
+      globalThis.chrome = origChrome;
+      globalThis.fetch = origFetch;
+    }
     for (const change of [
       { content_scripts: [] }, { incognito: 'spanning' }, { externally_connectable: {} },
       { permissions: [...output.permissions, 'tabs'] }, { optional_permissions: ['history'] },

@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import ensure_valid_tempdir
 from context_hub.models import RawEventIn
 from context_hub.store import HubStore
 
@@ -262,6 +263,7 @@ def verify_plugin_conformance(
             }
         )
     elif run_fixture_sync and sync_action is not None:
+        ensure_valid_tempdir()
         with tempfile.TemporaryDirectory(prefix="rm_plugin_conformance_") as tmp_str:
             tmp_hub = Path(tmp_str)
             sandbox = _SandboxIngestServer(tmp_hub)

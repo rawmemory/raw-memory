@@ -1184,6 +1184,38 @@ def _load_existing_memory_snapshot(
                         "polarity": store._text_polarity(f"{title} {body}"),
                     }
                 )
+    from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore, _is_expired_date
+    from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+    if is_markdown_memory_active(store.data_dir):
+        ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+        seen_active_ids = {str(m["id"]) for m in active_memories}
+        for card in ms.list_cards():
+            if (
+                card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                or card.status != "active"
+                or _is_expired_date(card.expires_at)
+            ):
+                continue
+            proj_k = str(card.project or "").strip().lower()
+            exact_keys.add((proj_k, _norm_compare(card.title), _norm_compare(card.body)))
+            if card.id not in seen_active_ids:
+                seen_active_ids.add(card.id)
+                active_memories.append(
+                    {
+                        "id": card.id,
+                        "title": card.title,
+                        "body": card.body,
+                        "project": proj_k,
+                        "origin": "markdown",
+                        "curated_by": str(card.author or "owner"),
+                        "user_confirmed": str(card.author or "").lower() in {"owner", "user", "manual"},
+                        "norm_title": _norm_compare(card.title),
+                        "title_tokens": store._conflict_topic_tokens(card.title),
+                        "body_tokens": store._conflict_topic_tokens(f"{card.title} {card.body}"),
+                        "polarity": store._text_polarity(f"{card.title} {card.body}"),
+                    }
+                )
     return imported_source_ids, dismissed_source_ids, exact_keys, active_memories
 
 
@@ -1568,6 +1600,27 @@ def import_agent_memories(
                         "SELECT needs_review FROM memories WHERE id=?", (mem_id,)
                     ).fetchone()
                     saved_needs_review = bool(saved_row["needs_review"]) if saved_row else is_conflict
+
+                from .md_memory import VALID_KINDS, MarkdownMemoryStore
+                from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+                if is_markdown_memory_active(store.data_dir):
+                    ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+                    md_kind = entry.kind if entry.kind in VALID_KINDS else "fact"
+                    with contextlib.suppress(ValueError, OSError):
+                        ms.upsert_card(
+                            title=entry.title[:240],
+                            body=entry.body[:32000],
+                            kind=md_kind,
+                            scope="project" if resolved_project else "global",
+                            project=resolved_project,
+                            tags=tags,
+                            author=f"agent-import:{src.agent_id}",
+                            evidence_ids=[ev_id],
+                            card_id=mem_id,
+                            status="needs_review" if (is_conflict or saved_needs_review) else "active",
+                            reindex=True,
+                        )
 
                 imported_sids.add(sid)
                 exact_keys.add(ekey)

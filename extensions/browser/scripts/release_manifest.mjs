@@ -7,7 +7,7 @@ export const files = Object.freeze([
   'icons/icon-16.png', 'icons/icon-48.png', 'icons/icon-128.png',
 ]);
 
-export function validateManifest(manifest) {
+export function validateManifest(manifest, allowedFiles = files) {
   for (const [key, limit] of [['name', 75], ['description', 132]]) {
     const text = manifest[key];
     if (typeof text !== 'string' || !text.trim() || text.length > limit || /[<>\r\n]/.test(text)) {
@@ -24,7 +24,7 @@ export function validateManifest(manifest) {
     ...Object.values(manifest.action?.default_icon ?? {}), ...Object.values(manifest.icons ?? {}),
     ...(manifest.content_scripts ?? []).flatMap(script => [...(script.js ?? []), ...(script.css ?? [])]),
   ];
-  if (manifest.manifest_version !== 3 || assets.some(name => !files.includes(name))) {
+  if (manifest.manifest_version !== 3 || assets.some(name => !allowedFiles.includes(name))) {
     throw new Error('Review changed MV3 assets before packaging');
   }
 }

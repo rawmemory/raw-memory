@@ -15,8 +15,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .atomic_io import atomic_write_json, atomic_write_text
+from .blob_store import BlobStore
 from .curation_safety import evidence_revisions, review_bound_sources
-from .evidence_visibility import has_private_evidence
+from .evidence_visibility import has_private_evidence, has_raw_blob_col, resolve_raw_body
 from .privacy import detect_outbound_sensitive
 from .wiki_v6 import compute_file_sha256, parse_card_frontmatter, render_memory_md_v6
 
@@ -41,13 +42,16 @@ def source_details(
     versions: dict[str, int] = {}
     sessions: dict[str, str] = {}
     sensitive: set[str] = set()
+    blobs = BlobStore(db_path.resolve().parent / "blobs", create=False)
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        for rid, revision, session, title, text in conn.execute(
-            """SELECT r.id,r.revision,
+        has_blob = has_raw_blob_col(conn)
+        blob_col = ", r.body_blob_sha256" if has_blob else ", NULL AS body_blob_sha256"
+        for rid, revision, session, title, text, blob_sha, ev_json in conn.execute(
+            f"""SELECT r.id,r.revision,
                       COALESCE(NULLIF(json_extract(event_json, '$.context.session_id'),''),
                                NULLIF(json_extract(event_json, '$.meta.session_id'),''),
                                NULLIF(json_extract(event_json, '$.session_id'),''), r.episode_id),
-                      r.title,r.body_text
+                      r.title,r.body_text{blob_col},r.event_json
                  FROM json_each(?) ev CROSS JOIN raw_events r
                 WHERE r.id=ev.value AND r.deleted=0 AND r.privacy_tier='shareable'
                   AND r.valid_until IS NULL""",
@@ -56,7 +60,11 @@ def source_details(
             versions[rid] = revision
             if session:
                 sessions[rid] = str(session)
-            if detect_outbound_sensitive(title or "") or detect_outbound_sensitive(text or ""):
+            full_text = resolve_raw_body(text, blob_sha, blobs, event_json=ev_json, strict=True)
+            if full_text is None:
+                # Fail closed: missing or corrupt blob cannot be verified clean of outbound secrets.
+                sensitive.add(rid)
+            elif detect_outbound_sensitive(title or "") or detect_outbound_sensitive(full_text):
                 sensitive.add(rid)
     return versions, sessions, sensitive | (ids - versions.keys())
 

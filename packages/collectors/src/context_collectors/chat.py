@@ -1,18 +1,18 @@
-"""Chat for Agent — Compliant WeChat / WeFlow / ChatLab / Telegram / IM Collector (Issue #7).
+"""Chat for Agent — Platform-Neutral Multi-Format Chat Archive & Inbox Collector.
 
-Implements strict privacy-by-default ingestion of user-owned IM chat exports & threads
-(100% compliant — NEVER decrypts local WeChat databases or hooks process memory):
+Implements strict privacy-by-default ingestion of user-owned exported chat archives & threads
+(100% compliant — NEVER decrypts third-party app databases or hooks process memory):
   - Supported formats:
-      1. WeFlow native JSON (`session.accountId`, `serverId`/`localId`, quotes, voice transcripts,
-         shared links/articles, file references)
-      2. ChatLab standard JSON / JSONL (`chatlab`, `meta`, `members`, typed `messages`)
-      3. WeChat Desktop copy-paste & merged-forward text (`.txt` / `.md` / direct paste)
-      4. WeChat HTML exports (`.html` / `.htm`)
-      5. ZIP archive bundles (`.zip`) containing multiple chat exports (zip-slip safe)
-      6. Telegram Desktop JSON (`{"name", "type", "id", "messages": [...]}`)
+      1. Structured session JSON (`session`, `serverId`/`localId`, quotes, voice transcripts,
+         shared links, file references)
+      2. Standard chat archive JSON / JSONL (`meta`, `members`, typed `messages`)
+      3. Pasted & merged-forward plain-text threads (`.txt` / `.md` / direct paste)
+      4. Exported HTML transcripts (`.html` / `.htm`)
+      5. ZIP archive bundles (`.zip`) containing multiple chat exports (zip-slip & zip-bomb safe)
+      6. Generic desktop JSON (`{"name", "type", "id", "messages": [...]}`)
       7. Generic chat JSON / JSONL arrays & CSV exports
-      8. Opt-in Clip-for-Agent -> WeChat structured thread promotion bridge
-  - Overlap-Safe Deterministic Deduplication (Issue #7):
+      8. Opt-in Clip-for-Agent structured chat thread promotion bridge
+  - Overlap-Safe Deterministic Deduplication:
       Uses platform/server message IDs when present; falls back to deterministic
       `(session, timestamp, sender, content, occurrence)` fingerprints when only batch-local
       sequential `localId` (1..N) exists, preventing collisions across overlapping exports while
@@ -34,6 +34,7 @@ import io
 import json
 import os
 import re
+import stat
 import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
@@ -63,7 +64,7 @@ _SYSTEM_NOISE_RE = re.compile(
 )
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'`()\[\]{}\u4e00-\u9fff]+", re.I)
 
-# WeChat copy-paste / merged-forward patterns
+# Pasted / merged-forward chat thread patterns
 _MERGED_GROUP_HDR_RE = re.compile(
     r"^(?:群聊)?[「\"“'](.+?)[」\"”'](?:的聊天记录|聊天记录)$"
 )
@@ -72,34 +73,72 @@ _DATE_DIVIDER_RE = re.compile(
     r"^[—\-=\s]*(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})日?[—\-=\s]*$"
 )
 # Pattern 1: "张三 2026/11/25 14:30" or "张三 2026-11-25 14:30:12" or "张三 11-25 14:30" or "张三 14:30"
-_WX_HEADER_SENDER_FIRST_RE = re.compile(
+_CHAT_HEADER_SENDER_FIRST_RE = re.compile(
     r"^(?P<sender>[^\n:：]{1,64}?)\s+"
     r"(?:(?P<date>(?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2})\s+)?"
     r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]?$"
 )
 # Pattern 2: "[2026-11-25 14:30:12] 张三: 内容" or "[2026-11-25 14:30:12] 张三:\n内容" or "2026/11/25 14:30 张三：内容"
-_WX_INLINE_TS_FIRST_RE = re.compile(
+_CHAT_INLINE_TS_FIRST_RE = re.compile(
     r"^\[?(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\]?\s+"
     r"(?P<sender>[^:：\n]{1,64}?)\s*[:：]\s*(?P<body>.*)$"
 )
-# Pattern 2b (WeFlow TxtFormatter): "2026-11-25 14:30:00 '发送者'"
-_WX_WEFLOW_TXT_HDR_RE = re.compile(
+# Pattern 2b (quoted sender header): "2026-11-25 14:30:00 '发送者'"
+_CHAT_QUOTED_SENDER_HDR_RE = re.compile(
     r"^(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s+'(?P<sender>[^']{1,64})'\s*$"
 )
 # Pattern 3: "张三 2026/11/25 14:30: 内容"
-_WX_INLINE_SENDER_FIRST_RE = re.compile(
+_CHAT_INLINE_SENDER_FIRST_RE = re.compile(
     r"^(?P<sender>[^:：\n]{1,64}?)\s+(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+"
     r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]\s*(?P<body>.+)$"
 )
-# WeChat quote divider inside message body
-_WX_QUOTE_BLOCK_RE = re.compile(
+# Inline quote divider inside message body
+_CHAT_QUOTE_BLOCK_RE = re.compile(
     r"^[「\"](?P<quote>[^」\"]+?)[」\"]\s*\n[-—\s]{6,}\n(?P<reply>.*)$",
     re.S,
 )
 
 _MAX_ZIP_FILES = 100
 _MAX_ZIP_MEMBER_BYTES = 20 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 50 * 1024 * 1024
+_MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024
 _SUPPORTED_CHAT_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip"})
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_CHAT_FILE_BYTES) -> bytes:
+    """Read a regular non-symlink file with a hard byte limit (anti-OOM / anti-symlink)."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError(f"Refusing to read symlink or non-regular chat file: {path.name}")
+    if before.st_size > max_bytes:
+        raise ValueError(f"Chat export file exceeds size limit ({max_bytes} bytes): {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as fh:
+        actual = os.fstat(fh.fileno())
+        if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(before, actual):
+            raise OSError(f"Chat file changed during open: {path.name}")
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Chat export file exceeds size limit ({max_bytes} bytes): {path.name}")
+    return data
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int) -> bytes | None:
+    """Read a ZIP member with a real decompressed byte cap, ignoring forged header sizes."""
+    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def default_chat_inbox_dir(data_dir: Path | None = None) -> Path:
@@ -300,7 +339,7 @@ def _parse_ts_ms(raw: Any) -> int:
         return 0
 
 
-def _flatten_telegram_text(raw: Any) -> str:
+def _flatten_rich_text_segments(raw: Any) -> str:
     if isinstance(raw, str):
         return raw
     if isinstance(raw, list):
@@ -624,7 +663,7 @@ def _resolve_session_policy(
     return tier, project
 
 
-def _extract_rich_weflow_message(
+def _extract_rich_archive_message(
     msg: dict[str, Any],
 ) -> tuple[str, str | None, str | None, str, dict[str, str]]:
     """Keep native references separate from the sanitized message text."""
@@ -640,7 +679,7 @@ def _extract_rich_weflow_message(
     if transcript and (not base_text or base_text in {"[语音]", "[Voice]"}):
         base_text = f"[语音转写] {transcript}"
 
-    # 2. Shared link / WeChat Official Account article / AppMsg card
+    # 2. Shared link / article / link card
     raw_explicit_url = str(msg.get("url") or msg.get("linkUrl") or msg.get("link") or "").strip() or None
     shared_url = xml_url or (_strip_invisible_and_pua(raw_explicit_url).strip() if raw_explicit_url else None)
     link_title = str(msg.get("title") or msg.get("linkTitle") or "").strip()
@@ -700,7 +739,7 @@ def _extract_rich_weflow_message(
         else:
             refs["ambiguous_quote"] = "1"
 
-    # 5. Location message fields (WeFlow localType=48)
+    # 5. Location message fields
     loc_poi = str(msg.get("locationPoiname") or msg.get("locationLabel") or "").strip()
     if loc_poi and (not base_text or base_text in {"[位置]", "[Location]"}):
         base_text = f"[位置] {loc_poi}"
@@ -717,15 +756,15 @@ def _extract_rich_weflow_message(
     return base_text, shared_url, quote_text, msg_type or "text", refs
 
 
-def _extract_chatlab_records(
+def _extract_standard_chat_records(
     payload: dict[str, Any],
     *,
     default_sid: str,
     default_name: str,
 ) -> tuple[str, str, str, bool, list[dict[str, Any]]]:
-    """Parse ChatLab standard JSON (`chatlab`, `meta`, `members`, `messages`)."""
+    """Parse standard structured chat archive JSON (`meta`, `members`, `messages`)."""
     meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-    platform = str(meta.get("platform") or "wechat").strip().casefold() or "wechat"
+    platform = str(meta.get("platform") or "chat").strip().casefold() or "chat"
     session_id = str(
         meta.get("groupId") or meta.get("sessionId") or meta.get("id") or meta.get("name") or default_sid
     ).strip()
@@ -752,14 +791,14 @@ def _extract_chatlab_records(
         if not isinstance(msg, dict):
             continue
         mtype = msg.get("type")
-        # ChatLab type codes: 5=emoji, 80=system, 99=recalled
+        # Standard archive non-text type codes: 5=emoji, 80=system, 99=recalled
         if mtype in {5, 80, 99, "system", "recall", "sticker"}:
             continue
         sender_key = str(msg.get("sender") or msg.get("senderId") or "").strip()
         minfo = members_by_id.get(sender_key) or {}
         sender_name = str(msg.get("accountName") or msg.get("senderName") or minfo.get("name") or sender_key or "unknown")
         is_self = _sender_flag(msg.get("isSelf")) or _sender_flag(minfo.get("is_self"))
-        text, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(msg)
+        text, shared_url, quote_text, kind_tag, refs = _extract_rich_archive_message(msg)
         if mtype == 1 and not text and not refs:
             continue
         if mtype == 4 and not text and msg.get("fileName"):
@@ -791,8 +830,8 @@ def _extract_chatlab_records(
     return platform, session_id, session_name, is_group, records
 
 
-def looks_like_wechat_thread(text: str) -> bool:
-    """Return True if `text` looks like a multi-message WeChat copy-paste or merged-forward thread."""
+def looks_like_chat_thread(text: str) -> bool:
+    """Return True if `text` looks like a multi-message copy-pasted or merged-forward chat thread."""
     if not text or len(text) < 20:
         return False
     lines = [ln.strip() for ln in _strip_invisible_only(text).splitlines() if ln.strip()]
@@ -803,10 +842,10 @@ def looks_like_wechat_thread(text: str) -> bool:
     header_hits = 0
     for ln in lines[:40]:
         if (
-            _WX_HEADER_SENDER_FIRST_RE.match(ln)
-            or _WX_INLINE_TS_FIRST_RE.match(ln)
-            or _WX_WEFLOW_TXT_HDR_RE.match(ln)
-            or _WX_INLINE_SENDER_FIRST_RE.match(ln)
+            _CHAT_HEADER_SENDER_FIRST_RE.match(ln)
+            or _CHAT_INLINE_TS_FIRST_RE.match(ln)
+            or _CHAT_QUOTED_SENDER_HDR_RE.match(ln)
+            or _CHAT_INLINE_SENDER_FIRST_RE.match(ln)
         ):
             header_hits += 1
             if header_hits >= 2:
@@ -814,7 +853,7 @@ def looks_like_wechat_thread(text: str) -> bool:
     return False
 
 
-def parse_wechat_pasted_text(
+def parse_pasted_chat_text(
     raw_text: str,
     *,
     session_name: str | None = None,
@@ -824,10 +863,11 @@ def parse_wechat_pasted_text(
     project: str | None = None,
     self_names: set[str] | None = None,
     reference_date: datetime.date | None = None,
-    connector: str = "chat-for-agent/wechat-paste",
-    import_filename: str = "pasted_wechat.txt",
+    connector: str = "chat-for-agent/chat-paste",
+    import_filename: str = "pasted_chat.txt",
+    detected_platform: str = "wechat",
 ) -> list[RawEventIn]:
-    """Parse macOS/iOS WeChat copy-paste or merged-forward plain text into `RawEventIn`."""
+    """Parse copy-pasted or merged-forward plain text chat threads into `RawEventIn`."""
     policy = allowlist or load_chat_allowlist(None)
     merged_self = {s.casefold() for s in (self_names or {"self", "me", "我"})}
     merged_self.update(s.casefold() for s in (policy.get("self_names") or []))
@@ -847,7 +887,7 @@ def parse_wechat_pasted_text(
         body = "\n".join(active["body_lines"]).strip()
         if body:
             quote_text = None
-            qm = _WX_QUOTE_BLOCK_RE.match(body)
+            qm = _CHAT_QUOTE_BLOCK_RE.match(body)
             if qm:
                 quote_text = qm.group("quote").strip()
                 reply_body = qm.group("reply").strip()
@@ -904,7 +944,7 @@ def parse_wechat_pasted_text(
             cur_date = datetime.date(int(ddm.group(1)), int(ddm.group(2)), int(ddm.group(3)))
             continue
 
-        m_wf_txt = _WX_WEFLOW_TXT_HDR_RE.match(stripped)
+        m_wf_txt = _CHAT_QUOTED_SENDER_HDR_RE.match(stripped)
         if m_wf_txt:
             _flush_active()
             ts_ms = _resolve_ts(m_wf_txt.group("date"), m_wf_txt.group("time"))
@@ -915,7 +955,7 @@ def parse_wechat_pasted_text(
             }
             continue
 
-        m_inline_ts = _WX_INLINE_TS_FIRST_RE.match(stripped)
+        m_inline_ts = _CHAT_INLINE_TS_FIRST_RE.match(stripped)
         if m_inline_ts:
             _flush_active()
             ts_ms = _resolve_ts(m_inline_ts.group("date"), m_inline_ts.group("time"))
@@ -926,7 +966,7 @@ def parse_wechat_pasted_text(
             }
             continue
 
-        m_inline_sender = _WX_INLINE_SENDER_FIRST_RE.match(stripped)
+        m_inline_sender = _CHAT_INLINE_SENDER_FIRST_RE.match(stripped)
         if m_inline_sender:
             _flush_active()
             ts_ms = _resolve_ts(m_inline_sender.group("date"), m_inline_sender.group("time"))
@@ -937,7 +977,7 @@ def parse_wechat_pasted_text(
             }
             continue
 
-        m_hdr = _WX_HEADER_SENDER_FIRST_RE.match(stripped)
+        m_hdr = _CHAT_HEADER_SENDER_FIRST_RE.match(stripped)
         if m_hdr:
             _flush_active()
             ts_ms = _resolve_ts(m_hdr.group("date"), m_hdr.group("time"))
@@ -991,7 +1031,7 @@ def parse_wechat_pasted_text(
 
     return _records_to_raw_events(
         records,
-        detected_platform="wechat",
+        detected_platform=detected_platform,
         default_session_id=final_sid,
         default_session_name=final_name,
         default_is_group=bool(detected_group),
@@ -1004,8 +1044,8 @@ def parse_wechat_pasted_text(
     )
 
 
-class _WeChatHTMLMessageParser(HTMLParser):
-    """Lightweight stdlib HTML parser for WeChatExporter / WeFlow HTML exports."""
+class _ChatHTMLMessageParser(HTMLParser):
+    """Lightweight stdlib HTML parser for exported HTML chat transcripts."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1222,6 +1262,7 @@ def _parse_chat_bytes(
         all_events: list[RawEventIn] = []
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             count = 0
+            total_decompressed = 0
             for info in zf.infolist():
                 if info.is_dir():
                     continue
@@ -1233,12 +1274,19 @@ def _parse_chat_bytes(
                 inner_suffix = Path(inner_name).suffix.casefold()
                 if inner_suffix not in _SUPPORTED_CHAT_SUFFIXES - {".zip"}:
                     continue
-                if info.file_size > _MAX_ZIP_MEMBER_BYTES:
+                remaining_budget = _MAX_ZIP_TOTAL_BYTES - total_decompressed
+                if remaining_budget <= 0:
+                    break
+                member_cap = min(_MAX_ZIP_MEMBER_BYTES, remaining_budget)
+                if info.file_size > member_cap:
                     continue
                 count += 1
                 if count > _MAX_ZIP_FILES:
                     break
-                member_bytes = zf.read(info)
+                member_bytes = _read_zip_member_bounded(zf, info, member_cap)
+                if member_bytes is None:
+                    continue
+                total_decompressed += len(member_bytes)
                 try:
                     all_events.extend(
                         _parse_chat_bytes(
@@ -1257,27 +1305,29 @@ def _parse_chat_bytes(
     text_content = _decode_chat_bytes(raw_bytes)
 
     if suffix in {".txt", ".md"}:
-        return parse_wechat_pasted_text(
+        return parse_pasted_chat_text(
             text_content,
             session_name=stem,
             allowlist=policy,
             project=project,
             self_names=self_names,
-            connector="chat-for-agent/wechat-text",
+            connector="chat-for-agent/chat-text",
             import_filename=filename,
+            detected_platform=platform_hint if platform_hint != "auto" else "wechat",
         )
 
     if suffix in {".html", ".htm"}:
-        hp = _WeChatHTMLMessageParser()
+        hp = _ChatHTMLMessageParser()
         hp.feed(text_content)
-        return parse_wechat_pasted_text(
+        return parse_pasted_chat_text(
             hp.extracted_text(),
             session_name=hp.title.strip() or stem,
             allowlist=policy,
             project=project,
             self_names=self_names,
-            connector="chat-for-agent/wechat-html",
+            connector="chat-for-agent/chat-html",
             import_filename=filename,
+            detected_platform=platform_hint if platform_hint != "auto" else "wechat",
         )
 
     raw_records: list[dict[str, Any]] = []
@@ -1332,9 +1382,9 @@ def _parse_chat_bytes(
                 }
             )
     elif suffix == ".jsonl":
-        chatlab_meta: dict[str, Any] | None = None
-        chatlab_members: list[dict[str, Any]] = []
-        chatlab_msgs: list[dict[str, Any]] = []
+        archive_meta: dict[str, Any] | None = None
+        archive_members: list[dict[str, Any]] = []
+        archive_msgs: list[dict[str, Any]] = []
         for idx, line in enumerate(text_content.splitlines(), 1):
             line = line.strip()
             if not line:
@@ -1343,16 +1393,16 @@ def _parse_chat_bytes(
             if not isinstance(obj, dict):
                 continue
             if obj.get("_type") == "header" and isinstance(obj.get("meta"), dict):
-                chatlab_meta = obj["meta"]
+                archive_meta = obj["meta"]
                 continue
             if obj.get("_type") == "member":
-                chatlab_members.append(obj)
+                archive_members.append(obj)
                 continue
-            if obj.get("_type") == "message" and chatlab_meta is not None:
-                chatlab_msgs.append(obj)
+            if obj.get("_type") == "message" and archive_meta is not None:
+                archive_msgs.append(obj)
                 continue
-            # Support `wechat-archive-delta/v1` segment records (`op="upsert"`, `uid`, `payload`)
-            if obj.get("schema") == "wechat-archive-delta/v1":
+            # Support archive delta segment records (`op="upsert"`, `uid`, `payload`)
+            if obj.get("schema") in {"chat-archive-delta/v1", "wechat-archive-delta/v1"}:
                 if obj.get("op") != "upsert" or not isinstance(obj.get("payload"), dict):
                     continue
                 pl = obj["payload"]
@@ -1364,7 +1414,7 @@ def _parse_chat_bytes(
                         continue
                 else:
                     mc_text = str(raw_mc or "")
-                # Skip binary/non-text system records in wechat-message/v1 unless text
+                # Skip binary/non-text system records unless text
                 ltype = int(pl.get("local_type") or 1) & 0xFFFFFFFF
                 if ltype in {3, 43, 47, 10000, 10002}:
                     continue
@@ -1397,7 +1447,7 @@ def _parse_chat_bytes(
                 or obj.get("id")
                 or ""
             ).strip()
-            text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(obj)
+            text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_archive_message(obj)
             raw_records.append(
                 {
                     "platform_id": pid or None,
@@ -1423,9 +1473,9 @@ def _parse_chat_bytes(
                     "reply_to": obj.get("replyToMessageId") or obj.get("replyTo") or obj.get("reply_to") or "",
                 }
             )
-        if chatlab_meta is not None and chatlab_msgs:
-            detected_platform, session_id, session_name, is_group, cl_recs = _extract_chatlab_records(
-                {"meta": chatlab_meta, "members": chatlab_members, "messages": chatlab_msgs},
+        if archive_meta is not None and archive_msgs:
+            detected_platform, session_id, session_name, is_group, cl_recs = _extract_standard_chat_records(
+                {"meta": archive_meta, "members": archive_members, "messages": archive_msgs},
                 default_sid=session_id,
                 default_name=session_name,
             )
@@ -1433,19 +1483,20 @@ def _parse_chat_bytes(
     else:
         payload = json.loads(text_content)
         if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
-            # 1) ChatLab standard JSON (`chatlab` or `meta`+`members`)
+            # 1) Standard structured chat archive JSON (`meta` + `members`)
             if isinstance(payload.get("chatlab"), dict) or (
                 isinstance(payload.get("meta"), dict) and isinstance(payload.get("members"), list)
             ):
-                detected_platform, session_id, session_name, is_group, raw_records = _extract_chatlab_records(
+                detected_platform, session_id, session_name, is_group, raw_records = _extract_standard_chat_records(
                     payload,
                     default_sid=session_id,
                     default_name=session_name,
                 )
-            # 2) WeFlow native JSON & Arkme-JSON export (`session.accountId`, `displayName`, `senderDisplayName`, `senders[]`)
+            # 2) Session-envelope JSON export (`session`, `displayName`, `senderDisplayName`, `senders[]`)
             elif isinstance(payload.get("session"), dict):
-                detected_platform = "wechat"
                 sess = payload["session"]
+                explicit_plat = str(payload.get("platform") or sess.get("platform") or "").strip().casefold()
+                detected_platform = explicit_plat or (platform_hint if platform_hint != "auto" else "wechat")
                 session_id = str(sess.get("accountId") or sess.get("wxid") or sess.get("id") or stem)
                 session_name = str(
                     sess.get("displayName")
@@ -1460,17 +1511,17 @@ def _parse_chat_bytes(
                     or "@chatroom" in session_id
                 )
                 account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
-                owner_wxid = str(account.get("wxid") or account.get("accountId") or "").strip().casefold()
-                arkme_senders: dict[int, dict[str, Any]] = {}
+                owner_account_id = str(account.get("wxid") or account.get("accountId") or "").strip().casefold()
+                indexed_senders: dict[int, dict[str, Any]] = {}
                 for s_item in payload.get("senders") or []:
                     if isinstance(s_item, dict) and s_item.get("senderID") is not None:
                         with contextlib.suppress(TypeError, ValueError):
-                            arkme_senders[int(s_item["senderID"])] = s_item
+                            indexed_senders[int(s_item["senderID"])] = s_item
 
                 for idx, msg in enumerate(payload["messages"], 1):
                     if not isinstance(msg, dict):
                         continue
-                    text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(msg)
+                    text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_archive_message(msg)
                     platform_id = str(
                         msg.get("platformMessageId")
                         or msg.get("serverId")
@@ -1482,23 +1533,23 @@ def _parse_chat_bytes(
                         or ""
                     ).strip()
                     local_id = str(msg.get("localId") or msg.get("local_id") or "").strip() or None
-                    ark_sender = None
+                    indexed_sender = None
                     if msg.get("senderID") is not None:
                         try:
-                            ark_sender = arkme_senders.get(int(msg["senderID"]))
+                            indexed_sender = indexed_senders.get(int(msg["senderID"]))
                         except (TypeError, ValueError):
-                            ark_sender = None
+                            indexed_sender = None
                     sender_id = str(
                         msg.get("senderUsername")
                         or msg.get("senderId")
                         or msg.get("senderWxid")
-                        or (ark_sender or {}).get("accountId")
+                        or (indexed_sender or {}).get("accountId")
                         or ""
                     ).strip().casefold()
                     sender_name = str(
                         msg.get("senderDisplayName")
                         or msg.get("senderName")
-                        or (ark_sender or {}).get("displayName")
+                        or (indexed_sender or {}).get("displayName")
                         or msg.get("sender")
                         or msg.get("senderUsername")
                         or "unknown"
@@ -1506,7 +1557,7 @@ def _parse_chat_bytes(
                     is_self_msg = bool(
                         _sender_flag(msg.get("isSelf"))
                         or _sender_flag(msg.get("isSend"))
-                        or (owner_wxid and sender_id == owner_wxid)
+                        or (owner_account_id and sender_id == owner_account_id)
                     )
                     raw_records.append(
                         {
@@ -1528,21 +1579,22 @@ def _parse_chat_bytes(
                         }
                     )
             else:
-                # 3) Telegram Desktop JSON export
-                detected_platform = "telegram" if platform_hint == "auto" else platform_hint
+                # 3) Generic desktop JSON export (`{"name", "type", "id", "messages": [...]}`)
+                explicit_plat = str(payload.get("platform") or "").strip().casefold()
+                detected_platform = explicit_plat or (platform_hint if platform_hint != "auto" else "chat")
                 session_id = str(payload.get("id") or stem)
                 session_name = str(payload.get("name") or session_id)
                 is_group = "group" in str(payload.get("type") or "").casefold()
                 for idx, msg in enumerate(payload["messages"], 1):
                     if not isinstance(msg, dict) or msg.get("type") == "service":
                         continue
-                    text_val = _flatten_telegram_text(msg.get("text"))
+                    text_val = _flatten_rich_text_segments(msg.get("text"))
                     um = _URL_IN_TEXT_RE.search(text_val)
                     pid = str(msg.get("id") or "").strip()
                     raw_records.append(
                         {
                             "platform_id": pid or None,
-                            "local_id": f"tg_{idx}",
+                            "local_id": f"msg_{idx}",
                             "record_index": idx,
                             "ts": msg.get("date_unixtime") or msg.get("date"),
                             "sender": msg.get("from") or msg.get("actor") or "unknown",
@@ -1559,7 +1611,7 @@ def _parse_chat_bytes(
             for idx, msg in enumerate(payload, 1):
                 if not isinstance(msg, dict):
                     continue
-                text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_weflow_message(msg)
+                text_val, shared_url, quote_text, kind_tag, refs = _extract_rich_archive_message(msg)
                 pid = str(
                     msg.get("serverId") or msg.get("msgSvrId") or msg.get("id") or ""
                 ).strip()
@@ -1604,9 +1656,9 @@ def parse_chat_export_file(
     project: str | None = None,
     self_names: set[str] | None = None,
 ) -> list[RawEventIn]:
-    """Parse a WeFlow JSON, ChatLab JSON/JSONL, WeChat TXT/HTML/ZIP, Telegram JSON, JSONL, or CSV archive."""
+    """Parse a structured chat JSON, JSONL, TXT/MD, HTML, ZIP, or CSV archive safely."""
     return _parse_chat_bytes(
-        path.read_bytes(),
+        _read_regular_file_bounded(path),
         filename=path.name,
         platform_hint=platform_hint,
         allowlist=allowlist,
@@ -1615,13 +1667,15 @@ def parse_chat_export_file(
     )
 
 
-def promote_wechat_clipboard_threads(
+def promote_clipboard_chat_threads(
     store: Any,
     *,
     allowlist: dict[str, Any] | None = None,
     limit: int = 500,
+    bundle_filters: tuple[str, ...] | None = None,
+    detected_platform: str = "wechat",
 ) -> dict[str, int]:
-    """Opt-in bridge: parse structured multi-message WeChat copies already in Clip for Agent into `source='wechat'`.
+    """Opt-in bridge: parse structured multi-message chat threads already in Clip for Agent.
 
     All promoted messages strictly obey Privacy-by-Default (`local_only` unless session allowlisted)
     and link back to the originating clipboard event via `relation='derived_from'`.
@@ -1636,21 +1690,22 @@ def promote_wechat_clipboard_threads(
     for clip in clips:
         ctx = clip.get("context") or {}
         bundle = str(ctx.get("app_bundle") or "").casefold()
-        if "wechat" not in bundle and "xinwechat" not in bundle:
+        if bundle_filters is not None and not any(tok in bundle for tok in bundle_filters):
             continue
         scanned += 1
         text = str((clip.get("content") or {}).get("text") or "")
-        if not looks_like_wechat_thread(text):
+        if not looks_like_chat_thread(text):
             continue
         ref_dt = datetime.datetime.fromtimestamp(
             int(clip.get("t_start") or 0) / 1000.0, tz=datetime.UTC
         ).date()
-        events = parse_wechat_pasted_text(
+        events = parse_pasted_chat_text(
             text,
             allowlist=policy,
             reference_date=ref_dt,
-            connector="chat-for-agent/wechat-clipboard",
+            connector="chat-for-agent/chat-clipboard",
             import_filename=f"clip_{clip['id']}.txt",
+            detected_platform=detected_platform,
         )
         if not events:
             continue
@@ -1661,7 +1716,7 @@ def promote_wechat_clipboard_threads(
                     target_id=clip["id"],
                     relation="derived_from",
                     confidence=1.0,
-                    evidence="structured WeChat thread copied via Clip for Agent",
+                    evidence="structured chat thread copied via Clip for Agent",
                 )
             )
         res = store.ingest_batch(events)
@@ -1669,6 +1724,7 @@ def promote_wechat_clipboard_threads(
         existing += int(res.get("existing", 0))
 
     return {
+        "clipboard_chat_scanned": scanned,
         "clipboard_wechat_scanned": scanned,
         "threads_matched": matched,
         "created": created,
@@ -1749,20 +1805,27 @@ class ChatInboxCollector:
         candidates: list[Path] = []
         seen: set[Path] = set()
         for root in self._scan_roots(policy):
-            if not root.is_dir():
+            if not root.is_dir() or root.is_symlink():
                 continue
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = sorted(
-                    d for d in dirnames if not d.startswith(".") and d.casefold() not in _SKIP_SCAN_DIRS
-                )
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
                 dpath = Path(dirpath)
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not d.startswith(".")
+                    and d.casefold() not in _SKIP_SCAN_DIRS
+                    and not (dpath / d).is_symlink()
+                )
                 for fname in sorted(filenames):
                     if fname.startswith(".") or fname.casefold() in _SKIP_META_FILENAMES:
                         continue
                     p = dpath / fname
-                    if p.suffix.casefold() not in _SUPPORTED_CHAT_SUFFIXES:
+                    if p.suffix.casefold() not in _SUPPORTED_CHAT_SUFFIXES or p.is_symlink():
                         continue
                     try:
+                        st = p.lstat()
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
                         rp = p.resolve()
                     except OSError:
                         continue
@@ -1822,7 +1885,9 @@ class ChatInboxCollector:
         for path in files:
             report.sources_scanned += 1
             try:
-                st = path.stat()
+                st = path.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("Refusing symlink or non-regular chat export")
             except OSError as exc:
                 report.skipped_errors += 1
                 report.errors.append(f"{path.name}: {exc}")
@@ -1870,4 +1935,22 @@ class ChatInboxCollector:
 
 
 # Platform-neutral alias used by the core Workbench paste importer
-parse_pasted_chat_text = parse_wechat_pasted_text
+# Backward-compatible aliases (prefer the platform-neutral helpers above)
+looks_like_wechat_thread = looks_like_chat_thread
+parse_wechat_pasted_text = parse_pasted_chat_text
+
+
+def promote_wechat_clipboard_threads(
+    store: Any,
+    *,
+    allowlist: dict[str, Any] | None = None,
+    limit: int = 500,
+) -> dict[str, int]:
+    """Deprecated compatibility alias for `promote_clipboard_chat_threads`."""
+    return promote_clipboard_chat_threads(
+        store,
+        allowlist=allowlist,
+        limit=limit,
+        bundle_filters=("wechat", "xinwechat"),
+        detected_platform="wechat",
+    )

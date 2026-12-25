@@ -2,7 +2,7 @@
 """Build reproducible, 100% platform-neutral core deliverable artifacts for Raw Memory.
 
 Outputs strictly into gitignored `dist/deliverables/` with a SHA-256 `MANIFEST.json`:
-  1. `python/`: `context_instrumentality-*.whl` + `.tar.gz`
+  1. `python/`: `context_instrumentality-*.whl` + `.tar.gz` + `.sha256`
   2. `browser-mv3/`: `read-for-agent-mv3-v*.zip` + `.sha256` (after running `vitest` + `tsc` + `esbuild`)
   3. `macos-app/`: clean, platform-neutral `Raw Memory.app` + `RawMemory-v*.dmg` (on macOS)
 
@@ -96,12 +96,14 @@ def build_python_packages() -> list[dict[str, Any]]:
     artifacts: list[dict[str, Any]] = []
     for f in sorted(py_dir.iterdir()):
         if f.is_file() and (f.suffix == ".whl" or f.name.endswith(".tar.gz")):
+            digest = _sha256(f)
+            (py_dir / f"{f.name}.sha256").write_text(f"{digest}  {f.name}\n", encoding="utf-8")
             artifacts.append(
                 {
                     "kind": "python_wheel" if f.suffix == ".whl" else "python_sdist",
                     "path": str(f.relative_to(OUT_ROOT)),
                     "bytes": f.stat().st_size,
-                    "sha256": _sha256(f),
+                    "sha256": digest,
                 }
             )
     return artifacts

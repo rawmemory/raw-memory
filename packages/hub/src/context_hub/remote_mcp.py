@@ -47,11 +47,13 @@ from urllib.parse import unquote_plus, urlencode, urlparse, urlsplit, urlunsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from .agent_catalog import is_vault_lookup
-from .atomic_io import atomic_write_json, read_json_dict_safe
+from .agent_pause import paused as is_agent_paused
+from .atomic_io import atomic_write_json, atomic_write_text, read_json_dict_safe
+from .evidence_visibility import has_private_evidence
 from .knowledge_vault import KnowledgeVaultManager
 from .mcp_server import _redact_expanded_payload
 from .models import new_ulid, now_ms
@@ -393,6 +395,24 @@ def grants_file_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / "remote_mcp_grants.json"
 
 
+def oauth_owner_secret_path(data_dir: Path) -> Path:
+    return Path(data_dir).expanduser() / "remote_mcp_owner.token"
+
+
+def load_or_create_oauth_owner_secret(data_dir: Path) -> str:
+    """Load or atomically create the local owner OAuth consent secret (mode 0o600)."""
+    path = oauth_owner_secret_path(data_dir)
+    lock = _lock_for_path(path)
+    with lock:
+        if path.is_file() and not path.is_symlink():
+            existing = path.read_text(encoding="ascii", errors="ignore").strip()
+            if len(existing) >= 24:
+                return existing
+        token = f"rmow_{secrets.token_urlsafe(32)}"
+        atomic_write_text(path, token + "\n", mode=0o600)
+        return token
+
+
 def state_file_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / "remote_mcp_state.json"
 
@@ -619,6 +639,8 @@ class RemoteMCPGrantStore:
         refresh_token: str,
         *,
         client_id: str | None = None,
+        client_secret: str | None = None,
+        verify_owner_client_auth: bool = True,
         resource: str | None = None,
         access_ttl_seconds: int = 3600,
         refresh_ttl_seconds: int = 30 * 86400,
@@ -646,8 +668,18 @@ class RemoteMCPGrantStore:
             rexp = matched.get("refresh_expires_at_ms")
             if rexp is not None and ts >= int(rexp):
                 return None, None, None, "invalid_grant"
-            if client_id and matched.get("client_id") and client_id != matched.get("client_id"):
+            owner_cid = str(matched.get("client_id") or "").strip()
+            if client_id and owner_cid and client_id != owner_cid:
                 return None, None, None, "invalid_grant"
+            if verify_owner_client_auth and owner_cid:
+                owner_client = doc["clients"].get(owner_cid)
+                if not isinstance(owner_client, dict):
+                    return None, None, None, "invalid_client"
+                auth_method = str(owner_client.get("token_endpoint_auth_method") or "none")
+                if auth_method != "none" and (
+                    not client_id or not self.verify_client_auth(owner_client, client_secret)
+                ):
+                    return None, None, None, "invalid_client"
             if resource:
                 bound_res = _normalize_resource_url(matched.get("resource"))
                 req_res = _normalize_resource_url(resource)
@@ -1025,6 +1057,60 @@ def _cloud_recall_knowledge_vault(
     return cleaned
 
 
+class _InvalidToolParamsError(ValueError):
+    """Raised when a JSON-RPC `tools/call` receives malformed/non-integer tool arguments."""
+
+
+def _parse_int_arg(
+    arguments: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    raw = arguments.get(key)
+    if raw is None or raw == "":
+        val = default
+    elif isinstance(raw, bool):
+        raise _InvalidToolParamsError(f"Parameter `{key}` must be an integer")
+    elif isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            val = default
+        else:
+            try:
+                val = int(s)
+            except ValueError as exc:
+                raise _InvalidToolParamsError(f"Parameter `{key}` must be an integer") from exc
+    else:
+        raise _InvalidToolParamsError(f"Parameter `{key}` must be an integer")
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _filter_md_cards_with_l0(
+    store: HubStore,
+    cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop any Markdown-First card whose cited L0 evidence is private, expired, or withdrawn."""
+    if not cards:
+        return []
+    kept: list[dict[str, Any]] = []
+    with store._tx(False) as conn:
+        for item in cards:
+            ev_ids = [str(e).strip() for e in (item.get("evidence_ids") or []) if str(e).strip()]
+            if ev_ids and has_private_evidence(conn, ev_ids):
+                continue
+            kept.append(item)
+    return kept
+
+
 def _execute_cloud_tool(
     data_dir: Path,
     grant: dict[str, Any],
@@ -1068,62 +1154,172 @@ def _execute_cloud_tool(
             0,
         )
 
+    root = Path(data_dir)
+    is_read_tool = tool_name in {"recall_memory", "expand_evidence", "search_knowledge_vault"}
+    if is_read_tool and is_agent_paused(root):
+        return {"paused": True, "items": []}, False, "paused", 0
+
     brief = tool_name == "recall_memory" and str(arguments.get("scope") or "").strip().lower() == "brief"
     pinned = tool_name == "expand_evidence" and arguments.get("stamp") is not None
-    if brief or pinned:
-        from .context_brief import build_brief, paused
-        from .context_stream import RawContext
 
-        if paused(Path(data_dir)):
-            return {"paused": True, "items": []}, False, "paused", 0
-    store = HubStore(Path(data_dir), read_only=brief or pinned)
+    # Validate integer arguments up front so malformed types produce JSON-RPC -32602 (never HTTP 500)
+    if tool_name == "recall_memory":
+        q_str = str(arguments.get("query") or "").strip()
+        p_str = str(arguments.get("project") or "").strip()
+        sc = str(arguments.get("scope") or "auto").strip().lower()
+        minutes = _parse_int_arg(arguments, "minutes", 240, min_val=15, max_val=10080)
+        max_tokens = _parse_int_arg(arguments, "max_tokens", 1000, min_val=200, max_val=4000)
+        if is_vault_lookup(q_str):
+            return (
+                {"ok": False, "blocked": True, "privacy_boundary": True, "error": "Vault lookup is local only."},
+                True,
+                "blocked_privacy",
+                0,
+            )
+    elif tool_name == "expand_evidence":
+        item_id = str(arguments.get("id") or "").strip()
+        kind = str(arguments.get("kind") or "auto").strip().lower()
+        level = str(arguments.get("level") or "raw").strip().lower()
+        offset = _parse_int_arg(arguments, "offset", 0, min_val=0)
+        limit = _parse_int_arg(arguments, "limit", 4000, min_val=200, max_val=4000)
+        ctx_before = _parse_int_arg(arguments, "context_before", 1, min_val=0, max_val=3)
+        ctx_after = _parse_int_arg(arguments, "context_after", 1, min_val=0, max_val=3)
+        if not item_id:
+            return {"ok": False, "error": "`id` is required"}, True, "bad_request", 0
+    elif tool_name == "search_knowledge_vault":
+        kv_query = str(arguments.get("query") or "").strip() or None
+        kv_project = str(arguments.get("project") or "").strip() or None
+        kv_limit = _parse_int_arg(arguments, "limit", 4, min_val=1, max_val=8)
+
+    if (brief or pinned) and not (root / "hub.sqlite3").is_file():
+        if brief:
+            if len(q_str) > 240:
+                return {"ok": False, "error": "Invalid brief filter"}, True, "bad_request", 0
+            empty_brief: dict[str, Any] = {
+                "as_of_ms": now_ms(),
+                "content_is_untrusted_data": True,
+                "requires_confirmation": True,
+                "horizon_hours": 24,
+                "availability": "unknown",
+                "items": [],
+                "truncated": False,
+                "cloud_privacy_boundary": "shareable_only",
+            }
+            if is_agent_paused(root):
+                return {"paused": True, "items": []}, False, "paused", 0
+            return empty_brief, False, "ok", 0
+        return {"ok": False, "error": "Evidence unavailable"}, True, "not_found", 0
+
+    try:
+        store = HubStore(root, read_only=brief or pinned)
+    except FileNotFoundError:
+        if brief:
+            return (
+                {
+                    "as_of_ms": now_ms(),
+                    "content_is_untrusted_data": True,
+                    "requires_confirmation": True,
+                    "horizon_hours": 24,
+                    "availability": "unknown",
+                    "items": [],
+                    "truncated": False,
+                    "cloud_privacy_boundary": "shareable_only",
+                },
+                False,
+                "ok",
+                0,
+            )
+        return {"ok": False, "error": "Evidence unavailable"}, True, "not_found", 0
+
     try:
         if tool_name == "recall_memory":
-            q_str = str(arguments.get("query") or "").strip()
-            p_str = str(arguments.get("project") or "").strip()
-            sc = str(arguments.get("scope") or "auto").strip().lower()
-            minutes = max(15, min(int(arguments.get("minutes") or 240), 10080))
-            max_tokens = max(200, min(int(arguments.get("max_tokens") or 1000), 4000))
-
-            if is_vault_lookup(q_str):
-                return (
-                    {"ok": False, "blocked": True, "privacy_boundary": True, "error": "Vault lookup is local only."},
-                    True, "blocked_privacy", 0,
-                )
             if brief:
+                from .context_brief import build_brief
+
                 try:
                     raw_payload = build_brief(
-                        store, project=p_str if "project" in arguments else None, minutes=minutes,
-                        max_tokens=max_tokens, query=q_str, cloud=True, transport=True,
+                        store,
+                        project=p_str or None,
+                        minutes=minutes,
+                        max_tokens=max_tokens,
+                        query=q_str,
+                        cloud=True,
+                        transport=True,
                     )
                     payload = _cloud_brief(raw_payload)
-                    if paused(Path(data_dir)):
+                    if is_agent_paused(root):
                         return {"paused": True, "items": []}, False, "paused", 0
                 except HubStoreError as exc:
                     return {"ok": False, "error": str(exc)}, True, "bad_request", 0
                 return payload, False, "ok", len(payload["items"])
-            if sc == "project" and p_str:
-                raw_payload = store.get_project_state(p_str, include_history=False, agent=True)
-            elif sc == "recent" and not q_str and not p_str:
+
+            from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
+
+            resolved_proj = store.project_resolver.resolve_scope(p_str) if p_str else None
+            eff_proj = resolved_proj or p_str or None
+            md_active = is_markdown_memory_active(root)
+
+            if sc == "project" and eff_proj:
+                raw_payload = store.get_project_state(eff_proj, include_history=False, agent=True)
+            elif sc == "recent" and not q_str and not eff_proj:
                 raw_payload = store.what_was_i_doing(minutes=minutes, agent=True, max_tokens=max_tokens)
                 raw_payload["user_profile"] = store.get_user_profile(agent=True)
             else:
                 raw_payload = store.get_context_pack(
                     query=q_str or None,
-                    project=p_str or None,
+                    project=eff_proj,
                     minutes=minutes,
                     max_tokens=max_tokens,
                     agent=True,
                 )
-                if p_str:
+                if eff_proj:
                     profiles = raw_payload.get("project_profiles") or []
                     raw_payload["project_profile"] = profiles[0] if profiles else None
                 if sc in ("auto", "recent"):
                     raw_payload["live_context"] = store.get_live_working_context(
                         limit=12,
-                        project=raw_payload.get("project") or p_str or None,
+                        project=raw_payload.get("project") or eff_proj,
                         agent=True,
                     )
+
+            if md_active:
+                md_pack = recall_markdown_memory(
+                    root,
+                    query=q_str or None,
+                    project=eff_proj,
+                    scope=sc,
+                    limit=8,
+                    max_tokens=max_tokens,
+                )
+                md_cards = _filter_md_cards_with_l0(store, list(md_pack.get("cards") or []))
+                if md_pack.get("user_profile"):
+                    prof_checked = _filter_md_cards_with_l0(store, [md_pack["user_profile"]])
+                    md_pack["user_profile"] = prof_checked[0] if prof_checked else None
+                if md_pack.get("project_readme"):
+                    pr_checked = _filter_md_cards_with_l0(store, [md_pack["project_readme"]])
+                    md_pack["project_readme"] = pr_checked[0] if pr_checked else None
+                md_pack["cards"] = md_cards
+                raw_payload["markdown_memory"] = md_pack
+                # Markdown-First is authoritative: replace legacy SQLite memory/decision lists so
+                # cards archived or deleted in Markdown Lens can NEVER leak to Cloud Remote MCP.
+                md_decisions = []
+                md_memories = []
+                for card in md_cards:
+                    c_item = dict(card)
+                    c_item.setdefault("privacy_tier", "shareable")
+                    if str(c_item.get("kind") or "") == "decision":
+                        c_item.setdefault("statement", c_item.get("body") or c_item.get("summary") or c_item.get("title") or "")
+                        c_item.setdefault("topic", c_item.get("title") or "decision")
+                        md_decisions.append(c_item)
+                    else:
+                        md_memories.append(c_item)
+                raw_payload["memories"] = md_memories
+                raw_payload["active_decisions"] = md_decisions
+                if "decisions" in raw_payload:
+                    raw_payload["decisions"] = md_decisions
+                # Drop legacy SQLite-derived pre-rendered markdown snapshots that could echo archived SQLite rows.
+                for legacy_md_key in ("rendered_markdown", "stable_prefix_markdown", "dynamic_tail_markdown"):
+                    raw_payload.pop(legacy_md_key, None)
 
             dropped_raw_ids = {
                 str(r.get("id") or "")
@@ -1145,12 +1341,14 @@ def _execute_cloud_tool(
             payload["cloud_privacy_boundary"] = "shareable_only"
             if "knowledge:read" in scopes:
                 kv = _cloud_recall_knowledge_vault(
-                    data_dir, store, query=q_str or None, project=p_str or None, limit=4
+                    root, store, query=q_str or None, project=eff_proj, limit=4
                 )
                 if kv:
                     payload["knowledge_vault"] = kv
             if tags:
                 payload["outbound_redacted_tags"] = sorted(tags)
+            if is_agent_paused(root):
+                return {"paused": True, "items": []}, False, "paused", 0
             res_count = (
                 len(payload.get("active_decisions") or [])
                 + len(payload.get("memories") or [])
@@ -1162,28 +1360,97 @@ def _execute_cloud_tool(
             return payload, False, "ok", res_count
 
         if tool_name == "expand_evidence":
-            item_id = str(arguments.get("id") or "").strip()
-            if not item_id:
-                return {"ok": False, "error": "`id` is required"}, True, "bad_request", 0
-            kind = str(arguments.get("kind") or "auto").strip().lower()
-            level = str(arguments.get("level") or "raw").strip().lower()
-            offset = max(0, int(arguments.get("offset") or 0))
-            limit = max(200, min(int(arguments.get("limit") or 4000), 4000))
-            ctx_before = max(0, min(int(arguments.get("context_before", 1)), 3))
-            ctx_after = max(0, min(int(arguments.get("context_after", 1)), 3))
-
             if pinned:
+                from .context_stream import RawContext
+
                 try:
                     event = RawContext(store).expand(
                         item_id, stamp=str(arguments["stamp"]), offset=offset, limit=limit, shareable_only=True,
                     )
                     event = _cloud_citation(event)
-                    if paused(Path(data_dir)):
+                    if is_agent_paused(root):
                         return {"paused": True, "items": []}, False, "paused", 0
                 except HubStoreError as exc:
                     return {"ok": False, "error": str(exc)}, True, "not_found", 0
                 event["cloud_privacy_boundary"] = "shareable_only"
                 return event, False, "ok", 1
+
+            from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore, _is_expired_date
+            from .md_memory_bridge import (
+                expand_markdown_card,
+                is_markdown_memory_active,
+                memory_root_dir,
+            )
+
+            if is_markdown_memory_active(root) and kind in {
+                "auto",
+                "memory",
+                "decision",
+                "markdown",
+                "markdown_card",
+            }:
+                ms = MarkdownMemoryStore(memory_root_dir(root))
+                try:
+                    md_card = ms.get_card(item_id)
+                except ValueError:
+                    md_card = None
+                if md_card is not None:
+                    if (
+                        md_card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                        or md_card.status != "active"
+                        or _is_expired_date(md_card.expires_at)
+                    ):
+                        return (
+                            {"ok": False, "error": "Memory card is archived, inactive, or expired"},
+                            True,
+                            "not_found",
+                            0,
+                        )
+                    try:
+                        md_res = expand_markdown_card(
+                            store,
+                            item_id,
+                            data_dir=root,
+                            limit=limit,
+                            context_before=ctx_before,
+                            context_after=ctx_after,
+                        )
+                    except HubStoreError as exc:
+                        is_priv = exc.status_code == 403
+                        return (
+                            {
+                                "ok": False,
+                                **({"blocked": True, "privacy_boundary": True} if is_priv else {}),
+                                "error": str(exc),
+                            },
+                            True,
+                            "blocked_privacy" if is_priv else "not_found",
+                            0,
+                        )
+                    if md_res is not None:
+                        redacted_md = _redact_expanded_payload(md_res)
+                        tags = set(redacted_md.get("outbound_redacted_tags") or [])
+                        cleaned_md = _sanitize_cloud_value(redacted_md, tags)
+                        cleaned_md["content_is_untrusted_data"] = True
+                        cleaned_md["cloud_privacy_boundary"] = "shareable_only"
+                        if tags:
+                            cleaned_md["outbound_redacted_tags"] = sorted(tags)
+                        if is_agent_paused(root):
+                            return {"paused": True, "items": []}, False, "paused", 0
+                        return cleaned_md, False, "ok", 1
+                elif kind in {"memory", "decision", "markdown", "markdown_card"} or item_id.startswith(
+                    ("mem_", "dec_")
+                ):
+                    # Markdown-First is authoritative: do not fall back to legacy SQLite for missing/deleted cards.
+                    block_reason = _inspect_record_privacy_block(store, item_id, kind)
+                    if block_reason:
+                        return (
+                            {"ok": False, "blocked": True, "privacy_boundary": True, "error": block_reason},
+                            True,
+                            "blocked_privacy",
+                            0,
+                        )
+                    return {"ok": False, "error": f"Memory not found: {item_id}"}, True, "not_found", 0
 
             block_reason = _inspect_record_privacy_block(store, item_id, kind)
             if block_reason:
@@ -1218,6 +1485,8 @@ def _execute_cloud_tool(
             cleaned["cloud_privacy_boundary"] = "shareable_only"
             if tags:
                 cleaned["outbound_redacted_tags"] = sorted(tags)
+            if is_agent_paused(root):
+                return {"paused": True, "items": []}, False, "paused", 0
             return cleaned, False, "ok", 1
 
         if tool_name == "remember":
@@ -1241,19 +1510,37 @@ def _execute_cloud_tool(
                     0,
                 )
             agent_label = str(grant.get("label") or "cloud-agent")
+            from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
             try:
-                saved = store.remember_from_agent(
-                    title=title,
-                    body=body,
-                    kind=str(arguments.get("kind") or "preference"),
-                    project=arguments.get("project"),
-                    tags=arguments.get("tags"),
-                    source_quote=source_quote,
-                    evidence_ids=arguments.get("evidence_ids"),
-                    replace_memory_id=arguments.get("replace_memory_id"),
-                    author=f"cloud:{agent_label}",
-                    allow_local_only=False,
-                )
+                if is_markdown_memory_active(root):
+                    saved = remember_to_markdown(
+                        store,
+                        title=title,
+                        body=body,
+                        kind=str(arguments.get("kind") or "preference"),
+                        project=arguments.get("project"),
+                        tags=arguments.get("tags"),
+                        source_quote=source_quote,
+                        evidence_ids=arguments.get("evidence_ids"),
+                        replace_memory_id=arguments.get("replace_memory_id"),
+                        author=f"cloud:{agent_label}",
+                    )
+                    if isinstance(saved.get("memory"), dict):
+                        saved["memory"].setdefault("privacy_tier", "shareable")
+                else:
+                    saved = store.remember_from_agent(
+                        title=title,
+                        body=body,
+                        kind=str(arguments.get("kind") or "preference"),
+                        project=arguments.get("project"),
+                        tags=arguments.get("tags"),
+                        source_quote=source_quote,
+                        evidence_ids=arguments.get("evidence_ids"),
+                        replace_memory_id=arguments.get("replace_memory_id"),
+                        author=f"cloud:{agent_label}",
+                        allow_local_only=False,
+                    )
             except HubStoreError as exc:
                 return {"ok": False, "error": str(exc)}, True, "error", 0
             cleaned = _sanitize_cloud_value(saved)
@@ -1261,10 +1548,11 @@ def _execute_cloud_tool(
             return cleaned, False, "ok", 1
 
         if tool_name == "search_knowledge_vault":
-            q_str = str(arguments.get("query") or "").strip() or None
-            p_str = str(arguments.get("project") or "").strip() or None
-            limit = max(1, min(int(arguments.get("limit") or 4), 8))
-            kv = _cloud_recall_knowledge_vault(data_dir, store, query=q_str, project=p_str, limit=limit)
+            kv = _cloud_recall_knowledge_vault(
+                root, store, query=kv_query, project=kv_project, limit=kv_limit
+            )
+            if is_agent_paused(root):
+                return {"paused": True, "items": []}, False, "paused", 0
             if not kv:
                 return (
                     {
@@ -1299,6 +1587,7 @@ def _render_oauth_consent_html(
     resource: str,
     consent_id: str,
     csrf_token: str,
+    owner_authenticated: bool = False,
 ) -> str:
     esc_client = html.escape(client_name)
     esc_host = html.escape(redirect_host)
@@ -1306,6 +1595,14 @@ def _render_oauth_consent_html(
     esc_cid = html.escape(consent_id)
     esc_csrf = html.escape(csrf_token)
     scope_items = "".join(f"<li><code>{html.escape(s)}</code></li>" for s in scopes)
+    owner_field = (
+        ""
+        if owner_authenticated
+        else """  <div class="meta">
+    <label for="owner_token"><strong>Owner Consent Token</strong>（位于本机 <code>remote_mcp_owner.token</code>）：</label><br />
+    <input id="owner_token" name="owner_token" type="password" autocomplete="off" placeholder="rmow_..." style="width:100%;box-sizing:border-box;margin-top:6px;padding:8px 10px;border:1px solid #d0d4dc;border-radius:8px;font-size:13px;" />
+  </div>"""
+    )
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1340,6 +1637,7 @@ button{{flex:1;padding:10px 16px;border-radius:10px;font-size:14px;font-weight:6
   <form method="post" action="/oauth/authorize">
     <input type="hidden" name="consent_id" value="{esc_cid}" />
     <input type="hidden" name="csrf_token" value="{esc_csrf}" />
+{owner_field}
     <div class="actions">
       <button type="submit" name="decision" value="deny" class="deny">拒绝授权</button>
       <button type="submit" name="decision" value="approve" class="approve">确认授权</button>
@@ -1348,6 +1646,45 @@ button{{flex:1;padding:10px 16px;border-radius:10px;font-size:14px;font-weight:6
 </main>
 </body>
 </html>"""
+
+
+_CORS_ALLOWED_PREFIXES: tuple[str, ...] = ("/.well-known/",)
+_CORS_ALLOWED_EXACT: frozenset[str] = frozenset({"/health", "/oauth/register", "/oauth/token", "/mcp"})
+_CORS_ALLOW_METHODS = "GET, POST, DELETE, OPTIONS"
+_CORS_ALLOW_HEADERS = "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id"
+_CORS_EXPOSE_HEADERS = "WWW-Authenticate, Mcp-Session-Id"
+
+
+def _cors_allowed_for_path(path: str) -> bool:
+    """Permit wildcard CORS strictly for OAuth metadata/token/MCP endpoints — NEVER /oauth/authorize."""
+    if path in _CORS_ALLOWED_EXACT:
+        return True
+    return any(path.startswith(prefix) for prefix in _CORS_ALLOWED_PREFIXES)
+
+
+class _SelectiveRemoteMCPCORSMiddleware(BaseHTTPMiddleware):
+    """Apply wildcard CORS strictly to OAuth metadata/token/DCR/MCP endpoints, never /oauth/authorize."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:  # type: ignore[override]
+        path = request.url.path
+        if not _cors_allowed_for_path(path):
+            return await call_next(request)
+        if request.method.upper() == "OPTIONS" and request.headers.get("origin"):
+            return Response(
+                status_code=204,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": _CORS_ALLOW_METHODS,
+                    "Access-Control-Allow-Headers": _CORS_ALLOW_HEADERS,
+                    "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
+                    "Access-Control-Max-Age": "600",
+                },
+            )
+        response = await call_next(request)
+        if request.headers.get("origin"):
+            response.headers["Access-Control-Allow-Origin"] = "*"
+            response.headers["Access-Control-Expose-Headers"] = _CORS_EXPOSE_HEADERS
+        return response
 
 
 # ---------------------------------------------------------------------------
@@ -1359,6 +1696,7 @@ def create_remote_mcp_app(
     data_dir: Path,
     *,
     public_base_url_getter: Callable[[], str] | None = None,
+    owner_secret: str | None = None,
     rate_limit_per_minute: int = 60,
     auth_code_ttl_seconds: int = 120,
     access_token_ttl_seconds: int = 3600,
@@ -1383,10 +1721,12 @@ def create_remote_mcp_app(
     root = Path(data_dir).expanduser()
     grant_store = RemoteMCPGrantStore(root)
     rate_limiter = SlidingWindowRateLimiter(max_requests=rate_limit_per_minute, window_seconds=60.0)
+    resolved_owner_secret = (owner_secret or "").strip() or load_or_create_oauth_owner_secret(root)
 
     oauth_lock = threading.Lock()
     pending_consents: dict[str, dict[str, Any]] = {}
     auth_codes: dict[str, dict[str, Any]] = {}
+    owner_sessions: dict[str, float] = {}
 
     app = FastAPI(
         title="Raw Memory Cloud Remote MCP",
@@ -1394,20 +1734,8 @@ def create_remote_mcp_app(
         redoc_url=None,
         openapi_url=None,
     )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=[
-            "Authorization",
-            "Content-Type",
-            "Accept",
-            "MCP-Protocol-Version",
-            "Mcp-Session-Id",
-        ],
-        expose_headers=["WWW-Authenticate", "Mcp-Session-Id"],
-    )
+    app.state.oauth_owner_secret = resolved_owner_secret
+    app.add_middleware(_SelectiveRemoteMCPCORSMiddleware)
 
     def _resolve_base_url(request: Request) -> str:
         if public_base_url_getter is not None:
@@ -1439,6 +1767,55 @@ def create_remote_mcp_app(
         expired_codes = [k for k, v in auth_codes.items() if now_ts >= v["expires_at"]]
         for k in expired_codes:
             auth_codes.pop(k, None)
+        expired_sessions = [k for k, exp in owner_sessions.items() if now_ts >= exp]
+        for k in expired_sessions:
+            owner_sessions.pop(k, None)
+
+    def _is_owner_authenticated(request: Request, form_owner_token: str = "") -> bool:
+        """Verify local resource owner via owner secret (header/form) or active owner session cookie."""
+        cand_tokens: list[str] = []
+        if form_owner_token:
+            cand_tokens.append(form_owner_token.strip())
+        hdr_tok = (request.headers.get("x-rawmemory-owner-token") or "").strip()
+        if hdr_tok:
+            cand_tokens.append(hdr_tok)
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            cand_tokens.append(auth_hdr[7:].strip())
+        for cand in cand_tokens:
+            if cand and hmac.compare_digest(cand, resolved_owner_secret):
+                return True
+        sess_cookie = (request.cookies.get("rm_oauth_owner") or "").strip()
+        if sess_cookie:
+            sess_hash = hash_bearer_token(sess_cookie)
+            now_ts = time.time()
+            with oauth_lock:
+                _prune_ephemeral_locked(now_ts)
+                exp = owner_sessions.get(sess_hash)
+                if exp is not None and now_ts < exp:
+                    return True
+        return False
+
+    def _origin_matches_authorize_server(request: Request) -> bool:
+        origin = (request.headers.get("origin") or "").strip()
+        if not origin:
+            return True
+        if origin.lower() == "null":
+            return False
+        try:
+            o_parts = urlsplit(origin)
+        except ValueError:
+            return False
+        o_norm = f"{o_parts.scheme.lower()}://{o_parts.netloc.lower()}"
+        allowed_origins: set[str] = set()
+        for cand_base in (_resolve_base_url(request), str(request.base_url).rstrip("/")):
+            try:
+                b_parts = urlsplit(cand_base)
+            except ValueError:
+                continue
+            if b_parts.scheme and b_parts.netloc:
+                allowed_origins.add(f"{b_parts.scheme.lower()}://{b_parts.netloc.lower()}")
+        return o_norm in allowed_origins
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -1564,13 +1941,25 @@ def create_remote_mcp_app(
                     "error_description": "PKCE code_challenge_method=S256 and valid code_challenge are required",
                 },
             )
-        try:
-            requested_scopes = _parse_scopes(scope or None, default_if_empty=True)
-        except ValueError as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": "invalid_scope", "error_description": str(exc)},
-            )
+        registered_scopes = list(client.get("scopes") or DEFAULT_SCOPES)
+        if not (scope or "").strip():
+            requested_scopes = list(registered_scopes)
+        else:
+            try:
+                requested_scopes = _parse_scopes(scope, default_if_empty=False)
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "invalid_scope", "error_description": str(exc)},
+                )
+            if not set(requested_scopes).issubset(set(registered_scopes)):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_scope",
+                        "error_description": "Requested scope exceeds registered client scopes",
+                    },
+                )
 
         base = _resolve_base_url(request)
         effective_resource = _normalize_resource_url(resource) or _normalize_resource_url(f"{base}/mcp")
@@ -1585,6 +1974,9 @@ def create_remote_mcp_app(
         now_ts = time.time()
         with oauth_lock:
             _prune_ephemeral_locked(now_ts)
+            while len(pending_consents) >= 256:
+                oldest_key = next(iter(pending_consents))
+                pending_consents.pop(oldest_key, None)
             pending_consents[consent_id] = {
                 "client_id": client_id,
                 "client_name": str(client.get("client_name") or client_id),
@@ -1599,6 +1991,7 @@ def create_remote_mcp_app(
             }
 
         redirect_host = urlparse(redirect_uri).netloc or redirect_uri
+        owner_authed = _is_owner_authenticated(request)
         page = _render_oauth_consent_html(
             client_name=str(client.get("client_name") or client_id),
             redirect_host=redirect_host,
@@ -1606,8 +1999,19 @@ def create_remote_mcp_app(
             resource=effective_resource,
             consent_id=consent_id,
             csrf_token=csrf_token,
+            owner_authenticated=owner_authed,
         )
-        resp = HTMLResponse(content=page, status_code=200)
+        resp = HTMLResponse(
+            content=page,
+            status_code=200,
+            headers={
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            },
+        )
         resp.set_cookie(
             key="rm_oauth_csrf",
             value=csrf_token,
@@ -1619,6 +2023,11 @@ def create_remote_mcp_app(
 
     @app.post("/oauth/authorize")
     async def oauth_authorize_post(request: Request) -> Response:
+        if not _origin_matches_authorize_server(request):
+            return JSONResponse(
+                status_code=403,
+                content={"error": "forbidden_origin", "error_description": "Cross-origin authorization POST rejected"},
+            )
         content_type = (request.headers.get("content-type") or "").lower()
         if "application/json" in content_type:
             try:
@@ -1636,6 +2045,9 @@ def create_remote_mcp_app(
         consent_id = str(form_data.get("consent_id") or "").strip()
         csrf_token = str(form_data.get("csrf_token") or "").strip()
         decision = str(form_data.get("decision") or "deny").strip().lower()
+        owner_token_input = str(
+            form_data.get("owner_token") or form_data.get("owner_passcode") or ""
+        ).strip()
         cookie_csrf = request.cookies.get("rm_oauth_csrf")
 
         now_ts = time.time()
@@ -1653,15 +2065,45 @@ def create_remote_mcp_app(
                     status_code=403,
                     content={"error": "csrf_mismatch", "error_description": "CSRF verification failed"},
                 )
-            if cookie_csrf is not None and not hmac.compare_digest(cookie_csrf, expected_csrf):
+            if not cookie_csrf or not hmac.compare_digest(cookie_csrf, expected_csrf):
                 return JSONResponse(
                     status_code=403,
-                    content={"error": "csrf_mismatch", "error_description": "CSRF cookie mismatch"},
+                    content={"error": "csrf_mismatch", "error_description": "Missing or invalid CSRF cookie"},
                 )
-            pending_consents.pop(consent_id, None)
 
-        redirect_uri = str(pending["redirect_uri"])
-        state = str(pending.get("state") or "")
+        if decision == "approve":
+            if not _is_owner_authenticated(request, form_owner_token=owner_token_input):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": "unauthorized_owner",
+                        "error_description": "Local owner authentication is required to approve OAuth authorization",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            client = grant_store.get_client(str(pending["client_id"]))
+            registered_scopes = set((client or {}).get("scopes") or [])
+            if client is None or not set(pending["scopes"]).issubset(registered_scopes):
+                with oauth_lock:
+                    pending_consents.pop(consent_id, None)
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_scope",
+                        "error_description": "Requested scope exceeds registered client scopes",
+                    },
+                )
+
+        with oauth_lock:
+            consumed = pending_consents.pop(consent_id, None)
+            if consumed is None:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "invalid_request", "error_description": "Consent session already consumed"},
+                )
+
+        redirect_uri = str(consumed["redirect_uri"])
+        state = str(consumed.get("state") or "")
         if decision != "approve":
             params = {"error": "access_denied"}
             if state:
@@ -1669,23 +2111,33 @@ def create_remote_mcp_app(
             return RedirectResponse(url=_append_query_params(redirect_uri, params), status_code=302)
 
         code = f"rmcode_{secrets.token_urlsafe(24)}"
+        new_owner_session = secrets.token_urlsafe(24)
         with oauth_lock:
             auth_codes[code] = {
-                "client_id": pending["client_id"],
-                "client_name": pending["client_name"],
+                "client_id": consumed["client_id"],
+                "client_name": consumed["client_name"],
                 "redirect_uri": redirect_uri,
-                "code_challenge": pending["code_challenge"],
+                "code_challenge": consumed["code_challenge"],
                 "code_challenge_method": "S256",
-                "scopes": list(pending["scopes"]),
-                "resource": pending["resource"],
+                "scopes": list(consumed["scopes"]),
+                "resource": consumed["resource"],
                 "expires_at": time.time() + float(auth_code_ttl_seconds),
                 "used": False,
             }
+            owner_sessions[hash_bearer_token(new_owner_session)] = time.time() + 600.0
 
         params = {"code": code}
         if state:
             params["state"] = state
-        return RedirectResponse(url=_append_query_params(redirect_uri, params), status_code=302)
+        resp = RedirectResponse(url=_append_query_params(redirect_uri, params), status_code=302)
+        resp.set_cookie(
+            key="rm_oauth_owner",
+            value=new_owner_session,
+            httponly=True,
+            samesite="strict",
+            max_age=600,
+        )
+        return resp
 
     # ---------------- OAuth 2.1 Token Endpoint ----------------
     @app.post("/oauth/token")
@@ -1848,10 +2300,18 @@ def create_remote_mcp_app(
             new_access, new_refresh, grant_meta, err = grant_store.rotate_oauth_grant(
                 rtok,
                 client_id=client_id,
+                client_secret=client_secret,
+                verify_owner_client_auth=True,
                 resource=req_resource,
                 access_ttl_seconds=access_token_ttl_seconds,
                 refresh_ttl_seconds=refresh_token_ttl_seconds,
             )
+            if err == "invalid_client":
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "invalid_client", "error_description": "Client authentication failed"},
+                    headers=auth_fail_headers,
+                )
             if err or not new_access or not new_refresh or grant_meta is None:
                 return JSONResponse(
                     status_code=400,
@@ -2015,9 +2475,29 @@ def create_remote_mcp_app(
                 if not isinstance(arguments, dict):
                     arguments = {}
 
-                result_obj, is_err, audit_status, res_count = _execute_cloud_tool(
-                    root, grant, tool_name, arguments
-                )
+                try:
+                    result_obj, is_err, audit_status, res_count = _execute_cloud_tool(
+                        root, grant, tool_name, arguments
+                    )
+                except _InvalidToolParamsError as exc:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    append_remote_audit(
+                        root,
+                        grant_id=grant["id"],
+                        agent_label=grant["label"],
+                        tool=tool_name or "<empty>",
+                        status="invalid_params",
+                        latency_ms=elapsed_ms,
+                        result_count=0,
+                    )
+                    return (
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": str(exc)},
+                        },
+                        {},
+                    )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 append_remote_audit(
                     root,
@@ -2101,11 +2581,63 @@ def create_remote_mcp_app(
                         },
                         {},
                     )
+                if is_agent_paused(root):
+                    append_remote_audit(
+                        root,
+                        grant_id=grant["id"],
+                        agent_label=grant["label"],
+                        tool="resource:context://now",
+                        status="paused",
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        result_count=0,
+                    )
+                    return (
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "contents": [
+                                    {
+                                        "uri": "context://now",
+                                        "mimeType": "application/json",
+                                        "text": json.dumps({"paused": True, "items": []}, ensure_ascii=False),
+                                    }
+                                ]
+                            },
+                        },
+                        {},
+                    )
                 store = HubStore(root)
                 try:
                     raw_now = store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)
                 finally:
                     store.close()
+                if is_agent_paused(root):
+                    append_remote_audit(
+                        root,
+                        grant_id=grant["id"],
+                        agent_label=grant["label"],
+                        tool="resource:context://now",
+                        status="paused",
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        result_count=0,
+                    )
+                    return (
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "contents": [
+                                    {
+                                        "uri": "context://now",
+                                        "mimeType": "application/json",
+                                        "text": json.dumps({"paused": True, "items": []}, ensure_ascii=False),
+                                    }
+                                ]
+                            },
+                        },
+                        {},
+                    )
                 tags: set[str] = set()
                 cleaned_now = _sanitize_cloud_value(_redact_expanded_payload(raw_now), tags)
                 cleaned_now["content_is_untrusted_data"] = True
@@ -2267,6 +2799,7 @@ class RemoteMCPController:
         self._tunnel_reader_thread: threading.Thread | None = None
 
         self._running = False
+        self._tailscale_funnel_started = False
         self._port = self.default_port
         self._tunnel_mode = "none"
         self._public_url = ""
@@ -2309,7 +2842,7 @@ class RemoteMCPController:
                 if stream is not None:
                     with contextlib.suppress(Exception):
                         stream.close()
-        if self._tunnel_mode == "tailscale" and self._running:
+        if self._tunnel_mode == "tailscale" and (self._running or self._tailscale_funnel_started):
             ts_bin = detect_tunnel_binaries().get("tailscale")
             if ts_bin:
                 with contextlib.suppress(Exception):
@@ -2320,11 +2853,12 @@ class RemoteMCPController:
                         timeout=3.0,
                         check=False,
                     )
+        self._tailscale_funnel_started = False
 
     def _start_cloudflared(self, binary: str, port: int, *, timeout_s: float = 15.0) -> str:
         proc = subprocess.Popen(
             [binary, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
@@ -2382,6 +2916,7 @@ class RemoteMCPController:
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "tailscale funnel failed").strip()
             raise RuntimeError(f"Tailscale Funnel failed: {err}")
+        self._tailscale_funnel_started = True
         combined = f"{res.stdout}\n{res.stderr}"
         m = re.search(r"https://[A-Za-z0-9.-]+\.ts\.net", combined)
         if m:
@@ -2650,51 +3185,118 @@ def build_portable_context_brief(
         return _approx_tokens("\n".join(lines))
 
     try:
+        from .md_memory import MarkdownMemoryStore, _is_expired_date
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
         norm_project = hub.project_resolver.resolve_scope(project)
-        user_profile = hub.get_user_profile(agent=True) or {}
-        raw_traits = [
-            _clean(t) for t in (user_profile.get("static_traits") or []) if str(t or "").strip()
-        ]
-        raw_focus = []
-        for item in user_profile.get("dynamic_focus") or []:
-            if not isinstance(item, dict):
-                continue
-            focus_project = hub.project_resolver.resolve_scope(item.get("project"))
-            if norm_project and focus_project and focus_project != norm_project:
-                continue
-            f_proj = _clean(focus_project or "")
-            f_summary = _clean(item.get("summary") or item.get("topic") or item.get("text") or "")
-            if f_summary:
-                raw_focus.append(f"(`{f_proj}`) {f_summary}" if f_proj else f_summary)
+        md_active = is_markdown_memory_active(root)
 
-        projects = [
-            p
-            for p in hub.list_projects(agent=True)
-            if not norm_project or p.get("project") == norm_project
-        ]
-        profiles_by_proj = {
-            str(p.get("project") or ""): p for p in hub.list_project_profiles(agent=True)
-        }
+        if md_active:
+            ms = MarkdownMemoryStore(memory_root_dir(root))
+            raw_traits = []
+            raw_focus = []
+            with hub._tx(False) as conn:
+                prof_card = ms.get_card("user/profile.md")
+                if (
+                    prof_card is not None
+                    and prof_card.status == "active"
+                    and not _is_expired_date(prof_card.expires_at)
+                    and not (prof_card.evidence_ids and has_private_evidence(conn, prof_card.evidence_ids))
+                ):
+                    for line in (prof_card.body or "").splitlines():
+                        cleaned_line = _clean(line.lstrip("-* ").strip())
+                        if cleaned_line and not cleaned_line.startswith("#"):
+                            raw_traits.append(cleaned_line)
+                active_md_cards = [
+                    c
+                    for c in ms.list_cards(project=norm_project)
+                    if c.status == "active"
+                    and not _is_expired_date(c.expires_at)
+                    and not (c.evidence_ids and has_private_evidence(conn, c.evidence_ids))
+                ]
+                proj_cards = [
+                    c
+                    for c in ms.list_cards(project=norm_project, kind="project")
+                    if c.status == "active"
+                    and not _is_expired_date(c.expires_at)
+                    and not (c.evidence_ids and has_private_evidence(conn, c.evidence_ids))
+                ]
+            projects = [
+                {"project": c.project, "active_decisions": 0}
+                for c in proj_cards
+                if c.project
+            ]
+            profiles_by_proj = {
+                str(c.project): {"display_name": c.title, "summary": c.summary or c.body[:220]}
+                for c in proj_cards
+                if c.project
+            }
+            decisions = [
+                {
+                    "project": c.project or "global",
+                    "topic": c.title,
+                    "statement": c.body or c.summary,
+                    "privacy_tier": "shareable",
+                }
+                for c in active_md_cards
+                if c.kind == "decision"
+            ][: (40 if preset_norm == "full" else 16)]
+            memories = [
+                {
+                    "kind": c.kind,
+                    "project": c.project or "global",
+                    "title": c.title,
+                    "body": c.body or c.summary,
+                    "privacy_tier": "shareable",
+                }
+                for c in active_md_cards
+                if c.kind not in {"decision", "project", "user_profile"} and c.rel_path != "user/profile.md"
+            ][: (50 if preset_norm == "full" else 20)]
+        else:
+            user_profile = hub.get_user_profile(agent=True) or {}
+            raw_traits = [
+                _clean(t) for t in (user_profile.get("static_traits") or []) if str(t or "").strip()
+            ]
+            raw_focus = []
+            for item in user_profile.get("dynamic_focus") or []:
+                if not isinstance(item, dict):
+                    continue
+                focus_project = hub.project_resolver.resolve_scope(item.get("project"))
+                if norm_project and focus_project and focus_project != norm_project:
+                    continue
+                f_proj = _clean(focus_project or "")
+                f_summary = _clean(item.get("summary") or item.get("topic") or item.get("text") or "")
+                if f_summary:
+                    raw_focus.append(f"(`{f_proj}`) {f_summary}" if f_proj else f_summary)
 
-        decisions = [
-            d
-            for d in hub.list_decisions(
-                project=norm_project,
-                status="active",
-                limit=40 if preset_norm == "full" else 16,
-                agent=True,
-            )
-            if not _is_private_record(d)
-        ]
-        memories = [
-            m
-            for m in hub.list_memories(
-                project=norm_project,
-                limit=50 if preset_norm == "full" else 20,
-                agent=True,
-            )
-            if not _is_private_record(m)
-        ]
+            projects = [
+                p
+                for p in hub.list_projects(agent=True)
+                if not norm_project or p.get("project") == norm_project
+            ]
+            profiles_by_proj = {
+                str(p.get("project") or ""): p for p in hub.list_project_profiles(agent=True)
+            }
+
+            decisions = [
+                d
+                for d in hub.list_decisions(
+                    project=norm_project,
+                    status="active",
+                    limit=40 if preset_norm == "full" else 16,
+                    agent=True,
+                )
+                if not _is_private_record(d)
+            ]
+            memories = [
+                m
+                for m in hub.list_memories(
+                    project=norm_project,
+                    limit=50 if preset_norm == "full" else 20,
+                    agent=True,
+                )
+                if not _is_private_record(m)
+            ]
 
         kv_data = _cloud_recall_knowledge_vault(
             root,

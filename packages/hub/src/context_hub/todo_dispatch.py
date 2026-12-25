@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import sqlite3
 import threading
 from dataclasses import dataclass, replace
 from typing import Any
@@ -358,7 +359,7 @@ class Handoffs:
             if a.status == "review" and a.reason != "evidence_changed":
                 try:
                     record_result(self.hub, task, a, receipt, view)
-                except (OSError, HubStoreError, ValueError):
+                except (OSError, HubStoreError, ValueError, sqlite3.Error):
                     a.status = "unknown"
                     a.reason = "result_unavailable"
             task.touch(
