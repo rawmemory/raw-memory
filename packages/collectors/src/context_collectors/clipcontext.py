@@ -445,6 +445,27 @@ def _decode_part_text(part: dict[str, Any], uti: str) -> str:
     return _strip_html_to_text(cleaned) if uti == "public.html" else cleaned
 
 
+def _image_type(uti: str) -> bool:
+    return any(img in uti for img in ("png", "jpeg", "tiff", "heic", "webp", "image"))
+
+
+def _possible_payload(item: dict[str, Any]) -> bool:
+    """Rule out metadata-only copies on older checkpoints, without decoding a part."""
+    if any(isinstance(item.get(k), str) and item[k].strip() for k in ("title", "text")):
+        return True
+    for part in item.get("contents") or []:
+        if not isinstance(part, dict):
+            continue
+        uti = str(part.get("type") or "").strip().lower()
+        if uti == "org.chromium.source-url":
+            continue
+        if _image_type(uti) or (isinstance(part.get("text"), str) and part["text"].strip()):
+            return True
+        if uti in _DECODABLE_TEXT_UTIS and isinstance(part.get("base64"), str) and part["base64"]:
+            return True
+    return False
+
+
 def _extract_preferred_text_and_url(
     item: dict[str, Any],
 ) -> tuple[str, str | None, str | None, bool]:
@@ -456,7 +477,7 @@ def _extract_preferred_text_and_url(
         if not isinstance(part, dict):
             continue
         uti = str(part.get("type") or "").strip().lower()
-        if any(img in uti for img in ("png", "jpeg", "tiff", "heic", "webp", "image")):
+        if _image_type(uti):
             has_image = True
         decoded = _decode_part_text(part, uti)
         if not decoded:

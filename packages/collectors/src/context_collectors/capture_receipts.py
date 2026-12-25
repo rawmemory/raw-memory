@@ -273,7 +273,6 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
             if key not in retained or key in unsupported:
                 stats["filtered"] += 1
                 continue
-            stats["retained"] += 1
             sid = f"{device}:{key}"
             deleted = known.get(sid)
             if deleted is None and withdrawals:
@@ -283,6 +282,10 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
                 }})
                 if db.execute("SELECT 1 FROM replay_tombstones WHERE key=?", (digest,)).fetchone():
                     deleted = 1
+            if deleted is None and not clipcontext._possible_payload(item):
+                stats["filtered"] += 1
+                continue
+            stats["retained"] += 1
             _record(counts, deleted, False)
         # A chunk may contain attachments. Do not retain them across iterations.
         if items:

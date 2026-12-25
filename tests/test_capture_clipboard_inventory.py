@@ -145,3 +145,36 @@ def test_inconsistent_filter_marker_cannot_hide_missing_receipts(clipboard, unsu
     )
     result = capture_audit.compare_capture(hub.data_dir, "clipboard")
     assert result["status"] == "comparison_failed" and "counts" not in result
+
+
+def test_legacy_inventory_counts_only_provably_unsupported_payloads_as_filtered(clipboard, monkeypatch):
+    hub, collector, sync, publish, now = clipboard
+    publish(1, b"".join([
+        _copy(now, "opaque", contents=[{"type": "public.rtf", "base64": "e1xydGYxfQ=="}]),
+        _copy(now, "empty"),
+        _copy(now, "supported", contents=[{"type": "public.utf8-plain-text", "base64": "c2FtcGxl"}]),
+        _copy(now, "image", contents=[{"type": "public.png"}]),
+        _copy(now, "legacy", title="Available"),
+        _copy(now, "removed", text="Withdrawn"),
+    ]))
+    assert sync().created == 4
+    hub.delete_raw(next(row["id"] for row in hub.list_raw() if row["provenance"]["source_id"] == "unit:removed"))
+    source = f"manifest:{collector.raw_manifest_path}"
+    cp = hub.get_collector_checkpoint("clipcontext", source)
+    cp["cursor"].pop("unsupported_ids")
+    hub.set_collector_checkpoint(
+        "clipcontext", source, cursor=cp["cursor"], inode=cp["inode"],
+        mtime_ns=cp["mtime_ns"], file_size=cp["file_size"],
+    )
+    # Simulate missing native receipts while preserving the valid withdrawal.
+    with hub._tx(True) as db:
+        db.execute("UPDATE raw_events SET source_id='other:' || source_id WHERE deleted=0")
+    before = hub.list_collector_checkpoints()
+    def no_decode(*args, **kwargs):
+        pytest.fail("The audit cannot decode or convert clipboard entries")
+    monkeypatch.setattr(clipcontext, "_decode_part_text", no_decode)
+    monkeypatch.setattr(clipcontext, "_extract_preferred_text_and_url", no_decode)
+    result = capture_audit.compare_capture(hub.data_dir, "clipboard")
+    assert result["counts"] == dict(eligible=4, matched=0, deleted=1, time_only=0, unmatched=3)
+    assert result["sources"]["filtered"] == 2 and result["sources"]["retained"] == 4
+    assert hub.list_collector_checkpoints() == before
