@@ -151,6 +151,13 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
                 day = date.fromisoformat(str(ctx["start_local_date"]).strip())
                 if zone and datetime.fromtimestamp(start / 1000, ZoneInfo(str(zone))).date() != day:
                     return None
+                if not zone:
+                    # A floating event can use any civil offset from UTC-12
+                    # to UTC+14. Reject impossible dates without guessing a zone.
+                    earliest = datetime.fromtimestamp(start / 1000 - 12 * 3600, UTC).date()
+                    latest = datetime.fromtimestamp(start / 1000 + 14 * 3600, UTC).date()
+                    if not earliest <= day <= latest:
+                        return None
                 info["at"] = day.isoformat()
             elif isinstance(zone, str) and zone:
                 info["at"] = datetime.fromtimestamp(start / 1000, ZoneInfo(zone)).date().isoformat()

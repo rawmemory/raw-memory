@@ -126,3 +126,15 @@ def test_every_decision_citation_must_have_valid_current_metadata(tmp_path, cond
             assert [row["title"] for row in brief["items"]] == ["Use blue"]
         with pytest.raises(HubStoreError, match="Brief changed"):
             context_brief.read_citation(hub, pin["id"], pin["stamp"])
+
+
+def test_floating_day_must_be_possible_in_the_source_timezone(store):
+    # 14:00 UTC on June 5 is June 5 or 6 everywhere, never June 4.
+    at = NOW + 23 * HOUR
+    for key, day in (("stale", "2026-06-04"), ("west", "2026-06-05"), ("east", "2026-06-06")):
+        add(store, key, at, end=at + 24 * HOUR, kind="calendar_event", all_day=True,
+            timezone=None, start_local_date=day)
+    brief = context_brief.build_brief(store)
+    assert {(row["title"], row["at"]) for row in brief["items"]} == {
+        ("west", "2026-06-05"), ("east", "2026-06-06"),
+    }
