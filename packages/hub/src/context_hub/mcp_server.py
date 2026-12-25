@@ -445,11 +445,12 @@ def build_mcp_server(
             elif name == "recall_memory" and profile == "compact":
                 if arguments.keys() - {"scope", "project", "query", "minutes", "max_tokens"}:
                     raise ToolError("Unsupported recall filter")
-            elif (
-                name == "expand_evidence" and profile == "compact" and arguments.get("stamp") is not None
-                and arguments.keys() - {"id", "stamp", "offset", "limit"}
-            ):
-                raise ToolError("Unsupported citation filter")
+            elif name == "expand_evidence" and profile == "compact":
+                allowed = {"id", "stamp", "offset", "limit"}
+                if arguments.get("stamp") is None:
+                    allowed.update({"kind", "level", "context_before", "context_after"})
+                if arguments.keys() - allowed:
+                    raise ToolError("Unsupported citation filter")
             return await super().call_tool(name, arguments)
 
     mcp = ContextServer("Raw Memory", instructions=MCP_INSTRUCTIONS)

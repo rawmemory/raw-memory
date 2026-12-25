@@ -71,6 +71,9 @@ def test_compact_profile_rejects_unknown_brief_arguments(hub):
         pin = {"id": slot["id"], "stamp": slot["stamp"]}
         with pytest.raises(ToolError, match="filter"):
             await client.call_tool("expand_evidence", {**pin, "project": "studio"})
+        for invalid in ({"project": "studio"}, {"context_afters": 0, "stamp": None}):
+            with pytest.raises(ToolError, match="filter"):
+                await client.call_tool("expand_evidence", {"id": pin["id"], **invalid})
         _, detail = await client.call_tool("expand_evidence", pin)
         assert detail["text"] == "Planning garden"
 
