@@ -416,7 +416,7 @@ def save_dream_config(data_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def is_capture_privacy_paused(data_dir: Path) -> bool:
+def is_capture_privacy_paused(data_dir: Path, *, read_only: bool = False) -> bool:
     """Check `<data_dir>/privacy_pause.json` (shared with collectors & Raw Memory.app).
 
     Supports both schemas:
@@ -424,12 +424,16 @@ def is_capture_privacy_paused(data_dir: Path) -> bool:
     - Explicit boolean schema: `{"paused": true, "until_ms": <epoch_ms | null>}`
     """
     path = Path(data_dir).expanduser() / "privacy_pause.json"
-    if path.is_symlink():
-        return True
-    if not path.exists():
+    data, corrupt = read_json_dict_safe(path, backup_invalid=not read_only)
+    if data is None and not corrupt:
         return False
-    data, corrupt = read_json_dict_safe(path)
     if corrupt or not isinstance(data, dict):
+        return True
+    if read_only and (
+        not ({"paused", "paused_until_ms"} & data.keys())
+        or ("paused_until_ms" in data and type(data["paused_until_ms"]) is not int)
+        or (data.get("until_ms") is not None and type(data["until_ms"]) is not int)
+    ):
         return True
     if "paused" in data and not isinstance(data["paused"], bool):
         return True

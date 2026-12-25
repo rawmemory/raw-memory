@@ -65,12 +65,16 @@ def exchanges(
                 ids.append(internal_id(conn, k))
             except HubStoreError:
                 continue
+        # A set of request anchors never needs a prefix before its first
+        # request. Responses and incremental backfills still need earlier turns.
         sessions = {
-            row[0]
+            row[0]: row[1] if row[2] and not revisit_neighbors else None
             for row in conn.execute(
-                f"""SELECT DISTINCT json_extract(event_json,'$.context.session_id')
+                f"""SELECT json_extract(event_json,'$.context.session_id'),
+                       MIN(r.t_start), MIN(json_extract(event_json,'$.context.role') IS 'user')
               FROM json_each(?) x CROSS JOIN raw_events r
-              WHERE r.id=x.value AND r.source='ai_chat' AND {_eligible(at)}""",
+              WHERE r.id=x.value AND r.source='ai_chat' AND {_eligible(at)}
+              GROUP BY 1""",
                 (json.dumps(ids),),
             )
             if isinstance(row[0], str) and row[0]
@@ -80,6 +84,7 @@ def exchanges(
         pairs = []
         for session in sorted(sessions):
             gaps = replay_guards.gaps(conn, session)
+            start = sessions[session]
             # Avoid materializing entire session bodies until the selected
             # exchanges are known. Private rows are barriers only. Unary +
             # prevents a time sort from driving a full-corpus scan instead of
@@ -94,8 +99,9 @@ def exchanges(
                        json_extract(event_json,'$.context.is_subagent') AS child
                 FROM raw_events r
                 WHERE r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
+                  AND (? IS NULL OR +r.t_start>=?)
                 ORDER BY +r.t_start, ord, r.id""",
-                (session,),
+                (session, start, start),
             )
             ask = None
             selected = visit_next = False

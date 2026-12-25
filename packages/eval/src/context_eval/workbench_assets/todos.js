@@ -96,7 +96,7 @@
   function layout() {
     root.innerHTML=`<header class="td-bar">
       <h1>事项</h1><span id="td-fresh"></span>
-      <div class="td-tools">${button("brief","简报","text")}${button("leads","查漏","text")}${button("coverage","来源覆盖","text")}
+      <div class="td-tools">${button("brief","简报","text")}${button("reviews","先看","text",'title="先看近期答复"')}${button("leads","查漏","text")}${button("coverage","来源覆盖","text")}
       ${button("sync",icon("M20 6v5h-5M4 18v-5h5M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1")+"更新清单","tonal")}</div>
       </header>
       <div id="td-notice" role="status" hidden></div>
@@ -404,6 +404,7 @@
   function dismiss() {
     ++dialogRun;
     const box=$("dialog"), pr=preview;
+    reviewRows=[];
     preview=null; modalTask=null; leads=null; lookup=null; briefItems=[]; briefProject="";
     if (pr) api(taskPath(pr.id)+"/discard",{token:pr.token}).catch(()=>{});
     if (box?.open) {
@@ -714,6 +715,54 @@
     const clock=t=>t.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
     return `重叠 ${clock(from)}–${clock(to)}`;
   }
+  let reviewRows=[];
+  const reviewLabels={decision:"等你确认",blocked:"遇到阻塞",reported_delivery:"交付待核实"};
+  function reviewStatus(text) {
+    modal("先看近期答复",loading(text),button("reviews","重新核对"));
+  }
+  async function showReviews() {
+    reviewRows=[];
+    const scope=project;
+    const key=modal("先看近期答复",loading("正在核对双方原文和后续变化…"));
+    const page=await api("/reviews",scope?{project:scope}:{});
+    if (key!==dialogRun || scope!==project) return;
+    if (page.state==="paused") return reviewStatus("已暂停读取，恢复后请重新核对。");
+    if (page.state==="needs_scan")
+      return reviewStatus("清单尚未整理完或有新记录。请返回事项，整理或更新清单后再看。");
+    if (page.state!=="ready") return reviewStatus("暂时无法核对答复。");
+    const quote=part=>e(part.quote)+(part.partial?"…":"");
+    const items=page.items.map((r,i)=>`<li class="td-review-entry">
+      <div class="td-review-head"><span class="td-review-kind" data-reason="${e(r.reason)}">${e(reviewLabels[r.reason]||"待核实")}</span>
+        <h3>${e(r.project)}</h3><time>${e(date(r.at_ms,true))}</time></div>
+      <div class="td-review-pair"><span>我</span><p>${quote(r.request)}</p>
+        <span>助手</span><p>${quote(r.reply)}</p></div>
+      ${button("review-pick","查看事项","text md-btn--compact",`data-i="${i}" aria-label="查看第 ${i+1} 项的事项和依据"`)}
+      </li>`).join("");
+    reviewRows=page.items;
+    const body=items?`<ol class="td-review-list">${items}</ol>`:loading("这个范围内暂时没有符合条件的答复。其他事项可在「待核实」中查看。");
+    modal("先看近期答复",`<p class="td-meta">${e(scope||"全部项目")} · 近 72 小时 · 最多 5 项</p>
+      <p class="td-meta">仅按项目筛选。以下是对话摘录，交付情况仍需你核实。</p>${body}
+      ${page.truncated?'<p class="td-meta">仅列出部分记录。请更新清单或选定项目后再看。</p>':""}`,
+      button("close","返回清单","text")+button("reviews","刷新答复","tonal"));
+  }
+  async function openReview(i) {
+    const row=reviewRows[i], scope=project;
+    if (!row) return;
+    reviewRows=[];
+    const key=modal("核对近期答复",loading("正在检查是否有更新…"));
+    const page=await api("/reviews",scope?{project:scope}:{});
+    if (key!==dialogRun || scope!==project) return;
+    const matches=page.state==="ready" && page.items.some(x=>
+      x.task_id===row.task_id && x.version===row.version && x.project===row.project &&
+      ["request","reply"].every(k=>x[k].id===row[k].id && x[k].stamp===row[k].stamp));
+    if (!matches) return reviewStatus("事项或依据已有变化。请更新清单后重新核对。");
+    dismiss();
+    selected=row.task_id; mode="verify";
+    root.classList.add("td-picked");
+    await reload({keep:true});
+    if (selected!==row.task_id) notice("这条答复已更新，请重新核对。",true);
+    else $('.td-row[aria-current="true"]')?.scrollIntoView?.({block:"nearest"});
+  }
   async function showBrief() {
     briefItems=[];
     const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
@@ -1000,6 +1049,8 @@
       case "sync": await scan(); break;
       case "restart": dismiss(); await scan(true); break;
       case "brief": await showBrief(); break;
+      case "reviews": await showReviews(); break;
+      case "review-pick": await openReview(Number(d.i)); break;
       case "brief-read": await briefRead(Number(d.i),Number(d.offset||0)); break;
       case "coverage": briefItems=[]; await coverage(); break;
       case "compare": void compareSource(d.collector,Number(d.days)); break;

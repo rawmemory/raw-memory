@@ -8,10 +8,11 @@ from typing import Any
 
 from . import replay_guards
 from .context_changes import Cursor, Resnapshot, digest
-from .context_stream import Scope, _eligible, event_stamp, internal_id, public_id
+from .context_stream import _eligible, event_stamp, internal_id, public_id
 from .models import now_ms
 from .privacy import detect_secrets, redact_sensitive_text
 from .session_host import Anchor, SessionHost, Target, Unavailable, marker
+from .todo_inventory import InventoryScope
 from .todo_model import Board
 
 NEW = "@new"
@@ -19,9 +20,18 @@ NEW = "@new"
 
 def watermark(conn: sqlite3.Connection, board: Board, project: str, *, baseline: str = "") -> int:
     """Block on any unprocessed change that could affect this handoff."""
-    if not board.cursor or board.more or not project:
+    if not project:
         raise Unavailable("inventory_incomplete")
-    token = Cursor(conn, Scope(since_ms=board.since_ms).signature())
+    return inventory_watermark(conn, board, project, baseline=baseline)
+
+
+def inventory_watermark(
+    conn: sqlite3.Connection, board: Board, project: str | None, *, baseline: str = "",
+) -> int:
+    """A read across projects checks all changes. Handoffs still require one project."""
+    if not board.cursor or board.more:
+        raise Unavailable("inventory_incomplete")
+    token = Cursor(conn, InventoryScope(since_ms=board.since_ms).signature())
     try:
         state = token.decode(board.cursor)
         previous = token.decode(baseline) if baseline else state
@@ -34,19 +44,15 @@ def watermark(conn: sqlite3.Connection, board: Board, project: str, *, baseline:
     if conn.execute(
         """SELECT 1 FROM context_changes c LEFT JOIN raw_events r ON r.id=c.raw_id
         WHERE c.seq>? AND (
-          (c.old_start>=? AND COALESCE(c.old_project,?)=? AND
+          (c.old_start>=? AND (? IS NULL OR COALESCE(c.old_project,?)=?) AND
            c.old_source NOT IN ('browser','window','clipboard','location'))
-          OR (r.t_start>=? AND COALESCE(r.project,?)=? AND
+          OR (r.t_start>=? AND (? IS NULL OR COALESCE(r.project,?)=?) AND
              r.source NOT IN ('browser','window','clipboard','location'))
         ) LIMIT 1""",
         (
             min(previous["seq"], state["seq"]),
-            board.since_ms,
-            project,
-            project,
-            board.since_ms,
-            project,
-            project,
+            board.since_ms, project, project, project,
+            board.since_ms, project, project, project,
         ),
     ).fetchone():
         raise Unavailable("new_context")

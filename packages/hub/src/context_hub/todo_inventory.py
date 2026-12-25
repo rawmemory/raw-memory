@@ -10,9 +10,18 @@ from .context_exchange import around, exchanges
 from .context_stream import RawContext, Scope
 from .models import now_ms
 from .store import HubStoreError
-from .todo_model import Batch, Board, BoardFile, Lead, Pin, Signal, Task
+from .todo_model import Batch, Board, BoardFile, Lead, Pin, Signal, Task, TransientBoard
 from .todo_projection import unlisted
 from .todo_signals import extract, refers_back, with_response
+
+REPLY_VIEW = "reply-reasons-v2"
+
+
+class InventoryScope(Scope):
+    """Change the derived inventory independently of all raw reader cursors."""
+
+    def signature(self) -> str:
+        return digest(super().signature(), REPLY_VIEW)
 
 
 def _increment(counts: dict[str, int], key: str) -> None:
@@ -272,14 +281,14 @@ def guard_ambiguous_changes(board: Board) -> None:
 
 
 def scan_batch(
-    stream: RawContext, state: BoardFile, *, pages: int = 4, limit: int = 250
+    stream: RawContext, state: BoardFile | TransientBoard, *, pages: int = 4, limit: int = 250
 ) -> dict[str, Any]:
     """Scan without holding the file lock. Commit all observations and cursor together."""
     if not 1 <= pages <= 20:
         raise HubStoreError("Invalid batch size")
     start = state.read()
     cursor = start.cursor
-    scope = Scope(since_ms=start.since_ms)
+    scope = InventoryScope(since_ms=start.since_ms)
     batches = []
     changes = []
     conversation = {}

@@ -396,6 +396,9 @@ class RawContext:
                 "items": records,
             }
 
+    def _initial_record(self, row: sqlite3.Row, *, excerpt: int, query: str | None) -> dict[str, Any]:
+        return self._record(row, size=excerpt, query=query)
+
     def page(
         self,
         scope: Scope = Scope(),
@@ -437,7 +440,7 @@ class RawContext:
                 more = len(rows) > limit
                 for row in rows[:limit]:
                     if ordinary_source(row["source"]):
-                        match = self._record(row, size=excerpt, query=scope.query)
+                        match = self._initial_record(row, excerpt=excerpt, query=scope.query)
                         if match:
                             records.append(match)
                 if more:

@@ -92,8 +92,12 @@ def backup_corrupt_file(path: Path) -> Path | None:
         return None
 
 
-def read_json_dict_safe(path: Path | None) -> tuple[dict[str, Any] | None, bool]:
+def read_json_dict_safe(
+    path: Path | None, *, backup_invalid: bool = True,
+) -> tuple[dict[str, Any] | None, bool]:
     """Read a JSON object safely.
+
+    A strictly read-only caller can skip the backup and must still fail closed.
 
     Returns `(data, is_corrupt)`:
       - File absent -> `(None, False)`
@@ -116,7 +120,8 @@ def read_json_dict_safe(path: Path | None) -> tuple[dict[str, Any] | None, bool]
             return raw, False
     except (OSError, ValueError, RecursionError):
         pass
-    backup_corrupt_file(target)
+    if backup_invalid:
+        backup_corrupt_file(target)
     return None, True
 
 

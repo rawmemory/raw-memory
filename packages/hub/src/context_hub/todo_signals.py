@@ -23,6 +23,7 @@ from .todo_language import (
     tentative_promise,
 )
 from .todo_model import Event, Kind, Owner, Pin, Record, Signal
+from .todo_replies import reply_reason
 
 _TICKET = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,11}-[1-9]\d{0,7})(?![a-zA-Z0-9])")
 _NAMED = re.compile(r"(?:【([^】\n]{3,56})】|《([^》\n]{3,56})》)")
@@ -455,16 +456,6 @@ def propose(item: dict[str, Any], suggestion: Suggestion) -> Signal:
     )
 
 
-_OWNER_GATE = re.compile(
-    r"(?:只(?:差|剩)|需要|还需|等待|等|麻烦|请)(?:你|本人|用户)(?:来|亲自|手动|在本机|先|明确|最后|自行|再)?"
-    r"(?:确[认定]|同意|审批|批准|授权|提供|决定|拍板|验收|手动|登录|操作|选择|点击|回复)"
-    r"|(?:尚未|暂时无法|仍需|还需要|还差|无法继续)(?:正式|完成|用户|人工|验证|确认|提交|部署|发布)"
-    r"|\b(?:requires? your|waiting for your|need your) (?:approval|confirmation|decision)\b",
-    re.I,
-)
-_BLOCKED = re.compile(r"当前阻塞|尚未解决|无法继续|没有权限|仍然卡在|被阻塞|\bblocked by\b", re.I)
-
-
 def with_response(
     ask: dict[str, Any], answer: dict[str, Any] | None, signals: list[Signal]
 ) -> list[Signal]:
@@ -480,20 +471,8 @@ def with_response(
     authored = content(ask)
     if not text or not authored:
         return signals
-    decision = _OWNER_GATE.search(text)
-    block = _BLOCKED.search(text)
-    delivery = _DELIVERY.search(text)
-    outcome = (
-        "decision"
-        if decision
-        else "blocked"
-        if block
-        else "reported_delivery"
-        if delivery
-        else "response"
-    )
-    pointer = decision or block or delivery
-    if not signals and (decision or block) and len(authored) >= 4:
+    outcome, pointer = reply_reason(text)
+    if not signals and outcome in {"decision", "blocked"} and len(authored) >= 4:
         q = [0, min(len(authored), 360)]
         signals = [
             Signal(
@@ -512,7 +491,7 @@ def with_response(
             )
         ]
     pin = Pin(id=answer["id"], ref=answer["ref"], stamp=answer["stamp"])
-    start = max(0, pointer.start() - 45) if pointer else 0
+    start = max(0, pointer - 45)
     for s in signals:
         s.related = [pin]
         s.outcome = outcome

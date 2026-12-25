@@ -14,6 +14,7 @@ from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
+from context_hub.todo_attention import recent_reviews
 from context_hub.todo_board import Mutation, TodoBoard, get_task
 from context_hub.todo_dispatch import Handoffs
 from context_hub.todo_model import Lead, Pin, Record
@@ -37,6 +38,10 @@ class Lookup(Record):
     mine: bool = True
     cursor: str = Field(default="", max_length=4096)
     limit: int = Field(default=10, ge=1, le=25)
+
+
+class ReviewScope(Record):
+    project: str | None = Field(default=None, min_length=1, max_length=500)
 
 
 class BriefScope(Record):
@@ -144,6 +149,10 @@ def build_todo_router(
     def listing(history: bool = False) -> dict[str, Any]:
         handoff.recover()
         return todos.listing(history=history)
+
+    @api.post("/reviews")
+    def reviews(body: ReviewScope) -> dict[str, Any]:
+        return recent_reviews(todos, project=body.project, owner=True)
 
     @api.get("/brief")
     def brief(project: str | None = Query(default=None, min_length=1, max_length=500)) -> dict[str, Any]:

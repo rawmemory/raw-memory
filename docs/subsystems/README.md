@@ -145,7 +145,27 @@ before showing, searching or flagging a lead. Proposals always require review.
 Unverified delivery claims stay in `reported`, and past calendar events in
 `elapsed` have no implied attendance or completion.
 
-Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py`.
+`todo_replies.py` labels bounded evidence from assistant prose. It grants no
+assignment or closure. `InventoryScope` keeps reply rule changes separate from
+raw timeline cursor validity. `todo_attention.py` projects a short list of
+recent replies from a complete inventory. It validates versioned evidence,
+current eligibility, the last native session turn, later owner corrections,
+project-specific changes and the exact paired spans. Empty stale lists must
+request a scan. The local full MCP and CLI expose quotes and pins. Only the
+same-origin Workbench POST at `/api/todos/reviews` adds local task identities.
+Unclassified replies require a separate local CLI `--unclassified` or full
+MCP `review_candidates` read. Keep them outside the default recommendations.
+Only the local CLI accepts `reviews --snapshot`. In the absence of an owner
+inventory directory, `ReadSource` and `TransientBoard` support a bounded,
+in-memory pass over 72 hours. Drop results on pause, an owner directory
+appearing, changed database identity or a commit on the monitored database.
+The initial pass may skip rendering passive and tool rows without blobs.
+These still count toward page limits and remain conversation boundaries.
+Existing inventories always take precedence. Never migrate an older Hub
+or persist a second inventory for this operation.
+No extra collection, model call or automated handoff is involved.
+
+Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py tests/test_context_reviews.py tests/test_todo_reply_intent.py`.
 
 ### Workbench review and continuation (REC-315, REC-316, REC-317)
 

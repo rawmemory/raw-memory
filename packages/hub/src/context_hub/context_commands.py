@@ -24,6 +24,15 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     actions = context.add_subparsers(dest="action", required=True)
     coverage = actions.add_parser("coverage", help="Visible counts by source, with observed gaps")
     coverage.add_argument("--days", type=int, default=30)
+    reviews = actions.add_parser("reviews", help="Check up to five recent reply pairs from a scanned local inventory")
+    reviews.add_argument("--project", help="Explicit project filter")
+    reviews.add_argument("--limit", type=int, default=5)
+    reviews.add_argument(
+        "--unclassified", action="store_true", help="Only other recent replies for an explicit second look",
+    )
+    reviews.add_argument(
+        "--snapshot", action="store_true", help="Use a transient 72-hour scan only if no owner inventory exists",
+    )
     page = actions.add_parser("timeline", help="Read a page, reuse the cursor with identical filters")
     recent = actions.add_parser("snapshot", help="Newest visible evidence without incremental state")
     page.add_argument("--cursor")
@@ -38,7 +47,7 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     expand = actions.add_parser("expand", help="Read a cited event at its pinned version")
     exchange = actions.add_parser("exchange", help="Read one question and its response")
     around = actions.add_parser("around", help="Read nearby messages in the same authorized thread")
-    for action in (coverage, page, recent, expand, around, exchange):
+    for action in (coverage, reviews, page, recent, expand, around, exchange):
         action.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
         action.add_argument("--json", dest="as_json", action="store_true", help="Compact JSON (default)")
     for action in (expand, around, exchange):
@@ -56,6 +65,14 @@ def _read(store: HubStore, args: argparse.Namespace) -> dict:
         if not 200 <= args.budget <= 4000 or not 15 <= args.minutes <= 10080:
             raise HubStoreError("Expected a 200–4000 budget and 15–10080 minutes")
         return build_brief(store, project=args.project, minutes=args.minutes, max_tokens=args.budget, query=args.query)
+    if args.action == "reviews":
+        from .todo_attention import recent_reviews
+        from .todo_board import TodoBoard
+
+        return recent_reviews(
+            TodoBoard(store), project=args.project, limit=args.limit,
+            unclassified=args.unclassified, snapshot=args.snapshot,
+        )
     stream = RawContext(store)
     if args.action == "coverage":
         return stream.coverage(days=args.days)
