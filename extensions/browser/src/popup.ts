@@ -17,7 +17,18 @@ let refreshVersion = 0;
 let currentTab: chrome.tabs.Tab | undefined;
 let domain = '';
 let pinStatus: 'none' | 'marked' | 'queued' | 'unconfirmed' = 'none';
-let lastClip: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> & { clipTabId?: number }) | undefined;
+let lastClip: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl' | 'spooled'> &
+  { clipTabId: number; pageUrl?: string }) | undefined;
+
+function matchesPage(tab?: chrome.tabs.Tab) {
+  return tab?.id !== undefined && !tab.incognito && tab.id === currentTab?.id && tab.url === currentTab.url;
+}
+
+function followAction(from: string, to: string) {
+  if (!el('overview').hidden && (document.activeElement === document.body || document.activeElement === el(from))) {
+    button(to).focus();
+  }
+}
 
 function feedback(text = '') {
   el('feedback').textContent = text;
@@ -74,6 +85,7 @@ function showBlockAction(blocked: boolean) {
 async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
   if (tab?.id !== currentTab?.id || tab?.url !== currentTab?.url) {
     pinStatus = 'none';
+    if (lastClip) clipReceipt('上次剪藏', lastClip);
     input('pinNote').value = '';
     showNote(false);
   }
@@ -152,7 +164,7 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
   el('pinLabel').textContent = {
     none: '标为重要', marked: '已标为重要', queued: '标记待补传', unconfirmed: '标记待核对',
   }[pinStatus];
-  const canClip = page.hasSelection && lastClip?.clipTabId !== tab.id;
+  const canClip = page.hasSelection && !(lastClip?.clipTabId === tab.id && lastClip.pageUrl === url);
   el('noteBtn').hidden = pin.disabled && !canClip;
   showNote(!el('noteBtn').hidden && !!input('pinNote').value);
   if (canClip) {
@@ -187,6 +199,7 @@ function showConnection(online: boolean) {
 async function refresh() {
   const version = ++refreshVersion;
   const status = el('status');
+  let queue: { pending: number; held: number } | undefined;
   const focused = [button('blockDomainBtn'), button('captureBtn')].find(btn => btn === document.activeElement);
   try {
     const [res, [tab]] = await Promise.all([
@@ -200,15 +213,24 @@ async function refresh() {
     status.textContent = res.online ? '本机在线' : '本机离线';
     status.dataset.state = res.online ? 'online' : 'offline';
     showConnection(!!res.online);
-    // The queue can also drain by eviction or withdrawal. Its empty state is
-    // not a delivery receipt for a specific pin.
-    if (pinStatus === 'queued' && res.queuedCount === 0) pinStatus = 'unconfirmed';
-    showQueue(res.queuedCount ?? 0, res.lostCount ?? 0, res.heldCount);
+    const held = res.heldCount ?? 0;
+    queue = { pending: res.queuedCount - held, held };
+    // Pausing, eviction and withdrawal can also empty the sendable queue.
+    // None proves that a particular pin or clip reached the Hub.
+    if (queue.pending === 0) {
+      if (pinStatus === 'queued') pinStatus = 'unconfirmed';
+      if (lastClip?.spooled) {
+        lastClip.spooled = false;
+        clipReceipt('上次剪藏', lastClip);
+      }
+    }
+    showQueue(res.queuedCount ?? 0, res.lostCount ?? 0, held);
     await showPage(tab, version);
     if (version !== refreshVersion) return;
     button('settingsBtn').disabled = false;
   } catch {
     if (version !== refreshVersion) return;
+    queue = undefined;
     status.textContent = '连接异常';
     status.dataset.state = 'error';
     showConnection(false);
@@ -224,6 +246,7 @@ async function refresh() {
     if (!focused.hidden && !focused.disabled) focused.focus();
     else button(button('openBtn').hidden ? 'retryBtn' : 'openBtn').focus();
   }
+  return queue;
 }
 
 function renderSettings() {
@@ -294,6 +317,14 @@ async function saveSettings() {
   if (Object.keys(patch).length) {
     const result = await chrome.runtime.sendMessage({ type: 'SAVE_CONFIG', patch });
     if (!result?.settings) return feedback('设置未保存，请重试');
+    settings = result.settings;
+    if (patch.hubUrl !== undefined) {
+      workbench = '';
+      el('status').textContent = '连接中';
+      delete el('status').dataset.state;
+      button('openBtn').disabled = true;
+      button('openBtn').hidden = button('retryBtn').hidden = true;
+    }
   }
   switchView(false);
   feedback('设置已保存');
@@ -334,44 +365,57 @@ async function refreshVault() {
 
 // Guard user-initiated actions against navigation while the popup was open.
 async function activeTab() {
+  const expected = currentTab;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (domain && tab?.id !== undefined && !tab.incognito &&
-      tab.id === currentTab?.id && tab.url === currentTab.url) return tab;
+  if (!matchesPage(expected)) return;
+  if (domain && matchesPage(tab)) return expected;
   feedback('当前页面已改变，请重新打开扩展');
 }
 
 async function capture(clip: boolean) {
-  const tab = await activeTab();
-  if (tab?.id === undefined) return;
   const note = input('pinNote');
+  const draft = note.value;
+  const text = el('noteBox').hidden ? '' : draft.trim();
+  const tab = await activeTab();
+  if (tab?.id === undefined || note.value !== draft || (text && el('noteBox').hidden)) return;
   const res: ClipSelectionResult | null = await chrome.tabs.sendMessage(tab.id, {
-    type: clip ? 'CLIP_SELECTION' : 'CAPTURE_NOW', pageUrl: tab.url, note: el('noteBox').hidden ? '' : note.value.trim(),
+    type: clip ? 'CLIP_SELECTION' : 'CAPTURE_NOW', pageUrl: tab.url, note: text,
   }).catch(() => null);
+  const current = matchesPage(tab);
   if (typeof res?.ok !== 'boolean' || (clip && res.ok && (typeof res.sourceId !== 'string' || !res.sourceId.trim()))) {
+    if (!current) return;
     return feedback(clip ? '无法确认剪藏，请在工作台核对。' : '无法确认标记，请在工作台核对。');
   }
+  // Preserve Undo for a confirmed clip even if the user already moved on.
+  if (clip && res.ok) {
+    const label = res.spooled ? '剪藏待补传' : '已剪藏选中文字';
+    clipReceipt(current ? label : '上次剪藏', {
+      sourceId: res.sourceId, activeHubUrl: res.activeHubUrl, clipTabId: tab.id,
+      pageUrl: tab.url, spooled: res.spooled,
+    });
+  }
+  if (!current) return;
   if (!res.ok) {
     return feedback(res.reason === 'content_too_short' ? '未找到正文，可选中文字后剪藏' :
       clip ? '剪藏失败，请重新选择文字' : '未能标记，请刷新网页后重试');
   }
-  note.value = '';
-  showNote(false);
-  if (clip) {
-    feedback();
-    clipReceipt(res.spooled ? '剪藏待补传' : '已剪藏选中文字',
-      { sourceId: res.sourceId, activeHubUrl: res.activeHubUrl, clipTabId: tab.id });
-  } else {
-    pinStatus = res.spooled ? 'queued' : 'marked';
-    feedback();
+  if (note.value === draft) {
+    note.value = '';
+    showNote(false);
   }
+  if (!clip) pinStatus = res.spooled ? 'queued' : 'marked';
+  feedback();
   await refresh();
-  if (clip) button('undoClipBtn').focus();
+  if (clip && matchesPage(tab)) followAction('clipSelectionBtn', 'undoClipBtn');
 }
 
 async function changeDomain() {
-  if (!await activeTab()) return;
-  const unblock = settings.blockedDomains.includes(domain);
-  const result = await chrome.runtime.sendMessage({ type: 'BLOCK_DOMAIN', domain, unblock });
+  const site = domain;
+  const unblock = settings.blockedDomains.includes(site);
+  const tab = await activeTab();
+  if (!tab) return;
+  const result = await chrome.runtime.sendMessage({ type: 'BLOCK_DOMAIN', domain: site, unblock });
+  if (!matchesPage(tab)) return;
   if (!result?.ok) return feedback('未能更改本站设置，请重试');
   input('pinNote').value = '';
   feedback(unblock ? '已恢复本站扩展采集' : '');
@@ -379,17 +423,20 @@ async function changeDomain() {
 }
 
 async function fillVault(manual: boolean) {
-  const tab = await activeTab();
-  if (tab?.id === undefined) return;
+  const request = vaultRequest;
   const field = input('blindGrantToken');
   const grantToken = field.value.trim();
   if (manual && !grantToken) return feedback('请先填写一次性令牌');
+  const tab = await activeTab();
+  if (tab?.id === undefined || request !== vaultRequest || !vault().open ||
+      (manual && (!(el('manualFill') as HTMLDetailsElement).open || field.value.trim() !== grantToken))) return;
   const res = await chrome.runtime.sendMessage(manual
     ? { type: 'VAULT_BLIND_FILL', grantToken, tabId: tab.id }
     : { type: 'VAULT_POLL_PENDING_FILL', tabId: tab.id });
+  if (!matchesPage(tab) || request !== vaultRequest || !vault().open) return;
   if (!res?.ok) return feedback('未能填表，请检查授权与当前网站');
   if (!manual && !res.hasPending) return feedback('本站暂无待填授权');
-  field.value = '';
+  if (manual && field.value.trim() === grantToken) field.value = '';
   const count = res.filledFields?.length || 0;
   feedback(count ? '已填写 ' + count + ' 个字段' : '未找到匹配的输入框');
 }
@@ -456,7 +503,7 @@ document.addEventListener('DOMContentLoaded', () => {
   action('retryBtn', async () => {
     feedback();
     await refresh();
-    if (!button('openBtn').hidden) button('openBtn').focus();
+    if (!button('openBtn').hidden) followAction('retryBtn', 'openBtn');
     else if (el('status').dataset.state === 'offline') feedback('请打开本机 Raw Memory 后重试');
   });
   action('openBtn', async () => {
@@ -469,23 +516,28 @@ document.addEventListener('DOMContentLoaded', () => {
   action('undoClipBtn', async () => {
     if (!lastClip?.sourceId) return;
     const clip = lastClip;
-    const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', ...clip }).catch(() => null);
+    const { sourceId, activeHubUrl, clipTabId } = clip;
+    const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', sourceId, activeHubUrl, clipTabId }).catch(() => null);
     if (lastClip !== clip) return;
     if (!res?.ok) return clipReceipt('未能撤销，请重试', clip);
     clipReceipt();
     feedback(res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏');
     await refresh();
-    if (!el('selectionClipBox').hidden) button('clipSelectionBtn').focus();
+    if (!el('selectionClipBox').hidden) followAction('undoClipBtn', 'clipSelectionBtn');
   });
   action('flushBtn', async () => {
     const res = await chrome.runtime.sendMessage({ type: 'FLUSH_SPOOL' });
     if (typeof res?.sent !== 'number' || typeof res.remaining !== 'number') {
       return feedback('补传结果未知，请检查本机连接');
     }
-    if (lastClip && res.remaining === 0) clipReceipt('上次剪藏', lastClip);
-    feedback(res.sent ? '已补传 ' + res.sent + ' 条，剩余 ' + res.remaining + ' 条' :
-      res.remaining ? '仍有 ' + res.remaining + ' 条待补传，请检查本机连接' : '当前没有待补传记录');
-    await refresh();
+    const queue = await refresh();
+    if (!queue) return;
+    const { pending, held } = queue;
+    feedback([
+      res.sent && '已补传 ' + res.sent + ' 条',
+      pending && '仍有 ' + pending + ' 条待补传' + (res.sent ? '' : '，请检查本机连接'),
+      held && held + ' 条已暂停',
+    ].filter(Boolean).join(' · ') || '当前没有待补传记录');
   });
   vault().addEventListener('toggle', () => {
     if (vault().open) void refreshVault();

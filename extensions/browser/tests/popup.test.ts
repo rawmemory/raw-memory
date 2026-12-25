@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { DEFAULT_SETTINGS, type ExtensionSettings, type PageLiveStatus } from '../src/types';
+import { DEFAULT_SETTINGS, type ClipSelectionResult, type ExtensionSettings, type PageLiveStatus } from '../src/types';
 
 // The extension's tsconfig intentionally has no Node globals.
 const { readFileSync } = await vi.importActual<{
@@ -47,15 +47,16 @@ async function mount(options: {
       default: return { ok: false };
     }
   });
-  const send = vi.fn(async (_tabId: number, msg: { type: string }) => {
+  const send = vi.fn(async (_tabId: number, msg: { type: string }): Promise<PageLiveStatus | ClipSelectionResult | null> => {
     if (msg.type === 'GET_PAGE_STATUS') return page;
     if (msg.type === 'CLIP_SELECTION') return { ok: true, sourceId: 'fixture-clip' };
     if (msg.type === 'CAPTURE_NOW') return { ok: true, spooled: false };
     return { ok: false };
   });
   const create = vi.fn(async () => ({}));
+  const query = vi.fn(async () => [tab]);
   vi.stubGlobal('chrome', { runtime: { sendMessage: runtime }, tabs: {
-    query: async () => [tab], sendMessage: send, create,
+    query, sendMessage: send, create,
   } });
   // A fresh document per popup also isolates the module's DOMContentLoaded listener.
   const parsed = new DOMParser().parseFromString(html, 'text/html');
@@ -71,7 +72,7 @@ async function mount(options: {
   await import('../src/popup');
   document.dispatchEvent(new Event('DOMContentLoaded'));
   await settle();
-  return { runtime, send, create, tab };
+  return { runtime, send, create, tab, page, query };
 }
 
 afterEach(() => {
@@ -442,4 +443,167 @@ it('keeps retry available only for the permitted part of the queue', async () =>
 it('keeps numeric hostname labels in reading order while preserving suffix ellipsis', async () => {
   await mount({ url: 'https://123.456.reading.example/' });
   expect(el('curDomain').querySelector('bdi[dir=ltr]')?.textContent).toBe('123.456.reading.example');
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const wait = new Promise<void>(done => { resolve = done; });
+  return { wait, resolve };
+}
+
+async function refreshPopup() {
+  el('settingsBtn').click();
+  el('saveBtn').click();
+  await settle();
+}
+
+it('does not redirect an in-flight site pause to the new tab during a refresh', async () => {
+  const { tab, page, query, runtime } = await mount();
+  const pending = deferred();
+  query.mockImplementationOnce(async () => { await pending.wait; return [tab]; });
+  el('blockDomainBtn').click();
+  tab.id++;
+  page!.url = tab.url = 'https://other.example/b';
+  await refreshPopup();
+  pending.resolve();
+  await settle();
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'BLOCK_DOMAIN' }));
+});
+
+it.each(['captureBtn', 'clipSelectionBtn'])('keeps a late %s response off the new route', async id => {
+  const { tab, page, send } = await mount({ page: { hasSelection: true }, focusable: true });
+  const pending = deferred();
+  send.mockImplementationOnce(async () => {
+    await pending.wait;
+    return { ok: true, sourceId: 'first-route' };
+  });
+  el(id).click();
+  await settle();
+  page!.url = tab.url += '/second';
+  await refreshPopup();
+  el('noteBtn').click();
+  const note = el('pinNote') as HTMLInputElement;
+  note.value = 'second draft';
+  pending.resolve();
+  await settle();
+  expect(el('pinLabel').textContent).toBe('标为重要');
+  expect(disabled('captureBtn') || disabled('clipSelectionBtn')).toBe(false);
+  expect(note.value).toBe('second draft');
+  expect(document.activeElement).toBe(note);
+});
+
+it('does not show or open a previous endpoint while checking the saved one', async () => {
+  const { runtime, create } = await mount();
+  const pending = deferred();
+  const settings = { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:9999' };
+  runtime.mockResolvedValueOnce({ settings }).mockImplementationOnce(async () => {
+    await pending.wait;
+    return { settings, online: false, activeHubUrl: settings.hubUrl, queuedCount: 0, heldCount: 0, lostCount: 0 };
+  });
+  el('settingsBtn').click();
+  (el('endpoint') as HTMLSelectElement).value = '';
+  (el('hubUrl') as HTMLInputElement).value = settings.hubUrl;
+  el('saveBtn').click();
+  await settle();
+  el('openBtn').click();
+  el('settingsBtn').click();
+  expect((el('hubUrl') as HTMLInputElement).value).toBe(settings.hubUrl);
+  expect(create).not.toHaveBeenCalled();
+  pending.resolve();
+  await settle();
+  expect(el('status').textContent).toBe('本机离线');
+  el('saveBtn').click();
+  await settle();
+  expect(runtime.mock.calls.filter(([m]) => m.type === 'SAVE_CONFIG')).toHaveLength(1);
+});
+
+it.each([0, 2])('separates paused items when flushing %i entries and keeps undo available', async sent => {
+  const options = { queued: 5, held: 3, page: { hasSelection: true } };
+  const { send, runtime } = await mount(options);
+  send.mockResolvedValueOnce({ ok: true, spooled: true });
+  el('captureBtn').click();
+  await settle();
+  send.mockResolvedValueOnce({ ok: true, spooled: true, sourceId: 'queued-clip' });
+  el('clipSelectionBtn').click();
+  await settle();
+  expect(el('clipFeedback').textContent).toContain('待补传');
+  el('queueDetails').click();
+  options.queued = 3;
+  runtime.mockResolvedValueOnce({ sent, remaining: options.queued });
+  el('flushBtn').click();
+  await settle();
+  expect(el('feedback').textContent).toContain('3 条已暂停');
+  expect(el('feedback').textContent).not.toContain('检查本机连接');
+  expect(el('pinLabel').textContent).toBe('标记待核对');
+  expect(el('clipFeedback').textContent).not.toContain('待补传');
+  expect(el('undoClipBtn').hidden).toBe(false);
+});
+
+it('keeps an acknowledged clip receipt when an unrelated queue drains', async () => {
+  const options = { queued: 1, page: { hasSelection: true } };
+  await mount(options);
+  el('clipSelectionBtn').click();
+  await settle();
+  el('queueDetails').click();
+  options.queued = 0;
+  el('flushBtn').click();
+  await settle();
+  expect(el('clipFeedback').textContent).toContain('已剪藏');
+});
+
+it('does not take focus from another button when a clip finishes', async () => {
+  const { send } = await mount({ page: { hasSelection: true }, focusable: true });
+  const pending = deferred();
+  send.mockImplementationOnce(async () => {
+    await pending.wait;
+    return { ok: true, sourceId: 'focus-clip' };
+  });
+  el('clipSelectionBtn').focus();
+  el('clipSelectionBtn').click();
+  await settle();
+  el('settingsBtn').focus();
+  pending.resolve();
+  await settle();
+  expect(document.activeElement).toBe(el('settingsBtn'));
+});
+
+it('does not suppress the next selection on the same tab after a route change', async () => {
+  const { page, tab, runtime } = await mount({ page: { hasSelection: true } });
+  el('clipSelectionBtn').click();
+  await settle();
+  page!.url = tab.url += '/other';
+  await refreshPopup();
+  expect(disabled('clipSelectionBtn')).toBe(false);
+  expect(el('clipFeedback').textContent).toContain('上次剪藏');
+  el('undoClipBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip', clipTabId: 7 });
+});
+
+it('does not send a cancelled note while the active tab is still being checked', async () => {
+  const { query, tab, send } = await mount();
+  const pending = deferred();
+  query.mockImplementationOnce(async () => { await pending.wait; return [tab]; });
+  el('noteBtn').click();
+  (el('pinNote') as HTMLInputElement).value = 'cancelled';
+  el('captureBtn').click();
+  escape();
+  pending.resolve();
+  await settle();
+  expect(send).not.toHaveBeenCalledWith(7, expect.objectContaining({ note: 'cancelled' }));
+});
+
+it('drops a pending Vault request when the section closes during the tab check', async () => {
+  const { query, runtime, tab } = await mount({ paired: true });
+  el('settingsBtn').click();
+  const header = el('vaultSection').querySelector('summary')!;
+  header.click();
+  await vi.waitFor(() => expect(disabled('pullFillBtn')).toBe(false));
+  const pending = deferred();
+  query.mockImplementationOnce(async () => { await pending.wait; return [tab]; });
+  el('pullFillBtn').click();
+  header.click();
+  pending.resolve();
+  await settle();
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'VAULT_POLL_PENDING_FILL' }));
 });
