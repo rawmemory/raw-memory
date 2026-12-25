@@ -114,15 +114,12 @@ def _reader():
         try:
             yield proc
         finally:
-            if proc.poll() is None:
-                # Stop any in-flight decompression in this reader's own group.
+            # These isolated readers have no writes to flush. Stop the whole
+            # group, including any decoder that outlived the leader, before
+            # Popen.__exit__ reaps it. Even poll() can release its PID.
+            if proc.returncode is None:
                 with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGKILL)
 
 
 def _readers(root: Path, jobs: list, start: int, end: int, single: bool) -> Iterator:
