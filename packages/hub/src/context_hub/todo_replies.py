@@ -77,6 +77,7 @@ _APPROVE = re.compile(r"审批|批准|\bapprov(?:e|al)\b", re.I)
 _QUOTED = re.compile(
     r"""["“”「」『』‘]|`+|(?<![a-zA-Z0-9_])'|(?P<end>['’](?![a-zA-Z0-9_]))"""
 )
+_MEASURE_OR_DECADE = re.compile(r"""(?<=\d)"|'(?=\d{2}[sS]\b)""")
 _CLOSE = {'"': '"', "'": "'", "“": "”", "「": "」", "『": "』", "‘": "’"}
 
 
@@ -96,7 +97,8 @@ def _outside_quotes(line: str, closing: list[str]) -> str:
                 # Only another opener of this pair can hide its closer.
                 closing.append(closing[-1])
             continue
-        if m.lastgroup == "end":
+        # A digit can precede a real closing quote, as in "page 14".
+        if m.lastgroup == "end" or _MEASURE_OR_DECADE.match(line, m.start()):
             continue
         end = mark if mark.startswith("`") else _CLOSE.get(mark)
         if end is None:
@@ -109,10 +111,10 @@ def _outside_quotes(line: str, closing: list[str]) -> str:
     return "".join(pieces)
 
 
-def _statements(text: str) -> Iterator[tuple[int, str]]:
+def _prose_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Markdown blocks never open or close a quotation in surrounding prose."""
     offset = 0
     fence = ""
-    closing: list[str] = []
     for line in text.splitlines(keepends=True):
         start = offset
         offset += len(line)
@@ -121,12 +123,27 @@ def _statements(text: str) -> Iterator[tuple[int, str]]:
             if clean.startswith(fence) and not clean.rstrip().strip(fence[0]):
                 fence = ""
             continue
-        if not closing and clean.startswith(("```", "~~~")):
+        if clean.startswith(("```", "~~~")):
             fence = clean[:len(clean) - len(clean.lstrip(clean[0]))]
             continue
-        if not closing and clean.startswith((">", "│", "|")):
+        if clean.startswith((">", "│", "|")):
             continue
+        yield start, line
+
+
+def _statements(text: str) -> Iterator[tuple[int, str]]:
+    lines = list(_prose_lines(text))
+    # An unmatched straight quote can only mask its own line. Check possible
+    # closers once so a genuine multiline quote can span a Markdown block.
+    last = {
+        m[0]: start + m.start()
+        for start, line in lines for m in _QUOTED.finditer(line) if m[0] in {"'", '"'}
+    }
+    closing: list[str] = []
+    for start, line in lines:
         visible = _outside_quotes(line, closing)
+        if closing and last.get(closing[-1], len(text)) < start + len(line):
+            closing.clear()
         for part in _STATEMENT.finditer(visible):
             yield start + part.start(), part[0].replace("’", "'")
 
