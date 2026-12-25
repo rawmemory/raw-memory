@@ -4,14 +4,23 @@ import CoreGraphics
 import Foundation
 
 /// 0ms Event-Driven Focus for Agent sensor powered by `NSWorkspace.didActivateApplicationNotification`.
-/// Includes HID idle-aware AFK truncation, display/system sleep gating, macOS system overlay daemon
-/// filtering, privacy-pause segment truncation, and a disk-backed offline spool queue so transient
-/// backend disconnects or app shutdown never drop valid focus intervals.
+/// Includes HID idle-aware `active_dwell_ms` / `idle_ms` accounting, display/system sleep & screen-lock
+/// gating, strictly passive macOS Accessibility `AXDocument` extraction (50ms off-main IPC timeout,
+/// zero TCC prompts, strict fail-closed sensitive-path / password-manager / URL-token scrubbing),
+/// macOS system overlay daemon filtering, privacy-pause segment truncation, and a sequence-tracked
+/// disk-backed offline spool queue so transient backend disconnects never drop valid focus intervals.
 final class NativeFocusSensor {
-    private struct SanitizedAXDocument {
-        let documentPath: String
-        let documentName: String
-        let documentExt: String
+    struct DocumentMetadata: Equatable {
+        let path: String
+        let name: String
+        let ext: String
+        let project: String
+    }
+
+    private struct WindowMetadata {
+        let title: String
+        let document: DocumentMetadata?
+        let accessibilityTrusted: Bool
     }
 
     private struct QueuedFocusEvent {
@@ -25,16 +34,30 @@ final class NativeFocusSensor {
     private let axQueue = DispatchQueue(label: "app.rawmemory.desktop.focus-ax", qos: .utility)
 
     private var observer: NSObjectProtocol?
+    private var sessionResignObserver: NSObjectProtocol?
+    private var sessionActiveObserver: NSObjectProtocol?
+    private var screenLockedObserver: NSObjectProtocol?
+    private var screenUnlockedObserver: NSObjectProtocol?
     private var heartbeatTimer: Timer?
     private var isSystemSleeping: Bool = false
+    private var isScreenLocked: Bool = false
     private var activeAppName: String = ""
     private var activeBundleID: String = ""
+    private var activePID: pid_t = 0
     private var activeWindowTitle: String = ""
     private var activeDocumentPath: String = ""
     private var activeDocumentName: String = ""
     private var activeDocumentExt: String = ""
+    private var activeDocumentProject: String = ""
     private var activeAccessibilityTrusted: Bool = AXIsProcessTrusted()
     private var sessionStartMs: Int64 = 0
+    private var lastTickMs: Int64 = 0
+    private var lastIdleSec: TimeInterval = 0
+    private var accumulatedIdleMs: Int64 = 0
+    /// Tracks the currently-growing trailing idle stretch separately from completed prior
+    /// pauses so backdating `endMs = now - idleMs` on AFK/lock/sleep/pause never subtracts
+    /// the same trailing idle stretch twice.
+    private var ongoingIdleMs: Int64 = 0
     private var sessionGeneration: UInt64 = 0
     private var nextQueueSeq: UInt64 = 1
     private var pendingQueue: [QueuedFocusEvent] = []
@@ -44,11 +67,13 @@ final class NativeFocusSensor {
         engine.dataDir.appendingPathComponent("logs/focus_pending_queue.json")
     }
 
-    private static let heartbeatIntervalSec: TimeInterval = 30.0
+    private static let heartbeatIntervalSec: TimeInterval = 15.0
+    private static let idlePauseThresholdSec: TimeInterval = 30.0
     private static let idleThresholdSec: TimeInterval = 180.0
+    private static let minDwellMs: Int64 = 10_000
     private static let maxSliceDurationMs: Int64 = 300_000
     private static let maxUnbrokenSliceMs: Int64 = 900_000
-    private static let axMessagingTimeoutSec: Float = 0.5
+    private static let axMessagingTimeoutSec: Float = 0.05
 
     private static let blockedAppTokens = [
         "1password", "bitwarden", "keychain", "keepass", "passwords",
@@ -86,6 +111,10 @@ final class NativeFocusSensor {
     private static let sensitiveWindowTokens = [
         "banking", "mobilebank", "ledger live", "trezor", "metamask",
     ]
+    private static let ideAppNames: Set<String> = [
+        "code", "visual studio code", "cursor", "xcode", "antigravity",
+        "windsurf", "zed", "pycharm", "intellij idea", "goland",
+    ]
     private static let sensitiveDocFilenames: Set<String> = [
         ".env", ".netrc", ".npmrc", ".pypirc",
         "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
@@ -102,6 +131,24 @@ final class NativeFocusSensor {
         "1password.com", "bitwarden.com", "lastpass.com",
         "dashlane.com", "keepersecurity.com", "pass.proton.me",
     ]
+    private static let sensitiveURLTokenPrefixes = [
+        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "akia", "xoxb-", "xoxp-",
+    ]
+    private static let genericPathDirs: Set<String> = [
+        "", "/", "~", "users", "home", "desktop", "documents", "downloads", "library",
+        "applications", "movies", "music", "pictures", "public", "mobile documents",
+        "com~apple~clouddocs", "icloud drive", "src", "source", "sources", "packages",
+        "package", "pkg", "lib", "app", "apps", "docs", "doc", "tests", "test", "scripts",
+        "bin", "dist", "build", "out", "assets", "resources", "native", "web", "frontend",
+        "backend", "server", "client", "internal", "cmd", "config", "configs", "data",
+        "tmp", "private", "var", "etc", "opt", "usr", "volumes", "projects", "project",
+        "code", "dev", "developer", "workspace", "workspaces", "work", "repos", "repo",
+        "git", "github", "gitlab", "worktrees", ".worktrees", "orca",
+    ]
+    private static let projectContainerDirs: Set<String> = [
+        "workspaces", "workspace", "projects", "project", "repos", "repo",
+        "code", "developer", "dev", "github", "gitlab", "work",
+    ]
 
     init(
         engine: EngineManager,
@@ -112,6 +159,14 @@ final class NativeFocusSensor {
         self.isPaused = isPaused
         self.onEventsIngested = onEventsIngested
         loadSpoolFromDisk()
+    }
+
+    private var isTrackingInactive: Bool {
+        isPaused() || isSystemSleeping || isScreenLocked
+    }
+
+    private static func nowMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000.0)
     }
 
     private static func systemIdleSeconds() -> TimeInterval {
@@ -147,6 +202,73 @@ final class NativeFocusSensor {
         value.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
     }
 
+    private static func validDocExt(from filename: String) -> String {
+        guard let dotIdx = filename.lastIndex(of: "."), dotIdx != filename.startIndex else { return "" }
+        let candidate = String(filename[filename.index(after: dotIdx)...]).lowercased()
+        guard !candidate.isEmpty, candidate.count <= 16 else { return "" }
+        guard candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return "" }
+        return candidate
+    }
+
+    private static func inferProjectFromDocPath(_ normPath: String) -> String {
+        guard !normPath.isEmpty,
+              !normPath.hasPrefix("http://"),
+              !normPath.hasPrefix("https://")
+        else { return "" }
+        let parts = normPath.split(separator: "/").map(String.init)
+        guard parts.count >= 2 else { return "" }
+        let dirParts = Array(parts.dropLast())
+        if dirParts.count >= 2 {
+            for idx in 0..<(dirParts.count - 1) {
+                if projectContainerDirs.contains(dirParts[idx].lowercased()) {
+                    let cand = dirParts[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cand.isEmpty, !cand.hasPrefix("."), !genericPathDirs.contains(cand.lowercased()) {
+                        return String(cand.prefix(80))
+                    }
+                }
+            }
+        }
+        for seg in dirParts.reversed() {
+            let clean = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty || clean.hasPrefix(".") { continue }
+            if !genericPathDirs.contains(clean.lowercased()) {
+                return String(clean.prefix(80))
+            }
+        }
+        return ""
+    }
+
+    private static func inferProjectFromWindow(
+        appName: String,
+        windowTitle: String,
+        documentProject: String
+    ) -> String? {
+        if !documentProject.isEmpty {
+            return String(documentProject.prefix(80))
+        }
+        let trimmed = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              ideAppNames.contains(appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        else {
+            return nil
+        }
+        let separators = [" — ", " – ", " - "]
+        var parts = [trimmed]
+        for sep in separators {
+            parts = parts.flatMap { $0.components(separatedBy: sep) }
+        }
+        let cleaned = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard cleaned.count >= 2 else { return nil }
+        let filtered = cleaned.filter { !ideAppNames.contains($0.lowercased()) }
+        if filtered.count >= 2, let cand = filtered.last, !cand.contains(".") || cand.contains("/") {
+            return String((cand.split(separator: "/").last.map(String.init) ?? cand).prefix(80))
+        }
+        if let first = filtered.first, !first.contains(".") {
+            return String(first.prefix(80))
+        }
+        return nil
+    }
+
     private static func isSensitiveDocumentName(_ name: String) -> Bool {
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty || hasControlChars(cleaned) {
@@ -177,7 +299,22 @@ final class NativeFocusSensor {
         return false
     }
 
-    private static func sanitizeAXDocument(_ raw: String?) -> SanitizedAXDocument? {
+    private static func isSensitiveURLPathSegment(_ seg: String) -> Bool {
+        let cleaned = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || hasControlChars(cleaned) || isSensitiveDocumentName(cleaned) {
+            return true
+        }
+        let low = cleaned.lowercased()
+        if low == "oauth" || low == "signin" || low == "magic-link" || low.contains("reset-password") {
+            return true
+        }
+        return sensitiveURLTokenPrefixes.contains(where: { low.hasPrefix($0) })
+    }
+
+    /// Sanitize a standard macOS Accessibility `AXDocument` string (`file://`, POSIX path, or `http(s)://`).
+    /// Fail-closed on sensitive files, credential stores, temporary folders, password-manager domains,
+    /// and embedded URL credentials/query/fragment/path tokens.
+    static func sanitizeAXDocument(_ raw: String?) -> DocumentMetadata? {
         guard let raw else { return nil }
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, s.count <= 4096, !hasControlChars(s) else { return nil }
@@ -197,23 +334,20 @@ final class NativeFocusSensor {
             comps.password = nil
             comps.query = nil
             comps.fragment = nil
-            guard let cleanURL = comps.string else { return nil }
-            let pathSegs = comps.path.split(separator: "/").map { String($0) }
-            for seg in pathSegs where hasControlChars(seg) || isSensitiveDocumentName(seg) {
+            guard let cleanURL = comps.url?.absoluteString ?? comps.string else { return nil }
+            let pathSegs = comps.path.split(separator: "/").map {
+                String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            if pathSegs.contains(where: { isSensitiveURLPathSegment($0) }) {
                 return nil
             }
-            let docName = pathSegs.last ?? host
-            var ext = ""
-            if let dotIdx = docName.lastIndex(of: "."), dotIdx != docName.startIndex {
-                let cand = String(docName[docName.index(after: dotIdx)...]).lowercased()
-                if cand.count >= 1, cand.count <= 16, cand.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
-                    ext = cand
-                }
-            }
-            return SanitizedAXDocument(
-                documentPath: String(cleanURL.prefix(320)),
-                documentName: String(docName.prefix(160)),
-                documentExt: ext
+            let docName = String((pathSegs.last ?? host).prefix(160))
+            let ext = validDocExt(from: docName)
+            return DocumentMetadata(
+                path: String(cleanURL.prefix(320)),
+                name: docName,
+                ext: ext,
+                project: ""
             )
         }
 
@@ -229,6 +363,7 @@ final class NativeFocusSensor {
             return nil
         }
 
+        // Validate AFTER percent-decoding so %00 / %0A / trailing %20 cannot bypass rules.
         guard !hasControlChars(pathStr) else { return nil }
         var normalized = pathStr.trimmingCharacters(in: .whitespacesAndNewlines)
         while normalized.contains("//") {
@@ -260,69 +395,96 @@ final class NativeFocusSensor {
         {
             return nil
         }
-        let segs = normalized.split(separator: "/").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard let filename = segs.last else { return nil }
+        let segs = normalized.split(separator: "/").map {
+            String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        guard let filename = segs.last, !filename.isEmpty else { return nil }
+        // Check ALL segments including the leaf so opening Finder on ~/.ssh or ~/.aws fails closed.
         if segs.contains(where: { sensitiveDocSegments.contains($0.lowercased()) }) {
             return nil
         }
         if isSensitiveDocumentName(filename) {
             return nil
         }
-        var ext = ""
-        if let dotIdx = filename.lastIndex(of: "."), dotIdx != filename.startIndex {
-            let cand = String(filename[filename.index(after: dotIdx)...]).lowercased()
-            if cand.count >= 1, cand.count <= 16, cand.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
-                ext = cand
-            }
-        }
-        return SanitizedAXDocument(
-            documentPath: String(normalized.prefix(320)),
-            documentName: String(filename.prefix(160)),
-            documentExt: ext
+        let ext = validDocExt(from: filename)
+        return DocumentMetadata(
+            path: String(normalized.prefix(320)),
+            name: String(filename.prefix(160)),
+            ext: ext,
+            project: inferProjectFromDocPath(normalized)
         )
     }
 
-    private func beginSession(for app: NSRunningApplication, startMs: Int64) {
+    private func beginSession(
+        for app: NSRunningApplication,
+        startMs: Int64,
+        idleSec: TimeInterval = 0,
+        preloadedMeta: WindowMetadata? = nil
+    ) {
         sessionGeneration &+= 1
         let gen = sessionGeneration
         let pid = app.processIdentifier
-        let trustedNow = AXIsProcessTrusted()
+        let appName = app.localizedName ?? ""
+        let bundleID = app.bundleIdentifier ?? ""
+        let trustedNow = preloadedMeta?.accessibilityTrusted ?? AXIsProcessTrusted()
 
-        activeAppName = app.localizedName ?? ""
-        activeBundleID = app.bundleIdentifier ?? ""
-        activeWindowTitle = ""
-        activeDocumentPath = ""
-        activeDocumentName = ""
-        activeDocumentExt = ""
+        activeAppName = appName
+        activeBundleID = bundleID
+        activePID = pid
+        activeWindowTitle = preloadedMeta?.title ?? ""
+        activeDocumentPath = preloadedMeta?.document?.path ?? ""
+        activeDocumentName = preloadedMeta?.document?.name ?? ""
+        activeDocumentExt = preloadedMeta?.document?.ext ?? ""
+        activeDocumentProject = preloadedMeta?.document?.project ?? ""
         activeAccessibilityTrusted = trustedNow
         sessionStartMs = startMs
+        lastTickMs = startMs
+        lastIdleSec = idleSec
+        accumulatedIdleMs = 0
+        ongoingIdleMs = 0
 
-        guard trustedNow, pid > 0 else { return }
+        if preloadedMeta != nil {
+            return
+        }
+        guard trustedNow, pid > 0, !Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: "") else {
+            return
+        }
         axQueue.async { [weak self] in
-            let meta = Self.readFrontWindowMetadataOffMain(pid: pid)
+            let meta = Self.readFrontWindowMetadataOffMain(pid: pid, appName: appName, bundleID: bundleID)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sessionGeneration == gen else { return }
                 self.activeAccessibilityTrusted = meta.accessibilityTrusted
                 self.activeWindowTitle = meta.title
-                self.activeDocumentPath = meta.document?.documentPath ?? ""
-                self.activeDocumentName = meta.document?.documentName ?? ""
-                self.activeDocumentExt = meta.document?.documentExt ?? ""
+                self.activeDocumentPath = meta.document?.path ?? ""
+                self.activeDocumentName = meta.document?.name ?? ""
+                self.activeDocumentExt = meta.document?.ext ?? ""
+                self.activeDocumentProject = meta.document?.project ?? ""
             }
         }
     }
 
     private static func readFrontWindowMetadataOffMain(
-        pid: pid_t
-    ) -> (title: String, document: SanitizedAXDocument?, accessibilityTrusted: Bool) {
+        pid: pid_t,
+        appName: String,
+        bundleID: String
+    ) -> WindowMetadata {
         let trusted = AXIsProcessTrusted()
-        guard trusted, pid > 0 else { return ("", nil, trusted) }
+        guard trusted, pid > 0 else {
+            return WindowMetadata(title: "", document: nil, accessibilityTrusted: trusted)
+        }
+        // Shift-left fail-closed BEFORE AX IPC on blocked/sensitive apps (password managers, auth dialogs).
+        if isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: "") {
+            return WindowMetadata(title: "", document: nil, accessibilityTrusted: trusted)
+        }
         let appElem = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElem, axMessagingTimeoutSec)
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
               let win = winRef,
               CFGetTypeID(win) == AXUIElementGetTypeID()
-        else { return ("", nil, trusted) }
+        else {
+            return WindowMetadata(title: "", document: nil, accessibilityTrusted: trusted)
+        }
         let axWin = unsafeBitCast(win, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(axWin, axMessagingTimeoutSec)
 
@@ -334,8 +496,13 @@ final class NativeFocusSensor {
             title = ""
         }
 
+        // Shift-left fail-closed AFTER reading title (e.g. Incognito / Private Browsing / Password sheet).
+        if isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: title) {
+            return WindowMetadata(title: title, document: nil, accessibilityTrusted: trusted)
+        }
+
         var docRef: CFTypeRef?
-        let sanitizedDoc: SanitizedAXDocument?
+        let sanitizedDoc: DocumentMetadata?
         if AXUIElementCopyAttributeValue(axWin, kAXDocumentAttribute as CFString, &docRef) == .success,
            let rawDoc = docRef as? String
         {
@@ -343,17 +510,13 @@ final class NativeFocusSensor {
         } else {
             sanitizedDoc = nil
         }
-        return (title, sanitizedDoc, trusted)
+        return WindowMetadata(title: title, document: sanitizedDoc, accessibilityTrusted: trusted)
     }
 
     func start() {
         stop()
-        if !isPaused(), !isSystemSleeping, Self.systemIdleSeconds() < Self.idleThresholdSec,
-           let front = NSWorkspace.shared.frontmostApplication
-        {
-            handleActivation(front)
-        }
-        observer = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        observer = wsCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
@@ -361,12 +524,57 @@ final class NativeFocusSensor {
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             self?.handleActivation(app)
         }
-        // Poll HID idle state every 30s so AFK/overnight stretches stop cleanly at the last real input
-        // while continuous active sessions still flush every 5 minutes without requiring an app switch.
+        sessionResignObserver = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onScreenLockChanged(locked: true)
+        }
+        sessionActiveObserver = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onScreenLockChanged(locked: false)
+        }
+        let distCenter = DistributedNotificationCenter.default()
+        screenLockedObserver = distCenter.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onScreenLockChanged(locked: true)
+        }
+        screenUnlockedObserver = distCenter.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.onScreenLockChanged(locked: false)
+        }
+
+        if !isTrackingInactive, Self.systemIdleSeconds() < Self.idleThresholdSec,
+           let front = NSWorkspace.shared.frontmostApplication
+        {
+            handleActivation(front)
+        }
+        // Poll HID idle state and focused document every 15s so AFK/overnight stretches stop cleanly
+        // at the last real input, intra-app document switches are captured off-main, and continuous
+        // active sessions still flush every 5 minutes without requiring an app switch.
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: Self.heartbeatIntervalSec, repeats: true) { [weak self] _ in
             self?.handleHeartbeatTick()
         }
         drainPendingQueueAsync()
+    }
+
+    private func resetActiveSessionState() {
+        sessionGeneration &+= 1
+        sessionStartMs = 0
+        lastTickMs = 0
+        lastIdleSec = 0
+        accumulatedIdleMs = 0
+        ongoingIdleMs = 0
     }
 
     /// Immediately truncate active tracking when entering privacy pause, and reset start time on resume
@@ -374,19 +582,23 @@ final class NativeFocusSensor {
     func onPrivacyPauseChanged(paused: Bool) {
         if paused {
             let idleSec = Self.systemIdleSeconds()
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-            let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
-            flushCurrentSession(keepOpen: false, allowWhilePaused: true, customEndMs: effectiveEndMs)
-            sessionGeneration &+= 1
-            sessionStartMs = 0
+            let nowMs = Self.nowMs()
+            let backdated = idleSec >= 5.0
+            let effectiveEndMs: Int64? = backdated ? (nowMs - Int64(idleSec * 1000.0)) : nil
+            flushCurrentSession(
+                keepOpen: false,
+                allowWhilePaused: true,
+                customEndMs: effectiveEndMs,
+                includeOngoingIdle: !backdated
+            )
+            resetActiveSessionState()
         } else {
-            if !isSystemSleeping, Self.systemIdleSeconds() < Self.idleThresholdSec,
+            if !isTrackingInactive, Self.systemIdleSeconds() < Self.idleThresholdSec,
                let front = NSWorkspace.shared.frontmostApplication
             {
-                beginSession(for: front, startMs: Int64(Date().timeIntervalSince1970 * 1000.0))
+                beginSession(for: front, startMs: Self.nowMs(), idleSec: Self.systemIdleSeconds())
             } else {
-                sessionGeneration &+= 1
-                sessionStartMs = 0
+                resetActiveSessionState()
             }
             drainPendingQueueAsync()
         }
@@ -398,114 +610,243 @@ final class NativeFocusSensor {
         if sleeping {
             isSystemSleeping = true
             let idleSec = Self.systemIdleSeconds()
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-            let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
-            flushCurrentSession(keepOpen: false, allowWhilePaused: true, customEndMs: effectiveEndMs)
-            sessionGeneration &+= 1
-            sessionStartMs = 0
+            let nowMs = Self.nowMs()
+            let backdated = idleSec >= 5.0
+            let effectiveEndMs: Int64? = backdated ? (nowMs - Int64(idleSec * 1000.0)) : nil
+            flushCurrentSession(
+                keepOpen: false,
+                allowWhilePaused: true,
+                customEndMs: effectiveEndMs,
+                includeOngoingIdle: !backdated
+            )
+            resetActiveSessionState()
         } else {
             isSystemSleeping = false
-            if !isPaused(), Self.systemIdleSeconds() < Self.idleThresholdSec,
+            if !isTrackingInactive, Self.systemIdleSeconds() < Self.idleThresholdSec,
                let front = NSWorkspace.shared.frontmostApplication
             {
-                beginSession(for: front, startMs: Int64(Date().timeIntervalSince1970 * 1000.0))
+                beginSession(for: front, startMs: Self.nowMs(), idleSec: Self.systemIdleSeconds())
             } else {
                 // Dark wake / Power Nap while still idle: keep closed until real input returns.
-                sessionGeneration &+= 1
-                sessionStartMs = 0
+                resetActiveSessionState()
+            }
+            drainPendingQueueAsync()
+        }
+    }
+
+    /// Suspend focus recording immediately when macOS screen locks (`⌃⌘Q` or fast-user-switch).
+    func onScreenLockChanged(locked: Bool) {
+        if locked {
+            isScreenLocked = true
+            let idleSec = Self.systemIdleSeconds()
+            let nowMs = Self.nowMs()
+            let backdated = idleSec >= 5.0
+            let effectiveEndMs: Int64? = backdated ? (nowMs - Int64(idleSec * 1000.0)) : nil
+            flushCurrentSession(
+                keepOpen: false,
+                allowWhilePaused: true,
+                customEndMs: effectiveEndMs,
+                includeOngoingIdle: !backdated
+            )
+            resetActiveSessionState()
+        } else {
+            isScreenLocked = false
+            if !isTrackingInactive, Self.systemIdleSeconds() < Self.idleThresholdSec,
+               let front = NSWorkspace.shared.frontmostApplication
+            {
+                beginSession(for: front, startMs: Self.nowMs(), idleSec: Self.systemIdleSeconds())
+            } else {
+                resetActiveSessionState()
             }
             drainPendingQueueAsync()
         }
     }
 
     func stop() {
-        if let obs = observer {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            observer = nil
-        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = observer { wsCenter.removeObserver(obs); observer = nil }
+        if let obs = sessionResignObserver { wsCenter.removeObserver(obs); sessionResignObserver = nil }
+        if let obs = sessionActiveObserver { wsCenter.removeObserver(obs); sessionActiveObserver = nil }
+        let distCenter = DistributedNotificationCenter.default()
+        if let obs = screenLockedObserver { distCenter.removeObserver(obs); screenLockedObserver = nil }
+        if let obs = screenUnlockedObserver { distCenter.removeObserver(obs); screenUnlockedObserver = nil }
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         sessionGeneration &+= 1
         let idleSec = Self.systemIdleSeconds()
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
-        if let evt = buildCurrentSessionEvent(keepOpen: false, allowWhilePaused: false, customEndMs: effectiveEndMs) {
+        let nowMs = Self.nowMs()
+        let backdated = idleSec >= 5.0
+        let effectiveEndMs: Int64? = backdated ? (nowMs - Int64(idleSec * 1000.0)) : nil
+        if let evt = buildCurrentSessionEvent(
+            keepOpen: false,
+            allowWhilePaused: false,
+            customEndMs: effectiveEndMs,
+            includeOngoingIdle: !backdated
+        ) {
             enqueueEvent(evt)
         }
         saveSpoolToDisk()
     }
 
     private func handleHeartbeatTick() {
-        if isPaused() || isSystemSleeping {
-            sessionGeneration &+= 1
-            sessionStartMs = 0
+        if isTrackingInactive {
+            resetActiveSessionState()
             return
         }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let nowMs = Self.nowMs()
         let idleSec = Self.systemIdleSeconds()
         if idleSec >= Self.idleThresholdSec {
             if sessionStartMs > 0 {
+                // Backdating `effectiveEndMs` already excludes the trailing AFK stretch; discard
+                // `ongoingIdleMs` so we never double-subtract it from active dwell.
                 let effectiveEndMs = nowMs - Int64(idleSec * 1000.0)
-                flushCurrentSession(keepOpen: false, customEndMs: effectiveEndMs)
-                sessionGeneration &+= 1
-                sessionStartMs = 0
+                flushCurrentSession(keepOpen: false, customEndMs: effectiveEndMs, includeOngoingIdle: false)
+                resetActiveSessionState()
             }
             return
         }
         if sessionStartMs == 0 {
             if let front = NSWorkspace.shared.frontmostApplication {
-                beginSession(for: front, startMs: nowMs - Int64(min(idleSec, Self.heartbeatIntervalSec) * 1000.0))
+                beginSession(
+                    for: front,
+                    startMs: nowMs - Int64(min(idleSec, Self.heartbeatIntervalSec) * 1000.0),
+                    idleSec: idleSec
+                )
             }
             drainPendingQueueAsync()
             return
         }
+
+        // Track ongoing trailing idle separately from completed prior pauses to prevent double-subtraction.
+        let dtMs = max(0, nowMs - (lastTickMs > 0 ? lastTickMs : sessionStartMs))
+        if idleSec >= Self.idlePauseThresholdSec {
+            if lastIdleSec >= Self.idlePauseThresholdSec && idleSec < lastIdleSec {
+                accumulatedIdleMs += ongoingIdleMs
+                ongoingIdleMs = min(dtMs, Int64((idleSec - Self.idlePauseThresholdSec) * 1000.0))
+            } else if lastIdleSec < Self.idlePauseThresholdSec {
+                ongoingIdleMs += min(dtMs, Int64((idleSec - Self.idlePauseThresholdSec) * 1000.0))
+            } else {
+                let deltaIdleMs = min(dtMs, Int64((idleSec - lastIdleSec) * 1000.0))
+                ongoingIdleMs += max(0, deltaIdleMs)
+            }
+        } else if ongoingIdleMs > 0 {
+            accumulatedIdleMs += ongoingIdleMs
+            ongoingIdleMs = 0
+        }
+        lastTickMs = nowMs
+        lastIdleSec = idleSec
+
         if nowMs - sessionStartMs >= Self.maxSliceDurationMs {
-            flushCurrentSession(keepOpen: true)
+            flushCurrentSession(keepOpen: true, includeOngoingIdle: true)
+            return
+        }
+
+        // Off-main intra-app window/document change detection (never blocks main thread).
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier == activePID,
+           activePID > 0,
+           AXIsProcessTrusted(),
+           !Self.isBlockedWindow(appName: activeAppName, bundleID: activeBundleID, windowTitle: "")
+        {
+            let gen = sessionGeneration
+            let pid = activePID
+            let appName = activeAppName
+            let bundleID = activeBundleID
+            axQueue.async { [weak self] in
+                let meta = Self.readFrontWindowMetadataOffMain(pid: pid, appName: appName, bundleID: bundleID)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.sessionGeneration == gen, self.sessionStartMs > 0 else { return }
+                    self.activeAccessibilityTrusted = meta.accessibilityTrusted
+                    let newDocPath = meta.document?.path ?? ""
+                    let hadMetadata = !self.activeWindowTitle.isEmpty || !self.activeDocumentPath.isEmpty
+                    let titleChanged = !meta.title.isEmpty && meta.title != self.activeWindowTitle
+                    let docChanged = !newDocPath.isEmpty && newDocPath != self.activeDocumentPath
+                    if hadMetadata && (titleChanged || docChanged) {
+                        let splitMs = Self.nowMs()
+                        self.flushCurrentSession(keepOpen: false, customEndMs: splitMs, includeOngoingIdle: true)
+                        if let curFront = NSWorkspace.shared.frontmostApplication,
+                           curFront.processIdentifier == pid,
+                           !self.isTrackingInactive
+                        {
+                            self.beginSession(
+                                for: curFront,
+                                startMs: splitMs,
+                                idleSec: Self.systemIdleSeconds(),
+                                preloadedMeta: meta
+                            )
+                        }
+                    } else if !hadMetadata && (titleChanged || docChanged) {
+                        self.activeWindowTitle = meta.title
+                        self.activeDocumentPath = meta.document?.path ?? ""
+                        self.activeDocumentName = meta.document?.name ?? ""
+                        self.activeDocumentExt = meta.document?.ext ?? ""
+                        self.activeDocumentProject = meta.document?.project ?? ""
+                    }
+                }
+            }
         }
     }
 
     private func handleActivation(_ app: NSRunningApplication) {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let nowMs = Self.nowMs()
         let idleSec = Self.systemIdleSeconds()
-        let effectiveEndMs: Int64? = idleSec >= 5.0 ? (nowMs - Int64(idleSec * 1000.0)) : nil
-        flushCurrentSession(keepOpen: false, customEndMs: effectiveEndMs)
+        let backdated = idleSec >= 5.0
+        let effectiveEndMs: Int64? = backdated ? (nowMs - Int64(idleSec * 1000.0)) : nil
+        flushCurrentSession(keepOpen: false, customEndMs: effectiveEndMs, includeOngoingIdle: !backdated)
 
-        if isPaused() || isSystemSleeping || idleSec >= Self.idleThresholdSec {
-            sessionGeneration &+= 1
-            sessionStartMs = 0
+        if isTrackingInactive || idleSec >= Self.idleThresholdSec {
+            resetActiveSessionState()
             return
         }
 
-        beginSession(for: app, startMs: nowMs)
+        beginSession(for: app, startMs: nowMs, idleSec: idleSec)
     }
 
     private func buildCurrentSessionEvent(
         keepOpen: Bool,
         allowWhilePaused: Bool,
-        customEndMs: Int64? = nil
+        customEndMs: Int64? = nil,
+        includeOngoingIdle: Bool = true
     ) -> [String: Any]? {
-        if !allowWhilePaused && (isPaused() || isSystemSleeping) {
+        if !allowWhilePaused && isTrackingInactive {
             sessionStartMs = 0
+            accumulatedIdleMs = 0
+            ongoingIdleMs = 0
             return nil
         }
         guard !activeAppName.isEmpty, sessionStartMs > 0 else { return nil }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let nowMs = Self.nowMs()
         let endMs = customEndMs ?? nowMs
-        let dwellMs = endMs - sessionStartMs
-        guard dwellMs >= 10_000, dwellMs <= Self.maxUnbrokenSliceMs else {
-            if !keepOpen || dwellMs > Self.maxUnbrokenSliceMs {
+        let wallDwellMs = endMs - sessionStartMs
+        guard wallDwellMs >= Self.minDwellMs, wallDwellMs <= Self.maxUnbrokenSliceMs else {
+            if !keepOpen || wallDwellMs > Self.maxUnbrokenSliceMs {
                 sessionStartMs = 0
+                accumulatedIdleMs = 0
+                ongoingIdleMs = 0
+            }
+            return nil
+        }
+        let trailingIdle = includeOngoingIdle ? ongoingIdleMs : 0
+        let idleMs = min(wallDwellMs, max(0, accumulatedIdleMs + max(0, trailingIdle)))
+        let activeDwellMs = max(0, wallDwellMs - idleMs)
+        guard activeDwellMs >= Self.minDwellMs else {
+            if !keepOpen {
+                sessionStartMs = 0
+                accumulatedIdleMs = 0
+                ongoingIdleMs = 0
             }
             return nil
         }
 
         if Self.isBlockedWindow(appName: activeAppName, bundleID: activeBundleID, windowTitle: activeWindowTitle) {
             sessionStartMs = keepOpen ? endMs : 0
+            accumulatedIdleMs = 0
+            ongoingIdleMs = 0
             return nil
         }
 
         let isSensitiveApp = Self.isSensitiveWindowApp(appName: activeAppName, bundleID: activeBundleID)
-        let dwellSec = (Double(dwellMs) / 1000.0 * 10.0).rounded() / 10.0
+        let dwellSec = (Double(activeDwellMs) / 1000.0 * 10.0).rounded() / 10.0
         let docLabel = activeDocumentName.isEmpty ? activeDocumentPath : activeDocumentName
         let title: String
         if !activeWindowTitle.isEmpty {
@@ -519,16 +860,19 @@ final class NativeFocusSensor {
             "macos_app:\(activeAppName):\(activeWindowTitle):\(activeDocumentPath):\(sessionStartMs)",
             length: 24
         )
-        let attention = min(1.0, ((0.3 + min(Double(dwellMs), 600_000.0) / 800_000.0) * 1000.0).rounded() / 1000.0)
+        let attention = min(1.0, ((0.3 + min(Double(activeDwellMs), 600_000.0) / 800_000.0) * 1000.0).rounded() / 1000.0)
         let docSuffix = (!docLabel.isEmpty && !activeWindowTitle.contains(docLabel)) ? " · doc=\(docLabel)" : ""
+        let idleSuffix = idleMs >= 1000 ? ", idle \((Double(idleMs) / 1000.0 * 10.0).rounded() / 10.0)s" : ""
+        let summaryTarget = activeDocumentName.isEmpty ? activeAppName : "\(activeAppName) (\(activeDocumentName))"
 
         var context: [String: Any] = [
             "app_name": activeAppName,
             "app_bundle": activeBundleID,
             "window_title": String(activeWindowTitle.prefix(240)),
-            "dwell_ms": dwellMs,
-            "active_dwell_ms": dwellMs,
-            "wall_dwell_ms": dwellMs,
+            "dwell_ms": activeDwellMs,
+            "active_dwell_ms": activeDwellMs,
+            "idle_ms": idleMs,
+            "wall_dwell_ms": wallDwellMs,
             "capture_backend": "macos_app_workspace",
             "accessibility_trusted": activeAccessibilityTrusted,
         ]
@@ -542,7 +886,7 @@ final class NativeFocusSensor {
             context["document_ext"] = String(activeDocumentExt.prefix(16))
         }
 
-        let event: [String: Any] = [
+        var event: [String: Any] = [
             "source": "window",
             "kind": "window_focus",
             "t_start": sessionStartMs,
@@ -552,8 +896,8 @@ final class NativeFocusSensor {
             "attention": attention,
             "content": [
                 "title": String(title.prefix(240)),
-                "text": "[\(activeAppName)] \(activeWindowTitle)\(docSuffix) (focus \(dwellSec)s)".trimmingCharacters(in: .whitespaces),
-                "summary": "Focused \(activeAppName) for \(dwellSec)s",
+                "text": "[\(activeAppName)] \(activeWindowTitle)\(docSuffix) (focus \(dwellSec)s\(idleSuffix))".trimmingCharacters(in: .whitespaces),
+                "summary": "Focused \(summaryTarget) for \(dwellSec)s",
             ],
             "context": context,
             "provenance": [
@@ -566,16 +910,32 @@ final class NativeFocusSensor {
                 "pii_tags": isSensitiveApp ? ["sensitive_app"] : [],
             ],
         ]
+        if let inferredProject = Self.inferProjectFromWindow(
+            appName: activeAppName,
+            windowTitle: activeWindowTitle,
+            documentProject: activeDocumentProject
+        ) {
+            event["project"] = inferredProject
+        }
 
         sessionStartMs = keepOpen ? endMs : 0
+        lastTickMs = keepOpen ? endMs : 0
+        accumulatedIdleMs = 0
+        ongoingIdleMs = 0
         return event
     }
 
-    private func flushCurrentSession(keepOpen: Bool, allowWhilePaused: Bool = false, customEndMs: Int64? = nil) {
+    private func flushCurrentSession(
+        keepOpen: Bool,
+        allowWhilePaused: Bool = false,
+        customEndMs: Int64? = nil,
+        includeOngoingIdle: Bool = true
+    ) {
         if let evt = buildCurrentSessionEvent(
             keepOpen: keepOpen,
             allowWhilePaused: allowWhilePaused,
-            customEndMs: customEndMs
+            customEndMs: customEndMs,
+            includeOngoingIdle: includeOngoingIdle
         ) {
             enqueueEvent(evt)
             saveSpoolToDisk()
