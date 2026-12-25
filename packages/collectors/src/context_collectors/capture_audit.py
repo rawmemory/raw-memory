@@ -155,11 +155,24 @@ def _receipts(root: Path, jobs: list, start: int, end: int):
         yield _inspect_file(item, start, end)
 
 
-def _visits(ctx: dict, stamp: int) -> list[dict]:
+def _visits(ctx: dict, stamp: int, kind: str) -> list[dict]:
+    """Only Chromium page receipts can establish a bounded group of navigations."""
+    native = ctx.get("visit_id")
     visits = ctx.get("visits")
-    if isinstance(visits, list) and visits:
-        return visits
-    return [{"visit_id": ctx.get("visit_id"), "t_start": stamp, "dwell_ms": ctx.get("dwell_ms")}]
+    parent = [{"visit_id": native, "t_start": stamp, "dwell_ms": ctx.get("dwell_ms")}]
+    if (kind != "page_visit" or ctx.get("engine") != "chromium" or ctx.get("capture_method") != "history"
+            or type(native) is not int or not isinstance(visits, list) or not 2 <= len(visits) <= 32):
+        return parent
+    previous = 0
+    for visit in visits:
+        if (not isinstance(visit, dict) or type(visit.get("visit_id")) is not int
+                or type(visit.get("t_start")) is not int or visit["visit_id"] <= previous
+                or not stamp <= visit["t_start"] <= stamp + 120_000):
+            return parent
+        previous = visit["visit_id"]
+    if visits[0]["visit_id"] != native or visits[0]["t_start"] != stamp:
+        return parent
+    return visits
 
 
 def _visit_signature(ctx: dict, kind: str) -> tuple | None:
@@ -198,7 +211,9 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
     for row in db.execute(
         """SELECT connector,source_id,kind,t_start,deleted,json_extract(event_json,'$.context')
            FROM raw_events WHERE source='browser' AND kind IN ('page_visit','search_query')
-           AND device_id=? AND t_start BETWEEN ? AND ?""", (default_device_id(), start - 120_000, end),
+           AND device_id=? AND t_start BETWEEN ? AND ?
+           AND (deleted=1 OR valid_until IS NULL OR valid_until>?)""",
+        (default_device_id(), start - 120_000, end, time.time_ns() // 1_000_000),
     ):
         connector, sid, kind, stamp, deleted, raw = row
         if raw is None and deleted:
@@ -223,7 +238,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
         if signature is None:
             continue
         ids[connector, sid, kind, stamp] = (profile, deleted, native, signature)
-        for visit in _visits(ctx, stamp):
+        for visit in _visits(ctx, stamp, kind):
             if not isinstance(visit, dict) or type(visit.get("t_start")) is not int:
                 continue
             at = visit["t_start"]
@@ -277,7 +292,7 @@ class _BrowserCounts:
                 _scope_events([event], namespace)
             sid = event.provenance.source_id
             signature = _visit_signature(event.context, event.kind)
-            for visit in _visits(event.context, event.t_start):
+            for visit in _visits(event.context, event.t_start, event.kind):
                 stamp = visit["t_start"]
                 if not start <= stamp <= end:
                     continue

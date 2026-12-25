@@ -1335,23 +1335,21 @@ class BrowserHistoryCollector:
             duration_expr = "COALESCE(v.visit_duration, 0)" if "visit_duration" in visit_cols else "0"
             origin_expr = "COALESCE(v.originator_cache_guid, '') != ''" if "originator_cache_guid" in visit_cols else "NULL"
             has_transition = "transition" in visit_cols
-            has_content_ann = "content_annotations" in tables
             trans_expr = "COALESCE(v.transition, 0) AS transition" if has_transition else "0 AS transition"
-            if has_content_ann:
-                ann_cols = {
-                    r[1] for r in conn.execute("PRAGMA table_info(content_annotations)").fetchall()
-                }
-                search_expr = (
-                    "COALESCE(ca.search_terms, '') AS ann_search_terms"
-                    if "search_terms" in ann_cols
-                    else "'' AS ann_search_terms"
-                )
-                ann_join = "LEFT JOIN content_annotations ca ON ca.visit_id = v.id"
-            else:
-                search_expr = "'' AS ann_search_terms"
-                ann_join = ""
+            # An optional search table can be absent or have a different
+            # schema. It must never suppress the underlying navigation.
+            annotation = "''"
+            ann_join = ""
+            group_by = ""
+            if self.include_searches and "content_annotations" in tables:
+                columns = conn.execute("PRAGMA table_info(content_annotations)").fetchall()
+                if {"visit_id", "search_terms"} <= {col[1] for col in columns}:
+                    annotation = "ca.search_terms"
+                    ann_join = "LEFT JOIN content_annotations ca ON ca.visit_id = v.id"
+                    if [col[1] for col in columns if col[5]] != ["visit_id"]:
+                        group_by = "GROUP BY v.id"
 
-            select = f"""
+            fields = f"""
                 SELECT v.id AS visit_id,
                        u.id AS url_id,
                        u.url AS url,
@@ -1361,13 +1359,14 @@ class BrowserHistoryCollector:
                        {duration_expr} AS visit_duration_us,
                        {origin_expr} AS synced_visit,
                        {trans_expr},
-                       {search_expr}
-                FROM visits v
-                JOIN urls u ON u.id = v.url
-                {ann_join}
             """
-            sql = select + """
+            source = f"FROM visits v JOIN urls u ON u.id = v.url {ann_join}"
+            # Never split a visit across pages or pick one of several
+            # annotations. Late lookup independently rejects duplicate rows.
+            term = f"CASE WHEN COUNT(*)=1 THEN {annotation} END" if group_by else annotation
+            sql = f"""{fields} {term} AS ann_search_terms {source}
                 WHERE v.visit_time > ? AND v.id > ?
+                {group_by}
                 ORDER BY v.id ASC
                 LIMIT ?
             """
@@ -1378,7 +1377,8 @@ class BrowserHistoryCollector:
             if has_more_rows:
                 rows = rows[:-1]
             kw_map: dict[int, str] = {}
-            if self.include_searches and "keyword_search_terms" in tables and rows:
+            if (self.include_searches and "keyword_search_terms" in tables and rows
+                    and {"url_id", "term"} <= {col[1] for col in conn.execute("PRAGMA table_info(keyword_search_terms)")}):
                 url_ids = list({int(r["url_id"]) for r in rows})
                 for idx in range(0, len(url_ids), 400):
                     chunk = url_ids[idx : idx + 400]
@@ -1387,7 +1387,7 @@ class BrowserHistoryCollector:
                         f"SELECT url_id, term FROM keyword_search_terms WHERE url_id IN ({ph})",
                         chunk,
                     ).fetchall():
-                        term = str(kr["term"] or "").strip()
+                        term = kr["term"].strip() if isinstance(kr["term"], str) else ""
                         if term:
                             # Several providers may attach different terms to the
                             # same URL. A visit cannot disambiguate those rows.
@@ -1402,6 +1402,7 @@ class BrowserHistoryCollector:
                     late.retries.clear()
                     late.policy = None
                 else:
+                    select = f"{fields} {annotation} AS ann_search_terms {source}"
                     rows.extend(late.lookup(conn, select, meta["last_visit_id"]))
             return rows, kw_map, has_more_rows
 
@@ -1459,7 +1460,7 @@ class BrowserHistoryCollector:
                     src, url, history, t_start, local_only_domains=local_only_domains,
                     device_id=device_id, dwell_ms=dwell_ms,
                     keyword="" if retry else kw_map.get(int(r["url_id"]), ""),
-                    annotation=str(r["ann_search_terms"] or "").strip(),
+                    annotation=r["ann_search_terms"].strip() if isinstance(r["ann_search_terms"], str) else "",
                 )
                 if search:
                     events.append(search)
