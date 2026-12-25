@@ -119,10 +119,14 @@ def indexed_anchor(
           AND json_extract(r.event_json,'$.context.session_id')=? AND r.connector=?
           AND (NOT ({_eligible(now)}) OR r.project IS NOT ? OR r.device_id IS NOT ?
                OR json_extract(r.event_json,'$.context.cwd') IS NOT ?
+               OR json_extract(r.event_json,'$.context.provider') IS NOT ?
+               OR COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0) != 0
+               OR instr(r.source_id, ? || ':') IS NOT 1
                OR json_extract(r.event_json,'$.context.is_subagent') IS TRUE
                OR json_extract(r.event_json,'$.context.parent_session_id') IS NOT NULL)
           LIMIT 1""",
-        (anchor.session, anchor.connector, anchor.project, anchor.device, anchor.workspace),
+        (anchor.session, anchor.connector, anchor.project, anchor.device, anchor.workspace,
+         anchor.provider, anchor.session),
     ).fetchone():
         raise Unavailable("thread_restricted")
     return anchor, event_stamp(row)
@@ -143,9 +147,9 @@ def options(
     project = detail["project"]
     found = []
     used = set()
-    # The first linked user thread is the original. No fallback to a title.
+    # Claim the original thread before an earlier report can take its slot.
     original = detail.get("anchor_id", "")
-    for pin in detail["evidence"]:
+    for pin in sorted(detail["evidence"], key=lambda p: p["id"] != original):
         if pin["provider"] != host.provider or not pin["session_ref"] or pin["session_ref"] in used:
             continue
         used.add(pin["session_ref"])
@@ -204,12 +208,14 @@ def material(dispatch: str, target: Target, view: dict[str, Any]) -> str:
         )
     }
     packet["thread"] = "new" if target.fresh else "resume"
+    anchor = target.anchor
+    session_ref = digest(anchor.device, anchor.connector, anchor.workspace, anchor.session)
     evidence = []
     reported = set()
     for q in view["evidence"]:
         row = {k: q[k] for k in ("id", "at", "role", "source", "event", "quote")}
         row["source_session"] = (
-            "target" if target.thread and q["session_id"] == target.thread else "other"
+            "target" if target.thread and q["session_ref"] == session_ref else "other"
         )
         if q.get("response") and q["related"][0]["id"] not in reported:
             row["reported_response"] = q["response"]["quote"]
