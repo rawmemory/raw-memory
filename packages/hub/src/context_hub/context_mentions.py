@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from .context_changes import Cursor, Resnapshot, digest
-from .context_stream import RawContext, _eligible, _safe, internal_id, public_id
+from .context_stream import TOOL_VIEW, RawContext, _eligible, _safe, internal_id, public_id
 from .conversation_envelopes import CHAT_VIEW
 from .evidence_visibility import ordinary_source
 from .models import now_ms
@@ -64,7 +64,7 @@ def mentions(
     scanned = missing = 0
     next_page = ""
     with stream.store.read_snapshot() as conn:
-        codec = Cursor(conn, digest("owner-mentions-v1", CHAT_VIEW, since_ms, query, mine))
+        codec = Cursor(conn, digest("owner-mentions-v1", CHAT_VIEW, TOOL_VIEW, since_ms, query, mine))
         filters = ["r.t_start>=?", _eligible(now_ms())]
         params: list[Any] = [since_ms]
         if mine:

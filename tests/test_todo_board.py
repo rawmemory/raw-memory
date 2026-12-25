@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from context_hub.context_exchange import exchange
+from context_hub.context_exchange import around, exchange
 from context_hub.mcp_server import build_mcp_server
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
@@ -237,6 +237,151 @@ def test_exchange_updates_old_request_and_does_not_cross_hidden_turns(board):
     put(board, 5, "其他材料的答复", role="assistant")
     assert reply not in json.dumps(exchange(board.stream, request, pin(board, request)["stamp"]))
     assert all("其他材料" not in c["latest"] for c in sync(board))
+
+
+def test_tool_run_keeps_user_facing_answer_and_raw_operational_records(board):
+    request = put(board, 1, "PINE-12 请你写一份评审草稿。")
+    for i in range(2, 74):
+        tool = put(board, i, "PINE-12 草稿已完成。", role="assistant",
+                   info={"has_tool_calls": True, "tool_name": "preview"})
+    reply = put(board, 74, "草稿只写了开头，需要你确认结尾。", role="assistant")
+    stamp = pin(board, request)["stamp"]
+    result = exchange(board.stream, request, stamp)
+    assert result["paired"] and [i["id"] for i in result["items"]] == [request, reply]
+    assert board.stream.expand(tool)["tool_activity"]
+    nearby = around(board.stream, request, stamp)
+    assert [i["id"] for i in nearby["items"]] == [request, reply]
+    (item,) = sync(board, limit=4)
+    assert item["status"] == "verify" and "确认结尾" in item["latest"]
+    assert not item["can_dispatch"] and item["progress"] == "decision"
+    assert "草稿已完成" not in json.dumps(board.detail(item["id"]), ensure_ascii=False)
+
+
+@pytest.mark.parametrize("tag", [
+    {"has_tool_calls": True}, {"tool_call_id": "sample"}, {"tool_name": "sample"},
+    {"has_tool_results": True}, {"tool_names": ["sample"]},
+])
+def test_tool_tail_never_becomes_a_receipt_or_a_fresh_assignment(board, tag):
+    ask = put(board, 1, "PINE-77 请你写一份评审草稿。")
+    (before,) = sync(board)
+    assert before["status"] == "agent"
+    tool = put(board, 2, "PINE-77 草稿已完成。", role="assistant", info=tag)
+    result = exchange(board.stream, ask, pin(board, ask)["stamp"])
+    assert not result["paired"] and result["reply_status"] == "tool_activity"
+    assert [i["id"] for i in result["items"]] == [ask]
+    (current,) = sync(board)
+    assert current["status"] == "verify" and not current["can_dispatch"]
+    assert not current["progress"] and "已完成" not in current["latest"]
+    assert board.stream.expand(tool)["text"].endswith("已完成。")
+    put(board, 3, "申请已完成，需要你确认。", role="assistant")
+    (updated,) = sync(board, limit=1)
+    assert updated["progress"] == "decision" and updated["status"] == "verify"
+
+
+def test_request_with_many_actual_replies_stays_unpaired_and_requires_review(board):
+    ask = put(board, 1, "PINE-31 请你整理素材。")
+    stamp = pin(board, ask)["stamp"]
+    for i in range(2, 66):
+        put(board, i, "在核对第几页。", role="assistant")
+    assert exchange(board.stream, ask, stamp)["paired"]
+    put(board, 66, "我已完成。", role="assistant")
+    brief = exchange(board.stream, ask, stamp)
+    assert not brief["paired"] and brief["reply_status"] == "over_limit"
+    (row,) = sync(board, limit=5)
+    assert not row["can_dispatch"] and row["status"] == "verify"
+    assert not row["progress"]
+
+
+@pytest.mark.parametrize("barrier", [
+    {"tier": "local_only"}, {"project": "elsewhere"}, {"actor": "automation"},
+])
+def test_tool_shape_cannot_skip_boundaries(board, barrier):
+    ask = put(board, 1, "PINE-91 请你准备两套图案。")
+    put(board, 2, "unavailable", role="assistant", info={"has_tool_calls": True}, **barrier)
+    put(board, 3, "This belongs elsewhere", role="assistant")
+    stamp = pin(board, ask)["stamp"]
+    reply = exchange(board.stream, ask, stamp)
+    assert not reply["paired"] and reply.get("reply_status") != "tool_activity"
+    assert [i["id"] for i in around(board.stream, ask, stamp)["items"]] == [ask]
+
+
+def test_mixed_tool_result_does_not_commit_the_owner_or_bridge_two_replies(board):
+    ask = put(board, 1, "PINE-91 请你准备两套图案。")
+    mid = put(board, 2, "PINE-91 我验收通过了。", info={"has_tool_results": True})
+    put(board, 3, "Another answer", role="assistant")
+    item = board.stream.expand(mid)
+    assert item["role"] != "self" and item["tool_activity"]
+    assert not exchange(board.stream, ask, pin(board, ask)["stamp"])["paired"]
+    (row,) = sync(board)
+    assert row["status"] not in ("done", "cancelled", "reported")
+
+
+def test_quoted_tool_result_not_promoted_via_optional_reader_or_lookup(board):
+    from context_hub.todo_model import Lead, Pin
+    from context_hub.todo_review import Review
+    from context_hub.todo_sources import Sources
+
+    ask = put(board, 1, "纸纹的细节供参考。")
+    tool = put(board, 2, "印样已完成。", role="assistant", info={"tool_names": ["probe"]})
+    assert not sync(board)
+    q, t = pin(board, ask), pin(board, tool)
+    result = Sources(board).search("印样", mine=False)
+    (item,) = result["items"]
+    assert not item["quote"]
+    with pytest.raises(HubStoreError):
+        Sources(board).flag(Pin(**t), "印样已完成")
+    with pytest.raises(HubStoreError):
+        board.submit([Suggestion(evidence=t, quote="印样已完成", kind="change", event="delivery")])
+    for hint in [
+        Lead(**q, at=board.stream.expand(ask)["t_start"], reason="independent", reply=Pin(**t)),
+        Lead(**t, at=board.stream.expand(tool)["t_start"], reason="independent"),
+    ]:
+        assert not Review(board, (hint,)).page()["items"]
+    assert not board.listing()["items"]
+
+
+def test_tool_view_expires_only_operational_pins_and_chat_scopes(board, monkeypatch):
+    from context_hub import context_stream
+    from context_hub.context_stream import Scope
+
+    ask = put(board, 1, "PINE-82 请你核对图样。")
+    tool = put(board, 2, "印样已完成。", role="assistant", info={"tool_name": "probe"})
+    q, t = pin(board, ask), pin(board, tool)
+    other = Scope(source="calendar.local").signature()
+    chat = Scope(source="ai_chat").signature()
+    sync(board)
+    monkeypatch.setattr(context_stream, "TOOL_VIEW", "future-activity")
+    assert pin(board, ask) == q and pin(board, tool)["stamp"] != t["stamp"]
+    assert Scope(source="calendar.local").signature() == other
+    assert Scope(source="ai_chat").signature() != chat
+    assert board.scan()["reset"]
+    (row,) = sync(board)
+    assert row["status"] == "verify" and not row["can_dispatch"]
+
+
+@pytest.mark.parametrize("ordinal", [None, 7])
+def test_tool_and_prose_with_unordered_timestamps_cannot_be_paired(board, ordinal):
+    now = now_ms()
+    ask = put(board, 1, "PINE-91 请你提供评审草稿。", ts=now - 4000)
+    put(board, 2, "工具记录", role="assistant", ts=now - 3000,
+        info={"has_tool_calls": True, "turn_index": ordinal})
+    put(board, 3, "我已完成。", role="assistant", ts=now - 3000,
+        info={"turn_index": ordinal})
+    result = exchange(board.stream, ask, pin(board, ask)["stamp"])
+    assert not result["paired"] and result["reply_status"] == "unordered"
+    (card,) = sync(board)
+    assert card["status"] == "verify" and not card["can_dispatch"]
+
+
+def test_ordered_tool_and_prose_can_share_a_timestamp_and_literal_example_stays_prose(board):
+    now = now_ms()
+    ask = put(board, 1, "PINE-91 请你提供评审草稿。", ts=now - 4000)
+    put(board, 2, "工具记录", role="assistant", ts=now - 3000, info={"has_tool_calls": True})
+    answer = put(board, 3, "[tool_call: example] 是一个例子。", role="assistant",
+                 ts=now - 3000, info={"has_tool_calls": False, "tool_names": []})
+    result = exchange(board.stream, ask, pin(board, ask)["stamp"])
+    assert [r["id"] for r in result["items"]] == [ask, answer] and result["paired"]
+    assert not result["items"][-1].get("tool_activity")
 
 
 def test_queue_revoke_and_restore_without_resurrecting_old_plan(board):

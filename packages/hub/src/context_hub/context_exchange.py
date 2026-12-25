@@ -7,9 +7,38 @@ from typing import Any
 
 from . import replay_guards
 from .context_changes import digest
-from .context_stream import RawContext, _eligible, internal_id, public_id
+from .context_stream import (
+    TOOL_FIELDS,
+    RawContext,
+    _eligible,
+    internal_id,
+    public_id,
+    tool_activity,
+)
 from .models import now_ms
 from .store import HubStoreError
+
+# Match the raw view without loading message bodies for an entire long
+# session. These column names are internal constants.
+_ACTIVITY = "r.kind,r.actor," + ",".join(
+    f"json_extract(r.event_json,'$.context.{key}') AS {key}" for key in TOOL_FIELDS
+)
+
+
+def _tool(row) -> bool:
+    fields = {key: row[key] for key in TOOL_FIELDS}
+    if fields["tool_names"] == "[]":
+        fields["tool_names"] = []
+    return tool_activity(row["kind"], dict(fields, role=row["role"], origin=row["origin"]))
+
+
+def _barrier(row) -> bool:
+    return bool(
+        not row["ok"] or row["child"] or row["parent"] or row["actor"] == "automation"
+        or row["origin"] in ("automation", "subagent", "hook", "cron", "system", "agent")
+        or row["role"] not in ("user", "assistant", "tool")
+        or (row["role"] == "user" and _tool(row))
+    )
 
 
 def exchanges(
@@ -22,7 +51,8 @@ def exchanges(
 
     Select the last visible text response before the next human message. A gap,
     parent/child boundary, project change, tied unordered timestamp or a window
-    over 64 assistant messages cannot silently join two independent exchanges.
+    over 64 conversational replies cannot silently join two independent exchanges.
+    Explicit tool turns advance the boundary but are not conversational replies.
     """
     if not pins:
         return []
@@ -55,7 +85,7 @@ def exchanges(
             # prevents a time sort from driving a full-corpus scan instead of
             # seeking the session expression index on large archives.
             cursor = conn.execute(
-                f"""SELECT r.id,r.t_start,r.device_id,r.connector,r.project,({_eligible(at)}) AS ok,
+                f"""SELECT r.id,r.t_start,r.device_id,r.connector,r.project,{_ACTIVITY},({_eligible(at)}) AS ok,
                        json_extract(event_json,'$.context.role') AS role,
                        json_extract(event_json,'$.context.turn_index') AS ord,
                        json_extract(event_json,'$.context.cwd') AS cwd,
@@ -68,60 +98,66 @@ def exchanges(
                 (session,),
             )
             ask = None
-            replies = []
-            selected = False
-            visit_next = False
+            selected = visit_next = False
+            count = 0
+            tail: str | None = ""
 
-            def finish(ask, replies, selected) -> None:
-                if ask is not None and selected:
-                    last = replies[-1] if replies and len(replies) <= 64 else ""
-                    pairs.append((ask["id"], last))
+            def finish(include: bool, *, unordered: bool = False) -> None:
+                nonlocal count, tail, ask, selected
+                if ask is not None and include:
+                    status = ""
+                    if unordered:
+                        status = "unordered"
+                    elif count > 64:
+                        status = "over_limit"
+                    elif tail is None:
+                        status = "tool_activity"
+                    last = "" if status else tail
+                    pairs.append((ask["id"], last, status))
                     for key in (ask["id"], last):
                         if key:
                             needed[key] = public_id(key)
+                count, tail, ask, selected = 0, "", None, False
 
             for r in cursor:
                 if ask and replay_guards.crosses(
                     gaps, ask["t_start"], ask["ord"], r["t_start"], r["ord"]
                 ):
-                    finish(ask, replies, selected)
-                    ask, replies, selected = None, [], False
+                    finish(selected)
                     visit_next = False
-                if (
-                    not r["ok"]
-                    or r["child"]
-                    or r["parent"]
-                    or r["origin"] in ("automation", "subagent")
-                    or r["role"] not in ("user", "assistant", "tool")
-                ):
-                    finish(ask, replies, selected or (revisit_neighbors and r["id"] in chosen))
-                    ask, replies, selected = None, [], False
+                if _barrier(r):
+                    finish(selected or (revisit_neighbors and r["id"] in chosen))
                     visit_next = False
-                    continue
-                if r["role"] == "tool":
                     continue
                 if r["role"] == "user":
                     changed = r["id"] in chosen
-                    finish(ask, replies, selected or (revisit_neighbors and changed))
-                    ask, replies, selected = r, [], changed or visit_next
+                    finish(selected or (revisit_neighbors and changed))
+                    ask, selected = r, changed or visit_next
+                    previous = r
                     visit_next = revisit_neighbors and changed
                     continue
                 if ask is None:
                     continue
-                if any(r[k] != ask[k] for k in ("device_id", "connector", "cwd", "project")) or (
-                    ask["t_start"] == r["t_start"]
-                    and (
-                        type(ask["ord"]) is not int
-                        or type(r["ord"]) is not int
-                        or ask["ord"] >= r["ord"]
-                    )
-                ):
-                    finish(ask, replies, selected)
-                    ask, replies, selected = None, [], False
+                if any(r[k] != ask[k] for k in ("device_id", "connector", "cwd", "project")):
+                    finish(selected)
+                    visit_next = False
                     continue
-                replies.append(r["id"])
                 selected = selected or r["id"] in chosen
-            finish(ask, replies, selected)
+                if previous["t_start"] == r["t_start"] and (
+                    type(previous["ord"]) is not int
+                    or type(r["ord"]) is not int
+                    or previous["ord"] >= r["ord"]
+                ):
+                    finish(selected, unordered=True)
+                    visit_next = False
+                    continue
+                previous = r
+                if _tool(r):
+                    tail = None
+                else:
+                    count += 1
+                    tail = r["id"]
+            finish(selected)
         records = {}
         for row in conn.execute(
             f"""SELECT r.* FROM json_each(?) x CROSS JOIN raw_events r
@@ -131,10 +167,12 @@ def exchanges(
             item = stream._record(row, size=32000)
             if not item.get("gap") and pins.get(item["id"], item["stamp"]) == item["stamp"]:
                 records[row["id"]] = item
-        for human, reply in pairs:
+        for human, reply, status in pairs:
             a, b = records.get(human), records.get(reply)
             if a and a["role"] == "self":
-                results.append((a, b if b and b["role"] == "agent" else None))
+                if status:
+                    a = {**a, "reply_status": status}
+                results.append((a, b if b and b["role"] == "agent" and not b.get("tool_activity") else None))
     return sorted(results, key=lambda pair: (pair[0]["t_start"], pair[0]["ref"]))
 
 
@@ -149,6 +187,9 @@ def exchange(stream: RawContext, raw_id: str, stamp: str, excerpt: int = 1200) -
             turns = [r for r in pairs[0] if r]
             if raw_id not in {r["id"] for r in turns}:
                 turns.insert(1, anchor)
+        status = "paired" if pairs and pairs[0][1] else "unknown"
+        if pairs:
+            status = turns[0].pop("reply_status", status)
         for row in turns:
             if len(row["text"]) > excerpt:
                 row["text"] = row["text"][:excerpt]
@@ -158,7 +199,8 @@ def exchange(stream: RawContext, raw_id: str, stamp: str, excerpt: int = 1200) -
             "anchor": raw_id,
             "items": turns,
             "paired": bool(pairs and pairs[0][1]),
-            "version": digest([(r["ref"], r["stamp"]) for r in turns]),
+            "reply_status": status,
+            "version": digest([(r["ref"], r["stamp"]) for r in turns], status),
         }
 
 
@@ -201,7 +243,7 @@ def around(
             # Select IDs and boundaries before reading any text. A limit on
             # intermediate tool messages prevents unbounded traversal.
             rows = conn.execute(
-                f"""SELECT id,t_start,({visible}) AS ok,project,
+                f"""SELECT id,t_start,({visible}) AS ok,project,{_ACTIVITY},
                        json_extract(event_json,'$.context.role') AS role,
                        json_extract(event_json,'$.context.cwd') AS workspace,
                        json_extract(event_json,'$.context.turn_index') AS ord,
@@ -226,14 +268,10 @@ def around(
             last, turn = ref["t_start"], anchor["turn_index"]
             for i, r in enumerate(rows):
                 if (
-                    not r["ok"]
+                    _barrier(r)
                     or replay_guards.crosses(gaps, last, turn, r["t_start"], r["ord"])
                     or r["project"] != ref["project"]
                     or r["workspace"] != ref["workspace"]
-                    or r["child"]
-                    or r["parent"]
-                    or r["origin"] in ("automation", "subagent")
-                    or r["role"] not in ("assistant", "user", "tool")
                 ):
                     return items, "boundary"
                 if last == r["t_start"] and (
@@ -243,7 +281,7 @@ def around(
                 last, turn = r["t_start"], r["ord"]
                 if i == 95:
                     return items, "budget"
-                if r["role"] == "tool":
+                if _tool(r):
                     continue
                 if len(items) == radius:
                     return items, "more"

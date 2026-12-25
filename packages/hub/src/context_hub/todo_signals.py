@@ -284,6 +284,7 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
         return [], "unavailable_blob"
     if (
         item["role"] in {"automation", "observation"}
+        or item.get("tool_activity")
         or item["kind"] in _RULE_SKIP
         or item["wire_role"] in ("tool", "system", "developer")
     ):
@@ -415,6 +416,7 @@ def propose(item: dict[str, Any], suggestion: Suggestion) -> Signal:
         not 3 <= len(quote) <= 1200
         or text.count(quote) != 1
         or item["ref"] != suggestion.evidence.ref
+        or item.get("tool_activity")
         or item["role"] in {"automation", "observation"}
         or is_pseudo_self_turn(text)[0]
     ):
@@ -466,7 +468,13 @@ _BLOCKED = re.compile(r"当前阻塞|尚未解决|无法继续|没有权限|仍�
 def with_response(
     ask: dict[str, Any], answer: dict[str, Any] | None, signals: list[Signal]
 ) -> list[Signal]:
-    if not answer or not answer["text"] or answer["t_start"] < ask["t_start"]:
+    if ask.get("reply_status") in {"over_limit", "tool_activity", "unordered"}:
+        # Observed activity is neither a delivery nor a fresh assignment.
+        for signal in signals:
+            if signal.event in {"request", "amend"} and signal.owner != "self":
+                signal.tentative = True
+        return signals
+    if not answer or not answer["text"] or answer.get("tool_activity") or answer["t_start"] < ask["t_start"]:
         return signals
     text = content(answer)
     authored = content(ask)

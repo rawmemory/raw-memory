@@ -29,6 +29,7 @@ def _linked(board: Board, ref: str) -> list[Task]:
 def _quotable(item: dict[str, Any]) -> bool:
     return (
         item["role"] in {"self", "agent", "other", "transcript"}
+        and not item.get("tool_activity")
         and item["wire_role"] not in {"system", "tool", "developer"}
         and len(content(item)) >= 3
     )

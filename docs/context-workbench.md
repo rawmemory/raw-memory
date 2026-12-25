@@ -154,6 +154,28 @@ for committed withdrawal jobs to drain and recheck against the source before
 relying on a backup. An already-separated archive cannot prove that these
 markers were ever written. Neither the trial nor the audit upgrades the source.
 
+## Distinguish an answer from tool activity
+
+Use `raw-memory context exchange ID --stamp STAMP` to check one request.
+Copy the ID and stamp from the same current record. A paired exchange
+contains conversational text from the same authorized thread. A quoted
+claim still needs an artifact and owner verification.
+
+| `reply_status` | What the reader can establish |
+| --- | --- |
+| `paired` | The last visible conversational reply is included. |
+| `tool_activity` | The latest visible step in the exchange is operational. Inspect its original timeline. |
+| `over_limit` | More than 64 ordinary assistant messages preceded the next boundary. Check the source. |
+| `unordered` | The order within a timestamp could not be resolved. |
+| `unknown` | No pair could be verified. The request may already have been handled. |
+
+The raw timeline and direct expansion keep operational and mixed turns
+with `tool_activity=true`. A tool summary is never the quoted completion of
+a task. A mixed user and tool record is not enough to identify a personal
+commitment. Refresh old chat cursors and activity citations before relying
+on them. Ordinary message citations and unrelated timeline scopes survive
+the tool classification change.
+
 ## Build another consumer
 
 Use the full MCP `raw_context` tool or the authenticated Hub context endpoints.
