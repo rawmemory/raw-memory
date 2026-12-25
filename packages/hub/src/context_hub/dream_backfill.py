@@ -301,6 +301,400 @@ def _memory_dedupe_norm(text: str) -> str:
     return re.sub(r"[^\w+#]+", " ", (text or "").casefold()).strip()[:160]
 
 
+_SOURCE_BALANCE_PRIORITY: dict[str, int] = {
+    "voice": 100,
+    "calendar.local": 92,
+    "location": 70,
+    "ai_chat": 60,
+    "browser": 50,
+    "clipboard": 40,
+    "window": 30,
+}
+
+_LATIN_TITLE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+#.-]*|[+#]+")
+_CJK_TITLE_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+DEFAULT_NEEDS_REVIEW_JACCARD_THRESHOLD = 0.55
+
+
+def _source_balance_rank(source: str | None) -> tuple[int, str]:
+    """Deterministic source priority key for round-robin anti-starvation scheduling.
+
+    Low-volume authored/personal channels (`voice`, `notes.*`, `calendar.*`, IM, `dev.*`)
+    claim earlier turns within each round than high-volume streams (`ai_chat`, `browser`,
+    `clipboard`, `window`), preventing any single noisy channel from monopolizing curation.
+    """
+    s = (source or "").strip().lower() or "unknown"
+    if s in _SOURCE_BALANCE_PRIORITY:
+        score = _SOURCE_BALANCE_PRIORITY[s]
+    elif s.startswith("notes."):
+        score = 95
+    elif s.startswith("calendar."):
+        score = 92
+    elif _is_im_chat_source(s):
+        score = 90
+    elif s.startswith("dev."):
+        score = 85
+    else:
+        score = 75
+    return (-score, s)
+
+
+def _episode_field(ep: Any, key: str, default: Any = None) -> Any:
+    if isinstance(ep, dict):
+        return ep.get(key, default)
+    try:
+        return ep[key]
+    except (KeyError, IndexError, TypeError):
+        return getattr(ep, key, default)
+
+
+def select_source_balanced_episodes(
+    episodes: list[Any],
+    *,
+    max_episodes: int | None = None,
+    source_key: str = "primary_source",
+    preserve_chronological: bool = False,
+) -> list[Any]:
+    """Stratified round-robin episode selection across distinct sources (anti-starvation).
+
+    Ensures low-volume sources (e.g. `notes.obsidian`, `calendar.local`, `voice`) are never
+    starved behind high-volume `ai_chat` / `browser` streams when a curation run has a
+    bounded episode quota (`max_episodes`). Unused rounds from exhausted smaller sources
+    redistribute automatically to remaining sources so quota is never wasted.
+    """
+    if not episodes:
+        return []
+    if max_episodes is not None and int(max_episodes) <= 0:
+        return []
+
+    buckets: dict[str, list[Any]] = defaultdict(list)
+    for ep in episodes:
+        src = str(_episode_field(ep, source_key) or "unknown").strip().lower() or "unknown"
+        buckets[src].append(ep)
+
+    ordered_sources = sorted(buckets.keys(), key=_source_balance_rank)
+    cap = len(episodes) if max_episodes is None else min(len(episodes), int(max_episodes))
+    cursors: dict[str, int] = dict.fromkeys(ordered_sources, 0)
+    selected: list[Any] = []
+
+    while len(selected) < cap:
+        progressed = False
+        for src in ordered_sources:
+            if len(selected) >= cap:
+                break
+            idx = cursors[src]
+            rows = buckets[src]
+            if idx < len(rows):
+                selected.append(rows[idx])
+                cursors[src] = idx + 1
+                progressed = True
+        if not progressed:
+            break
+
+    if preserve_chronological:
+        selected.sort(
+            key=lambda ep: (
+                int(_episode_field(ep, "t_start") or _episode_field(ep, "created_at") or 0),
+                str(_episode_field(ep, "id") or ""),
+            )
+        )
+    return selected
+
+
+def title_similarity_tokens(text: str) -> frozenset[str]:
+    """Deterministic bilingual token set for title Jaccard deduplication.
+
+    - Keeps Latin/alphanumeric words and programming tokens (`c++`, `c#`, `notes.obsidian`).
+    - Splits CJK runs into overlapping character 2-grams (or single char when len == 1) so
+      Chinese/Japanese near-duplicate titles without spaces are matched reliably.
+    """
+    low = (text or "").casefold()
+    tokens: set[str] = set()
+    for tok in _LATIN_TITLE_TOKEN_RE.findall(low):
+        cleaned = tok.strip(".-_")
+        if cleaned:
+            tokens.add(cleaned)
+    for run in _CJK_TITLE_RUN_RE.findall(low):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return frozenset(tokens)
+
+
+def title_jaccard_similarity(title_a: str, title_b: str) -> float:
+    """Compute deterministic Jaccard similarity in `[0.0, 1.0]` between two card titles."""
+    norm_a = _memory_dedupe_norm(title_a)
+    norm_b = _memory_dedupe_norm(title_b)
+    if norm_a and norm_a == norm_b:
+        return 1.0
+    toks_a = title_similarity_tokens(title_a)
+    toks_b = title_similarity_tokens(title_b)
+    if not toks_a or not toks_b:
+        return 0.0
+    union_n = len(toks_a | toks_b)
+    return (len(toks_a & toks_b) / union_n) if union_n else 0.0
+
+
+def titles_are_near_duplicate(
+    title_a: str,
+    title_b: str,
+    *,
+    threshold: float = DEFAULT_NEEDS_REVIEW_JACCARD_THRESHOLD,
+) -> bool:
+    """True when two titles match identically after normalization or exceed Jaccard threshold.
+
+    Requires at least 2 shared similarity tokens for fuzzy matches so unrelated short titles
+    (such as `C++ style` vs `C# style`) never collide on a single generic word.
+    """
+    norm_a = _memory_dedupe_norm(title_a)
+    norm_b = _memory_dedupe_norm(title_b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    toks_a = title_similarity_tokens(title_a)
+    toks_b = title_similarity_tokens(title_b)
+    shared = len(toks_a & toks_b)
+    if shared < 2:
+        return False
+    union_n = len(toks_a | toks_b)
+    return bool(union_n and (shared / union_n) >= threshold)
+
+
+def _merge_needs_review_evidence(
+    conn: sqlite3.Connection,
+    merges: list[tuple[str, list[str]]],
+    *,
+    now_t: int,
+) -> int:
+    """Attach privacy-compatible evidence IDs from deduplicated proposals onto existing open `needs_review=1` cards."""
+    if not merges:
+        return 0
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for mem_id, ev_ids in merges:
+        if mem_id:
+            grouped[mem_id].extend(ev_ids)
+
+    tier_allowed_raw: dict[str, frozenset[str]] = {
+        "shareable": frozenset({"shareable"}),
+        "redacted": frozenset({"shareable", "redacted"}),
+        "local_only": frozenset({"shareable", "redacted", "local_only"}),
+    }
+    merged_cards = 0
+    for mem_id, raw_list in grouped.items():
+        row = conn.execute(
+            "SELECT id, privacy_tier, needs_review, deleted FROM memories WHERE id = ?",
+            (mem_id,),
+        ).fetchone()
+        if row is None or int(row["deleted"] or 0) != 0 or int(row["needs_review"] or 0) != 1:
+            continue
+        merged_cards += 1
+        unique_evs = list(dict.fromkeys(str(e).strip() for e in raw_list if str(e).strip()))
+        if not unique_evs:
+            continue
+        allowed_tiers = tier_allowed_raw.get(str(row["privacy_tier"] or "local_only"), frozenset({"shareable"}))
+        valid_evs: list[str] = []
+        for i in range(0, len(unique_evs), 500):
+            ch = unique_evs[i : i + 500]
+            ph = ",".join("?" for _ in ch)
+            for r_id, r_tier in conn.execute(
+                f"""SELECT id, privacy_tier FROM raw_events
+                    WHERE id IN ({ph}) AND deleted = 0
+                      AND source != 'vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'
+                      AND (valid_until IS NULL OR valid_until > ?)""",
+                [*ch, now_t],
+            ).fetchall():
+                if str(r_tier or "local_only") in allowed_tiers:
+                    valid_evs.append(str(r_id))
+        added_links = 0
+        for eid in valid_evs:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO memory_evidence(memory_id, raw_id) VALUES (?, ?)",
+                (mem_id, eid),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                added_links += 1
+        if added_links > 0:
+            conn.execute(
+                "UPDATE memories SET revision = revision + 1, updated_at = ? WHERE id = ?",
+                (now_t, mem_id),
+            )
+    return merged_cards
+
+
+def dedupe_needs_review_memories(
+    conn: sqlite3.Connection,
+    candidates: list[MemoryCurationIn],
+    *,
+    now_t: int,
+    allow_local_only: bool = False,
+    excluded_ids: set[str] | frozenset[str] = frozenset(),
+    jaccard_threshold: float = DEFAULT_NEEDS_REVIEW_JACCARD_THRESHOLD,
+    local_ev_ids: set[str] | None = None,
+) -> tuple[list[MemoryCurationIn], int, list[tuple[str, list[str]]]]:
+    """Deduplicate tentative / `needs_review` proposals against open `needs_review=1` cards and each other.
+
+    Uses deterministic normalized-title matching plus bilingual Jaccard similarity so duplicate
+    pending-review cards stop accumulating across runs or within a batch, while preserving
+    privacy isolation (`local_only` open cards never suppress `shareable` proposals) and
+    returning `(kept_candidates, skipped_count, existing_review_merges)`.
+    """
+    if not candidates:
+        return [], 0, []
+
+    if local_ev_ids is None:
+        local_ev_ids = set()
+        if allow_local_only:
+            all_cand_evs = list({eid for m in candidates for eid in m.evidence_ids})
+            for i in range(0, len(all_cand_evs), 500):
+                ch = all_cand_evs[i : i + 500]
+                ph = ",".join("?" for _ in ch)
+                for (rid,) in conn.execute(
+                    f"SELECT id FROM raw_events WHERE id IN ({ph}) AND privacy_tier = 'local_only'",
+                    ch,
+                ).fetchall():
+                    local_ev_ids.add(str(rid))
+
+    priv_sql = "" if allow_local_only else "AND privacy_tier IN ('shareable', 'redacted')"
+    open_rows = conn.execute(
+        f"""SELECT id, title, body, project, privacy_tier FROM memories
+            WHERE deleted = 0 AND COALESCE(needs_review, 0) = 1
+              AND COALESCE(decayed, 0) = 0
+              AND (expires_at IS NULL OR expires_at > ?)
+              {priv_sql}
+              AND EXISTS (SELECT 1 FROM memory_evidence me WHERE me.memory_id = memories.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_evidence me
+                  LEFT JOIN raw_events r ON r.id = me.raw_id AND r.deleted = 0
+                  WHERE me.memory_id = memories.id
+                    AND (r.id IS NULL OR (r.valid_until IS NOT NULL AND r.valid_until <= ?))
+              )""",
+        (now_t, now_t),
+    ).fetchall()
+    open_active = [r for r in open_rows if str(r["id"]) not in excluded_ids]
+    open_ev_map: dict[str, set[str]] = defaultdict(set)
+    open_ids = [str(r["id"]) for r in open_active]
+    for i in range(0, len(open_ids), 500):
+        ch = open_ids[i : i + 500]
+        ph = ",".join("?" for _ in ch)
+        for mid, rid in conn.execute(
+            f"SELECT memory_id, raw_id FROM memory_evidence WHERE memory_id IN ({ph})",
+            ch,
+        ).fetchall():
+            open_ev_map[str(mid)].add(str(rid))
+
+    open_shareable: list[dict[str, Any]] = []
+    open_local: list[dict[str, Any]] = []
+    for row in open_active:
+        title_str = str(row["title"] or "")
+        if not _memory_dedupe_norm(title_str):
+            continue
+        entry = {
+            "id": str(row["id"]),
+            "project": str(row["project"] or "global").strip().lower(),
+            "title": title_str,
+            "norm_title": _memory_dedupe_norm(title_str),
+            "norm_body": _memory_dedupe_norm(str(row["body"] or "")),
+            "privacy_tier": str(row["privacy_tier"] or "local_only"),
+            "evidence_ids": set(open_ev_map.get(str(row["id"]), set())),
+        }
+        if entry["privacy_tier"] == "local_only":
+            open_local.append(entry)
+        else:
+            open_shareable.append(entry)
+
+    def _find_best_match(
+        m_in: MemoryCurationIn,
+        pools: tuple[list[dict[str, Any]], ...],
+    ) -> dict[str, Any] | None:
+        proj = str(m_in.project or "global").strip().lower()
+        body_norm = _memory_dedupe_norm(m_in.body)
+        evs = set(m_in.evidence_ids)
+        norm_title = _memory_dedupe_norm(m_in.title)
+        if not norm_title:
+            return None
+        best_entry: dict[str, Any] | None = None
+        best_key: tuple[int, float, str] = (-1, -1.0, "")
+        for pool in pools:
+            for ex in pool:
+                if not titles_are_near_duplicate(m_in.title, ex["title"], threshold=jaccard_threshold):
+                    continue
+                same_proj = ex["project"] == proj
+                if not same_proj:
+                    ev_overlap = bool(evs and ex["evidence_ids"] and not evs.isdisjoint(ex["evidence_ids"]))
+                    body_same = bool(body_norm and body_norm == ex["norm_body"])
+                    if not (ev_overlap or body_same):
+                        continue
+                exact = 1 if norm_title == ex["norm_title"] else 0
+                sim = 1.0 if exact else title_jaccard_similarity(m_in.title, ex["title"])
+                cand_key = (exact, sim, ex.get("id") or "")
+                if best_entry is None or (cand_key[0], cand_key[1]) > (best_key[0], best_key[1]):
+                    best_entry = ex
+                    best_key = cand_key
+        return best_entry
+
+    # Process shareable tentative proposals before local_only ones so a local_only duplicate
+    # earlier in the batch can never shadow a shareable proposal.
+    indexed = list(enumerate(candidates))
+    shareable_cands = [
+        (idx, m) for idx, m in indexed if not (allow_local_only and bool(local_ev_ids.intersection(m.evidence_ids)))
+    ]
+    local_cands = [
+        (idx, m) for idx, m in indexed if (allow_local_only and bool(local_ev_ids.intersection(m.evidence_ids)))
+    ]
+
+    kept_by_idx: dict[int, MemoryCurationIn] = {}
+    batch_shareable: list[dict[str, Any]] = []
+    batch_local: list[dict[str, Any]] = []
+    review_merges: list[tuple[str, list[str]]] = []
+    skipped = 0
+
+    for is_local, group in ((False, shareable_cands), (True, local_cands)):
+        db_pools = (open_shareable, open_local) if is_local else (open_shareable,)
+        batch_pools = (batch_shareable, batch_local) if is_local else (batch_shareable,)
+        for idx, m_in in group:
+            db_hit = _find_best_match(m_in, db_pools)
+            if db_hit is not None:
+                skipped += 1
+                new_evs = [eid for eid in m_in.evidence_ids if eid not in db_hit["evidence_ids"]]
+                if new_evs and (db_hit["privacy_tier"] == "local_only" or not is_local):
+                    review_merges.append((db_hit["id"], new_evs))
+                    db_hit["evidence_ids"].update(new_evs)
+                else:
+                    review_merges.append((db_hit["id"], []))
+                continue
+
+            batch_hit = _find_best_match(m_in, batch_pools)
+            if batch_hit is not None:
+                skipped += 1
+                if batch_hit["is_local"] == is_local:
+                    kept_idx = int(batch_hit["idx"])
+                    prev_m = kept_by_idx[kept_idx]
+                    merged_evs = list(dict.fromkeys([*prev_m.evidence_ids, *m_in.evidence_ids]))
+                    if len(merged_evs) != len(prev_m.evidence_ids):
+                        kept_by_idx[kept_idx] = prev_m.model_copy(update={"evidence_ids": merged_evs})
+                        batch_hit["evidence_ids"].update(merged_evs)
+                continue
+
+            kept_by_idx[idx] = m_in
+            entry = {
+                "idx": idx,
+                "id": "",
+                "project": str(m_in.project or "global").strip().lower(),
+                "title": m_in.title,
+                "norm_title": _memory_dedupe_norm(m_in.title),
+                "norm_body": _memory_dedupe_norm(m_in.body),
+                "is_local": is_local,
+                "evidence_ids": set(m_in.evidence_ids),
+            }
+            (batch_local if is_local else batch_shareable).append(entry)
+
+    kept_ordered = [kept_by_idx[i] for i in sorted(kept_by_idx)]
+    return kept_ordered, skipped, review_merges
+
+
 def _dedupe_incoming_memories(
     conn: sqlite3.Connection,
     incoming: list[MemoryCurationIn],
@@ -310,18 +704,21 @@ def _dedupe_incoming_memories(
     allow_local_only: bool,
     held: set[str],
     review_bound: set[str],
-) -> tuple[list[MemoryCurationIn], int]:
-    """Filter incoming memories against active evidence-backed retained rows and intra-batch clones.
+) -> tuple[list[MemoryCurationIn], int, list[tuple[str, list[str]]]]:
+    """Filter incoming memories against active retained rows, open `needs_review` cards, and intra-batch clones.
 
-    - Confirmed, non-bound entries are checked first so tentative/dismissed entries never shadow them.
+    - Confirmed, non-bound entries are checked first against active (`needs_review=0`) rows so
+      tentative/pending entries never shadow confirmed rules.
     - Retained `local_only` rows never suppress incoming `shareable`/`redacted` memories.
     - Same-project title matches deduplicate unconditionally; cross-project title matches deduplicate
       only when evidence overlaps or normalized bodies match.
-    - Tentative / review-bound proposals are never suppressed by an active title (allowing owner review)
-      and deduplicate only intra-batch on `(project, norm_title, evidence_ids)`.
+    - Tentative / review-bound proposals are never suppressed by active (`needs_review=0`) titles
+      (allowing owner review), but ARE deduplicated against existing open `needs_review=1` cards
+      and intra-batch tentative clones via normalized-title & Jaccard similarity (merging compatible
+      evidence into the existing open review card instead of spawning duplicates).
     """
     if not incoming:
-        return [], 0
+        return [], 0, []
 
     local_ev_ids: set[str] = set()
     if allow_local_only:
@@ -432,22 +829,35 @@ def _dedupe_incoming_memories(
             (local_index if is_local else shareable_index)[t_norm].append(entry)
         confirmed_kept.append((idx, m_in))
 
-    seen_tentative: set[tuple[str, str, frozenset[str]]] = set()
+    tentative_only = [m_in for _, m_in in tentative_candidates]
+    tentative_deduped, tentative_skipped, review_merges = dedupe_needs_review_memories(
+        conn,
+        tentative_only,
+        now_t=now_t,
+        allow_local_only=allow_local_only,
+        excluded_ids=excluded_ids,
+        local_ev_ids=local_ev_ids,
+    )
+    skipped += tentative_skipped
+
+    # Re-attach original positions for kept tentative candidates by object identity / title fallback.
+    tentative_idx_queue: list[tuple[int, MemoryCurationIn]] = list(tentative_candidates)
     tentative_kept: list[tuple[int, MemoryCurationIn]] = []
-    for idx, m_in in tentative_candidates:
-        key = (
-            str(m_in.project or "global").strip().lower(),
-            _memory_dedupe_norm(m_in.title),
-            frozenset(m_in.evidence_ids),
-        )
-        if key in seen_tentative:
-            skipped += 1
-            continue
-        seen_tentative.add(key)
-        tentative_kept.append((idx, m_in))
+    for kept_m in tentative_deduped:
+        matched_pos: int | None = None
+        for q_i, (orig_idx, orig_m) in enumerate(tentative_idx_queue):
+            if orig_m is kept_m or (
+                orig_m.title == kept_m.title
+                and orig_m.body == kept_m.body
+                and orig_m.project == kept_m.project
+            ):
+                matched_pos = orig_idx
+                tentative_idx_queue.pop(q_i)
+                break
+        tentative_kept.append((matched_pos if matched_pos is not None else len(incoming), kept_m))
 
     merged = [m_in for _, m_in in sorted([*confirmed_kept, *tentative_kept], key=lambda item: item[0])]
-    return merged, skipped
+    return merged, skipped, review_merges
 
 
 def _safe_filename_slug(text: str, max_len: int = 48) -> str:
@@ -2428,6 +2838,7 @@ def run_historical_dream_backfill(
     dry_run: bool = False,
     resume_run_key: str | None = None,
     max_shards: int | None = None,
+    max_episodes: int | None = None,
     llm_caller: Callable[[str, str, int], tuple[dict[str, Any], dict[str, int]]] | None = None,
 ) -> dict[str, Any]:
     """Run 3-in-1 Project-Clustered Chronological Map-Reduce + Wiki-v6 Historical AutoDream."""
@@ -2447,10 +2858,17 @@ def run_historical_dream_backfill(
     resume = resume_run_key is not None
     run_key = resume_run_key if resume_run_key is not None else f"backfill-v3-{today_str}-{mode}-{new_ulid('')[-10:]}"
     run_dir = run_directory(store.data_dir, run_key, resume=resume)
-    limited = since_date is not None or until_date is not None or max_shards is not None
+    limited = (
+        since_date is not None
+        or until_date is not None
+        or max_shards is not None
+        or max_episodes is not None
+    )
     full_replacement = mode == "rebuild" and not limited
     if max_shards is not None and max_shards <= 0:
         raise ValueError("max_shards must be positive")
+    if max_episodes is not None and max_episodes <= 0:
+        raise ValueError("max_episodes must be positive")
     clusters_dir = run_dir / "clusters"
     if not dry_run:
         clusters_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2609,13 +3027,16 @@ def run_historical_dream_backfill(
                 params,
             ).fetchall()
 
-            for ep in ep_rows:
+            def _pack_episode_row(ep: Any) -> bool:
                 raw_rows = curation_rows(conn, ep["id"], allow_local_only=allow_local_only)
                 # Session boundaries can straddle the requested day.
                 if since_ms is not None or until_ms is not None:
-                    raw_rows = [r for r in raw_rows if
-                                (since_ms is None or r["t_start"] >= since_ms) and
-                                (until_ms is None or r["t_start"] <= until_ms)]
+                    raw_rows = [
+                        r
+                        for r in raw_rows
+                        if (since_ms is None or r["t_start"] >= since_ms)
+                        and (until_ms is None or r["t_start"] <= until_ms)
+                    ]
                 ep_title = str(raw_rows[0]["title"] or "") if raw_rows else ""
 
                 is_auto, _auto_reason = is_automation_or_heartbeat_episode(
@@ -2625,7 +3046,7 @@ def run_historical_dream_backfill(
                 )
                 if is_auto:
                     automation_ep_ids.append(str(ep["id"]))
-                    continue
+                    return False
 
                 is_personal_ch = _is_personal_multichannel_source(str(ep["primary_source"] or ""))
                 samples, outcome = pack_episode_samples(
@@ -2635,7 +3056,7 @@ def run_historical_dream_backfill(
                 )
                 if not samples:
                     empty_ep_ids.append(str(ep["id"]))
-                    continue
+                    return False
                 episode_revisions[ep["id"]] = ep["revision"]
                 for sp in samples:
                     all_valid_ev_ids.add(sp["id"])
@@ -2659,6 +3080,39 @@ def run_historical_dream_backfill(
                         "samples": samples,
                     }
                 )
+                return True
+
+            if max_episodes is None:
+                for ep in ep_rows:
+                    _pack_episode_row(ep)
+            else:
+                # Source-balanced round-robin selection across distinct sources so low-volume
+                # channels (e.g. `notes.obsidian`, `calendar.local`, `voice`) are never starved
+                # behind high-volume `ai_chat` / `browser` queues when bounded by `max_episodes`.
+                ep_cap = int(max_episodes)
+                source_queues: dict[str, list[Any]] = defaultdict(list)
+                for ep in ep_rows:
+                    src = str(ep["primary_source"] or "unknown").strip().lower() or "unknown"
+                    source_queues[src].append(ep)
+                ordered_sources = sorted(source_queues.keys(), key=_source_balance_rank)
+                cursors: dict[str, int] = dict.fromkeys(ordered_sources, 0)
+                while len(episodes_packed) < ep_cap:
+                    progressed = False
+                    for src in ordered_sources:
+                        if len(episodes_packed) >= ep_cap:
+                            break
+                        q = source_queues[src]
+                        idx = cursors[src]
+                        while idx < len(q):
+                            ep = q[idx]
+                            idx += 1
+                            if _pack_episode_row(ep):
+                                progressed = True
+                                break
+                        cursors[src] = idx
+                    if not progressed:
+                        break
+                episodes_packed.sort(key=lambda e: (int(e["t_start"]), e["id"]))
 
             for pointer in catalog_entries(conn, limit=16):
                 vault_receipts.append({
@@ -2855,11 +3309,12 @@ def run_historical_dream_backfill(
             max_clusters=24,
         )
 
-        # Build within-cluster chronological shards
+        # Build within-cluster chronological shards; when bounded by `max_shards`, allocate
+        # round-robin across clusters so a single huge `global`/`ai_chat` cluster never starves
+        # smaller project or personal-channel clusters.
         max_eps = max(4, int(shard_max_episodes))
         max_ch = max(8_000, int(shard_max_chars))
-        cluster_shards: dict[str, list[list[dict[str, Any]]]] = {}
-        total_shards_planned = 0
+        all_cluster_shards: dict[str, list[list[dict[str, Any]]]] = {}
         for c_slug, c_eps in sorted(clusters.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             c_sh: list[list[dict[str, Any]]] = []
             cur_s: list[dict[str, Any]] = []
@@ -2874,14 +3329,50 @@ def run_historical_dream_backfill(
                 cur_ch += ep_ch
             if cur_s:
                 c_sh.append(cur_s)
-            if max_shards is not None and max_shards > 0:
-                rem = max(0, int(max_shards) - total_shards_planned)
-                if rem <= 0:
-                    break
-                c_sh = c_sh[:rem]
             if c_sh:
-                cluster_shards[c_slug] = c_sh
-                total_shards_planned += len(c_sh)
+                all_cluster_shards[c_slug] = c_sh
+
+        cluster_shards: dict[str, list[list[dict[str, Any]]]] = {}
+        total_shards_planned = 0
+        if max_shards is None:
+            cluster_shards = all_cluster_shards
+            total_shards_planned = sum(len(shs) for shs in cluster_shards.values())
+        else:
+            def _shard_cluster_priority(slug: str) -> tuple[int, int, str]:
+                shs = all_cluster_shards[slug]
+                best_src = min(
+                    (_source_balance_rank(str(ep.get("primary_source") or ""))[0] for sh in shs for ep in sh),
+                    default=0,
+                )
+                tier = 0 if slug == PERSONAL_MULTICHANNEL_CLUSTER else (2 if slug == "global" else 1)
+                return (tier, best_src, slug)
+
+            ordered_c_slugs = sorted(all_cluster_shards.keys(), key=_shard_cluster_priority)
+            shard_cursors: dict[str, int] = dict.fromkeys(ordered_c_slugs, 0)
+            shard_cap = int(max_shards)
+            while total_shards_planned < shard_cap:
+                progressed = False
+                for c_slug in ordered_c_slugs:
+                    if total_shards_planned >= shard_cap:
+                        break
+                    shs = all_cluster_shards[c_slug]
+                    idx = shard_cursors[c_slug]
+                    if idx < len(shs):
+                        cluster_shards.setdefault(c_slug, []).append(shs[idx])
+                        shard_cursors[c_slug] = idx + 1
+                        total_shards_planned += 1
+                        progressed = True
+                if not progressed:
+                    break
+
+        sources_selected = dict(
+            Counter(
+                str(ep.get("primary_source") or "unknown")
+                for shs in cluster_shards.values()
+                for sh in shs
+                for ep in sh
+            )
+        )
 
         plan_summary = {
             "run_key": run_key,
@@ -2891,6 +3382,7 @@ def run_historical_dream_backfill(
             "preserve_manual": preserve_manual,
             "replacement_scope": "full" if full_replacement else "additive",
             "planned_episodes": sum(len(sh) for shs in cluster_shards.values() for sh in shs),
+            "sources_selected": sources_selected,
             "preserved_manual_count": len(preserved_manual_list),
             "episodes_eligible": len(episodes_packed),
             "episodes_automation_triaged": len(automation_ep_ids),
@@ -3577,10 +4069,10 @@ def run_historical_dream_backfill(
                         ]
 
             # Deduplicate incoming memories against retained active rows (excluding `old_mem_ids`
-            # slated for replacement) BEFORE deleting `old_mem_ids`, so dedup shrinking to empty
-            # can never wipe existing memories without replacements.
+            # slated for replacement) and open `needs_review=1` cards BEFORE deleting `old_mem_ids`,
+            # so dedup shrinking to empty can never wipe existing memories without replacements.
             with store._tx(False) as conn:
-                final_memories_in, skipped_duplicate_memories = _dedupe_incoming_memories(
+                final_memories_in, skipped_duplicate_memories, review_merges = _dedupe_incoming_memories(
                     conn,
                     final_memories_in,
                     excluded_ids=set(old_mem_ids),
@@ -3589,6 +4081,12 @@ def run_historical_dream_backfill(
                     held=held,
                     review_bound=review_bound,
                 )
+            merged_needs_review_n = 0
+            if review_merges:
+                with store._tx(True) as conn:
+                    merged_needs_review_n = _merge_needs_review_evidence(
+                        conn, review_merges, now_t=now_t
+                    )
 
             if full_replacement and not partial_synthesis:
                 for mid in old_mem_ids if final_memories_in else []:
@@ -3842,6 +4340,7 @@ def run_historical_dream_backfill(
                 "episodes_preserved_richer": episodes_preserved_richer,
                 "memories": active_insertions,
                 "skipped_duplicate_memories": skipped_duplicate_memories,
+                "merged_needs_review": merged_needs_review_n,
                 "pending_review": pending_review,
                 "decisions": decisions_committed_n,
                 "project_profiles": len(final_project_profiles),
