@@ -177,8 +177,9 @@ const items = ["first","middle","other","last"].map(id=>({...f.detail,id,title:i
   project:id==="other"?"Other":"This",status:id==="last"?"reported":"verify"}));
 const changes = [];
 const when = (min,sec=0) => new Date(2026, 7, 4, 10, min,sec).toISOString();
-let pendingCoverage,failCoverage=false;
+let pendingCoverage,failCoverage=false,pendingBrief,failBrief=false,pendingRead,failRead=false;
 let historyAvailable=true,firstCalls=0,answerChanged=false,scopedCalls=0,globalCalls=0,batches=0;
+let briefCalls=[],briefReadCalls=[];
 w.fetch = async (path,opts) => {
   let value;
   if (path.endsWith("?history=true")) value = {...f.listing,items};
@@ -190,13 +191,21 @@ w.fetch = async (path,opts) => {
       request:side("ev_one","Proof on paper"),reply:side("ev_two","<img src=x> check the price")};
     value={state:"ready",as_of_ms:Date.now(),hours:72,items:answerChanged?[]:[row]};
   } else if (path.endsWith("/brief")) {
-    assert.deepEqual(JSON.parse(opts.body),{project:"This"});
-    value={as_of_ms:Date.now(),items:[
+    const scope=opts.method==="POST"?JSON.parse(opts.body).project:"";
+    if (opts.method==="POST") assert.deepEqual(JSON.parse(opts.body),{project:scope});
+    else assert.equal(opts.body,undefined);
+    briefCalls.push(scope);
+    const shouldFail=failBrief;
+    if (pendingBrief) { const gate=pendingBrief; pendingBrief=null; await gate; }
+    if (shouldFail) return {ok:false,status:403,json:async()=>({})};
+    value={as_of_ms:Date.now(),items:scope?[
       {id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting",at:when(0),until:when(30),overlaps:["peer"]},
       {id:"peer",type:"tentative",title:"Review",at:when(20),until:when(50),overlaps:["demo"]},
       {id:"later",type:"meeting",title:"Later",at:when(55),until:when(75),overlaps:["unavailable"]},
       {id:"quick",type:"meeting",title:"Check",at:when(80,5),until:when(80,33),overlaps:["tiny"]},
       {id:"tiny",type:"meeting",title:"Fold",at:when(80,30),until:when(80,55),overlaps:["quick"]},
+    ]:[
+      {id:"global",stamp:"allpin",type:"meeting",title:"All projects meeting",at:when(0),until:when(30),overlaps:[]},
     ]};
   } else if (path.endsWith("/coverage")) {
     if (opts.method==="POST") {
@@ -212,8 +221,18 @@ w.fetch = async (path,opts) => {
     batches++;
     value={total:0,items:[]};
   } else if (path.endsWith("/brief/read")) {
-    assert.deepEqual(JSON.parse(opts.body),{id:"demo",stamp:"pin",offset:0,project:"This"});
-    value={text:"Scoped source",source:"fixture"};
+    const req=JSON.parse(opts.body);
+    briefReadCalls.push(req);
+    const shouldFail=failRead;
+    if (pendingRead) { const gate=pendingRead; pendingRead=null; await gate; }
+    if (shouldFail) return {ok:false,status:403,json:async()=>({})};
+    if (req.project) {
+      assert.deepEqual(req,{id:"demo",stamp:"pin",offset:0,project:"This"});
+      value={text:"Scoped source",source:"fixture"};
+    } else {
+      assert.deepEqual(req,{id:"global",stamp:"allpin",offset:0});
+      value={text:"Global source",source:"fixture"};
+    }
   } else if (path.endsWith("/action")) {
     const item = items.find(v=>path.endsWith("/"+v.id+"/action"));
     const action = JSON.parse(opts.body);
@@ -301,10 +320,110 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   assert(!find("dialog[open]"));
   assert.equal(scopedCalls,4);
   assert.equal(globalCalls+batches,2);
+  briefCalls=[]; briefReadCalls=[];
   await click("[data-td=brief]");
-  await click("[data-td=brief-read]");
+  assert.deepEqual(briefCalls,["This"]);
+  // Background selector change must not broaden an open project brief on refresh, evidence read, or return.
+  setProject("");
+  await click("dialog [data-td=brief]");
+  assert.deepEqual(briefCalls,["This","This"]);
+  assert.match(find("dialog").textContent,/This.*更新于/);
+  assert.doesNotMatch(find("dialog").textContent,/All projects meeting/);
+  await click("dialog [data-td=brief-read]");
+  assert.equal(briefReadCalls.length,1);
+  assert.equal(briefReadCalls[0].project,"This");
   assert.match(find("dialog").textContent,/Scoped source/);
+  await click("dialog [data-td=brief]");
+  assert.deepEqual(briefCalls,["This","This","This"]);
+  assert.match(find("dialog").textContent,/This.*更新于/);
+  assert.match(find("dialog").textContent,/Scoped meeting/);
+  // Failed evidence read stops loading, offers retry and back to the same brief, and both recover cleanly.
+  failRead=true;
+  await click("dialog [data-td=brief-read]");
+  assert.match(find("dialog").textContent,/无权访问/);
+  assert.doesNotMatch(find("dialog").textContent,/正在核对/);
+  assert.ok(find("dialog [data-td=brief-read]"));
+  assert.equal(find("dialog [data-td=brief]")?.dataset.from,"brief");
+  failRead=false;
+  await click("dialog [data-td=brief-read]");
+  assert.equal(briefReadCalls.length,3);
+  assert.equal(briefReadCalls[2].project,"This");
+  assert.match(find("dialog").textContent,/Scoped source/);
+  await click("dialog [data-td=brief]");
+  failRead=true;
+  await click("dialog [data-td=brief-read]");
+  assert.match(find("dialog").textContent,/无权访问/);
+  failRead=false;
+  await click("dialog [data-td=brief]");
+  assert.deepEqual(briefCalls,["This","This","This","This","This"]);
+  assert.match(find("dialog").textContent,/This.*更新于/);
+  assert.match(find("dialog").textContent,/Scoped meeting/);
   await click("dialog [data-td=close]");
+  // Unfiltered brief behavior remains intact when opened with no project selected.
+  await click("[data-td=brief]");
+  assert.equal(briefCalls.at(-1),"");
+  assert.match(find("dialog").textContent,/全部项目.*更新于/);
+  assert.match(find("dialog").textContent,/All projects meeting/);
+  await click("dialog [data-td=brief-read]");
+  assert.equal(briefReadCalls.at(-1).project,undefined);
+  assert.match(find("dialog").textContent,/Global source/);
+  await click("dialog [data-td=brief]");
+  assert.equal(briefCalls.at(-1),"");
+  assert.match(find("dialog").textContent,/全部项目.*更新于/);
+  await click("dialog [data-td=close]");
+  // Late success or error after close or close+reopen must not reopen, alert, or overwrite newer state.
+  setProject("This");
+  await tick();
+  await click("[data-td=brief]");
+  let finishRead;
+  pendingRead=new Promise(resolve=>{finishRead=resolve;});
+  await click("dialog [data-td=brief-read]");
+  await click("dialog [data-td=close]");
+  finishRead(); await tick();
+  assert(!find("dialog[open]"));
+  assert.equal(find("#td-notice").hidden,true);
+  await click("[data-td=brief]");
+  let finishReadErr;
+  pendingRead=new Promise(resolve=>{finishReadErr=resolve;});
+  failRead=true;
+  await click("dialog [data-td=brief-read]");
+  failRead=false;
+  await click("dialog [data-td=close]");
+  setProject("");
+  await click("[data-td=brief]");
+  assert.match(find("dialog").textContent,/All projects meeting/);
+  finishReadErr(); await tick();
+  assert.match(find("dialog").textContent,/All projects meeting/);
+  assert.doesNotMatch(find("dialog").textContent,/无权访问/);
+  assert.equal(find("#td-notice").hidden,true);
+  await click("dialog [data-td=close]");
+  setProject("This");
+  await tick();
+  let finishBrief;
+  pendingBrief=new Promise(resolve=>{finishBrief=resolve;});
+  await click("[data-td=brief]");
+  await click("dialog [data-td=close]");
+  setProject("");
+  await click("[data-td=brief]");
+  assert.match(find("dialog").textContent,/All projects meeting/);
+  finishBrief(); await tick();
+  assert.match(find("dialog").textContent,/All projects meeting/);
+  assert.doesNotMatch(find("dialog").textContent,/Scoped meeting/);
+  await click("dialog [data-td=brief-read]");
+  assert.equal(briefReadCalls.at(-1).project,undefined);
+  assert.match(find("dialog").textContent,/Global source/);
+  await click("dialog [data-td=close]");
+  let finishBriefErr;
+  pendingBrief=new Promise(resolve=>{finishBriefErr=resolve;});
+  failBrief=true;
+  await click("[data-td=brief]");
+  failBrief=false;
+  await click("dialog [data-td=close]");
+  finishBriefErr(); await tick();
+  assert(!find("dialog[open]"));
+  assert.equal(find("#td-notice").hidden,true);
+  setProject("This");
+  await tick();
   await click('[data-id="middle"]');
   await click('#td-work [data-td="ignore"]');
   assert.match(find("dialog").textContent,/确认忽略/);
