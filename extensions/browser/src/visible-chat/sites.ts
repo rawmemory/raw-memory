@@ -192,6 +192,7 @@ export function readAiPage(doc: Document, rawUrl: string): AiPage | null {
   const ids = new Set<string>();
   const rendered = new Set<string>();
   let characters = 0;
+  let generating = false;
   let lastPosition = -1;
   let incomplete = Boolean(root.querySelector(
     '[data-has-more="true"], [data-virtualized="true"], [data-virtualized-turn], [data-testid="load-more-messages"]',
@@ -230,6 +231,13 @@ export function readAiPage(doc: Document, rawUrl: string): AiPage | null {
       if (column && column.getAttribute('data-conv-id') !== session) return null;
     }
     const author = el.matches(user);
+    const row = site.row ? el.closest(site.row) : null;
+    // A blank, duplicate or not-yet-identified answer may get skipped below.
+    // Its visible generating state still gates the entire export.
+    const pending = !author && (el.matches(PENDING) || Boolean(row?.matches(PENDING)) ||
+      hasVisibleStatus(row ?? el, PENDING)
+      || Boolean(row?.matches('[data-talvt-turn-state]:not([data-talvt-turn-state="complete"])')));
+    generating ||= pending;
     const conflict = provider === 'kimi'
       ? author ? '.segment-assistant,.chat-content-item-assistant' : '.segment-user,.chat-content-item-user'
       : provider === 'qwen'
@@ -241,14 +249,13 @@ export function readAiPage(doc: Document, rawUrl: string): AiPage | null {
       continue;
     }
     const other = opposing(author ? 'assistant' : 'user');
-    if (author === el.matches(assistant) || el.matches(other) || el.querySelector(other)
-      || (provider === 'chatgpt' && el.querySelector(author ? CHATGPT_ANSWER : CHATGPT_PROMPT))) {
+    if (author === el.matches(assistant) || el.matches(other)
+      || [...el.querySelectorAll(other + ', ' + (author ? assistant : user))].some(node => !excludedMessage(node))) {
       incomplete = true;
       continue;
     }
     // Message metadata can live on a surrounding row. Never inherit a session
     // timestamp or ID from a container holding multiple messages.
-    const row = site.row ? el.closest(site.row) : null;
     let position: number | undefined;
     if (provider === 'yuanbao') {
       const source = row ?? el;
@@ -313,9 +320,6 @@ export function readAiPage(doc: Document, rawUrl: string): AiPage | null {
       incomplete = true;
       continue;
     }
-    const pending = !author && (el.matches(PENDING) || Boolean(row?.matches(PENDING)) ||
-      hasVisibleStatus(el, PENDING)
-      || Boolean(row?.matches('[data-talvt-turn-state]:not([data-talvt-turn-state="complete"])')));
     const gemini = provider === 'gemini-web' && author;
     const body = turnBody(el, rawUrl, gemini);
     // A native, image-only turn still exists if the preview is unavailable.
@@ -343,7 +347,7 @@ export function readAiPage(doc: Document, rawUrl: string): AiPage | null {
   // Never mix absolute row numbers and offsets within a partial render.
   if (turns.some(t => t.rendered_index !== undefined) && turns.some(t => t.rendered_index === undefined)) return null;
   const last = turns.at(-1)!;
-  if (hasVisibleStatus(doc, STOP)) {
+  if (hasVisibleStatus(doc, STOP) || (generating && !turns.some(turn => turn.pending))) {
     last.pending = true;
     incomplete = true;
   }
