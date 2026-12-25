@@ -72,37 +72,47 @@ _WITHDRAWAL = re.compile(
 )
 _CONFIRM = re.compile(r"确认|\bconfirm(?:ation)?\b", re.I)
 _APPROVE = re.compile(r"审批|批准|\bapprov(?:e|al)\b", re.I)
-_QUOTED = re.compile(r"""["“”「」『』‘]|`+|(?<![a-zA-Z])'""")
+# Ignore word-internal apostrophes. After a word, a single quote may
+# close a quotation but must not start one (as in a plural possessive).
+_QUOTED = re.compile(
+    r"""["“”「」『』‘]|`+|(?<![a-zA-Z0-9_])'|(?P<end>['’](?![a-zA-Z0-9_]))"""
+)
 _CLOSE = {'"': '"', "'": "'", "“": "”", "「": "」", "『": "』", "‘": "’"}
 
 
-def _outside_quotes(line: str, closing: str) -> tuple[str, str]:
-    """Carry open quotes across lines without shifting source offsets."""
-    if closing:
-        right = line.find(closing)
-        if right < 0:
-            return "", closing
-        right += len(closing)
-        line = " " * right + line[right:]
+def _outside_quotes(line: str, closing: list[str]) -> str:
+    """Carry nested quotes across lines in one pass, preserving offsets."""
     pieces = []
     start = 0
-    while m := _QUOTED.search(line, start):
-        end = m[0] if m[0].startswith('`') else _CLOSE.get(m[0])
+    for m in _QUOTED.finditer(line):
+        mark = m[0]
+        if closing:
+            if mark == closing[-1]:
+                closing.pop()
+                if not closing:
+                    pieces.append(" " * (m.end() - start))
+                    start = m.end()
+            elif _CLOSE.get(mark) == closing[-1]:
+                # Only another opener of this pair can hide its closer.
+                closing.append(closing[-1])
+            continue
+        if m.lastgroup == "end":
+            continue
+        end = mark if mark.startswith("`") else _CLOSE.get(mark)
         if end is None:
-            return "", ""
-        right = line.find(end, m.end())
-        if right < 0:
-            return "".join([*pieces, line[start:m.start()]]), end
-        right += len(end)
-        pieces.extend((line[start:m.start()], " " * (right - m.start())))
-        start = right
-    return ("".join([*pieces, line[start:]]) if pieces else line), ""
+            return ""
+        pieces.append(line[start:m.start()])
+        start = m.start()
+        closing.append(end)
+    if not closing:
+        pieces.append(line[start:])
+    return "".join(pieces)
 
 
 def _statements(text: str) -> Iterator[tuple[int, str]]:
     offset = 0
     fence = ""
-    closing = ""
+    closing: list[str] = []
     for line in text.splitlines(keepends=True):
         start = offset
         offset += len(line)
@@ -116,7 +126,7 @@ def _statements(text: str) -> Iterator[tuple[int, str]]:
             continue
         if not closing and clean.startswith((">", "│", "|")):
             continue
-        visible, closing = _outside_quotes(line, closing)
+        visible = _outside_quotes(line, closing)
         for part in _STATEMENT.finditer(visible):
             yield start + part.start(), part[0].replace("’", "'")
 
