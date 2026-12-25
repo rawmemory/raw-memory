@@ -87,3 +87,42 @@ def test_explicit_calendar_zone_disagrees_with_the_declared_day(store):
     add(store, "meeting", NOW + 2 * HOUR, kind="calendar_event", end=NOW + 4 * HOUR,
         all_day=True, start_local_date="2026-05-01")
     assert not context_brief.build_brief(store)["items"]
+
+
+@pytest.mark.parametrize("condition", ["invalid_lead", "invalid_secondary", "local_only", "expired", "deleted"])
+def test_every_decision_citation_must_have_valid_current_metadata(tmp_path, condition):
+    now = context_brief.now_ms()
+    with closing(HubStore(tmp_path)) as hub:
+        for i in (1, 2, 3):
+            hub.ingest_event({
+                "id": f"ev_note{i}", "source": "notes.manual", "kind": "note", "actor": "self",
+                "project": "paper-kites", "t_start": now - 4000 + i, "context": {"fixture": True},
+                "privacy": {"tier": "shareable"}, "content": {"text": f"Example {i}"},
+                "provenance": {"connector": "fixture", "source_id": str(i)},
+            })
+        decision = {"project": "paper-kites", "authority": "user_confirmed", "valid_at": now - 500}
+        hub.commit_curation_batch({"curator_agent": "owner", "decisions": [
+            dict(decision, topic="paper", statement="Use linen", evidence_ids=["ev_note1", "ev_note2"]),
+            dict(decision, topic="ink", statement="Use blue", evidence_ids=["ev_note3"]),
+        ]}, sync_md=False)
+        before = context_brief.build_brief(hub)
+        assert len(before["items"]) == 2
+        pin = next(row for row in before["items"] if row["title"] == "Use linen")
+        if condition == "local_only":
+            hub.update_raw_privacy("ev_note1", "local_only")
+        elif condition == "deleted":
+            hub.delete_raw("ev_note1")
+        else:
+            with hub._tx(True) as db:
+                if condition == "expired":
+                    db.execute("UPDATE raw_events SET valid_until=? WHERE id='ev_note1'", (now - 500,))
+                else:
+                    db.execute(
+                        "UPDATE raw_events SET event_json=json_set(event_json,'$.context',json('[1]')) WHERE id=?",
+                        ("ev_note2" if condition == "invalid_lead" else "ev_note1",),
+                    )
+        for options in ({}, {"project": "paper-kites"}, {"cloud": True}):
+            brief = context_brief.build_brief(hub, **options)
+            assert [row["title"] for row in brief["items"]] == ["Use blue"]
+        with pytest.raises(HubStoreError, match="Brief changed"):
+            context_brief.read_citation(hub, pin["id"], pin["stamp"])

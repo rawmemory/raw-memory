@@ -260,7 +260,8 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
         rows = conn.execute(
             f"""SELECT r.* FROM json_each(?) x CROSS JOIN raw_events r
                 WHERE r.id=x.value AND {_eligible(now, 'r')}
-                  AND (? IS NULL OR (r.project=? AND json_valid(r.event_json) AND
+                  AND json_valid(r.event_json) AND json_type(r.event_json,'$.context')='object'
+                  AND (? IS NULL OR (r.project=? AND
                        COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0))
                 ORDER BY r.t_start DESC,r.id""", (compact_json(ids), project, project),
         ).fetchall()
