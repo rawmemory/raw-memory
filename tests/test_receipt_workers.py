@@ -293,3 +293,105 @@ def test_large_valid_reply_uses_multiple_pipe_reads(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workers, "_inspect_file", no_fallback)
     assert list(workers.ordered(root, [job], 0, end)) == [expected]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+def test_abrupt_parent_exit_releases_a_blocked_decoder(tmp_path):
+    """Keep stdin busy in an isolated worker even after its controller dies."""
+    import fcntl
+    import signal
+    import subprocess
+    import sys
+
+    root = tmp_path / "data"
+    root.mkdir()
+    sample = tmp_path / "rollout-blocked.jsonl.zst"
+    sample.write_bytes(b"fixture")
+    # A private test decoder holds a lock until its process exits. Probing
+    # the lock also works when a container init hasn't reaped a zombie yet.
+    decoder = tmp_path / "zstd"
+    decoder.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, pathlib, time\n"
+        "parent = pathlib.Path(__file__).parent\n"
+        "lock = (parent/'held').open('a')\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "(parent/'ready').touch()\n"
+        "time.sleep(30)\n"
+    )
+    decoder.chmod(0o700)
+    controller = """
+import json, os, sys
+from pathlib import Path
+from context_collectors.capture_rollouts import _reader
+base = Path(sys.argv[1])
+path = base / 'rollout-blocked.jsonl.zst'
+st = path.stat()
+with _reader() as proc:
+    print(proc.pid, flush=True)
+    request = [str(base / 'data'), 0, 1, st.st_mtime_ns, st.st_ino, st.st_size, str(path)]
+    proc.stdin.write((json.dumps(request) + '\\n').encode())
+    sys.stdin.readline()
+    os._exit(0)
+"""
+    env = {**os.environ, "PATH": f"{tmp_path}:{Path(sys.executable).parent}:{os.environ['PATH']}"}
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", controller, str(tmp_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+    ) as owner:
+        reader = int(owner.stdout.readline())
+        try:
+            deadline = time.monotonic() + 12
+            while not (tmp_path / "ready").is_file():
+                assert time.monotonic() < deadline, "worker did not reach the synthetic decoder"
+                time.sleep(0.02)
+            assert os.getpgid(reader) == reader == os.getsid(reader)
+            with (tmp_path / "held").open() as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                owner.stdin.close()
+                assert owner.wait(timeout=5) == 0
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        assert time.monotonic() < deadline, "decoder outlived the audit owner"
+                        time.sleep(0.02)
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+            try:
+                if os.getpgid(reader) == reader == os.getsid(reader):
+                    os.killpg(reader, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+@pytest.mark.parametrize("suffix,size", [(".jsonl.zst", 8), (".jsonl", 4 * 1024**2)])
+def test_serial_owner_check_is_interruptible_without_changing_cli(tmp_path, monkeypatch, suffix, size):
+    from threading import Event
+
+    from context_collectors import capture_rollouts
+
+    monkeypatch.setattr(capture_audit.os, "cpu_count", lambda: 2)
+    jobs = [(0, 1, size, tmp_path / ("rollout-1" + suffix))]
+    calls = []
+
+    def isolated(root, items, start, end, *, single=False):
+        calls.append((items, single))
+        yield [0, [], 0, 0]
+
+    monkeypatch.setattr(capture_rollouts, "ordered", isolated)
+    monkeypatch.setattr(capture_audit, "_inspect_file", lambda *a: "serial")
+    cancel = Event()
+    with capture_audit.stop_comparison_on(cancel):
+        assert list(capture_audit._receipts(tmp_path, jobs, 0, 1)) == [[0, [], 0, 0]]
+        assert calls == [(jobs, True)]
+        cancel.set()
+        with pytest.raises(capture_audit._Blocked):
+            capture_audit._check(tmp_path, "ai_chat")
+    assert list(capture_audit._receipts(tmp_path, jobs, 0, 1)) == ["serial"]
+    assert len(calls) == 1

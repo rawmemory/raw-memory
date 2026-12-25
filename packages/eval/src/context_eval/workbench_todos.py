@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from threading import Lock
+from threading import Event, Lock
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field, field_validator
 
+from context_collectors.capture_audit import stop_comparison_on
 from context_hub.context_audit import report
 from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
@@ -219,15 +221,42 @@ def build_todo_router(
             audit_lock.release()
 
     @api.post("/sources/compare")
-    def compare_source(body: capture.CompareSource) -> dict[str, Any]:
+    async def compare_source(request: Request, body: capture.CompareSource) -> dict[str, Any]:
         if body.collector not in capture.capture_windows(todos.hub, source_checks):
             raise HTTPException(403, "Unavailable for this archive")
-        if not audit_lock.acquire(blocking=False):
+        stopped = Event()
+
+        async def listen(*, task_status: anyio.abc.TaskStatus[None]) -> None:
+            # FastAPI already consumed the validated JSON body. Wait for
+            # disconnect without another timer, job ID or cancellation API.
+            try:
+                task_status.started()
+                while (await request.receive())["type"] != "http.disconnect":
+                    # A replayed body frame is not a disconnect. Do not spin
+                    # on middleware that keeps returning the completed body.
+                    await anyio.sleep(0.05)
+            finally:
+                stopped.set()
+
+        def run() -> dict[str, Any] | None:
+            # Keep ownership with the worker even if its awaiting task exits.
+            if not audit_lock.acquire(blocking=False):
+                return None
+            try:
+                with stop_comparison_on(stopped):
+                    return capture.compare(todos.hub, body.collector, body.provider)
+            finally:
+                audit_lock.release()
+
+        async with anyio.create_task_group() as group:
+            await group.start(listen)
+            try:
+                result = await anyio.to_thread.run_sync(run)
+            finally:
+                group.cancel_scope.cancel()
+        if result is None:
             raise HTTPException(409, "audit_busy")
-        try:
-            return capture.compare(todos.hub, body.collector, body.provider)
-        finally:
-            audit_lock.release()
+        return result
 
     @api.post("/sources/search")
     def search_sources(body: Lookup) -> dict[str, Any]:

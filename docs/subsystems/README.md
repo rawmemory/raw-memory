@@ -213,7 +213,10 @@ Accept at most one named local provider for AI chat, defaulting to Codex.
 Accept no paths or time ranges. Return a closed set of states and named integer
 counts. Keep missing samples, unreadable sources, partial comparisons,
 withdrawals and time-only matches distinct. No live source checks in sample
-or foreign archives. Test with `uv run pytest tests/test_owner_capture.py`.
+or foreign archives. Leaving a pending comparison aborts its request. On
+disconnect the worker stops at a cancellation checkpoint and drops counts.
+Keep the shared audit lock until the worker exits. Do not cancel other reads.
+Test with `uv run pytest tests/test_owner_capture.py`.
 
 For voice, `capture_voice_history.py` checks retained cloud sync checkpoints
 in the same local SQL snapshot. Use no checkpoint key as a path. Never open a
@@ -244,9 +247,13 @@ readers. Only the parent reads the index. Use the normal parser and redaction
 in each reader. Replies carry only counts, identifier and text digests,
 timestamps, roles, flags and source order. Recheck file identity in input
 order before counting.
-Stop the reader groups on pause, including any decompression children, and
-discard results. On a transport failure resume serially at the first
-unreported file. Small archives stay serial. Verify with
+Stop the reader groups on pause or cancellation, including decompression
+children. A pipe owned by the parent also ends each isolated group if the
+controller dies mid-file. Drop incomplete results. On transport failure,
+resume serially at the first unreported file. Small archives stay serial.
+A cancellable POSIX owner check with a compressed input or any input at
+least 4 MiB uses one supervised reader even below the parallel threshold.
+Verify with
 `uv run pytest tests/test_receipt_workers.py tests/test_capture_audit.py`.
 
 `context_hub/todo_routing.py` verifies project, workspace, device and

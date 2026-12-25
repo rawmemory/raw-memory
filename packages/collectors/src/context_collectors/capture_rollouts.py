@@ -19,6 +19,7 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from threading import Thread
 
 from .capture_audit import _Blocked, _check, _inspect_file
 
@@ -29,7 +30,22 @@ _TIMEOUT = 120
 _ERRORS = {"changed_during_read", "incomplete_read", "read_errors"}
 
 
+def _watch_owner(fd: int) -> None:
+    # The controller is the only writer. stdin can stay busy inside a
+    # decoder, so its EOF alone cannot bound the lifetime of this group.
+    try:
+        os.read(fd, 1)
+    finally:
+        pid = os.getpid()
+        if pid == os.getpgrp() == os.getsid(0):
+            os.killpg(pid, signal.SIGKILL)
+        os._exit(1)
+
+
 def _worker() -> None:
+    owner = int(os.environ.pop("_RECEIPT_OWNER_FD"))
+    os.set_inheritable(owner, False)
+    Thread(target=_watch_owner, args=(owner,), daemon=True).start()
     for request in sys.stdin.buffer:
         root, start, end, mtime, inode, size, path = json.loads(request)
         try:
@@ -79,15 +95,22 @@ def _reader():
         if key in os.environ
     }
     cmd = [sys.executable, "-I", "-B", "-m", "context_collectors.capture_rollouts"]
-    with subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        start_new_session=True,
-        bufsize=0,
-    ) as proc:
+    with ExitStack() as lifetime:
+        owner, keepalive = os.pipe()
+        lifetime.callback(os.close, keepalive)
+        try:
+            proc = lifetime.enter_context(subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={**env, "_RECEIPT_OWNER_FD": str(owner)},
+                pass_fds=(owner,),
+                start_new_session=True,
+                bufsize=0,
+            ))
+        finally:
+            os.close(owner)
         try:
             yield proc
         finally:
@@ -102,13 +125,15 @@ def _reader():
                         os.killpg(proc.pid, signal.SIGKILL)
 
 
-def _readers(root: Path, jobs: list, start: int, end: int) -> Iterator:
+def _readers(root: Path, jobs: list, start: int, end: int, single: bool) -> Iterator:
     sent = done = ready_bytes = 0
     active = {}
     ready = {}
     with ExitStack() as lifetime:
         sel = lifetime.enter_context(selectors.DefaultSelector())
-        idle = [lifetime.enter_context(_reader()) for _ in range(min(len(jobs), _WORKERS))]
+        _check(root, "ai_chat")
+        limit = min(len(jobs), 1 if single else _WORKERS)
+        idle = [lifetime.enter_context(_reader()) for _ in range(limit)]
         while done < len(jobs):
             # A large transcript should not stall every reader. Bound both
             # the number of out-of-order files and their serialized size.
@@ -149,11 +174,11 @@ def _readers(root: Path, jobs: list, start: int, end: int) -> Iterator:
                 done += 1
 
 
-def ordered(root: Path, jobs: list, start: int, end: int) -> Iterator:
+def ordered(root: Path, jobs: list, start: int, end: int, *, single: bool = False) -> Iterator:
     """Commit in input order. If transport fails, resume at the first unreported file."""
     done = 0
     try:
-        for result in _readers(root, jobs, start, end):
+        for result in _readers(root, jobs, start, end, single):
             yield result
             done += 1
         return
