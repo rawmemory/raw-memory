@@ -193,3 +193,26 @@ it('does not leave a stale pending message when the queue is empty', async () =>
   expect(el('message').textContent).not.toContain('Waiting for delivery');
   expect(el('undo').hidden).toBe(false);
 });
+
+
+it.each([
+  { page: { truncated: true }, snapshot: 'Partial page saved' },
+  { page: { contentSource: 'metadata' as const }, snapshot: 'Page metadata saved' },
+])('identifies the scope of a saved snapshot ($snapshot)', async ({ page, snapshot }) => {
+  await mount({ enabled: true, page: { ...page, captureStage: undefined, hasSelection: false } });
+  expect(el('snapshot').textContent).toContain(snapshot);
+  expect(el('pin').classList.contains('primary')).toBe(true);
+  expect(el('queue').hidden).toBe(true);
+});
+
+it('preserves explicit clip withdrawal across a site pause', async () => {
+  const { runtime } = await mount({ enabled: true });
+  el('clip').click();
+  await tick();
+  el('block').click();
+  await tick();
+  expect(el('undo').hidden).toBe(false);
+  el('undo').click();
+  await tick();
+  expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
+});

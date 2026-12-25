@@ -18,16 +18,25 @@ let domain = '';
 let pinStatus: 'none' | 'marked' | 'queued' = 'none';
 let lastClip: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> & { clipTabId?: number }) | undefined;
 
-function feedback(text = '', clip?: typeof lastClip) {
-  lastClip = clip;
+function feedback(text = '') {
   el('feedback').textContent = text;
   el('receipt').hidden = !text;
-  el('undoClipBtn').hidden = !clip?.sourceId;
+}
+
+// An unrelated action or a round trip to settings must not remove Undo.
+function clipReceipt(text = '', clip?: typeof lastClip) {
+  lastClip = clip;
+  el('clipFeedback').textContent = text;
+  el('clipReceipt').hidden = el('undoClipBtn').hidden = !clip?.sourceId;
 }
 
 function showNote(visible: boolean) {
   el('noteBox').hidden = !visible;
+  const label = visible ? '取消批注' : '添加批注';
   el('noteBtn').setAttribute('aria-expanded', String(visible));
+  el('noteBtn').setAttribute('aria-label', label);
+  el('noteBtn').title = label;
+  el('noteLabel').textContent = visible ? '取消批注' : '批注';
   if (visible) input('pinNote').focus();
 }
 
@@ -67,7 +76,7 @@ async function showPage(tab?: chrome.tabs.Tab) {
     input('pinNote').value = '';
     showNote(false);
   }
-  currentTab = tab;
+  currentTab = tab ? { ...tab } : undefined;
   const url = tab?.url || '';
   const web = !tab?.incognito && /^https?:\/\//i.test(url) && tab?.id !== undefined;
   domain = web ? extractDomain(url) : '';
@@ -76,7 +85,9 @@ async function showPage(tab?: chrome.tabs.Tab) {
   const pin = button('captureBtn');
   const block = button('blockDomainBtn');
   pin.hidden = pin.disabled = block.hidden = block.disabled = true;
-  el('noteBtn').hidden = el('selectionClipBox').hidden = el('noteBox').hidden = true;
+  el('noteBtn').hidden = el('selectionClipBox').hidden = true;
+  showNote(false);
+  button('clipSelectionBtn').disabled = true;
   el('selectionPreview').textContent = '';
   el('diagnostics').textContent = '';
   const meta = el('pageMeta');
@@ -133,9 +144,11 @@ async function showPage(tab?: chrome.tabs.Tab) {
   pin.disabled = !!site || marked;
   pin.classList.toggle('marked', marked);
   el('pinLabel').textContent = pinStatus === 'queued' ? '标记待补传' : marked ? '已标为重要' : '标为重要';
-  el('noteBtn').hidden = pin.disabled && !page.hasSelection;
+  const canClip = page.hasSelection && lastClip?.clipTabId !== tab.id;
+  el('noteBtn').hidden = pin.disabled && !canClip;
   showNote(!el('noteBtn').hidden && !!input('pinNote').value);
-  if (page.hasSelection) {
+  if (canClip) {
+    button('clipSelectionBtn').disabled = false;
     el('selectionPreview').textContent = page.selectionPreview || '';
     el('selectionClipBox').hidden = false;
   }
@@ -143,14 +156,19 @@ async function showPage(tab?: chrome.tabs.Tab) {
 
 function showQueue(queued: number, lost: number) {
   const notice = el('queueNotice');
-  notice.hidden = !queued && !lost;
+  el('queueDetails').hidden = !queued && !lost;
   notice.toggleAttribute('data-lost', lost > 0);
   notice.textContent = [
     queued && queued + ' 条记录待补传',
     lost && '队列曾超限，累计丢弃 ' + lost + ' 条',
   ].filter(Boolean).join(' · ');
   el('spool').textContent = '待补传 ' + queued + ' 条 · 已屏蔽 ' + settings.blockedDomains.length + ' 个域名';
-  button('flushBtn').disabled = !queued;
+  button('flushBtn').hidden = button('flushBtn').disabled = !queued;
+}
+
+function showConnection(online: boolean) {
+  button('openBtn').hidden = button('openBtn').disabled = !online;
+  button('retryBtn').hidden = online;
 }
 
 async function refresh() {
@@ -165,17 +183,19 @@ async function refresh() {
     workbench = String(res.activeHubUrl || settings.hubUrl).replace(/\/+$/, '');
     status.textContent = res.online ? '本机在线' : '本机离线';
     status.dataset.state = res.online ? 'online' : 'offline';
-    button('openBtn').disabled = !res.online;
+    showConnection(!!res.online);
     showQueue(res.queuedCount ?? 0, res.lostCount ?? 0);
     await showPage(tab);
     button('settingsBtn').disabled = false;
   } catch {
     status.textContent = '连接异常';
     status.dataset.state = 'error';
-    el('pageMeta').textContent = '无法确认采集状态，请重新打开扩展';
-    for (const id of ['openBtn', 'captureBtn', 'blockDomainBtn', 'clipSelectionBtn', 'settingsBtn']) {
-      button(id).disabled = true;
-    }
+    showConnection(false);
+    await showPage();
+    el('curDomain').textContent = '当前网页';
+    el('pageMeta').textContent = '无法确认采集状态，请重试';
+    button('settingsBtn').disabled = true;
+    el('queueDetails').hidden = true;
   }
 }
 
@@ -195,7 +215,12 @@ function renderSettings() {
   }
   dwell.value = value;
   select('clipPrivacyTier').value = settings.clipPrivacyTier || 'auto';
+  const endpoint = select('endpoint');
+  endpoint.value = settings.hubUrl;
+  if (endpoint.selectedIndex < 0) endpoint.value = '';
   input('hubUrl').value = settings.hubUrl;
+  input('hubUrl').hidden = !!endpoint.value;
+  input('hubUrl').removeAttribute('aria-invalid');
   input('ownerToken').placeholder = settings.ownerToken ? '已设置，留空保留' : '本机默认免填';
   el('clearTokenRow').hidden = !settings.ownerToken;
   input('clearToken').checked = false;
@@ -218,9 +243,12 @@ async function saveSettings() {
     if (key === 'trackFeed' && !feedProfiles.length) continue;
     if (toggle(key).checked !== settings[key]) patch[key] = toggle(key).checked;
   }
-  const hubUrl = input('hubUrl').value.trim();
+  const hubUrl = select('endpoint').value || input('hubUrl').value.trim();
   if (hubUrl !== settings.hubUrl) {
     if (!/^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/?$/i.test(hubUrl) || !URL.canParse(hubUrl)) {
+      (el('connection') as HTMLDetailsElement).open = true;
+      input('hubUrl').setAttribute('aria-invalid', 'true');
+      input('hubUrl').focus();
       feedback('请输入有效的本机服务地址');
       return;
     }
@@ -245,20 +273,31 @@ async function saveSettings() {
   await refresh();
 }
 
+let vaultRequest = 0;
+
 async function refreshVault() {
+  const request = ++vaultRequest;
   const pair = button('pairVaultBtn');
   const fill = button('pullFillBtn');
   const badge = el('vaultPairBadge');
-  pair.disabled = fill.disabled = true;
-  badge.textContent = '检查绑定状态…';
-  const state = await chrome.runtime.sendMessage({ type: 'VAULT_PAIR_STATUS' }).catch(() => null);
-  if (!state?.online && !state?.pending) {
-    badge.textContent = '未连接到本机 Vault';
+  pair.hidden = fill.hidden = pair.disabled = fill.disabled = true;
+  button('retryVaultBtn').hidden = el('manualFill').hidden = true;
+  input('blindGrantToken').disabled = button('blindFillBtn').disabled = true;
+  if (!domain) {
+    badge.textContent = '此页面不支持填表，请打开普通网页';
     return;
   }
-  pair.hidden = !!state.paired;
-  pair.disabled = !!state.paired;
-  fill.disabled = !state.paired || !domain;
+  badge.textContent = '检查绑定状态…';
+  const state = await chrome.runtime.sendMessage({ type: 'VAULT_PAIR_STATUS' }).catch(() => null);
+  if (request !== vaultRequest || !vault().open) return;
+  if (!state?.online && !state?.pending) {
+    badge.textContent = '未连接到本机 Vault';
+    button('retryVaultBtn').hidden = false;
+    return;
+  }
+  pair.hidden = pair.disabled = !!state.paired;
+  fill.hidden = fill.disabled = !state.paired;
+  el('manualFill').hidden = input('blindGrantToken').disabled = button('blindFillBtn').disabled = false;
   badge.textContent = state.paired ? '已绑定' : state.pending ? '等待确认' : '尚未绑定';
   pair.textContent = state.pending ? '去确认绑定' : '绑定自动填表';
 }
@@ -285,13 +324,15 @@ async function capture(clip: boolean) {
   note.value = '';
   showNote(false);
   if (clip) {
-    feedback(res.spooled ? '已暂存，待补传' : '已剪藏选中文字',
+    feedback();
+    clipReceipt(res.spooled ? '剪藏待补传' : '已剪藏选中文字',
       { sourceId: res.sourceId, activeHubUrl: res.activeHubUrl, clipTabId: tab.id });
   } else {
     pinStatus = res.spooled ? 'queued' : 'marked';
     feedback();
   }
   await refresh();
+  if (clip) button('undoClipBtn').focus();
 }
 
 async function changeDomain() {
@@ -323,13 +364,15 @@ async function fillVault(manual: boolean) {
 function action(id: string, run: () => Promise<void>) {
   const btn = button(id);
   btn.addEventListener('click', async () => {
-    if (btn.dataset.busy) return;
+    if (btn.dataset.busy || btn.hidden || btn.disabled) return;
     btn.dataset.busy = '1';
+    btn.setAttribute('aria-busy', 'true');
     try {
       await run();
     } catch {
       feedback('操作未完成，请重新打开扩展后重试');
     } finally {
+      btn.removeAttribute('aria-busy');
       delete btn.dataset.busy;
     }
   });
@@ -339,6 +382,11 @@ document.addEventListener('DOMContentLoaded', () => {
   void refresh();
   button('settingsBtn').addEventListener('click', () => switchView(true));
   button('backBtn').addEventListener('click', () => switchView(false));
+  button('queueDetails').addEventListener('click', () => {
+    switchView(true);
+    (el('connection') as HTMLDetailsElement).open = true;
+    el('connection').querySelector('summary')?.focus();
+  });
   button('noteBtn').addEventListener('click', () => {
     if (!el('noteBox').hidden) input('pinNote').value = '';
     showNote(el('noteBox').hidden);
@@ -348,11 +396,36 @@ document.addEventListener('DOMContentLoaded', () => {
       if (detail.open) detail.scrollIntoView?.({ block: 'nearest' });
     });
   }
-  for (const port of [8741, 8765]) {
-    button('preset' + port).addEventListener('click', () => {
-      input('hubUrl').value = 'http://127.0.0.1:' + port;
-    });
-  }
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+    if (!el('settingsView').hidden) {
+      const detail = document.activeElement?.closest('details[open]');
+      if (detail instanceof HTMLDetailsElement) {
+        detail.open = false;
+        detail.querySelector('summary')?.focus();
+      } else {
+        switchView(false);
+      }
+    } else if (!el('noteBox').hidden) {
+      button('noteBtn').click();
+      button('noteBtn').focus();
+    } else return;
+    event.preventDefault();
+  });
+  select('endpoint').addEventListener('change', () => {
+    const field = input('hubUrl');
+    field.hidden = !!select('endpoint').value;
+    field.removeAttribute('aria-invalid');
+    feedback();
+    if (!field.hidden) field.select();
+  });
+  input('hubUrl').addEventListener('input', () => input('hubUrl').removeAttribute('aria-invalid'));
+  action('retryBtn', async () => {
+    feedback();
+    await refresh();
+    if (!button('openBtn').hidden) button('openBtn').focus();
+    else if (el('status').dataset.state === 'offline') feedback('请打开本机 Raw Memory 后重试');
+  });
   action('openBtn', async () => {
     await chrome.tabs.create({ url: workbench + '/#channels/browser' });
   });
@@ -362,21 +435,37 @@ document.addEventListener('DOMContentLoaded', () => {
   action('clipSelectionBtn', () => capture(true));
   action('undoClipBtn', async () => {
     if (!lastClip?.sourceId) return;
-    const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', ...lastClip }).catch(() => null);
-    const success = res?.removedFromSpool && !res?.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏';
-    feedback(res?.ok ? success : '未能撤销，请重试', res?.ok ? undefined : lastClip);
-    if (res?.ok) await refresh();
+    const clip = lastClip;
+    const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', ...clip }).catch(() => null);
+    if (lastClip !== clip) return;
+    if (!res?.ok) return clipReceipt('未能撤销，请重试', clip);
+    clipReceipt();
+    feedback(res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏');
+    await refresh();
+    if (!el('selectionClipBox').hidden) button('clipSelectionBtn').focus();
   });
   action('flushBtn', async () => {
     const res = await chrome.runtime.sendMessage({ type: 'FLUSH_SPOOL' });
-    if (typeof res?.sent !== 'number') return feedback('补传失败，请检查本机连接');
-    feedback('已补传 ' + res.sent + ' 条，剩余 ' + res.remaining + ' 条');
+    if (typeof res?.sent !== 'number' || typeof res.remaining !== 'number') {
+      return feedback('补传结果未知，请检查本机连接');
+    }
+    if (lastClip && res.remaining === 0) clipReceipt('上次剪藏', lastClip);
+    feedback(res.sent ? '已补传 ' + res.sent + ' 条，剩余 ' + res.remaining + ' 条' :
+      res.remaining ? '仍有 ' + res.remaining + ' 条待补传，请检查本机连接' : '当前没有待补传记录');
     await refresh();
   });
   vault().addEventListener('toggle', () => {
     if (vault().open) void refreshVault();
-    else input('blindGrantToken').value = '';
+    else {
+      vaultRequest++;
+      (el('manualFill') as HTMLDetailsElement).open = false;
+      input('blindGrantToken').value = '';
+    }
   });
+  el('manualFill').addEventListener('toggle', () => {
+    if (!(el('manualFill') as HTMLDetailsElement).open) input('blindGrantToken').value = '';
+  });
+  action('retryVaultBtn', refreshVault);
   action('pairVaultBtn', async () => {
     const result = await chrome.runtime.sendMessage({ type: 'VAULT_PAIR_START' });
     if (!result?.ok) return feedback('未能发起授权，请检查本机连接');

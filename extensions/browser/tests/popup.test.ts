@@ -14,6 +14,13 @@ async function mount(options: {
   incognito?: boolean;
   page?: Partial<PageLiveStatus> | null;
   settings?: Partial<ExtensionSettings>;
+  queued?: number;
+  lost?: number;
+  offline?: boolean;
+  unavailable?: boolean;
+  vaultOffline?: boolean;
+  paired?: boolean;
+  undoFails?: boolean;
 } = {}) {
   const tab = { id: 7, url: options.url ?? 'https://reading.example/article', incognito: !!options.incognito };
   const settings = { ...DEFAULT_SETTINGS, ...options.settings };
@@ -25,12 +32,16 @@ async function mount(options: {
   const runtime = vi.fn(async (msg: { type: string; patch?: Partial<ExtensionSettings> }) => {
     switch (msg.type) {
       case 'GET_STATUS':
-        return { online: true, activeHubUrl: settings.hubUrl, queuedCount: 0, lostCount: 0, settings: { ...settings } };
+        if (options.unavailable) throw new Error('fixture failure');
+        return { online: !options.offline, activeHubUrl: settings.hubUrl,
+          queuedCount: options.queued || 0, lostCount: options.lost || 0, settings: { ...settings } };
+      case 'FLUSH_SPOOL':
+        return { sent: 0, remaining: options.queued || 0 };
       case 'SAVE_CONFIG':
         Object.assign(settings, msg.patch);
         return { settings: { ...settings } };
-      case 'VAULT_PAIR_STATUS': return { online: true, paired: false, pending: false };
-      case 'REVOKE_EVENT': return { ok: true };
+      case 'VAULT_PAIR_STATUS': return { online: !options.vaultOffline, paired: !!options.paired, pending: false };
+      case 'REVOKE_EVENT': return { ok: !options.undoFails };
       default: return { ok: false };
     }
   });
@@ -49,7 +60,7 @@ async function mount(options: {
   await import('../src/popup');
   document.dispatchEvent(new Event('DOMContentLoaded'));
   await settle();
-  return { runtime, send, create };
+  return { runtime, send, create, tab };
 }
 
 afterEach(() => {
@@ -216,4 +227,132 @@ it('distinguishes a short-read preview and explains the default timing', async (
   await mount({ page: { captureStage: 'preview', captured: false, dwellMs: 10002, truncated: true } });
   expect(el('pageMeta').textContent).toContain('已保存正文片段');
   expect(el('minDwell').querySelector('option[value="30000"]')?.textContent).toContain('10 秒');
+});
+
+
+const escape = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+const disabled = (id: string) => (el(id) as HTMLButtonElement).disabled;
+
+it('keeps undo scoped to the last explicit clip after settings or a transient failure', async () => {
+  const options = { page: { hasSelection: true }, undoFails: true };
+  const { runtime } = await mount(options);
+  el('clipSelectionBtn').click();
+  await settle();
+  el('settingsBtn').click();
+  escape();
+  expect(el('undoClipBtn').hidden).toBe(false);
+  el('undoClipBtn').click();
+  await settle();
+  expect(el('clipFeedback').textContent).toContain('重试');
+  options.undoFails = false;
+  el('undoClipBtn').click();
+  await settle();
+  expect(runtime.mock.calls.filter(([m]) => m.type === 'REVOKE_EVENT')).toEqual(
+    Array(2).fill([expect.objectContaining({ sourceId: 'fixture-clip', clipTabId: 7 })]));
+  expect(el('undoClipBtn').hidden).toBe(true);
+  expect(disabled('clipSelectionBtn')).toBe(false);
+});
+
+it('dismisses an annotation with Escape and never submits a draft on a changed route', async () => {
+  const { send, tab } = await mount();
+  el('noteBtn').click();
+  (el('pinNote') as HTMLInputElement).value = 'private fixture';
+  escape();
+  expect(el('noteBtn').getAttribute('aria-expanded')).toBe('false');
+  expect((el('pinNote') as HTMLInputElement).value).toBe('');
+  tab.url += '/changed';
+  el('captureBtn').click();
+  await settle();
+  expect(send.mock.calls.flatMap(([, msg]) => msg.type)).toEqual(['GET_PAGE_STATUS']);
+  expect(el('feedback').textContent).toContain('页面已改变');
+});
+
+it('clears unavailable page controls and allows an in-place retry with a fresh selection', async () => {
+  const options = { page: { hasSelection: true, selectionPreview: 'private fixture' }, unavailable: false };
+  await mount(options);
+  el('noteBtn').click();
+  options.unavailable = true;
+  el('settingsBtn').click();
+  el('saveBtn').click();
+  await settle();
+  expect(el('retryBtn').hidden).toBe(false);
+  expect(el('selectionPreview').textContent).toBe('');
+  expect(el('noteBtn').hidden && el('noteBox').hidden && disabled('clipSelectionBtn')).toBe(true);
+  options.unavailable = false;
+  el('retryBtn').click();
+  await settle();
+  expect(el('retryBtn').hidden).toBe(true);
+  expect(el('selectionClipBox').hidden || disabled('clipSelectionBtn')).toBe(false);
+});
+
+it('takes the owner directly to pending deliveries without reporting a zero-item transfer as a save', async () => {
+  const options = { offline: true, queued: 3, lost: 2 };
+  const { runtime } = await mount(options);
+  expect(el('queueNotice').textContent).toContain('累计丢弃 2 条');
+  el('queueDetails').click();
+  expect((el('connection') as HTMLDetailsElement).open).toBe(true);
+  el('flushBtn').click();
+  await settle();
+  expect(el('feedback').textContent).toContain('仍有 3 条待补传');
+  el('backBtn').click();
+  options.offline = false;
+  el('retryBtn').click();
+  await settle();
+  expect(disabled('openBtn')).toBe(false);
+  expect(runtime.mock.calls.some(([m]) => m.type === 'SAVE_CONFIG')).toBe(false);
+});
+
+it('reveals an invalid custom address in collapsed diagnostics and saves only a corrected endpoint', async () => {
+  const { runtime } = await mount();
+  el('settingsBtn').click();
+  const endpoint = el('endpoint') as HTMLSelectElement;
+  const address = el('hubUrl') as HTMLInputElement;
+  const panel = el('connection') as HTMLDetailsElement;
+  panel.open = true;
+  endpoint.value = '';
+  endpoint.dispatchEvent(new Event('change'));
+  expect(address.hidden).toBe(false);
+  address.value = 'https://example.invalid';
+  panel.open = false;
+  el('saveBtn').click();
+  await settle();
+  expect(panel.open).toBe(true);
+  expect(address.getAttribute('aria-invalid')).toBe('true');
+  expect(runtime.mock.calls.some(([m]) => m.type === 'SAVE_CONFIG')).toBe(false);
+  endpoint.value = 'http://127.0.0.1:8741';
+  endpoint.dispatchEvent(new Event('change'));
+  el('saveBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { hubUrl: endpoint.value } });
+});
+
+it.each([{ incognito: true }, { url: 'chrome://extensions/' }])(
+  'keeps both fill actions unavailable on a non-fillable page (%j)', async options => {
+    const { runtime } = await mount(options);
+    el('settingsBtn').click();
+    el('vaultSection').querySelector('summary')!.click();
+    await vi.waitFor(() => expect(el('vaultPairBadge').textContent).toContain('不支持填表'));
+    expect(disabled('pullFillBtn') && disabled('blindFillBtn') && disabled('blindGrantToken')).toBe(true);
+    expect(runtime.mock.calls.some(([m]) => m.type.startsWith('VAULT_'))).toBe(false);
+  });
+
+it('retries Vault without pairing automatically and clears a nested token on close', async () => {
+  const options = { vaultOffline: true, paired: true };
+  const { runtime } = await mount(options);
+  el('settingsBtn').click();
+  const header = el('vaultSection').querySelector('summary')!;
+  header.click();
+  await vi.waitFor(() => expect(el('retryVaultBtn').hidden).toBe(false));
+  options.vaultOffline = false;
+  el('retryVaultBtn').click();
+  await settle();
+  expect(disabled('pullFillBtn')).toBe(false);
+  const manual = el('manualFill') as HTMLDetailsElement;
+  manual.open = true;
+  const field = el('blindGrantToken') as HTMLInputElement;
+  field.value = 'fixture';
+  header.click();
+  await vi.waitFor(() => expect(field.value).toBe(''));
+  expect(manual.open).toBe(false);
+  expect(runtime.mock.calls.some(([m]) => /FILL|PAIR_START/.test(m.type))).toBe(false);
 });
