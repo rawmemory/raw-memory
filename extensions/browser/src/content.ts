@@ -280,6 +280,13 @@ function pageRequest(message: object) {
   try {
     return chrome.runtime.sendMessage(__READER_STORE__ ? { ...message, readerSession: readerTab.session } : message);
   } catch (error) {
+    if (settings?.enabled && error instanceof Error && /extension context invalidated/i.test(error.message)) {
+      settings = { ...settings, enabled: false };
+      pause('hidden', Date.now(), true);
+      removeSidebar();
+      dismissNoteFeedback();
+      removeClipToast();
+    }
     return Promise.reject(error);
   }
 }
@@ -659,6 +666,7 @@ export function buildActiveClipEvent(params: {
 }
 
 let visibleClip: string | undefined;
+let clipRequest = 0;
 
 export function recordClipUndo(sourceId: string): boolean {
   const prefix = 'mv3:' + sessionKey + '#clip-';
@@ -758,7 +766,16 @@ function showClipToast(opts: {
   undoBtn.className = 'undo-btn';
   undoBtn.textContent = '撤销';
 
+  const retry = () => {
+    if (!host.isConnected) return;
+    undoBtn.disabled = false;
+    undoBtn.textContent = '撤销失败 · 重试';
+    clipToastTimer = window.setTimeout(removeClipToast, 4000);
+  };
   undoBtn.addEventListener('click', () => {
+    if (!host.isConnected || undoBtn.disabled) return;
+    if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
+    clipToastTimer = null;
     undoBtn.disabled = true;
     undoBtn.textContent = '撤销中…';
     void pageRequest({
@@ -769,22 +786,16 @@ function showClipToast(opts: {
       .then((res) => {
         if (res?.ok === true && res.deleted === true) {
           recordClipUndo(opts.sourceId);
-          if (visibleClip !== opts.sourceId) return;
+          if (!host.isConnected || visibleClip !== opts.sourceId) return;
           dot.style.background = '#a1a1aa';
           msgSpan.textContent = res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏';
           sep.remove();
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
           clipToastTimer = window.setTimeout(() => removeClipToast(), 2_000);
-        } else {
-          undoBtn.disabled = false;
-          undoBtn.textContent = '撤销失败 · 重试';
-        }
+        } else retry();
       })
-      .catch(() => {
-        undoBtn.disabled = false;
-        undoBtn.textContent = '撤销失败 · 重试';
-      });
+      .catch(retry);
   });
 
   toast.append(dot, msgSpan, sep, undoBtn);
@@ -854,6 +865,7 @@ export async function clipActiveSelection(
   }
   const targetUrl = urlOverride || currentUrl;
   const requestedSession = sessionKey;
+  const request = ++clipRequest;
   const ready = await refreshSettingsFromBackground();
   if (incognito) {
     return { ok: false, reason: 'incognito_blocked', error: '无痕模式已禁止采集' };
@@ -914,7 +926,8 @@ export async function clipActiveSelection(
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
     const queued = resp?.spooled === true && resp.queued > 0;
     const ok = resp?.ok === true || queued;
-    if (ok && requestedSession === sessionKey) {
+    if (ok && requestedSession === sessionKey && request === clipRequest &&
+        (revokedClipEpochs.get(exHash) || 0) === reclipEpoch) {
       showClipToast({
         sourceId: event.provenance.source_id,
         spooled: queued,
@@ -1622,6 +1635,8 @@ async function init(): Promise<void> {
   window.addEventListener('pagehide', () => {
     pendingNavigation.flush();
     noteMenu = undefined;
+    clipRequest++;
+    removeClipToast();
     dismissNoteFeedback();
     activity('foreground');
     pause('pagehide');

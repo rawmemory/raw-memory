@@ -203,7 +203,7 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
 async function checkEndpointHealth(baseUrl: string): Promise<boolean> {
   try {
     const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
-      method: 'GET', redirect: 'error', credentials: 'omit',
+      method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(2500),
     });
     return resp.ok;
   } catch {
@@ -431,11 +431,13 @@ export async function postBatchToHub(
         method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
         headers: authHeaders(settings), body: JSON.stringify({ events }),
       });
-    } catch {
+    } catch (error) {
+      // An elapsed request can already have committed on the first Hub.
+      if (error instanceof Error && error.name === 'TimeoutError') return { ok: false, status: 'unconfirmed' };
       continue; // unreachable, never bypass a response from this server
     }
     if (!resp.ok) {
-      return { ok: false, rejected: [400, 403, 409, 422].includes(resp.status), status: 'http_' + resp.status };
+      return { ok: false, rejected: [400, 403, 409, 413, 422].includes(resp.status), status: 'http_' + resp.status };
     }
     const data = await resp.json().catch(() => null);
     const counts = ['created', 'updated', 'existing', 'deleted_skipped'].map(k => data?.[k] ?? 0);
@@ -619,6 +621,10 @@ async function confirmPageDeliveries(batch: BrowserRawEvent[]): Promise<void> {
   }
 }
 
+function needsDeletionReceipt(result: BatchPostResult): boolean {
+  return result.status === 'unconfirmed' || /^http_5/.test(result.status || '');
+}
+
 async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   const settings = await loadSettings();
   return spool.flush(async (batch) => {
@@ -629,6 +635,7 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
     if (result.status === 'disabled') return false;
+    if (needsDeletionReceipt(result)) return 'unconfirmed';
     if (result.status === 'deleted_skipped') return 'deleted';
     return result.rejected ? 'rejected' : result.ok;
   }, 25, ev => allowed(settings, ev));
@@ -639,8 +646,8 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
 let drainingObservations = false;
 let needDrain = false;
 let retryAfter = 0;
-async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings) {
-  if (!__READER_STORE__) return spool.enqueueWithReceipt(events);
+async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings, uncertain = false) {
+  if (!__READER_STORE__) return spool.enqueueWithReceipt(events, uncertain);
   // A response arriving after revocation must not refill the retry queue,
   // even when the user has since started a different consent session.
   return changeReader(async () => {
@@ -648,7 +655,7 @@ async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings
     if (!current.readerSession || current.readerSession !== settings.readerSession ||
         !events.every(event => allowed(current, event))) return undefined;
     for (const event of events) readerVisibility(event, current);
-    return spool.enqueueWithReceipt(events);
+    return spool.enqueueWithReceipt(events, uncertain);
   });
 }
 
@@ -720,7 +727,10 @@ async function handleActiveSelectionClipCommand(
       pageUrl: tab.url,
     })
     .catch(() => null);
-  if (contentRes && (contentRes.ok || contentRes.reason)) {
+  if (contentRes) {
+    // A failed response can follow a committed write. Never repeat the same
+    // command under a new source ID just because its receipt is ambiguous.
+    if (contentRes.ok !== true) await flashClipBadge(tab.id, false);
     return;
   }
   // Graceful fallback when content script is not loaded on the tab
@@ -738,7 +748,7 @@ async function handleActiveSelectionClipCommand(
   const postRes = await postBatchToHub(settings, [ev]);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
-    const receipt = await queueBatch([ev], settings).catch(() => undefined);
+    const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes)).catch(() => undefined);
     return flashClipBadge(tab.id, receipt?.retained ? 'queued' : false);
   }
   void flushSpool();
@@ -1211,7 +1221,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           return;
         }
         if (!postRes.ok) {
-          const receipt = await queueBatch([ev], settings);
+          const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes));
           if (!receipt) return sendResponse({ ok: false, reason: 'disabled' });
           if (!receipt.retained) return sendResponse({ ok: false, reason: 'not_queued' });
           sendResponse({

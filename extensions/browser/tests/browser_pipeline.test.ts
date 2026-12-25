@@ -1554,3 +1554,51 @@ it('never confirms a dropped clip from a zero-length spool', async () => {
     vi.unstubAllGlobals();
   }
 });
+
+it('keeps the latest clip receipt if the previous delivery resolves last', async () => {
+  let finish!: (value: { ok: true }) => void;
+  const slow = new Promise(resolve => { finish = resolve; });
+  let first = true;
+  vi.stubGlobal('chrome', { runtime: { sendMessage: async ({ type }: { type: string }) => {
+    if (type === 'GET_CONFIG') return { settings: DEFAULT_SETTINGS };
+    if (first) { first = false; return slow; }
+    return { ok: false, spooled: true, queued: 1 };
+  } } });
+  try {
+    const prev = clipActiveSelection('Slow delivery fixture text', undefined, 'https://docs.example.org/');
+    await Promise.resolve();
+    await clipActiveSelection('Fast delivery fixture text', undefined, 'https://docs.example.org/');
+    finish({ ok: true });
+    await prev;
+    const host = document.getElementById('context-hub-clip-toast-host');
+    expect(host?.shadowRoot?.textContent).toContain('已暂存');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps undo available while an old dismissal timer fires and requires a deletion receipt', async () => {
+  vi.useFakeTimers();
+  let finish!: (value: { ok: true }) => void;
+  const slow = new Promise(resolve => { finish = resolve; });
+  vi.stubGlobal('chrome', { runtime: { sendMessage: ({ type }: { type: string }) => {
+    if (type === 'REVOKE_EVENT') return slow;
+    return Promise.resolve(type === 'GET_CONFIG' ? { settings: DEFAULT_SETTINGS } : { ok: true });
+  } } });
+  try {
+    await clipActiveSelection('Durable selection undo fixture', undefined, 'https://docs.example.org/');
+    const host = document.getElementById('context-hub-clip-toast-host')!;
+    vi.advanceTimersByTime(7900);
+    host.shadowRoot!.querySelector('button')!.click();
+    vi.advanceTimersByTime(1100);
+    expect(host.isConnected).toBe(true);
+    finish({ ok: true });
+    await Promise.resolve();
+    expect(host.shadowRoot!.textContent).toContain('重试');
+    vi.advanceTimersByTime(5000);
+    expect(host.isConnected).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

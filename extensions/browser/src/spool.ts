@@ -17,6 +17,15 @@ export const MAX_SPOOL_EVENTS = 500;
 // A count alone cannot bound the queue if an outage includes long articles.
 export const MAX_SPOOL_BYTES = 6 * 1024 * 1024;
 const REJECTION_BUDGET = 12;
+const RETRY_OFFSET = SPOOL_STORAGE_KEY + '_retry_offset';
+
+// Persist ambiguity alongside the affected entry only. Never send this local
+// delivery state to the Hub or expose it in a public event.
+type Entry = BrowserRawEvent & { _needsReceipt?: true };
+function eventOnly(entry: Entry): BrowserRawEvent {
+  const { _needsReceipt, ...event } = entry;
+  return event;
+}
 
 function priority(item: BrowserRawEvent) {
   if (item.kind === 'content_note' || item.kind === 'page_pin' || item.context.curation_tier === 'pinned') return 3;
@@ -77,7 +86,7 @@ function trimOverflow(items: BrowserRawEvent[], sizes: number[], maxItems: numbe
 
 // An explicit item rejection must not block unrelated visits. A transport
 // failure stops this run. Tombstones leave the queue without a success count.
-type Delivery = boolean | 'rejected' | 'deleted';
+type Delivery = boolean | 'rejected' | 'deleted' | 'unconfirmed';
 type BatchSender = (batch: BrowserRawEvent[]) => Promise<Delivery>;
 
 export class EventSpool {
@@ -92,9 +101,17 @@ export class EventSpool {
     this.maxItems = maxItems;
   }
 
-  async list(): Promise<BrowserRawEvent[]> {
+  private async entries(): Promise<Entry[]> {
     const raw = await this.storage.get(SPOOL_STORAGE_KEY);
-    return Array.isArray(raw) ? (raw as BrowserRawEvent[]) : [];
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw) || raw.some(item => !item?.provenance?.source_id || !item.context)) {
+      throw new Error('Unreadable offline queue');
+    }
+    return raw;
+  }
+
+  async list(): Promise<BrowserRawEvent[]> {
+    return (await this.entries()).map(eventOnly);
   }
 
   private writes: Promise<unknown> = Promise.resolve();
@@ -116,6 +133,7 @@ export class EventSpool {
     return this.update(async () => {
       this.deferred.clear();
       await this.storage.set(SPOOL_STORAGE_KEY, []);
+      await this.storage.set(RETRY_OFFSET, 0);
     });
   }
 
@@ -127,12 +145,13 @@ export class EventSpool {
     return (await this.enqueueWithReceipt(events)).queued;
   }
 
-  enqueueWithReceipt(events: BrowserRawEvent[]) {
-    return this.update(() => this.put(events));
+  enqueueWithReceipt(events: BrowserRawEvent[], uncertain = false) {
+    return this.update(() => this.put(events, uncertain));
   }
 
-  private async put(events: BrowserRawEvent[]) {
-    const items = await this.list();
+  private async put(events: BrowserRawEvent[], uncertain: boolean) {
+    const items = await this.entries();
+    const incoming = new Set<Entry>();
     const encoder = new TextEncoder();
     const sizes = new Map<BrowserRawEvent, number>();
     const sizeOf = (event: BrowserRawEvent) => {
@@ -147,12 +166,14 @@ export class EventSpool {
       const before = byId.get(id);
       if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) continue;
       // An oversize upgrade must not evict the last deliverable revision.
-      if (sizeOf(event) + 2 > this.maxBytes) {
+      const entry: Entry = uncertain || before?._needsReceipt ? { ...event, _needsReceipt: true } : event;
+      if (sizeOf(entry) + 2 > this.maxBytes) {
         lost++;
         continue;
       }
       byId.delete(id);
-      byId.set(id, event);
+      byId.set(id, entry);
+      incoming.add(entry);
     }
     const filtered = [...byId.values()];
     const lengths = filtered.map(sizeOf);
@@ -164,34 +185,29 @@ export class EventSpool {
     await this.storage.set(SPOOL_STORAGE_KEY, trimmed);
     // Compute under the write lock, before a drain or withdrawal. Matching
     // just the source ID could acknowledge a different revision.
-    const incoming = new Set(events);
     return { queued: trimmed.length, retained: trimmed.filter(item => incoming.has(item)).length };
   }
 
   removeBySourceId(sourceId: string): Promise<boolean> {
-    return this.update(() => this.remove(sourceId));
+    return this.update(async () => (await this.remove(sourceId)).removed);
   }
 
   // Withdrawal and starting a batch share the same serialization boundary.
   // Wait outside the write lock, and only for a request carrying this clip.
   async withdraw(sourceId: string) {
-    const { removed, pending } = await this.update(async () => {
+    const { removed, uncertain, pending } = await this.update(async () => {
       const pending = this.sending?.ids.has(sourceId) ? this.sending.done : undefined;
-      return { pending, removed: await this.remove(sourceId) };
+      return { pending, ...await this.remove(sourceId) };
     });
     if (pending) await pending.catch(() => false);
-    return { removed, needsReceipt: !!pending };
+    return { removed, needsReceipt: uncertain || !!pending };
   }
 
-  private async remove(sourceId: string): Promise<boolean> {
-    if (!sourceId) return false;
-    const items = await this.list();
-    const filtered = items.filter((it) => it.provenance.source_id !== sourceId);
-    if (filtered.length === items.length) {
-      return false;
-    }
-    await this.storage.set(SPOOL_STORAGE_KEY, filtered);
-    return true;
+  private async remove(sourceId: string) {
+    const items = await this.entries();
+    const removed = items.find(it => it.provenance.source_id === sourceId);
+    if (removed) await this.storage.set(SPOOL_STORAGE_KEY, items.filter(it => it !== removed));
+    return { removed: !!removed, uncertain: !!removed?._needsReceipt };
   }
 
   flush(
@@ -214,11 +230,21 @@ export class EventSpool {
     const revision = (ev: BrowserRawEvent) => ev.provenance.source_id + ':' + ev.context.capture_seq;
     const now = Date.now();
     for (const [id, until] of this.deferred) if (until <= now) this.deferred.delete(id);
-    const items = (await this.list()).filter(ev => !this.deferred.has(revision(ev)) && eligible(ev));
+    const queue = await this.list();
+    // Chrome may retire the worker before the next alarm. Keep only an
+    // ordinal, never another copy of event IDs, and preserve eviction order.
+    const index = Number(await this.storage.get(RETRY_OFFSET));
+    const start = Number.isSafeInteger(index) && index > 0 && index < queue.length ? index : 0;
+    const items = queue.slice(start).concat(queue.slice(0, start))
+      .filter(ev => !this.deferred.has(revision(ev)) && eligible(ev));
+    let resumeAt: string | undefined;
     let sent = 0, rejected = 0;
     const deliver = async (batch: BrowserRawEvent[]): Promise<boolean> => {
       // A policy failure or an older Hub must not cause a retry storm.
-      if (rejected >= REJECTION_BUDGET) return false;
+      if (rejected >= REJECTION_BUDGET) {
+        resumeAt = batch[0].provenance.source_id;
+        return false;
+      }
       const wanted = new Set(batch.map(item => item.provenance.source_id));
       const request = await this.update(async () => {
         const current = new Set((await this.list())
@@ -235,6 +261,18 @@ export class EventSpool {
       try {
         const result = await done;
         if (result === false) return false;
+        if (result === 'unconfirmed') {
+          await this.update(async () => {
+            const entries = await this.entries();
+            for (const entry of entries) {
+              if (wanted.has(entry.provenance.source_id) && acknowledged.has(JSON.stringify(eventOnly(entry)))) {
+                entry._needsReceipt = true;
+              }
+            }
+            await this.storage.set(SPOOL_STORAGE_KEY, entries);
+          });
+          return false;
+        }
         if (result === 'rejected' || result === 'deleted') {
           if (result === 'rejected') rejected++;
           if (chunk.length > 1) {
@@ -252,8 +290,8 @@ export class EventSpool {
         // Never hold the write lock over the network. Keep newer revisions and
         // newly arrived events, and do not restore concurrently revoked clips.
         await this.update(async () => {
-          const rest = (await this.list()).filter(item =>
-            !wanted.has(item.provenance.source_id) || !acknowledged.has(JSON.stringify(item)));
+          const rest = (await this.entries()).filter(item =>
+            !wanted.has(item.provenance.source_id) || !acknowledged.has(JSON.stringify(eventOnly(item))));
           await this.storage.set(SPOOL_STORAGE_KEY, rest);
         });
         return true;
@@ -264,7 +302,12 @@ export class EventSpool {
     for (let i = 0; i < items.length; i += batchSize) {
       if (!await deliver(items.slice(i, i + batchSize))) break;
     }
-    return { sent, remaining: (await this.list()).length };
+    const rest = await this.list();
+    if (resumeAt || index) {
+      const offset = resumeAt ? rest.findIndex(it => it.provenance.source_id === resumeAt) : 0;
+      await this.storage.set(RETRY_OFFSET, Math.max(0, offset));
+    }
+    return { sent, remaining: rest.length };
   }
 }
 
