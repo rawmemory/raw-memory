@@ -358,3 +358,185 @@ def test_history_identity_is_scoped_even_for_identical_timestamps(store, history
     result = compare_capture(store.data_dir, "browser")
     assert result["status"] == "compared"
     assert result["counts"]["unmatched"] == 3 and result["counts"]["matched"] == 0
+
+
+def test_audit_checks_each_chromium_child_identity_across_page_boundaries(store, history):
+    # Real sync can split a grouped visit across batches. Older receipts lack
+    # a position but their own scoped navigation key is still conclusive.
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, max_events_per_source=1)
+    first, _, more = b._read_chromium(history, 0, policy=b._load_policy())
+    assert more
+    following, _, _ = b._read_chromium(history, first[0].t_start, policy=b._load_policy())
+    child = following[0]
+    assert child.context["visit_id"] == 2
+    store.set_collector_checkpoint("browser", history.source_key, cursor={"generation": "test"})
+    browser._scope_events([child], "test")
+    child.context = {}
+    saved = store.ingest_event(child)["event"]
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=3, matched=1, deleted=0, time_only=0, unmatched=2)
+    store.delete_raw(saved["id"])
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=3, matched=0, deleted=1, time_only=0, unmatched=2)
+
+
+def test_audit_child_is_not_proven_by_parent_or_timestamp(store, history):
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, max_events_per_source=1)
+    parent, _, _ = b._read_chromium(history, 0, policy=b._load_policy())
+    child, _, _ = b._read_chromium(history, parent[0].t_start, policy=b._load_policy())
+    store.set_collector_checkpoint("browser", history.source_key)
+    store.ingest_event(parent[0])
+    child[0].context = {}
+    child[0].provenance.source_id = "wrong"
+    store.ingest_event(child[0])
+    assert compare_capture(store.data_dir, "browser")["counts"] == dict(
+        eligible=3, matched=1, deleted=0, time_only=1, unmatched=1,
+    )
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_audit_pages_tied_visits_and_dual_evidence_in_one_snapshot(store, history, monkeypatch, grouped):
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        UPDATE visits SET visit_time = (SELECT visit_time FROM visits WHERE id=1);
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'synthetic');
+        INSERT INTO visits SELECT 4,2,visit_time-1000000,31000000 FROM visits WHERE id=3;
+        """)
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[history])
+    events, _, _ = b._read_chromium(history, 0, policy=b._load_policy(), group_visits=grouped)
+    for event in events:
+        store.ingest_event(event)
+    store.set_collector_checkpoint("browser", history.source_key)
+    before = store.list_collector_checkpoints()
+    monkeypatch.setattr(capture_audit, "MAX_VISITS", 1)
+    pages = []
+    original = browser.BrowserHistoryCollector._read_chromium
+
+    def trace(self, src, since_ms, **kw):
+        pages.append((since_ms, kw.get("snapshot"), kw.get("group_visits")))
+        return original(self, src, since_ms, **kw)
+
+    monkeypatch.setattr(browser.BrowserHistoryCollector, "_read_chromium", trace)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["status"] == "compared"
+    assert result["counts"] == dict(eligible=6, matched=6, deleted=0, time_only=0, unmatched=0)
+    assert result["by_search_source"]["keyword_search_terms"]["matched"] == 2
+    assert result["by_kind"]["page_visit"]["matched"] == 4
+    assert result["sources"]["grouped_visits"] == int(grouped)
+    assert result["sources"]["distinct_visits"] == result["sources"]["fully_matched_visits"] == 4
+    assert result["sources"]["rows_scanned"] == 4 and not result["sources"]["truncated"]
+    assert len(pages) == 4 and len(set(pages)) == 1 and pages[0][2] is False
+    with pytest.raises(sqlite3.ProgrammingError):
+        pages[0][1].execute("SELECT 1")
+    assert store.list_collector_checkpoints() == before
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("changed", "changed_during_read"), ("stalled", "incomplete_read"),
+    ("wal", "incomplete_read"), ("failed", "read_errors"), ("pause", None),
+])
+def test_audit_rejects_partial_profile_after_later_page_invalidates(store, history, monkeypatch, failure, reason):
+    store.set_collector_checkpoint("browser", history.source_key)
+    monkeypatch.setattr(capture_audit, "MAX_VISITS", 1)
+    read = browser.BrowserHistoryCollector._read_chromium
+    calls = 0
+
+    def unstable(self, src, since_ms, **kw):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if failure == "changed":
+                with closing(sqlite3.connect(history.db_path)) as db:
+                    db.executescript("DELETE FROM visits WHERE id=1;")
+            elif failure == "stalled":
+                return [], 0, True
+            elif failure == "wal":
+                kw["meta"]["wal_copy_failed"] = True
+            elif failure == "failed":
+                raise sqlite3.OperationalError("sensitive fixture")
+            else:
+                (store.data_dir / "privacy_pause.json").write_text('{"paused":true}')
+        return read(self, src, since_ms, **kw)
+
+    monkeypatch.setattr(browser.BrowserHistoryCollector, "_read_chromium", unstable)
+    result = compare_capture(store.data_dir, "browser")
+    assert calls == 2
+    if reason is None:
+        assert result["status"] == "disabled_or_paused" and "counts" not in result
+    else:
+        assert result["status"] == "no_comparable_source" and result["sources"][reason] == 1
+        assert result["counts"]["eligible"] == result["by_kind"]["page_visit"]["eligible"] == 0
+        assert result["sources"]["distinct_visits"] == 0
+    assert "sensitive fixture" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("engine", ["safari", "firefox"])
+def test_audit_filtered_page_still_advances_by_native_id(store, history, monkeypatch, tmp_path, engine):
+    path = tmp_path / engine
+    at = int(time.time()) - 3600
+    table, visits, link, stamp, raw = (
+        ("history_items", "history_visits", "history_item", "visit_time", at - 978_307_200)
+        if engine == "safari" else ("moz_places", "moz_historyvisits", "place_id", "visit_date", at * 1_000_000)
+    )
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(f"""
+        CREATE TABLE {table}(id INTEGER PRIMARY KEY,url TEXT,title TEXT,visit_count INTEGER);
+        CREATE TABLE {visits}(id INTEGER PRIMARY KEY,{link} INTEGER,{stamp} NUMERIC,title TEXT);
+        INSERT INTO {table} VALUES(1,'about:blank','Skipped',3),(2,'https://reading.example/article','Read',2);
+        """)
+        db.executemany(f"INSERT INTO {visits} VALUES(?,?,?,'Read')", [
+            (vid, 1 if vid <= 3 else 2, raw) for vid in range(1, 6)
+        ])
+        db.commit()
+    src = browser.BrowserProfileSource(engine, engine, "Test", path)
+    monkeypatch.setattr(browser, "discover_browser_sources", lambda _: [src, history])
+    monkeypatch.setattr(capture_audit, "MAX_VISITS", 1)
+    store.set_collector_checkpoint("browser", src.source_key)
+    store.set_collector_checkpoint("browser", history.source_key)
+    read = browser.BrowserHistoryCollector._read_chromium
+
+    def fail_second(self, source, since_ms, **kw):
+        if kw["meta"]["last_visit_id"]:
+            raise sqlite3.OperationalError("discard this profile")
+        return read(self, source, since_ms, **kw)
+
+    monkeypatch.setattr(browser.BrowserHistoryCollector, "_read_chromium", fail_second)
+    report = compare_capture(store.data_dir, "browser")
+    assert report["status"] == "partial"
+    assert report["sources"]["read_errors"] == report["sources"]["compared"] == 1
+    assert report["sources"]["rows_scanned"] == 5
+    assert report["sources"]["distinct_visits"] == report["counts"]["eligible"] == 2
+    assert report["counts"]["unmatched"] == 2
+
+
+@pytest.mark.parametrize("step", ["hub", "snapshot"])
+def test_browser_cancellation_inside_sqlite_returns_no_partial_counts(store, history, monkeypatch, step):
+    from threading import Event
+
+    store.set_collector_checkpoint("browser", history.source_key)
+    stop = Event()
+    attempted = []
+
+    def interrupt(db):
+        attempted.append(True)
+        stop.set()
+        # A real SQLite progress-handler interruption must take the same
+        # path as cancellation between profiles.
+        db.execute("""WITH RECURSIVE series(i) AS
+                     (SELECT 1 UNION ALL SELECT i + 1 FROM series WHERE i < 10000)
+                     SELECT SUM(i) FROM series""").fetchone()
+        pytest.fail("comparison did not stop the SQL query")
+
+    if step == "hub":
+        monkeypatch.setattr(capture_audit, "_indexed_visits", lambda db, *_: interrupt(db))
+    else:
+        monkeypatch.setattr(
+            browser.BrowserHistoryCollector, "_read_chromium",
+            lambda *args, **kwargs: interrupt(kwargs["snapshot"]),
+        )
+    with capture_audit.stop_comparison_on(stop):
+        report = compare_capture(store.data_dir, "browser")
+    assert attempted == [True]
+    assert report["status"] == "disabled_or_paused"
+    assert "counts" not in report and "sources" not in report

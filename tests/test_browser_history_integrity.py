@@ -904,3 +904,150 @@ def test_daily_search_upgrade_preserves_owner_controls(tmp_path, withdrawn, gene
         assert {e["t_start"] for e in store.list_raw()} == {at, at + 20_000}
         assert all(e["privacy"]["tier"] == "local_only" for e in store.list_raw())
     store.close()
+
+
+@pytest.mark.parametrize("engine", _ENGINES)
+@pytest.mark.parametrize("reuse", [False, True])
+def test_atomic_history_replacement_respects_withdrawn_middle(tmp_path: Path, engine: str, reuse: bool) -> None:
+    src = _source(tmp_path / "profile", engine)
+    _, _, pages, visits, _, _ = _ENGINES[engine]
+    now = int(time.time()) * 1000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        urls = ["about:blank"] * 100
+        urls[49] = "https://www.google.com/search?q=synthetic+withdrawn"
+        urls[50] = _PAGE + "/restricted"
+        _insert(src, urls, now)
+        assert _sync(store, collector).created == 2
+        active = {row["context"]["visit_id"]: row["id"] for row in store.list_raw()}
+        store.delete_raw(active[50])
+        store.update_raw_privacy(active[51], "local_only")
+        # A compacted copy can have a new inode and a shorter tail without
+        # changing any visit that remains in the middle of the ID range.
+        replacement = tmp_path / "compacted"
+        with closing(sqlite3.connect(src.db_path)) as old, closing(sqlite3.connect(replacement)) as new:
+            old.backup(new)
+            new.executescript(f"DELETE FROM {pages} WHERE id>=69; DELETE FROM {visits} WHERE id>=69;")
+        replacement.replace(src.db_path)
+        if reuse:
+            _insert(src, [_PAGE + "/new"], now - 60_000, first_id=69)
+        report = _sync(store, collector)
+        assert report.profiles[0]["database_replaced"]
+        assert report.profiles[0]["rows_scanned"] == report.created == int(reuse)
+        assert bool(report.profiles[0].get("visit_ids_reused")) == reuse
+        rows = store.list_raw()
+        assert len(rows) == 1 + int(reuse)
+        assert next(row for row in rows if row["id"] == active[51])["privacy"]["tier"] == "local_only"
+        assert _sync(store, collector).events_emitted == 0
+
+
+@pytest.mark.parametrize("engine", _ENGINES)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_incremental_history_outage_and_explicit_cutoff(tmp_path: Path, engine: str, explicit: bool) -> None:
+    src = _source(tmp_path / "profile", engine)
+    today = int(time.time()) * 1000
+    day = 86_400_000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        _insert(src, [_PAGE], today - 20 * day)
+        first = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir, since_days=30)
+        assert _sync(store, first).created == 1
+        # A new ID can tie the last acknowledged timestamp. A recent row
+        # must never advance the cursor past the earlier unseen IDs.
+        _insert(src, [_PAGE + "/tie"], today - 20 * day, first_id=2)
+        _insert(src, [_PAGE + "/early"], today - 17 * day, first_id=3)
+        _insert(src, [_PAGE + "/recent"], today - day, first_id=4)
+        args = {"since_days": 14} if explicit else {}
+        collector = browser.BrowserHistoryCollector(
+            sources=[src], data_dir=store.data_dir, max_events_per_source=1, **args
+        )
+        assert _sync(store, collector).created == (1 if explicit else 3)
+        expected = {1, 4} if explicit else {1, 2, 3, 4}
+        assert {row["context"]["visit_id"] for row in store.list_raw()} == expected
+        assert _sync(store, collector).events_emitted == 0
+
+
+@pytest.mark.parametrize(("initial", "restart"), [(101, 1), (1, 50)])
+def test_reused_id_run_longer_than_checkpoint_tail(tmp_path: Path, initial: int, restart: int) -> None:
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        _insert(src, ["about:blank"] * 100, now - 60_000, first_id=initial)
+        assert _sync(store, collector).profiles[0]["rows_scanned"] == 100
+        with closing(sqlite3.connect(src.db_path)) as db:
+            db.executescript(f"DELETE FROM urls WHERE id>={restart}; DELETE FROM visits WHERE id>={restart};")
+        _insert(src, [_PAGE] + ["about:blank"] * 48 + [_PAGE + "/last"], now, first_id=restart)
+        recovered = _sync(store, collector)
+        assert recovered.profiles[0]["rows_scanned"] == 50
+        assert {e["context"]["visit_id"] for e in store.list_raw()} == {restart, restart + 49}
+        assert _sync(store, collector).events_emitted == 0
+
+
+def test_reused_old_tail_keeps_high_watermark_for_remaining_history(tmp_path: Path) -> None:
+    src = _source(tmp_path / "profile")
+    today = int(time.time()) * 1000
+    day = 86_400_000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        _insert(src, ["about:blank"] * 49 + [_PAGE] + ["about:blank"] * 50, today - day)
+        assert _sync(store, collector).created == 1
+        store.delete_raw(store.list_raw()[0]["id"])
+        with closing(sqlite3.connect(src.db_path)) as db:
+            db.executescript("DELETE FROM urls WHERE id>=70; DELETE FROM visits WHERE id>=70;")
+        _insert(src, [_PAGE + "/late"], today - 10 * day, first_id=70)
+        assert _sync(store, collector).created == 1
+        with closing(sqlite3.connect(src.db_path)) as db:
+            db.executescript("DELETE FROM urls WHERE id>=69; DELETE FROM visits WHERE id>=69;")
+        assert _sync(store, collector).events_emitted == 0
+        assert len(store.list_raw()) == 1
+
+
+def test_legacy_replacement_keeps_native_time_floor_after_empty_page(tmp_path: Path) -> None:
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        _insert(src, [_PAGE, _PAGE + "/last"], now)
+        assert _sync(store, collector).created == 2
+        cursor = store.get_collector_checkpoint("browser", src.source_key)["cursor"]
+        high = cursor["last_visit_raw"]
+        cursor.pop("positions")
+        store.set_collector_checkpoint("browser", src.source_key, inode=src.db_path.stat().st_ino, cursor=cursor)
+        replacement = _source(tmp_path / "compacted")
+        _insert(replacement, [_PAGE], now)
+        _insert(replacement, [_PAGE + "/older"], now - 60_000, first_id=2)
+        replacement.db_path.replace(src.db_path)
+        assert _sync(store, collector).events_emitted == 0
+        assert store.get_collector_checkpoint("browser", src.source_key)["cursor"]["last_visit_raw"] == high
+        _insert(src, [_PAGE + "/new"], now + 1000, first_id=3)
+        assert _sync(store, collector).events_emitted == 1
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("entry", ["cli", "workbench"])
+def test_default_browser_sync_catches_up_but_requested_days_remain_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, explicit: bool,
+) -> None:
+    from context_collectors.cli import _build_collectors
+
+    src = _source(tmp_path / "profile")
+    monkeypatch.setattr(browser, "discover_browser_sources", lambda _: [src])
+    root = tmp_path / "hub"
+    now = int(time.time()) * 1000
+    day = 86_400_000
+    _insert(src, [_PAGE], now - 20 * day)
+    with closing(HubStore(root)) as store:
+        assert _sync(store, browser.BrowserHistoryCollector(data_dir=root, since_days=30)).created == 1
+    _insert(src, [_PAGE + "/earlier"], now - 17 * day, first_id=2)
+    _insert(src, [_PAGE + "/recent"], now - day, first_id=3)
+    options = {"since_days": 14} if explicit else {}
+    if entry == "cli":
+        collector, = _build_collectors("browser", data_dir=root, **options)
+        with closing(HubStore(root)) as store:
+            created = _sync(store, collector).created
+    else:
+        client = TestClient(create_workbench_app(root, enable_plugin_scheduler=False))
+        result = client.post("/api/channels/sync", json={"collector": "browser", **options})
+        assert result.is_success
+        created = result.json()["report"]["created"]
+    assert created == (1 if explicit else 2)

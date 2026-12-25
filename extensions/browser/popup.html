@@ -24,29 +24,38 @@
       <section class="surface page" aria-labelledby="curDomain">
         <div class="line">
           <h2 id="curDomain" dir="ltr">当前网页</h2>
-          <button id="noteBtn" class="icon" title="添加批注" aria-label="添加批注" aria-expanded="false" aria-controls="noteBox" hidden>
+          <button id="noteBtn" class="quiet" title="添加批注" aria-label="添加批注" aria-expanded="false" aria-controls="noteBox" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M17 3a2.8 2.8 0 0 1 4 4L12 16l-5 1 1-5z"/></svg>
+            <span id="noteLabel">批注</span>
           </button>
         </div>
         <p id="pageMeta" role="status">正在检查当前页…</p>
         <div id="noteBox" hidden>
-          <input id="pinNote" aria-label="批注" placeholder="写下批注，随标记或剪藏保存" autocomplete="off" />
+          <input id="pinNote" aria-label="批注" placeholder="批注会随标记或剪藏保存" autocomplete="off" />
         </div>
         <div id="selectionClipBox" hidden>
           <p id="selectionPreview" dir="auto"></p>
-          <button id="clipSelectionBtn">剪藏选中文字</button>
+          <button id="clipSelectionBtn" class="filled" aria-describedby="selectionPreview">剪藏选中文字</button>
         </div>
         <div class="actions">
           <button id="openBtn" class="filled" disabled>
             查看记录<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
           </button>
+          <button id="retryBtn" hidden>重新连接</button>
           <button id="captureBtn" hidden disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.85 5.82 6.45.93-4.67 4.55 1.1 6.41L12 17.69l-5.73 3.02 1.1-6.41L2.7 9.75l6.45-.93Z"/></svg>
             <span id="pinLabel" aria-live="polite">标为重要</span>
           </button>
         </div>
       </section>
-      <p id="queueNotice" class="notice" role="status" hidden></p>
+      <div id="clipReceipt" hidden>
+        <span id="clipFeedback" role="status"></span>
+        <button id="undoClipBtn" aria-label="撤销剪藏" hidden>撤销</button>
+      </div>
+      <button id="queueDetails" aria-controls="connection" hidden>
+        <span id="queueNotice" role="status"></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
       <footer>
         <button id="blockDomainBtn" class="quiet" title="仅控制当前浏览器配置的扩展采集，桌面端历史同步独立设置" hidden disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.4 3.6 7.6 7.5 9.5 3.9-1.9 7.5-5.1 7.5-9.5V6Z"/><path d="M10 10v4m4-4v4"/></svg>
@@ -73,58 +82,59 @@
           <label>前台停留与阅读进度<input id="trackReading" type="checkbox" /></label>
           <label>关联链接来源<input id="trackLinks" type="checkbox" /></label>
           <label>通用内容与互动（实验）<input id="trackObjects" type="checkbox" /></label>
-          <p>在可识别的网页记录内容片段、可见时长、互动和媒体播放，仅保存在本机。</p>
+          <p>记录可见片段、停留时间、互动和播放，仅本机可见。</p>
           <div id="feedSettings" hidden>
             <label>信息流与互动<input id="trackFeed" type="checkbox" /></label>
             <p id="feedSites"></p>
           </div>
-          <label>提取完整正文前停留<select id="minDwell">
+          <label>正文提取时间<select id="minDwell">
             <option value="15000">15 秒</option>
-            <option value="30000">30 秒（10 秒先存片段）</option>
+            <option value="30000">30 秒（10 秒存片段）</option>
             <option value="60000">60 秒</option>
           </select></label>
-          <p>只统计前台停留。阅读进度、链接来源和信息流仅本机可见。网页与摘录沿用各自的隐私设置。</p>
+          <p>仅计前台停留。阅读进度、链接来源和信息流仅本机可见。网页与摘录沿用各自权限。</p>
         </section>
         <div class="surface group">
-          <details id="vaultSection">
-            <summary>Vault 自动填表</summary>
-            <p id="vaultPairBadge" role="status"></p>
-            <div class="actions">
-              <button id="pairVaultBtn" disabled>绑定自动填表</button>
-              <button id="pullFillBtn" disabled>一键填表</button>
-            </div>
-            <details>
-              <summary>使用一次性令牌</summary>
-              <div class="line">
-                <input id="blindGrantToken" type="password" autocomplete="off" aria-label="一次性令牌" placeholder="vgr_…" />
-                <button id="blindFillBtn">盲填</button>
-              </div>
-            </details>
-          </details>
           <details>
             <summary>更多采集选项</summary>
             <label>显示关联侧边栏<input id="sidebar" type="checkbox" /></label>
             <label>记录滚动、点击和提交<input id="recordActivity" type="checkbox" /></label>
-            <p>额外操作记录仅保存在本机，不含按钮文字、输入内容或表单值。</p>
+            <p>仅本机可见，不含按钮文字、输入内容或表单值。</p>
             <label>主动剪藏权限<select id="clipPrivacyTier">
               <option value="auto">沿用本机策略</option>
               <option value="shareable">允许 Agent 召回</option>
               <option value="local_only">仅本机可见</option>
             </select></label>
             <label>浏览器标注<select id="browserLabel"><option value="">仅识别内核</option></select></label>
-            <p>标注只对当前浏览器配置生效。桌面端的历史和书签同步请在工作台设置。</p>
+            <p>仅标注当前配置。历史和书签同步由工作台管理。</p>
           </details>
-          <details>
+          <details id="vaultSection">
+            <summary>Vault 自动填表</summary>
+            <p id="vaultPairBadge" role="status"></p>
+            <div class="actions">
+              <button id="pairVaultBtn" hidden disabled>绑定自动填表</button>
+              <button id="pullFillBtn" hidden disabled>一键填表</button>
+              <button id="retryVaultBtn" hidden>重新连接 Vault</button>
+            </div>
+            <details id="manualFill" hidden>
+              <summary>使用一次性令牌</summary>
+              <div class="line">
+                <input id="blindGrantToken" disabled type="password" autocomplete="off" aria-label="一次性令牌" placeholder="vgr_…" />
+                <button id="blindFillBtn" disabled>令牌填表</button>
+              </div>
+            </details>
+          </details>
+          <details id="connection">
             <summary>连接与诊断</summary>
             <p id="diagnostics"></p>
             <p id="spool"></p>
-            <button id="flushBtn">补传队列</button>
-            <label for="hubUrl">本机服务地址</label>
-            <input id="hubUrl" type="url" autocomplete="off" spellcheck="false" />
-            <div class="actions">
-              <button id="preset8765">工作台 8765</button>
-              <button id="preset8741">Hub 8741</button>
-            </div>
+            <button id="flushBtn" hidden>补传队列</button>
+            <label>本机服务<select id="endpoint">
+              <option value="http://127.0.0.1:8765">工作台 8765</option>
+              <option value="http://127.0.0.1:8741">Hub 8741</option>
+              <option value="">自定义地址</option>
+            </select></label>
+            <input id="hubUrl" aria-label="本机服务地址" type="url" autocomplete="off" spellcheck="false" hidden />
             <label for="ownerToken">Owner Token（可选）</label>
             <input id="ownerToken" type="password" autocomplete="off" placeholder="本机默认免填" />
             <label id="clearTokenRow" hidden>清除已有令牌<input id="clearToken" type="checkbox" /></label>
@@ -134,7 +144,6 @@
     </section>
     <div id="receipt" role="status" hidden>
       <span id="feedback"></span>
-      <button id="undoClipBtn" hidden>撤销</button>
     </div>
   </body>
 </html>

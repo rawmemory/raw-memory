@@ -865,10 +865,14 @@ function _bindChannelsEvents(host) {
       _closeAllChannelPopovers();
       STATE.showChatConfig = true;
       renderChannels();
+      if (host.querySelector("#brBrowser")) host.querySelector('[data-ch-action="close-config"]')?.focus();
     } else if (act === "close-config") {
+      const browser = host.querySelector("#brBrowser");
+      if (!_canLeaveBrowserPolicy(browser)) return;
       _closeAllChannelPopovers();
       STATE.showChatConfig = false;
       renderChannels();
+      if (browser) host.querySelector('[data-ch-action="open-config"]')?.focus();
     } else if (["ai-sources", "ai-import", "ai-compare"].includes(act)) {
       _aiSourceAction(act);
     } else if (act === "ai-list-page") {
@@ -886,8 +890,8 @@ function _bindChannelsEvents(host) {
       revealChannelPath(btn.dataset.target || "");
     } else if (act === "copy-text") {
       copyTextVal(btn.dataset.text || "", btn.dataset.toast || "已复制");
-    } else if (act === "save-browser-config") {
-      saveBrowserConfig();
+    } else if (act.startsWith("browser-") && btn.closest(".wh-browser")) {
+      _browserPanelAction(btn, act);
     } else if (act === "set-raw-days") {
       setRawStreamDays(btn.dataset.source || "", Number(btn.dataset.days || 0));
     } else if (act === "set-raw-kind") {
@@ -1213,6 +1217,12 @@ function _bindChannelsEvents(host) {
   host.addEventListener("keydown", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element) || !host.contains(t)) return;
+    if (ev.key === "Escape" && !ev.isComposing && host.querySelector("#brBrowser") &&
+        !document.querySelector('.modal-bg:not(.hidden)')) {
+      ev.preventDefault();
+      host.querySelector('[data-ch-action="close-config"]')?.click();
+      return;
+    }
     if (t.id === "imProjInlineInput") {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") {
@@ -1247,6 +1257,14 @@ function _bindChannelsEvents(host) {
       if (!STATE.aiSourceBusy) host.querySelector('[data-ch-action="ai-import"]')?.removeAttribute("disabled");
       const notice = host.querySelector("#aiSourceNotice");
       if (notice) notice.textContent = "";
+    } else if (t.id === "browserRawKind") {
+      setRawStreamKind("browser", t.value);
+    } else if (t.id === "browserRawDays") {
+      setRawStreamDays("browser", t.value);
+    } else if (t.id === "browserRawPrivacy") {
+      setRawStreamPrivacy("browser", t.value);
+    } else if (t.id === "browserRawSub") {
+      setRawStreamSub("browser", t.value);
     } else if (t.matches("#browserObjectFilters select")) {
       browserObjectFilters(t.form);
     } else if (t.id === "voiceQuickUploadInput" || t.id === "voiceFileUpload") {
@@ -1340,6 +1358,15 @@ function renderChannels() {
             : null));
   if (!inDebugRaw && statusToolCh) {
     patchInnerHtmlPreservingState(el, renderToolConnectorStatusPage(statusToolCh));
+    return;
+  }
+
+  if (activeCh?.source === "browser" && STATE.showChatConfig) {
+    // Channel refreshes must not replace a draft or its revision while editing.
+    if (!el.querySelector("#brBrowser")) {
+      patchInnerHtmlPreservingState(el, renderBrowserWorkspace(activeCh));
+      _checkBrowserConnection(el.querySelector("#brBrowser"));
+    }
     return;
   }
 
@@ -1695,11 +1722,13 @@ async function toggleBrowserPanel() {
 
 async function loadBrowserRecent() {
   try {
-    const res = await fetch("/api/channels/browser/recent?limit=12").then(r => r.json());
-    STATE.browserRecent = res.items || [];
+    const r = await fetch("/api/channels/browser/recent?limit=12");
+    const data = r.ok ? await r.json() : null;
+    if (!Array.isArray(data?.items)) throw new Error();
+    STATE.browserRecent = data.items;
     renderChannels();
-  } catch (e) {
-    showToast(`加载浏览器记录失败: ${e}`);
+  } catch {
+    showToast("浏览器记录加载失败，请检查本机服务后重试。");
   }
 }
 
@@ -1712,8 +1741,8 @@ function browserRules(prefix) {
   }
   const domains = id => {
     const input = field(id);
-    const values = input.value.split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
-    if (values.some(x => /[\s\\%/?#@*]/.test(x.replace(/^\*\./, "")))) {
+    const values = input.value.split(/[,，\n]/).map(x => x.trim().toLowerCase()).filter(Boolean);
+    if (values.some(x => !x.replace(/^\*\./, "").replace(/\./g, "") || /[\s\\%/?#@*]/.test(x.replace(/^\*\./, "")))) {
       input.focus();
       throw new Error("请只填写域名，去掉协议、路径和空格");
     }
@@ -1728,38 +1757,124 @@ function browserRules(prefix) {
   };
 }
 
-async function saveBrowserConfig(panel = null) {
+async function _browserPanelAction(btn, act) {
+  const panel = btn.closest(".wh-browser");
+  if (act === "browser-copy-page" || act === "browser-copy-path") return copyTextVal(btn.dataset.value || "chrome://extensions", "已复制");
+  if (act === "browser-reload" && !_canLeaveBrowserPolicy(panel)) return;
+  const focused = document.activeElement === btn;
+  if (act === "browser-save") await saveBrowserConfig(panel);
+  else if (act === "browser-check" || act === "browser-reload") await _checkBrowserConnection(panel, act === "browser-reload");
+  else return;
+  // A pending request disables the trigger and can replace it entirely.
+  // Restore only lost focus, never a user's newly selected control.
+  if (!focused || !panel.isConnected || document.activeElement !== document.body) return;
+  const action = panel.id === "whBrowser" ? "data-wh-cfg-action" : "data-ch-action";
+  const next = panel.querySelector(`[${action}="${act}"]:not(:disabled):not([hidden])`)
+    || panel.querySelector(".wh-br-reload:not([hidden])")
+    || panel.querySelector(".wh-br-check");
+  next?.focus();
+}
+
+function _validBrowserPolicy(data) {
+  const cfg = data?.config;
+  const domains = list => Array.isArray(list) && list.every(d => typeof d === "string" && d.trim());
+  return typeof data?.revision === "string" && data.revision.trim() && cfg && !cfg.config_error &&
+    domains(cfg.blocked_domains) && domains(cfg.local_only_domains) &&
+    typeof cfg.sync_bookmarks === "boolean" && typeof cfg.sync_search_queries === "boolean" &&
+    Number.isInteger(cfg.min_dwell_ms) && cfg.min_dwell_ms >= 0 && cfg.min_dwell_ms <= 600000;
+}
+
+function _canLeaveBrowserPolicy(panel) {
+  if (!panel?.dataset.dirty) return true;
+  if (panel.dataset.saving) return confirm("浏览器隐私规则正在保存，离开后仍可能生效。确定离开吗？");
+  return confirm("浏览器隐私规则尚未保存。确定放弃本次修改吗？");
+}
+
+function _leaveBrowserSettings(tab, channel) {
+  if (STATE.warehouseConfigSource === "browser" && tab !== "warehouse" && !closeWarehouseConfig()) return false;
+  const panel = document.getElementById("brBrowser");
+  if (!panel || (tab === STATE.tab && !channel)) return true;
+  if (!_canLeaveBrowserPolicy(panel)) return false;
+  STATE.showChatConfig = false;
+  panel.remove();
+  return true;
+}
+
+window.addEventListener("beforeunload", ev => {
+  if (!document.querySelector(".wh-browser[data-dirty]")) return;
+  ev.preventDefault();
+  ev.returnValue = true;
+});
+
+function _updateBrowserSync(panel) {
+  const sync = panel.closest("#whConfigModalBody")?.querySelector('[data-wh-cfg-action="sync-one"]');
+  if (!sync) return;
+  // Manual sync uses the saved policy on disk, never the text being edited.
+  sync.disabled = panel.getAttribute("aria-busy") === "true" || !!panel.dataset.dirty || !!panel.dataset.blocked;
+  sync.title = panel.dataset.dirty ? "请先保存隐私规则" : panel.dataset.blocked ? "请先重新检测隐私配置" : "";
+}
+
+function _browserBusy(panel, busy) {
+  panel.setAttribute("aria-busy", String(busy));
+  _updateBrowserSync(panel);
+  panel.querySelector(".wh-br-check").disabled = busy;
+  const fields = panel.querySelector("fieldset");
+  if (!fields) return;
+  fields.disabled = busy || !panel.dataset.revision;
+  // Keep domain fields selectable so a draft can be copied before reloading.
+  for (const input of fields.querySelectorAll("input, button")) {
+    if (input.type === "text") input.readOnly = !!panel.dataset.blocked;
+    else input.disabled = !!panel.dataset.blocked;
+  }
+  panel.querySelector(".wh-br-reload").disabled = busy;
+}
+
+function _browserConflict(panel) {
+  panel.dataset.blocked = "conflict";
+  panel.querySelector(".wh-br-result").textContent = "规则冲突，草稿已保留。请复制修改后再重载。";
+  panel.querySelector(".wh-br-reload").hidden = false;
+}
+
+async function saveBrowserConfig(panel) {
   const fields = panel?.querySelector("fieldset");
-  if (fields?.disabled) return;
-  const result = panel?.querySelector("#whBrResult");
+  if (!fields || fields.disabled || !panel.dataset.revision || panel.dataset.blocked) return;
+  const result = panel.querySelector(".wh-br-result");
+  let body;
   try {
-    const body = browserRules(panel ? "whBr" : "br");
-    if (panel) {
-      body.revision = panel.dataset.revision;
-      fields.disabled = true;
-      result.textContent = "正在保存…";
-    }
+    body = browserRules(panel.dataset.prefix);
+  } catch (e) {
+    result.textContent = e.message;
+    return;
+  }
+  body.revision = panel.dataset.revision;
+  panel.dataset.saving = "1";
+  _browserBusy(panel, true);
+  result.textContent = "正在保存…";
+  try {
     const r = await fetch("/api/channels/browser/config", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     });
-    const data = await r.json();
-    if (!r.ok || !data.config) {
-      throw new Error(typeof data.detail === "string" ? data.detail : "保存失败，请检查输入后重试");
+    const data = await r.json().catch(() => null);
+    if (!panel.isConnected) return;
+    if (r.status === 409) return _browserConflict(panel);
+    if (r.status === 503 || data?.config?.config_error) {
+      panel.dataset.blocked = "invalid";
+      result.textContent = "无法保存。请检查本机服务和隐私配置后重新检测。";
+    } else if (!r.ok) {
+      result.textContent = typeof data?.detail === "string" ? data.detail : "保存失败，请检查输入后重试。";
+    } else if (!_validBrowserPolicy(data)) {
+      panel.dataset.blocked = "invalid";
+      result.textContent = "无法确认保存结果。草稿已保留，请重新检测。";
+    } else {
+      _applyBrowserPolicy(panel, data);
+      panel.querySelector(".wh-br-result").textContent = "已保存，对后续采集生效";
     }
-    if (!panel) {
-      await loadChannels();
-      showToast("浏览器采集与隐私规则已保存");
-    } else if (panel.isConnected) {
-      panel.dataset.revision = data.revision;
-      if (STATE.channels) STATE.channels.browser_config = data.config;
-      result.textContent = "已保存，对后续采集生效";
-    }
-  } catch (e) {
-    const message = e instanceof TypeError ? "无法保存，请检查本机服务后重试" : e.message;
-    if (result) result.textContent = message;
-    else showToast(message);
+  } catch {
+    panel.dataset.blocked = "invalid";
+    result.textContent = "无法确认保存结果。请检查本机服务后重新检测。";
   } finally {
-    if (fields) fields.disabled = false;
+    delete panel.dataset.saving;
+    _browserBusy(panel, false);
   }
 }
 
@@ -1809,6 +1924,12 @@ function copyTextVal(val, msg) {
   showToast(_copyTextExecFallback(text) ? okMsg : "复制失败");
 }
 
+// Default browser sync drains unseen visits after an outage. An explicit
+// since_days would instead discard the older part of that gap.
+function channelSyncOptions(collector) {
+  return collector === "browser" ? { collector } : { collector, since_days: 14.0 };
+}
+
 async function triggerChannelSync(collector, btnEl) {
   if (btnEl) {
     if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = (btnEl.textContent || "").trim() || "立即同步";
@@ -1819,7 +1940,7 @@ async function triggerChannelSync(collector, btnEl) {
     const res = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ collector, since_days: 14.0 }),
+      body: JSON.stringify(channelSyncOptions(collector)),
     }).then(r => r.json());
     const rep = res.report || {};
     await loadChannels();
@@ -2433,7 +2554,7 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     const r = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({collector, since_days: 14.0,
+      body: JSON.stringify({...channelSyncOptions(collector),
         ...(source === "ai_chat" && btnEl?.dataset.allHistory ? {all_ai_history: true} : {})}),
     });
     const res = await r.json().catch(() => ({}));
@@ -3203,122 +3324,12 @@ function renderFirstPartySettingsDrawer(ch) {
   const docs = chData.doctors || {};
 
   if (ch.source === "browser") {
-    const brDoc = docs.browser || {};
-    const profiles = brDoc.profiles || [];
-    const bCfg = chData.browser_config || {};
-    const bBreak = chData.browser_breakdown || {};
-    const bKinds = bBreak.by_kind || {};
-    const extPath = chData.browser_ext_dist_path || "";
-    const mv3Ok = Boolean(bBreak.mv3_seen ?? bBreak.mv3_connected);
     return `
       <div class="detail-head">
-        <div>
-          <div style="font-size:15px;font-weight:650;">Read for Agent · 浏览器采集与扩展向导</div>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px;">内置连接器 · 历史书签自动同步 + 可选浏览器扩展抓取正文</div>
-        </div>
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-config">返回阅读</button>
+        <strong>浏览器采集与隐私</strong>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-config">返回记录</button>
       </div>
-      <div class="detail-scroll">
-        <div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:14px;">
-          <div class="mini-stats">
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.page_visit || 0)}</div><div class="mini-stat-l">浏览历史</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.page_read || 0) + (bKinds.page_pin || 0) + (bKinds.excerpt || 0))}</div><div class="mini-stat-l">页面快照与摘录</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum((bKinds.content_note || 0) + (bKinds.page_activity || 0) + (bKinds.reading_progress || 0) + (bKinds.object_view || 0) + (bKinds.object_action || 0) + (bKinds.media_progress || 0) + (bKinds.feed_view || 0) + (bKinds.feed_reaction || 0) + (bKinds.link_follow || 0) + (bKinds.bookmark_change || 0))}</div><div class="mini-stat-l">页面活动（仅本机）</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.bookmark || 0)}</div><div class="mini-stat-l">书签</div></div>
-            <div class="mini-stat"><div class="mini-stat-n">${fmtNum(bKinds.search_query || 0)}</div><div class="mini-stat-l">搜索词</div></div>
-          </div>
-
-          <div class="list">
-            <div class="list-pad">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <strong style="font-size:13.5px;">浏览器扩展（捕获网页正文、划词高亮与一键收藏）</strong>
-                  <span class="chip ${mv3Ok ? "ok" : "amber"}">${mv3Ok ? "有扩展记录" : "未见扩展记录"}</span>
-                </div>
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="reload-all">刷新采集记录</button>
-              </div>
-              <div style="font-size:12px;color:var(--fg-2);line-height:1.65;margin-bottom:14px;">
-                历史记录只能确认浏览器留有访问记录。扩展默认在前台活动满 30 秒后尝试保存页面快照，也可以主动收藏。点击、滚动和提交事件需要在扩展里单独开启，仅本机可见。
-              </div>
-              <div class="setup-steps">
-                <div class="setup-step">
-                  <div class="setup-step-num">1</div>
-                  <div class="setup-step-body">
-                    <div class="setup-step-title">获取本地扩展目录（<code>dist/</code>）</div>
-                    <div class="setup-step-desc">点击右侧按钮直接在 Finder 打开扩展目录，或复制目录路径。</div>
-                    ${extPath ? `<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere;word-break:normal;">${esc(extPath)}</div>` : `<div style="font-size:11.5px;color:var(--amber);margin-top:4px;">未检测到已构建的扩展目录。</div>`}
-                  </div>
-                  <div style="display:flex;gap:6px;flex:none;flex-wrap:wrap;">
-                    ${extPath ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="reveal-path" data-target="browser_ext">在 Finder 打开</button>` : ""}
-                    ${extPath ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="copy-text" data-text="${esc(extPath)}" data-toast="已复制扩展目录路径">复制路径</button>` : ""}
-                  </div>
-                </div>
-                <div class="setup-step">
-                  <div class="setup-step-num">2</div>
-                  <div class="setup-step-body">
-                    <div class="setup-step-title">打开浏览器扩展管理页并开启「开发者模式」</div>
-                    <div class="setup-step-desc">在 Chrome / Arc / Edge / Brave 地址栏粘贴 <code>chrome://extensions</code> 回车，打开右上角「开发者模式」开关。</div>
-                  </div>
-                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="flex:none;" data-ch-action="copy-text" data-text="chrome://extensions" data-toast="已复制 chrome://extensions">复制地址</button>
-                </div>
-                <div class="setup-step">
-                  <div class="setup-step-num">3</div>
-                  <div class="setup-step-body">
-                    <div class="setup-step-title">加载已解压的扩展程序并测试</div>
-                    <div class="setup-step-desc">点击左上角「加载已解压的扩展程序」，选中第 1 步打开的 <code>dist</code> 文件夹（或直接拖进页面）。打开允许采集的普通网页，点击扩展收藏当前页，再刷新这里核对来源。无痕窗口不采集。</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="list">
-            <div class="list-pad">
-              <div style="font-size:13.5px;font-weight:650;margin-bottom:10px;">域名隐私与过滤规则</div>
-              <div class="grid-2" style="margin-bottom:10px;">
-                <div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">屏蔽域名（永不采集，逗号分隔）</div>
-                  <input id="brBlocked" type="text" style="width:100%;" value="${esc((bCfg.blocked_domains || []).join(", "))}" placeholder="bank.example.com, internal.corp" />
-                </div>
-                <div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">仅本机域名（默认仅本机保存）</div>
-                  <input id="brLocalOnly" type="text" style="width:100%;" value="${esc((bCfg.local_only_domains || []).join(", "))}" placeholder="mail.company.com" />
-                </div>
-              </div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                <div style="display:flex;align-items:center;gap:14px;font-size:12.5px;">
-                  <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncBm" type="checkbox" ${bCfg.sync_bookmarks !== false ? "checked" : ""} /> 同步书签</label>
-                  <label style="display:flex;align-items:center;gap:5px;"><input id="brSyncSearch" type="checkbox" ${bCfg.sync_search_queries !== false ? "checked" : ""} /> 抽取搜索词</label>
-                </div>
-                <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="save-browser-config">保存规则</button>
-              </div>
-              <div style="margin-top:12px;font-size:12px;color:var(--muted);">
-                <label for="brMinDwell">Chromium 历史访问最短时长（毫秒）</label>
-                <input id="brMinDwell" type="number" min="0" max="600000" step="1" style="width:94px;" value="${esc(String(bCfg.min_dwell_ms ?? 5000))}" />
-                <div style="margin-top:4px;">填 0 可保留短访问。时长未知或累计访问至少 3 次的页面不受此限。仅影响后续历史采集，扩展的前台阈值单独设置。</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="list">
-            <div class="list-pad" style="padding-bottom:6px;">
-              <div style="font-size:13px;font-weight:650;">自动探测到的本机浏览器历史档案（${profiles.filter(p => p.readable).length}/${profiles.length} 可读）</div>
-            </div>
-            ${profiles.length ? profiles.map(p => `
-              <div class="row" style="min-height:46px;">
-                <div class="row-ic ${p.readable ? "ok" : "amber"}">${channelIconSvg("browser")}</div>
-                <div class="row-who">
-                  <div class="row-title">${esc(p.browser)} <span class="chip mono">${esc(p.profile)}</span> ${p.bookmarks_available ? `<span class="chip">含书签</span>` : ""}</div>
-                  <div class="row-sub" title="${esc(p.path)}"><span class="sub-txt">${esc(p.readable ? p.path : (p.error || p.path))}</span></div>
-                </div>
-                <div class="row-right">${p.readable
-                  ? `<span class="chip ok">自动同步中</span>`
-                  : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-perm-primer" data-pane="fullDiskAccess" data-browser="${esc(p.browser)}">开启磁盘权限</button>`}</div>
-              </div>
-            `).join("") : `<div class="empty">未发现本地浏览器档案</div>`}
-          </div>
-        </div>
-      </div>
+      <div class="detail-scroll">${_browserWarehousePanel("br")}</div>
     `;
   }
 
@@ -3843,7 +3854,8 @@ function browserEvidenceDetails(ev, visit, folder) {
   if (ev.synced_visit) fields.push("同步记录");
   if (ev.content_source === "dom") refs.push(body.dom);
   else if (body[ev.content_source]) fields.push(body[ev.content_source]);
-  if (ev.content_observed_at_ms) refs.push("采集于 " + new Date(ev.content_observed_at_ms).toLocaleString());
+  const observed = browserObjectTime(ev.content_observed_at_ms);
+  if (observed) refs.push("采集于 " + observed);
   if (ev.truncated) fields.push("已截断");
   if (ev.action === "note" && Object.hasOwn(BROWSER_NOTE_TARGETS, ev.note_target)) {
     fields.push("主动标记" + BROWSER_NOTE_TARGETS[ev.note_target]);
@@ -3859,13 +3871,14 @@ function browserEvidenceDetails(ev, visit, folder) {
     if (type[ev.item_type]) fields.unshift(type[ev.item_type]);
     if (source[ev.object_source]) refs.push(source[ev.object_source]);
   }
-  if (ev.playback_ms != null) {
+  if (Number.isFinite(ev.playback_ms) && ev.playback_ms >= 0) {
     fields.push("前台播放 " + (ev.playback_ms / 1000).toFixed(1) + " 秒");
-    fields.push("媒体进度增加 " + (ev.played_ms / 1000).toFixed(1) + " 秒");
-    if (ev.duration_ms) refs.push("总长 " + (ev.duration_ms / 1000).toFixed(1) + " 秒");
+    if (Number.isFinite(ev.played_ms) && ev.played_ms >= 0) fields.push("媒体进度增加 " + (ev.played_ms / 1000).toFixed(1) + " 秒");
+    if (Number.isFinite(ev.duration_ms) && ev.duration_ms > 0) refs.push("总长 " + (ev.duration_ms / 1000).toFixed(1) + " 秒");
   }
   if (ev.item_ref) refs.push("条目 " + ev.item_ref.slice(0, 6));
-  if (ev.item_published_at_ms) refs.push("发布于 " + new Date(ev.item_published_at_ms).toLocaleString());
+  const published = browserObjectTime(ev.item_published_at_ms);
+  if (published) refs.push("发布于 " + published);
   if (ev.item_visible_ms != null) {
     fields.push("前台可见 " + (ev.item_visible_ms / 1000).toFixed(1) + " 秒");
   } else if (progress.foreground_ms != null && !ev.item_ref && !ev.target_match) {
@@ -3985,6 +3998,9 @@ async function loadBrowserObjects({ filters, objectId, cursor, back } = {}) {
   pane.detail = null;
   pane.loadingId = objectId;
   pane.error = false;
+  pane.historyErrorId = "";
+  pane.pageError = false;
+  let transient = false;
   renderChannels();
   const params = new URLSearchParams({limit: "30"});
   if (cursor) params.set("cursor", cursor);
@@ -3997,9 +4013,11 @@ async function loadBrowserObjects({ filters, objectId, cursor, back } = {}) {
   try {
     if (detail && !/^[a-zA-Z0-9_-]{1,128}$/.test(objectId)) throw Error();
     const suffix = detail ? "/" + encodeURIComponent(objectId) : "";
+    transient = true;
     const res = await fetch("/api/channels/browser/objects" + suffix + "?" + params, {
       signal: request.signal, cache: "no-store",
     });
+    transient = res.status >= 500;
     const data = res.ok ? await res.json() : null;
     if (pane.request !== request || STATE.browserObjects !== pane) return;
     if (detail) {
@@ -4012,10 +4030,19 @@ async function loadBrowserObjects({ filters, objectId, cursor, back } = {}) {
     }
   } catch (_) {
     if (pane.request !== request || STATE.browserObjects !== pane) return;
-    // A withdrawn object must not leave a local preview in the list.
-    pane.data = null;
-    pane.detail = null;
-    pane.error = true;
+    // Only transport / service failures can retain a page. A missing or
+    // withdrawn object must never leave a local preview or history behind.
+    if (transient && detail) {
+      if (cursor != null) pane.detail = previous;
+      pane.historyErrorId = objectId;
+    } else if (transient && cursor != null && previous) {
+      pane.data = previous;
+      pane.pageError = true;
+    } else {
+      pane.data = null;
+      pane.detail = null;
+      pane.error = true;
+    }
   } finally {
     if (pane.request === request && STATE.browserObjects === pane) {
       pane.request = null;
@@ -4046,6 +4073,7 @@ function browserObjectClick(btn, act) {
       pane.request?.abort();
       pane.request = null;
       pane.loadingId = "";
+      pane.historyErrorId = "";
       pane.detail = null;
       renderChannels();
     } else if (pane.data?.items.some(item => item.id === objectId)) {
@@ -4181,13 +4209,13 @@ function browserObjectRow(it, pane) {
   const loading = pane.loadingId === it.id;
   if (it.quality?.level === "title_only") source.push("仅标题");
   if (it.quality?.level === "hidden") source.push("仅访问或操作");
-  const verb = it.quality?.level === "hidden" ? pane.filters.action : it.last_action?.action;
+  const verb = (it.quality?.level === "hidden" && pane.filters.action) || it.last_action?.action;
   const action = Object.hasOwn(BROWSER_REACTIONS, verb) ? "点击" + BROWSER_REACTIONS[verb] :
     Object.hasOwn(BROWSER_PAGE_ACTIONS, verb) ? BROWSER_PAGE_ACTIONS[verb] : "";
   const link = !it.title && !it.text && (safeExternalUrl(it.url) || safeExternalUrl(it.page_url));
   const path = link ? new URL(link).pathname : "";
   const fallback = verb === "note" ? type : action || (it.attention?.playback_ms > 0 ? "媒体播放" : type);
-  const heading = it.title || it.text || [fallback, path && path !== "/" && path].filter(Boolean).join(" · ");
+  const heading = it.title || Array.from(it.text || "").slice(0, 80).join("") || [fallback, path && path !== "/" && path].filter(Boolean).join(" · ");
   const body = it.type === "bookmark" ? "" : it.text || "";
   const excerpt = body.startsWith(heading) ? body.slice(heading.length).trim() : heading.includes(body) ? "" : body;
   return `<article class="browser-object">
@@ -4198,6 +4226,7 @@ function browserObjectRow(it, pane) {
     <div class="bo-info"><span>${esc(browserObjectStats(it.attention))}</span>
       <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="browser-object-detail"
         aria-expanded="${expanded || loading}" data-object-id="${esc(it.id)}">${expanded || loading ? "收起" : "查看历史"} · ${fmtNum(it.history_count || 0)}</button></div>
+    ${pane.historyErrorId === it.id ? '<div role="alert">历史加载失败，请重试。</div>' : ""}
     ${expanded ? browserObjectDetails(pane.detail) : loading ? '<div role="status">正在加载历史…</div>' : ""}
   </article>`;
 }
@@ -4219,6 +4248,7 @@ function browserQualityNote(quality) {
 
 function renderBrowserObjects(pane, ch) {
   const { data, filters } = pane;
+  const secondary = [filters.state, filters.action].filter(Boolean).length;
   const options = (key, label, entries) => `<select name="${key}" aria-label="${label}">${Object.entries(entries).map(
     ([val, text]) => `<option value="${esc(val)}" ${String(filters[key] ?? "") === val ? "selected" : ""}>${esc(text)}</option>`
   ).join("")}</select>`;
@@ -4233,7 +4263,7 @@ function renderBrowserObjects(pane, ch) {
     ? '<div class="empty" role="alert"><strong>内容记录暂时不可用</strong>请检查本机服务，或重新加载列表。</div>'
     : !data ? '<div class="empty" role="status">正在整理内容记录…</div>'
     : !data.items.length ? '<div class="empty"><strong>没有匹配的内容</strong>可清空筛选，或在原始记录中核对采集情况。</div>'
-    : `<div class="list">${data.items.map(item => browserObjectRow(item, pane)).join("")}</div>${browserObjectPager(data)}`;
+    : `<div class="list">${data.items.map(item => browserObjectRow(item, pane)).join("")}</div>${pane.pageError ? '<div role="alert">翻页失败，已保留当前页。请重试。</div>' : ""}${browserObjectPager(data)}`;
   return `<div class="conn-page">
     <div class="conn-head">
       <div class="conn-toolbar-left"><span class="mid-title">浏览器</span>${browserViewSwitch(true)}<span class="chip">仅本机</span></div>
@@ -4251,8 +4281,11 @@ function renderBrowserObjects(pane, ch) {
         ${options("sort", "排序", {recent:"最近活动", attention:"停留最长"})}
         <button type="submit" class="md-btn md-btn--filled md-btn--compact">查询</button>
         <div class="bo-secondary">
-          ${options("state", "最近观测状态", status)}
-          ${options("action", "历史动作", actions)}
+          <details ${secondary ? "open" : ""}>
+            <summary>状态与动作${secondary ? " · 已选 " + secondary : ""}</summary>
+            ${options("state", "最近观测状态", status)}
+            ${options("action", "历史动作", actions)}
+          </details>
           <button type="button" class="md-btn md-btn--text md-btn--compact" data-ch-action="browser-object-reset">清空筛选</button>
         </div>
       </form>
@@ -4278,58 +4311,44 @@ function renderBrowserWorkspace(ch) {
   const activeDomInTop = Boolean(STATE.rawStreamDomain && topDomains.some(d => d.domain === STATE.rawStreamDomain));
   const items = data.items || [];
   const grouped = _groupItemsByDay(items);
-  const curDays = Number(STATE.rawStreamDays || 0);
   const expMap = STATE.rawStreamExpandedIds || {};
-
+  const selector = (id, label, current, choices) => `<select id="browserRaw${id}" aria-label="${label}">
+    ${choices.map(([key, text]) => `<option value="${esc(key)}" ${key === current ? "selected" : ""}>${esc(text)}</option>`).join("")}
+  </select>`;
+  const choices = (all, counts, active, label) => {
+    const options = [["all", all]];
+    if (active && active !== "all" && !Object.hasOwn(counts, active)) options.push([active, label(active)]);
+    for (const [key, count] of Object.entries(counts)) options.push([key, label(key) + " · " + fmtCompact(count)]);
+    return options;
+  };
+  const kind = STATE.rawStreamKind || "all";
+  const sub = STATE.rawStreamSub || "all";
   return `
-    <div class="conn-page">
+    <div class="conn-page browser-raw">
       <div class="conn-head">
-        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+        <div class="conn-toolbar-left">
           <span class="mid-title">浏览器</span>
           ${browserViewSwitch(false)}
-          ${mv3Ok
-            ? `<span class="chip ok">有扩展记录</span>`
-            : `<button type="button" class="md-chip" data-ch-action="open-config">未见扩展记录 · 查看安装向导</button>`}
+          <span class="chip ${mv3Ok ? "ok" : ""}">${mv3Ok ? "有扩展记录" : "未见扩展记录"}</span>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <div class="md-seg" role="tablist" aria-label="时间范围">
-            <button type="button" class="md-seg-btn ${curDays === 1 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="1">24h</button>
-            <button type="button" class="md-seg-btn ${curDays === 7 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="7">近 7 天</button>
-            <button type="button" class="md-seg-btn ${curDays === 30 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="30">近 30 天</button>
-            <button type="button" class="md-seg-btn ${curDays === 0 ? "on" : ""}" data-ch-action="set-raw-days" data-source="browser" data-days="0">全部</button>
-          </div>
-          ${mv3Ok ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">设置</button>` : ""}
+        <div class="conn-toolbar-right">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">设置</button>
           ${_buildSyncButtonHtml(ch)}
         </div>
       </div>
 
       <div class="conn-scroll">
         <div class="conn-inner">
-          <div style="margin:0 0 12px;color:var(--muted);font-size:12px;line-height:1.6;">前台计时排除失焦、隐藏和检测到的空闲时间。多条内容可同时可见，可见不代表已读。互动结果以页面显示为准，书签变化来自文件对比。历史库时长单列，补抓内容可能已变更。</div>
-          <div class="conn-toolbar">
-            <div class="conn-toolbar-left">
-              <input id="rawStreamSearchInput" data-source="browser" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索网页标题、域名或关键词…" />
-              <div class="md-seg" role="tablist" aria-label="记录类型" style="flex-wrap:wrap;height:auto">
-                <button type="button" class="md-seg-btn ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="browser" data-kind="all">全部 ${fmtCompact(data.total || 0)}</button>
-                ${Object.entries(byKind).map(([k, cnt]) => `<button type="button" class="md-seg-btn ${STATE.rawStreamKind === k ? "on" : ""}" data-ch-action="set-raw-kind" data-source="browser" data-kind="${esc(k)}">${esc(_rawKindLabel(k))} ${fmtCompact(cnt)}</button>`).join("")}
-              </div>
-            </div>
-            <div class="conn-toolbar-right">
-              <div class="md-seg" role="tablist" aria-label="隐私边界">
-                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="browser" data-privacy="all">全部</button>
-                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="browser" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
-                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="browser" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-              </div>
-            </div>
+          <div class="browser-raw-filters" role="search">
+            <input id="rawStreamSearchInput" data-source="browser" type="search" value="${esc(STATE.rawStreamQuery || "")}" aria-label="搜索网页标题、域名或关键词" placeholder="搜索标题、域名或关键词" />
+            ${selector("Kind", "记录类型", kind, choices("全部类型 · " + fmtCompact(data.total || 0), byKind, kind, _rawKindLabel))}
+            ${selector("Days", "时间范围", String(STATE.rawStreamDays || 0), [["1","24 小时"],["7","近 7 天"],["30","近 30 天"],["0","全部时间"]])}
+            ${selector("Privacy", "隐私范围", STATE.rawStreamPrivacy || "all", [["all","全部范围"],["shareable","已放行 · " + fmtCompact(data.shareable || 0)],["local_only","仅本机 · " + fmtCompact(data.local_only || 0)]])}
+            ${Object.keys(bySub).length > 1 || sub !== "all" ? selector("Sub", "浏览器", sub, choices("全部浏览器", bySub, sub, key => key)) : ""}
           </div>
 
-          ${(Object.keys(bySub).length > 1 || topDomains.length > 0 || STATE.rawStreamDomain) ? `
+          ${(topDomains.length > 0 || STATE.rawStreamDomain) ? `
             <div class="browser-filter-strip">
-              ${Object.keys(bySub).length > 1 ? `
-                <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="browser" data-sub="all">全部浏览器</button>
-                ${Object.entries(bySub).map(([b, cnt]) => `<button type="button" class="md-chip ${STATE.rawStreamSub === b ? "on" : ""}" data-action="filter-sub" data-source="browser" data-sub="${esc(b)}">${esc(b)} ${fmtCompact(cnt)}</button>`).join("")}
-              ` : ""}
-              ${Object.keys(bySub).length > 1 && topDomains.length ? `<span style="color:var(--faint);font-size:11px;margin:0 2px;">|</span>` : ""}
               ${topDomains.map(d => {
                 const isDom = (STATE.rawStreamDomain || "") === d.domain;
                 return `<button type="button" class="md-chip mono ${isDom ? "on" : ""}" data-action="filter-domain" data-domain="${esc(d.domain)}">${esc(d.domain)} · ${fmtCompact(d.count)}${isDom ? " ✕" : ""}</button>`;
@@ -4338,6 +4357,10 @@ function renderBrowserWorkspace(ch) {
             </div>
           ` : ""}
 
+          <details class="browser-raw-guide">
+            <summary>访问与停留时间说明</summary>
+            前台计时排除失焦、隐藏和检测到的空闲时间。多条内容可同时可见，可见不代表已读。历史库时长单独统计，补抓内容可能已变更。互动结果以页面显示为准，书签变化来自文件对比。
+          </details>
           <div class="list browser-stream" style="margin-bottom:0;">
             ${STATE.rawStreamLoading && !items.length
               ? `<div class="empty">加载浏览器记录中…</div>`
@@ -6619,7 +6642,7 @@ async function _warehouseSyncOne(ch) {
       const r = await fetch("/api/channels/sync", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ collector: ch.collector_name, since_days: 14.0 }),
+        body: JSON.stringify(channelSyncOptions(ch.collector_name)),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) return { ok: false, detail: String(data.detail || `HTTP ${r.status}`) };
@@ -7019,6 +7042,22 @@ function _bindWarehouseConfigEvents() {
   const modal = document.getElementById("whConfigModal");
   if (!modal || modal.dataset.whCfgBound === "1") return;
   modal.dataset.whCfgBound = "1";
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Tab" || ev.defaultPrevented || ev.altKey || ev.metaKey || ev.ctrlKey ||
+        modal.classList.contains("hidden")) return;
+    // Saving can replace the focused field. Re-enter the dialog on the next
+    // Tab, without taking keyboard control from a permission dialog above it.
+    if (!modal.contains(document.activeElement) && (document.activeElement !== document.body ||
+        document.querySelector(".modal-bg:not(.hidden):not(#whConfigModal)"))) return;
+    const controls = Array.from(modal.querySelectorAll('button, input, textarea, select, summary, a[href], [tabindex]'))
+      .filter(node => node.tabIndex >= 0 && !node.matches(':disabled, [hidden], [hidden] *, .hidden, .hidden *, input[type="hidden"]')
+        && (!node.closest("details:not([open])") || node.matches("details:not([open]) > summary")));
+    const first = controls[0], last = controls.at(-1);
+    if (document.activeElement === document.body || (ev.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first)?.focus();
+    }
+  });
   let whImComposing = false;
   modal.addEventListener("compositionstart", (ev) => {
     if (ev.target instanceof Element && ev.target.id === "whImSearchInput") whImComposing = true;
@@ -7106,12 +7145,8 @@ function _bindWarehouseConfigEvents() {
     } else if (act === "reveal-path") {
       const target = btn.dataset.target || "audio_icloud";
       if (typeof revealChannelPath === "function") await revealChannelPath(target);
-    } else if (act === "browser-check") {
-      await _checkBrowserConnection();
-    } else if (act === "browser-save") {
-      await saveBrowserConfig(btn.closest("#whBrowser"));
-    } else if (act === "browser-copy-page" || act === "browser-copy-path") {
-      await copyTextVal(btn.dataset.value || "chrome://extensions", "已复制");
+    } else if (act.startsWith("browser-")) {
+      await _browserPanelAction(btn, act);
     } else if (act === "voice-toggle-auto-download") {
       await _saveVoiceICloudPolicy({ auto_download_recent: btn.dataset.next === "1" });
     } else if (act === "voice-toggle-auto-evict") {
@@ -7126,7 +7161,7 @@ function _bindWarehouseConfigEvents() {
       await _controlVoiceICloudBackfill("cancel");
     } else if (act === "open-perm") {
       const permKey = btn.dataset.perm || "calendar";
-      closeWarehouseConfig();
+      if (src !== "browser") closeWarehouseConfig();
       if (typeof openPermissionPrimer === "function") openPermissionPrimer(permKey);
     } else if (act === "save-plugin-cfg") {
       const pid = btn.dataset.pluginId || "";
@@ -7381,123 +7416,185 @@ function _resolveVoiceICloudState(ws) {
   };
 }
 
-function _browserWarehousePanel() {
+function _browserWarehousePanel(prefix = "whBr") {
   const doc = STATE.channels?.doctors?.browser || {};
   const profiles = Array.isArray(doc.profiles) ? doc.profiles : [];
   const readable = profiles.filter(p => p.readable).length;
   const permission = doc.pending_permission || profiles.some(p =>
     !p.readable && /permission|not permitted|access denied|权限|拒绝/i.test(p.error || ""));
-  return `<div class="wh-browser" id="whBrowser">
+  const warehouse = prefix === "whBr";
+  const action = warehouse ? "data-wh-cfg-action" : "data-ch-action";
+  return `<div class="wh-browser" id="${warehouse ? "whBrowser" : "brBrowser"}" data-prefix="${prefix}">
     <section class="wh-cfg-sec">
       <div class="wh-cfg-sec-hd">
-        <span>Read for Agent</span>
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="browser-check">重新检测</button>
+        <span>Read for Agent 扩展</span>
+        <button type="button" class="wh-br-check md-btn md-btn--outlined md-btn--compact" ${action}="browser-check">重新检测</button>
       </div>
-      <div id="whBrStatus" role="status">正在检测扩展…</div>
-      <details id="whBrSetup"><summary>从本机加载扩展</summary>
-        <div id="whBrDist"></div>
-        <p>在浏览器地址栏打开 <code>chrome://extensions</code>，开启开发者模式。点「加载已解压的扩展程序」，选中 <code>dist</code> 文件夹，再回到这里重新检测。</p>
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="browser-copy-page">复制扩展管理页地址</button>
+      <div id="${prefix}Status" role="status">正在检测扩展…</div>
+      <details id="${prefix}Setup"><summary>安装与连接步骤</summary>
+        <div class="setup-steps">
+          <div class="setup-step">
+            <span class="setup-step-num">1</span>
+            <div class="setup-step-body">找到扩展目录<div id="${prefix}Dist"></div></div>
+          </div>
+          <div class="setup-step">
+            <span class="setup-step-num">2</span>
+            <div class="setup-step-body">打开 <code>chrome://extensions</code>，开启开发者模式。
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${action}="browser-copy-page">复制地址</button>
+            </div>
+          </div>
+          <div class="setup-step">
+            <span class="setup-step-num">3</span>
+            <div class="setup-step-body">点「加载已解压的扩展程序」，选中 <code>dist</code> 文件夹，再回到这里重新检测。无痕窗口不采集。</div>
+          </div>
+        </div>
+        <p>扩展默认在前台活动满 30 秒后尝试保存快照。点击、滚动和提交事件需要单独开启，仅本机可见。</p>
       </details>
     </section>
-    <div id="whBrPolicy" class="wh-cfg-sec"></div>
+    <section id="${prefix}Policy" class="wh-cfg-sec">
+      ${warehouse ? "" : _browserPolicyFields(prefix, null)}
+    </section>
     <section class="wh-cfg-sec">
       <div class="wh-cfg-sec-hd">
-        <span>本机历史档案 · ${readable} / ${profiles.length} 可读</span>
-        ${permission ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="open-perm" data-perm="fullDiskAccess">检查磁盘权限</button>` : ""}
+        ${profiles.length ? `<details class="wh-br-profiles">
+          <summary>本机历史档案 · ${readable} / ${profiles.length} 可读</summary>
+          ${profiles.map(p => `<div class="wh-br-row">
+            <span>${esc(p.browser)} · ${esc(p.profile)}${p.bookmarks_available ? " · 含书签" : ""}</span>
+            <span class="chip ${p.readable ? "ok" : "amber"}">${p.readable ? "可读" : "不可读"}</span>
+          </div>`).join("")}
+        </details>` : (doc.pending_permission ? "正在等待系统授权。" : "暂未发现本机历史档案。")}
+        ${permission ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact"
+          ${warehouse ? 'data-wh-cfg-action="open-perm" data-perm="fullDiskAccess"' : 'data-ch-action="open-perm-primer" data-pane="fullDiskAccess"'}>检查磁盘权限</button>` : ""}
       </div>
-      ${profiles.map(p => `<div class="wh-br-row">
-        <span>${esc(p.browser)} · ${esc(p.profile)}${p.bookmarks_available ? " · 含书签" : ""}</span>
-        <span class="chip ${p.readable ? "ok" : "amber"}">${p.readable ? "可读" : "不可读"}</span>
-      </div>`).join("") || (doc.pending_permission ? "正在等待系统授权。" : "暂未发现本机历史档案。")}
     </section>
   </div>`;
 }
 
-function _browserPolicyFields(config) {
-  return `<fieldset>
+function _browserPolicyFields(prefix, config) {
+  const action = prefix === "whBr" ? "data-wh-cfg-action" : "data-ch-action";
+  return `<fieldset ${config ? "" : "disabled"}>
     <legend>隐私与历史同步</legend>
     <div class="wh-br-domains">
       <label>屏蔽域名
-        <input type="text" id="whBrBlocked" spellcheck="false" autocomplete="off" value="${esc(config.blocked_domains.join(", "))}">
+        <input type="text" id="${prefix}Blocked" spellcheck="false" autocomplete="off" value="${esc(config?.blocked_domains.join(", ") || "")}">
       </label>
       <label>仅本机域名
-        <input type="text" id="whBrLocalOnly" spellcheck="false" autocomplete="off" value="${esc(config.local_only_domains.join(", "))}">
+        <input type="text" id="${prefix}LocalOnly" spellcheck="false" autocomplete="off" value="${esc(config?.local_only_domains.join(", ") || "")}">
       </label>
     </div>
-    <div class="settings-row-s">多个域名用逗号隔开。规则包含子域名，屏蔽优先。已有记录保持原状。</div>
+    <div class="settings-row-s">逗号分隔，含子域名。屏蔽优先，仅影响后续采集。</div>
     <div class="wh-br-options">
-      <label><input type="checkbox" id="whBrSyncBm" ${config.sync_bookmarks ? "checked" : ""}>同步书签</label>
-      <label><input type="checkbox" id="whBrSyncSearch" ${config.sync_search_queries ? "checked" : ""}>同步搜索词</label>
-      <label>历史访问最短时长 <input type="number" id="whBrMinDwell" min="0" max="600000" step="1" required value="${esc(String(config.min_dwell_ms))}"> 毫秒</label>
+      <label><input type="checkbox" id="${prefix}SyncBm" ${config?.sync_bookmarks ? "checked" : ""}>同步书签</label>
+      <label><input type="checkbox" id="${prefix}SyncSearch" ${config?.sync_search_queries ? "checked" : ""}>同步搜索词</label>
+      <label>历史访问最短时长 <input type="number" id="${prefix}MinDwell" min="0" max="600000" step="1" required value="${esc(String(config?.min_dwell_ms ?? ""))}"> 毫秒</label>
     </div>
+    <div class="settings-row-s">填 0 保留短访问。时长未知或累计访问至少 3 次不受限。扩展计时单独设置。</div>
     <div class="wh-br-row">
-      <span id="whBrResult" role="status"></span>
-      <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="browser-save">保存规则</button>
+      <span class="wh-br-result" id="${prefix}Result" role="status"></span>
+      <button type="button" class="md-btn md-btn--filled md-btn--compact" ${action}="browser-save">保存规则</button>
     </div>
-  </fieldset>`;
+  </fieldset>
+  <button hidden type="button" class="wh-br-reload md-btn md-btn--outlined md-btn--compact" ${action}="browser-reload">放弃草稿并重载</button>`;
 }
 
-async function _checkBrowserConnection() {
-  const panel = document.getElementById("whBrowser");
-  if (!panel || panel.dataset.checking) return;
-  const status = panel.querySelector("#whBrStatus");
-  const policy = panel.querySelector("#whBrPolicy");
-  const button = panel.querySelector('[data-wh-cfg-action="browser-check"]');
-  panel.dataset.checking = "1";
-  button.disabled = true;
+function _applyBrowserPolicy(panel, data) {
+  const prefix = panel.dataset.prefix;
+  const policy = panel.querySelector("#" + prefix + "Policy");
+  panel.dataset.revision = data.revision;
+  delete panel.dataset.blocked;
+  delete panel.dataset.dirty;
+  if (STATE.channels) STATE.channels.browser_config = data.config;
+  policy.innerHTML = _browserPolicyFields(prefix, data.config);
+  policy.querySelector("fieldset").addEventListener("input", () => {
+    const dirty = Array.from(policy.querySelectorAll("input")).some(input =>
+      input.type === "checkbox" ? input.checked !== input.defaultChecked : input.value !== input.defaultValue);
+    if (dirty) panel.dataset.dirty = "1";
+    else delete panel.dataset.dirty;
+    _updateBrowserSync(panel);
+    policy.querySelector(".wh-br-result").textContent = dirty ? "尚未保存" : "";
+  });
+}
+
+async function _checkBrowserConnection(panel = document.getElementById("whBrowser"), reload = false) {
+  if (!panel || panel.getAttribute("aria-busy") === "true") return;
+  const prefix = panel.dataset.prefix;
+  const status = panel.querySelector("#" + prefix + "Status");
+  const policy = panel.querySelector("#" + prefix + "Policy");
+  const action = prefix === "whBr" ? "data-wh-cfg-action" : "data-ch-action";
+  _browserBusy(panel, true);
   status.textContent = "正在检测扩展…";
   try {
     const r = await fetch("/api/channels/browser/config", { cache: "no-store" });
     if (!r.ok) throw new Error();
     const data = await r.json();
-    if (!panel.isConnected || STATE.warehouseConfigSource !== "browser") return;
-    const last = data.last_contact_ms ? new Date(data.last_contact_ms).toLocaleTimeString("zh-CN", {hour12: false}) : "";
-    status.textContent = data.recent_contact ? `最近已连入 · 上次联络 ${last}` :
-      (last || data.breakdown?.mv3_seen ? "近 3 分钟未联络，曾检测到扩展。" : "暂未检测到扩展。启用后请等一分钟再检测。");
-    const path = data.ext_dist_path;
-    panel.querySelector("#whBrDist").innerHTML = path ? `
+    if (!panel.isConnected) return;
+    const last = browserObjectTime(data?.last_contact_ms);
+    status.textContent = data?.recent_contact ? "最近已连入" + (last ? " · " + last : "") :
+      (last || data?.breakdown?.mv3_seen ? "近 3 分钟未联络，曾检测到扩展。请确认扩展已启用。" : "暂未检测到扩展。启用后请等一分钟再检测。");
+    const path = data?.ext_dist_path;
+    panel.querySelector("#" + prefix + "Dist").innerHTML = path ? `
       <p class="mono">${esc(path)}</p>
-      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-cfg-action="reveal-path" data-target="browser_ext">在访达中打开</button>
-      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="browser-copy-path" data-value="${esc(path)}">复制路径</button>` :
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${action}="reveal-path" data-target="browser_ext">在访达中打开</button>
+      <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${action}="browser-copy-path" data-value="${esc(path)}">复制路径</button>` :
       "未找到本机扩展目录。请先解压 Read for Agent 安装包。";
-    if (!data.config || data.config.config_error) {
-      policy.textContent = "隐私配置不可读，采集已暂停。请修复配置后重新检测。";
-    } else if (!policy.querySelector("fieldset")) {
-      panel.dataset.revision = data.revision;
-      policy.innerHTML = _browserPolicyFields(data.config);
-      policy.querySelector("fieldset").addEventListener("input", () => {
-        policy.querySelector("#whBrResult").textContent = "尚未保存";
-      });
+    if (!_validBrowserPolicy(data)) {
+      const message = data?.config?.config_error ? "隐私配置不可读，采集已暂停。请修复后重新检测。" : "未能读取完整隐私配置，请重新检测。";
+      panel.dataset.blocked = "invalid";
+      if (panel.dataset.dirty) policy.querySelector(".wh-br-result").textContent = message + "草稿已保留。";
+      else policy.textContent = message;
+    } else if (!reload && panel.dataset.dirty) {
+      if (data.revision !== panel.dataset.revision) _browserConflict(panel);
+      else {
+        delete panel.dataset.blocked;
+        policy.querySelector(".wh-br-reload").hidden = true;
+        policy.querySelector(".wh-br-result").textContent = "尚未保存";
+      }
+    } else {
+      _applyBrowserPolicy(panel, data);
     }
   } catch {
-    status.textContent = "检测失败，请检查本机服务后重试。";
+    panel.dataset.blocked = "invalid";
+    status.textContent = "检测失败，请检查本机服务后重新检测。" + (panel.dataset.dirty ? "草稿已保留。" : "");
   } finally {
-    delete panel.dataset.checking;
-    button.disabled = false;
+    _browserBusy(panel, false);
   }
 }
 
+let _warehouseConfigOpener = null;
+
 function openWarehouseConfig(source) {
+  const modal = document.getElementById("whConfigModal");
+  if (!modal) return;
+  if (STATE.warehouseConfigSource !== source && !_canLeaveBrowserPolicy(modal.querySelector("#whBrowser"))) return;
+  if (modal.classList.contains("hidden")) _warehouseConfigOpener = document.activeElement;
   _bindWarehouseConfigEvents();
   _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = source;
   STATE.warehouseImSearch = "";
-  const modal = document.getElementById("whConfigModal");
-  if (!modal) return;
   _renderWarehouseConfigModal();
   modal.classList.remove("hidden");
+  if (!modal.contains(document.activeElement)) modal.querySelector('[data-wh-cfg-action="close"]')?.focus();
   if (source === "voice") {
     _refreshVoiceICloudModalData();
   }
 }
 
 function closeWarehouseConfig() {
+  const browser = document.getElementById("whBrowser");
+  if (!_canLeaveBrowserPolicy(browser)) return false;
+  const source = STATE.warehouseConfigSource;
   _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = null;
-  document.getElementById("whBrowser")?.remove();
+  browser?.remove();
   const modal = document.getElementById("whConfigModal");
   if (modal) modal.classList.add("hidden");
+  // A periodic refresh may have replaced the row that opened this dialog.
+  const opener = _warehouseConfigOpener;
+  _warehouseConfigOpener = null;
+  if (opener?.isConnected && opener !== document.body) opener.focus();
+  else Array.from(document.querySelectorAll('#tab-warehouse [data-sid][role="button"]'))
+    .find(row => row.dataset.sid === source)?.focus();
+  return true;
 }
 
 function _renderWarehouseConfigModal() {
@@ -7742,7 +7839,7 @@ function _renderWarehouseConfigModal() {
     <div class="wh-cfg-top">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${isOfficial ? "官方" : "社区"}</span>
-        <span class="muted">${esc(ws ? ws.health_label : "就绪")}</span>
+        <span class="muted">${esc(ws ? ws.health_label : src === "browser" ? "本机历史" : "就绪")}</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         ${canToggleBuiltin ? `
@@ -7766,6 +7863,7 @@ function _renderWarehouseConfigModal() {
     const top = document.createElement("template");
     top.innerHTML = html;
     body.querySelector(".wh-cfg-top").replaceWith(top.content.querySelector(".wh-cfg-top"));
+    _updateBrowserSync(draft);
     return;
   }
   patchInnerHtmlPreservingState(body, html);
@@ -7775,6 +7873,7 @@ function _renderWarehouseConfigModal() {
 // ==================== Debug Mode Only: L0 Raw Ingestion Inspector ====================
 function _selectDebugRawSource(source) {
   if (!source) return;
+  if (!_canLeaveBrowserPolicy(document.getElementById("brBrowser"))) return;
   STATE.debugRawSource = source;
   STATE.selectedChannel = source;
   STATE.showChatConfig = false;

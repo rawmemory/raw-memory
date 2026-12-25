@@ -30,7 +30,7 @@ const copy: Record<string, string> = {
   manage: t('管理采集权限', 'Manage access'),
   effect: t('停止采集并移除网站权限，清空未发送的内容。已发出的记录请在工作台管理。', 'Stop collecting, remove site access and clear unsent items. Manage delivered records in Workbench.'),
   stop: t('停止并清空待补传内容', 'Stop and clear pending items'),
-  undo: t('撤销', 'Undo'),
+  undo: t('撤销剪藏', 'Undo clip'),
   privacy: t('隐私政策', 'Privacy policy'),
 };
 const el = (id: string) => document.getElementById(id)!;
@@ -44,7 +44,7 @@ for (const node of document.querySelectorAll<HTMLElement>('[data-copy]')) {
 let seen: chrome.tabs.Tab | undefined;
 let last: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> & { clipTabId?: number }) | undefined;
 let blocked = false;
-const failure = () => notice(t('未完成。请检查权限或重新打开扩展。', 'Could not complete. Check site access or reopen the extension.'));
+const failure = () => notice(t('未完成。请检查权限或重新打开扩展。', 'Could not complete. Check site access or reopen the extension.'), last);
 
 function notice(text = '', clip?: typeof last) {
   last = clip;
@@ -81,6 +81,7 @@ async function refresh() {
   el('scope').textContent = scopes.join(' · ');
   el('queue').textContent = t('待补传 ' + info.queuedCount + ' 条', info.queuedCount + ' pending') +
     (info.lostCount ? t(' · 队列曾丢弃 ' + info.lostCount + ' 条', ' · ' + info.lostCount + ' dropped') : '');
+  el('queue').hidden = !info.queuedCount && !info.lostCount;
   el('retry').hidden = !info.queuedCount;
 
   seen = await tab();
@@ -90,6 +91,7 @@ async function refresh() {
   const detail = el('snapshot');
   detail.textContent = t('此页面未采集', 'This page is excluded.');
   el('block').hidden = el('pin').hidden = el('clip').hidden = true;
+  el('pin').classList.remove('primary');
   if (!domain || seen?.id === undefined || isDomainBlocked(url, settings.blockedDomains.filter(d => d !== domain))) return;
   blocked = settings.blockedDomains.includes(domain);
   el('block').hidden = false;
@@ -107,12 +109,16 @@ async function refresh() {
   }
   if (page.blocked) return;
   const seconds = Math.floor(page.dwellMs / 1000);
-  detail.textContent = [
-    page.spooled ? t('待补传', 'Queued') : page.captureStage === 'preview' ? t('已保存预览', 'Preview saved') :
-      page.captured ? t('已保存正文', 'Page saved') : t('正在阅读', 'Reading'),
-    t('前台 ' + seconds + ' 秒', seconds + 's in view'),
-  ].join(' · ');
+  let snapshot = t('正在阅读', 'Reading');
+  if (page.spooled) snapshot = t('待补传', 'Queued');
+  else if (page.captureStage === 'preview') snapshot = t('已保存预览', 'Preview saved');
+  else if (page.captured && page.truncated) snapshot = t('已保存部分内容', 'Partial page saved');
+  else if (page.captured && page.contentSource === 'metadata') snapshot = t('已保存页面摘要', 'Page metadata saved');
+  else if (page.captured) snapshot = t('已保存正文', 'Page saved');
+  detail.textContent = settings.trackReading && seconds > 0 ?
+    snapshot + ' · ' + t('前台 ' + seconds + ' 秒', seconds + 's in view') : snapshot;
   el('pin').hidden = !!feed;
+  el('pin').classList.toggle('primary', !page.hasSelection);
   el('clip').hidden = !page.hasSelection;
 }
 
@@ -125,12 +131,17 @@ async function currentTab() {
 
 async function capture(clip: boolean) {
   const current = await currentTab();
-  const result: ClipSelectionResult = await chrome.tabs.sendMessage(current.id!, {
+  const result: ClipSelectionResult | null = await chrome.tabs.sendMessage(current.id!, {
     type: clip ? 'CLIP_SELECTION' : 'CAPTURE_NOW', pageUrl: current.url,
-  });
-  if (!result?.ok) return notice(t('未保存，请刷新网页或重新选择文字。', 'Could not save. Refresh or select text again.'));
+  }).catch(() => null);
+  if (typeof result?.ok !== 'boolean' ||
+      (clip && result.ok && (typeof result.sourceId !== 'string' || !result.sourceId.trim()))) {
+    const previous = last ? t('撤销仅适用于上次剪藏。', ' Undo applies to the previous clip.') : '';
+    return notice(t('无法确认保存，请在工作台核对。', 'Save unconfirmed. Check Workbench.') + previous, last);
+  }
+  if (!result.ok) return notice(t('未保存，请刷新网页或重新选择文字。', 'Could not save. Refresh or select text again.'), last);
   notice(result.spooled ? t('已暂存，等待补传', 'Waiting for delivery') : t('已保存', 'Saved'),
-    clip ? { sourceId: result.sourceId, activeHubUrl: result.activeHubUrl, clipTabId: current.id } : undefined);
+    clip ? { sourceId: result.sourceId, activeHubUrl: result.activeHubUrl, clipTabId: current.id } : last);
   await refresh();
 }
 
@@ -166,7 +177,7 @@ action('undo', async () => {
 action('block', async () => {
   const current = await currentTab();
   if (!(await emit('BLOCK_DOMAIN', { domain: extractDomain(current.url!), unblock: blocked }))?.ok) return failure();
-  notice();
+  notice(last ? t('上次剪藏', 'Last selection') : '', last);
   await refresh();
 });
 action('retry', async () => {

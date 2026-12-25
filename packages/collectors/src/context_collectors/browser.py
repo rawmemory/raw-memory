@@ -42,6 +42,7 @@ from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
 from .ai_chat.web_capture import WEB_HOSTS
+from .browser_settle import LateVisits
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 from .web_reader import fetch_public_article
 
@@ -526,9 +527,12 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
 
 
 def _snapshot_sqlite_run(
-    db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None
+    db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None, snapshot: sqlite3.Connection | None = None,
 ) -> Any:
-    """Snapshot regular files only. SQLite rebuilds the transient WAL index in private storage."""
+    """Snapshot regular files only. An offline audit borrows one private copy across pages."""
+    if snapshot is not None:
+        return fn(snapshot)
+
     def copy_regular(src: Path, dest: Path) -> None:
         before = os.lstat(src)
         if not stat.S_ISREG(before.st_mode):
@@ -574,7 +578,7 @@ def _visit_rows(
 ) -> list[sqlite3.Row]:
     """Check the last native row before trusting a high ID after history deletion or DB replacement."""
     after_id = int((meta or {}).get("last_visit_id") or 0)
-    if after_id and meta and not meta.get("wal_copy_failed"):
+    if after_id and meta and not meta.get("wal_copy_failed") and not meta.get("fixed_snapshot"):
         table, stamp = {
             "chromium": ("visits", "visit_time"),
             "safari": ("history_visits", "visit_time"),
@@ -586,6 +590,7 @@ def _visit_rows(
             f"SELECT id, {stamp} FROM {table} WHERE id<=? ORDER BY id DESC LIMIT ?",
             (after_id, _POSITION_WINDOW),
         ).fetchall()
+        tail_start = rows[-1][0] if len(rows) == _POSITION_WINDOW else None
         saved = meta.get("positions") or {}
         if len(rows) == _POSITION_WINDOW and saved and saved.get(str(rows[0][0])) != rows[0][1]:
             # A changed tail can indicate a partial or a full restart. Probe
@@ -609,27 +614,54 @@ def _visit_rows(
             if prev == value:
                 shared = vid
                 break
-            if (prev is not None or vid == after_id or meta.get("database_replaced")
-                    or (isinstance(high, (int, float)) and value > high)):
+            # An inode change can just be compaction of the same history.
+            # Only a changed witness or a new timestamp proves ID reuse.
+            if prev is not None or (isinstance(high, (int, float)) and value > high):
                 earliest_change = (vid, f"{vid}:{value}")
         if earliest_change:
             first_id, identity = earliest_change
+            if first_id == tail_start and first_id > shared + 1 and saved and isinstance(high, (int, float)):
+                # A contiguous suffix of newly dated IDs can exceed the tail
+                # window. Stop at the first unproven row, even after a file
+                # replacement. This probe never runs on an ordinary append.
+                prior = conn.execute(
+                    f"""SELECT id FROM {table} WHERE id>? AND id<?
+                        AND (typeof({stamp}) NOT IN ('integer','real') OR {stamp}<=? OR {stamp}>=?)
+                        ORDER BY id DESC LIMIT 1""",
+                    (shared, first_id, high, _NATIVE_END[engine]),
+                ).fetchone()
+                start = prior[0] if prior else shared
+                earlier = conn.execute(
+                    f"SELECT id, {stamp} FROM {table} WHERE id>? AND id<? ORDER BY id LIMIT 1",
+                    (start, first_id),
+                ).fetchone()
+                if earlier:
+                    first_id, identity = earlier[0], f"{earlier[0]}:{earlier[1]}"
             meta["reset"] = hashlib.sha256(identity.encode()).hexdigest()[:16]
             after_id = shared
-            if first_id and saved and not meta.get("database_replaced"):
+            if first_id and saved:
                 # A gap between windows is not proof of reuse. Replaying that
                 # gap under a fresh identity would undo prior owner controls.
                 after_id = max(shared, first_id - 1)
             # With a legacy checkpoint, ordinary expiry may have removed all
-            # comparable records. Preserve its time floor unless replacement is proven.
-            if not shared and rows and not saved and not meta.get("database_replaced") and high:
+            # comparable records. Keep its time floor across subsequent pages.
+            if not shared and rows and not saved and high:
                 since = max(since, high)
+                meta["legacy_floor_raw"] = since
+            # The old high still covers the surviving prefix, including IDs
+            # outside the two windows. Do not lower it to a backdated tail.
+            meta["preserve_high"] = bool(after_id or meta.get("legacy_floor_raw"))
             # A second tail replacement must still recognize the shared
             # prefix. Re-emitting it under a fresh generation defeats deletes.
             survivors = {key: value for key, value in saved.items() if int(key) <= shared}
             boundary = next((value for vid, value in rows if vid == after_id), None)
             meta.update(last_visit_id=after_id, anchor_raw=boundary, positions=survivors)
     return conn.execute(sql, (since, after_id, limit)).fetchall()
+
+
+def _chromium_page_id(src: BrowserProfileSource, visit_id: int, url_norm: str) -> str:
+    """Identity of an individual navigation, independent of batch grouping."""
+    return hashlib.sha256(f"{src.browser}:{src.profile}:{visit_id}:{url_norm}".encode()).hexdigest()[:24]
 
 
 def _history_page_ref(profile_ref: str, url: str) -> str:
@@ -1125,7 +1157,7 @@ class BrowserHistoryCollector:
         *,
         sources: list[BrowserProfileSource] | None = None,
         home: Path | None = None,
-        since_days: float = 14.0,
+        since_days: float | None = None,
         min_dwell_ms: int | None = None,
         max_events_per_source: int = 2000,
         bookmark_import_limit: int | None = None,
@@ -1141,7 +1173,8 @@ class BrowserHistoryCollector:
         self._min_dwell_override = min_dwell_ms
         self._include_bookmarks = include_bookmarks
         self._include_searches = include_searches
-        self.since_days = since_days
+        self._explicit_window = since_days is not None
+        self.since_days = 14.0 if since_days is None else since_days
         self.min_dwell_ms = max(0, min_dwell_ms if min_dwell_ms is not None else int(cfg["min_dwell_ms"]))
         self.max_events_per_source = max(1, max_events_per_source)
         # Only the background watcher pages old bookmark snapshots. An explicit
@@ -1271,7 +1304,9 @@ class BrowserHistoryCollector:
         *,
         policy: dict[str, Any],
         since_raw: int | float | None = None,
+        group_visits: bool = True,
         meta: dict[str, Any] | None = None,
+        snapshot: sqlite3.Connection | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
         if since_raw is None:
@@ -1285,6 +1320,7 @@ class BrowserHistoryCollector:
         )
         blocked_domains = list(policy.get("blocked_domains") or [])
         local_only_domains = list(policy.get("local_only_domains") or [])
+        late: LateVisits | None = (meta or {}).get("late_visits")
 
         def _query(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], dict[int, str], bool]:
             visit_cols = {
@@ -1315,7 +1351,7 @@ class BrowserHistoryCollector:
                 search_expr = "'' AS ann_search_terms"
                 ann_join = ""
 
-            sql = f"""
+            select = f"""
                 SELECT v.id AS visit_id,
                        u.id AS url_id,
                        u.url AS url,
@@ -1329,6 +1365,8 @@ class BrowserHistoryCollector:
                 FROM visits v
                 JOIN urls u ON u.id = v.url
                 {ann_join}
+            """
+            sql = select + """
                 WHERE v.visit_time > ? AND v.id > ?
                 ORDER BY v.id ASC
                 LIMIT ?
@@ -1339,7 +1377,6 @@ class BrowserHistoryCollector:
             has_more_rows = len(rows) > fetch_limit - 1
             if has_more_rows:
                 rows = rows[:-1]
-
             kw_map: dict[int, str] = {}
             if self.include_searches and "keyword_search_terms" in tables and rows:
                 url_ids = list({int(r["url_id"]) for r in rows})
@@ -1357,9 +1394,18 @@ class BrowserHistoryCollector:
                             uid = int(kr["url_id"])
                             if kw_map.setdefault(uid, term) != term:
                                 kw_map[uid] = ""
+            # Only a direct visit annotation can settle later. A new URL-level
+            # keyword might belong to a different visit.
+            if late and meta:
+                if meta.get("reset"):
+                    late.pending.clear()
+                    late.retries.clear()
+                    late.policy = None
+                else:
+                    rows.extend(late.lookup(conn, select, meta["last_visit_id"]))
             return rows, kw_map, has_more_rows
 
-        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta)
+        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta, snapshot=snapshot)
         events: list[RawEventIn] = []
         max_ms = 0
         max_raw = since_us
@@ -1374,7 +1420,17 @@ class BrowserHistoryCollector:
                 truncated = True
                 break
             prev, previous = previous, None
-            if not _record_visit(meta, r, src.engine):
+            key = str(r["visit_id"])
+            retry = late is not None and key in late.retries
+            if retry and late and meta:
+                prev = None  # Never coalesce a delayed row with a later navigation.
+                meta["retried"] = True
+                expected = late.pending.pop(key, None)
+                if not expected or not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
+                    continue
+                if late.proof(r, _chromium_us_to_unix_ms(r["visit_time"])) != expected:
+                    continue
+            elif not _record_visit(meta, r, src.engine):
                 continue
             raw_us = int(r["visit_time"])
             t_start = _chromium_us_to_unix_ms(raw_us)
@@ -1397,10 +1453,12 @@ class BrowserHistoryCollector:
                 history["synced_visit"] = bool(r["synced_visit"])
             visit_count = int(r["visit_count"] or 1)
 
+            search = None
             if self.include_searches:
                 search = _search_event(
                     src, url, history, t_start, local_only_domains=local_only_domains,
-                    device_id=device_id, dwell_ms=dwell_ms, keyword=kw_map.get(int(r["url_id"]), ""),
+                    device_id=device_id, dwell_ms=dwell_ms,
+                    keyword="" if retry else kw_map.get(int(r["url_id"]), ""),
                     annotation=str(r["ann_search_terms"] or "").strip(),
                 )
                 if search:
@@ -1408,17 +1466,21 @@ class BrowserHistoryCollector:
             elif extract_search_query(url):
                 continue
 
+            short = 0 < dwell_ms < self.min_dwell_ms and visit_count < 3
+            if (late and not search and (not title or short)
+                    and _privacy_for_url(url, local_only_domains=local_only_domains)["tier"] == "shareable"):
+                late.remember(r, t_start)
             if _is_noise_url(url, title, blocked_domains=blocked_domains):
                 continue
             # Filter sub-threshold bounce hops unless revisited repeatedly
-            if dwell_ms > 0 and dwell_ms < self.min_dwell_ms and visit_count < 3:
+            if short:
                 if meta is not None:
                     meta["filtered_short"] = meta.get("filtered_short", 0) + 1
                 continue
 
             url_norm = canonicalize_url(url)
             if (
-                prev is not None
+                group_visits and prev is not None
                 and prev.content["url"] == url
                 and 0 <= t_start - prev.t_start <= 120_000
                 and prev.context.get("synced_visit") == history.get("synced_visit")
@@ -1446,9 +1508,7 @@ class BrowserHistoryCollector:
             attention, curation_tier, is_low_sig = _page_visit_signal_meta(
                 url_norm, base_attention=base_att, dwell_ms=dwell_ms
             )
-            source_id = hashlib.sha256(
-                f"{src.browser}:{src.profile}:{r['visit_id']}:{url_norm}".encode()
-            ).hexdigest()[:24]
+            source_id = _chromium_page_id(src, r["visit_id"], url_norm)
             summary = f"{title} ({host})" + (f" · dwell {dwell_ms // 1000}s" if dwell_ms >= 1000 else "")
             ctx: dict[str, Any] = {
                 **history,
@@ -1496,6 +1556,7 @@ class BrowserHistoryCollector:
         policy: dict[str, Any],
         since_raw: int | float | None = None,
         meta: dict[str, Any] | None = None,
+        snapshot: sqlite3.Connection | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
         if since_raw is None:
@@ -1523,7 +1584,8 @@ class BrowserHistoryCollector:
         """
         fetch_limit = self.max_events_per_source * 3 + 1
         rows = _snapshot_sqlite_run(
-            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_mac_sec, fetch_limit, meta), meta=meta
+            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_mac_sec, fetch_limit, meta),
+            meta=meta, snapshot=snapshot,
         )
         has_more_rows = len(rows) > fetch_limit - 1
         if has_more_rows:
@@ -1619,6 +1681,7 @@ class BrowserHistoryCollector:
         policy: dict[str, Any],
         since_raw: int | float | None = None,
         meta: dict[str, Any] | None = None,
+        snapshot: sqlite3.Connection | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
         if since_raw is None:
@@ -1646,7 +1709,8 @@ class BrowserHistoryCollector:
         """
         fetch_limit = self.max_events_per_source * 3 + 1
         rows = _snapshot_sqlite_run(
-            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_us, fetch_limit, meta), meta=meta
+            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_us, fetch_limit, meta),
+            meta=meta, snapshot=snapshot,
         )
         has_more_rows = len(rows) > fetch_limit - 1
         if has_more_rows:
@@ -1995,12 +2059,26 @@ class BrowserHistoryCollector:
             if has_backlog:
                 floor_ms = int(cursor.get("floor_ms") or floor_ms)
                 floor_raw = cursor.get("floor_raw", floor_raw)
+            elif after_id and not self._explicit_window:
+                # A watcher can sleep longer than its initial lookback. The
+                # ID cursor also distinguishes tied timestamps on resumption.
+                floor_ms = min(floor_ms, since_ms - 1)
+            if self._explicit_window and floor_ms < default_since_ms:
+                floor_ms, floor_raw = default_since_ms, None
             # Drain up to 4 pages in one sync pass so large histories catch up cleanly
             pages_run = 0
             has_more = True
             cur_since = since_ms
             cur_raw = orig_raw
             profile_failed = False
+            late = None
+            if (src.engine == "chromium" and sig and not profile.get("database_replaced")
+                    and not policy.get("enrich_public_bodies")):
+                late = LateVisits.local(
+                    sink, checkpoints, self._config_path, cursor.get("pending_visits"),
+                    src.profile_ref, sig["inode"], namespace, generation, policy,
+                    self.include_searches, self.min_dwell_ms, self.since_days,
+                )
 
             while has_more and pages_run < 4:
                 pages_run += 1
@@ -2009,7 +2087,7 @@ class BrowserHistoryCollector:
                     "anchor_raw": anchor_raw,
                     "positions": positions,
                     "last_visit_raw": cur_raw,
-                    "database_replaced": profile.get("database_replaced", False),
+                    "late_visits": late,
                 }
                 ctx_tok = _SYNC_READ_CTX.set((floor_raw, page_meta))
                 try:
@@ -2042,7 +2120,9 @@ class BrowserHistoryCollector:
                     generation = page_meta["reset"]
                     profile["visit_ids_reused"] = True
                     after_id = 0
-                    cur_since, cur_raw = floor_ms, floor_raw
+                    floor_raw = page_meta.get("legacy_floor_raw", floor_raw)
+                    if not page_meta.get("preserve_high"):
+                        cur_since, cur_raw = floor_ms, floor_raw
                 observed_ms = max(observed_ms, max_ms)
                 anchor_raw = page_meta.get("anchor_raw")
                 positions = page_meta["positions"]
@@ -2075,7 +2155,10 @@ class BrowserHistoryCollector:
                         report.errors.append("Browser policy changed during sync. Retry required.")
                         break
                     _scope_events(events, namespace + generation)
-                    res = sink.emit_batch(self.name, events)
+                    if late and late.retries:
+                        res = late.emit(sink, self.name, events)
+                    else:
+                        res = sink.emit_batch(self.name, events)
                     if not report.complete(res, len(events)):
                         report.status = "degraded"
                         profile["status"] = "incomplete_receipt"
@@ -2110,7 +2193,7 @@ class BrowserHistoryCollector:
                     and (cur_raw is None or new_raw > cur_raw)
                 )
                 next_id = int(page_meta["last_visit_id"])
-                if next_id <= after_id and max_ms <= cur_since and not raw_advanced:
+                if next_id <= after_id and max_ms <= cur_since and not raw_advanced and not page_meta.get("retried"):
                     has_more = False
                 after_id = next_id
                 cur_since = max(cur_since, max_ms)
@@ -2135,6 +2218,8 @@ class BrowserHistoryCollector:
                 }
                 if has_more:
                     cursor_payload.update(floor_ms=floor_ms, floor_raw=floor_raw)
+                if late and late.pending:
+                    cursor_payload["pending_visits"] = late.pending
                 if cur_raw is not None:
                     cursor_payload["last_visit_raw"] = cur_raw
                 if sig is not None or cursor_payload != cursor:

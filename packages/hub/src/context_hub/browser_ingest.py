@@ -486,7 +486,9 @@ def is_older_delivery(old: dict[str, Any], event: dict[str, Any]) -> bool:
     return event["kind"] != "page_read" or current["capture_seq"] <= previous["capture_seq"]
 
 
-def inherit_daily_search_policy(conn: sqlite3.Connection, event: dict[str, Any]) -> None:
+def inherit_daily_search_policy(
+    conn: sqlite3.Connection, event: dict[str, Any], *, reuse_source_id: bool = True,
+) -> None:
     """Respect tombstones and audience choices on legacy per-day search rows."""
     from .models import strictest_tier
     from .replay_guards import deleted
@@ -511,6 +513,9 @@ def inherit_daily_search_policy(conn: sqlite3.Connection, event: dict[str, Any])
     tier = strictest_tier([privacy["tier"], prior["privacy_tier"]])
     if tier != "shareable":
         privacy.update(tier=tier, locked=True)
+    if not reuse_source_id:
+        # Already archived visits have their own immutable identities and citations.
+        return
     # Reuse the old identity for the original observation. Match timestamp
     # only on legacy records which predate visit IDs.
     old = json.loads(prior["event_json"]).get("context") or {}

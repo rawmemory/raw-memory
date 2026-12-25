@@ -16,8 +16,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       url: 'http://127.0.0.1:8765/#channels/browser', runScripts: 'dangerously', pretendToBeVisual: true,
       beforeParse(w) {
         w.fetch = (path, options) => new Promise(resolve => jobs.push({
-          url: new URL(path, w.location.href), signal: options?.signal,
-          respond: (data) => resolve({ok: Boolean(data), json: async () => data}),
+          url: new URL(path, w.location.href), signal: options?.signal, body:options?.body,
+          respond: (data, status = data ? 200 : 404) => resolve({ok: status === 200, status, json: async () => data}),
         }));
         w.matchMedia = () => ({matches: false, addEventListener() {}});
       }
@@ -99,7 +99,39 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.doesNotMatch(get('.browser-object').textContent,/未获取到正文/);
       get('[data-ch-action=open-config]').click();
       assert.ok(get('#brMinDwell'));
+      const configs = () => jobs.filter(j=>j.url.pathname === '/api/channels/browser/config');
+      assert.equal(configs().length,1);
+      assert.ok(get('#brMinDwell').matches(':disabled'));
+      const policy = {blocked_domains:['work.example'],local_only_domains:[],sync_bookmarks:false,
+        sync_search_queries:true,min_dwell_ms:0};
+      configs()[0].respond({config:policy,revision:'v1'});
+      await turn();
+      assert.equal(get('#brMinDwell').value,'0');
+      get('#brBlocked').value='draft.example';
+      get('#brBlocked').dispatchEvent(new w.Event('input',{bubbles:true}));
+      w.renderChannels();
+      assert.equal(get('#brBlocked').value,'draft.example');
+      let confirmations = 0;
+      w.confirm=()=>{confirmations++;return false};
       get('[data-ch-action=close-config]').click();
+      get('#brBlocked').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      w.switchTab('channels','window');
+      assert.equal(confirmations,3);
+      assert.equal(w.eval('STATE.selectedChannel'),'browser');
+      assert.equal(get('#brBlocked').value,'draft.example');
+      get('[data-ch-action=browser-save]').focus();
+      click('save');
+      click('save');
+      click('check');
+      assert.equal(configs().length,2);
+      assert.equal(JSON.parse(configs()[1].body).revision,'v1');
+      configs()[1].respond({config:{...policy,blocked_domains:['draft.example']},revision:'v2'});
+      await turn();
+      assert.match(get('#brResult').textContent,/已保存/);
+      assert.equal(w.document.activeElement,get('[data-ch-action=browser-save]'));
+      w.document.activeElement.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      assert.equal(confirmations,3);
+      assert.equal(w.document.activeElement,get('[data-ch-action=open-config]'));
       assert.ok(get('.browser-object'));
       assert.equal(rawJobs().length,0);
       w.reloadAll(true);
@@ -137,12 +169,25 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.equal(get('.browser-object-details script'),null);
       get('[data-history="1"][data-direction="next"]').click();
       assert.equal(last().url.searchParams.get('cursor'),'history-2');
+      last().respond(null,503);
+      await turn();
+      assert.match(get('[role=alert]').textContent,/历史加载失败/);
+      assert.ok(get('.browser-object-details'));
+      assert.equal(host.querySelectorAll('.browser-object').length,2);
+      get('[data-history="1"][data-direction="next"]').click();
+      assert.equal(last().url.searchParams.get('cursor'),'history-2');
       last().respond({...detail,next_cursor:null});
       await turn();
       get('[data-history="1"][data-direction="back"]').click();
       assert.equal(last().url.searchParams.has('cursor'),false);
       last().respond(detail);
       await turn();
+      get('[data-history=""][data-direction="next"]').click();
+      assert.equal(last().url.searchParams.get('cursor'),list.next_cursor);
+      last().respond(null,500);
+      await turn();
+      assert.match(get('[role=alert]').textContent,/翻页失败/);
+      assert.equal(host.querySelectorAll('.browser-object').length,2);
       get('[data-history=""][data-direction="next"]').click();
       assert.equal(last().url.searchParams.get('cursor'),list.next_cursor);
       last().respond({items:[next],next_cursor:null});
@@ -182,7 +227,18 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       last().respond(list);
       await turn();
       click('object-detail');
-      last().respond(null);
+      last().respond(null,404);
+      await turn();
+      assert.ok(get('[role=alert]'));
+      assert.doesNotMatch(host.textContent,/River paths/);
+      click('object-refresh');
+      last().respond(list);
+      await turn();
+      click('object-detail');
+      last().respond(detail);
+      await turn();
+      get('[data-history="1"][data-direction="next"]').click();
+      last().respond(null,404);
       await turn();
       assert.ok(get('[role=alert]'));
       assert.doesNotMatch(host.textContent,/River paths/);
@@ -200,9 +256,17 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       const rawItem = {id:'ev_1',kind:'page_visit',title:'请稍候...',t_start:at,browser_evidence:{}};
       const rawNote = {id:'ev_7',kind:'content_note',title:'Fixture note',t_start:at,
         privacy_tier:'local_only',browser_evidence:{action:'note',note_target:'selection'}};
-      rawJobs()[0].respond({items:[rawItem,rawNote],total:2});
+      const kinds = {page_visit:1,content_note:1,media_progress:1,
+        ...Object.fromEntries(Array.from({length:15},(_,i)=>['kind'+i,i]))};
+      const rawMedia = {id:'ev_8',kind:'media_progress',title:'Clip',t_start:at,privacy_tier:'local_only',
+        browser_evidence:{playback_ms:1500,content_observed_at_ms:'?',item_published_at_ms:1e30}};
+      rawJobs()[0].respond({items:[rawItem,rawNote,rawMedia],by_kind:kinds,by_sub:{First:1,Second:2},total:3});
       await turn();
       assert.match(host.textContent,/请稍候/);
+      assert.match(host.textContent,/前台播放 1.5 秒/);
+      assert.doesNotMatch(host.textContent,/NaN|Invalid Date/);
+      assert.equal(get('#browserRawKind').options.length,19);
+      assert.ok(get('[data-ch-action=open-config]'));
       const noteRow=get('.feed-row[data-event-id=ev_7]');
       assert.match(noteRow.textContent,/Note · 对我有用/);
       assert.match(noteRow.textContent,/仅本机/);
@@ -241,6 +305,20 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.ok(pending.signal.aborted);
       assert.ok(w.document.querySelector('#tab-debug-raw-stage #rawStreamSearchInput'));
       assert.equal(find().length,prior+1);
+      const debug = w.document.querySelector('#tab-debug-raw-stage');
+      rawJobs().at(-1).respond({items:[rawItem],by_kind:kinds,by_sub:{First:1,Second:2},total:1});
+      await turn();
+      for (const [id, key, value] of [['Kind','kind','page_visit'],['Privacy','privacy','local_only'],
+           ['Days','days','30'],['Sub','sub','Second']]) {
+        const input = debug.querySelector('#browserRaw'+id);
+        input.value=value;
+        input.dispatchEvent(new w.Event('change',{bubbles:true}));
+        assert.equal(rawJobs().at(-1).url.searchParams.get(key),value);
+      }
+      rawJobs().at(-1).respond({items:[],by_kind:{},by_sub:{},total:0});
+      await turn();
+      assert.equal(debug.querySelector('#browserRawKind').value,'page_visit');
+      assert.equal(debug.querySelector('#browserRawSub').value,'Second');
       process.exit(0);
     })().catch(error => { console.error(error); process.exit(1); });
     '''
