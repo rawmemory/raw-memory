@@ -24,6 +24,9 @@ from .store import HubStoreError
 _ACTIVITY = "r.kind,r.actor," + ",".join(
     f"json_extract(r.event_json,'$.context.{key}') AS {key}" for key in TOOL_FIELDS
 )
+# Match RawContext._metadata: JSON booleans extract as SQLite integers.
+_ORDINAL = """CASE WHEN json_type(r.event_json,'$.context.turn_index')='integer'
+                   THEN json_extract(r.event_json,'$.context.turn_index') END"""
 
 
 def _tool(row) -> bool:
@@ -108,7 +111,7 @@ def exchanges(
             cursor = conn.execute(
                 f"""SELECT r.id,r.t_start,r.device_id,r.connector,r.project,{_ACTIVITY},({_eligible(at)}) AS ok,
                        json_extract(event_json,'$.context.role') AS role,
-                       json_extract(event_json,'$.context.turn_index') AS ord,
+                       {_ORDINAL} AS ord,
                        json_extract(event_json,'$.context.cwd') AS cwd,
                        json_extract(event_json,'$.context.origin') AS origin,
                        json_extract(event_json,'$.context.parent_session_id') AS parent,
@@ -265,49 +268,53 @@ def around(
         gaps = replay_guards.gaps(conn, ref["session"])
 
         def side(earlier: bool) -> tuple[list[dict[str, Any]], str]:
-            order, op = ("DESC", "<") if earlier else ("ASC", ">")
-            ordinal = "COALESCE(json_extract(r.event_json,'$.context.turn_index'),-1)"
-            # Select IDs and boundaries before reading any text. A limit on
-            # intermediate tool messages prevents unbounded traversal.
+            order, op = ("DESC", "<=") if earlier else ("ASC", ">=")
+            # Include the anchor's timestamp on both sides. The last metadata
+            # row is a lookahead so the scan limit cannot split a tied group.
             rows = conn.execute(
                 f"""SELECT id,t_start,({visible}) AS ok,project,{_ACTIVITY},
                        json_extract(event_json,'$.context.role') AS role,
                        json_extract(event_json,'$.context.cwd') AS workspace,
-                       json_extract(event_json,'$.context.turn_index') AS ord,
+                       {_ORDINAL} AS ord,
                        json_extract(event_json,'$.context.origin') AS origin,
                        json_extract(event_json,'$.context.parent_session_id') AS parent,
                        json_extract(event_json,'$.context.is_subagent') AS child
                     FROM raw_events r
                     WHERE r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
                       AND device_id IS ? AND connector IS ?
-                      AND (r.t_start,{ordinal},r.id){op}(?,?,?)
-                    ORDER BY +r.t_start {order},{ordinal} {order},r.id {order} LIMIT 96""",
-                (
-                    ref["session"],
-                    ref["device_id"],
-                    ref["connector"],
-                    ref["t_start"],
-                    anchor["turn_index"] if anchor["turn_index"] is not None else -1,
-                    native,
-                ),
-            )
+                      AND +r.t_start {op} ?
+                    ORDER BY +r.t_start {order},ord {order},r.id {order} LIMIT 97""",
+                (ref["session"], ref["device_id"], ref["connector"], ref["t_start"]),
+            ).fetchall()
+            cutoff = rows[-1]["t_start"] if len(rows) == 97 else None
+
+            def blocked(row):
+                return (_barrier(row) or row["project"] != ref["project"]
+                        or row["workspace"] != ref["workspace"])
+
             items = []
+            reached = False
             last, turn = ref["t_start"], anchor["turn_index"]
-            for i, r in enumerate(rows):
-                if (
-                    _barrier(r)
-                    or replay_guards.crosses(gaps, last, turn, r["t_start"], r["ord"])
-                    or r["project"] != ref["project"]
-                    or r["workspace"] != ref["workspace"]
-                ):
-                    return items, "boundary"
-                if last == r["t_start"] and (
-                    type(turn) is not int or type(r["ord"]) is not int or r["ord"] == turn
-                ):
-                    return items, "unordered"
-                last, turn = r["t_start"], r["ord"]
-                if i == 95:
+            for r, tied in _turns(rows):
+                if r["t_start"] == cutoff:
                     return items, "budget"
+                if tied:
+                    if any(blocked(row) for row in tied):
+                        return items, "boundary"
+                    # Preserve an immediate foreign-thread boundary outside
+                    # an ambiguous anchor without selecting a neighbor by ID.
+                    following = rows[len(tied):] if not reached else []
+                    if following and all(
+                        blocked(row) for row in following if row["t_start"] == following[0]["t_start"]
+                    ):
+                        return items, "boundary"
+                    return items, "unordered"
+                if not reached:
+                    reached = r["id"] == native
+                    continue
+                if blocked(r) or replay_guards.crosses(gaps, last, turn, r["t_start"], r["ord"]):
+                    return items, "boundary"
+                last, turn = r["t_start"], r["ord"]
                 if _tool(r):
                     continue
                 if len(items) == radius:
