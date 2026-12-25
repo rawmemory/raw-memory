@@ -230,6 +230,8 @@ def test_visit_annotation_wins_over_shared_keyword_without_bypassing_prior_polic
     result = compare_capture(store.data_dir, "browser")
     assert result["by_kind"]["search_query"]["matched"] == 3
     assert result["sources"]["search_content_annotations"] == 2
+    assert result["by_search_source"]["content_annotations"]["matched"] == 2
+    assert result["by_search_source"]["keyword_search_terms"]["matched"] == 1
 
 
 def test_audit_same_visit_and_time_do_not_prove_changed_search_or_route(store, history):
@@ -251,6 +253,8 @@ def test_audit_same_visit_and_time_do_not_prove_changed_search_or_route(store, h
     result = compare_capture(store.data_dir, "browser")
     assert result["counts"] == dict(eligible=5, matched=3, deleted=0, time_only=2, unmatched=0)
     assert result["by_kind"]["search_query"]["time_only"] == 1
+    assert result["by_search_source"]["content_annotations"]["time_only"] == 1
+    assert result["by_search_source"]["keyword_search_terms"]["matched"] == 1
     assert result["by_kind"]["page_visit"]["time_only"] == 1
     assert result["sources"]["fully_matched_visits"] == 1
     assert result["sources"]["any_matched_visits"] == 2

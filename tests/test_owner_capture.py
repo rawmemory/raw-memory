@@ -158,6 +158,23 @@ def test_owner_disconnect_stops_the_reader_before_unlocking(personal, monkeypatc
     assert response.is_success and response.json()["counts"] == counts(2)
 
 
+def test_search_origin_totals_match_and_exclude_raw_terms(personal, monkeypatch):
+    client, _ = personal
+    obj = example("browser")
+    obj["by_kind"] = {"page_visit": counts(0), "search_query": counts(2)}
+    parts = {"url": counts(1), "content_annotations": counts(0), "keyword_search_terms": counts(1)}
+    obj["by_search_source"] = parts
+    parts["url"]["keyword"] = "untrusted"
+    parts["unexpected"] = "untrusted"
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: obj)
+    response = client.post(ENDPOINT, json={"collector": "browser"})
+    assert "untrusted" not in response.text
+    assert response.json()["by_search_source"]["url"] == counts(1)
+    for invalid in (counts(3), counts(True), {"eligible": 1}):
+        parts["url"] = invalid
+        assert client.post(ENDPOINT, json={"collector": "browser"}).json() == {"status": "comparison_failed"}
+
+
 def test_fixed_projection_and_shared_lock(personal, monkeypatch):
     client, _ = personal
     obj = example("browser")
@@ -271,7 +288,9 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(request[0].signal.aborted,true);
   const sample={status:'partial',through_ms:1700000000000,counts:{eligible:16,matched:8,unmatched:6,time_only:1,deleted:1},
     sources:{compared:1,profiles:2,untracked:1,distinct_visits:12,any_matched_visits:7,fully_matched_visits:5},
-    by_kind:{page_visit:{matched:7,eligible:11},search_query:{matched:1,eligible:5}}};
+    by_kind:{page_visit:{matched:7,eligible:11},search_query:{matched:1,eligible:5}},
+    by_search_source:{url:{matched:1,eligible:2},content_annotations:{matched:0,eligible:0},
+      keyword_search_terms:{matched:0,eligible:3}}};
   request[0].send(sample); await next();
   assert(!find("dialog").open);
   click('coverage'); await next(); select('browser'); await next();
@@ -280,6 +299,10 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   assert.match(prompt(),/仅时间相近.*1|1.*仅时间相近/);
   assert.match(prompt(),/已撤回.*1|1.*已撤回/);
   assert.match(prompt(),/5 次.*齐全/);
+  assert.match(prompt(),/网址中的搜索词.*1\s*\/\s*2/);
+  assert.match(prompt(),/网址关联词.*0\s*\/\s*3/);
+  assert.match(prompt(),/不代表.*主动搜索/);
+  assert.doesNotMatch(prompt(),/访问标注词/);
   find('dialog [data-td="coverage"]').click(); await next();
   select('clipboard');await next();
   request[2].send({status:'no_comparable_source',sources:{compared:0,untracked:1}}); await next();

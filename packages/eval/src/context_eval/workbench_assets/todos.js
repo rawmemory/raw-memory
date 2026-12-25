@@ -907,11 +907,19 @@
     let detail="",hint="";
     if (id==="browser") {
       detail=row("已核对档案",fmt(s.compared)+" / "+fmt(s.profiles));
-      for (const [key,label] of [["page_visit","页面匹配"],["search_query","搜索匹配"]]) {
+      for (const [key,label] of [["page_visit","页面匹配"],["search_query","搜索证据匹配"]]) {
         const b=a.by_kind[key];
         detail+=row(label,b.eligible?fmt(b.matched)+" / "+fmt(b.eligible):"无样本");
       }
       hint=`${fmt(s.distinct_visits)} 次访问中，${fmt(s.any_matched_visits)} 次有记录，${fmt(s.fully_matched_visits)} 次证据齐全。一次访问可能同时产生页面和搜索证据。`;
+      const origins=a.by_search_source;
+      if (origins && a.by_kind.search_query.eligible) {
+        for (const [key,label] of [["url","网址中的搜索词"],["content_annotations","访问标注词"],["keyword_search_terms","网址关联词"]]) {
+          const part=origins[key];
+          if (part?.eligible) detail+=row(label,fmt(part.matched)+" / "+fmt(part.eligible));
+        }
+        if (origins.keyword_search_terms?.eligible) hint+=" 同一网址的多次访问可能共用关联词，条数不代表主动搜索次数。";
+      }
     } else if (id==="ai_chat") {
       detail=row("已核对文件",fmt(s.compared));
       if (c.eligible) detail+=row("本人未匹配",fmt(s.owner_unmatched))+row("子助手未匹配",fmt(s.subagent_unmatched));

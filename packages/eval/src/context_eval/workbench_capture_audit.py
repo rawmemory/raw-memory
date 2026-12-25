@@ -146,6 +146,14 @@ def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) ->
             if any(sum(group[k] for group in kinds.values()) != counts[k] for k in _BUCKETS):
                 raise ValueError
             projection["by_kind"] = kinds
+            if "by_search_source" in result:
+                origins = {
+                    key: _counts(result["by_search_source"][key])
+                    for key in ("url", "keyword_search_terms", "content_annotations")
+                }
+                if any(sum(part[k] for part in origins.values()) != kinds["search_query"][k] for k in _BUCKETS):
+                    raise ValueError
+                projection["by_search_source"] = origins
         return projection
     except Exception:
         return {"status": "comparison_failed"}

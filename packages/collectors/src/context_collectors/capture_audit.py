@@ -240,6 +240,7 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
         search_url=0, search_keyword_search_terms=0, search_content_annotations=0,
     )
     by_kind = {"page_visit": _counts(), "search_query": _counts()}
+    origins = {name: _counts() for name in ("url", "keyword_search_terms", "content_annotations")}
     counts = _counts()
     ids, anchors, times = _indexed_visits(db, start, end)
     readers = {name: getattr(collector, "_read_" + name) for name in ("safari", "chromium", "firefox")}
@@ -312,8 +313,11 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
                 result = _record(counts, deleted, weak)
                 if event.kind == "search_query":
                     origin = event.context.get("search_source")
-                    if origin in ("url", "keyword_search_terms", "content_annotations"):
-                        stats[f"search_{origin}"] += 1
+                    if origin not in origins:
+                        raise ValueError("Unknown search evidence source")
+                    stats[f"search_{origin}"] += 1
+                    origins[origin]["eligible"] += 1
+                    origins[origin][result] += 1
                 by_kind[event.kind]["eligible"] += 1
                 by_kind[event.kind][result] += 1
                 native = (visit["visit_id"], stamp)
@@ -327,7 +331,10 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
         stats["fully_matched_visits"] += sum(visit_status.values())
     if collector._load_policy() != policy:
         raise _Blocked
-    return {"unit": "visit_evidence", "counts": dict(counts), "sources": dict(stats), "by_kind": by_kind}
+    return {
+        "unit": "visit_evidence", "counts": dict(counts), "sources": dict(stats),
+        "by_kind": by_kind, "by_search_source": origins,
+    }
 
 
 def compare_capture(
