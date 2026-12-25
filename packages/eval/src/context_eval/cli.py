@@ -19,6 +19,15 @@ from .academic_e2e import (
     score_academic_e2e,
 )
 from .academic_pack import SUITES, audit_pack, blind_copy
+from .bench_v2 import (
+    DEFAULT_ARMS as BENCH_V2_DEFAULT_ARMS,
+)
+from .bench_v2 import (
+    BenchV2Arm,
+    default_bench_v2_suite_path,
+    evaluate_bench_v2,
+    render_bench_v2_markdown,
+)
 from .e2e_judge import evaluate_e2e_convomem
 from .fidelity import inspect_compression_fidelity, render_fidelity_markdown
 from .frozen_bench import (
@@ -50,6 +59,26 @@ from .standard_benchmarks import (
     render_benchmark_markdown,
 )
 from .workbench import create_workbench_app, summarize_adjudications
+
+
+def _parse_bench_v2_arms(raw: str | None) -> list[BenchV2Arm]:
+    if not raw:
+        return list(BENCH_V2_DEFAULT_ARMS)
+    valid = set(BENCH_V2_DEFAULT_ARMS)
+    chosen: list[BenchV2Arm] = []
+    for item in raw.split(","):
+        name = item.strip()
+        if not name:
+            continue
+        if name not in valid:
+            raise argparse.ArgumentTypeError(
+                f"Invalid bench-v2 arm '{name}'. Expected one of: {', '.join(BENCH_V2_DEFAULT_ARMS)}"
+            )
+        if name not in chosen:
+            chosen.append(name)  # type: ignore[arg-type]
+    if not chosen:
+        raise argparse.ArgumentTypeError("At least one bench-v2 arm must be specified.")
+    return chosen
 
 
 def _parse_baselines(raw: str | None) -> list[BaselineName]:
@@ -279,6 +308,51 @@ def main(argv: list[str] | None = None) -> int:
     frozen_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
     frozen_cmd.add_argument("--out", type=Path, default=None)
     frozen_cmd.add_argument("--json-out", type=Path, default=None)
+
+    bench_v2_cmd = sub.add_parser(
+        "bench-v2",
+        help="Run RawMemory-Bench v2 (32 multi-source cases, SQLite vs plan-d-shallow A/B, Context-State & safety gates)",
+    )
+    bench_v2_cmd.add_argument(
+        "--suite",
+        type=Path,
+        default=default_bench_v2_suite_path(),
+        help="Path to RawMemory-Bench v2 JSON suite (default: benchmarks/suites/rawmemory_v2_seed.json)",
+    )
+    bench_v2_cmd.add_argument(
+        "--arms",
+        type=str,
+        default=",".join(BENCH_V2_DEFAULT_ARMS),
+        help=f"Comma-separated arms to evaluate (default: {','.join(BENCH_V2_DEFAULT_ARMS)})",
+    )
+    bench_v2_cmd.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Optional path to write structured JSON report",
+    )
+    bench_v2_cmd.add_argument(
+        "--output-md",
+        type=Path,
+        default=None,
+        help="Optional path to write Markdown summary scorecard",
+    )
+    bench_v2_cmd.add_argument(
+        "--strict-gates",
+        action="store_true",
+        help="Enforce strict release quality + work-state gates in addition to zero-tolerance safety gates",
+    )
+    bench_v2_cmd.add_argument(
+        "--format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="Stdout format (default: markdown)",
+    )
+    bench_v2_cmd.add_argument(
+        "--skip-work-state",
+        action="store_true",
+        help="Skip cross-channel TodoBoard work-state evaluation",
+    )
 
     pers_cmd = sub.add_parser(
         "bench-personal",
@@ -606,6 +680,39 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"Baseline diff: {json.dumps(diff)}\n")
         sys.stdout.write(rendered)
         return 0 if report.overall_pass_rate >= 1.0 and report.integrity_verified else 1
+
+    if args.command == "bench-v2":
+        try:
+            arms = _parse_bench_v2_arms(args.arms)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(str(exc))
+        v2_report = evaluate_bench_v2(
+            args.suite,
+            arms=arms,
+            include_work_state=not args.skip_work_state,
+        )
+        md_text = render_bench_v2_markdown(v2_report)
+        json_text = v2_report.model_dump_json(indent=2) + "\n"
+        if args.output_json is not None:
+            atomic_write_text(args.output_json.expanduser(), json_text)
+        if args.output_md is not None:
+            atomic_write_text(args.output_md.expanduser(), md_text)
+        sys.stdout.write(md_text if args.format == "markdown" else json_text)
+        if not v2_report.safety_gates_passed:
+            failed_safety = [
+                g.gate_id for g in v2_report.release_gates if g.category == "safety" and not g.passed
+            ]
+            sys.stderr.write(
+                f"bench-v2 FAILED hard safety gate(s): {', '.join(failed_safety) or 'work_state_safety'}\n"
+            )
+            return 1
+        if args.strict_gates and not v2_report.strict_gates_passed:
+            failed_strict = [g.gate_id for g in v2_report.release_gates if not g.passed]
+            sys.stderr.write(
+                f"bench-v2 FAILED strict release gate(s): {', '.join(failed_strict)}\n"
+            )
+            return 1
+        return 0
 
     if args.command == "bench-personal":
         if args.min_pass_rate is not None and not 0 <= args.min_pass_rate <= 1:
