@@ -408,6 +408,7 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
         except _Blocked:
             raise
         except Exception:
+            _check(root, collector.name)
             stats["read_errors"] += 1
             continue
         if failure:
@@ -461,6 +462,9 @@ def compare_capture(
     except _Blocked:
         return {**report, "status": "disabled_or_paused"}
     except Exception:
+        # SQLite aborts its running statement before the next access check.
+        if (stop := _stop.get()) is not None and stop.is_set():
+            return {**report, "status": "disabled_or_paused"}
         return {**report, "status": "comparison_failed"}
     stats = result["sources"]
     if not stats.get("compared"):

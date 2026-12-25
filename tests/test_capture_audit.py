@@ -508,3 +508,35 @@ def test_audit_filtered_page_still_advances_by_native_id(store, history, monkeyp
     assert report["sources"]["rows_scanned"] == 5
     assert report["sources"]["distinct_visits"] == report["counts"]["eligible"] == 2
     assert report["counts"]["unmatched"] == 2
+
+
+@pytest.mark.parametrize("step", ["hub", "snapshot"])
+def test_browser_cancellation_inside_sqlite_returns_no_partial_counts(store, history, monkeypatch, step):
+    from threading import Event
+
+    store.set_collector_checkpoint("browser", history.source_key)
+    stop = Event()
+    attempted = []
+
+    def interrupt(db):
+        attempted.append(True)
+        stop.set()
+        # A real SQLite progress-handler interruption must take the same
+        # path as cancellation between profiles.
+        db.execute("""WITH RECURSIVE series(i) AS
+                     (SELECT 1 UNION ALL SELECT i + 1 FROM series WHERE i < 10000)
+                     SELECT SUM(i) FROM series""").fetchone()
+        pytest.fail("comparison did not stop the SQL query")
+
+    if step == "hub":
+        monkeypatch.setattr(capture_audit, "_indexed_visits", lambda db, *_: interrupt(db))
+    else:
+        monkeypatch.setattr(
+            browser.BrowserHistoryCollector, "_read_chromium",
+            lambda *args, **kwargs: interrupt(kwargs["snapshot"]),
+        )
+    with capture_audit.stop_comparison_on(stop):
+        report = compare_capture(store.data_dir, "browser")
+    assert attempted == [True]
+    assert report["status"] == "disabled_or_paused"
+    assert "counts" not in report and "sources" not in report
