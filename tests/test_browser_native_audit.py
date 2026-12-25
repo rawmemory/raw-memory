@@ -153,3 +153,83 @@ def test_history_receipt_and_stored_coverage_agree_on_placeholder_body(native):
     assert report.total_events == report.created == 2
     assert report.markdown_events == 1
     assert report.to_dict()["markdown_coverage"] == collector.doctor()["markdown_coverage"]
+
+
+@pytest.mark.parametrize("issue", ["broken", "empty"])
+def test_linked_wal_cannot_reuse_a_clean_checkpoint(native, issue):
+    src, store, collector, at = native
+    _insert(src, [_PAGE], at)
+    assert _sync(store, collector).created == 1
+    before = store.get_collector_checkpoint("browser", src.source_key)
+    wal = Path(f"{src.db_path}-wal")
+    target = src.db_path.with_name("other")
+    if issue == "empty":
+        target.touch()
+    wal.symlink_to(target)
+    report = _sync(store, collector)
+    assert report.profiles[0]["status"] == "wal_unreadable"
+    assert report.to_dict()["has_gaps"] and not report.events_emitted
+    assert store.get_collector_checkpoint("browser", src.source_key) == before
+    wal.unlink()
+    assert _sync(store, collector).profiles[0]["status"] == "unchanged"
+
+
+def test_ready_retries_survive_a_burst_of_unsettled_visits(native):
+    src, store, collector, _ = native
+    at = int(time.time() * 1000) - 1_000
+    _insert(src, [f"{_PAGE}/{i}" for i in range(32)], at)
+    with closing(sqlite3.connect(src.db_path)) as db:
+        db.executescript("UPDATE urls SET title=''")
+        assert _sync(store, collector).created == 0
+        _insert(src, [f"{_PAGE}/new/{i}" for i in range(5)], at + 250, first_id=33)
+        db.executescript("UPDATE urls SET title=CASE WHEN id<=32 THEN 'Ready' ELSE '' END")
+        assert _sync(store, collector).created == 32
+        cursor = store.get_collector_checkpoint("browser", src.source_key)["cursor"]
+        assert cursor["last_visit_id"] == 37
+        assert set(cursor["pending_visits"]) == {str(i) for i in range(33, 38)}
+        db.executescript("UPDATE urls SET title='Ready'")
+        assert _sync(store, collector).created == 5
+        assert _sync(store, collector).events_emitted == 0
+
+
+def test_retry_does_not_merge_with_a_new_visit_to_the_same_page(native):
+    src, store, collector, _ = native
+    at = int(time.time() * 1000) - 1_000
+    _insert(src, [_PAGE], at)
+    with closing(sqlite3.connect(src.db_path)) as db:
+        db.executescript("UPDATE urls SET title=''")
+        assert _sync(store, collector).created == 0
+        db.executescript("UPDATE urls SET title='Ready'")
+    _insert(src, [_PAGE], at + 250, first_id=2)
+    assert _sync(store, collector).created == 2
+    assert {e["context"]["visit_id"] for e in store.list_raw()} == {1, 2}
+
+
+def test_ambiguous_late_annotation_does_not_erase_other_pending_visits(native):
+    src, store, collector, _ = native
+    at = int(time.time() * 1000) - 1_000
+    _insert(src, [f"{_PAGE}/{i}" for i in range(32)], at)
+    with closing(sqlite3.connect(src.db_path)) as db:
+        db.executescript("UPDATE urls SET title=''; CREATE TABLE content_annotations(visit_id INTEGER, search_terms TEXT)")
+        assert _sync(store, collector).created == 0
+        db.executescript("""
+            UPDATE urls SET title='Ready';
+            INSERT INTO content_annotations VALUES(1,'first'),(1,'second');
+        """)
+    assert _sync(store, collector).created == 31
+    assert {e["context"]["visit_id"] for e in store.list_raw(limit=40)} == set(range(2, 33))
+
+
+def test_noncanonical_retry_id_is_not_an_alias_for_a_visit(native):
+    src, store, collector, _ = native
+    _insert(src, [_PAGE], int(time.time() * 1000) - 1_000)
+    with closing(sqlite3.connect(src.db_path)) as db:
+        db.executescript("UPDATE urls SET title=''")
+        assert _sync(store, collector).created == 0
+        cp = store.get_collector_checkpoint("browser", src.source_key)
+        cursor = cp["cursor"]
+        cursor["pending_visits"] = {"01": cursor["pending_visits"]["1"]}
+        store.set_collector_checkpoint("browser", src.source_key, inode=cp["inode"], cursor=cursor)
+        db.executescript("UPDATE urls SET title='Ready'")
+    assert not _sync(store, collector).events_emitted
+    assert "pending_visits" not in store.get_collector_checkpoint("browser", src.source_key)["cursor"]

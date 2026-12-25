@@ -510,8 +510,10 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
     wal_size = 0
     wal_mtime = 0
     try:
-        wst = os.stat(wal)
-        if stat.S_ISREG(wst.st_mode) and wst.st_size > 0:
+        wst = os.lstat(wal)
+        if not stat.S_ISREG(wst.st_mode):
+            return None
+        if wst.st_size > 0:
             wal_ino = wst.st_ino
             wal_size = wst.st_size
             wal_mtime = wst.st_mtime_ns
@@ -1397,7 +1399,9 @@ class BrowserHistoryCollector:
                     late.policy = None
                 else:
                     select = f"{fields} {annotation} AS ann_search_terms {source}"
-                    rows.extend(late.lookup(conn, select, meta["last_visit_id"]))
+                    # Consume the previous bounded queue before new empty
+                    # rows can evict retries already settled in this snapshot.
+                    rows = late.lookup(conn, select, meta["last_visit_id"]) + rows
             return rows, kw_map, has_more_rows
 
         rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta, snapshot=snapshot)
@@ -1536,7 +1540,7 @@ class BrowserHistoryCollector:
                 },
                 privacy=_privacy_for_url(url, local_only_domains=local_only_domains),
             )
-            previous = ev
+            previous = None if retry else ev
             events.append(ev)
 
         if meta is not None:
