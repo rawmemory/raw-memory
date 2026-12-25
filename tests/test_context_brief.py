@@ -885,3 +885,27 @@ def test_text_pins_and_end_times_fit_actual_wire_budget(hub):
                 assert "临时会议" in item["text"]
 
     asyncio.run(run())
+
+
+def test_text_briefs_distinguish_same_named_items_by_visible_project(hub, capsys):
+    at = now_ms() + HOUR
+    for project in ("first-garden", "second-garden", "unconfirmed", "hidden"):
+        put(hub, project, at, project=project, title="Review draft",
+            tier="local_only" if project == "hidden" else "shareable",
+            ctx={"project_inferred": project == "unconfirmed"})
+    assert main(["--data-dir", str(hub.data_dir), "brief"]) == 0
+    items = json.loads(capsys.readouterr().out)["items"]
+    assert {row.get("project") for row in items} == {"first-garden", "second-garden", None}
+
+    async def check(profile, name, arguments):
+        server = build_mcp_server(hub, profile=profile)
+        result = await server.call_tool(name, arguments)
+        assert result.structuredContent["items"] == items
+        lines = result.content[0].text.splitlines()[1:]
+        for row, line in zip(items, lines, strict=True):
+            assert "Review draft" in line and "hidden" not in line and "unconfirmed" not in line
+            if "project" in row:
+                assert row["project"] in line
+
+    asyncio.run(check("brief", "get_brief", {}))
+    asyncio.run(check("compact", "recall_memory", {"scope": "brief"}))

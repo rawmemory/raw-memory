@@ -26,7 +26,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import islice
@@ -38,6 +38,7 @@ from context_hub.anchors import canonicalize_url, is_low_signal_feed_url
 from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.browser_ingest import host_matches_rule as _host_matches_rule
 from context_hub.browser_ingest import load_domain_policy
+from context_hub.browser_quality import preview
 from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
@@ -140,6 +141,8 @@ _MARKDOWN_EXTRACTORS = frozenset(
         "native_markdown",
         "defuddle",
         "readability",
+        "readability_gfm",
+        "dom_gfm",
         "spa_container",
         "dom_markdown",
         "html_primary",
@@ -507,8 +510,10 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
     wal_size = 0
     wal_mtime = 0
     try:
-        wst = os.stat(wal)
-        if stat.S_ISREG(wst.st_mode) and wst.st_size > 0:
+        wst = os.stat(wal, follow_symlinks=False)
+        if not stat.S_ISREG(wst.st_mode):
+            return None
+        if wst.st_size > 0:
             wal_ino = wst.st_ino
             wal_size = wst.st_size
             wal_mtime = wst.st_mtime_ns
@@ -715,6 +720,7 @@ def _search_event(
     src: BrowserProfileSource, url: str, history: dict[str, Any], t_start: int,
     *, local_only_domains: list[str], device_id: str,
     dwell_ms: int = 0, keyword: str = "", annotation: str = "",
+    retry_aliases: dict[str, str] | None = None,
 ) -> RawEventIn | None:
     """A search URL or history annotation is evidence of a visit, not a typed input."""
     parsed = extract_search_query(url)
@@ -724,7 +730,8 @@ def _search_event(
         origin, term = "url", parsed[1]
     elif len(annotation) >= 2:
         origin, term = "content_annotations", annotation
-    elif len(keyword) >= 2:
+    elif retry_aliases is None and len(keyword) >= 2:
+        # A URL-level term cannot establish which visit settled later.
         origin, term = "keyword_search_terms", keyword
     else:
         return None
@@ -735,11 +742,18 @@ def _search_event(
     # Keep the original keyword-based identity on replay so a better
     # annotation cannot bypass a deletion or prior audience restriction.
     identity_term = keyword if not parsed and len(keyword) >= 2 else term
-    key = f"{engine}:{identity_term.casefold()}:{t_start // 86_400_000}"
-    sid = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
-    # The legacy day key alone caused later pages to overwrite earlier
-    # searches. Keep it as a prefix to honor prior deletions and restrictions.
-    sid += f":v{history['visit_id']}"
+
+    def source_id(value: str) -> str:
+        key = f"{engine}:{value.casefold()}:{t_start // 86_400_000}"
+        daily = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
+        # A day can contain multiple visits. Keep the prefix for legacy controls.
+        return f"{daily}:v{history['visit_id']}"
+
+    sid = source_id(identity_term)
+    if retry_aliases is not None and identity_term != term:
+        # Previous releases used the annotation alone for a retry. Check
+        # that old identity as well before releasing the whole visit.
+        retry_aliases[sid] = source_id(term)
     url_norm = canonicalize_url(url)
     return RawEventIn(
         source="browser",
@@ -909,72 +923,63 @@ class BrowserSyncReport(SyncReport):
         return data
 
 
+def _markdown_body(kind: str, content: dict, context: dict) -> bool:
+    """A format label on a saved note, description or empty page is not body evidence."""
+    if not isinstance(content, dict) or not isinstance(context, dict) or not isinstance(content.get("text"), str):
+        return False
+    if context.get("content_source") not in (
+        None, "public_refetch", "dom", "native_document", "embedded_markdown", "alternate_markdown", "json_ld",
+    ):
+        return False
+    fmt = str(content.get("format") or context.get("format") or "").strip().lower()
+    extractor = context.get("extractor")
+    if (fmt and fmt != "markdown") or extractor in ("meta_description", "plain_text"):
+        return False
+    # Legacy producers did not always set a format. Length alone tells us
+    # nothing about the representation they saved.
+    if not fmt and not (isinstance(extractor, str) and extractor in _MARKDOWN_EXTRACTORS):
+        return False
+    return bool(preview(kind, context, content)[1])
+
+
 def summarize_browser_markdown_coverage(hub_db_path: Path | None) -> dict[str, Any]:
-    """Read-only summary of stored browser Markdown coverage and extractor counts from `hub.sqlite3`."""
-    empty: dict[str, Any] = {
-        "markdown_events": 0,
-        "total_events": 0,
-        "coverage_ratio": 0.0,
-        "extractor_counts": {},
-    }
+    """Inspect live page records only. A history receipt alone proves no body."""
+    empty = dict(markdown_events=0, total_events=0, coverage_ratio=0.0, extractor_counts={})
     if hub_db_path is None or not hub_db_path.is_file():
         return empty
-    conn: sqlite3.Connection | None = None
+    total_events = markdown_events = 0
+    extractor_counts: dict[str, int] = {}
     try:
-        conn = sqlite3.connect(f"file:{hub_db_path}?mode=ro", uri=True, timeout=2.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA busy_timeout = 2000")
-        rows = conn.execute(
-            """
-            SELECT kind,
-                   COALESCE(body_char_len, 0) AS body_len,
-                   json_extract(event_json, '$.content.format') AS content_format,
-                   json_extract(event_json, '$.context.format') AS context_format,
-                   json_extract(event_json, '$.context.extractor') AS extractor,
-                   json_extract(event_json, '$.context.body_enriched') AS body_enriched
-            FROM raw_events
-            WHERE deleted = 0
-              AND source = 'browser'
-              AND kind IN ('page_visit', 'page_read', 'page_pin')
-            """
-        ).fetchall()
+        uri = hub_db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                """SELECT kind, event_json FROM raw_events
+                   WHERE deleted = 0 AND source = 'browser'
+                   AND kind IN ('page_visit', 'page_read', 'page_pin')
+                   AND (valid_until IS NULL OR valid_until > ?)""",
+                (time.time_ns() // 1_000_000,),
+            )
+            for kind, raw in rows:
+                total_events += 1
+                try:
+                    event = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                context = event.get("context", {})
+                if _markdown_body(kind, event.get("content", {}), context):
+                    markdown_events += 1
+                    ext = str(context.get("extractor") or "").strip()
+                    if ext:
+                        extractor_counts[ext] = extractor_counts.get(ext, 0) + 1
     except sqlite3.Error:
         return empty
-    finally:
-        if conn is not None:
-            with suppress(sqlite3.Error):
-                conn.close()
-
-    total_events = 0
-    markdown_events = 0
-    extractor_counts: dict[str, int] = {}
-    for r in rows:
-        total_events += 1
-        kind = str(r["kind"] or "")
-        body_len = int(r["body_len"] or 0)
-        c_fmt = str(r["content_format"] or "").strip().lower()
-        x_fmt = str(r["context_format"] or "").strip().lower()
-        ext = str(r["extractor"] or "").strip()
-        enriched = bool(r["body_enriched"])
-        explicit_fmt = c_fmt or x_fmt
-        if explicit_fmt:
-            is_md = explicit_fmt == "markdown"
-        else:
-            is_md = (
-                enriched
-                or ext in _MARKDOWN_EXTRACTORS
-                or (kind in {"page_read", "page_pin"} and body_len >= 40)
-            )
-        if is_md:
-            markdown_events += 1
-            if ext:
-                extractor_counts[ext] = extractor_counts.get(ext, 0) + 1
-    ratio = round(markdown_events / total_events, 4) if total_events > 0 else 0.0
     return {
         "markdown_events": markdown_events,
         "total_events": total_events,
-        "coverage_ratio": ratio,
+        "coverage_ratio": round(markdown_events / total_events, 4) if total_events else 0.0,
         "extractor_counts": dict(sorted(extractor_counts.items())),
     }
 
@@ -1016,7 +1021,12 @@ def attach_public_article(
     content: dict[str, Any], context: dict[str, Any], article: dict[str, Any] | None,
 ) -> bool:
     """Attach a later, public representation without rewriting the observed page title."""
-    if not article or not article.get("markdown") or article.get("extractor") == "meta_description":
+    if not article or not isinstance(article.get("markdown"), str) or article.get("extractor") == "meta_description":
+        return False
+    # Check the prospective body before changing a title/URL receipt or
+    # replacing an earlier article. A later fetch can hit a loading screen.
+    candidate = {"title": content.get("title"), "text": article["markdown"]}
+    if not preview("page_visit", {"content_source": "public_refetch"}, candidate)[1]:
         return False
     final_url = str(article.get("final_url") or content["url"])
     fmt = str(article.get("format") or "markdown")
@@ -1335,23 +1345,31 @@ class BrowserHistoryCollector:
             duration_expr = "COALESCE(v.visit_duration, 0)" if "visit_duration" in visit_cols else "0"
             origin_expr = "COALESCE(v.originator_cache_guid, '') != ''" if "originator_cache_guid" in visit_cols else "NULL"
             has_transition = "transition" in visit_cols
-            has_content_ann = "content_annotations" in tables
             trans_expr = "COALESCE(v.transition, 0) AS transition" if has_transition else "0 AS transition"
-            if has_content_ann:
-                ann_cols = {
-                    r[1] for r in conn.execute("PRAGMA table_info(content_annotations)").fetchall()
-                }
-                search_expr = (
-                    "COALESCE(ca.search_terms, '') AS ann_search_terms"
-                    if "search_terms" in ann_cols
-                    else "'' AS ann_search_terms"
-                )
-                ann_join = "LEFT JOIN content_annotations ca ON ca.visit_id = v.id"
-            else:
-                search_expr = "'' AS ann_search_terms"
-                ann_join = ""
+            # An optional search table can be absent or have a different
+            # schema. It must never suppress the underlying navigation.
+            annotation = "''"
+            ann_join = ""
+            group_by = ""
+            if self.include_searches and "content_annotations" in tables:
+                columns = conn.execute("PRAGMA table_info(content_annotations)").fetchall()
+                if {"visit_id", "search_terms"} <= {col[1] for col in columns}:
+                    annotation = "ca.search_terms"
+                    ann_join = "LEFT JOIN content_annotations ca ON ca.visit_id = v.id"
+                    id_type = next(col[2] for col in columns if col[1] == "visit_id")
+                    if id_type != "INTEGER":
+                        # Distinct text keys such as "1" and "1.0" can both
+                        # equal a single integer visit. Resolve the join once
+                        # on the native index instead of scanning annotations
+                        # per visit. A cast would also accept malformed IDs.
+                        ann_join = """LEFT JOIN (
+                            SELECT matched.id AS visit_id, a.search_terms
+                            FROM content_annotations a JOIN visits matched ON matched.id = a.visit_id
+                        ) ca ON ca.visit_id = v.id"""
+                    if id_type != "INTEGER" or [col[1] for col in columns if col[5]] != ["visit_id"]:
+                        group_by = "GROUP BY v.id"
 
-            select = f"""
+            fields = f"""
                 SELECT v.id AS visit_id,
                        u.id AS url_id,
                        u.url AS url,
@@ -1361,13 +1379,14 @@ class BrowserHistoryCollector:
                        {duration_expr} AS visit_duration_us,
                        {origin_expr} AS synced_visit,
                        {trans_expr},
-                       {search_expr}
-                FROM visits v
-                JOIN urls u ON u.id = v.url
-                {ann_join}
             """
-            sql = select + """
+            source = f"FROM visits v JOIN urls u ON u.id = v.url {ann_join}"
+            # Never split a visit across pages or pick one of several
+            # annotations. Late lookup independently rejects duplicate rows.
+            term = f"CASE WHEN COUNT(*)=1 THEN {annotation} END" if group_by else annotation
+            sql = f"""{fields} {term} AS ann_search_terms {source}
                 WHERE v.visit_time > ? AND v.id > ?
+                {group_by}
                 ORDER BY v.id ASC
                 LIMIT ?
             """
@@ -1377,8 +1396,19 @@ class BrowserHistoryCollector:
             has_more_rows = len(rows) > fetch_limit - 1
             if has_more_rows:
                 rows = rows[:-1]
+            if late and meta:
+                if meta.get("reset"):
+                    late.pending.clear()
+                    late.retries.clear()
+                    late.policy = None
+                else:
+                    select = f"{fields} {annotation} AS ann_search_terms {source}"
+                    # Consume the previous bounded queue before new empty
+                    # rows can evict retries already settled in this snapshot.
+                    rows = late.lookup(conn, select, meta["last_visit_id"]) + rows
             kw_map: dict[int, str] = {}
-            if self.include_searches and "keyword_search_terms" in tables and rows:
+            if (self.include_searches and "keyword_search_terms" in tables and rows
+                    and {"url_id", "term"} <= {col[1] for col in conn.execute("PRAGMA table_info(keyword_search_terms)")}):
                 url_ids = list({int(r["url_id"]) for r in rows})
                 for idx in range(0, len(url_ids), 400):
                     chunk = url_ids[idx : idx + 400]
@@ -1387,22 +1417,13 @@ class BrowserHistoryCollector:
                         f"SELECT url_id, term FROM keyword_search_terms WHERE url_id IN ({ph})",
                         chunk,
                     ).fetchall():
-                        term = str(kr["term"] or "").strip()
+                        term = kr["term"].strip() if isinstance(kr["term"], str) else ""
                         if term:
                             # Several providers may attach different terms to the
                             # same URL. A visit cannot disambiguate those rows.
                             uid = int(kr["url_id"])
                             if kw_map.setdefault(uid, term) != term:
                                 kw_map[uid] = ""
-            # Only a direct visit annotation can settle later. A new URL-level
-            # keyword might belong to a different visit.
-            if late and meta:
-                if meta.get("reset"):
-                    late.pending.clear()
-                    late.retries.clear()
-                    late.policy = None
-                else:
-                    rows.extend(late.lookup(conn, select, meta["last_visit_id"]))
             return rows, kw_map, has_more_rows
 
         rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta, snapshot=snapshot)
@@ -1458,8 +1479,9 @@ class BrowserHistoryCollector:
                 search = _search_event(
                     src, url, history, t_start, local_only_domains=local_only_domains,
                     device_id=device_id, dwell_ms=dwell_ms,
-                    keyword="" if retry else kw_map.get(int(r["url_id"]), ""),
-                    annotation=str(r["ann_search_terms"] or "").strip(),
+                    keyword=kw_map.get(int(r["url_id"]), ""),
+                    retry_aliases=meta.setdefault("retry_aliases", {}) if retry and meta else None,
+                    annotation=r["ann_search_terms"].strip() if isinstance(r["ann_search_terms"], str) else "",
                 )
                 if search:
                     events.append(search)
@@ -1474,7 +1496,7 @@ class BrowserHistoryCollector:
                 continue
             # Filter sub-threshold bounce hops unless revisited repeatedly
             if short:
-                if meta is not None:
+                if meta is not None and not retry:
                     meta["filtered_short"] = meta.get("filtered_short", 0) + 1
                 continue
 
@@ -1541,7 +1563,7 @@ class BrowserHistoryCollector:
                 },
                 privacy=_privacy_for_url(url, local_only_domains=local_only_domains),
             )
-            previous = ev
+            previous = None if retry else ev
             events.append(ev)
 
         if meta is not None:
@@ -2156,7 +2178,11 @@ class BrowserHistoryCollector:
                         break
                     _scope_events(events, namespace + generation)
                     if late and late.retries:
-                        res = late.emit(sink, self.name, events)
+                        aliases = {
+                            _scoped_id(sid, namespace + generation): _scoped_id(old, namespace + generation)
+                            for sid, old in page_meta.get("retry_aliases", {}).items()
+                        }
+                        res = late.emit(sink, self.name, events, aliases)
                     else:
                         res = sink.emit_batch(self.name, events)
                     if not report.complete(res, len(events)):
@@ -2169,15 +2195,7 @@ class BrowserHistoryCollector:
                     for ev in events:
                         if ev.kind in {"page_visit", "page_read", "page_pin"}:
                             report.total_events += 1
-                            explicit_fmt = str(
-                                ev.content.get("format") or ev.context.get("format") or ""
-                            ).strip().lower()
-                            is_md = (
-                                explicit_fmt == "markdown"
-                                if explicit_fmt
-                                else bool(ev.context.get("body_enriched"))
-                            )
-                            if is_md:
+                            if _markdown_body(ev.kind, ev.content, ev.context):
                                 report.markdown_events += 1
                                 ext = str(ev.context.get("extractor") or "").strip()
                                 if ext:

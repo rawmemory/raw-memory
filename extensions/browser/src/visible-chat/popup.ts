@@ -71,6 +71,10 @@ async function act(saving: boolean) {
     const now = await current();
     if (version !== generation) return false;
     if (!now || !same(target, now) || !valid()) {
+      // Drop the old digest. A retry must preview the current tab from
+      // scratch, and must never save the replacement on this click.
+      active = now;
+      box.hidden = !now;
       reset(changed);
       return false;
     }

@@ -12,7 +12,6 @@
 import {
   canonicalizeUrl,
   extractDomain,
-  isDomainBlocked,
   redactInlineSecrets,
   sanitizeActiveTabPayload,
   stableShortHash,
@@ -29,6 +28,7 @@ import {
   type RelatedResponse,
 } from './types';
 import { attributeTab, captureContext, newVisitId, pageRef } from './page_evidence';
+import { hubEndpoints, isLocalHub } from './local_hub';
 import { VaultPairingStore } from './vault_pairing';
 import { changeReader, hasReaderAccess, readerController } from './store/controller';
 import { activeReader, damaged, readerPopup, readerSettings, readerVisibility, WEB_ORIGINS } from './store/policy';
@@ -40,7 +40,6 @@ const FLUSH_ALARM = 'context_hub_spool_flush';
 const PAIR_CLAIM_ALARM = 'context_hub_vault_pair_claim';
 const CONTEXT_MENU_CLIP_ID = 'raw-memory-clip-selection';
 const CONTEXT_MENU_NOTE_ID = 'raw-memory-note';
-const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
 const storageAdapter = chromeLocalStorageAdapter();
 const spool = new EventSpool(storageAdapter);
 let pairingStore: VaultPairingStore;
@@ -49,17 +48,15 @@ let reader: ReturnType<typeof readerController>;
 if (__READER_STORE__) {
   reader = readerController(SETTINGS_KEY, spool, registerContextMenus);
   chrome.permissions.onRemoved.addListener(change => {
-    if (change.origins?.length) void hasReaderAccess().then(active => {
-      if (!active) return reader.disable(false);
-    }).catch(() => {});
+    if (change.origins?.length) void reader.reconcileAccess().catch(() => {});
   });
 }
 
 const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
 const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
-const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:8765';
 
 let signalRevision = 0;
+let signalsHydrated = false;
 let windowFocused = false;
 let lastFocusedWindowId: number | null = null;
 let userActive = false;
@@ -83,13 +80,6 @@ function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, stri
     headers['X-RawMemory-Extension-Token'] = extTok;
   }
   return headers;
-}
-
-async function resolveVaultWorkbenchUrls(settings: ExtensionSettings): Promise<string[]> {
-  const configured = (settings.hubUrl || '').trim().replace(/\/$/, '');
-  return Array.from(
-    new Set([configured, ...FALLBACK_URLS].filter(Boolean)),
-  );
 }
 
 async function clearPairClaimPoll(): Promise<void> {
@@ -159,11 +149,12 @@ async function queryLiveSignalState(tab?: chrome.tabs.Tab) {
       lastFocusedWindowId = win?.focused && !win.incognito && typeof win.id === 'number' ? win.id : null;
       windowFocused = lastFocusedWindowId !== null;
       userActive = idleState === 'active';
+      signalsHydrated = true;
     }
   } catch {
     if (revision === signalRevision) {
       lastFocusedWindowId = null;
-      userActive = windowFocused = false;
+      userActive = windowFocused = signalsHydrated = false;
     }
   }
   return { windowFocused: focusedTab(tab, lastFocusedWindowId), userActive };
@@ -200,39 +191,22 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
   return headers;
 }
 
-async function checkEndpointHealth(baseUrl: string): Promise<boolean> {
+async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch): Promise<boolean | null> {
   try {
-    const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
-      method: 'GET', redirect: 'error', credentials: 'omit',
+    const resp = await fetchFn(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
+      method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(2500),
     });
     return resp.ok;
   } catch {
-    return false;
+    return null;
   }
 }
 
 async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string | null> {
-  const primary = settings.hubUrl.replace(/\/$/, '');
-  if (await checkEndpointHealth(primary)) {
-    return primary;
-  }
-  for (const fallback of FALLBACK_URLS) {
-    if (fallback !== primary && (await checkEndpointHealth(fallback))) {
-      return fallback;
-    }
+  for (const endpoint of hubEndpoints(settings.hubUrl)) {
+    if (await checkEndpointHealth(endpoint)) return endpoint;
   }
   return null;
-}
-
-function resolveActiveTabWorkbenchUrls(settings: ExtensionSettings): string[] {
-  const configured = (settings.hubUrl || '').trim().replace(/\/$/, '');
-  const urls: string[] = [];
-  // Never fall back to standalone Hub (:8741) for active-tab telemetry; Vault Workbench owns this endpoint.
-  if (configured && !/:8741(?:\/|$)/.test(configured)) {
-    urls.push(configured);
-  }
-  urls.push(WORKBENCH_DEFAULT_URL);
-  return Array.from(new Set(urls));
 }
 
 export async function reportActiveTabToHub(
@@ -258,7 +232,7 @@ export async function reportActiveTabToHub(
   if (!payload) {
     return { ok: false, skipped: true, reason: 'blocked_or_invalid' };
   }
-  const endpoints = resolveActiveTabWorkbenchUrls(settings);
+  const endpoints = hubEndpoints(settings.hubUrl, true);
   const timeoutSignal =
     typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
       ? () => AbortSignal.timeout(ACTIVE_TAB_FETCH_TIMEOUT_MS)
@@ -267,7 +241,7 @@ export async function reportActiveTabToHub(
     try {
       const signal = timeoutSignal();
       const resp = await fetchFn(`${base}/api/v2/browser/active-tab`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', credentials: 'omit',
         headers: vaultExtensionHeaders(settings),
         body: JSON.stringify(payload),
         ...(signal ? { signal } : {}),
@@ -391,13 +365,12 @@ function allowed(settings: ExtensionSettings, ev: BrowserRawEvent) {
   return settings.enabled === true && mayDeliver(ev, settings);
 }
 
-const LOCAL_HUB = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 
 // Reuse the alarm. Signal recent contact even when no page qualifies for capture.
 // No identifiers, tab data, or pairing credentials. Never follow a redirect.
 export async function reportPresence(settings: ExtensionSettings, fetchFn: typeof fetch = fetch) {
   const base = settings.hubUrl.replace(/\/$/, '');
-  if (settings.enabled && LOCAL_HUB.test(base)) {
+  if (settings.enabled && isLocalHub(base)) {
     await fetchFn(base + '/api/v2/health?client=browser-mv3', {
       method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error',
       headers: { 'X-RawMemory-Client': 'browser-mv3' },
@@ -410,13 +383,20 @@ export async function postBatchToHub(
   settings: ExtensionSettings,
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
+  delivery?: EventSpool | 'retry',
 ): Promise<BatchPostResult> {
-  const primary = settings.hubUrl.replace(/\/$/, '');
-  if (!LOCAL_HUB.test(primary)) {
-    return { ok: false, rejected: true, status: 'invalid_endpoint' };
-  }
-  const endpoints = FALLBACK_URLS.includes(primary) ? new Set([primary, ...FALLBACK_URLS]) : [primary];
+  const endpoints = hubEndpoints(settings.hubUrl);
+  if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
+  // A failed fetch cannot distinguish an offline machine from a lost
+  // acknowledgement. Probe only reversible user actions so a truly offline
+  // clip can still be undone locally, without adding requests to passive reads.
+  const reversible = delivery && events.some(event =>
+    ['excerpt', 'content_note', 'page_pin'].includes(event.kind));
   for (const base of endpoints) {
+    if (reversible && (await checkEndpointHealth(base, fetchFn)) === null) continue;
+    if (delivery && delivery !== 'retry') {
+      for (const event of events) await delivery.markPending(event.provenance.source_id);
+    }
     if (__READER_STORE__) {
       const current = await loadSettings();
       if (!current.readerSession || current.readerSession !== settings.readerSession
@@ -428,14 +408,18 @@ export async function postBatchToHub(
     let resp: Response;
     try {
       resp = await fetchFn(base + '/api/v2/events/batch', {
-        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
+        method: 'POST', redirect: 'manual', credentials: 'omit', signal: AbortSignal.timeout(8000),
         headers: authHeaders(settings), body: JSON.stringify({ events }),
       });
-    } catch {
+    } catch (error) {
+      // An elapsed request can already have committed on the first Hub.
+      if (reversible || (error instanceof Error && error.name === 'TimeoutError')) {
+        return { ok: false, status: 'unconfirmed' };
+      }
       continue; // unreachable, never bypass a response from this server
     }
     if (!resp.ok) {
-      return { ok: false, rejected: [400, 403, 409, 422].includes(resp.status), status: 'http_' + resp.status };
+      return { ok: false, rejected: [400, 403, 409, 413, 422].includes(resp.status), status: 'http_' + resp.status };
     }
     const data = await resp.json().catch(() => null);
     const counts = ['created', 'updated', 'existing', 'deleted_skipped'].map(k => data?.[k] ?? 0);
@@ -448,7 +432,7 @@ export async function postBatchToHub(
     const status = counts[0] ? 'created' : counts[1] ? 'updated' : 'existing';
     return { ok: true, eventId, status, activeHubUrl: base };
   }
-  return { ok: false };
+  return delivery === 'retry' && reversible ? { ok: false, status: 'not_sent' } : { ok: false };
 }
 
 export interface RevokeEventResult {
@@ -482,15 +466,9 @@ export async function revokeEventFromHub(params: {
   }
   const { removed: removedFromSpool, needsReceipt } = await params.spool.withdraw(sourceId);
   const fetchFn = params.fetchFn || fetch;
-  const endpoints = Array.from(
-    new Set(
-      [
-        (params.activeHubUrl || '').trim().replace(/\/$/, ''),
-        (params.settings.hubUrl || '').trim().replace(/\/$/, ''),
-        ...FALLBACK_URLS,
-      ].filter(Boolean),
-    ),
-  );
+  const endpoints = hubEndpoints(params.settings.hubUrl);
+  const active = (params.activeHubUrl || '').trim().replace(/\/$/, '');
+  if (endpoints.includes(active) && endpoints[0] !== active) endpoints.reverse();
   const payload = {
     source: params.source || 'browser',
     connector: params.connector || 'browser-mv3',
@@ -498,7 +476,6 @@ export async function revokeEventFromHub(params: {
   };
   let hubReachable = false;
   for (const base of endpoints) {
-    if (!LOCAL_HUB.test(base) || (__READER_STORE__ && !FALLBACK_URLS.includes(base))) continue;
     try {
       const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
         method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8000),
@@ -619,16 +596,25 @@ async function confirmPageDeliveries(batch: BrowserRawEvent[]): Promise<void> {
   }
 }
 
+function needsDeletionReceipt(result: BatchPostResult): boolean {
+  return result.status === 'unconfirmed' || /^http_5/.test(result.status || '');
+}
+
 async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   const settings = await loadSettings();
   return spool.flush(async (batch) => {
     const latest = await loadSettings();
-    if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return false;
-    if (!batch.every(ev => allowed(latest, ev))) return false;
-    const result = await postBatchToHub(latest, batch);
+    if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return 'not_sent';
+    if (!batch.every(ev => allowed(latest, ev))) return 'not_sent';
+    const result = await postBatchToHub(latest, batch, fetch, 'retry');
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
-    if (result.status === 'disabled') return false;
+    if (result.status === 'disabled' || result.status === 'invalid_endpoint') return 'not_sent';
+    // A held queue or a per-item rejection is not a transport outage.
+    if (result.ok) retryAfter = 0;
+    else if (!result.rejected) retryAfter = Date.now() + 15_000;
+    if (result.status === 'not_sent') return 'not_sent';
+    if (needsDeletionReceipt(result)) return 'unconfirmed';
     if (result.status === 'deleted_skipped') return 'deleted';
     return result.rejected ? 'rejected' : result.ok;
   }, 25, ev => allowed(settings, ev));
@@ -639,21 +625,21 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
 let drainingObservations = false;
 let needDrain = false;
 let retryAfter = 0;
-async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings) {
-  if (!__READER_STORE__) return spool.enqueueMany(events);
+async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings, uncertain = false) {
+  if (!__READER_STORE__) return spool.enqueueWithReceipt(events, uncertain);
   // A response arriving after revocation must not refill the retry queue,
   // even when the user has since started a different consent session.
   return changeReader(async () => {
     const current = await loadSettings();
     if (!current.readerSession || current.readerSession !== settings.readerSession ||
-        !events.every(event => allowed(current, event))) return 0;
+        !events.every(event => allowed(current, event))) return undefined;
     for (const event of events) readerVisibility(event, current);
-    return spool.enqueueMany(events);
+    return spool.enqueueWithReceipt(events, uncertain);
   });
 }
 
 async function queueObservations(events: BrowserRawEvent[], settings: ExtensionSettings) {
-  if (!await queueBatch(events, settings)) return;
+  if (!(await queueBatch(events, settings))?.retained) return;
   needDrain = true;
   if (drainingObservations || Date.now() < retryAfter) return;
   drainingObservations = true;
@@ -661,8 +647,7 @@ async function queueObservations(events: BrowserRawEvent[], settings: ExtensionS
     try {
       do {
         needDrain = false;
-        const result = await flushSpool();
-        if (result.remaining && !result.sent && !needDrain) retryAfter = Date.now() + 15_000;
+        await flushSpool();
       } while (needDrain && Date.now() >= retryAfter);
     } finally { drainingObservations = false; }
   })().catch(() => {});
@@ -697,11 +682,11 @@ async function registerContextMenus() {
   })]);
 }
 
-async function flashClipBadge(tabId: number | undefined, ok: boolean): Promise<void> {
+async function flashClipBadge(tabId: number | undefined, ok: boolean | 'queued'): Promise<void> {
   if (tabId === undefined || typeof chrome === 'undefined' || !chrome.action) return;
-  await chrome.action.setBadgeText({ tabId, text: ok ? '✓' : '!' }).catch(() => {});
+  await chrome.action.setBadgeText({ tabId, text: ok === 'queued' ? '…' : ok ? '✓' : '!' }).catch(() => {});
   await chrome.action
-    .setBadgeBackgroundColor({ tabId, color: ok ? '#16a34a' : '#dc2626' })
+    .setBadgeBackgroundColor({ tabId, color: ok === 'queued' ? '#b45309' : ok ? '#16a34a' : '#dc2626' })
     .catch(() => {});
   setTimeout(() => {
     void chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
@@ -720,28 +705,32 @@ async function handleActiveSelectionClipCommand(
       pageUrl: tab.url,
     })
     .catch(() => null);
-  if (contentRes && (contentRes.ok || contentRes.reason)) {
+  if (contentRes) {
+    // A failed response can follow a committed write. Never repeat the same
+    // command under a new source ID just because its receipt is ambiguous.
+    if (contentRes.ok !== true) await flashClipBadge(tab.id, false);
     return;
   }
   // Graceful fallback when content script is not loaded on the tab
   const fallbackText = (selectionTextOverride || '').trim();
   if (!fallbackText || !tab.url) return;
   const settings = await loadSettings();
-  if (!settings.enabled || isDomainBlocked(tab.url, settings.blockedDomains) || feedSite(tab.url)) return;
+  if (!admissible(tab.url, settings) || feedSite(tab.url)) return;
   const ev = buildFallbackActiveClipEvent({
     url: tab.url,
     title: tab.title,
     selectionText: fallbackText,
     privacyTier: settings.clipPrivacyTier || 'auto',
   });
+  if (!allowed(settings, ev)) return;
   await attributeTab(ev, tab, undefined, settings.browserLabel);
-  const postRes = await postBatchToHub(settings, [ev]);
+  const postRes = await postBatchToHub(settings, [ev], fetch, spool);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
-    await queueBatch([ev], settings);
-  } else {
-    void flushSpool();
+    const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes)).catch(() => undefined);
+    return flashClipBadge(tab.id, receipt?.retained ? 'queued' : false);
   }
+  void flushSpool();
   await flashClipBadge(tab.id, true);
 }
 
@@ -757,7 +746,7 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
   try {
     const norm = canonicalizeUrl(url);
     const endpoint = `${activeUrl}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
-    const resp = await fetch(endpoint, { headers: authHeaders(settings) });
+    const resp = await fetch(endpoint, { headers: authHeaders(settings), redirect: 'error', credentials: 'omit' });
     if (!resp.ok) {
       return { items: [], hubOnline: false };
     }
@@ -781,17 +770,26 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
 // negative signal too. After a worker restart, refresh that window once.
 const activeByWindow = new Map<number, number>();
 let broadcastGeneration = 0;
-async function broadcastSignalState(changedWindow?: number): Promise<void> {
+let globalBroadcast = 0;
+const windowBroadcasts = new Map<number, number>();
+export async function broadcastSignalState(changedWindow?: number): Promise<void> {
   const generation = ++broadcastGeneration;
+  if (changedWindow === undefined) globalBroadcast = generation;
+  else windowBroadcasts.set(changedWindow, generation);
   const previous = changedWindow === undefined ? undefined : activeByWindow.get(changedWindow);
-  const tabs = await chrome.tabs.query(changedWindow !== undefined && previous === undefined
-    ? { windowId: changedWindow } : { active: true });
+  const tabs = await chrome.tabs.query(changedWindow === undefined
+    ? { active: true } : { windowId: changedWindow, ...(previous === undefined ? {} : { active: true }) });
   if (previous !== undefined && !tabs.some(t => t.id === previous)) {
     const old = await chrome.tabs.get(previous).catch(() => null);
-    if (old) tabs.push(old);
+    if (old && old.windowId === changedWindow) tabs.push(old);
   }
-  if (generation !== broadcastGeneration && changedWindow === undefined) return;
+  // A slower activation may finish after a newer one in the same window.
+  // Activations in unrelated windows must still deliver their negative signal.
+  if (changedWindow === undefined ? generation !== globalBroadcast
+    : generation !== windowBroadcasts.get(changedWindow) || generation < globalBroadcast) return;
   for (const tab of tabs) {
+    // An activation in another window cannot cancel a pending blur here.
+    if ((windowBroadcasts.get(tab.windowId) ?? 0) > generation) continue;
     if (tab.id !== undefined && !tab.incognito) {
       if (tab.active) activeByWindow.set(tab.windowId, tab.id);
       chrome.tabs
@@ -870,12 +868,19 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
   });
 }
 
+async function broadcastCurrentSignals() {
+  // A newly started worker knows only the half provided by the wake event.
+  // A query overtaken by another event cannot overwrite its newer signals.
+  if (!signalsHydrated) await queryLiveSignalState();
+  await broadcastSignalState();
+}
+
 if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
     signalRevision++;
     windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
     lastFocusedWindowId = windowFocused ? windowId : null;
-    void broadcastSignalState();
+    void broadcastCurrentSignals();
     if (!__READER_STORE__ && windowFocused) {
       void chrome.tabs
         .query({ active: true, windowId })
@@ -901,7 +906,10 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener(forgetTab);
-  chrome.windows.onRemoved.addListener(id => activeByWindow.delete(id));
+  chrome.windows.onRemoved.addListener(id => {
+    activeByWindow.delete(id);
+    windowBroadcasts.delete(id);
+  });
 }
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
@@ -921,7 +929,7 @@ if (typeof chrome !== 'undefined' && chrome.idle?.onStateChanged) {
   chrome.idle.onStateChanged.addListener((state) => {
     signalRevision++;
     userActive = state === 'active';
-    void broadcastSignalState();
+    void broadcastCurrentSignals();
   });
 }
 
@@ -936,6 +944,18 @@ function extractHttpOrigin(rawUrl?: string): string {
     // ignore invalid URL
   }
   return '';
+}
+
+async function sendBoundFill(
+  tabId: number, url: string, boundOrigin: string | undefined,
+  fields: Record<string, unknown>, selectorMap: Record<string, string>,
+) {
+  if (!boundOrigin || boundOrigin !== extractHttpOrigin(url)) return null;
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current?.active || current.incognito || current.pendingUrl || current.url !== url) return null;
+  return chrome.tabs.sendMessage(tabId, {
+    type: 'APPLY_BLIND_FILL', boundOrigin, fields, selectorMap,
+  }, { frameId: 0 }).catch(() => null);
 }
 
 async function pollAndApplyPendingBlindFill(
@@ -969,7 +989,7 @@ async function pollAndApplyPendingBlindFill(
       error: '请先在插件弹窗点击「授权自动填表」完成一次绑定',
     };
   }
-  const endpoints = await resolveVaultWorkbenchUrls(settings);
+  const endpoints = hubEndpoints(settings.hubUrl);
   let activeBase = '';
   interface PulledBlindGrantResponse {
     ok?: boolean;
@@ -983,7 +1003,7 @@ async function pollAndApplyPendingBlindFill(
   for (const base of endpoints) {
     try {
       const resp = await fetch(`${base}/api/vault/grants/pull`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', credentials: 'omit',
         headers: vaultExtensionHeaders(settings),
         body: JSON.stringify({ current_origin: currentOrigin, actor: 'mv3_blind_fill' }),
       });
@@ -1010,21 +1030,15 @@ async function pollAndApplyPendingBlindFill(
   if (!pulled.has_pending || !pulled.fields) {
     return { ok: true, hasPending: false, boundOrigin: currentOrigin };
   }
-  const fillRes = await chrome.tabs
-    .sendMessage(tabId, {
-      type: 'APPLY_BLIND_FILL',
-      fields: pulled.fields,
-      selectorMap,
-    })
-    .catch(() => null);
+  const fillRes = await sendBoundFill(tabId, tabUrl, pulled.bound_origin, pulled.fields, selectorMap);
   if (!fillRes) {
-    return { ok: false, error: 'Content script unavailable — refresh this page and retry' };
+    return { ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' };
   }
   const filledFields = Array.isArray(fillRes.filledFields) ? (fillRes.filledFields as string[]) : [];
   const skippedFields = Array.isArray(fillRes.skippedFields) ? (fillRes.skippedFields as string[]) : [];
   if (pulled.grant_id && activeBase) {
     void fetch(`${activeBase}/api/vault/grants/receipt`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error', credentials: 'omit',
       headers: vaultExtensionHeaders(settings),
       body: JSON.stringify({
         grant_id: pulled.grant_id,
@@ -1087,6 +1101,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     if (__READER_STORE__) {
       const popup = readerPopup(sender);
       if (msg?.type === 'READER_STATE') {
+        if (popup) await reader.reconcileAccess();
         const settings = await loadSettings();
         const repair = popup && damaged((await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY]);
         const enabled = settings.enabled && !isIncognito;
@@ -1205,18 +1220,19 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           return;
         }
         await attributeTab(ev, sender.tab!, sender.documentId, settings.browserLabel);
-        const postRes = await postBatchToHub(settings, [ev]);
+        const postRes = await postBatchToHub(settings, [ev], fetch, spool);
         if (postRes.rejected) {
           sendResponse({ ok: false, reason: postRes.status });
           return;
         }
         if (!postRes.ok) {
-          const queued = await queueBatch([ev], settings);
-          if (__READER_STORE__ && !queued) return sendResponse({ ok: false, reason: 'disabled' });
+          const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes));
+          if (!receipt) return sendResponse({ ok: false, reason: 'disabled' });
+          if (!receipt.retained) return sendResponse({ ok: false, reason: 'not_queued' });
           sendResponse({
             ok: false,
             spooled: true,
-            queued,
+            queued: receipt.queued,
             sourceId: ev.provenance.source_id,
           });
           return;
@@ -1262,6 +1278,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           online: activeHubUrl !== null,
           activeHubUrl: activeHubUrl || settings.hubUrl,
           queuedCount: queued.length,
+          heldCount: queued.filter(event => !allowed(settings, event)).length,
           lostCount: await spool.lost(),
           settings,
         });
@@ -1282,7 +1299,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
 }
 
 // Only the desktop companion supports pairing, fill and active-tab lookup.
-async function desktopMessage(
+export async function desktopMessage(
   msg: Record<string, unknown>,
   sender: chrome.runtime.MessageSender,
   sendResponse: (response: unknown) => void,
@@ -1309,7 +1326,7 @@ async function desktopMessage(
     case 'VAULT_PAIR_STATUS': {
       await tryClaimPendingPair();
       const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
-      const endpoints = await resolveVaultWorkbenchUrls(settings);
+      const endpoints = hubEndpoints(settings.hubUrl);
       interface PairStatusResp {
         paired?: boolean;
         matched_origin?: boolean;
@@ -1320,7 +1337,7 @@ async function desktopMessage(
       for (const base of endpoints) {
         try {
           const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error', credentials: 'omit',
             headers: vaultExtensionHeaders(settings),
             body: '{}',
           });
@@ -1359,12 +1376,12 @@ async function desktopMessage(
         }
       }
       const settings = await loadSettings();
-      const endpoints = await resolveVaultWorkbenchUrls(settings);
+      const endpoints = hubEndpoints(settings.hubUrl);
       let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
       for (const base of endpoints) {
         try {
           const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error', credentials: 'omit',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ label: 'Read for Agent' }),
           });
@@ -1383,7 +1400,7 @@ async function desktopMessage(
         sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
         return;
       }
-      const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
+      const approveUrl = `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
       await pairingStore.save({
         pairId: started.pair_id,
         baseUrl: started.baseUrl,
@@ -1402,7 +1419,7 @@ async function desktopMessage(
         return;
       }
       const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (!tab?.url || tab.incognito) {
+      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito || msg.pageUrl !== tab.url) {
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }
@@ -1424,7 +1441,7 @@ async function desktopMessage(
         return;
       }
       const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (!tab?.url || tab.incognito) {
+      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito || msg.pageUrl !== tab.url) {
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }
@@ -1442,14 +1459,12 @@ async function desktopMessage(
         return;
       }
       const settings = await loadSettings();
-      const endpoints = Array.from(
-        new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
-      );
+      const endpoints = hubEndpoints(settings.hubUrl);
       let redeemed: { ok?: boolean; fields?: Record<string, unknown>; bound_origin?: string; detail?: string } | null = null;
       for (const base of endpoints) {
         try {
           const resp = await fetch(`${base}/api/vault/grants/redeem`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error', credentials: 'omit',
             headers: vaultExtensionHeaders(settings),
             body: JSON.stringify({
               grant_token: token,
@@ -1479,15 +1494,11 @@ async function desktopMessage(
         sendResponse({ ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' });
         return;
       }
-      const fillRes = await chrome.tabs
-        .sendMessage(targetTabId, {
-          type: 'APPLY_BLIND_FILL',
-          fields: redeemed.fields,
-          selectorMap: (msg.selectorMap && typeof msg.selectorMap === 'object') ? msg.selectorMap : {},
-        })
-        .catch(() => null);
+      const selectorMap = msg.selectorMap && typeof msg.selectorMap === 'object'
+        ? msg.selectorMap as Record<string, string> : {};
+      const fillRes = await sendBoundFill(targetTabId, tab.url, redeemed.bound_origin, redeemed.fields, selectorMap);
       if (!fillRes) {
-        sendResponse({ ok: false, error: 'Content script unavailable — refresh this page and retry' });
+        sendResponse({ ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' });
         return;
       }
       sendResponse({

@@ -117,13 +117,13 @@ class TodoBoard:
                 root = docs[proposal.evidence.id]
                 if root["t_start"] < board.since_ms:
                     raise HubStoreError("Outside review window", 409)
-                for p in [*proposal.supporting, *proposal.contradicting]:
-                    if (
-                        docs[p.id]["project"]
-                        and root["project"]
-                        and docs[p.id]["project"] != root["project"]
-                    ):
-                        raise HubStoreError("Cross-project proposal", 409)
+                projects = {
+                    docs[p.id]["project"]
+                    for p in [proposal.evidence, *proposal.supporting, *proposal.contradicting]
+                    if docs[p.id]["project"]
+                }
+                if len(projects) > 1:
+                    raise HubStoreError("Cross-project proposal", 409)
                 index.add(propose(root, proposal))
         return {"submitted": len(proposals), "state": "awaiting_owner_review"}
 
@@ -200,6 +200,8 @@ class TodoBoard:
                     task.edited = Edits()
                     task.needs_review = True
                 _apply_edits(task, action.edits)
+                if op in {"edit", "confirm"} and task.manual == "waiting" and task.edited.trigger == "":
+                    task.manual = "open"
             if op == "take":
                 task.manual = "taken"
                 task.edited.owner = "self"
@@ -207,10 +209,8 @@ class TodoBoard:
             elif op == "edit":
                 if action.edits.owner and task.manual == "taken" and action.edits.owner != "self":
                     task.manual = "open"
-                if task.manual == "waiting" and action.edits.trigger == "":
-                    task.manual = "open"
             elif op == "wait":
-                if not (task.edited.trigger or view["trigger"]):
+                if not project_task(task, records)["trigger"]:
                     raise HubStoreError("Waiting condition required")
                 task.manual = "waiting"
                 _accept(task)
@@ -219,7 +219,7 @@ class TodoBoard:
                 if op == "done":
                     attempt = next((a for a in reversed(task.attempts) if not a.superseded), None)
                     if attempt and attempt.status == "review":
-                        watermark(conn, board, view["project"])
+                        watermark(conn, board, view["project"], evidence=attempt.premises)
                         if not result_view(self.stream, conn, attempt, task.id).get("artifact"):
                             raise HubStoreError("Result unavailable. Review again.", 409)
                         attempt.status = "approved"

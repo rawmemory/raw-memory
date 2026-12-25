@@ -186,3 +186,8 @@ def test_v2_upgrade_regrades_stale_history_once_and_preserves_raw(tmp_path, monk
         assert browser_context.list_objects(db, q="headline")["items"][0]["quality"]["level"] == "title_only"
         assert db.total_changes == writes
         assert list(store.raw_log.iter_events())[:2] == before
+
+
+def test_repeated_title_alone_does_not_supply_a_body():
+    assert preview("page_read", {}, {"title": "Guide", "text": "# Guide Guide"}) == ("Guide", "")
+    assert preview("page_read", {}, {"title": "Guide", "text": "Guide Guidebooks"})[1]

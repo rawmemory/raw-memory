@@ -152,3 +152,22 @@ describe('owner-selected visible transcript', () => {
     }
   });
 });
+
+it.each([
+  '<div data-message-role="assistant" data-is-streaming="true"></div>',
+  '<div data-message-role="assistant" data-is-streaming="true"><i data-testid="thinking">reasoning</i></div>',
+  '<section data-testid="conversation-turn-2"><div data-message-role="assistant">Draft</div><i data-streaming="true"></i></section>',
+  '<div data-message-role="assistant" data-message-id="x">First</div><div data-message-role="assistant" data-message-id="x" data-streaming="true">Next</div>',
+])('blocks a partial export while a visible answer is still streaming (%#)', markup => {
+  const result = page(question + markup);
+  expect(result?.turns.some(t => t.pending)).toBe(true);
+  expect(JSON.stringify(result)).not.toContain('reasoning');
+  const hidden = page(question + '<div hidden>' + markup + '</div>');
+  expect(hidden?.turns.some(t => t.pending)).toBe(false);
+});
+
+it('never attributes a nested model response to the surrounding user query', () => {
+  const result = page('<user-query>Question<model-response>Answer</model-response></user-query>',
+    'https://gemini.google.com/app/map-1');
+  expect(result).toBeNull();
+});

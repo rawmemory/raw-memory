@@ -15,10 +15,11 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 from context_hub.local_turns import occurrence_id
 from context_hub.models import RawEventIn
+from context_hub.raw_log import native_key
 
 from . import capture_audit as audit
 from .ai_chat import AIChatCollector, parsers
@@ -40,11 +41,17 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _key(connector: str, sid: str) -> str:
+    # Use the same channel-scoped identity as L0 withdrawals. Workers still
+    # return only a digest, even when no indexed row survives a cold rebuild.
+    return native_key({"source": "ai_chat", "provenance": {"connector": connector, "source_id": sid}})
+
+
 def fact(turn: RawEventIn) -> list:
     """Single internal representation for serial and parallel comparisons."""
     ctx = turn.context
     return [
-        _digest(turn.provenance.source_id), turn.t_start,
+        _key(turn.provenance.connector, turn.provenance.source_id), turn.t_start,
         bool(ctx.get("is_subagent")), turn.actor in ("user", "self", "owner"),
         _digest(turn.content["text"]), ctx["role"], ctx.get("source_order"),
     ]
@@ -78,8 +85,15 @@ def _index(
         sid, stamp, deleted, blob, inline, role, order = row
         if isinstance(sid, str):
             digest = blob or (_digest(inline) if isinstance(inline, str) else None)
-            known[_digest(sid)] = _Entry(deleted, stamp, digest, role, order)
-        dates.add(stamp)
+            known[_key(connector, sid)] = _Entry(deleted, stamp, digest, role, order)
+        if not deleted:
+            dates.add(stamp)
+    # A restored withdrawal has no raw_events row or reliable date. Preserve
+    # the active index when present and never infer a date from a tombstone.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone():
+        withdrawn = _Entry(1, 0, None, None, None)
+        for (key,) in db.execute("SELECT key FROM replay_tombstones"):
+            known.setdefault(key, withdrawn)
     return known, dates
 
 
@@ -238,7 +252,7 @@ def _others(
                             and turn.context.get("role") == "user"
                             and turn.provenance.source_id.rpartition(":")[2].startswith("step-")
                         ):
-                            entry.append(_digest(occurrence_id(turn.provenance.source_id, turn.t_start)))
+                            entry.append(_key(connector, occurrence_id(turn.provenance.source_id, turn.t_start)))
                         facts.append(entry)
             yield malformed, facts, pending, missing_clock
         except audit._Blocked:
@@ -252,47 +266,108 @@ def _others(
             yield "read_errors"
 
 
+def _resolve_echoes(entries: list, known: dict[str, _Entry]) -> None:
+    """An exact prior wire receipt can account for a later duplicate in the same rollout."""
+    for entry in entries:
+        if len(entry) != 8:
+            continue
+        copies = entry.pop()
+        if entry[0] in known:
+            # An indexed native ID takes precedence, including a tombstone.
+            # Two ID-less copies can share the same ID but differ in line order.
+            copies = [copy for copy in copies if copy[0] == entry[0]]
+        matches = []
+        for key, stamp, order in copies:
+            row = known.get(key)
+            if row and (
+                (row.deleted and row.at in (0, stamp))
+                or (row.at, row.body, row.role, row.order) == (stamp, entry[4], entry[5], order)
+            ):
+                matches.append((key, stamp, order))
+        # Two earlier wire lines can carry one withdrawn ID. A tombstone
+        # identifies the turn, never a source line or another timestamp.
+        if len(matches) == 1 or (
+            matches and known[matches[0][0]].deleted and len({m[:2] for m in matches}) == 1
+        ):
+            entry[0], entry[1], entry[6] = matches[0]
+
+
+class _Observation(NamedTuple):
+    at: int
+    body: str
+    role: str
+    order: int | None
+    subagent: bool
+    owner: bool
+    reused: bool
+
+
 def _accept(
-    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict,
-    stats: Counter, counts: Counter,
+    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict[str, _Observation],
+    repeats: dict[str, int | None], stats: Counter, counts: Counter, deferred: list | None = None,
 ) -> None:
-    # A legacy index can hold either of two user inputs at a reused
-    # step. Reserve its original key for the matching timestamp.
-    primary = {
-        item[0] for item in entries if len(item) == 8
-        and item[0] in known and known[item[0]].at == item[1]
-    }
-    for key, stamp, sub, owner, digest, role, order, *alternate in entries:
+    for entry in entries:
+        key, stamp, sub, owner, digest, role, order, *alternate = entry
         row = known.get(key)
-        version = stamp, digest, role
+        # The original user step may be in a different tracked transcript.
+        # Let its matching timestamp claim the primary ID first. A lone
+        # timestamp mismatch must still surface as a fidelity gap.
+        if (deferred is not None and alternate and row and row.at and row.at != stamp
+                and alternate[0] not in known and key not in seen):
+            deferred.append(entry)
+            continue
+        previous = seen.get(key)
         reused = bool(alternate) and (
-            alternate[0] in known or (key in primary and row.at != stamp)
-            or (key in seen and seen[key][0] != stamp)
+            alternate[0] in known or (previous is not None and previous.at != stamp and previous.role == "user")
         )
         if reused:
             key = alternate[0]
             row = known.get(key)
+        observed = _Observation(stamp, digest, role, order, sub, owner, reused)
         if key in seen:
-            stats["duplicate" if seen[key] == version else "identity_conflicts"] += 1
+            # Keep the first timestamp for routing independent user steps
+            # even when revisions conflict. Only repeated keys need state.
+            copies = repeats.get(key, 0)
+            if copies is None:
+                continue
+            prior = seen[key]
+            if prior == observed:
+                repeats[key] = copies + 1
+                stats["duplicate"] += 1
+            else:
+                # Remove the original score and any copies already counted.
+                old_stats, old_counts = Counter(), Counter()
+                _score(prior, row, dates, old_stats, old_counts)
+                stats.subtract(old_stats)
+                counts.subtract(old_counts)
+                stats["identity_conflicts"] += 1
+                stats["duplicate"] -= copies
+                repeats[key] = None
             continue
-        seen[key] = version
-        if reused:
-            stats["reused_steps"] += 1
-        result = audit._record(counts, row.deleted if row else None, stamp in dates)
-        if sub:
-            stats["subagent"] += 1
-            stats["subagent_unmatched"] += int(result == "unmatched")
-        elif owner and result == "unmatched":
-            stats["owner_unmatched"] += 1
-        if result != "matched":
-            continue
-        stats["body_matched"] += int(row.body == digest)
-        stats["role_matched"] += int(row.role == role)
-        stats["time_matched"] += int(row.at == stamp)
-        stats["fully_matched"] += int((row.at, row.body, row.role) == version)
-        if type(row.order) is int and type(order) is int:
-            stats["order_compared"] += 1
-            stats["order_matched"] += int(row.order == order)
+        seen[key] = observed
+        _score(observed, row, dates, stats, counts)
+
+
+def _score(
+    entry: _Observation, row: _Entry | None, dates: set[int], stats: Counter, counts: Counter,
+) -> None:
+    if entry.reused:
+        stats["reused_steps"] += 1
+    result = audit._record(counts, row.deleted if row else None, entry.at in dates)
+    if entry.subagent:
+        stats["subagent"] += 1
+        stats["subagent_unmatched"] += int(result == "unmatched")
+    elif entry.owner and result == "unmatched":
+        stats["owner_unmatched"] += 1
+    if result != "matched" or row is None:
+        return
+    stats["body_matched"] += int(row.body == entry.body)
+    stats["role_matched"] += int(row.role == entry.role)
+    stats["time_matched"] += int(row.at == entry.at)
+    stats["fully_matched"] += int((row.at, row.body, row.role) == (entry.at, entry.body, entry.role))
+    if type(row.order) is int and type(entry.order) is int:
+        stats["order_compared"] += 1
+        stats["order_matched"] += int(row.order == entry.order)
 
 
 def compare(
@@ -314,28 +389,33 @@ def compare(
     finally:
         db.rollback()
     seen = {}
+    repeats = {}
+    deferred = []
     receipts = (
         audit._receipts(root, jobs, start, end) if provider == "codex"
         else _others(root, jobs, start, end, provider, connector, signatures)
     )
     for job, receipt in zip(jobs, receipts, strict=True):
-        if isinstance(receipt, str):
-            stats[receipt] += 1
-            continue
         # Recheck after any wait for preceding files. Do not count stale input.
         try:
-            if not _stable(job, signatures):
+            if receipt == "changed_during_read" or not _stable(job, signatures):
                 stats["changed_during_read"] += 1
                 continue
         except OSError:
             stats["read_errors"] += 1
+            continue
+        if isinstance(receipt, str):
+            stats[receipt] += 1
             continue
         malformed, facts, pending, missing_clock = receipt
         stats["compared"] += 1
         stats["malformed_lines"] += malformed
         stats["pending_bodies"] += pending
         stats["invalid_times"] += missing_clock
-        _accept(facts, known, dates, seen, stats, counts)
+        if provider == "codex":
+            _resolve_echoes(facts, known)
+        _accept(facts, known, dates, seen, repeats, stats, counts, deferred)
+    _accept(deferred, known, dates, seen, repeats, stats, counts)
     if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
         stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
         stats["order_gaps"] = stats["order_compared"] - stats["order_matched"]

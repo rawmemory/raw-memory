@@ -6,6 +6,7 @@ import json
 import sqlite3
 import string
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from .capture_audit import _check
@@ -63,7 +64,7 @@ def _outcome(identity: str, cur: dict) -> str:
 
 
 def history(
-    root: Path, db: sqlite3.Connection, known: dict[str, int], limit: int,
+    root: Path, db: sqlite3.Connection, known: dict[str, int], limit: int, observe: Callable[[str, str], None],
 ) -> dict[str, int] | None:
     """A checkpoint has no reliable recording date. Keep it out of the dated inbox sample.
 
@@ -101,6 +102,8 @@ def history(
             ambiguous.add(identity)
             counts["invalid"] += 1
             continue
+        if outcome == "eligible":
+            observe(identity, cur["recording_id"])
         prior = unique.get(identity)
         if prior is not None:
             counts["duplicate"] += 1

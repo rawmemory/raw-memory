@@ -23,6 +23,7 @@ from .browser_ingest import (
     OBJECT_SOURCES,
     REACTION_EVIDENCE,
 )
+from .models import now_ms
 
 _BROWSERS = {
     "chrome",
@@ -270,8 +271,9 @@ def _owner_records(conn: sqlite3.Connection, connector: str, keys: list[str]):
     for row in conn.execute(
         f"""SELECT id, source_id, event_json, privacy_tier FROM raw_events
             WHERE source='browser' AND connector=? AND deleted=0
+            AND (valid_until IS NULL OR valid_until>?)
             AND source_id IN ({','.join('?' for _ in keys)})""",
-        [connector, *keys],
+        [connector, now_ms(), *keys],
     ):
         if connector == "browser-mv3" and row[3] != "local_only":
             continue

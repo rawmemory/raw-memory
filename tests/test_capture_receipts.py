@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import time
 from contextlib import closing
 from pathlib import Path
@@ -161,6 +162,7 @@ def test_stale_voice_receipt_does_not_shadow_valid_copy_and_tombstone_wins(hub, 
     monkeypatch.setattr(Path, "iterdir", lambda p: iter(paths) if p == inbox else original(p))
     result = compare_capture(hub.data_dir, "voice")
     assert result["sources"]["pending_or_changed"] == 1
+    assert result["sources"]["compared"] == 1
     assert result["counts"]["eligible"] == result["counts"]["deleted"] == 1
 
 
@@ -382,3 +384,28 @@ def test_voice_exact_identifiers_follow_sqlite_nocase(hub):
     _cloud(hub, 2, "café", has_transcript=True)
     counts = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
     assert counts["eligible"] == 2 and counts["matched"] == counts["unmatched"] == 1
+
+
+def test_voice_withdrawal_survives_cold_rebuild_for_local_and_cloud_receipts(hub, tmp_path):
+    for key in ("Mixed-Input", "Mixed-Cloud", "folded", "CAFÉ"):
+        hub.delete_raw(_seed(hub, key, "voice"))
+    hub.delete_raw(_seed(hub, "wrong-source", "clipboard"))
+    shutil.copytree(hub.raw_log.root, tmp_path / "restored" / "raw")
+    with closing(HubStore(tmp_path / "restored")) as store:
+        assert store.rebuild_from_l0()["indexed_raw_events"] == 0
+        stamp = int(time.time() * 1000) - 3_600_000
+        for number, key in enumerate(("Mixed-Input", "wrong-source", "FOLDED", "café")):
+            path = tmp_path / "inbox" / f"{number}.json"
+            path.write_text(json.dumps({"startedAt": stamp, "id": key}))
+            _pin(store, "audio", f"inbox:{path.name}", path,
+                 {"recording_id": key, "has_transcript": True, "assets": {}})
+        _cloud(store, 1, "Mixed-Cloud", has_transcript=True)
+        _cloud(store, 2, "wrong-source", has_transcript=True)
+        _cloud(store, 3, "FOLDED", has_transcript=True)
+        _cloud(store, 4, "café", has_transcript=True)
+        before = store.list_collector_checkpoints()
+        result = compare_capture(store.data_dir, "voice")
+        for counts in (result["counts"], result["cloud_receipts"]):
+            assert counts["deleted"] == counts["unmatched"] == 2
+            assert counts["eligible"] == 4 and counts["matched"] == 0
+        assert store.list_collector_checkpoints() == before and not store.list_raw()

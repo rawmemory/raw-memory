@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from . import replay_guards
@@ -18,11 +19,29 @@ from .todo_model import Board
 NEW = "@new"
 
 
-def watermark(conn: sqlite3.Connection, board: Board, project: str, *, baseline: str = "") -> int:
+def watermark(
+    conn: sqlite3.Connection, board: Board, project: str, *,
+    baseline: str = "", evidence: Iterable[str] = (),
+) -> int:
     """Block on any unprocessed change that could affect this handoff."""
     if not project:
         raise Unavailable("inventory_incomplete")
-    return inventory_watermark(conn, board, project, baseline=baseline)
+    high = inventory_watermark(conn, board, project, baseline=baseline)
+    # A correction may arrive in a linked source thread after it changes
+    # project. The project change feed alone cannot invalidate that preview.
+    ids = [internal_id(conn, handle) for handle in evidence]
+    if ids and conn.execute(
+        """SELECT 1 FROM json_each(?) i CROSS JOIN raw_events e ON e.id=i.value
+           CROSS JOIN raw_events r ON r.source='ai_chat'
+             AND json_extract(r.event_json,'$.context.session_id')=json_extract(e.event_json,'$.context.session_id')
+             AND r.connector=e.connector AND r.device_id IS e.device_id
+           WHERE e.source='ai_chat' AND e.project=? AND r.project IS NOT e.project
+             AND r.t_start>=e.t_start AND json_extract(e.event_json,'$.context.session_id')!=''
+           LIMIT 1""",
+        (json.dumps(ids), project),
+    ).fetchone():
+        raise Unavailable("thread_restricted")
+    return high
 
 
 def inventory_watermark(
@@ -119,10 +138,14 @@ def indexed_anchor(
           AND json_extract(r.event_json,'$.context.session_id')=? AND r.connector=?
           AND (NOT ({_eligible(now)}) OR r.project IS NOT ? OR r.device_id IS NOT ?
                OR json_extract(r.event_json,'$.context.cwd') IS NOT ?
+               OR json_extract(r.event_json,'$.context.provider') IS NOT ?
+               OR COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0) != 0
+               OR instr(r.source_id, ? || ':') IS NOT 1
                OR json_extract(r.event_json,'$.context.is_subagent') IS TRUE
                OR json_extract(r.event_json,'$.context.parent_session_id') IS NOT NULL)
           LIMIT 1""",
-        (anchor.session, anchor.connector, anchor.project, anchor.device, anchor.workspace),
+        (anchor.session, anchor.connector, anchor.project, anchor.device, anchor.workspace,
+         anchor.provider, anchor.session),
     ).fetchone():
         raise Unavailable("thread_restricted")
     return anchor, event_stamp(row)
@@ -143,9 +166,9 @@ def options(
     project = detail["project"]
     found = []
     used = set()
-    # The first linked user thread is the original. No fallback to a title.
+    # Claim the original thread before an earlier report can take its slot.
     original = detail.get("anchor_id", "")
-    for pin in detail["evidence"]:
+    for pin in sorted(detail["evidence"], key=lambda p: p["id"] != original):
         if pin["provider"] != host.provider or not pin["session_ref"] or pin["session_ref"] in used:
             continue
         used.add(pin["session_ref"])
@@ -204,12 +227,14 @@ def material(dispatch: str, target: Target, view: dict[str, Any]) -> str:
         )
     }
     packet["thread"] = "new" if target.fresh else "resume"
+    anchor = target.anchor
+    session_ref = digest(anchor.device, anchor.connector, anchor.workspace, anchor.session)
     evidence = []
     reported = set()
     for q in view["evidence"]:
         row = {k: q[k] for k in ("id", "at", "role", "source", "event", "quote")}
         row["source_session"] = (
-            "target" if target.thread and q["session_id"] == target.thread else "other"
+            "target" if target.thread and q["session_ref"] == session_ref else "other"
         )
         if q.get("response") and q["related"][0]["id"] not in reported:
             row["reported_response"] = q["response"]["quote"]

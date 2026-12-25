@@ -21,6 +21,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from threading import Thread
 
+from .ai_chat.parsers import _CODEX_DEDUP_WINDOW_MS
 from .capture_audit import _Blocked, _check, _inspect_file, _stop
 
 _WORKERS = 3
@@ -70,9 +71,9 @@ def _validate(raw: bytearray, start: int, end: int) -> list | str:
     ) or pending:
         raise ValueError
     for item in turns:
-        if not isinstance(item, list) or len(item) != 7:
+        if not isinstance(item, list) or len(item) not in (7, 8):
             raise ValueError
-        digest, stamp, sub, owner, body, role, order = item
+        digest, stamp, sub, owner, body, role, order = item[:7]
         if (
             not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
             or not isinstance(body, str) or not re.fullmatch("[0-9a-f]{64}", body)
@@ -84,6 +85,17 @@ def _validate(raw: bytearray, start: int, end: int) -> list | str:
             or type(owner) is not bool
         ):
             raise ValueError
+        if len(item) == 8:
+            copies = item[7]
+            if role == "tool" or not isinstance(copies, list) or not 1 <= len(copies) <= 2:
+                raise ValueError
+            for copy in copies:
+                if (not isinstance(copy, list) or len(copy) != 3
+                        or not isinstance(copy[0], str) or not re.fullmatch("[0-9a-f]{64}", copy[0])
+                        or type(copy[1]) is not int or not start <= copy[1] <= stamp
+                        or stamp - copy[1] > _CODEX_DEDUP_WINDOW_MS
+                        or type(copy[2]) is not int or not 1 <= copy[2] < order):
+                    raise ValueError
     return reply
 
 

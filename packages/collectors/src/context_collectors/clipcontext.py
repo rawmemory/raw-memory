@@ -154,7 +154,7 @@ def default_clipcontext_paths(home: Path | None = None) -> tuple[Path, Path]:
 
 
 def _iso_to_ms(value: Any) -> int:
-    if isinstance(value, (int, float)):
+    if type(value) in (int, float):
         ms = round(value if abs(value) >= 100_000_000_000 else value * 1000)
         # Reject impossible dates before a later chunk reaches SQLite or the L0 writer.
         datetime.datetime.fromtimestamp(ms / 1000, datetime.UTC)
@@ -164,7 +164,15 @@ def _iso_to_ms(value: Any) -> int:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=datetime.UTC)
         return round(dt.timestamp() * 1000)
-    return 0
+    if value is None or isinstance(value, str):
+        return 0
+    raise ValueError("Invalid clipboard timestamp")
+
+
+def _copy_times(item: dict[str, Any]) -> tuple[int, int]:
+    first = max(0, _iso_to_ms(item.get("firstCopiedAt")))
+    last = max(0, _iso_to_ms(item.get("lastCopiedAt")))
+    return first or last, max(first, last)
 
 
 def _fingerprint(obj: Any) -> str:
@@ -193,9 +201,7 @@ def _checked_items(obj: Any) -> list[dict[str, Any]]:
             for field in ("sequence", "numberOfCopies"):
                 if item.get(field) is not None:
                     int(item[field])
-            for field in ("firstCopiedAt", "lastCopiedAt"):
-                if item.get(field) is not None:
-                    _iso_to_ms(item[field])
+            _copy_times(item)
     except (TypeError, ValueError, OverflowError, OSError):
         raise ValueError("Invalid clipboard item metadata") from None
     return items
@@ -226,6 +232,22 @@ def _check_source_ids(device: str, ids: list[str]) -> None:
         raise ValueError("Invalid clipboard source identifier") from None
 
 
+def _chunk_items(path: Path, data: bytes) -> list[dict[str, Any]]:
+    if path.suffix == ".jsonl":
+        return _checked_items([json.loads(line) for line in data.split(b"\n") if line.strip()])
+    return _checked_items(json.loads(data))
+
+
+def _unsupported_ids(cursor: dict[str, Any]) -> set[str]:
+    raw = cursor.get("unsupported_ids", [])
+    if not isinstance(raw, list) or not all(isinstance(i, str) and i for i in raw):
+        raise ValueError("Invalid clipboard inventory")
+    result = set(raw)
+    if len(result) != len(raw):
+        raise ValueError("Duplicate clipboard inventory ID")
+    return result
+
+
 def _verified_chunk(path: Path, expected_sha: str | None) -> tuple[list[dict[str, Any]], str]:
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("Clipboard chunk unavailable, retry after sync")
@@ -233,11 +255,7 @@ def _verified_chunk(path: Path, expected_sha: str | None) -> tuple[list[dict[str
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha is not None and digest != expected_sha:
         raise ValueError("Clipboard chunk digest mismatch, retry after sync")
-    if path.suffix == ".jsonl":
-        items = _checked_items([json.loads(line) for line in data.split(b"\n") if line.strip()])
-    else:
-        items = _checked_items(json.loads(data))
-    return items, digest
+    return _chunk_items(path, data), digest
 
 
 def _matches_checkpoint(cp: dict[str, Any] | None, st: os.stat_result) -> bool:
@@ -427,6 +445,27 @@ def _decode_part_text(part: dict[str, Any], uti: str) -> str:
     return _strip_html_to_text(cleaned) if uti == "public.html" else cleaned
 
 
+def _image_type(uti: str) -> bool:
+    return any(img in uti for img in ("png", "jpeg", "tiff", "heic", "webp", "image"))
+
+
+def _possible_payload(item: dict[str, Any]) -> bool:
+    """Rule out metadata-only copies on older checkpoints, without decoding a part."""
+    if any(isinstance(item.get(k), str) and item[k].strip() for k in ("title", "text")):
+        return True
+    for part in item.get("contents") or []:
+        if not isinstance(part, dict):
+            continue
+        uti = str(part.get("type") or "").strip().lower()
+        if uti == "org.chromium.source-url":
+            continue
+        if _image_type(uti) or (isinstance(part.get("text"), str) and part["text"].strip()):
+            return True
+        if uti in _DECODABLE_TEXT_UTIS and isinstance(part.get("base64"), str) and part["base64"]:
+            return True
+    return False
+
+
 def _extract_preferred_text_and_url(
     item: dict[str, Any],
 ) -> tuple[str, str | None, str | None, bool]:
@@ -438,7 +477,7 @@ def _extract_preferred_text_and_url(
         if not isinstance(part, dict):
             continue
         uti = str(part.get("type") or "").strip().lower()
-        if any(img in uti for img in ("png", "jpeg", "tiff", "heic", "webp", "image")):
+        if _image_type(uti):
             has_image = True
         decoded = _decode_part_text(part, uti)
         if not decoded:
@@ -725,10 +764,7 @@ def _item_to_event(
     if not text and not has_image:
         return None
 
-    t_first = _iso_to_ms(item.get("firstCopiedAt") or item.get("lastCopiedAt"))
-    t_last = _iso_to_ms(item.get("lastCopiedAt") or item.get("firstCopiedAt"))
-    if t_last < t_first:
-        t_last = t_first
+    t_first, t_last = _copy_times(item)
     clip_type = _classify_clipboard_content(text, url, has_image)
     title = str(item.get("title") or "").strip() or (
         text.splitlines()[0][:100] if text else f"[Image copy] {item_id}"
@@ -931,9 +967,8 @@ class ClipContextCollector:
 
         eff_device = device_id or default_device_id()
         item_id = str(item.get("id") or "").strip()
-        t_first = _iso_to_ms(item.get("firstCopiedAt") or item.get("lastCopiedAt"))
-        t_last = _iso_to_ms(item.get("lastCopiedAt") or item.get("firstCopiedAt"))
-        copied_ms = max(t_first, t_last) or now_ms()
+        _, t_last = _copy_times(item)
+        copied_ms = t_last or now_ms()
         clean_source_url = sanitize_origin_path_url(source_url) if source_url else None
         source_app = str(item.get("application") or "").strip() or None
         win_title = str(item.get("windowTitle") or item.get("window_title") or "").strip() or None
@@ -1133,8 +1168,8 @@ class ClipContextCollector:
             current_items[iid] = item
             if _is_blocked_item(item):
                 continue
-            if self.intercept_api_keys and _item_contains_api_key(item):
-                if has_proposal_target:
+            if _item_contains_api_key(item):
+                if self.intercept_api_keys and has_proposal_target:
                     current_intercepted.add(iid)
                     if iid not in prior_intercepted:
                         items_to_divert.append(item)
@@ -1268,6 +1303,10 @@ class ClipContextCollector:
         )
         new_seen_chunks: dict[str, str] = {}
         new_chunk_item_ids: dict[str, list[str]] = {}
+        # An item with only unsupported content is still in the source
+        # inventory. It cannot authorize withdrawal of its earlier version.
+        prior_unsupported = _unsupported_ids(prev_cursor) if same_stream else set()
+        unsupported: set[str] = set()
         prev_counts = prev_cursor.get("chunk_counts") or {}
         counts: dict[str, int] = {}
         changed: list[tuple[Path, str]] = []
@@ -1300,6 +1339,7 @@ class ClipContextCollector:
                 and len(prev_chunk_item_ids[chunk_path.name]) == prev_counts[chunk_path.name]
             ):
                 ids = retained = prev_chunk_item_ids[chunk_path.name]
+                unsupported.update(iid for iid in ids if iid in prior_unsupported)
                 if dirty_collection_keys:
                     collection_rescan_chunks.append((chunk_path, declared_sha or None))
             else:
@@ -1309,8 +1349,7 @@ class ClipContextCollector:
                 retained = [
                     item["id"].strip()
                     for item in items
-                    if not _is_blocked_item(item)
-                    and not (self.intercept_api_keys and _item_contains_api_key(item))
+                    if not _is_blocked_item(item) and not _item_contains_api_key(item)
                 ]
                 changed.append((chunk_path, digest))
                 del items
@@ -1339,8 +1378,8 @@ class ClipContextCollector:
                 if _is_blocked_item(item):
                     continue
                 iid = item["id"].strip()
-                if self.intercept_api_keys and _item_contains_api_key(item):
-                    if has_proposal_target:
+                if _item_contains_api_key(item):
+                    if self.intercept_api_keys and has_proposal_target:
                         current_intercepted_raw.add(iid)
                         if iid not in prior_intercepted_raw:
                             self.inspect_and_divert_item(item, device_id=device_id, sink=sink)
@@ -1356,6 +1395,8 @@ class ClipContextCollector:
                     if archive_id:
                         ev.provenance.extra["archive_hash"] = _fingerprint(archive_id)
                     chunk_events.append(ev)
+                else:
+                    unsupported.add(iid)
 
             # Stream chunk-by-chunk so large archives never accumulate every chunk in memory.
             if chunk_events:
@@ -1375,7 +1416,7 @@ class ClipContextCollector:
                         not oid or oid.lower() not in dirty_collection_keys
                     ):
                         continue
-                    if self.intercept_api_keys and _item_contains_api_key(item):
+                    if _item_contains_api_key(item):
                         continue
                     dirty_items.append(item)
                 updated_events: list[RawEventIn] = []
@@ -1415,6 +1456,7 @@ class ClipContextCollector:
                 "revision": revision,
                 "chunk_hashes": new_seen_chunks,
                 "chunk_item_ids": new_chunk_item_ids,
+                "unsupported_ids": sorted(unsupported),
                 "chunk_counts": counts,
                 "intercepted_ids": sorted(current_intercepted_raw | (prior_intercepted_raw & all_ids)),
                 "collections_sig": collections_sig,

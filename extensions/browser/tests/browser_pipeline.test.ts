@@ -1533,3 +1533,139 @@ describe('REC-287 Native Markdown First, Full-Fidelity HTML->MD & SPA Settlement
     );
   });
 });
+
+it('handles a synchronous invalidated-runtime error when refreshing clip settings', async () => {
+  vi.stubGlobal('chrome', { runtime: { sendMessage() { throw new Error('Extension context invalidated.'); } } });
+  try {
+    expect(await clipActiveSelection('Sample text for manual clip', undefined, 'https://docs.example.org/'))
+      .toMatchObject({ ok: false, reason: 'unavailable' });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('never confirms a dropped clip from a zero-length spool', async () => {
+  vi.stubGlobal('chrome', { runtime: { sendMessage: async ({ type }: { type: string }) =>
+    type === 'GET_CONFIG' ? { settings: DEFAULT_SETTINGS } : { ok: false, spooled: true, queued: 0 } } });
+  try {
+    expect(await clipActiveSelection('Sample text from a lost revision', undefined, 'https://docs.example.org/'))
+      .toMatchObject({ ok: false, spooled: false });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps the latest clip receipt if the previous delivery resolves last', async () => {
+  let finish!: (value: { ok: true }) => void;
+  const slow = new Promise(resolve => { finish = resolve; });
+  let first = true;
+  vi.stubGlobal('chrome', { runtime: { sendMessage: async ({ type }: { type: string }) => {
+    if (type === 'GET_CONFIG') return { settings: DEFAULT_SETTINGS };
+    if (first) { first = false; return slow; }
+    return { ok: false, spooled: true, queued: 1 };
+  } } });
+  try {
+    const prev = clipActiveSelection('Slow delivery fixture text', undefined, 'https://docs.example.org/');
+    await Promise.resolve();
+    await clipActiveSelection('Fast delivery fixture text', undefined, 'https://docs.example.org/');
+    finish({ ok: true });
+    await prev;
+    const host = document.getElementById('context-hub-clip-toast-host');
+    expect(host?.shadowRoot?.textContent).toContain('已暂存');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps undo available while an old dismissal timer fires and requires a deletion receipt', async () => {
+  vi.useFakeTimers();
+  let finish!: (value: { ok: true }) => void;
+  const slow = new Promise(resolve => { finish = resolve; });
+  vi.stubGlobal('chrome', { runtime: { sendMessage: ({ type }: { type: string }) => {
+    if (type === 'REVOKE_EVENT') return slow;
+    return Promise.resolve(type === 'GET_CONFIG' ? { settings: DEFAULT_SETTINGS } : { ok: true });
+  } } });
+  try {
+    await clipActiveSelection('Durable selection undo fixture', undefined, 'https://docs.example.org/');
+    const host = document.getElementById('context-hub-clip-toast-host')!;
+    vi.advanceTimersByTime(7900);
+    host.shadowRoot!.querySelector('button')!.click();
+    vi.advanceTimersByTime(1100);
+    expect(host.isConnected).toBe(true);
+    finish({ ok: true });
+    await Promise.resolve();
+    expect(host.shadowRoot!.textContent).toContain('重试');
+    vi.advanceTimersByTime(5000);
+    expect(host.isConnected).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+describe('configured Hub boundaries', () => {
+  it.each([
+    ['https://remote.example', []],
+    ['http://127.0.0.1:9876/', ['http://127.0.0.1:9876']],
+  ] as const)('keeps reports and withdrawals scoped to %s', async (hubUrl, expected) => {
+    const settings = { ...DEFAULT_SETTINGS, hubUrl, vaultExtensionToken: 'fixture' };
+    const calls: string[] = [];
+    const options: Array<RequestInit | undefined> = [];
+    const fetchFn: typeof fetch = async (url, init) => {
+      calls.push(String(url));
+      options.push(init);
+      throw new Error('offline');
+    };
+    resetActiveTabStateForTest();
+    await reportActiveTabToHub(settings, { url: 'https://docs.example/topic' }, fetchFn);
+    expect(calls.splice(0)).toEqual(expected.map(base => base + '/api/v2/browser/active-tab'));
+    await revokeEventFromHub({
+      settings, spool: new EventSpool(memoryStorage()), sourceId: 'fixture',
+      activeHubUrl: 'http://127.0.0.1:9877', fetchFn,
+    });
+    expect(calls).toEqual(expected.map(base => base + '/api/v2/events/revoke'));
+    for (const init of options) expect(init).toMatchObject({ credentials: 'omit', redirect: 'error' });
+  });
+
+  it('discards an invalid saved pairing target before attempting a claim', async () => {
+    const store = new VaultPairingStore(memoryStorage());
+    const fetchFn = vi.fn(async () => new Response('{}'));
+    await store.save({ pairId: 'test', baseUrl: 'https://remote.example', approveUrl: '', expiresAt: 1000 });
+    await store.claim({ onPaired: vi.fn(), now: 10, fetchFn });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(await store.load(10)).toBeNull();
+  });
+});
+
+describe('immediate manual delivery', () => {
+  const clip = buildFallbackActiveClipEvent({ url: 'https://docs.example/topic', selectionText: 'Example' });
+  it('distinguishes a down Hub from a dropped response after delivery', async () => {
+    const spool = new EventSpool(memoryStorage());
+    const offline = vi.fn(async () => { throw new TypeError('offline'); });
+    const settings = { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:9876' };
+    expect(await postBatchToHub(settings, [clip], offline, spool)).toEqual({ ok: false });
+    expect(offline).toHaveBeenCalledWith(settings.hubUrl + '/api/v2/health', expect.objectContaining({
+      method: 'GET', redirect: 'error', credentials: 'omit',
+    }));
+
+    const retry = await postBatchToHub(settings, [clip], offline, 'retry');
+    expect(retry).toEqual({ ok: false, status: 'not_sent' });
+    expect(offline).toHaveBeenCalledTimes(2);
+    const lost = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === 'GET') return new Response('{}');
+      throw new TypeError('lost response');
+    });
+    expect(await postBatchToHub(DEFAULT_SETTINGS, [clip], lost, spool))
+      .toMatchObject({ ok: false, status: 'unconfirmed' });
+    expect(lost).toHaveBeenCalledTimes(2);
+  });
+  it('retains a deletion obligation for an older queued revision after a newer write', async () => {
+    const spool = new EventSpool(memoryStorage());
+    await spool.enqueue(clip);
+    const updated = { ...clip, context: { ...clip.context, capture_seq: 2 } };
+    const result = await postBatchToHub(DEFAULT_SETTINGS, [updated],
+      async () => new Response(JSON.stringify({ created: 1 })), spool);
+    expect(result.ok).toBe(true);
+    expect(await spool.withdraw(clip.provenance.source_id)).toEqual({ removed: true, needsReceipt: true });
+  });
+});

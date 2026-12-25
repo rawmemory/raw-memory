@@ -310,7 +310,7 @@ def project_task(
         base.update(due="", trigger="", due_origin=None, due_ms=None)
         waiting = delivered = False
     if "due" in changes or "trigger" in changes:
-        base.update(due="", trigger="", due_ms=None, due_origin=None)
+        base.update(due="", trigger="", due_ms=None, due_origin=None, proposed_ms=None)
         waiting = bool(changes.get("trigger"))
     base.update(changes)
     if task.manual == "taken":
@@ -320,7 +320,7 @@ def project_task(
     if task.manual == "waiting":
         waiting = True
     if closed or waiting:
-        base.update(due="", due_origin=None, due_ms=None)
+        base.update(due="", due_origin=None, due_ms=None, proposed_ms=None)
     if closed:
         base["trigger"] = ""
     # A superseded appointment remains visible in its dated source, but must

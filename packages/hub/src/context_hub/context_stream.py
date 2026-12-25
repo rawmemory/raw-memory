@@ -18,6 +18,7 @@ from .context_changes import Cursor, Resnapshot, digest
 from .conversation_envelopes import CHAT_VIEW, project_turn
 from .conversation_signals import is_pseudo_self_turn
 from .evidence_visibility import ordinary_source, raw_scope_sql
+from .live_state import invitation_state
 from .models import now_ms
 from .privacy import is_outbound_identifier, redact_sensitive_text
 from .store import HubStore, HubStoreError
@@ -206,6 +207,9 @@ def _metadata(row: sqlite3.Row, text: str | None) -> dict[str, Any]:
             raise ValueError
     except (ValueError, TypeError, AttributeError) as exc:
         raise HubStoreError("Malformed evidence metadata", 409) from exc
+    state = ctx.get("state") or ctx.get("status")
+    if row["source"] == "calendar.local" and row["kind"] == "calendar_event":
+        state = invitation_state(ctx) or state
     return {
         "ref": event_ref(row["id"]),
         "id": public_id(row["id"]),
@@ -228,7 +232,7 @@ def _metadata(row: sqlite3.Row, text: str | None) -> dict[str, Any]:
         if ctx.get("role") in ("user", "assistant", "tool", "system", "developer")
         else None,
         "provider": _safe(ctx.get("provider")),
-        "state": _safe(ctx.get("state") or ctx.get("status"))[:60],
+        "state": _safe(state)[:60],
         **(
             {
                 "all_day": ctx.get("all_day") is True,

@@ -275,7 +275,20 @@ let lastScrollable = false;
 const observations: BrowserRawEvent[] = [];
 
 function pageRequest(message: object) {
-  return chrome.runtime.sendMessage(__READER_STORE__ ? { ...message, readerSession: readerTab.session } : message);
+  // An extension update invalidates existing pages. Chrome can throw before
+  // returning a Promise, including inside a pagehide listener.
+  try {
+    return chrome.runtime.sendMessage(__READER_STORE__ ? { ...message, readerSession: readerTab.session } : message);
+  } catch (error) {
+    if (settings?.enabled && error instanceof Error && /extension context invalidated/i.test(error.message)) {
+      settings = { ...settings, enabled: false };
+      pause('hidden', Date.now(), true);
+      removeSidebar();
+      dismissNoteFeedback();
+      removeClipToast();
+    }
+    return Promise.reject(error);
+  }
 }
 
 function permitted(s: ExtensionSettings | null = settings, url = currentUrl) {
@@ -653,6 +666,7 @@ export function buildActiveClipEvent(params: {
 }
 
 let visibleClip: string | undefined;
+let clipRequest = 0;
 
 export function recordClipUndo(sourceId: string): boolean {
   const prefix = 'mv3:' + sessionKey + '#clip-';
@@ -752,7 +766,16 @@ function showClipToast(opts: {
   undoBtn.className = 'undo-btn';
   undoBtn.textContent = '撤销';
 
+  const retry = () => {
+    if (!host.isConnected) return;
+    undoBtn.disabled = false;
+    undoBtn.textContent = '撤销失败 · 重试';
+    clipToastTimer = window.setTimeout(removeClipToast, 4000);
+  };
   undoBtn.addEventListener('click', () => {
+    if (!host.isConnected || undoBtn.disabled) return;
+    if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
+    clipToastTimer = null;
     undoBtn.disabled = true;
     undoBtn.textContent = '撤销中…';
     void pageRequest({
@@ -761,24 +784,18 @@ function showClipToast(opts: {
         activeHubUrl: opts.activeHubUrl,
       })
       .then((res) => {
-        if (res?.ok) {
+        if (res?.ok === true && res.deleted === true) {
           recordClipUndo(opts.sourceId);
-          if (visibleClip !== opts.sourceId) return;
+          if (!host.isConnected || visibleClip !== opts.sourceId) return;
           dot.style.background = '#a1a1aa';
           msgSpan.textContent = res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏';
           sep.remove();
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
           clipToastTimer = window.setTimeout(() => removeClipToast(), 2_000);
-        } else {
-          undoBtn.disabled = false;
-          undoBtn.textContent = '撤销失败 · 重试';
-        }
+        } else retry();
       })
-      .catch(() => {
-        undoBtn.disabled = false;
-        undoBtn.textContent = '撤销失败 · 重试';
-      });
+      .catch(retry);
   });
 
   toast.append(dot, msgSpan, sep, undoBtn);
@@ -848,6 +865,7 @@ export async function clipActiveSelection(
   }
   const targetUrl = urlOverride || currentUrl;
   const requestedSession = sessionKey;
+  const request = ++clipRequest;
   const ready = await refreshSettingsFromBackground();
   if (incognito) {
     return { ok: false, reason: 'incognito_blocked', error: '无痕模式已禁止采集' };
@@ -906,17 +924,19 @@ export async function clipActiveSelection(
   // copy them into the next automatic page payload.
   try {
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
-    const ok = Boolean(resp?.ok || resp?.spooled);
-    if (ok && requestedSession === sessionKey) {
+    const queued = resp?.spooled === true && resp.queued > 0;
+    const ok = resp?.ok === true || queued;
+    if (ok && requestedSession === sessionKey && request === clipRequest &&
+        (revokedClipEpochs.get(exHash) || 0) === reclipEpoch) {
       showClipToast({
         sourceId: event.provenance.source_id,
-        spooled: Boolean(resp?.spooled),
+        spooled: queued,
         activeHubUrl: typeof resp?.activeHubUrl === 'string' ? resp.activeHubUrl : undefined,
       });
     }
     return {
       ok,
-      spooled: Boolean(resp?.spooled),
+      spooled: queued,
       sourceId: event.provenance.source_id,
       eventId: typeof resp?.eventId === 'string' ? resp.eventId : undefined,
       status: typeof resp?.status === 'string' ? resp.status : undefined,
@@ -1137,10 +1157,11 @@ async function emitPageEvent(opts: {
     if (settings.clipPrivacyTier === 'local_only' && (hasExcerpts || pinned)) event.privacy = { tier: 'local_only' };
     if (preview) previewState = 'pending';
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
-    const ok = Boolean(resp?.ok || resp?.spooled);
+    const queued = resp?.spooled === true && resp.queued > 0;
+    const ok = resp?.ok === true || queued;
     if (ok && captureSession === sessionKey && !pinned && seq > pageSeq) {
       pageSeq = seq;
-      pageSpooled = Boolean(resp?.spooled) && seq > deliveredThrough;
+      pageSpooled = queued && seq > deliveredThrough;
       previewState = preview ? 'saved' : 'attempted';
       captured = !preview;
       lastSource = article.contentSource;
@@ -1159,7 +1180,7 @@ async function emitPageEvent(opts: {
     }
     return {
       ok,
-      spooled: Boolean(resp?.spooled),
+      spooled: queued,
       wordCount: article.wordCount,
       extractor: article.extractor,
       format: article.format,
@@ -1614,6 +1635,8 @@ async function init(): Promise<void> {
   window.addEventListener('pagehide', () => {
     pendingNavigation.flush();
     noteMenu = undefined;
+    clipRequest++;
+    removeClipToast();
     dismissNoteFeedback();
     activity('foreground');
     pause('pagehide');
@@ -1762,6 +1785,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       return true;
     }
     if (!__READER_STORE__ && msg?.type === 'APPLY_BLIND_FILL') {
+      // Navigation can also finish after the worker's last tab check.
+      if (window.top !== window || _sender.id !== chrome.runtime.id ||
+          document.hidden || msg.boundOrigin !== location.origin) {
+        sendResponse(null);
+        return true;
+      }
       const fields = (msg.fields && typeof msg.fields === 'object') ? (msg.fields as Record<string, unknown>) : {};
       const selMap = (msg.selectorMap && typeof msg.selectorMap === 'object') ? (msg.selectorMap as Record<string, string>) : {};
       const res = fillFieldsInDocument(document, fields, selMap);

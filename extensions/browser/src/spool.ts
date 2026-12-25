@@ -14,12 +14,24 @@ export interface KeyValueStorage {
 export const SPOOL_STORAGE_KEY = 'context_hub_event_spool_v1';
 export const MAX_SPOOL_EVENTS = 500;
 // Leave room in chrome.storage.local for settings and other extension data.
-// A count alone cannot bound the queue if an outage includes long articles.
+// This cap is for event payloads. The local receipt bit adds at most 21
+// serialized bytes per entry (10,500 bytes at the default item limit).
 export const MAX_SPOOL_BYTES = 6 * 1024 * 1024;
 const REJECTION_BUDGET = 12;
+const RETRY_OFFSET = SPOOL_STORAGE_KEY + '_retry_offset';
+
+// Persist ambiguity alongside the affected entry only. Never send this local
+// delivery state to the Hub or expose it in a public event.
+type Entry = BrowserRawEvent & { _needsReceipt?: true };
+function eventOnly(entry: Entry): BrowserRawEvent {
+  const { _needsReceipt, ...event } = entry;
+  return event;
+}
 
 function priority(item: BrowserRawEvent) {
-  if (item.kind === 'object_view' || item.kind === 'media_progress' || item.kind === 'feed_view' || item.kind === 'reading_progress') return 0;
+  if (item.kind === 'content_note' || item.kind === 'page_pin' || item.context.curation_tier === 'pinned') return 3;
+  if (item.kind === 'object_view' || item.kind === 'media_progress' || item.kind === 'feed_view' ||
+      item.kind === 'reading_progress' || item.kind === 'page_activity') return 0;
   if (item.kind === 'link_follow' || item.kind === 'object_action' || item.kind === 'feed_reaction') return 1;
   return 2;
 }
@@ -37,11 +49,14 @@ function trimOverflow(items: BrowserRawEvent[], sizes: number[], maxItems: numbe
     keep.add(i);
   };
 
-  // Explicit captures keep their existing priority over observations.
+  // Reserve space for user actions before automatic reads, even recent ones.
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind === 'feed_view' || item.kind === 'object_view') views.set(item.provenance.source_id, i);
-    if (priority(item) === 2) take(i);
+    if (priority(item) === 3) take(i);
+  }
+  for (let i = items.length - 1; i >= 0 && keep.size < maxItems; i--) {
+    if (priority(items[i]) === 2) take(i);
   }
   for (let i = items.length - 1; i >= 0 && keep.size < maxItems; i--) {
     const item = items[i];
@@ -73,7 +88,7 @@ function trimOverflow(items: BrowserRawEvent[], sizes: number[], maxItems: numbe
 
 // An explicit item rejection must not block unrelated visits. A transport
 // failure stops this run. Tombstones leave the queue without a success count.
-type Delivery = boolean | 'rejected' | 'deleted';
+type Delivery = boolean | 'rejected' | 'deleted' | 'unconfirmed' | 'not_sent';
 type BatchSender = (batch: BrowserRawEvent[]) => Promise<Delivery>;
 
 export class EventSpool {
@@ -88,14 +103,25 @@ export class EventSpool {
     this.maxItems = maxItems;
   }
 
-  async list(): Promise<BrowserRawEvent[]> {
+  private async entries(): Promise<Entry[]> {
     const raw = await this.storage.get(SPOOL_STORAGE_KEY);
-    return Array.isArray(raw) ? (raw as BrowserRawEvent[]) : [];
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw) || raw.some(item => !item?.provenance?.source_id || !item.context)) {
+      throw new Error('Unreadable offline queue');
+    }
+    return raw;
+  }
+
+  async list(): Promise<BrowserRawEvent[]> {
+    return (await this.entries()).map(eventOnly);
   }
 
   private writes: Promise<unknown> = Promise.resolve();
   private flushing?: Promise<{ sent: number; remaining: number }>;
   private sending?: { ids: Set<string>; done: Promise<Delivery> };
+  // Newly marked entries can be restored to local-only after an explicit
+  // rejection. Share one cleanup across recursive splits of a rejected batch.
+  private readonly provisional = new Set<string>();
 
   // Chrome storage has no compare-and-swap. All writers live in one worker.
   private update<T>(write: () => Promise<T>): Promise<T> {
@@ -111,7 +137,10 @@ export class EventSpool {
   clear(): Promise<void> {
     return this.update(async () => {
       this.deferred.clear();
+      this.provisional.clear();
       await this.storage.set(SPOOL_STORAGE_KEY, []);
+      await this.storage.set(RETRY_OFFSET, 0);
+      await this.storage.set(SPOOL_STORAGE_KEY + '_lost', 0);
     });
   }
 
@@ -119,58 +148,96 @@ export class EventSpool {
     return this.enqueueMany([event]);
   }
 
-  enqueueMany(events: BrowserRawEvent[]): Promise<number> {
-    return this.update(() => this.put(events));
+  async enqueueMany(events: BrowserRawEvent[]): Promise<number> {
+    return (await this.enqueueWithReceipt(events)).queued;
   }
 
-  private async put(events: BrowserRawEvent[]): Promise<number> {
-    const items = await this.list();
+  enqueueWithReceipt(events: BrowserRawEvent[], uncertain = false) {
+    return this.update(() => this.put(events, uncertain));
+  }
+
+  // A direct POST may commit a newer revision of an already queued source.
+  // Keep the queued copy intact and avoid a write for new or marked sources.
+  markPending(sourceId: string): Promise<void> {
+    return this.update(async () => {
+      this.provisional.delete(sourceId);
+      const entries = await this.entries();
+      const entry = entries.find(it => it.provenance.source_id === sourceId);
+      if (!entry || entry._needsReceipt) return;
+      entry._needsReceipt = true;
+      await this.storage.set(SPOOL_STORAGE_KEY, entries);
+    });
+  }
+
+  private async put(events: BrowserRawEvent[], uncertain: boolean) {
+    const items = await this.entries();
+    const incoming = new Set<Entry>();
+    const encoder = new TextEncoder();
+    const sizes = new Map<BrowserRawEvent, number>();
+    const sizeOf = (event: Entry) => {
+      const size = sizes.get(event) ?? encoder.encode(JSON.stringify(event._needsReceipt ? eventOnly(event) : event)).length + 1;
+      sizes.set(event, size);
+      return size;
+    };
+    let lost = 0;
     const byId = new Map(items.map(it => [it.provenance.source_id, it]));
     for (const event of events) {
       const id = event.provenance.source_id;
       const before = byId.get(id);
+      // Even an unusable snapshot can be evidence of a previous remote write.
+      if (uncertain) {
+        this.provisional.delete(id);
+        if (before && !before._needsReceipt) byId.set(id, { ...before, _needsReceipt: true });
+      }
       if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) continue;
+      // An oversize upgrade must not evict the last deliverable revision.
+      const needsReceipt = uncertain || before?._needsReceipt || this.sending?.ids.has(id);
+      const entry: Entry = needsReceipt ? { ...event, _needsReceipt: true } : event;
+      if (sizeOf(entry) + 2 > this.maxBytes) {
+        lost++;
+        continue;
+      }
       byId.delete(id);
-      byId.set(id, event);
+      byId.set(id, entry);
+      incoming.add(entry);
     }
     const filtered = [...byId.values()];
-    const encoder = new TextEncoder();
-    // Keep the common (online) path linear. Only rank entries when full.
-    const sizes = filtered.map(e => encoder.encode(JSON.stringify(e)).length + 1);
-    const bytes = 2 + sizes.reduce((a, b) => a + b, 0);
+    const lengths = filtered.map(sizeOf);
+    const bytes = 2 + lengths.reduce((a, b) => a + b, 0);
     const trimmed = filtered.length > this.maxItems || bytes > this.maxBytes
-      ? trimOverflow(filtered, sizes, this.maxItems, this.maxBytes) : filtered;
-    if (filtered.length > trimmed.length) {
-      await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + filtered.length - trimmed.length);
-    }
+      ? trimOverflow(filtered, lengths, this.maxItems, this.maxBytes) : filtered;
+    lost += filtered.length - trimmed.length;
+    if (lost) await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + lost);
     await this.storage.set(SPOOL_STORAGE_KEY, trimmed);
-    return trimmed.length;
+    // Compute under the write lock, before a drain or withdrawal. Matching
+    // just the source ID could acknowledge a different revision.
+    return { queued: trimmed.length, retained: trimmed.filter(item => incoming.has(item)).length };
   }
 
   removeBySourceId(sourceId: string): Promise<boolean> {
-    return this.update(() => this.remove(sourceId));
+    return this.update(async () => (await this.remove(sourceId)).removed);
   }
 
   // Withdrawal and starting a batch share the same serialization boundary.
   // Wait outside the write lock, and only for a request carrying this clip.
   async withdraw(sourceId: string) {
-    const { removed, pending } = await this.update(async () => {
+    const { removed, uncertain, pending } = await this.update(async () => {
       const pending = this.sending?.ids.has(sourceId) ? this.sending.done : undefined;
-      return { pending, removed: await this.remove(sourceId) };
+      return { pending, ...await this.remove(sourceId) };
     });
-    if (pending) await pending.catch(() => false);
-    return { removed, needsReceipt: !!pending };
+    const result = pending && await pending.catch(() => false);
+    const attempted = !!pending && result !== 'not_sent' && result !== 'rejected';
+    return { removed, needsReceipt: uncertain || attempted };
   }
 
-  private async remove(sourceId: string): Promise<boolean> {
-    if (!sourceId) return false;
-    const items = await this.list();
-    const filtered = items.filter((it) => it.provenance.source_id !== sourceId);
-    if (filtered.length === items.length) {
-      return false;
-    }
-    await this.storage.set(SPOOL_STORAGE_KEY, filtered);
-    return true;
+  private async remove(sourceId: string) {
+    const items = await this.entries();
+    const removed = items.find(it => it.provenance.source_id === sourceId);
+    if (removed) await this.storage.set(SPOOL_STORAGE_KEY, items.filter(it => it !== removed));
+    // A rejected split leaves a provisional marker on siblings until the
+    // drain ends. Only this worker can prove they were never accepted.
+    const provisional = this.provisional.delete(sourceId);
+    return { removed: !!removed, uncertain: !!removed?._needsReceipt && !provisional };
   }
 
   flush(
@@ -180,7 +247,7 @@ export class EventSpool {
   ): Promise<{ sent: number; remaining: number }> {
     if (!this.flushing) {
       this.flushing = this.drain(sender, Math.max(1, batchSize), eligible)
-        .finally(() => { this.flushing = undefined; });
+        .finally(() => { this.provisional.clear(); this.flushing = undefined; });
     }
     return this.flushing;
   }
@@ -193,19 +260,47 @@ export class EventSpool {
     const revision = (ev: BrowserRawEvent) => ev.provenance.source_id + ':' + ev.context.capture_seq;
     const now = Date.now();
     for (const [id, until] of this.deferred) if (until <= now) this.deferred.delete(id);
-    const items = (await this.list()).filter(ev => !this.deferred.has(revision(ev)) && eligible(ev));
+    const queue = await this.list();
+    // Chrome may retire the worker before the next alarm. Keep only an
+    // ordinal, never another copy of event IDs, and preserve eviction order.
+    const index = Number(await this.storage.get(RETRY_OFFSET));
+    const start = Number.isSafeInteger(index) && index > 0 && index < queue.length ? index : 0;
+    const items = queue.slice(start).concat(queue.slice(0, start))
+      .filter(ev => !this.deferred.has(revision(ev)) && eligible(ev));
+    // A fully paused or deferred alarm cannot advance the retry cursor.
+    let resumeAt = !items.length && start ? queue[start].provenance.source_id : undefined;
     let sent = 0, rejected = 0;
     const deliver = async (batch: BrowserRawEvent[]): Promise<boolean> => {
       // A policy failure or an older Hub must not cause a retry storm.
-      if (rejected >= REJECTION_BUDGET) return false;
+      if (rejected >= REJECTION_BUDGET) {
+        resumeAt = batch[0].provenance.source_id;
+        return false;
+      }
       const wanted = new Set(batch.map(item => item.provenance.source_id));
       const request = await this.update(async () => {
-        const current = new Set((await this.list())
-          .filter(item => wanted.has(item.provenance.source_id)).map(item => JSON.stringify(item)));
-        const chunk = batch.filter(item => eligible(item) && current.has(JSON.stringify(item)));
+        const entries = await this.entries();
+        const current = new Map(entries.filter(item => wanted.has(item.provenance.source_id))
+          .map(item => [JSON.stringify(eventOnly(item)), item]));
+        let changed = false;
+        const acknowledged = new Set<string>();
+        const chunk = batch.filter(item => {
+          if (!eligible(item)) return false;
+          const snapshot = JSON.stringify(item);
+          const entry = current.get(snapshot);
+          if (!entry) return false;
+          acknowledged.add(snapshot);
+          if (!entry._needsReceipt) {
+            entry._needsReceipt = true;
+            this.provisional.add(item.provenance.source_id);
+            changed = true;
+          }
+          return true;
+        });
         if (!chunk.length) return;
-        const acknowledged = new Set(chunk.map(item => JSON.stringify(item)));
-        const done = Promise.resolve().then(() => sender(chunk));
+        // Persist before starting transport. A worker can stop before any
+        // acknowledgement, and a newer revision must inherit this obligation.
+        if (changed) await this.storage.set(SPOOL_STORAGE_KEY, entries);
+        const done = Promise.resolve().then<Delivery>(() => chunk.every(eligible) ? sender(chunk) : 'not_sent');
         this.sending = { ids: new Set(chunk.map(item => item.provenance.source_id)), done };
         return { chunk, acknowledged, done };
       });
@@ -213,7 +308,15 @@ export class EventSpool {
       const { chunk, acknowledged, done } = request;
       try {
         const result = await done;
-        if (result === false) return false;
+        // Only an explicit rejection or a policy stop proves this request
+        // did not commit. A mixed tombstone reply may include accepted peers.
+        if (result !== 'not_sent' && result !== 'rejected') {
+          for (const entry of chunk) this.provisional.delete(entry.provenance.source_id);
+        }
+        if (result === false || result === 'unconfirmed' || result === 'not_sent') {
+          resumeAt = chunk[0].provenance.source_id;
+          return false;
+        }
         if (result === 'rejected' || result === 'deleted') {
           if (result === 'rejected') rejected++;
           if (chunk.length > 1) {
@@ -231,8 +334,8 @@ export class EventSpool {
         // Never hold the write lock over the network. Keep newer revisions and
         // newly arrived events, and do not restore concurrently revoked clips.
         await this.update(async () => {
-          const rest = (await this.list()).filter(item =>
-            !wanted.has(item.provenance.source_id) || !acknowledged.has(JSON.stringify(item)));
+          const rest = (await this.entries()).filter(item =>
+            !wanted.has(item.provenance.source_id) || !acknowledged.has(JSON.stringify(eventOnly(item))));
           await this.storage.set(SPOOL_STORAGE_KEY, rest);
         });
         return true;
@@ -243,7 +346,22 @@ export class EventSpool {
     for (let i = 0; i < items.length; i += batchSize) {
       if (!await deliver(items.slice(i, i + batchSize))) break;
     }
-    return { sent, remaining: (await this.list()).length };
+    return this.update(async () => {
+      const rest = await this.entries();
+      if (this.provisional.size) {
+        let changed = false;
+        for (const entry of rest) {
+          if (entry._needsReceipt && this.provisional.has(entry.provenance.source_id)) {
+            delete entry._needsReceipt;
+            changed = true;
+          }
+        }
+        if (changed) await this.storage.set(SPOOL_STORAGE_KEY, rest);
+      }
+      const offset = resumeAt ? Math.max(0, rest.findIndex(it => it.provenance.source_id === resumeAt)) : 0;
+      if (offset !== (index || 0)) await this.storage.set(RETRY_OFFSET, offset);
+      return { sent, remaining: rest.length };
+    });
   }
 }
 

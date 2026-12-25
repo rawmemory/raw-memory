@@ -14,6 +14,7 @@ from .privacy import detect_secrets, redact_sensitive_text
 from .session_host import Receipt
 from .store import HubStore, HubStoreError
 from .todo_model import Attempt, Task
+from .todo_routing import indexed_anchor
 
 _CONNECTOR = "todo-result/v1"
 _CLAIM = re.compile(
@@ -99,6 +100,25 @@ def record_result(
     attempt.artifact_hash = digest(safe)
 
 
+def premises_current(stream: RawContext, conn: sqlite3.Connection, attempt: Attempt) -> bool:
+    """An open target pin alone cannot authorize a restricted native history."""
+    rows = stream.current(attempt.premises, excerpt=1)
+    if len(rows) != len(attempt.premises):
+        return False
+    if attempt.fresh:
+        return True
+    row = rows.get(attempt.target_id)
+    if not row:
+        return False
+    try:
+        anchor, stamp = indexed_anchor(
+            conn, row["project"], attempt.target_id, provider=attempt.host, connector=row["connector"],
+        )
+    except HubStoreError:
+        return False
+    return stamp == attempt.target_stamp and anchor.session == attempt.thread
+
+
 def result_view(
     stream: RawContext, conn: sqlite3.Connection, attempt: Attempt, task_id: str
 ) -> dict[str, Any]:
@@ -118,7 +138,7 @@ def result_view(
             "thread",
         }
     )
-    if len(stream.current(attempt.premises, excerpt=1)) != len(attempt.premises):
+    if not premises_current(stream, conn, attempt):
         return {**result, "thread": "", "unavailable": True}
     if not attempt.artifact_id:
         return result

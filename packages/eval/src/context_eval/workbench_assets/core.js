@@ -951,7 +951,8 @@ document.addEventListener("click", (ev) => {
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Enter" && ev.key !== " ") return;
   const el = ev.target && ev.target.closest ? ev.target.closest("[data-action][role='button']") : null;
-  if (!el || el.tagName === "BUTTON" || el.tagName === "A") return;
+  // Native controls inside a selectable row own their keyboard activation.
+  if (!el || ev.defaultPrevented || ev.target.closest("button, a, input, select, textarea, [contenteditable=true]")) return;
   ev.preventDefault();
   el.click();
 });

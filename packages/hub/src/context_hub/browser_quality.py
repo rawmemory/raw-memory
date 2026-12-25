@@ -41,23 +41,32 @@ def history_metadata_only(ctx: dict[str, Any], content: dict[str, Any]) -> bool:
         return False
     text = str(content.get("text") or "").strip()
     title = str(content.get("title") or "").strip()
-    if not text or not title:
+    if not text:
         return False
     blob = content.get("body_blob_sha256")
+    first, sep, last = text.partition("\n")
     if not blob:
-        first, _, last = text.partition("\n")
         return last == url and first[:240].strip() == title
 
-    # A long title may fill the entire inline preview. The original summary
-    # starts with the full title. Require an exact blob match, without disk I/O.
+    # Either the heading or the URL can overflow the inline preview. Match
+    # the exact original blob without disk I/O. The store strips leading
+    # whitespace, so a record with no heading may contain only the URL.
     size = content.get("body_char_len")
-    summary = content.get("summary")
-    if type(size) is not int or not isinstance(summary, str):
+    if type(size) is not int:
         return False
+    if not title and url.startswith(text):
+        return any(size == len(stub) and hashlib.sha256(stub.encode()).hexdigest() == blob
+                   for stub in (url, "\n" + url))
     length = size - len(url) - 1
-    if not len(text) <= length <= len(summary) or not summary.startswith(text):
-        return False
-    heading = summary[:length]
+    if sep:
+        if len(first) != length or not url.startswith(last):
+            return False
+        heading = first
+    else:
+        summary = content.get("summary")
+        if not isinstance(summary, str) or not len(text) <= length <= len(summary) or not summary.startswith(text):
+            return False
+        heading = summary[:length]
     if heading[:240].strip() != title or "\n" in heading:
         return False
     return hashlib.sha256(f"{heading}\n{url}".encode()).hexdigest() == blob
@@ -89,7 +98,7 @@ def preview(kind: str, ctx: dict[str, Any], content: dict[str, Any]) -> tuple[st
         fragment = text.lstrip("# ").strip()
         if raw_title and fragment.startswith(raw_title):
             rest = fragment[len(raw_title):]
-            if not rest or (rest[0].isspace() and is_placeholder(rest)):
+            if not rest or (rest[0].isspace() and (rest.strip() == raw_title or is_placeholder(rest))):
                 return title, ""
             if not title and rest[0].isspace():
                 text = rest.strip()

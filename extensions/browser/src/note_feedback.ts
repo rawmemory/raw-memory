@@ -67,7 +67,12 @@ export function beginNoteFeedback(point?: MenuPoint, target?: Element) {
   row.append(icon, label, undo);
   root.append(style, row);
   // Outside an active modal the browser makes even top-layer buttons inert.
-  const modal = target?.closest('dialog:modal');
+  let modal = target?.closest('dialog:modal');
+  let tree = target?.getRootNode();
+  while (!modal && tree instanceof ShadowRoot) {
+    modal = tree.host.closest('dialog:modal');
+    tree = tree.host.getRootNode();
+  }
   (modal ?? document.documentElement).append(host);
   // Manual popovers stay above site dialogs without taking focus or dismissing other popovers.
   if (host.showPopover) {
@@ -99,6 +104,12 @@ export function beginNoteFeedback(point?: MenuPoint, target?: Element) {
   }
   row.addEventListener('mouseenter', () => { if (!undo.hidden) schedule(0); });
   row.addEventListener('mouseleave', () => { if (!undo.hidden) schedule(duration); });
+  undo.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || host !== current) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismissNoteFeedback();
+  });
   undo.addEventListener('focus', () => schedule(0));
   undo.addEventListener('blur', () => schedule(duration));
 
@@ -125,15 +136,16 @@ export function beginNoteFeedback(point?: MenuPoint, target?: Element) {
       const text = { page: '已记下这个网页', post: '已记下这条帖子', selection: '已记下这段文字' }[target];
       render(queued ? 'queued' : 'saved', queued ? '已暂存，稍后自动写入' : text, queued ? 2400 : SAVED_MS);
       undo.addEventListener('click', async event => {
-        if (!event.isTrusted || host !== current || undo.disabled) return;
-        undo.disabled = true;
+        if (!event.isTrusted || host !== current || undo.hasAttribute('aria-disabled')) return;
+        // Disabling a focused button drops keyboard focus on a failed undo.
+        undo.setAttribute('aria-disabled', 'true');
         duration = 0;
         schedule(0);
         const removed = await revoke().catch(() => false);
         if (host !== current) return;
         if (removed) render('undone', '已撤销标记', 800);
         else {
-          undo.disabled = false;
+          undo.removeAttribute('aria-disabled');
           undo.textContent = '重试撤销';
           render('retry', '撤销失败', 4000);
         }

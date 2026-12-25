@@ -373,3 +373,57 @@ describe('durable event spool under concurrency', () => {
     expect(await spool.lost()).toBe(0);
   });
 });
+
+it('makes progress behind rejected events after the service worker restarts, without retry storms', async () => {
+  const backing = storage();
+  const spool = new EventSpool(backing);
+  await spool.enqueueMany(Array.from({ length: 25 }, (_, i) => action(i + 1)));
+  let sent = 0;
+  for (let i = 0; i < 4; i++) {
+    const attempt = vi.fn(async (batch: BrowserRawEvent[]) =>
+      batch.some(ev => ev.context.capture_seq! < 12) ? 'rejected' as const : true);
+    sent += (await new EventSpool(backing).flush(attempt)).sent;
+    expect(attempt.mock.calls.length).toBeLessThanOrEqual(18);
+  }
+  expect(sent).toBe(14);
+  expect(await spool.lost()).toBe(0);
+});
+
+it('splits a payload-too-large response without discarding smaller peers', async () => {
+  const result = await postBatchToHub(DEFAULT_SETTINGS, [action(1), action(2)],
+    async () => new Response(null, { status: 413 }));
+  expect(result).toMatchObject({ ok: false, rejected: true, status: 'http_413' });
+});
+
+it('retains that a write needs a remote delete receipt across worker restarts', async () => {
+  const backing = storage();
+  const ev = action(1);
+  await new EventSpool(backing).enqueueWithReceipt([ev], true);
+  expect(await new EventSpool(backing).withdraw(ev.provenance.source_id))
+    .toEqual({ removed: true, needsReceipt: true });
+  await new EventSpool(backing).enqueue(ev);
+  expect(await new EventSpool(backing).withdraw(ev.provenance.source_id))
+    .toEqual({ removed: true, needsReceipt: false });
+});
+
+it('keeps an unconfirmed replay local to the queue and requires a real receipt for later undo', async () => {
+  const backing = storage();
+  const spool = new EventSpool(backing);
+  const ev = action(1);
+  await spool.enqueue(ev);
+  await spool.flush(async () => 'unconfirmed');
+  expect(await spool.list()).toEqual([ev]);
+  await new EventSpool(backing).flush(async batch => {
+    expect(batch).toEqual([ev]);
+    return false;
+  });
+  expect((await spool.withdraw(ev.provenance.source_id)).needsReceipt).toBe(true);
+});
+
+it('does not silently replace an unreadable queue when a new event arrives', async () => {
+  const backing = storage();
+  const key = 'context_hub_event_spool_v1';
+  await backing.set(key, { damaged: true });
+  await expect(new EventSpool(backing).enqueue(action(1))).rejects.toThrow('Unreadable offline queue');
+  expect(await backing.get(key)).toEqual({ damaged: true });
+});

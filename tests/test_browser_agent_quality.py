@@ -113,3 +113,46 @@ def test_keyword_results_prioritize_body_and_do_not_repeat_synthetic_metadata(hu
     assert not results[0]["title"] and "Coastline" in results[0]["snippet"]
     assert results[1]["content_quality"] == "title_only" and not results[1]["snippet"]
     assert hub.get_raw(results[1]["id"], agent=True)["content"]["text"].startswith("Coastline\n")
+
+
+def test_expired_snapshot_cannot_promote_an_empty_episode_or_raw_hit(hub):
+    expired = visit(1, "Old article", text="Expired sample body")
+    expired["context"]["valid_until"] = expired["t_start"]
+    hub.ingest_batch([expired, visit(2)])
+    assert not hub.what_was_i_doing(agent=True)["episodes"]
+    assert not hub.list_raw(agent=True)
+    assert not hub.search_context("Expired", agent=True, use_semantic=False)["raw_matches"]
+    assert len(hub.list_raw(sources=["browser"], agent=True)) == 2
+    hub.ingest_event(visit(3, "Active article", text="Current sample", episode="fresh"))
+    episode, = hub.what_was_i_doing(agent=True)["episodes"]
+    assert episode["title"] == "Active article" and episode["event_count"] == 1
+
+
+@pytest.mark.parametrize(("title", "expected"), [("请稍候...", 0), ("Guide", 1), ("", 0), ("文" * 300, 1)])
+def test_long_url_stub_is_not_a_tiered_article(hub, title, expected):
+    from context_hub.blob_store import INLINE_BODY_LIMIT
+    from context_hub.browser_discovery import signal
+    from context_hub.browser_quality import preview
+
+    event = visit(1, title[:240])
+    url = "https://reading.example.org/" + "section/" * (INLINE_BODY_LIMIT // 8) + "article"
+    event["content"].update(url=url, url_norm=url, text=title + "\n" + url)
+    event["provenance"]["locator"] = url
+    event["context"] = {}
+    hub.ingest_event(event)
+    with hub.read_snapshot() as db:
+        stored = json.loads(db.execute("SELECT event_json FROM raw_events").fetchone()[0])
+    content = stored["content"]
+    assert content["body_blob_sha256"]
+    assert signal(stored) == expected
+    assert not preview("page_visit", {}, content)[1]
+    assert not hub.list_raw(agent=True)
+
+
+def test_empty_excerpt_metadata_is_not_an_article():
+    from context_hub.browser_discovery import signal
+
+    event = {"kind": "page_read", "content": {"title": "Loading", "text": "", "excerpts": [{}, {"text": " "}]}}
+    assert signal(event) == 0
+    event["content"]["excerpts"].append({"text": "Selected evidence"})
+    assert signal(event) == 2

@@ -75,6 +75,11 @@ export function readerController(key: string, spool: EventSpool, menus: () => Pr
   }
 
   return {
+    // Chrome may have stopped the worker before a permission-removal
+    // notification. Retire the old grant before we show a new opt-in.
+    reconcileAccess: () => changeReader(async () => {
+      if (!await hasReaderAccess() && readerSettings(await read(), true).enabled) await revoke(false);
+    }),
     start: () => changeReader(async () => {
       const raw = await read();
       const web = await hasReaderAccess();

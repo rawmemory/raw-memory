@@ -10,7 +10,7 @@ const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 async function mount(options: {
   enabled?: boolean; denied?: boolean; repair?: boolean; incognito?: boolean;
-  language?: string; undoFails?: boolean; offline?: boolean; queued?: number; page?: Partial<PageLiveStatus> | null;
+  language?: string; undoFails?: boolean; offline?: boolean; queued?: number; held?: number; page?: Partial<PageLiveStatus> | null;
 } = {}) {
   const tab = { id: 4, incognito: !!options.incognito, url: 'https://reading.example/article' };
   const settings = { ...DEFAULT_SETTINGS, enabled: !!options.enabled, blockedDomains: [] as string[],
@@ -29,7 +29,7 @@ async function mount(options: {
         return { ok: true };
       case 'READER_REPAIR': repair = false; return { ok: true };
       case 'READER_DISABLE': settings.enabled = false; return { ok: true };
-      case 'GET_STATUS': return { online: !options.offline, settings, queuedCount };
+      case 'GET_STATUS': return { online: !options.offline, settings, queuedCount, heldCount: options.held };
       case 'BLOCK_DOMAIN': settings.blockedDomains = msg.unblock ? [] : [msg.domain!]; return { ok: true };
       case 'FLUSH_SPOOL': queuedCount = 0; return { sent: 1, remaining: 0 };
       case 'REVOKE_EVENT': return { ok: !options.undoFails, deleted: !options.undoFails };
@@ -230,4 +230,32 @@ it('does not claim a new save or replace the last withdrawal target without a cl
   el('undo').click();
   await tick();
   expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
+});
+
+it('distinguishes saved pages from pins, and paused deliveries from retryable ones', async () => {
+  await mount({ enabled: true, offline: true, language: 'zh-CN', queued: 3, held: 3,
+    page: { dwellMs: 83_000, captureStage: undefined, hasSelection: false } });
+  expect(el('snapshot').textContent).toContain('1 分 23 秒');
+  expect(el('pin').textContent).toBe('标为重要');
+  expect(el('queue').textContent).toContain('3 条已暂停');
+  expect(el('retry').hidden).toBe(true);
+  expect(el('open').textContent).toBe('重新连接');
+});
+
+it('keeps stop available on a failed status check without showing stale capture controls', async () => {
+  const { runtime } = await mount({ enabled: true, offline: true, queued: 1 });
+  const regular = runtime.getMockImplementation()!;
+  runtime.mockImplementation(async msg => {
+    if (msg.type === 'GET_STATUS') throw Error('disconnected');
+    return regular(msg);
+  });
+  el('open').click();
+  await tick();
+  expect(el('delivery').textContent).toBe('Connection unconfirmed');
+  expect(el('open').textContent).toBe('Reconnect');
+  expect(el('pin').hidden && el('clip').hidden && el('retry').hidden).toBe(true);
+  expect(el('active').hidden).toBe(false);
+  el('stop').click();
+  await tick();
+  expect(el('welcome').hidden).toBe(false);
 });

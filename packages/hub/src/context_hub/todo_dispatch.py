@@ -15,7 +15,7 @@ from .session_host import Receipt, SessionHost, Target, Unavailable
 from .store import HubStoreError
 from .todo_board import TodoBoard, get_task
 from .todo_model import ACTIVE, Attempt, Board, Task
-from .todo_receipts import record_result, result_view
+from .todo_receipts import premises_current, record_result, result_view
 from .todo_routing import NEW, material, options, resolve, watermark
 
 _PENDING = frozenset({"sent", "accepted", "running"})
@@ -84,6 +84,7 @@ class Handoffs:
                 for a in task.attempts:
                     if a.status in _PENDING and not _alive(a):
                         a.status = "unknown"
+                        a.pid = 0
                         a.reason = "interrupted"
                         a.updated = now_ms()
                         task.touch("unknown", a.dispatch, invalidate=False)
@@ -104,8 +105,12 @@ class Handoffs:
             return view
 
     def targets(self, task_id: str, offset: int = 0) -> dict[str, Any]:
+        board = self.todos.file.read()
+        if board.more:
+            raise Unavailable("inventory_incomplete")
+        task = get_task(board, task_id)
         with self.hub.read_snapshot() as conn:
-            view = self.todos.detail(task_id)
+            view = self.todos.detail(task_id, task=task)
             if not view["can_dispatch"]:
                 raise Unavailable("not_assignable")
             return options(conn, self.host, view, offset=offset)
@@ -125,7 +130,7 @@ class Handoffs:
             if view["unavailable"] or (not reserved and not view["can_dispatch"]):
                 raise Unavailable("not_assignable")
             project = view["project"]
-            watermark(conn, board, project, baseline=baseline)
+            watermark(conn, board, project, baseline=baseline, evidence=task.pins())
             if any(
                 x["project"] and x["project"] != project and not x["inferred"]
                 for x in view["evidence"]
@@ -331,22 +336,21 @@ class Handoffs:
             ):
                 receipt = Receipt(a.dispatch, a.thread, "unknown", a.accepted, "unverified_receipt")
             a.status = "review" if receipt.status == "returned" else receipt.status
+            a.pid = 0
             a.updated = now_ms()
             a.accepted = a.accepted or receipt.accepted
             a.thread = a.thread or receipt.thread
             a.reason = receipt.reason
             with self.hub.read_snapshot() as conn:
                 view = self.todos.detail(task.id, task=task)
-                if view["unavailable"] or len(
-                    self.todos.stream.current(a.premises, excerpt=1)
-                ) != len(a.premises):
+                if view["unavailable"] or not premises_current(self.todos.stream, conn, a):
                     a.superseded = True
                     a.reason = "evidence_changed"
                     if a.status == "review":
                         a.status = "blocked"
                 else:
                     try:
-                        watermark(conn, board, view["project"], baseline=a.cursor)
+                        watermark(conn, board, view["project"], baseline=a.cursor, evidence=a.premises)
                     except Unavailable:
                         a.superseded = True
                         task.needs_review = True
@@ -376,6 +380,11 @@ class Handoffs:
             if stamp != a.target_stamp or a.host != self.host.provider:
                 raise Unavailable("target_unavailable")
             if a.fresh:
+                # Verify the original isolated workspace before binding the
+                # returned thread. Resumed logs change as new turns are added.
+                target = self.host.prepare(anchor, fresh=True)
+                if not target.fresh or target.anchor != anchor or target.fingerprint != a.target_fingerprint:
+                    raise Unavailable("target_unavailable")
                 anchor = replace(anchor, session=a.thread, origin="automation")
         receipt = self.host.reconcile(anchor, dispatch, a.prompt_hash)
         if receipt.dispatch != dispatch or receipt.thread != a.thread:

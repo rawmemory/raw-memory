@@ -346,8 +346,27 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+// Never replace the last usable view with a service error or a malformed response.
+async function _loadChannelData(url, listKey) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("channel request failed");
+  const data = await response.json();
+  if (!Array.isArray(data?.[listKey])) throw new Error("invalid channel response");
+  return data;
+}
+
+let _channelStatusSeq = 0;
+
 async function loadChannels() {
-  STATE.channels = await fetch("/api/channels/status").then(r => r.json());
+  const seq = ++_channelStatusSeq;
+  try {
+    const data = await _loadChannelData("/api/channels/status", "channels");
+    if (seq !== _channelStatusSeq) return;
+    STATE.channels = data;
+  } catch (_) {
+    if (seq === _channelStatusSeq) showToast("数据源状态刷新失败，请稍后重试");
+    return;
+  }
   renderSidebar();
   const inDebugRaw = STATE.tab === "debug" && STATE.debugSub === "raw";
   if (STATE.tab === "channels" || inDebugRaw) {
@@ -408,11 +427,16 @@ async function openPluginSession(sessionId) {
   }
 }
 
+function _closeChannelCopyMenu() {
+  if (!_closeAllChannelPopovers()) return;
+  const focusedMenu = document.activeElement?.closest(".pop-menu");
+  const action = focusedMenu?.closest(".pop-wrap")?.querySelector('[aria-haspopup="menu"]')?.dataset.chAction;
+  renderChannels();
+  if (action) document.querySelector(`[data-ch-action="${action}"]`)?.focus({preventScroll:true});
+}
+
 function copySessionContext(sessionName) {
-  if (STATE.showImDetailMore) {
-    STATE.showImDetailMore = false;
-    renderChannels();
-  }
+  if (STATE.showImDetailMore) _closeChannelCopyMenu();
   const msgs = STATE.previewMessages || [];
   if (!msgs.length) { showToast("当前对话暂无可复制的消息"); return; }
   const lines = msgs.slice(-20).map(m => `${m.actor === "self" ? "我" : (m.actor || "对方")}: ${m.text}`);
@@ -1806,8 +1830,8 @@ window.addEventListener("beforeunload", ev => {
   ev.returnValue = true;
 });
 
-function _updateBrowserSync(panel) {
-  const sync = panel.closest("#whConfigModalBody")?.querySelector('[data-wh-cfg-action="sync-one"]');
+function _updateBrowserSync(panel, container = panel.closest("#whConfigModalBody")) {
+  const sync = container?.querySelector('[data-wh-cfg-action="sync-one"]');
   if (!sync) return;
   // Manual sync uses the saved policy on disk, never the text being edited.
   sync.disabled = panel.getAttribute("aria-busy") === "true" || !!panel.dataset.dirty || !!panel.dataset.blocked;
@@ -1879,6 +1903,7 @@ async function saveBrowserConfig(panel) {
 }
 
 function _copyTextExecFallback(text) {
+  const previous = document.activeElement;
   let ta = null;
   try {
     ta = document.createElement("textarea");
@@ -1898,7 +1923,9 @@ function _copyTextExecFallback(text) {
   } catch (_) {
     return false;
   } finally {
+    const restore = ta && document.activeElement === ta;
     if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    if (restore && previous?.isConnected) previous.focus({ preventScroll: true });
   }
 }
 
@@ -1930,6 +1957,14 @@ function channelSyncOptions(collector) {
   return collector === "browser" ? { collector } : { collector, since_days: 14.0 };
 }
 
+// An HTTP success only means that the collector returned a report.
+function channelSyncIssue(report) {
+  if (!report || typeof report.status !== "string") return "未收到同步结果，请重试";
+  if (report.has_gaps || report.skipped_errors || report.errors?.length ||
+      !["ok", "idle"].includes(report.status)) return "同步未完成，请检查数据源状态";
+  return "";
+}
+
 async function triggerChannelSync(collector, btnEl) {
   if (btnEl) {
     if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = (btnEl.textContent || "").trim() || "立即同步";
@@ -1937,16 +1972,21 @@ async function triggerChannelSync(collector, btnEl) {
     btnEl.textContent = "同步中…";
   }
   try {
-    const res = await fetch("/api/channels/sync", {
+    const response = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(channelSyncOptions(collector)),
-    }).then(r => r.json());
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const res = await response.json();
     const rep = res.report || {};
     await loadChannels();
+    const issue = channelSyncIssue(rep);
+    if (issue) return showToast(issue);
     showToast(`${_collectorDisplayName(collector)} 同步完成 · 新增 ${rep.created || 0} 条，已有 ${rep.existing || 0} 条`);
   } catch (e) {
     showToast(`同步失败: ${e}`);
+  } finally {
     if (btnEl) { btnEl.disabled = false; btnEl.textContent = btnEl.dataset.origLabel || "立即同步"; }
   }
 }
@@ -2313,11 +2353,16 @@ async function openConnectorDistill(source, scope, days) {
   STATE.showChatPaste = false;
   STATE.distillScope = scope || "session";
   STATE.distillDays = Number(days || 14);
-  renderChannels();
   await loadConnectorDistillCandidates(source);
 }
 
+let _distillReqSeq = 0;
+
 async function loadConnectorDistillCandidates(source) {
+  const seq = ++_distillReqSeq;
+  // The old selection cannot be committed while the new scope is loading.
+  STATE.distillData = null;
+  STATE.distillChecked = {};
   STATE.distillLoading = true;
   renderChannels();
   try {
@@ -2326,16 +2371,19 @@ async function loadConnectorDistillCandidates(source) {
     if (STATE.distillScope !== "all" && STATE.previewSessionId) {
       params.set("session_id", STATE.previewSessionId);
     }
-    const res = await fetch("/api/channels/chat/candidates?" + params.toString()).then(r => r.json());
+    const res = await _loadChannelData("/api/channels/chat/candidates?" + params, "items");
+    if (seq !== _distillReqSeq) return;
     STATE.distillData = res;
     const checked = {};
     (res.items || []).slice(0, 6).forEach(it => { checked[it.raw_id] = true; });
     STATE.distillChecked = checked;
-  } catch (e) {
-    showToast(`扫描高信号候选失败: ${e}`);
+  } catch (_) {
+    if (seq === _distillReqSeq) showToast("候选记忆加载失败，请重新扫描");
   } finally {
-    STATE.distillLoading = false;
-    renderChannels();
+    if (seq === _distillReqSeq) {
+      STATE.distillLoading = false;
+      renderChannels();
+    }
   }
 }
 
@@ -2563,13 +2611,15 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     await loadChannels();
     if (source === "ai_chat") {
       STATE.aiLastSync = rep;
-      await loadAIChatSessions();
-      if (rep.has_gaps || (rep.status && !["ok","idle"].includes(rep.status))) {
+      if (STATE.selectedChannel === source) await loadAIChatSessions();
+      if (channelSyncIssue(rep)) {
         showToast("本机同步有缺口 · 新增 " + (rep.created || 0) + " 条，详情见 AI 对话设置");
         return;
       }
     }
-    else await loadSourceRawStream(source);
+    else if (STATE.selectedChannel === source) await loadSourceRawStream(source);
+    const issue = channelSyncIssue(rep);
+    if (issue) return showToast(issue);
     const createdN = Number(rep.created || 0);
     const existingN = Number(rep.existing || 0);
     if (source === "clipboard" && createdN === 0 && existingN === 0) {
@@ -2644,8 +2694,9 @@ async function loadAIChatSessions(offset = 0) {
     if (STATE.project) params.set("project", STATE.project);
     if (jumpSid) params.set("focus_session_id", jumpSid);
     if (jumpEvId) params.set("focus_event_id", jumpEvId);
-    const res = await fetch("/api/channels/ai_chat/sessions?" + params.toString()).then(r => r.json());
+    const res = await _loadChannelData("/api/channels/ai_chat/sessions?" + params, "sessions");
     if (reqSeq !== _aiListReqSeq) return;
+    STATE.aiListError = null;
     STATE.aiSessionsData = res;
     const list = res.sessions || [];
     const resolvedSid = (res && res.resolved_session_id) || jumpSid || "";
@@ -2665,13 +2716,16 @@ async function loadAIChatSessions(offset = 0) {
       STATE.aiJumpFocusEventId = jumpEvId || null;
     }
     if (STATE.aiSelectedSessionId) {
+      if (isJump) STATE.showChatConfig = false;
       await openAIChatSession(STATE.aiSelectedSessionId, true, isJump ? jumpEvId : "");
     }
+  } catch (_) {
+    if (reqSeq === _aiListReqSeq) STATE.aiListError = {offset};
   } finally {
     if (reqSeq === _aiListReqSeq) {
       STATE.aiSessionLoading = false;
       renderChannels();
-      if (isJump) {
+      if (isJump && !STATE.aiListError && !STATE.aiTurnError) {
         _scrollJumpTargetIntoView("ai_chat", STATE.aiSelectedSessionId || "", jumpEvId);
       }
     }
@@ -2691,9 +2745,10 @@ async function openAIChatSession(sessionId, silent, focusEventId = "", offset = 
     STATE.aiSessionTurns = [];
     STATE.aiSessionTotalTurns = 0;
   }
-  STATE.showChatConfig = false;
-  STATE.showAiDetailMore = false;
+  STATE.aiTurnError = null;
   if (!silent) {
+    STATE.showChatConfig = false;
+    STATE.showAiDetailMore = false;
     STATE.aiSessionLoading = true;
     renderChannels();
   }
@@ -2701,11 +2756,15 @@ async function openAIChatSession(sessionId, silent, focusEventId = "", offset = 
     const qs = new URLSearchParams({ limit: "160" });
     if (offset > 0) qs.set("offset", String(offset));
     if (focusEventId) qs.set("focus_event_id", focusEventId);
-    const res = await fetch(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}/turns?` + qs.toString()).then(r => r.json());
+    const res = await _loadChannelData(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}/turns?` + qs, "turns");
     if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
       STATE.aiTurnOffset = res.offset || 0;
       STATE.aiSessionTurns = res.turns || [];
       STATE.aiSessionTotalTurns = Number(res.total_turns || STATE.aiSessionTurns.length);
+    }
+  } catch (_) {
+    if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
+      STATE.aiTurnError = {offset};
     }
   } finally {
     if (reqSeq === _aiTurnReqSeq && STATE.aiSelectedSessionId === sessionId) {
@@ -2771,10 +2830,7 @@ function _aiTurnSpeaker(turn, fallback) {
 }
 
 function copyAIChatThreadForAgent(title) {
-  if (STATE.showAiDetailMore) {
-    STATE.showAiDetailMore = false;
-    renderChannels();
-  }
+  if (STATE.showAiDetailMore) _closeChannelCopyMenu();
   if (STATE.aiSessionLoading) { showToast("对话仍在加载中，请稍候"); return; }
   const turns = STATE.aiSessionTurns || [];
   if (!turns.length) { showToast("当前会话暂无内容"); return; }
@@ -2991,6 +3047,7 @@ function setRawStreamDomain(dom) {
 function setClipboardTab(tab) {
   const next = tab === "saved" || tab === "history" ? tab : "history";
   const closed = _closeAllChannelPopovers();
+  if (STATE.clipboardTab !== next) STATE.rawStreamSub = "all";
   STATE.clipboardTab = next;
   if (next === "history") STATE.clipboardBoard = "all";
   STATE.rawJumpFocusEventId = null;
@@ -3300,11 +3357,7 @@ async function copyRawStreamEventForAgent(eventId) {
 }
 
 async function copyRawStreamBodyOnly(eventId) {
-  if (STATE.showVoiceMoreMenu || STATE.showClipDetailMore) {
-    STATE.showVoiceMoreMenu = false;
-    STATE.showClipDetailMore = false;
-    renderChannels();
-  }
+  if (STATE.showVoiceMoreMenu || STATE.showClipDetailMore) _closeChannelCopyMenu();
   const items = ((STATE.rawStreamData || {}).items || []);
   const it = items.find(x => x.id === eventId);
   if (!it) return;
@@ -3765,7 +3818,7 @@ function renderWindowFocusWorkspace(ch) {
             <span style="font-size:11.5px;color:var(--muted);">展示最近 ${items.length} 条片段</span>
           </div>
 
-          <div class="list" style="margin-bottom:0;">
+          <div class="list window-stream" style="margin-bottom:0;">
             ${STATE.rawStreamLoading && !items.length
               ? `<div class="empty">加载专注记录中…</div>`
               : (grouped.length
@@ -4388,7 +4441,7 @@ function renderBrowserWorkspace(ch) {
                                 <span class="chip" style="height:18px;font-size:10px;padding:0 6px;">${esc(_rawKindLabel(it.kind))}</span>
                               </div>
                               <div class="feed-sub">
-                                ${dom ? `<span class="mono" style="flex:none;">${esc(dom)}</span>` : ""}
+                                ${dom ? `<span class="mono feed-sub-clip" title="${esc(dom)}">${esc(dom)}</span>` : ""}
                                 ${it.browser ? `<span style="flex:none;">· ${esc(it.browser)}</span>` : ""}
 
                                 ${it.project ? `<span style="color:var(--accent);flex:none;">· ${esc(it.project)}</span>` : ""}
@@ -4813,8 +4866,14 @@ function _aiPager(kind, offset, size, total) {
 }
 
 
+function _aiLoadRetry(action, offset, label) {
+  return `<div class="empty" role="alert"><strong>${label}加载失败</strong>
+    <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="${action}" data-offset="${Number(offset)}">重试</button></div>`;
+}
+
 function renderAIChatWorkspace(ch) {
-  const sData = STATE.aiSessionsData || { total_sessions: 0, total_turns: (ch.counts || {}).total || 0, by_provider: {}, sessions: [] };
+  // A previous page may belong to different filters. Keep the cache, hide stale results.
+  const sData = (!STATE.aiListError && STATE.aiSessionsData) || { total_sessions: 0, total_turns: (ch.counts || {}).total || 0, by_provider: {}, sessions: [] };
   const sessions = sData.sessions || [];
   const byProv = sData.by_provider || {};
   const provEntries = Object.entries(byProv);
@@ -4826,6 +4885,10 @@ function renderAIChatWorkspace(ch) {
     rightHtml = _aiWebPanel();
   } else if (STATE.showChatConfig) {
     rightHtml = renderFirstPartySettingsDrawer(ch);
+  } else if (STATE.aiListError) {
+    rightHtml = "";
+  } else if (STATE.aiTurnError) {
+    rightHtml = _aiLoadRetry("ai-turn-page", STATE.aiTurnError.offset, "对话");
   } else if (cur) {
     const isMixed = cur.privacy_state === "mixed" || ((cur.shareable_count || 0) > 0 && (cur.local_only_count || 0) > 0);
     const isAllow = cur.privacy_tier !== "local_only";
@@ -5017,6 +5080,7 @@ function renderAIChatWorkspace(ch) {
         <div class="mid-scroll">
           ${STATE.aiSessionLoading && !sessions.length
             ? _rmSkeletonListHtml(6)
+            : STATE.aiListError ? _aiLoadRetry("ai-list-page", STATE.aiListError.offset, "会话列表")
             : (sessions.length
                 ? sessions.map(s => {
                     const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig && !STATE.aiShowSources;
@@ -5101,7 +5165,7 @@ function renderCalendarWorkspace(ch) {
               <div class="cal-sync-receipt">
                 <span>最近同步${lastCalSync.syncedAtMs ? `（${esc(fmtTimeShort(lastCalSync.syncedAtMs))}）` : ""}：${esc(lastCalSync.note || "")}</span>
               </div>` : "";
-            const showOnboarding = (data.total || 0) === 0 && !items.length && !hasCalFilters;
+            const showOnboarding = !rawErr && (data.total || 0) === 0 && !items.length && !hasCalFilters;
             if (showOnboarding) {
               return `
                 <div class="list" style="max-width:640px;width:100%;margin:28px auto 0;">
@@ -5462,8 +5526,10 @@ function renderClipboardWorkspace(ch) {
     selectAction: "set-raw-privacy",
     source: "clipboard",
   });
-  const showBoardDropdown = activeTab === "saved" && boardEntries.length > 0;
-  const showTypeDropdown = !showBoardDropdown && subEntries.length > 1;
+  const showBoardDropdown = activeTab === "saved" &&
+    (boardEntries.length > 0 || (STATE.clipboardBoard && STATE.clipboardBoard !== "all"));
+  const showTypeDropdown = !showBoardDropdown &&
+    (subEntries.length > 1 || (STATE.rawStreamSub && STATE.rawStreamSub !== "all"));
   const activeBoardLbl = STATE.clipboardBoard && STATE.clipboardBoard !== "all" ? STATE.clipboardBoard : "全部看板";
   const activeTypeLbl = STATE.rawStreamSub && STATE.rawStreamSub !== "all" ? _subFacetLabel(STATE.rawStreamSub) : "全部类型";
   const leftFacetPopHtml = showBoardDropdown
@@ -6616,8 +6682,10 @@ async function _warehouseSyncOne(ch) {
     && typeof syncCalendarViaNativeEventKit === "function"
   ) {
     try {
-      await syncCalendarViaNativeEventKit(ch.plugin_id || "", true);
-      return { ok: true, detail: "" };
+      const res = await syncCalendarViaNativeEventKit(ch.plugin_id || "", true);
+      if (res?.ok) return { ok: true, detail: "" };
+      const pending = res?.status === "primer_opened";
+      return { ok: false, detail: res?.note || (pending ? "等待日历授权" : "系统日历同步未完成") };
     } catch (err) {
       return { ok: false, detail: String((err && err.message) || err || "日历同步失败") };
     }
@@ -6646,7 +6714,8 @@ async function _warehouseSyncOne(ch) {
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) return { ok: false, detail: String(data.detail || `HTTP ${r.status}`) };
-      return { ok: true, detail: "" };
+      const issue = channelSyncIssue(data.report);
+      return { ok: !issue, detail: issue };
     } catch (err) {
       return { ok: false, detail: String((err && err.message) || err || "同步失败") };
     }
@@ -6695,7 +6764,7 @@ function _renderWarehouseSkeletonHtml(showSlowNote) {
         </div>
         <div class="wh-sk-bars">${bars}</div>
         <div style="display:flex;justify-content:flex-end;"><span class="rm-sk" style="height:12px;width:62px;"></span></div>
-        <div class="wh-sk-rate" style="display:flex;justify-content:flex-end;"><span class="rm-sk" style="height:12px;width:30px;"></span></div>
+        <div class="wh-sk-rate"><span class="rm-sk" style="height:12px;width:30px;"></span></div>
         <div></div>
       </div>`;
   }).join("");
@@ -7270,11 +7339,14 @@ function _scheduleVoiceBackfillPoll() {
   }, 1800);
 }
 
+let _voicePolicyReadSeq = 0;
+
 async function _refreshVoiceICloudModalData() {
+  const seq = ++_voicePolicyReadSeq;
   try {
     const r = await fetch("/api/channels/voice/icloud-policy");
     const data = await r.json().catch(() => ({}));
-    if (!r.ok || !data || typeof data !== "object") return;
+    if (seq !== _voicePolicyReadSeq || !r.ok || !data || typeof data !== "object") return;
     if (data.voice_icloud && typeof data.voice_icloud === "object") {
       STATE.voiceICloud = { ...(data.policy || {}), ...data.voice_icloud };
     } else if (data.policy && typeof data.policy === "object") {
@@ -7306,6 +7378,7 @@ async function _saveVoiceICloudPolicy(patch) {
       showToast(`保存失败：${data.detail || `HTTP ${r.status}`}`);
       return;
     }
+    ++_voicePolicyReadSeq;
     if (data.voice_icloud && typeof data.voice_icloud === "object") {
       STATE.voiceICloud = { ...(data.policy || {}), ...data.voice_icloud };
     } else if (data.policy && typeof data.policy === "object") {
@@ -7862,8 +7935,15 @@ function _renderWarehouseConfigModal() {
   if (draft) {
     const top = document.createElement("template");
     top.innerHTML = html;
-    body.querySelector(".wh-cfg-top").replaceWith(top.content.querySelector(".wh-cfg-top"));
-    _updateBrowserSync(draft);
+    const current = body.querySelector(".wh-cfg-top");
+    const next = top.content.querySelector(".wh-cfg-top");
+    _updateBrowserSync(draft, next);
+    if (!current.isEqualNode(next)) {
+      const active = document.activeElement;
+      const action = current.contains(active) && active.dataset.whCfgAction;
+      current.replaceWith(next);
+      if (action) next.querySelector(`[data-wh-cfg-action="${action}"]:not(:disabled)`)?.focus({preventScroll:true});
+    }
     return;
   }
   patchInnerHtmlPreservingState(body, html);

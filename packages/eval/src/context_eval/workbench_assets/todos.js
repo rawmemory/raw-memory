@@ -274,6 +274,9 @@
     try {
       const c=await api(taskPath(id));
       if (n!==focus || STATE.tab!=="todos" || selected!==id) return;
+      // Keep keyboard focus, text selection and expanded evidence when a
+      // background poll returns the same task. Always render actual changes.
+      const changed=!quiet || JSON.stringify(current)!==JSON.stringify(c);
       current=c;
       const old=data.items.find(i=>i.id===id);
       if (old && (old.version!==c.version || old.unavailable!==c.unavailable || old.status!==c.status)) {
@@ -281,7 +284,7 @@
         if (followUpdate(c)) filters();
         paintList({pick:false});
       }
-      page.innerHTML=detail(c);
+      if (changed) page.innerHTML=detail(c);
       if (active.includes(c.status) || c.attempts.some(a=>active.includes(a.status))) {
         poll=setTimeout(()=>showDetail(id,true),1200);
       }

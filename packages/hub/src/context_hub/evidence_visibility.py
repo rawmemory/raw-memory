@@ -41,11 +41,13 @@ def episode_scope_sql(alias: str = "episodes", *, at_ms: int | None = None) -> s
     return evidence_sql("episode", alias, at_ms=at_ms)
 
 
-def link_scope_sql() -> str:
-    """Avoid exposing an inaccessible endpoint through a neighbor's link metadata."""
+def link_scope_sql(*, history: bool = False) -> str:
+    """Only related() rechecks historical eligibility before returning each neighbor."""
+    scope = raw_scope_sql("target", at_ms=None if history else now_ms())
     return " AND ".join(
         f"EXISTS (SELECT 1 FROM raw_events target WHERE target.id=links.{key} "
-        f"AND target.deleted=0 AND {raw_scope_sql('target')})"
+        f"AND target.deleted=0 AND {scope} "
+        "AND (target.source!='voice' OR rm_voice_allowed(target.event_json,target.body_text,target.privacy_tier)>=1))"
         for key in ("src_id", "dst_id")
     )
 
@@ -264,6 +266,16 @@ def _visible_evidence_ids(
     return allowed
 
 
+def visible_event_links(conn: sqlite3.Connection, source: str, links: Any) -> list[dict]:
+    """Check embedded producer links in bounded ID batches, including the source."""
+    if not isinstance(links, list):
+        return []
+    valid = [link for link in links if isinstance(link, dict) and isinstance(link.get("target_id"), str)]
+    ids = {link["target_id"] for link in valid}
+    allowed = _visible_evidence_ids(conn, ids | {source}, allow_dialogue_fact=True)
+    return [link for link in valid if link["target_id"] in allowed] if source in allowed else []
+
+
 def visible_profiles(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
     """Profile text is not attributed per sentence. One withheld citation hides the row.
 
@@ -310,13 +322,16 @@ def withheld_project_refs(
         hidden = {r["project"] for r in profiles} - {
             r["project"] for r in visible_profiles(conn, profiles)
         }
-    # Prefer a visible raw event. Expired or deleted material cannot establish visibility.
+    # A derivative may outlive its citations. Check their current visibility
+    # at the same instant as direct evidence, only for the requested projects.
+    now = now_ms()
     clauses = {
-        "raw_events": "deleted=0 AND source!='vault' AND source NOT LIKE 'vault.%' "
-        "AND (valid_until IS NULL OR valid_until>:now)",
-        "episodes": "1",
-        "decisions": "status='active'",
-        "memories": "deleted=0 AND needs_review=0",
+        "raw_events": "deleted=0 AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
+        "AND (valid_until IS NULL OR valid_until>:now) "
+        "AND (source!='voice' OR rm_voice_allowed(event_json,body_text,privacy_tier)>=2)",
+        "episodes": episode_scope_sql(at_ms=now),
+        "decisions": "status='active' AND " + evidence_sql("decision", at_ms=now),
+        "memories": "needs_review=0 AND " + evidence_sql("memory", at_ms=now),
     }
     any_seen = " OR ".join(
         f"EXISTS(SELECT 1 FROM {table} WHERE project=p.name)" for table in clauses
@@ -331,7 +346,7 @@ def withheld_project_refs(
         for r in conn.execute(
             "WITH p(name) AS (SELECT value FROM json_each(:slugs)) "
             f"SELECT name FROM p WHERE NOT ({visible}) AND ({any_seen})",
-            {"slugs": names, "now": now_ms()},
+            {"slugs": names, "now": now},
         )
     )
     return hidden

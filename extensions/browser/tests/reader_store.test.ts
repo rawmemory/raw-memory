@@ -193,3 +193,19 @@ it('retries the disabled record after freeing space, never drops the corrupt bac
   expect(local[SPOOL_STORAGE_KEY]).toEqual([]);
   expect(state.web).toBe(false);
 });
+
+it('retires a stale consent scope before showing opt-in after a missed permission change', async () => {
+  const { state, control, local, spool } = fixture({ ...valid, readerShare: true });
+  state.web = false;
+  local[SPOOL_STORAGE_KEY] = [{ kind: 'excerpt' }];
+  local[SPOOL_STORAGE_KEY + '_lost'] = 4;
+  await control.reconcileAccess();
+  expect(readerSettings(local[key], true).enabled).toBe(false);
+  expect(await spool.list()).toEqual([]);
+  expect(await spool.lost()).toBe(0);
+  state.web = true;
+  expect(await control.enable({})).toBe(true);
+  const next = readerSettings(local[key], true);
+  expect(next.readerShare).toBe(false);
+  expect(next.readerSession).not.toBe(session);
+});

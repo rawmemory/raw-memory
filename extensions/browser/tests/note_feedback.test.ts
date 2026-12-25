@@ -109,3 +109,13 @@ describe('Note feedback', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+it('dismisses the focused receipt with Escape without invoking undo', () => {
+  const revoke = vi.fn(async () => true);
+  beginNoteFeedback().confirm('page', false, revoke);
+  const { host, button } = receipt();
+  button.focus();
+  button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  expect(host.isConnected).toBe(false);
+  expect(revoke).not.toHaveBeenCalled();
+});

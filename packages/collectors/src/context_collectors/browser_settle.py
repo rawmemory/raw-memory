@@ -6,7 +6,6 @@ import hashlib
 import json
 import sqlite3
 import time
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +51,7 @@ class LateVisits:
             self.pending = {
                 key: value for key, value in saved.items()
                 if isinstance(key, str) and key.isascii() and key.isdecimal() and len(key) <= 19
-                and 0 < int(key) < 2**63 and isinstance(value, str) and len(value) == 64
+                and not key.startswith("0") and int(key) < 2**63 and isinstance(value, str) and len(value) == 64
             }
         self.retries: set[str] = set()
 
@@ -84,12 +83,14 @@ class LateVisits:
         if not ids:
             return []
         slots = ",".join("?" for _ in ids)
-        rows = conn.execute(f"{select} WHERE v.id IN ({slots}) LIMIT ?", (*ids, _LIMIT + 1)).fetchall()
-        # Discard visits missing from the live snapshot or with ambiguous annotations.
-        counts = Counter(str(row["visit_id"]) for row in rows)
-        self.retries = {key for key in self.pending if counts[key] == 1 and len(rows) <= _LIMIT}
+        # There are at most _LIMIT requested IDs. Reject ambiguity per
+        # visit so duplicates cannot displace unrelated settled rows.
+        rows = conn.execute(
+            f"{select} WHERE v.id IN ({slots}) GROUP BY v.id HAVING COUNT(*)=1 ORDER BY v.id", ids
+        ).fetchall()
+        self.retries = {str(row["visit_id"]) for row in rows}
         self.pending = {key: self.pending[key] for key in self.retries}
-        return [row for row in rows if str(row["visit_id"]) in self.retries]
+        return rows
 
     def proof(self, row: sqlite3.Row, t_start: int) -> str | None:
         if (not self.policy or row["synced_visit"] or not isinstance(row["url"], str)
@@ -106,7 +107,9 @@ class LateVisits:
             if len(self.pending) > _LIMIT:
                 del self.pending[min(self.pending, key=int)]
 
-    def emit(self, sink: HubSink, name: str, events: list[RawEventIn]) -> dict[str, int]:
+    def emit(
+        self, sink: HubSink, name: str, events: list[RawEventIn], aliases: dict[str, str],
+    ) -> dict[str, int]:
         # Serialize absence checks with local ingest, including checkpoint retries
         # after a crash. A prior page or search excludes the entire visit.
         with self.store.batch_write(), self.store.read_snapshot() as conn:
@@ -115,14 +118,14 @@ class LateVisits:
             refused = {
                 str(ev.context["visit_id"]) for ev in events
                 if str(ev.context["visit_id"]) in self.retries
-                and (not allowed or not _absent(conn, ev)
+                and (not allowed or not _absent(conn, ev, aliases)
                      or resolve_privacy_tier(ev.model_dump(), rules)[0] != "shareable")
             }
             events[:] = [ev for ev in events if str(ev.context["visit_id"]) not in refused]
             return sink.emit_batch(name, events)
 
 
-def _absent(conn: sqlite3.Connection, event: RawEventIn) -> bool:
+def _absent(conn: sqlite3.Connection, event: RawEventIn, aliases: dict[str, str]) -> bool:
     # Grouped pages retain child timestamps, unless deletion scrubbed the
     # evidence. Treat ambiguity as prior delivery. idx_raw_source_time bounds this.
     at = event.t_start
@@ -137,7 +140,9 @@ def _absent(conn: sqlite3.Connection, event: RawEventIn) -> bool:
           ) END LIMIT 1""", (at - _WINDOW_MS, at, at, vid, vid, at, vid)).fetchone():
         return False
     prov = event.provenance.model_dump()
-    for sid in {prov["source_id"], prov["source_id"].partition(":v")[0]}:
+    identity = prov["source_id"]
+    visits = {identity, aliases.get(identity, identity)}
+    for sid in visits | {value.partition(":v")[0] for value in visits}:
         key = {"id": "", "source": "browser", "provenance": {**prov, "source_id": sid}}
         if deleted(conn, key) or conn.execute(
             "SELECT 1 FROM raw_events WHERE source='browser' AND connector=? AND source_id=?",
