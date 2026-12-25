@@ -307,7 +307,7 @@ def test_zed_atomic_install_jsonc_preservation_and_uninstall(tmp_path: Path) -> 
     assert res["client"]["connected"] is True
     assert res["client"]["up_to_date"] is True
     assert res["client"]["needs_upgrade"] is False
-    assert res["client"]["scope_summary"] == DEFAULT_SCOPE_SUMMARY
+    assert res["client"]["scope_summary"] == "记忆读写 + 展开依据"
 
     assert cfg_path.with_name("settings.json.rawmemory.bak").is_file()
     parsed = json.loads(cfg_path.read_text(encoding="utf-8"))

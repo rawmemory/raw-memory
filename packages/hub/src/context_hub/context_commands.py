@@ -108,7 +108,8 @@ def run(args: argparse.Namespace) -> int:
     try:
         store = HubStore(root, read_only=True)
         try:
-            print(compact_json(_read(store, args)))
+            rendered = compact_json(_read(store, args))
+            print(compact_json({"paused": True, "items": []}) if paused(root) else rendered)
         finally:
             store.close()
     except HubStoreError as exc:

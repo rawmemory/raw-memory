@@ -58,6 +58,7 @@ from context_collectors.registry import get_channel_spec_by_source, list_channel
 from context_collectors.runtime import DirectHubSink, HubCheckpointStore, run_collector
 from context_collectors.window import WindowFocusCollector
 from context_hub import browser_context
+from context_hub.agent_pause import paused as agent_paused
 from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 from context_hub.browser_evidence import (
     browser_evidence,
@@ -10500,7 +10501,10 @@ def build_channels_and_vault_router(
                 workbench_url=_resolve_workbench_url(request),
                 profile=body.profile,
                 install_rule=body.install_rule,
-                install_skills=body.install_skills,
+                install_skills=(
+                    False if body.profile.strip().lower() == "brief"
+                    and "install_skills" not in body.model_fields_set else body.install_skills
+                ),
                 install_hook=body.install_hook,
             )
             _invalidate_agents_cache()
@@ -10546,9 +10550,11 @@ def build_channels_and_vault_router(
                 project=body.project,
                 workbench_url=wb_url,
             )
-            if body.include_pack
+            if body.include_pack and body.profile != "brief" and not agent_paused(root)
             else None
         )
+        if pack_preview is not None and agent_paused(root):
+            pack_preview = None
         return {
             "ok": bool(handshake.get("ok")),
             "handshake": handshake,

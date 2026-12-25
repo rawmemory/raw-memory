@@ -277,6 +277,7 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
     import functools
     import time
 
+    from .agent_pause import paused
     from .diagnostics_log import (
         DiagnosticsLogger,
         compact_traceback_frames,
@@ -295,11 +296,21 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
             tool_name = str(t_kwargs.get("name") or getattr(fn, "__name__", "unknown"))
             strict_vault = tool_name.startswith("vault_") or component == "mcp_vault"
 
+            memory_read = (
+                component == "mcp" and not strict_vault and tool_name != "get_curation_rules"
+                and getattr(t_kwargs.get("annotations"), "readOnlyHint", False)
+            )
+
             @functools.wraps(fn)
             def _guarded(*args: Any, **kwargs: Any):
                 t0 = time.perf_counter()
                 try:
+                    # Removing a client config cannot stop an existing stdio process.
+                    if memory_read and paused(data_dir):
+                        return {"paused": True, "items": []}
                     res = fn(*args, **kwargs)
+                    if memory_read and paused(data_dir):
+                        return {"paused": True, "items": []}
                 except Exception as exc:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     exc_type = type(exc).__name__
@@ -413,7 +424,20 @@ def build_mcp_server(
     _install_mcp_diagnostics_hook(mcp, Path(store.data_dir), component="mcp")
 
     # ---------------- MCP Resources (always privacy-filtered for agents) ----------------
+    def memory_resource(fn):
+        from functools import wraps
+
+        from .agent_pause import paused
+
+        @wraps(fn)
+        def read():
+            value = None if paused(store.data_dir) else fn()
+            return '{"paused":true}' if value is None or paused(store.data_dir) else value
+
+        return read
+
     @mcp.resource("context://now")
+    @memory_resource
     def resource_now() -> str:
         """Recent personal context activity overview across channels (privacy-filtered)."""
         return json.dumps(
@@ -428,6 +452,7 @@ def build_mcp_server(
         return load_curation_rules(store.data_dir)["rules_markdown"]
 
     @mcp.resource("context://projects")
+    @memory_resource
     def resource_projects() -> str:
         """Active projects, event volumes, and pending curation counts (privacy-filtered)."""
         return json.dumps(
@@ -437,6 +462,7 @@ def build_mcp_server(
         )
 
     @mcp.resource("context://memory-index")
+    @memory_resource
     def resource_memory_index() -> str:
         """Compact Prompt-Cache-stable, privacy-filtered Personal Memory Index."""
         from .md_memory_bridge import is_markdown_memory_active, render_markdown_hook_context

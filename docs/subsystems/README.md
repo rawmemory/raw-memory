@@ -53,6 +53,17 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   The full MCP profile exposes `raw_context` with `coverage`, `timeline`, `expand`,
   `exchange` and `around`. Use `GET /api/v2/context/around/{raw_id}?stamp=...`
   to read nearby turns, observing the returned before and after boundaries.
+  The local CLI hook, agent recall and expansion, stdio memory readers and
+  memory resources share the `agent_pause.py` check. Recheck before delivery,
+  including on already-open sessions. Local admin operations, collection and
+  independent Vault controls have their own authorization. Cloud briefs and
+  pinned expansion also honor the local pause. No cloud grant is revoked by it.
+  A damaged restore point must block injection and automatic reconfiguration.
+  Preserve the original. The Workbench reports the need for recovery.
+  The brief handshake checks the two declared read-only tools and zero resources.
+  The manual MCP templates and displayed tool list must match that test profile.
+  A handshake alone should never display an unrelated context pack.
+  Verify with `uv run pytest tests/test_agent_pause_reads.py tests/test_rec214_lightweight_agent_channel.py`.
   The opt-in local `brief` profile in `brief_mcp.py` opens the existing store read-only.
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
   Keep full pins in structuredContent. Give text-only clients a fresh per-row pair

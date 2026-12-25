@@ -218,7 +218,19 @@ print(res)
 }
 ```
 
-For a client that only needs a daily brief, set the manual stdio arguments to
+For a client that only needs a daily brief, open the local client's details in
+the Workbench and select **启用只读简报** or **切换到只读简报**. This changes the MCP
+layer for that client. Inspect CLI skills, startup hooks, rules and any separate
+connections individually. Restart the client and confirm that its Raw Memory MCP
+lists only `get_brief` and `expand_evidence`. An existing client process may
+retain its original tools until restarted.
+
+In **连接测试与上下文预览**, choose **只读简报** to verify the local server's two read-only tools
+and empty resource list. This test lists capabilities without retrieving a brief. The profile
+choice updates the MCP JSON and TOML examples, leaving installed clients alone.
+A preview under the separate lite option simulates a memory query and stays in the local UI.
+A successful handshake only checks the local server. Confirm the reopened client's tools too.
+To configure it manually, set the stdio arguments to
 `["mcp", "--profile", "brief"]` after verifying that the installed command lists this option.
 This opens an existing local index read-only. Call `get_brief(project="sample", budget=1000)`
 or omit the project for an overview. Use the `id` and `stamp` from the same item in
@@ -248,6 +260,22 @@ RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 "$RM_BIN/raw-memory" agent pause   # strips all injections; collectors & AutoDream keep running
 "$RM_BIN/raw-memory" agent resume  # restores exact pre-pause layers
 ```
+
+Local pause stops fresh hook injection and memory reads in supported CLI and
+stdio clients, including processes still running this version. It does not
+erase earlier messages or stop collectors. It does not revoke independent
+remote grants. Review those separately under remote connections. Start a new
+client conversation if prior material must stay out of its prompt.
+
+If the Workbench flags a damaged pause configuration, do not enable another
+layer or delete the pause file. Check access to `agent_pause_snapshot.json` in the
+Hub data directory. Restore only a verified, intact version from the same
+installation. A `.corrupt-*` file preserves damaged input for diagnosis.
+The only legacy flag that explicitly enables reads is the bare `{"paused":false}`.
+A false flag bundled with restore settings is ambiguous and blocks delivery.
+Bulk repair and pause leave explicitly disabled MCP entries untouched.
+Run `raw-memory agent audit` to check the state before resuming. If no verified
+version is available, leave access paused until the client settings can be reviewed.
 
 ---
 

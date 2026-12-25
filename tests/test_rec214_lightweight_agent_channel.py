@@ -693,6 +693,7 @@ const dom = new JSDOM(data.html, {
     win.__errs = [];
     win.__calls = [];
     win.__paused = false;
+    win.__damaged = false;
     win.__slimmed = false;
     win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
     win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
@@ -761,6 +762,12 @@ const dom = new JSDOM(data.html, {
       if (method !== 'GET' || u.includes('injection-preview')) win.__calls.push({ method, url: u, body });
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
 
+      if (u.startsWith('/api/agents/test')) {
+        const result = ok({ok: true, handshake:{ok:true, profile:body.profile, tool_count:2, latency_ms:2},
+          pack_preview:{hot_index_preview:"DELAYED_PREVIEW"}});
+        if (win.__delayPreview) return new Promise(resolve=>{ win.__finishPreview=()=>resolve(result); });
+        return result;
+      }
       if (u.startsWith('/api/v1/connect/local/pause')) {
         win.__paused = true;
         return ok({ ok: true, paused: true, paused_clients: ['claude_code', 'claude_desktop'], freed_tokens: 5631 });
@@ -800,6 +807,7 @@ const dom = new JSDOM(data.html, {
             total_count: cls.length,
             connected_names: cls.filter((c) => c.connected).map((c) => c.name),
             paused: win.__paused,
+            pause_recovery_required: Boolean(win.__damaged),
             total_startup_tokens: totalTok,
             legacy_4layer_count: legCnt,
             clients: cls,
@@ -818,6 +826,8 @@ const dom = new JSDOM(data.html, {
           dream_status: { due: false, memory_index_lines: 30, memory_index_max_lines: 200, new_pending_episodes: 0 },
           clients: cls,
           tools: [{ name: 'recall', group: 'read', desc: '召回记忆' }],
+          tools_brief: [{ name:'get_brief',group:'read' },{ name:'expand_evidence',group:'read' }],
+          brief_json: 'brief-template', brief_toml: 'brief-block',
           cli_skill_snippet: '---\nname: raw-memory\n---',
           universal_json: '{}',
           codex_toml: '',
@@ -862,6 +872,17 @@ async function run() {
   agTab.querySelector('[data-ag-action="toggle-client-detail"][data-client-id="claude_code"]')?.click();
   await new Promise((r) => setTimeout(r, 40));
   const layerSwitchCount = agTab.querySelectorAll('.chub-layer-row .md-switch').length;
+  const limited = agTab.querySelector('[data-ag-action="toggle-layer"][data-client-id="claude_code"][data-layer="mcp"][data-next-val="brief"]');
+  limited?.click();
+  await new Promise((r) => setTimeout(r, 80));
+  await w.runAgentHandshakeTest(true);
+  const selected = agTab.querySelector('#agentTestProfile')?.value;
+  const readOnlyTest = selected === 'brief' && agTab.textContent.includes('brief-template')
+    && agTab.textContent.includes('get_brief') && agTab.textContent.includes('expand_evidence')
+    && !agTab.textContent.includes('DELAYED_PREVIEW') && w.__calls.some(c=>c.url.endsWith('/agents/test')
+      && c.body.profile === 'brief' && c.body.include_pack === false && !('query' in c.body));
+  const briefOnly = w.__calls.some((r) => r.url.includes('/local/layers') &&
+    r.body?.client_id === 'claude_code' && r.body.mcp_profile === 'brief' && Object.keys(r.body).length === 2);
   agTab.querySelector('[data-ag-action="toggle-layer"][data-client-id="claude_code"][data-layer="mcp"]')?.click();
   await new Promise((r) => setTimeout(r, 80));
 
@@ -874,11 +895,25 @@ async function run() {
   const modalClosed = !agTab.querySelector('.chub-preview-modal');
 
   // 4. Toggle Clean-Room Pause ON -> verify paused banner + header switch + `#today` status tag + M3 CTA invariant
+  const select = agTab.querySelector('#agentTestProfile');
+  select.value = 'lite';
+  select.dispatchEvent(new w.Event('change', {bubbles:true}));
+  w.__delayPreview = true;
+  const delayed = w.runAgentHandshakeTest(false);
   agTab.querySelector('.md-switch[data-ag-action="toggle-clean-room"]')?.click();
   await new Promise((r) => setTimeout(r, 120));
+  w.__finishPreview();
+  await delayed;
+  const guardedPreview = !agTab.textContent.includes('DELAYED_PREVIEW') &&
+    !agTab.querySelector('[data-ag-action="run-handshake"]:enabled') && !w.STATE?.agentsTest;
   const pausedBannerVisible = Boolean(agTab.querySelector('.chub-paused-banner'));
   const pauseSwitchOn = Boolean(agTab.querySelector('.md-switch.on[data-ag-action="toggle-clean-room"]'));
 
+  w.__damaged = true;
+  await w.loadAgents(true);
+  const recoveryBanner = agTab.querySelector('.chub-paused-banner')?.textContent.includes('暂停配置');
+  const blockedResume = agTab.querySelector('.md-switch[data-ag-action="toggle-clean-room"]')?.disabled;
+  const noResumeCTA = !agTab.querySelector('.chub-paused-banner [data-ag-action="toggle-clean-room"]');
   w.switchTab('today');
   await new Promise((r) => setTimeout(r, 120));
   const todayTab = doc.getElementById('tab-today');
@@ -900,6 +935,7 @@ async function run() {
     modalHasSkillPath: modalText.includes('~/.claude/skills/raw-memory/SKILL.md'),
     modalClosed,
     pausedBannerVisible,
+    briefOnly, recoveryBanner, blockedResume, noResumeCTA, readOnlyTest, guardedPreview,
     pauseSwitchOn,
     todayPausedChip,
     todayFilledLabels,
@@ -935,6 +971,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["modalHasSkillPath"] is True
     assert out["modalClosed"] is True
     assert out["pausedBannerVisible"] is True
+    assert out["readOnlyTest"] and out["guardedPreview"]
+    assert out["briefOnly"] and out["recoveryBanner"] and out["blockedResume"] and out["noResumeCTA"]
     assert out["pauseSwitchOn"] is True
     assert out["todayPausedChip"] == "已暂停注入"
     assert out["todayFilledLabels"] == []

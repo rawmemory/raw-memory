@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .agent_pause import PAUSE_SNAPSHOT_FILENAME as PAUSE_SNAPSHOT_FILENAME
+from .agent_pause import paused as is_agent_injection_paused
 from .atomic_io import atomic_write_json, atomic_write_text, ensure_valid_tempdir
 from .curation_rules import build_curator_prompt, build_dream_prompt
 from .diagnostics_log import package_version
@@ -23,23 +25,6 @@ from .mcp_server import default_data_dir, execute_expand, execute_recall, run_st
 from .models import classify_transcript_verification
 from .store import HubStore, HubStoreError
 from .wiki_v6 import lint_wiki_v6, render_memory_md_v6, run_stage1_prescreen
-
-PAUSE_SNAPSHOT_FILENAME = "agent_pause_snapshot.json"
-
-
-def is_agent_injection_paused(data_dir: Path) -> bool:
-    """Fast (<1ms), zero-DB check for Clean-Room Pause state (`agent_pause_snapshot.json`)."""
-    snap_path = Path(data_dir).expanduser() / PAUSE_SNAPSHOT_FILENAME
-    if not snap_path.is_file():
-        return False
-    try:
-        raw = snap_path.read_text(encoding="utf-8").strip()
-        if not raw:
-            return False
-        obj = json.loads(raw)
-        return isinstance(obj, dict) and bool(obj.get("paused"))
-    except Exception:
-        return False
 
 
 def _short_date(ms: Any) -> str:
@@ -474,10 +459,13 @@ def _format_expand_plain(payload: dict[str, Any], *, budget: int = 800) -> tuple
 
 def _format_agent_audit_plain(report: dict[str, Any]) -> str:
     paused = bool(report.get("paused"))
+    state = "ON (local reads paused)" if paused else "OFF"
+    if report.get("pause_recovery_required"):
+        state = "ON (recovery required). Check agent_pause_snapshot.json and restore a verified backup."
     total_tok = int(report.get("total_startup_tokens") or 0)
     legacy_cnt = int(report.get("legacy_4layer_count") or 0)
     lines = [
-        f"Raw Memory Agent Audit · Clean-Room Pause: {'ON (all injections stripped)' if paused else 'OFF'}",
+        f"Raw Memory Agent Audit · Clean-Room Pause: {state}",
         f"  Connected: {report.get('connected_count', 0)}/{report.get('detected_count', 0)} detected "
         f"| Total startup bill: ~{total_tok} tokens | Legacy heavy clients: {legacy_cnt}",
     ]
@@ -486,7 +474,7 @@ def _format_agent_audit_plain(report: dict[str, Any]) -> str:
         tok = int(tb.get("startup_tokens") or 0)
         mode = str(c.get("channel_mode") or "disconnected")
         det = "detected" if c.get("detected") else "not-found"
-        flag = " [LEGACY -> run `raw-memory agent slim`]" if tb.get("is_legacy_4layer") else ""
+        flag = " [LEGACY -> run `raw-memory agent slim`]" if tb.get("is_legacy_4layer") and not paused else ""
         lines.append(f"  - {c['id']:14s} ({det:9s}) mode={mode:13s} ~{tok:4d} tok{flag}")
         for fpath in c.get("modified_files") or []:
             lines.append(f"      file: {fpath}")
@@ -620,6 +608,8 @@ def _render_hook_context_output(
             finally:
                 store.close()
 
+    if is_agent_injection_paused(root):
+        return "{}" if fmt in {"claude", "antigravity"} else ""
     if fmt == "claude":
         if not hot_md.strip():
             return "{}"
@@ -1512,6 +1502,17 @@ def _maybe_notify_cli_update(args: argparse.Namespace) -> None:
         )
 
 
+def _emit_paused(args: argparse.Namespace) -> None:
+    print('{"paused":true,"items":[]}' if args.as_json else "Agent memory paused.")
+
+
+def _emit_agent_read(args: argparse.Namespace, text: str, **kwargs: Any) -> None:
+    if is_agent_injection_paused(args.data_dir):
+        _emit_paused(args)
+    else:
+        print(text, **kwargs)
+
+
 def _dispatch_cli_args(args: argparse.Namespace) -> int:
     if args.command in ("brief", "context"):
         from .context_commands import run
@@ -1661,6 +1662,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if args.command in ("recall", "expand") and is_agent_injection_paused(args.data_dir):
+        _emit_paused(args)
+        return 0
+
     if args.command == "recall":
         from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
 
@@ -1690,10 +1695,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     out_obj["estimated_tokens"] = estimate_text_tokens(
                         json.dumps(out_obj, ensure_ascii=False, separators=(",", ":"))
                     )
-                    print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+                    _emit_agent_read(args, json.dumps(out_obj, ensure_ascii=False, indent=2))
                 else:
                     rendered, _, _ = _format_recall_plain(payload, budget=budget, brief=bool(args.brief))
-                    print(rendered)
+                    _emit_agent_read(args, rendered)
                 return 0
             empty_payload = {
                 "ok": True,
@@ -1707,9 +1712,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 "hint": "No Raw Memory database found yet.",
             }
             if args.as_json:
-                print(json.dumps(empty_payload, ensure_ascii=False, indent=2))
+                _emit_agent_read(args, json.dumps(empty_payload, ensure_ascii=False, indent=2))
             else:
-                print("[0 hits · ~0 tokens] (No Raw Memory database yet)")
+                _emit_agent_read(args, "[0 hits · ~0 tokens] (No Raw Memory database yet)")
             return 0
         store = HubStore(root, read_only=True)
         try:
@@ -1724,9 +1729,9 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             )
         except HubStoreError as exc:
             if args.as_json:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                _emit_agent_read(args, json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
             else:
-                print(f"Error: {exc}", file=sys.stderr)
+                _emit_agent_read(args, f"Error: {exc}", file=sys.stderr)
             return 1
         finally:
             store.close()
@@ -1736,10 +1741,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             out_obj["estimated_tokens"] = estimate_text_tokens(
                 json.dumps(out_obj, ensure_ascii=False, separators=(",", ":"))
             )
-            print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+            _emit_agent_read(args, json.dumps(out_obj, ensure_ascii=False, indent=2))
         else:
             rendered, _, _ = _format_recall_plain(payload, budget=budget, brief=bool(args.brief))
-            print(rendered)
+            _emit_agent_read(args, rendered)
         return 0
 
     if args.command == "expand":
@@ -1763,29 +1768,30 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 except HubStoreError as exc:
                     exit_code = 2 if exc.status == 403 else 1
                     if args.as_json:
-                        print(json.dumps({"ok": False, "error": str(exc), "id": args.id}, ensure_ascii=False, indent=2))
+                        _emit_agent_read(args, json.dumps({"ok": False, "error": str(exc), "id": args.id}, ensure_ascii=False, indent=2))
                     else:
-                        print(f"Error: {exc}", file=sys.stderr)
+                        _emit_agent_read(args, f"Error: {exc}", file=sys.stderr)
                     return exit_code
                 if md_payload is not None:
                     if args.as_json:
-                        print(json.dumps({"ok": True, **md_payload}, ensure_ascii=False, indent=2))
+                        _emit_agent_read(args, json.dumps({"ok": True, **md_payload}, ensure_ascii=False, indent=2))
                     else:
                         rendered, _ = _format_expand_plain(md_payload, budget=budget)
-                        print(rendered)
+                        _emit_agent_read(args, rendered)
                     return 0
             msg = f"Record not found (database does not exist at {db_path})"
             if args.as_json:
-                print(json.dumps({"ok": False, "error": "not_found", "message": msg, "id": args.id}, ensure_ascii=False, indent=2))
+                _emit_agent_read(args, json.dumps({"ok": False, "error": "not_found", "message": msg, "id": args.id}, ensure_ascii=False, indent=2))
             else:
-                print(f"Error: {msg}", file=sys.stderr)
+                _emit_agent_read(args, f"Error: {msg}", file=sys.stderr)
             return 1
         store = HubStore(root, read_only=True)
         try:
             if _check_privacy_blocked(store, args.id, kind=args.kind):
                 msg = f"Access denied: record `{args.id}` is local_only or vault-protected and cannot be read in agent mode."
                 if args.as_json:
-                    print(
+                    _emit_agent_read(
+                        args,
                         json.dumps(
                             {"ok": False, "error": "blocked_privacy", "message": msg, "id": args.id},
                             ensure_ascii=False,
@@ -1793,7 +1799,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                         )
                     )
                 else:
-                    print(f"Error [privacy]: {msg}", file=sys.stderr)
+                    _emit_agent_read(args, f"Error [privacy]: {msg}", file=sys.stderr)
                 return 2
             payload = execute_expand(
                 store,
@@ -1809,7 +1815,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             err_code = "blocked_privacy" if exc.status == 403 else "not_found"
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:
-                print(
+                _emit_agent_read(
+                    args,
                     json.dumps(
                         {"ok": False, "error": err_code, "message": str(exc), "id": args.id},
                         ensure_ascii=False,
@@ -1817,7 +1824,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     )
                 )
             else:
-                print(f"Error: {exc}", file=sys.stderr)
+                _emit_agent_read(args, f"Error: {exc}", file=sys.stderr)
             return exit_code
         finally:
             store.close()
@@ -1827,10 +1834,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             out_obj["estimated_tokens"] = estimate_text_tokens(
                 json.dumps(out_obj, ensure_ascii=False, separators=(",", ":"))
             )
-            print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+            _emit_agent_read(args, json.dumps(out_obj, ensure_ascii=False, indent=2))
         else:
             rendered, _ = _format_expand_plain(payload, budget=budget)
-            print(rendered)
+            _emit_agent_read(args, rendered)
         return 0
 
     if args.command == "remember":
