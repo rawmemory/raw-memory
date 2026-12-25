@@ -15,7 +15,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, NamedTuple, get_args
 
 from context_hub.local_turns import occurrence_id
 from context_hub.models import RawEventIn
@@ -86,7 +86,8 @@ def _index(
         if isinstance(sid, str):
             digest = blob or (_digest(inline) if isinstance(inline, str) else None)
             known[_key(connector, sid)] = _Entry(deleted, stamp, digest, role, order)
-        dates.add(stamp)
+        if not deleted:
+            dates.add(stamp)
     # A restored withdrawal has no raw_events row or reliable date. Preserve
     # the active index when present and never infer a date from a tombstone.
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone():
@@ -287,30 +288,62 @@ def _resolve_echoes(entries: list, known: dict[str, _Entry]) -> None:
             entry[0], entry[1], entry[6] = matches[0]
 
 
+class _Observation(NamedTuple):
+    at: int
+    body: str
+    role: str
+    order: int | None
+    subagent: bool
+    owner: bool
+    reused: bool
+
+
 def _accept(
-    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict,
-    stats: Counter, counts: Counter,
+    entries: list, known: dict[str, _Entry], seen: dict[str, _Observation | None], stats: Counter,
+    deferred: list | None = None,
 ) -> None:
-    # A legacy index can hold either of two user inputs at a reused
-    # step. Reserve its original key for the matching timestamp.
-    primary = {
-        item[0] for item in entries if len(item) == 8
-        and item[0] in known and known[item[0]].at == item[1]
-    }
-    for key, stamp, sub, owner, digest, role, order, *alternate in entries:
+    for entry in entries:
+        key, stamp, sub, owner, digest, role, order, *alternate = entry
         row = known.get(key)
-        version = stamp, digest, role
+        # The original user step may be in a different tracked transcript.
+        # Let its matching timestamp claim the primary ID first. A lone
+        # timestamp mismatch must still surface as a fidelity gap.
+        if (deferred is not None and alternate and row and row.at and row.at != stamp
+                and alternate[0] not in known and key not in seen):
+            deferred.append(entry)
+            continue
+        previous = seen.get(key)
         reused = bool(alternate) and (
-            alternate[0] in known or (key in primary and row.at != stamp)
-            or (key in seen and seen[key][0] != stamp)
+            alternate[0] in known or (previous is not None and previous.at != stamp and previous.role == "user")
         )
         if reused:
             key = alternate[0]
-            row = known.get(key)
+        observed = _Observation(stamp, digest, role, order, sub, owner, reused)
         if key in seen:
-            stats["duplicate" if seen[key] == version else "identity_conflicts"] += 1
+            prior = seen[key]
+            if prior is not None:
+                if prior == observed:
+                    stats["duplicate"] += 1
+                else:
+                    # Conflicting revisions have no unambiguous receipt.
+                    # Never silently score whichever file was scanned first.
+                    stats["identity_conflicts"] += 1
+                    seen[key] = None
             continue
-        seen[key] = version
+        seen[key] = observed
+
+
+def _score(
+    root: Path, seen: dict[str, _Observation | None], known: dict[str, _Entry], dates: set[int],
+    stats: Counter, counts: Counter,
+) -> None:
+    for index, (key, entry) in enumerate(seen.items()):
+        if index % 2048 == 0:
+            audit._check(root, "ai_chat")
+        if entry is None:
+            continue
+        stamp, digest, role, order, sub, owner, reused = entry
+        row = known.get(key)
         if reused:
             stats["reused_steps"] += 1
         result = audit._record(counts, row.deleted if row else None, stamp in dates)
@@ -324,7 +357,7 @@ def _accept(
         stats["body_matched"] += int(row.body == digest)
         stats["role_matched"] += int(row.role == role)
         stats["time_matched"] += int(row.at == stamp)
-        stats["fully_matched"] += int((row.at, row.body, row.role) == version)
+        stats["fully_matched"] += int((row.at, row.body, row.role) == (stamp, digest, role))
         if type(row.order) is int and type(order) is int:
             stats["order_compared"] += 1
             stats["order_matched"] += int(row.order == order)
@@ -349,6 +382,7 @@ def compare(
     finally:
         db.rollback()
     seen = {}
+    deferred = []
     receipts = (
         audit._receipts(root, jobs, start, end) if provider == "codex"
         else _others(root, jobs, start, end, provider, connector, signatures)
@@ -372,7 +406,9 @@ def compare(
         stats["invalid_times"] += missing_clock
         if provider == "codex":
             _resolve_echoes(facts, known)
-        _accept(facts, known, dates, seen, stats, counts)
+        _accept(facts, known, seen, stats, deferred)
+    _accept(deferred, known, seen, stats)
+    _score(root, seen, known, dates, stats, counts)
     if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
         stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
         stats["order_gaps"] = stats["order_compared"] - stats["order_matched"]
