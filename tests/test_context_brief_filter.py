@@ -1,6 +1,7 @@
 """Busy calendars and quoted owner signals must be filtered before their output limits."""
 
 from contextlib import closing
+from datetime import UTC, datetime
 
 import pytest
 
@@ -126,3 +127,18 @@ def test_query_precedes_decision_and_signal_output_caps_without_reviving_old_tur
     add(store, "cancel", now - 100, source="ai_chat", kind="chat_turn", actor="self", role="user",
         origin="user", session_id="chat6", title="取消之前的安排。", tier="local_only")
     assert [r["id"] for r in context_brief.build_brief(store, query="linen")["items"]] == ["ev_note6"]
+
+
+@pytest.mark.parametrize("count", [1, 49])
+def test_date_only_deadline_never_uses_creation_time_for_priority(agenda, monkeypatch, count):
+    store, _ = agenda
+    now = int(datetime(2026, 6, 4, 15, tzinfo=UTC).timestamp() * 1000)
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    with store.batch_write():
+        for i in range(count):
+            # Created today without an end time. The civil deadline is tomorrow.
+            add(store, f"later{i}", now - HOUR, kind="task", due_date="2026-06-05", timezone="UTC")
+        add(store, "urgent", now - HOUR, kind="task", end=now + 2 * HOUR, due="2026-06-04T17:00:00Z")
+    items = context_brief.build_brief(store, max_tokens=1000)["items"]
+    assert items[0]["id"] == "ev_urgent"
+    assert items[1]["at"] == "2026-06-05"

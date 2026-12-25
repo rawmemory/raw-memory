@@ -347,7 +347,13 @@ def brief_rows(
                           WHEN r.t_end IS NULL OR r.t_end<=a.t_start OR ({free}) THEN 'info'
                           ELSE 'busy' END AS bucket,
                CASE WHEN {work} THEN -a.t_start
-                    WHEN a.kind IN ('reminder','task') THEN COALESCE(r.t_end,a.t_start)
+                    WHEN a.kind IN ('reminder','task') THEN COALESCE(
+                        rm_brief_day_rank(json_extract(r.event_json,'$.context.due_local_date'),
+                            json_extract(r.event_json,'$.context.due'),
+                            json_extract(r.event_json,'$.context.due_date'),
+                            json_extract(r.event_json,'$.context.deadline'),
+                            json_extract(r.event_json,'$.context.timezone')),
+                        r.t_end,a.t_start)
                     ELSE a.t_start END AS due
         FROM candidates a CROSS JOIN raw_events r ON r.id=a.id
         WHERE (a.deadline IS NULL OR a.deadline>:now) {shareable}
@@ -392,7 +398,7 @@ def brief_rows(
                 ordinal
         ) AS position FROM ordered CROSS JOIN collision
     )
-    SELECT r.*,s.bucket AS brief_bucket FROM selected s CROSS JOIN raw_events r ON r.id=s.id
+    SELECT r.*,s.bucket AS brief_bucket,s.due AS brief_due FROM selected s CROSS JOIN raw_events r ON r.id=s.id
     WHERE s.position<=48 ORDER BY s.due,s.id"""
     return sql, args
 

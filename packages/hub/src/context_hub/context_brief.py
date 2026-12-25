@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -67,6 +67,19 @@ def _iso(at: int, *, meeting: bool = False) -> str:
     return datetime.fromtimestamp(at / 1000, UTC).astimezone().isoformat(timespec=precision)
 
 
+def _day_rank(local_day, due, due_date, deadline, timezone) -> int | None:
+    """Sort a declared calendar date by its local day boundary, never by task creation."""
+    day = str(local_day or due or due_date or deadline or "").strip()
+    if not local_day and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return None
+    try:
+        zone = ZoneInfo(str(timezone)) if timezone else None
+        start = datetime.combine(date.fromisoformat(day), time.min, tzinfo=zone)
+        return int(start.timestamp() * 1000)
+    except (ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
     """A validity lease is not the appointment time, and creation is not a due date."""
     if any(str(ctx.get(k) or "").strip().lower() in _DECLINED
@@ -98,7 +111,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
                 date_due = date.fromisoformat(str(day)) if day else datetime.fromtimestamp(due / 1000, zone).date()
                 if not first <= date_due <= last:
                     return None
-                return due, {"type": "due", "at": date_due.isoformat()}
+                return row["brief_due"], {"type": "due", "at": date_due.isoformat()}
             if not now <= due < now + _DAY:
                 return None
             if text:
@@ -181,6 +194,7 @@ def _matches(query: str, title: str, project: str | None) -> bool:
 
 def _live(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool, query: str):
     agenda, work, intervals = [], [], {}
+    conn.create_function("rm_brief_day_rank", 5, _day_rank, deterministic=True)
     if query:
         conn.create_function("rm_brief_match", 3, _matches, deterministic=True)
     sql, args = live_state.brief_rows(conn, now, project=project, shareable_only=cloud, query=query)
