@@ -68,13 +68,13 @@ def default_data_dir() -> Path:
     return Path.home() / ".local" / "share" / "context-hub-v2"
 
 
-def _brief_result(result: dict[str, Any]) -> Any:
+def _brief_result(result: dict[str, Any], *, text_pins: tuple[tuple[str, str], ...] = ()) -> Any:
     from mcp.types import CallToolResult, TextContent
 
     from .context_brief import brief_text
 
     return CallToolResult(
-        content=[TextContent(type="text", text=brief_text(result))],
+        content=[TextContent(type="text", text=brief_text(result, text_pins=text_pins))],
         structuredContent=result,
     )
 

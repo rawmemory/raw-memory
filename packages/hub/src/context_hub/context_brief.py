@@ -20,6 +20,8 @@ from .privacy import redact_sensitive_text
 from .store import HubStore, HubStoreError
 from .work_lifecycle import delivery_stage, normalize_work_lifecycle
 
+MAX_BRIEF_ITEMS = 12
+TextPins = tuple[tuple[str, str], ...]
 _DAY = 86_400_000
 _CI = ("workflow_run", "ci_run")
 _DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "release", "milestone", "task", *_CI)
@@ -44,16 +46,23 @@ def compact_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def brief_text(result: dict[str, Any]) -> str:
-    """Text-only clients see titles. IDs and versions travel once in structuredContent."""
+def brief_text(result: dict[str, Any], *, text_pins: TextPins = ()) -> str:
+    """Only the session-bound brief can resolve short text pins to structured citations."""
     if result.get("paused"):
         return "Context paused."
     if result.get("truncated") and not result["items"]:
         return "Evidence exceeds this budget. Availability unknown. Increase max_tokens."
     rows = ["Evidence only. Availability unknown. Confirm actions."]
-    for item in result["items"]:
+    for index, item in enumerate(result["items"]):
         flag = " [overlapping times]" if item.get("overlaps") else ""
-        rows.append(f"{item['type']} {item['at']}{flag} {item['title']}")
+        if text_pins:
+            ref, version = text_pins[index]
+            end = f" to {item['until']}" if item.get("until") else ""
+            rows.append(
+                f"id={ref} stamp={version} {item['type']} {item['at']}{end}{flag} {compact_json(item['title'])}"
+            )
+        else:
+            rows.append(f"{item['type']} {item['at']}{flag} {item['title']}")
     return "\n".join(rows) if len(rows) > 1 else "No qualifying evidence in the selected window. Availability unknown."
 
 
@@ -355,10 +364,10 @@ def _prioritize_agenda(rows: list[dict], intervals: dict[str, tuple[int, int]]) 
     return sorted(rows, key=lambda row: row["id"] not in priority)
 
 
-def _fits(result: dict[str, Any], budget: int, transport: bool) -> bool:
+def _fits(result: dict[str, Any], budget: int, transport: bool, text_pins: TextPins = ()) -> bool:
     wire = compact_json({
         "jsonrpc": "2.0", "id": "0" * 36,
-        "result": {"content": [{"type": "text", "text": brief_text(result)}],
+        "result": {"content": [{"type": "text", "text": brief_text(result, text_pins=text_pins)}],
                    "structuredContent": result, "isError": False},
     }) if transport else compact_json(result)
     return estimate_text_tokens(wire) <= budget and len(wire.encode()) <= 4 * budget
@@ -366,7 +375,7 @@ def _fits(result: dict[str, Any], budget: int, transport: bool) -> bool:
 
 def build_brief(
     store: HubStore, *, project: str | None = None, minutes: int = 240, max_tokens: int = 1000,
-    query: str | None = None, cloud: bool = False, transport: bool = False,
+    query: str | None = None, cloud: bool = False, transport: bool = False, text_pins: TextPins = (),
 ) -> dict[str, Any]:
     """Select a small number of evidence-backed items from a single consistent snapshot."""
     if paused(store.data_dir):
@@ -396,7 +405,7 @@ def build_brief(
     # Reserve one place for each source of value before taking another from a busy calendar.
     candidates = [*(e for b in buckets for e in b[:1]), *(e for b in buckets for e in b[1:])]
     for entry in candidates:
-        if len(items) >= 12:
+        if len(items) >= MAX_BRIEF_ITEMS:
             result["truncated"] = True
             break
         # Never truncate IDs, dates, versions, or authorization flags. A very
@@ -418,7 +427,7 @@ def build_brief(
             if peers:
                 candidate = {**candidate, "overlaps": [r["id"] for r in peers]}
             items.append(candidate)
-            if _fits(result, budget, transport):
+            if _fits(result, budget, transport, text_pins):
                 break
             items.pop()
             for peer in peers:
@@ -433,11 +442,13 @@ def build_brief(
 
 def read_citation(
     store: HubStore, raw_id: str, stamp: str, *, offset: int = 0, project: str | None = None,
-    max_tokens: int = 2000, transport: bool = False,
+    max_tokens: int = 2000, transport: bool = False, text_pins: TextPins = (),
 ) -> dict[str, Any]:
     """Recheck the same projection and edition in one snapshot, including on continuation."""
     with store.read_snapshot():
-        current = build_brief(store, project=project, max_tokens=max_tokens, transport=transport)
+        current = build_brief(
+            store, project=project, max_tokens=max_tokens, transport=transport, text_pins=text_pins,
+        )
         if current.get("paused") or not any(
             item["id"] == raw_id and item["stamp"] == stamp for item in current["items"]
         ):

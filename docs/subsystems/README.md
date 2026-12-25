@@ -55,6 +55,8 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   to read nearby turns, observing the returned before and after boundaries.
   The opt-in local `brief` profile in `brief_mcp.py` opens the existing store read-only.
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
+  Keep full pins in structuredContent. Give text-only clients a fresh per-row pair
+  in the same wire budget. Discard aliases at refresh and keep them in memory only.
   Never accept a pin absent from this client's latest brief. Recheck its visibility, edition,
   current membership and pause on every page. The Workbench shares this read contract.
   In cloud briefs and pinned pages, retain server-generated edition and reference
