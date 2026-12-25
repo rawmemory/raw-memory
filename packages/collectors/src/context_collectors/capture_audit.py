@@ -103,12 +103,13 @@ def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> lis
     try:
         if not _same_file(item):
             return "changed_during_read"
-        turns = parse_codex_file(item[3], state_out=state)
+        echoes: dict[int, list[tuple[str, int, int]]] = {}
+        turns = parse_codex_file(item[3], state_out=state, receipt_echoes=echoes)
         if not _same_file(item):
             return "changed_during_read"
         if state.get("next_offset") != item[2]:
             return "incomplete_read"
-        from .capture_conversations import fact
+        from .capture_conversations import _key, fact
 
         facts = []
         missing_clock = 0
@@ -118,7 +119,11 @@ def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> lis
             if turn.t_start <= 0:
                 missing_clock += 1
             elif start <= turn.t_start <= end:
-                facts.append(fact(turn))
+                entry = fact(turn)
+                copies = echoes.get(entry[6])
+                if copies and len(copies) <= 2 and all(start <= at <= end for _, at, _ in copies):
+                    entry.append([[_key(turn.provenance.connector, sid), at, line] for sid, at, line in copies])
+                facts.append(entry)
         return [state.get("malformed", 0), facts, 0, missing_clock]
     except FileNotFoundError:
         return "changed_during_read"

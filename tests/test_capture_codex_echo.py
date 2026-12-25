@@ -1,0 +1,127 @@
+"""An earlier Codex wire copy can legitimately own the incremental receipt."""
+
+from __future__ import annotations
+
+import json
+import time
+from contextlib import closing
+
+import pytest
+
+from context_collectors import capture_audit
+from context_collectors.ai_chat import AIChatCollector, AIChatPaths
+from context_collectors.runtime import DirectHubSink, HubCheckpointStore
+from context_hub.store import HubStore
+
+
+def _line(file, outer, now, **payload):
+    with file.open("a") as f:
+        print(json.dumps({"type": outer, "timestamp": now, "payload": payload}), file=f)
+
+
+@pytest.fixture
+def history(tmp_path, monkeypatch):
+    now = int(time.time() * 1000) - 3_600_000
+    logs = tmp_path / "source"
+    logs.mkdir()
+    file = logs / "rollout-sample.jsonl"
+    _line(file, "session_meta", now, id="private-session")
+    collector = AIChatCollector(paths=AIChatPaths(codex_sessions=logs, enabled_providers=("codex",)))
+    monkeypatch.setattr(capture_audit, "AIChatCollector", lambda **kw: collector)
+    with closing(HubStore(tmp_path / "hub")) as store:
+        def sync():
+            return collector.sync(DirectHubSink(store), HubCheckpointStore(store))
+        yield now, file, store, sync
+
+
+def _native(file, now, body, role="user"):
+    _line(file, "event_msg", now, type="item_completed", thread_id="private-session",
+          item={"type": "UserMessage" if role == "user" else "AgentMessage", "id": "native-id",
+                "content": [{"type": "text", "text": body}]})
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("wire", ["legacy", "response_item"])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_split_echo_is_already_delivered(history, monkeypatch, role, wire, parallel):
+    now, file, store, sync = history
+    body = "Synthetic wire example"
+    if wire == "legacy":
+        _line(file, "event_msg", now, type="user_message" if role == "user" else "agent_message", message=body)
+    else:
+        _line(file, "response_item", now, type="message", role=role,
+              content=[{"type": "input_text" if role == "user" else "output_text", "text": body}])
+    assert sync().created == 1
+    _native(file, now + 4, body, role)
+    assert sync().events_emitted == 0
+    before = store.list_raw()
+    positions = store.list_collector_checkpoints()
+    monkeypatch.setattr(capture_audit, "_parallel", lambda jobs: parallel)
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["counts"] == dict(eligible=1, matched=1, deleted=0, time_only=0, unmatched=0)
+    assert result["sources"]["fully_matched"] == result["sources"]["order_matched"] == 1
+    assert all(s not in json.dumps(result) for s in (body, "private-session", "native-id"))
+    assert store.list_raw() == before and store.list_collector_checkpoints() == positions
+
+
+@pytest.mark.parametrize("mismatch", ["id", "order", "text", "role", "time", "different_session"])
+def test_no_fuzzy_match_from_a_similar_indexed_turn(history, mismatch):
+    now, file, store, sync = history
+    body = "Similar example"
+    _line(file, "event_msg", now, type="user_message", message=body)
+    assert sync().created == 1
+    _native(file, now + 4, body)
+    assert sync().events_emitted == 0
+    path = {"id": "source_id='other'", "order": "event_json=json_set(event_json,'$.context.source_order',1)",
+            "text": "body_text='Other text'", "role": "event_json=json_set(event_json,'$.context.role','assistant')",
+            "time": "t_start=t_start-1", "different_session": "source_id='other-session:' || substr(source_id,17)"}
+    with store._tx(True) as db:
+        db.execute(f"UPDATE raw_events SET {path[mismatch]}")
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["counts"]["unmatched"] == result["sources"]["owner_unmatched"] == 1
+
+
+def test_withdrawn_fallback_is_never_counted_as_delivered_or_missing(history):
+    now, file, store, sync = history
+    _line(file, "event_msg", now, type="user_message", message="Withdrawn")
+    assert sync().created == 1
+    store.delete_raw(store.list_raw()[0]["id"])
+    _native(file, now + 1, "Withdrawn")
+    assert sync().events_emitted == 0
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["counts"] == dict(eligible=1, matched=0, deleted=1, time_only=0, unmatched=0)
+    assert not store.list_raw()
+
+
+def test_same_id_at_same_time_uses_the_archived_source_line(history):
+    now, file, store, sync = history
+    _line(file, "event_msg", now, type="user_message", message="Same timestamp")
+    assert sync().created == 1
+    _line(file, "event_msg", now, type="item_completed", thread_id="private-session",
+          item={"type": "UserMessage", "content": [{"type": "text", "text": "Same timestamp"}]})
+    assert sync().events_emitted == 0
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "compared"
+    assert result["sources"]["fully_matched"] == result["sources"]["order_matched"] == 1
+
+
+def test_explicit_unrelated_id_is_not_a_fallback(history):
+    now, file, store, sync = history
+    _line(file, "event_msg", now, type="user_message", message="Same text", id="original-user-id")
+    assert sync().created == 1
+    _native(file, now + 1, "Same text")
+    assert sync().events_emitted == 0
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["counts"]["unmatched"] == 1
+
+
+@pytest.mark.parametrize("copies", [
+    [], "raw-id", [["raw-id", 9999, 2]], [["1" * 64, 10001, 2]], [["1" * 64, 1, 2]],
+    [["1" * 64, 9999, True]], [["1" * 64, 9999, 3]], [["1" * 64, 9999, 1]] * 3,
+])
+def test_worker_rejects_unbounded_or_unverifiable_echoes(copies):
+    from context_collectors.capture_rollouts import _validate
+
+    row = ["a" * 64, 10000, False, True, "b" * 64, "user", 3, copies]
+    with pytest.raises(ValueError):
+        _validate(json.dumps([0, [row], 0, 0]).encode(), 1, 10001)

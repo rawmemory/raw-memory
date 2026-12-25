@@ -1329,6 +1329,7 @@ def parse_codex_file(
     byte_offset: int = 0,
     state: dict[str, Any] | None = None,
     state_out: dict[str, Any] | None = None,
+    receipt_echoes: dict[int, list[tuple[str, int, int]]] | None = None,
 ) -> list[RawEventIn]:
     """Parse a Codex rollout file (full or incremental byte-offset tail) with wire & same-session dedup."""
     is_compressed = path.suffix in {".zst", ".zstd"}
@@ -1619,10 +1620,11 @@ def parse_codex_file(
         for times in stamps_by_role.values():
             times.sort()
         higher: dict[tuple[str, str, int], list[int]] = defaultdict(list)
+        preferred: dict[tuple[tuple[str, str, int], int], tuple[int, str]] = {}
         for mode, turns in (("native", native.values()), ("legacy", legacy), ("messages", messages)):
             current: dict[tuple[str, str, int], list[int]] = defaultdict(list)
             for turn in turns:
-                _, role, _, ts, _, _, text_hash = turn
+                idx, role, text, ts, number, _, text_hash = turn
                 stamp = ts if ts is not None else -1
                 opposite = "assistant" if role == "user" else "user"
                 key = (role, text_hash, bisect_left(stamps_by_role[opposite], stamp))
@@ -1630,11 +1632,24 @@ def parse_codex_file(
                 stamps = higher.get(key, [])
                 pos = bisect_left(stamps, stamp - window)
                 if pos < len(stamps) and stamps[pos] <= stamp + window:
+                    # A prior incremental read may have archived this fallback
+                    # before the preferred wire arrived. Only an exact, earlier
+                    # copy with one possible counterpart is audit evidence.
+                    if (receipt_echoes is not None and ts is not None and stamp <= stamps[pos]
+                            and (pos + 1 == len(stamps) or stamps[pos + 1] > stamp + window)
+                            and idx == _codex_turn_id(None, role=role, ts_ms=ts, text_hash=text_hash)):
+                        line, body = preferred[key, stamps[pos]]
+                        if number < line and text == body:
+                            copies = receipt_echoes.setdefault(line, [])
+                            if len(copies) < 3:  # A third copy marks ambiguous input.
+                                copies.append((f"{session}:{idx}", ts, number))
                     continue
                 selected_turns.append(turn)
                 wire_modes[role] = mode
                 if mode != "messages":
                     current[key].append(stamp)
+                    if receipt_echoes is not None:
+                        preferred[key, stamp] = (number, text)
             for key, stamps in current.items():
                 higher[key].extend(stamps)
                 higher[key].sort()

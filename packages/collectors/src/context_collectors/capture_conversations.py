@@ -265,6 +265,28 @@ def _others(
             yield "read_errors"
 
 
+def _resolve_echoes(entries: list, known: dict[str, _Entry]) -> None:
+    """An exact prior wire receipt can account for a later duplicate in the same rollout."""
+    for entry in entries:
+        if len(entry) != 8:
+            continue
+        copies = entry.pop()
+        if entry[0] in known:
+            # An indexed native ID takes precedence, including a tombstone.
+            # Two ID-less copies can share the same ID but differ in line order.
+            copies = [copy for copy in copies if copy[0] == entry[0]]
+        matches = []
+        for key, stamp, order in copies:
+            row = known.get(key)
+            if row and (
+                (row.deleted and row.at in (0, stamp))
+                or (row.at, row.body, row.role, row.order) == (stamp, entry[4], entry[5], order)
+            ):
+                matches.append((key, stamp, order))
+        if len(matches) == 1:
+            entry[0], entry[1], entry[6] = matches[0]
+
+
 def _accept(
     entries: list, known: dict[str, _Entry], dates: set[int], seen: dict,
     stats: Counter, counts: Counter,
@@ -348,6 +370,8 @@ def compare(
         stats["malformed_lines"] += malformed
         stats["pending_bodies"] += pending
         stats["invalid_times"] += missing_clock
+        if provider == "codex":
+            _resolve_echoes(facts, known)
         _accept(facts, known, dates, seen, stats, counts)
     if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
         stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
