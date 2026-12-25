@@ -1021,3 +1021,32 @@ def test_legitimate_requests_still_reach_the_owner_review_flow(board, statement)
     put(board, 1, "RIVER-40 " + statement)
     (task,) = sync(board)
     assert task["status"] == "agent" and task["can_dispatch"]
+
+
+def test_only_current_author_changes_replace_the_display_heading(board):
+    put(board, 1, "POND-87 请你拟三个展板标题。")
+    put(board, 2, "POND-87 只保留第二条，改为一般疑问句。", session="b")
+    card, = sync(board)
+    assert card["show_revision"] and card["status"] == "agent"
+    assert card["title"] == "POND-87 请你拟三个展板标题。"
+    assert "只保留第二条" in card["next_step"]
+    assert board.detail(card["id"])["show_revision"]
+    act(board, card, "edit", edits={"title": "新版展板"})
+    edited, = board.listing()["items"]
+    assert edited["title"] == "新版展板" and not edited["show_revision"]
+    board.hub.update_raw_privacy("ev_note2", "local_only")
+    missing, = board.listing()["items"]
+    assert missing["unavailable"] and not missing["show_revision"]
+
+
+def test_waiting_change_cannot_promote_an_assistant_or_overwrite_a_correction(board):
+    put(board, 1, "OAK-25 我来提交校样。")
+    put(board, 2, "OAK-25 改为等新版样书。", session="b")
+    card, = sync(board)
+    assert card["status"] == "waiting" and card["show_revision"]
+    act(board, card, "edit", edits={"next_step": "需要核对细节"})
+    edited, = board.listing()["items"]
+    assert not edited["show_revision"]
+    put(board, 3, "OAK-25 改为直接发送。", session="b", role="assistant")
+    after, = sync(board)
+    assert not after["show_revision"] and "直接发送" not in after["next_step"]

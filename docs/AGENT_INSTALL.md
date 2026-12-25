@@ -216,8 +216,11 @@ For a client that only needs a daily brief, set the manual stdio arguments to
 `["mcp", "--profile", "brief"]` after verifying that the installed command lists this option.
 This opens an existing local index read-only. Call `get_brief(project="sample", budget=1000)`
 or omit the project for an overview. Use the `id` and `stamp` from the same item in
-`structuredContent` with `expand_evidence(id=..., stamp=..., offset=0)`. Every refresh
-replaces the session's citations. Refresh after a refusal. This profile exposes neither
+`structuredContent` with `expand_evidence(id=..., stamp=..., offset=0)`. If a client only
+passes tool text to the model, copy the short `id` and `stamp` at the start of the same
+line. They are temporary aliases for this stdio response. Do not mix the pairs, save
+them in a task or pass them to the CLI. Every new brief replaces this session's
+citations. Refresh after a refusal. This profile exposes neither
 mutation tools nor resources. Keep the default installation mode unless asked to change it.
 Treat `availability: unknown` as a reminder to verify the original calendar before scheduling.
 For a one-off read use `raw-memory brief --budget 1000`. See the [brief guide](context-brief.md).

@@ -55,6 +55,8 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   to read nearby turns, observing the returned before and after boundaries.
   The opt-in local `brief` profile in `brief_mcp.py` opens the existing store read-only.
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
+  Keep full pins in structuredContent. Give text-only clients a fresh per-row pair
+  in the same wire budget. Discard aliases at refresh and keep them in memory only.
   Never accept a pin absent from this client's latest brief. Recheck its visibility, edition,
   current membership and pause on every page. The Workbench shares this read contract.
   In cloud briefs and pinned pages, retain server-generated edition and reference
@@ -64,6 +66,9 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   entries to 48 candidates. Prioritize the nearest occupied slot, the first overlapping pair
   and the earliest due item only after project, visibility and query filtering. A collision
   requires both citations on the same page. Availability always remains unknown.
+  A work card may lead with a complete, current owner amendment or waiting
+  condition (`show_revision`). Preserve the original title, search, preview and
+  send contract. Never promote unverified, proposed or withdrawn text.
   The compact profile keeps its existing tools. Owner health includes withheld counts, collector
   status and last checkpoint. Days without observations do not prove a missed event.
 - Pin scope (`since_ms` inclusive, `until_ms` exclusive, canonical project, source,

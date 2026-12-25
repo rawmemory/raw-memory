@@ -122,6 +122,11 @@ const flush = () => new Promise(r=>setImmediate(r));
     await flush();
   }
   assert.match(find("#td-work").textContent,/Agent 候选/);
+  const selected=()=>find('.td-row[aria-current="true"] strong').textContent;
+  assert.equal(selected(),f.detail.next_step);
+  assert.equal(find(".td-detail h2").textContent, f.detail.next_step);
+  assert.ok(find(".td-original").textContent.includes(f.detail.title));
+  assert.equal(find(".td-detail .td-next"),null);
   for (const action of ["resume","send"]) {
     find("[data-td="+action+"]").click();
     await flush();

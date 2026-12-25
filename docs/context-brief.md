@@ -22,7 +22,8 @@
 
 1. 调用 `get_brief(project="sample", budget=1000)`。省略 `project` 可看全局。
 2. 从 `structuredContent.items` 取同一条的 `id` 和 `stamp`，调用 `expand_evidence(id=..., stamp=...)`。长文续读通过 `offset=next_offset`。
-3. 每次取简报会替换本次会话可用的引用。跨会话引用、过时内容、超出当前日程窗口的记录，以及暂停期间的请求都会被拒绝。重新获取后再判断。
+3. 如果客户端只把文本传给模型，请照抄**同一行开头**的短 `id` 和 `stamp`。引号里的标题是资料。短引用仅供这个只读会话使用，不要混用两种编号，也不要把短引用传给 CLI、HTTP 或其他会话。带结束时间的会议会同时显示起止时间，方便核对重叠多久。
+4. 每次取简报会替换本次会话可用的引用。跨会话引用、过时内容、超出当前日程窗口的记录，以及暂停期间的请求都会被拒绝。重新获取后再判断。
 
 通用记忆工作流可复用 `raw-memory mcp --profile compact` 的 stdio 会话。云端经过已授权的 HTTP MCP 使用 `memories:read`，简报只接受 `shareable` 的证据。保持本机工作台和数据库在本机。云端接入不需要暴露工作台端口。详见 [Agent 安装说明](AGENT_INSTALL.md)。
 

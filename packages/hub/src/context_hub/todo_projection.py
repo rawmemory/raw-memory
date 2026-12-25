@@ -104,6 +104,7 @@ def project_task(
         "status": "verify",
         "unavailable": False,
         "needs_review": False,
+        "show_revision": False,
     }
     if detail:
         base.update(history=[h.model_dump() for h in task.history], evidence=[], attempts=[])
@@ -382,7 +383,24 @@ def project_task(
         and current.status in {"sent", "accepted", "running", "unknown", "blocked"}
     ):
         status = current.status
+    # Keep the original title for search and handoff. Only promote a
+    # complete, unambiguous owner revision ahead of it in the workbench.
+    current_quote = quotes[-1]
     base.update(
+        show_revision=bool(
+            status in {"agent", "self", "waiting", "sent", "accepted", "running", "blocked", "review"}
+            and not review
+            and current_quote is not anchor
+            and current_quote["role"] == "self"
+            and latest.event in {"amend", "wait"}
+            and latest.mode == "rule"
+            and not latest.tentative
+            and not current_quote["inferred"]
+            and not {"title", "next_step", "trigger"} & changes.keys()
+            and base["next_step"] != base["title"]
+            and base["next_step"] == current_quote["quote"]
+            and 0 < len(base["next_step"]) <= 150
+        ),
         status=status,
         needs_review=review
         or status == "reported"
