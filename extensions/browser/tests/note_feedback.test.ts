@@ -39,7 +39,9 @@ describe('Note feedback', () => {
     expect(button.hidden).toBe(false);
     button.click();
     expect(revoke).not.toHaveBeenCalled(); // A page script cannot revoke a real Note.
-    vi.advanceTimersByTime(4000);
+    vi.advanceTimersByTime(1099);
+    expect(host.isConnected).toBe(true);
+    vi.advanceTimersByTime(101);
     expect(host.isConnected).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -56,6 +58,41 @@ describe('Note feedback', () => {
     button.blur();
     vi.advanceTimersByTime(4000);
     expect(host.isConnected).toBe(false);
+  });
+
+  it('skips the pending flash on fast delivery and pauses dismissal during undo intent', () => {
+    const feedback = beginNoteFeedback({ x: 240, y: 150 });
+    const { host, button } = receipt();
+    const row = host.shadowRoot!.querySelector<HTMLElement>('.receipt')!;
+    expect(row.dataset.visible).toBeUndefined();
+    vi.advanceTimersByTime(70);
+    feedback.confirm('page', false, async () => true);
+    expect(row.dataset.visible).toBeDefined();
+    vi.advanceTimersByTime(1100);
+    expect(row.dataset.visible).toBeUndefined();
+    row.dispatchEvent(new MouseEvent('mouseenter'));
+    expect(row.dataset.visible).toBeDefined();
+    button.focus();
+    row.dispatchEvent(new MouseEvent('mouseleave'));
+    vi.advanceTimersByTime(3000);
+    expect(host.isConnected).toBe(true);
+    button.blur();
+    vi.advanceTimersByTime(1200);
+    expect(host.isConnected).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('reveals a slow request once and cancels all pending work on replacement', () => {
+    const first = beginNoteFeedback();
+    const row = receipt().host.shadowRoot!.querySelector<HTMLElement>('.receipt')!;
+    vi.advanceTimersByTime(160);
+    expect(row.dataset.visible).toBeDefined();
+    first.fail('未能保存，请重试');
+    vi.advanceTimersByTime(1200);
+    expect(receipt().host.isConnected).toBe(true);
+    beginNoteFeedback();
+    dismissNoteFeedback();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('ignores late replies after another Note or navigation', () => {

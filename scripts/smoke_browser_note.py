@@ -98,6 +98,11 @@ def smoke(dist, profile):
         choose(worker)
         wait_for_events(root, page, lambda rows: len(notes(rows)) >= 1)
         page.get_by_text("已记下这个网页", exact=True).wait_for()
+        receipt = page.locator("#context-hub-note-feedback")
+        anchor, box = heading.bounding_box(), receipt.bounding_box()
+        assert abs(anchor["x"] + anchor["width"] / 2 - box["x"] - box["width"] / 2) <= 1
+        assert 5 <= box["y"] - anchor["y"] - anchor["height"] / 2 <= 12
+        receipt.wait_for(state="detached", timeout=2200)
         heading.select_text()
         heading.click(button="right", position={"x": 24, "y": 25})
         selection = page.evaluate("getSelection().toString().trim()")
@@ -105,7 +110,6 @@ def smoke(dist, profile):
         choose(worker, selectionText=selection)
         wait_for_events(root, page, lambda rows: len(notes(rows)) >= 2)
         page.get_by_text("已记下这段文字", exact=True).wait_for()
-        receipt = page.locator("#context-hub-note-feedback")
         assert receipt.count() == 1
         bounds = receipt.bounding_box()
         assert bounds["x"] >= 7 and bounds["y"] < 140 and bounds["width"] < 260
@@ -113,6 +117,7 @@ def smoke(dist, profile):
         page.get_by_role("button", name="撤销", exact=True).click()
         wait_for_events(root, page, lambda rows: len(notes(rows)) == 1)
         page.get_by_text("已撤销标记", exact=True).wait_for()
+        assert receipt.bounding_box() == bounds
         assert notes(events(root))[0]["context"]["note_target"] == "page"
         heading.select_text()
         heading.click(button="right", position={"x": 24, "y": 25})
