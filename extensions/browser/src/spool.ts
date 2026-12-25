@@ -134,6 +134,7 @@ export class EventSpool {
       this.deferred.clear();
       await this.storage.set(SPOOL_STORAGE_KEY, []);
       await this.storage.set(RETRY_OFFSET, 0);
+      await this.storage.set(SPOOL_STORAGE_KEY + '_lost', 0);
     });
   }
 

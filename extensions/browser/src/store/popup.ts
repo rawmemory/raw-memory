@@ -23,7 +23,7 @@ const copy: Record<string, string> = {
   resetInfo: t('无法读取原有设置。重置会备份旧配置，清除无法恢复的域名规则和未发送的记录。重置后仍需重新授权。', 'Settings are damaged. Reset backs them up and clears unreadable site rules and unsent items. Reading stays off until you opt in again.'),
   reset: t('备份并重置设置', 'Back up and reset settings'),
   clip: t('保存选中文字', 'Save selection'),
-  pin: t('保存当前页', 'Save page'),
+  pin: t('标为重要', 'Mark important'),
   target: t('本机工作台', 'Local Workbench'),
   open: t('打开工作台', 'Open Workbench'),
   retry: t('重试补传', 'Retry delivery'),
@@ -44,6 +44,8 @@ for (const node of document.querySelectorAll<HTMLElement>('[data-copy]')) {
 let seen: chrome.tabs.Tab | undefined;
 let last: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> & { clipTabId?: number }) | undefined;
 let blocked = false;
+let connected = '';
+let revision = 0;
 const failure = () => notice(t('未完成。请检查权限或重新打开扩展。', 'Could not complete. Check site access or reopen the extension.'), last);
 
 function notice(text = '', clip?: typeof last) {
@@ -62,7 +64,9 @@ function action(id: string, fn: () => Promise<void>) {
 }
 
 async function refresh() {
+  const version = ++revision;
   const state = await emit('READER_STATE');
+  if (version !== revision) return;
   if (typeof state?.enabled !== 'boolean') throw new Error('Reader unavailable');
   const active = state.enabled;
   el('repair').hidden = !state.repair;
@@ -70,8 +74,25 @@ async function refresh() {
   el('active').hidden = !active;
   el('status').textContent = active ? t('已开启', 'On') : t('未开启', 'Off');
   if (!active) { notice(); return; }
-  const info = await emit('GET_STATUS');
-  if (!info?.settings?.enabled) throw new Error('Inactive');
+  // Keep stop available during a failed health check. Stale controls must
+  // never refer to a previously active tab or delivery endpoint.
+  seen = undefined;
+  connected = '';
+  el('block').hidden = el('pin').hidden = el('clip').hidden = true;
+  el('retry').hidden = el('queue').hidden = true;
+  el('open').textContent = t('重新连接', 'Reconnect');
+  el('delivery').textContent = t('检查连接…', 'Checking connection…');
+  el('delivery').removeAttribute('data-state');
+  const info = await emit('GET_STATUS').catch(() => null);
+  if (version !== revision) return;
+  if (!info?.settings?.enabled) {
+    el('delivery').textContent = t('连接未确认', 'Connection unconfirmed');
+    el('domain').textContent = el('snapshot').textContent = el('scope').textContent = '';
+    return failure();
+  }
+  connected = !info.online ? '' : info.activeHubUrl === 'http://127.0.0.1:8741'
+    ? 'http://127.0.0.1:8741/' : 'http://127.0.0.1:8765/';
+  el('open').textContent = connected ? copy.open : t('重新连接', 'Reconnect');
   const settings: ExtensionSettings = info.settings;
   el('delivery').dataset.state = info.online ? 'online' : 'offline';
   el('delivery').textContent = info.online ? t('已连接', 'Connected') : t('离线', 'Offline');
@@ -79,18 +100,22 @@ async function refresh() {
   if (settings.trackFeed) scopes.push(t('信息流', 'Feeds'));
   if (settings.trackLinks) scopes.push(t('链接', 'Links'));
   el('scope').textContent = scopes.join(' · ');
-  el('queue').textContent = t('待补传 ' + info.queuedCount + ' 条', info.queuedCount + ' pending') +
+  const held = info.heldCount ?? 0;
+  const queued = info.queuedCount - held;
+  el('queue').textContent = t('待补传 ' + queued + ' 条', queued + ' pending') +
+    (held ? t(' · ' + held + ' 条已暂停', ' · ' + held + ' paused') : '') +
     (info.lostCount ? t(' · 队列曾丢弃 ' + info.lostCount + ' 条', ' · ' + info.lostCount + ' dropped') : '');
   el('queue').hidden = !info.queuedCount && !info.lostCount;
-  el('retry').hidden = !info.queuedCount;
+  el('retry').hidden = !queued;
 
-  seen = await tab();
+  const current = await tab();
+  if (version !== revision) return;
+  seen = current;
   const url = seen?.url || '';
   const domain = !seen?.incognito && /^https?:\/\//i.test(url) ? extractDomain(url) : '';
   el('domain').textContent = domain || t('等待打开网页', 'Open a web page');
   const detail = el('snapshot');
   detail.textContent = t('此页面未采集', 'This page is excluded.');
-  el('block').hidden = el('pin').hidden = el('clip').hidden = true;
   el('pin').classList.remove('primary');
   if (!domain || seen?.id === undefined || isDomainBlocked(url, settings.blockedDomains.filter(d => d !== domain))) return;
   blocked = settings.blockedDomains.includes(domain);
@@ -103,6 +128,7 @@ async function refresh() {
   const feed = feedSite(url);
   if (feed && !settings.trackFeed) return;
   const page: PageLiveStatus | null = await chrome.tabs.sendMessage(seen.id, { type: 'GET_PAGE_STATUS' }).catch(() => null);
+  if (version !== revision) return;
   if (!page?.url || pageRef(page.url) !== pageRef(url)) {
     detail.textContent = t('刷新此页后开始记录。', 'Refresh this page to start reading.');
     return;
@@ -115,8 +141,11 @@ async function refresh() {
   else if (page.captured && page.truncated) snapshot = t('已保存部分内容', 'Partial page saved');
   else if (page.captured && page.contentSource === 'metadata') snapshot = t('已保存页面摘要', 'Page metadata saved');
   else if (page.captured) snapshot = t('已保存正文', 'Page saved');
+  const minutes = Math.floor(seconds / 60);
+  const elapsed = [minutes && t(minutes + ' 分', minutes + 'm'), seconds % 60 && t(seconds % 60 + ' 秒', seconds % 60 + 's')]
+    .filter(Boolean).join(' ');
   detail.textContent = settings.trackReading && seconds > 0 ?
-    snapshot + ' · ' + t('前台 ' + seconds + ' 秒', seconds + 's in view') : snapshot;
+    snapshot + ' · ' + t('前台 ' + elapsed, elapsed + ' in view') : snapshot;
   el('pin').hidden = !!feed;
   el('pin').classList.toggle('primary', !page.hasSelection);
   el('clip').hidden = !page.hasSelection;
@@ -188,7 +217,10 @@ action('retry', async () => {
   notice(result.remaining ? t('仍有记录等待补传。', 'Some items are still pending.') :
     t('当前没有待补传记录。', 'No pending items.'), last);
 });
-action('open', async () => { await chrome.tabs.create({ url: 'http://127.0.0.1:8765/' }); });
+action('open', async () => {
+  if (connected) await chrome.tabs.create({ url: connected });
+  else await refresh();
+});
 action('stop', async () => {
   if (!(await emit('READER_DISABLE'))?.ok) return failure();
   for (const id of ['feed', 'links', 'share']) check(id).checked = false;

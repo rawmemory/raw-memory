@@ -49,9 +49,7 @@ let reader: ReturnType<typeof readerController>;
 if (__READER_STORE__) {
   reader = readerController(SETTINGS_KEY, spool, registerContextMenus);
   chrome.permissions.onRemoved.addListener(change => {
-    if (change.origins?.length) void hasReaderAccess().then(active => {
-      if (!active) return reader.disable(false);
-    }).catch(() => {});
+    if (change.origins?.length) void reader.reconcileAccess().catch(() => {});
   });
 }
 
@@ -1097,6 +1095,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     if (__READER_STORE__) {
       const popup = readerPopup(sender);
       if (msg?.type === 'READER_STATE') {
+        if (popup) await reader.reconcileAccess();
         const settings = await loadSettings();
         const repair = popup && damaged((await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY]);
         const enabled = settings.enabled && !isIncognito;
@@ -1273,6 +1272,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           online: activeHubUrl !== null,
           activeHubUrl: activeHubUrl || settings.hubUrl,
           queuedCount: queued.length,
+          heldCount: queued.filter(event => !allowed(settings, event)).length,
           lostCount: await spool.lost(),
           settings,
         });

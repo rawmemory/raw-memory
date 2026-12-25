@@ -15,6 +15,7 @@ async function mount(options: {
   page?: Partial<PageLiveStatus> | null;
   settings?: Partial<ExtensionSettings>;
   queued?: number;
+  held?: number;
   lost?: number;
   offline?: boolean;
   unavailable?: boolean;
@@ -35,7 +36,7 @@ async function mount(options: {
       case 'GET_STATUS':
         if (options.unavailable) throw new Error('fixture failure');
         return { online: !options.offline, activeHubUrl: settings.hubUrl,
-          queuedCount: options.queued || 0, lostCount: options.lost || 0, settings: { ...settings } };
+          queuedCount: options.queued || 0, heldCount: options.held, lostCount: options.lost || 0, settings: { ...settings } };
       case 'FLUSH_SPOOL':
         return { sent: 0, remaining: options.queued || 0 };
       case 'SAVE_CONFIG':
@@ -422,4 +423,18 @@ it('does not discard a note or claim a failed or successful save when a clip rec
   expect(el('feedback').textContent).toContain('无法确认剪藏');
   expect((el('pinNote') as HTMLInputElement).value).toBe('fixture draft');
   expect(el('undoClipBtn').hidden).toBe(true);
+});
+
+it('does not offer a futile upload when all queued items are paused by policy', async () => {
+  await mount({ queued: 4, held: 4 });
+  expect(el('queueDetails').hidden).toBe(false);
+  expect(el('spool').textContent).toContain('4 条已暂停');
+  expect(el('flushBtn').hidden).toBe(true);
+});
+
+it('keeps retry available only for the permitted part of the queue', async () => {
+  await mount({ queued: 5, held: 3 });
+  expect(el('spool').textContent).toContain('待补传 2 条');
+  expect(el('spool').textContent).toContain('3 条已暂停');
+  expect(el('flushBtn').hidden).toBe(false);
 });

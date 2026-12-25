@@ -13,6 +13,7 @@ const toggle = (key: typeof switches[number]) => input(key === 'sidebarEnabled' 
 
 let settings: ExtensionSettings;
 let workbench = '';
+let refreshVersion = 0;
 let currentTab: chrome.tabs.Tab | undefined;
 let domain = '';
 let pinStatus: 'none' | 'marked' | 'queued' | 'unconfirmed' = 'none';
@@ -70,7 +71,7 @@ function showBlockAction(blocked: boolean) {
 
 // The popup describes only what this extension can confirm. A saved snapshot
 // and the time the page was in front are independent of video playback.
-async function showPage(tab?: chrome.tabs.Tab) {
+async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
   if (tab?.id !== currentTab?.id || tab?.url !== currentTab?.url) {
     pinStatus = 'none';
     input('pinNote').value = '';
@@ -118,6 +119,7 @@ async function showPage(tab?: chrome.tabs.Tab) {
   const page: PageLiveStatus | null = await chrome.tabs.sendMessage(tab.id, {
     type: 'GET_PAGE_STATUS',
   }).catch(() => null);
+  if (version !== refreshVersion) return;
   if (!page?.url || pageRef(page.url) !== pageRef(url)) {
     meta.textContent = '未连接到此页，可刷新网页后重试';
     showBlockAction(false);
@@ -156,15 +158,18 @@ async function showPage(tab?: chrome.tabs.Tab) {
   }
 }
 
-function showQueue(queued: number, lost: number) {
+function showQueue(total: number, lost: number, held = 0) {
+  const queued = total - held;
   const notice = el('queueNotice');
-  el('queueDetails').hidden = !queued && !lost;
+  el('queueDetails').hidden = !total && !lost;
   notice.toggleAttribute('data-lost', lost > 0);
   notice.textContent = [
     queued && queued + ' 条记录待补传',
+    held && held + ' 条已暂停',
     lost && '队列曾超限，累计丢弃 ' + lost + ' 条',
   ].filter(Boolean).join(' · ');
-  el('spool').textContent = '待补传 ' + queued + ' 条 · 已屏蔽 ' + settings.blockedDomains.length + ' 个域名';
+  el('spool').textContent = ['待补传 ' + queued + ' 条', held && held + ' 条已暂停',
+    '已屏蔽 ' + settings.blockedDomains.length + ' 个域名'].filter(Boolean).join(' · ');
   const flush = button('flushBtn');
   if (!queued && document.activeElement === flush) el('connection').querySelector('summary')?.focus();
   flush.hidden = flush.disabled = !queued;
@@ -176,6 +181,7 @@ function showConnection(online: boolean) {
 }
 
 async function refresh() {
+  const version = ++refreshVersion;
   const status = el('status');
   const focused = [button('blockDomainBtn'), button('captureBtn')].find(btn => btn === document.activeElement);
   try {
@@ -183,6 +189,7 @@ async function refresh() {
       chrome.runtime.sendMessage({ type: 'GET_STATUS' }),
       chrome.tabs.query({ active: true, currentWindow: true }),
     ]);
+    if (version !== refreshVersion) return;
     if (!res?.settings) throw new Error('status unavailable');
     settings = res.settings;
     workbench = String(res.activeHubUrl || settings.hubUrl).replace(/\/+$/, '');
@@ -192,14 +199,17 @@ async function refresh() {
     // The queue can also drain by eviction or withdrawal. Its empty state is
     // not a delivery receipt for a specific pin.
     if (pinStatus === 'queued' && res.queuedCount === 0) pinStatus = 'unconfirmed';
-    showQueue(res.queuedCount ?? 0, res.lostCount ?? 0);
-    await showPage(tab);
+    showQueue(res.queuedCount ?? 0, res.lostCount ?? 0, res.heldCount);
+    await showPage(tab, version);
+    if (version !== refreshVersion) return;
     button('settingsBtn').disabled = false;
   } catch {
+    if (version !== refreshVersion) return;
     status.textContent = '连接异常';
     status.dataset.state = 'error';
     showConnection(false);
-    await showPage();
+    await showPage(undefined, version);
+    if (version !== refreshVersion) return;
     el('curDomain').textContent = '当前网页';
     el('pageMeta').textContent = '无法确认采集状态，请重试';
     button('settingsBtn').disabled = true;
