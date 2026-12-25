@@ -12,8 +12,6 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import yaml
-
 from . import markdown_ownership as ownership
 from .privacy import redact_sensitive_text
 
@@ -58,6 +56,8 @@ def _atomic_write(
 
 
 def _render_doc(frontmatter: dict[str, Any], body: str) -> str:
+    import yaml
+
     fm = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
     return f"---\n{fm}\n---\n\n{body.strip()}\n"
 

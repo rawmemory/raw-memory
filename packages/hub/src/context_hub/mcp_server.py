@@ -17,6 +17,7 @@ from .models import (
     ProjectProfileIn,
     UserProfileIn,
 )
+from .paths import default_data_dir as default_data_dir
 from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
 
@@ -60,12 +61,6 @@ def default_workbench_url() -> str:
 def _redact_expanded_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Compatibility entry point shared with remote MCP and older clients."""
     return redact_agent_payload(payload)
-
-
-def default_data_dir() -> Path:
-    if env := os.environ.get("CONTEXT_HUB_DATA_DIR"):
-        return Path(env).expanduser()
-    return Path.home() / ".local" / "share" / "context-hub-v2"
 
 
 def _brief_result(result: dict[str, Any], *, text_pins: tuple[tuple[str, str], ...] = ()) -> Any:

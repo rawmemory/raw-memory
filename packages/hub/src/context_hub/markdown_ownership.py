@@ -11,8 +11,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 FIELD = "raw_memory_sha256"
 BLANK = "v1_" + "0" * 64
 _KEYS = {
@@ -48,6 +46,8 @@ def seal(text: str) -> str | None:
 
 
 def matches(path: Path, kind: str, fields: dict[str, str]) -> bool:
+    import yaml
+
     try:
         if not path.is_file() or path.is_symlink() or kind not in _REQUIRED_FIELDS:
             return False
