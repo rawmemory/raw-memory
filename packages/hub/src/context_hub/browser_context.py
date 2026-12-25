@@ -15,10 +15,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .blob_store import BlobStore
+from .browser_discovery import signal as _browser_signal
 from .browser_evidence import browser_evidence, digest
-from .browser_ingest import OBJECT_KINDS
+from .browser_ingest import OBJECT_KINDS, observation_only
 from .browser_quality import preview
 from .models import now_ms
+from .privacy import redact_sensitive_text
 
 _VIEW = ("object_view", "feed_view")
 _ITEM = (*OBJECT_KINDS, "feed_view", "feed_reaction")
@@ -714,3 +716,282 @@ def object_detail(
                 "next_cursor": f"{key}.{tail['at_ms']}.{tail['raw_id']}" if tail else None}
 
     return _snapshot(conn, load)
+
+
+_AGENT_HIGH_SIGNAL_KINDS = ("page_pin", "excerpt", "bookmark", "page_read", "page_visit")
+_AGENT_DELIBERATE_KINDS = frozenset({"page_pin", "excerpt", "bookmark"})
+_AGENT_QUERY_TOKEN_RE = re.compile(
+    r"[a-z0-9][a-z0-9_./#-]{1,}|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}"
+)
+_AGENT_QUERY_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where",
+        "which", "who", "why", "how", "are", "was", "were", "been", "have", "has",
+        "had", "did", "does", "about", "into", "over", "under", "page", "site", "web",
+    }
+)
+
+
+def _clean_agent_text(value: Any, max_len: int) -> str:
+    safe = re.sub(r"/(?:Users|home)/[^/\s]+", "/<home>", str(value or ""))
+    text = " ".join(redact_sensitive_text(safe)[0].split())
+    return text if len(text) <= max_len else text[: max_len - 1].rstrip() + "…"
+
+
+def _has_blob_column(conn: sqlite3.Connection) -> bool:
+    try:
+        return any(str(r[1]) == "body_blob_sha256" for r in conn.execute("PRAGMA table_info(raw_events)").fetchall())
+    except sqlite3.Error:
+        return False
+
+
+def recall_high_signal_objects(
+    conn: sqlite3.Connection,
+    *,
+    query: str | None = None,
+    project: str | None = None,
+    limit: int = 4,
+    days: int = 30,
+    now: int | None = None,
+    blobs: BlobStore | None = None,
+    exclude_inferred_project: bool = False,
+    match_projected_only: bool = False,
+    include_stamp: bool = False,
+) -> list[_J]:
+    """Read-only, strictly `shareable`-only projection of high-signal browser objects for Agent recall.
+
+    Hard invariants:
+      - 100% READ-ONLY: never acquires write locks, never runs DDL or mutates `browser_*` tables.
+      - Strictly `privacy_tier = 'shareable'`, `deleted = 0`, non-expired (`valid_until IS NULL OR valid_until > now`),
+        and excludes all `observation_only` kinds (`object_view`, `object_action`, `content_note`, etc.).
+      - Never reads owner-only `browser_object.summary` (which may aggregate `local_only` events).
+      - Filters out placeholders (`Loading…`, `请稍候…`) and bare `title\\nurl` metadata-only history stubs.
+    """
+    eff_limit = max(1, min(int(limit or 4), 12))
+    cur_ms = int(now) if now is not None else now_ms()
+    q_raw = (query or "").strip()
+    q_low = q_raw.casefold()
+    q_tokens = [t for t in _AGENT_QUERY_TOKEN_RE.findall(q_low) if t not in _AGENT_QUERY_STOPWORDS]
+    if not q_tokens and q_low:
+        q_tokens = _AGENT_QUERY_TOKEN_RE.findall(q_low)
+    q_tokens = list(dict.fromkeys(q_tokens))[:12]
+
+    has_blob = _has_blob_column(conn)
+    eff_blobs = blobs if blobs is not None else _blobs_for_conn(conn)
+
+    base_where = [
+        "r.source = 'browser'",
+        "r.deleted = 0",
+        "r.privacy_tier = 'shareable'",
+        "(r.valid_until IS NULL OR r.valid_until > ?)",
+        "json_valid(r.event_json)",
+    ]
+    base_args: list[Any] = [cur_ms]
+    if project:
+        base_where.append("r.project = ?")
+        base_args.append(project)
+        if exclude_inferred_project:
+            base_where.append("COALESCE(json_extract(r.event_json, '$.context.project_inferred'), 0) = 0")
+    if days > 0:
+        base_where.append("r.t_start >= ?")
+        base_args.append(cur_ms - int(days) * 86_400_000)
+
+    where_sql = " AND ".join(base_where)
+    scan_cap = max(80, eff_limit * 25)
+
+    # Split deliberate/full-read kinds from page_visit so noisy history stubs never starve pins/bookmarks/excerpts.
+    deliberate_rows = conn.execute(
+        f"""SELECT r.* FROM raw_events r
+            WHERE {where_sql} AND r.kind IN ('page_pin', 'excerpt', 'bookmark', 'page_read')
+            ORDER BY r.t_start DESC, r.id DESC LIMIT ?""",
+        (*base_args, scan_cap),
+    ).fetchall()
+    visit_stub_guard = (
+        "(NULLIF(r.body_blob_sha256, '') IS NOT NULL "
+        "OR r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
+        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+        if has_blob
+        else "(r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
+        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+    )
+    visit_rows = conn.execute(
+        f"""SELECT r.* FROM raw_events r
+            WHERE {where_sql} AND r.kind = 'page_visit' AND {visit_stub_guard}
+            ORDER BY r.t_start DESC, r.id DESC LIMIT ?""",
+        (*base_args, scan_cap),
+    ).fetchall()
+
+    seen_raw_ids: set[str] = set()
+    rows: list[sqlite3.Row] = []
+    for r in (*deliberate_rows, *visit_rows):
+        rid = str(r["id"])
+        if rid not in seen_raw_ids:
+            seen_raw_ids.add(rid)
+            rows.append(r)
+
+    if not rows:
+        return []
+
+    if include_stamp:
+        from .context_stream import event_stamp, public_id
+    else:
+        event_stamp = None
+        public_id = None
+
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        kind = str(row["kind"] or "")
+        if kind not in _AGENT_HIGH_SIGNAL_KINDS or observation_only("browser", kind):
+            continue
+        try:
+            event = json.loads(row["event_json"] or "{}")
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("kind") != kind:
+            continue
+        ctx = event.get("context")
+        content = event.get("content")
+        if not isinstance(ctx, dict) or not isinstance(content, dict):
+            continue
+        if ctx.get("needs_review"):
+            continue
+        if exclude_inferred_project and project and ctx.get("project_inferred"):
+            continue
+
+        # Fail closed on missing/corrupt/symlinked L0.5 blobs.
+        blob_text: str | None = None
+        blob_sha = str(row["body_blob_sha256"] or "").strip() if has_blob else ""
+        if blob_sha and eff_blobs is not None:
+            blob_text = eff_blobs.verify_blob_text(blob_sha)
+            if blob_text is None:
+                continue
+
+        ev = browser_evidence(event)
+        info = _strings(event)
+        title_str = info["title"]
+        text_str = info["text"]
+
+        # Extract excerpt fallback when `content.text` is empty but explicit excerpts exist.
+        if not text_str and isinstance(content.get("excerpts"), list):
+            for ex_item in content["excerpts"]:
+                if isinstance(ex_item, dict) and isinstance(ex_item.get("text"), str) and ex_item["text"].strip():
+                    text_str = ex_item["text"].strip()[:512]
+                    break
+        if not text_str and blob_text:
+            text_str = blob_text.strip()[:512]
+
+        is_deliberate = kind in _AGENT_DELIBERATE_KINDS
+        if is_deliberate:
+            if not title_str and not text_str:
+                continue
+        else:
+            if _browser_signal(event) < 2 or not text_str:
+                continue
+
+        if ev["capture_method"] != "unknown":
+            oid, item_type, _ = _identity(event, ev, str(row["id"]))
+        else:
+            item_type = "bookmark" if kind == "bookmark" else "page"
+            norm_u = info["url"] or info["page_url"] or _url(row["locator"])
+            oid = _key("shareable-object-v1", item_type, norm_u or str(row["id"]))
+
+        # Rank snapshots so deliberate actions & substantive bodies win over sparser duplicates.
+        rank = (10 if is_deliberate and text_str else 8 if text_str else 6 if is_deliberate else 0)
+        rank += int(bool(title_str))
+        groups[oid].append(
+            {
+                "row": row,
+                "oid": oid,
+                "item_type": item_type,
+                "kind": kind,
+                "is_deliberate": is_deliberate,
+                "rank": rank,
+                "t_start": int(row["t_start"] or 0),
+                "t_end": int(row["t_end"] or row["t_start"] or 0),
+                "title": title_str,
+                "text": text_str,
+                "blob_text": blob_text or "",
+                "author": info["author"],
+                "url": info["url"] or info["page_url"] or _url(row["locator"]),
+                "domain": info["domain"],
+                "project": None if (exclude_inferred_project and ctx.get("project_inferred")) else row["project"],
+            }
+        )
+
+    scored: list[tuple[tuple[int, int, int, int], _J]] = []
+    for oid, members in groups.items():
+        members.sort(key=lambda m: (m["rank"], m["t_end"], m["t_start"], str(m["row"]["id"])), reverse=True)
+        best = members[0]
+        latest_ms = max(max(m["t_end"], m["t_start"]) for m in members)
+        best_row = best["row"]
+        best_id = str(best_row["id"])
+        clean_title = _clean_agent_text(best["title"] or best["text"][:96], 112)
+        if not clean_title:
+            continue
+        clean_snippet = _clean_agent_text(best["text"], 180)
+        if clean_snippet == clean_title:
+            clean_snippet = ""
+        clean_project = _clean_agent_text(best["project"], 64) if best["project"] else None
+        domain = str(best["domain"] or "").strip()[:96]
+        safe_url = str(best["url"] or "").strip()[:320]
+        clean_author = _clean_agent_text(best["author"], 64) if best["author"] else ""
+
+        match_score = 0
+        if q_low:
+            proj_hay = " ".join(part for part in (clean_title, domain, clean_project or "", clean_snippet) if part).casefold()
+            if match_projected_only:
+                if q_low not in proj_hay:
+                    continue
+                match_score = 4
+            else:
+                title_dom = f"{clean_title} {domain} {clean_project or ''}".casefold()
+                extra_hay = " ".join(
+                    part
+                    for part in (
+                        clean_snippet,
+                        safe_url,
+                        clean_author,
+                        _clean_agent_text(best["blob_text"][:1600], 1600) if best["blob_text"] else "",
+                    )
+                    if part
+                ).casefold()
+                if q_low in title_dom:
+                    match_score += 6
+                elif q_low in extra_hay:
+                    match_score += 4
+                for tok in q_tokens:
+                    if tok in title_dom:
+                        match_score += 2
+                    elif tok in extra_hay:
+                        match_score += 1
+                if match_score == 0:
+                    continue
+
+        shareable_eids = list(dict.fromkeys([best_id, *(str(m["row"]["id"]) for m in members)]))[:4]
+        item: _J = {
+            "object_id": oid,
+            "type": best["item_type"],
+            "signal_kind": best["kind"],
+            "quality": "action" if best["is_deliberate"] else "content",
+            "title": clean_title,
+            "url": safe_url,
+            "domain": domain,
+            "last_seen_ms": latest_ms,
+            "visit_count": len(members),
+            "evidence_id": public_id(best_id) if (include_stamp and public_id is not None) else best_id,
+            "evidence_ids": [public_id(e) if (include_stamp and public_id is not None) else e for e in shareable_eids],
+        }
+        if clean_snippet:
+            item["snippet"] = clean_snippet
+        if clean_project:
+            item["project"] = clean_project
+        if include_stamp and event_stamp is not None:
+            try:
+                item["stamp"] = event_stamp(best_row)
+            except Exception:
+                continue
+
+        scored.append(((match_score, 1 if best["is_deliberate"] else 0, latest_ms, len(members)), item))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in scored[:eff_limit]]

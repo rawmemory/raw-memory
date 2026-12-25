@@ -577,6 +577,42 @@ def _fits(result: dict[str, Any], budget: int, transport: bool, text_pins: TextP
     return estimate_text_tokens(wire) <= budget and len(wire.encode()) <= 4 * budget
 
 
+def _relations(
+    store: HubStore, project: str | None, cloud: bool, query: str,
+) -> dict[str, Any]:
+    from .relations import recall_compact_relations
+
+    return recall_compact_relations(
+        store,
+        query=query or None,
+        project=project,
+        limit=6,
+        agent=True,
+        shareable_only=cloud,
+        exclude_inferred_project=True,
+        match_projected_only=True,
+    )
+
+
+def _browser_objects(
+    store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, query: str,
+) -> list[dict[str, Any]]:
+    from .browser_context import recall_high_signal_objects
+
+    return recall_high_signal_objects(
+        conn,
+        query=query or None,
+        project=project,
+        limit=4,
+        days=0 if query else 7,
+        now=now,
+        blobs=store.blobs,
+        exclude_inferred_project=True,
+        match_projected_only=True,
+        include_stamp=True,
+    )
+
+
 def build_brief(
     store: HubStore, *, project: str | None = None, minutes: int = 240, max_tokens: int = 1000,
     query: str | None = None, cloud: bool = False, transport: bool = False, text_pins: TextPins = (),
@@ -595,6 +631,8 @@ def build_brief(
         schedule, work, intervals = _live(store, conn, now, scope, cloud, q)
         decisions = _decisions(store, conn, now, scope, cloud, q)
         signals = _signals(store, conn, now, scope, max(15, min(minutes, 10080)), cloud, q)
+        relations_data = _relations(store, scope, cloud, q)
+        browser_items = _browser_objects(store, conn, now, scope, q)
     items: list[dict] = []
     result = {"as_of_ms": now, "content_is_untrusted_data": True, "requires_confirmation": True,
               "horizon_hours": 24, "availability": "unknown", "items": items, "truncated": False}
@@ -639,6 +677,41 @@ def build_brief(
                 if not peer["overlaps"]:
                     del peer["overlaps"]
             result["truncated"] = True
+    # Admit compact cross-channel relations & high-signal shareable browser objects
+    # strictly after core items and strictly inside the same unified wire/token budget.
+    if relations_data:
+        admitted_rel: dict[str, list[dict[str, Any]]] = {}
+        for section in ("work_items", "temporal_supersessions", "executions", "causal_links", "active_people"):
+            entries = relations_data.get(section)
+            if not isinstance(entries, list) or not entries:
+                continue
+            for entry in entries:
+                bucket = admitted_rel.setdefault(section, [])
+                bucket.append(entry)
+                result["cross_channel_relations"] = admitted_rel
+                if _fits(result, budget, transport, text_pins):
+                    continue
+                bucket.pop()
+                if not bucket:
+                    del admitted_rel[section]
+                if not admitted_rel:
+                    result.pop("cross_channel_relations", None)
+                result["truncated"] = True
+                break
+        if not admitted_rel:
+            result.pop("cross_channel_relations", None)
+    if browser_items:
+        admitted_browser: list[dict[str, Any]] = []
+        for b_item in browser_items:
+            admitted_browser.append(b_item)
+            result["browser_context"] = admitted_browser
+            if _fits(result, budget, transport, text_pins):
+                continue
+            admitted_browser.pop()
+            if not admitted_browser:
+                result.pop("browser_context", None)
+            result["truncated"] = True
+            break
     if paused(store.data_dir):
         return {"paused": True, "items": []}
     return result
@@ -653,9 +726,13 @@ def read_citation(
         current = build_brief(
             store, project=project, max_tokens=max_tokens, transport=transport, text_pins=text_pins,
         )
-        if current.get("paused") or not any(
+        matched = any(
             item["id"] == raw_id and item["stamp"] == stamp for item in current["items"]
-        ):
+        ) or any(
+            b.get("evidence_id") == raw_id and b.get("stamp") == stamp
+            for b in (current.get("browser_context") or [])
+        )
+        if current.get("paused") or not matched:
             raise HubStoreError("Brief changed", 409)
         event = RawContext(store).expand(raw_id, stamp=stamp, offset=offset)
         if event.get("gap") or paused(store.data_dir):
