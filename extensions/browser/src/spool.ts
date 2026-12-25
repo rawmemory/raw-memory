@@ -225,15 +225,19 @@ export class EventSpool {
       const pending = this.sending?.ids.has(sourceId) ? this.sending.done : undefined;
       return { pending, ...await this.remove(sourceId) };
     });
-    if (pending) await pending.catch(() => false);
-    return { removed, needsReceipt: uncertain || !!pending };
+    const result = pending && await pending.catch(() => false);
+    const attempted = !!pending && result !== 'not_sent' && result !== 'rejected';
+    return { removed, needsReceipt: uncertain || attempted };
   }
 
   private async remove(sourceId: string) {
     const items = await this.entries();
     const removed = items.find(it => it.provenance.source_id === sourceId);
     if (removed) await this.storage.set(SPOOL_STORAGE_KEY, items.filter(it => it !== removed));
-    return { removed: !!removed, uncertain: !!removed?._needsReceipt };
+    // A rejected split leaves a provisional marker on siblings until the
+    // drain ends. Only this worker can prove they were never accepted.
+    const provisional = this.provisional.delete(sourceId);
+    return { removed: !!removed, uncertain: !!removed?._needsReceipt && !provisional };
   }
 
   flush(

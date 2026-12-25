@@ -383,19 +383,19 @@ export async function postBatchToHub(
   settings: ExtensionSettings,
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
-  directSpool?: EventSpool,
+  delivery?: EventSpool | 'retry',
 ): Promise<BatchPostResult> {
   const endpoints = hubEndpoints(settings.hubUrl);
   if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
   // A failed fetch cannot distinguish an offline machine from a lost
   // acknowledgement. Probe only reversible user actions so a truly offline
   // clip can still be undone locally, without adding requests to passive reads.
-  const reversible = directSpool && events.some(event =>
+  const reversible = delivery && events.some(event =>
     ['excerpt', 'content_note', 'page_pin'].includes(event.kind));
   for (const base of endpoints) {
     if (reversible && (await checkEndpointHealth(base, fetchFn)) === null) continue;
-    if (directSpool) {
-      for (const event of events) await directSpool.markPending(event.provenance.source_id);
+    if (delivery && delivery !== 'retry') {
+      for (const event of events) await delivery.markPending(event.provenance.source_id);
     }
     if (__READER_STORE__) {
       const current = await loadSettings();
@@ -432,7 +432,7 @@ export async function postBatchToHub(
     const status = counts[0] ? 'created' : counts[1] ? 'updated' : 'existing';
     return { ok: true, eventId, status, activeHubUrl: base };
   }
-  return { ok: false };
+  return delivery === 'retry' && reversible ? { ok: false, status: 'not_sent' } : { ok: false };
 }
 
 export interface RevokeEventResult {
@@ -606,13 +606,14 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
     const latest = await loadSettings();
     if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return 'not_sent';
     if (!batch.every(ev => allowed(latest, ev))) return 'not_sent';
-    const result = await postBatchToHub(latest, batch);
+    const result = await postBatchToHub(latest, batch, fetch, 'retry');
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
     if (result.status === 'disabled' || result.status === 'invalid_endpoint') return 'not_sent';
     // A held queue or a per-item rejection is not a transport outage.
     if (result.ok) retryAfter = 0;
     else if (!result.rejected) retryAfter = Date.now() + 15_000;
+    if (result.status === 'not_sent') return 'not_sent';
     if (needsDeletionReceipt(result)) return 'unconfirmed';
     if (result.status === 'deleted_skipped') return 'deleted';
     return result.rejected ? 'rejected' : result.ok;
@@ -785,7 +786,7 @@ export async function broadcastSignalState(changedWindow?: number): Promise<void
   // A slower activation may finish after a newer one in the same window.
   // Activations in unrelated windows must still deliver their negative signal.
   if (changedWindow === undefined ? generation !== globalBroadcast
-    : generation !== windowBroadcasts.get(changedWindow)) return;
+    : generation !== windowBroadcasts.get(changedWindow) || generation < globalBroadcast) return;
   for (const tab of tabs) {
     // An activation in another window cannot cancel a pending blur here.
     if ((windowBroadcasts.get(tab.windowId) ?? 0) > generation) continue;
@@ -1418,7 +1419,7 @@ export async function desktopMessage(
         return;
       }
       const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito) {
+      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito || msg.pageUrl !== tab.url) {
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }
@@ -1440,7 +1441,7 @@ export async function desktopMessage(
         return;
       }
       const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito) {
+      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito || msg.pageUrl !== tab.url) {
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }

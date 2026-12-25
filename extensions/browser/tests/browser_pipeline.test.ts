@@ -1648,6 +1648,9 @@ describe('immediate manual delivery', () => {
       method: 'GET', redirect: 'error', credentials: 'omit',
     }));
 
+    const retry = await postBatchToHub(settings, [clip], offline, 'retry');
+    expect(retry).toEqual({ ok: false, status: 'not_sent' });
+    expect(offline).toHaveBeenCalledTimes(2);
     const lost = vi.fn(async (_url: unknown, init?: RequestInit) => {
       if (init?.method === 'GET') return new Response('{}');
       throw new TypeError('lost response');

@@ -616,3 +616,11 @@ it.each([true, false])('only suggests reconnecting when offline is %s', async of
   expect(el('feedback').textContent).toContain('仍有 2 条待补传');
   expect(el('feedback').textContent?.includes('请检查本机连接')).toBe(offline);
 });
+
+it('refuses a manual snapshot when navigation has begun but the old URL is still present', async () => {
+  const { tab, send } = await mount();
+  Object.assign(tab, { pendingUrl: 'https://reading.example/next' });
+  el('captureBtn').click();
+  await settle();
+  expect(send).not.toHaveBeenCalledWith(tab.id, expect.objectContaining({ type: 'CAPTURE_NOW' }));
+});

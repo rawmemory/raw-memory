@@ -391,3 +391,15 @@ it('retains the next candidate across a fully paused alarm and a worker restart'
   await new EventSpool(db).flush(resumed, 1);
   expect(resumed.mock.calls[0][0]).toEqual([events[12]]);
 });
+
+it('keeps an unsent peer locally undoable during a rejected batch split', async () => {
+  const spool = queue(10);
+  const [first, peer] = [view(1), view(2)];
+  await spool.enqueueMany([first, peer]);
+  await spool.flush(async batch => {
+    if (batch.length > 1) return 'rejected';
+    expect(batch).toEqual([first]);
+    expect((await spool.withdraw(peer.provenance.source_id)).needsReceipt).toBe(false);
+    return 'rejected';
+  });
+});

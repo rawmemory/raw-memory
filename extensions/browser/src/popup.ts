@@ -21,7 +21,7 @@ let lastClip: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl' | 'spooled'
   { clipTabId: number; pageUrl?: string }) | undefined;
 
 function matchesPage(tab?: chrome.tabs.Tab) {
-  return tab?.id !== undefined && !tab.incognito && tab.id === currentTab?.id && tab.url === currentTab.url;
+  return tab?.id !== undefined && !tab.incognito && !tab.pendingUrl && tab.id === currentTab?.id && tab.url === currentTab.url;
 }
 
 function followAction(from: string, to: string) {
@@ -431,8 +431,8 @@ async function fillVault(manual: boolean) {
   if (tab?.id === undefined || request !== vaultRequest || !vault().open ||
       (manual && (!(el('manualFill') as HTMLDetailsElement).open || field.value.trim() !== grantToken))) return;
   const res = await chrome.runtime.sendMessage(manual
-    ? { type: 'VAULT_BLIND_FILL', grantToken, tabId: tab.id }
-    : { type: 'VAULT_POLL_PENDING_FILL', tabId: tab.id });
+    ? { type: 'VAULT_BLIND_FILL', grantToken, tabId: tab.id, pageUrl: tab.url }
+    : { type: 'VAULT_POLL_PENDING_FILL', tabId: tab.id, pageUrl: tab.url });
   if (!matchesPage(tab) || request !== vaultRequest || !vault().open) return;
   if (!res?.ok) return feedback('未能填表，请检查授权与当前网站');
   if (!manual && !res.hasPending) return feedback('本站暂无待填授权');
@@ -552,7 +552,9 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   action('retryVaultBtn', refreshVault);
   action('pairVaultBtn', async () => {
+    const request = vaultRequest;
     const result = await chrome.runtime.sendMessage({ type: 'VAULT_PAIR_START' });
+    if (request !== vaultRequest || !vault().open) return;
     if (!result?.ok) return feedback('未能发起授权，请检查本机连接');
     feedback(result.alreadyPaired ? '已绑定自动填表' : '请在 Raw Memory 中确认授权自动填表');
     await refreshVault();
