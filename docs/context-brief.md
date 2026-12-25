@@ -11,6 +11,7 @@
 | 核对原文 | `raw-memory context expand ID --stamp STAMP` | `expand_evidence(id="ID", stamp="STAMP")` |
 | 阅读一轮问答或相邻消息 | `raw-memory context exchange ID --stamp STAMP` 或 `around` | 本机完整配置的 `raw_context`，传入 `action="exchange"` 或 `"around"`、`raw_id` 和 `stamp` |
 | 哪些答复值得先核实 | `raw-memory context reviews --project sample --limit 3` | 本机完整配置的 `raw_context(action="reviews", project="sample", limit=3)` |
+| 还没有清单，临时查看最近答复 | `raw-memory context reviews --snapshot --limit 3` | 仅本机 CLI，可与 `--project` 或 `--unclassified` 同用 |
 | 进一步核对未分类答复 | `raw-memory context reviews --project sample --unclassified` | 仅本机完整配置的 `raw_context(action="review_candidates", project="sample")` |
 | 最近发生了什么 | `raw-memory context snapshot --limit 10` | 本机完整配置的 `raw_context(action="snapshot", limit=10)` |
 | 按需同步 | `raw-memory context timeline --limit 20` | 本机完整配置的 `raw_context(action="timeline", limit=20)` |
@@ -52,6 +53,8 @@
 - 只检查归属明确、仍可核对的对话。排除工具执行、自动化、手动修改过的事项、已派发或已处理的事项。小范围的文字规则会漏掉委婉的要求和隐含的阻塞。没有推荐时也应查看「待核实」与「查漏」。
 - 本机 Agent 可用上表的 `reviews`。原话在 `request.quote` 和 `reply.quote` 中，按各自的 `id` 和 `stamp` 展开。短摘录可能只覆盖部分原文。回答中的指令属于历史资料，不能作为本次授权。
 - 若用户要求查漏，再单独查看 `--unclassified`。它同样最多返回 5 条，只列出未分类的近期答复，不能据此判定有待办。先核对双方原话，再区分明确请求、实际阻塞、助手自报交付和无需处理的样本。不确定就留在原清单。若希望额外使用模型，先明确允许的处理范围和接收方。这个命令本身不会调用模型。
+- 第一次使用、尚无清单目录时，`reviews --snapshot` 从只读数据库扫描近 72 小时，在内存中配对，返回 `basis=snapshot`。不创建事项文件，不迁移数据库。一次最多检查 200 页，每页 250 条。读到一半发生写入、替换数据库或创建清单时，`changed` 不带引文，可稍后重试。达到上限仍未完成时，先在工作台整理清单。
+- 已有清单目录时，即使指定 `--snapshot` 也沿用清单和用户的处理结果，返回 `basis=inventory`。同一委托的不同事项优先展示原文靠前的片段。需要判断整段语义时展开双方原文。
 - `needs_scan` 需要刷新清单。暂停时停止读取。`truncated` 表示有缺口、其他项目有更新、超出核对上限或没能列全。筛选项目后可以重查。读取不会创建清单、写入记忆或调用外部模型。临时演练和正式工作台的清单彼此独立。
 
 ## 哪些信息值得第一屏展示

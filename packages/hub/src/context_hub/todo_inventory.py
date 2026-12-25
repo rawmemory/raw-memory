@@ -10,7 +10,7 @@ from .context_exchange import around, exchanges
 from .context_stream import RawContext, Scope
 from .models import now_ms
 from .store import HubStoreError
-from .todo_model import Batch, Board, BoardFile, Lead, Pin, Signal, Task
+from .todo_model import Batch, Board, BoardFile, Lead, Pin, Signal, Task, TransientBoard
 from .todo_projection import unlisted
 from .todo_signals import extract, refers_back, with_response
 
@@ -281,7 +281,7 @@ def guard_ambiguous_changes(board: Board) -> None:
 
 
 def scan_batch(
-    stream: RawContext, state: BoardFile, *, pages: int = 4, limit: int = 250
+    stream: RawContext, state: BoardFile | TransientBoard, *, pages: int = 4, limit: int = 250
 ) -> dict[str, Any]:
     """Scan without holding the file lock. Commit all observations and cursor together."""
     if not 1 <= pages <= 20:

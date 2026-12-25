@@ -30,6 +30,9 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     reviews.add_argument(
         "--unclassified", action="store_true", help="Only other recent replies for an explicit second look",
     )
+    reviews.add_argument(
+        "--snapshot", action="store_true", help="Use a transient 72-hour scan only if no owner inventory exists",
+    )
     page = actions.add_parser("timeline", help="Read a page, reuse the cursor with identical filters")
     recent = actions.add_parser("snapshot", help="Newest visible evidence without incremental state")
     page.add_argument("--cursor")
@@ -67,7 +70,8 @@ def _read(store: HubStore, args: argparse.Namespace) -> dict:
         from .todo_board import TodoBoard
 
         return recent_reviews(
-            TodoBoard(store), project=args.project, limit=args.limit, unclassified=args.unclassified,
+            TodoBoard(store), project=args.project, limit=args.limit,
+            unclassified=args.unclassified, snapshot=args.snapshot,
         )
     stream = RawContext(store)
     if args.action == "coverage":

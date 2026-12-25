@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -425,3 +426,186 @@ def test_unclassified_pairs_cannot_override_an_explicit_owner_ignore(board):
     assert len(_view(board, unclassified=True)["items"]) == 1
     board.mutate(task["id"], Mutation(op="ignore", version=task["version"]))
     assert not _view(board, unclassified=True)["items"]
+
+
+def _once(board, capsys, *args):
+    assert main([
+        "--data-dir", str(board.hub.data_dir), "context", "reviews", "--snapshot", *args,
+    ]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_snapshot_is_explicit_read_only_and_never_bypasses_an_owner_ignore(board, capsys):
+    _pair(board)
+    _pair(board, 2, text="准备中。", project="maple")
+    _pair(board, 3, ago=74)
+    assert not _view(board)["items"] and not board.file.folder.exists()
+    db = board.hub.db_path
+    # Opening SQLite in WAL mode can create its shared memory and log
+    # sidecars even for a reader. Watch commits from a separate connection.
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as watch:
+        def checkpoint():
+            return (
+                watch.execute("PRAGMA data_version").fetchone()[0],
+                watch.execute("PRAGMA schema_version").fetchone()[0],
+                watch.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0],
+                db.read_bytes(),
+            )
+
+        baseline = checkpoint()
+        before = set(board.hub.data_dir.iterdir())
+        first = _once(board, capsys, "--project", "garden")
+        assert first["basis"] == "snapshot" and first["state"] == "ready"
+        (row,) = first["items"]
+        assert row["reply"]["id"] == "ev_reply1"
+        assert not board.file.folder.exists()
+        other = _once(board, capsys, "--unclassified")
+        assert [item["project"] for item in other["items"]] == ["maple"]
+        assert set(board.hub.data_dir.iterdir()) == before
+        assert baseline == checkpoint()
+    _scan(board)
+    expected = _view(board, owner=True, project="garden")["items"][0]
+    board.mutate(expected["task_id"], Mutation(op="ignore", version=expected["version"]))
+    baseline = board.file.path.read_bytes()
+    check = _once(board, capsys)
+    assert check["basis"] == "inventory" and not check["items"]
+    assert board.file.path.read_bytes() == baseline
+
+
+def test_snapshot_against_pre_index_schema_is_not_a_migration(board, capsys):
+    _pair(board)
+    with board.hub._tx(True) as db:
+        for event in ("insert", "delete", "update"):
+            db.execute("DROP TRIGGER IF EXISTS context_track_" + event)
+        db.execute("DROP TABLE context_cursor_key")
+        db.execute("DROP TABLE context_changes")
+        before = db.execute("PRAGMA schema_version").fetchone()[0]
+    assert _once(board, capsys)["items"]
+    with board.hub._tx(False) as db:
+        assert db.execute("PRAGMA schema_version").fetchone()[0] == before
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='context_cursor_key'").fetchall()
+    assert not board.file.folder.exists()
+
+
+@pytest.mark.parametrize("change", ["privacy", "pause", "capture", "invalid", "owner", "cap"])
+def test_interrupted_or_incomplete_snapshots_return_no_quotes(board, capsys, monkeypatch, change):
+    from context_hub import todo_attention, todo_inventory
+
+    _, answer = _pair(board)
+    scan = todo_inventory.scan_batch
+
+    def advance(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        if change == "privacy":
+            board.hub.update_raw_privacy(answer, "local_only")
+        elif change == "pause":
+            (board.hub.data_dir / "agent_pause_snapshot.json").write_text('{"paused":true}')
+        elif change in {"capture", "invalid"}:
+            (board.hub.data_dir / "privacy_pause.json").write_text('{"paused":true}' if change == "capture" else "{")
+        elif change == "owner":
+            with board.file.change():
+                pass
+        return result
+
+    monkeypatch.setattr(todo_inventory, "scan_batch", advance)
+    if change == "cap":
+        monkeypatch.setattr(todo_attention, "_MAX_BATCHES", 0)
+    result = _once(board, capsys)
+    expected = {"pause": "paused", "capture": "paused", "invalid": "paused", "cap": "needs_scan"}
+    assert result["state"] == expected.get(change, "changed")
+    assert not list(board.hub.data_dir.glob("privacy_pause.json.corrupt-*"))
+    assert not result["items"] and answer not in json.dumps(result)
+    if change != "owner":
+        assert not board.file.folder.exists()
+
+
+def test_snapshot_skips_operational_rendering_but_still_honors_barriers(board, capsys, monkeypatch):
+    from context_hub.context_stream import RawContext
+
+    start = now_ms() - HOUR
+    for i in (1, 2, 3):
+        session = f"sample-{i}"
+        _turn(board, "ask" + str(i), start, owner=True, session=session,
+              text=f"FERN-{i + 20} 请你准备图样。")
+        _turn(board, "activity" + str(i), start + 10, session=session, ctx={"has_tool_calls": True})
+        if i == 2:
+            _turn(board, "hidden", start + 20, session=session, tier="local_only")
+        _turn(board, "reply" + str(i), start + 30, session=session)
+        if i == 3:
+            _turn(board, "activity4", start + 40, session=session, ctx={"role": "tool"})
+    board.hub.ingest_event({
+        "id": "ev_visit", "source": "browser", "kind": "page_visit", "t_start": start,
+        "privacy": {"tier": "shareable"}, "content": {"text": "reading"},
+        "provenance": {"connector": "test-pages", "source_id": "visit"},
+    })
+    seen = set()
+    original = RawContext._record
+
+    def record(self, row, **kwargs):
+        seen.add(row["id"])
+        return original(self, row, **kwargs)
+
+    monkeypatch.setattr(RawContext, "_record", record)
+    initial = _once(board, capsys)
+    assert [row["reply"]["id"] for row in initial["items"]] == ["ev_reply1"]
+    unnecessary = {"ev_activity1", "ev_activity2", "ev_activity3", "ev_activity4", "ev_visit"}
+    assert seen.isdisjoint(unnecessary)
+    _scan(board)
+    assert unnecessary <= seen
+    assert _view(board)["items"] == initial["items"]
+
+
+def test_distinct_requests_in_one_turn_use_source_order_not_random_task_ids(board, capsys, monkeypatch):
+    from context_hub import todo_model
+
+    end = now_ms() - HOUR
+    first = "请你准备第一版图样。"
+    _turn(board, "ask", end - 1000, owner=True, text=first + "请你整理原稿和封面。")
+    _turn(board, "reply", end)
+    # The temporary inventory assigns new task identities on each scan.
+    ids = iter(["z", "a", "a", "z"])
+    monkeypatch.setattr(todo_model, "new_ulid", lambda prefix: prefix + next(ids))
+    a = _once(board, capsys)["items"]
+    b = _once(board, capsys)["items"]
+    assert a == b
+    assert len(a) == 1 and a[0]["request"]["quote"] == first
+    assert a[0]["request"]["partial"]
+
+
+def test_snapshot_withdrawn_database_stops_without_reading_removed_file(board, capsys, monkeypatch):
+    from context_hub import todo_inventory
+
+    _pair(board)
+    real = todo_inventory.scan_batch
+
+    def move(*args, **kwargs):
+        result = real(*args, **kwargs)
+        db = board.hub.db_path
+        db.rename(db.with_suffix(".aside"))
+        return result
+
+    monkeypatch.setattr(todo_inventory, "scan_batch", move)
+    page = _once(board, capsys)
+    assert page["state"] == "changed" and not page["items"]
+    assert not board.hub.db_path.exists() and not board.file.folder.exists()
+
+
+def test_snapshot_uses_no_board_file_even_in_a_temporary_directory(board, capsys, monkeypatch):
+    _pair(board)
+
+    def fail(*args, **kwargs):
+        pytest.fail("snapshot touched file-backed inventory")
+
+    monkeypatch.setattr(type(board.file), "change", fail)
+    monkeypatch.setattr(type(board.file), "read", fail)
+    assert len(_once(board, capsys)["items"]) == 1
+
+
+@pytest.mark.parametrize("flag", ["{}", '{"paused":1}', '{"paused_until_ms":true}', '{"paused_until_ms":null}'])
+def test_snapshot_malformed_capture_policy_cannot_release_a_quote(board, capsys, flag):
+    _pair(board)
+    path = board.hub.data_dir / "privacy_pause.json"
+    path.write_text(flag)
+    result = _once(board, capsys)
+    assert result["state"] == "paused" and result["items"] == []
+    assert path.read_text() == flag and not list(path.parent.glob("privacy_pause.json.corrupt-*"))

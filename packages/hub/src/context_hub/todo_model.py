@@ -234,6 +234,23 @@ class Board(Record):
         return self
 
 
+class TransientBoard:
+    """Single reader, one snapshot. Never persist handles, spans or a cursor."""
+
+    def __init__(self, since_ms: int):
+        self._board = Board(schema_version=1, since_ms=since_ms)
+
+    def read(self) -> Board:
+        return self._board
+
+    @contextmanager
+    def change(self) -> Iterator[Board]:
+        next_state = self._board.model_copy(deep=True)
+        yield next_state
+        next_state.generation += 1
+        self._board = Board.model_validate(next_state.model_dump(exclude_none=True))
+
+
 class BoardFile:
     """One locked atomic transition for proposals, corrections and checkpoint."""
 
