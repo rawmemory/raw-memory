@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from . import replay_guards
@@ -18,11 +19,29 @@ from .todo_model import Board
 NEW = "@new"
 
 
-def watermark(conn: sqlite3.Connection, board: Board, project: str, *, baseline: str = "") -> int:
+def watermark(
+    conn: sqlite3.Connection, board: Board, project: str, *,
+    baseline: str = "", evidence: Iterable[str] = (),
+) -> int:
     """Block on any unprocessed change that could affect this handoff."""
     if not project:
         raise Unavailable("inventory_incomplete")
-    return inventory_watermark(conn, board, project, baseline=baseline)
+    high = inventory_watermark(conn, board, project, baseline=baseline)
+    # A correction may arrive in a linked source thread after it changes
+    # project. The project change feed alone cannot invalidate that preview.
+    ids = [internal_id(conn, handle) for handle in evidence]
+    if ids and conn.execute(
+        """SELECT 1 FROM json_each(?) i CROSS JOIN raw_events e ON e.id=i.value
+           CROSS JOIN raw_events r ON r.source='ai_chat'
+             AND json_extract(r.event_json,'$.context.session_id')=json_extract(e.event_json,'$.context.session_id')
+             AND r.connector=e.connector AND r.device_id IS e.device_id
+           WHERE e.source='ai_chat' AND e.project=? AND r.project IS NOT e.project
+             AND r.t_start>=e.t_start AND json_extract(e.event_json,'$.context.session_id')!=''
+           LIMIT 1""",
+        (json.dumps(ids), project),
+    ).fetchone():
+        raise Unavailable("thread_restricted")
+    return high
 
 
 def inventory_watermark(

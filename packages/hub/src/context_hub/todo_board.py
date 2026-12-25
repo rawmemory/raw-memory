@@ -219,7 +219,7 @@ class TodoBoard:
                 if op == "done":
                     attempt = next((a for a in reversed(task.attempts) if not a.superseded), None)
                     if attempt and attempt.status == "review":
-                        watermark(conn, board, view["project"])
+                        watermark(conn, board, view["project"], evidence=attempt.premises)
                         if not result_view(self.stream, conn, attempt, task.id).get("artifact"):
                             raise HubStoreError("Result unavailable. Review again.", 409)
                         attempt.status = "approved"
