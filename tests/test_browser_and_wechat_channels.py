@@ -875,6 +875,8 @@ def test_chat_sibling_stem_dedup_focus_periodic_flush_and_launchd_service(tmp_pa
             min_dwell_ms=10_000,
             max_open_session_ms=120_000,
             native_sampler=lambda: next(ticks),
+            # The synthetic dwell sequence represents an unlocked session.
+            screen_lock_checker=lambda: False,
         )
         cps = HubCheckpointStore(store)
         sink = DirectHubSink(store)
