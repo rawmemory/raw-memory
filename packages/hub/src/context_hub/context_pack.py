@@ -5,13 +5,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .markdown_sync import estimate_text_tokens
 from .project_resolver import ProjectResolver
 
 
 def approx_tokens(obj: Any) -> int:
-    text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-    # Conservative estimate for mixed CJK/English JSON
-    return max(1, len(text) // 3)
+    """Unified CJK/EN token estimator: 1 tok/CJK char + ceil(non-CJK chars / 4)."""
+    if obj is None:
+        return 0
+    text = (
+        obj
+        if isinstance(obj, str)
+        else json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    )
+    return estimate_text_tokens(text)
 
 
 def format_evidence_signal_tags(item: dict[str, Any]) -> str:
@@ -134,7 +141,8 @@ class ContextSections:
         self.sections: dict[str, list[str]] = {}
 
     def add(self, heading: str, line: str, ceiling: int) -> bool:
-        # JSON's two enclosing quotes give a conservative rounded-up increment.
+        # estimate_text_tokens is subadditive across concatenated chunks:
+        # ceil((a + b) / 4) <= ceil(a / 4) + ceil(b / 4), so rendered total <= self.used <= ceiling.
         extra = f"\n{line}" if heading in self.sections else f"\n\n{heading}\n{line}"
         cost = approx_tokens(extra)
         if self.used + cost > ceiling:
