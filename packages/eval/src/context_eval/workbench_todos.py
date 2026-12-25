@@ -14,6 +14,7 @@ from context_collectors.capture_audit import stop_comparison_on
 from context_hub.context_audit import report
 from context_hub.context_brief import build_brief, read_citation
 from context_hub.context_exchange import around, exchange
+from context_hub.context_http import check_query
 from context_hub.models import now_ms
 from context_hub.store import HubStore, HubStoreError
 from context_hub.todo_attention import recent_reviews
@@ -124,6 +125,8 @@ def _local(request: Request, response: Response) -> Iterator[None]:
     ):
         raise HTTPException(403, "Open the list in the local Workbench")
     response.headers["Cache-Control"] = "no-store"
+    if request.method == "POST":
+        check_query(request)
     try:
         yield
     except HubStoreError as exc:
@@ -148,7 +151,8 @@ def build_todo_router(
     audit_lock = Lock()
 
     @api.get("")
-    def listing(history: bool = False) -> dict[str, Any]:
+    def listing(request: Request, history: bool = False) -> dict[str, Any]:
+        check_query(request, "history")
         handoff.recover()
         return todos.listing(history=history)
 
@@ -157,7 +161,10 @@ def build_todo_router(
         return recent_reviews(todos, project=body.project, owner=True)
 
     @api.get("/brief")
-    def brief(project: str | None = Query(default=None, min_length=1, max_length=500)) -> dict[str, Any]:
+    def brief(
+        request: Request, project: str | None = Query(default=None, min_length=1, max_length=500),
+    ) -> dict[str, Any]:
+        check_query(request, "project")
         return build_brief(todos.hub, project=project, max_tokens=2000)
 
     @api.post("/brief")
@@ -171,21 +178,19 @@ def build_todo_router(
 
     @api.get("/coverage")
     def coverage(request: Request) -> dict[str, Any]:
-        if request.query_params:
-            raise HTTPException(422, "Use POST for project coverage")
+        check_query(request)
         result = todos.stream.coverage(owner=True)
         return {**result, "capture_windows": capture.capture_windows(todos.hub, source_checks)}
 
     @api.post("/coverage")
-    def project_coverage(body: BriefScope, request: Request) -> dict[str, Any]:
+    def project_coverage(body: BriefScope) -> dict[str, Any]:
         # Only the evidence visible in this project. No device-wide
         # collector activity, exclusions, batch metadata or audit controls.
-        if request.query_params:
-            raise HTTPException(422, "Pass only a project in the request body")
         return todos.stream.coverage(project=body.project)
 
     @api.get("/batches")
-    def batches(offset: int = 0, limit: int = 30) -> dict[str, Any]:
+    def batches(request: Request, offset: int = 0, limit: int = 30) -> dict[str, Any]:
+        check_query(request, "offset", "limit")
         if offset < 0 or not 1 <= limit <= 100:
             raise HTTPException(400, "Invalid batch range")
         board = todos.file.read()
@@ -201,7 +206,8 @@ def build_todo_router(
         return todos.scan(pages=8, restart=body.restart)
 
     @api.get("/leads")
-    def leads(group: str = "", offset: int = 0, limit: int = 10) -> dict[str, Any]:
+    def leads(request: Request, group: str = "", offset: int = 0, limit: int = 10) -> dict[str, Any]:
+        check_query(request, "group", "offset", "limit")
         return review.page(group, offset, limit)
 
     @api.post("/leads/search")
@@ -210,7 +216,8 @@ def build_todo_router(
         return review.page(**body.model_dump())
 
     @api.get("/leads/{key}")
-    def lead_detail(key: str, offset: int = 0, answer: bool = False) -> dict[str, Any]:
+    def lead_detail(request: Request, key: str, offset: int = 0, answer: bool = False) -> dict[str, Any]:
+        check_query(request, "offset", "answer")
         return review.detail(key, offset, answer)
 
     @api.post("/leads/{key}/flag")
@@ -281,15 +288,18 @@ def build_todo_router(
         return sources.flag(body.pin, body.quote)
 
     @api.get("/{task_id}")
-    def detail(task_id: str) -> dict[str, Any]:
+    def detail(request: Request, task_id: str) -> dict[str, Any]:
+        check_query(request)
         return handoff.detail(task_id)
 
     @api.get("/{task_id}/targets")
-    def targets(task_id: str, offset: int = 0) -> dict[str, Any]:
+    def targets(request: Request, task_id: str, offset: int = 0) -> dict[str, Any]:
+        check_query(request, "offset")
         return handoff.targets(task_id, offset)
 
     @api.get("/{task_id}/evidence")
     def evidence(
+        request: Request,
         task_id: str,
         handle: str,
         stamp: str,
@@ -297,6 +307,9 @@ def build_todo_router(
         paired: bool = False,
         nearby: bool = False,
     ) -> dict[str, Any]:
+        check_query(request, "handle", "stamp", "offset", "paired", "nearby")
+        if (paired and nearby) or ((paired or nearby) and offset):
+            raise HTTPException(422, "Choose one evidence view. Only plain text supports an offset")
         task = get_task(todos.file.read(), task_id)
         if task.pins().get(handle) != stamp:
             raise HTTPException(409, "Evidence changed")

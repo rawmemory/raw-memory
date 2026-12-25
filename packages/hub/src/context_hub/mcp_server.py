@@ -433,15 +433,23 @@ def build_mcp_server(
 
     class ContextServer(FastMCP):
         async def call_tool(self, name: str, arguments: dict[str, Any]):
-            if name == "raw_context":
-                from mcp.server.fastmcp.exceptions import ToolError
+            from mcp.server.fastmcp.exceptions import ToolError
 
+            if name == "raw_context":
                 action = arguments.get("action", "timeline")
                 if not isinstance(action, str) or action not in context_fields:
                     raise ToolError("Unknown raw_context action or filter")
                 allowed = context_fields[action]
                 if arguments.keys() - allowed - {"action"}:
                     raise ToolError(f"Supported {action} filters are {', '.join(sorted(allowed))}")
+            elif name == "recall_memory" and profile == "compact":
+                if arguments.keys() - {"scope", "project", "query", "minutes", "max_tokens"}:
+                    raise ToolError("Unsupported recall filter")
+            elif (
+                name == "expand_evidence" and profile == "compact" and arguments.get("stamp") is not None
+                and arguments.keys() - {"id", "stamp", "offset", "limit"}
+            ):
+                raise ToolError("Unsupported citation filter")
             return await super().call_tool(name, arguments)
 
     mcp = ContextServer("Raw Memory", instructions=MCP_INSTRUCTIONS)
