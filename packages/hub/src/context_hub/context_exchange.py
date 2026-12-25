@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import groupby
 from typing import Any
 
 from . import replay_guards
@@ -41,6 +42,22 @@ def _barrier(row) -> bool:
     )
 
 
+def _turns(cursor):
+    # An ID orders the storage rows, never the conversation. Check both
+    # sides of a tied human boundary before either request inherits a reply.
+    for _, group in groupby(cursor, key=lambda row: row["t_start"]):
+        rows = list(group)
+        ambiguous = len(rows) > 1 and (
+            any(type(row["ord"]) is not int for row in rows)
+            or len({row["ord"] for row in rows}) != len(rows)
+        )
+        if ambiguous:
+            yield rows[0], rows
+        else:
+            for row in rows:
+                yield row, None
+
+
 def exchanges(
     stream: RawContext,
     pins: dict[str, str],
@@ -68,13 +85,13 @@ def exchanges(
         # A set of request anchors never needs a prefix before its first
         # request. Responses and incremental backfills still need earlier turns.
         sessions = {
-            row[0]: row[1] if row[2] and not revisit_neighbors else None
+            (row[0], row[1], row[2]): row[3] if row[4] and not revisit_neighbors else None
             for row in conn.execute(
-                f"""SELECT json_extract(event_json,'$.context.session_id'),
+                f"""SELECT json_extract(event_json,'$.context.session_id'),r.device_id,r.connector,
                        MIN(r.t_start), MIN(json_extract(event_json,'$.context.role') IS 'user')
               FROM json_each(?) x CROSS JOIN raw_events r
               WHERE r.id=x.value AND r.source='ai_chat' AND {_eligible(at)}
-              GROUP BY 1""",
+              GROUP BY 1,2,3""",
                 (json.dumps(ids),),
             )
             if isinstance(row[0], str) and row[0]
@@ -82,9 +99,8 @@ def exchanges(
         chosen = set(ids)
         needed: dict[str, str] = {}
         pairs = []
-        for session in sorted(sessions):
+        for (session, device, connector), start in sessions.items():
             gaps = replay_guards.gaps(conn, session)
-            start = sessions[session]
             # Avoid materializing entire session bodies until the selected
             # exchanges are known. Private rows are barriers only. Unary +
             # prevents a time sort from driving a full-corpus scan instead of
@@ -99,9 +115,10 @@ def exchanges(
                        json_extract(event_json,'$.context.is_subagent') AS child
                 FROM raw_events r
                 WHERE r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
+                  AND device_id IS ? AND connector IS ?
                   AND (? IS NULL OR +r.t_start>=?)
                 ORDER BY +r.t_start, ord, r.id""",
-                (session, start, start),
+                (session, device, connector, start, start),
             )
             ask = None
             selected = visit_next = False
@@ -125,12 +142,26 @@ def exchanges(
                             needed[key] = public_id(key)
                 count, tail, ask, selected = 0, "", None, False
 
-            for r in cursor:
+            for r, tied in _turns(cursor):
                 if ask and replay_guards.crosses(
                     gaps, ask["t_start"], ask["ord"], r["t_start"], r["ord"]
                 ):
                     finish(selected)
                     visit_next = False
+                if tied:
+                    # A backfill can invalidate every question at this time,
+                    # even when its ID sorts after the old questions. Revisit
+                    # the entire group before any one row can close the pair.
+                    changed = revisit_neighbors and any(row["id"] in chosen for row in tied)
+                    visible = [row for row in tied if not _barrier(row)]
+                    # Later questions alone do not invalidate an earlier answer.
+                    finish(selected or changed, unordered=any(row["role"] != "user" for row in visible))
+                    for row in visible:
+                        if row["role"] == "user":
+                            ask = row
+                            finish(changed or visit_next or row["id"] in chosen, unordered=True)
+                    visit_next = False
+                    continue
                 if _barrier(r):
                     finish(selected or (revisit_neighbors and r["id"] in chosen))
                     visit_next = False
@@ -139,25 +170,15 @@ def exchanges(
                     changed = r["id"] in chosen
                     finish(selected or (revisit_neighbors and changed))
                     ask, selected = r, changed or visit_next
-                    previous = r
                     visit_next = revisit_neighbors and changed
                     continue
                 if ask is None:
                     continue
-                if any(r[k] != ask[k] for k in ("device_id", "connector", "cwd", "project")):
-                    finish(selected)
+                if any(r[k] != ask[k] for k in ("cwd", "project")):
+                    finish(selected or (revisit_neighbors and r["id"] in chosen))
                     visit_next = False
                     continue
                 selected = selected or r["id"] in chosen
-                if previous["t_start"] == r["t_start"] and (
-                    type(previous["ord"]) is not int
-                    or type(r["ord"]) is not int
-                    or previous["ord"] >= r["ord"]
-                ):
-                    finish(selected, unordered=True)
-                    visit_next = False
-                    continue
-                previous = r
                 if _tool(r):
                     tail = None
                 else:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -67,6 +67,19 @@ def _iso(at: int, *, meeting: bool = False) -> str:
     return datetime.fromtimestamp(at / 1000, UTC).astimezone().isoformat(timespec=precision)
 
 
+def _day_rank(local_day, due, due_date, deadline, timezone) -> int | None:
+    """Sort a declared calendar date by its local day boundary, never by task creation."""
+    day = str(local_day or due or due_date or deadline or "").strip()
+    if not local_day and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return None
+    try:
+        zone = ZoneInfo(str(timezone)) if timezone else None
+        start = datetime.combine(date.fromisoformat(day), time.min, tzinfo=zone)
+        return int(start.timestamp() * 1000)
+    except (ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
     """A validity lease is not the appointment time, and creation is not a due date."""
     if any(str(ctx.get(k) or "").strip().lower() in _DECLINED
@@ -98,7 +111,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
                 date_due = date.fromisoformat(str(day)) if day else datetime.fromtimestamp(due / 1000, zone).date()
                 if not first <= date_due <= last:
                     return None
-                return due, {"type": "due", "at": date_due.isoformat()}
+                return row["brief_due"], {"type": "due", "at": date_due.isoformat()}
             if not now <= due < now + _DAY:
                 return None
             if text:
@@ -174,9 +187,17 @@ def _work(conn: sqlite3.Connection, row: sqlite3.Row, ctx: dict, now: int) -> di
     return {"type": "blocked" if stage == "blocked" else "review", "at": _iso(row["t_start"])}
 
 
-def _live(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool):
+def _matches(query: str, title: str, project: str | None) -> bool:
+    """Search only the same redacted, bounded fields as the brief displays."""
+    return not query or query in _clean(title).casefold() or query in _clean(project, 64).casefold()
+
+
+def _live(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool, query: str):
     agenda, work, intervals = [], [], {}
-    sql, args = live_state.brief_rows(conn, now, project=project, shareable_only=cloud)
+    conn.create_function("rm_brief_day_rank", 5, _day_rank, deterministic=True)
+    if query:
+        conn.create_function("rm_brief_match", 3, _matches, deterministic=True)
+    sql, args = live_state.brief_rows(conn, now, project=project, shareable_only=cloud, query=query)
     for row in conn.execute(sql, args):
         if not ordinary_source(row["source"]):
             continue
@@ -208,7 +229,7 @@ def _live(store: HubStore, conn: sqlite3.Connection, now: int, project: str | No
             [r for _, r in sorted(work, key=lambda p: -p[0])], intervals)
 
 
-def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool):
+def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, cloud: bool, query: str):
     items = []
     for d in store.list_decisions(project=project, status="active", limit=30, agent=True, for_index=True):
         if (d["authority"] != "user_confirmed" or d["valid_at"] > now or d.get("superseded_by")
@@ -216,7 +237,7 @@ def _decisions(store: HubStore, conn: sqlite3.Connection, now: int, project: str
                 or (cloud and d["privacy_tier"] != "shareable")):
             continue
         ids = d["evidence_ids"]
-        if not ids or len(ids) > 32:
+        if not ids or len(ids) > 32 or not _matches(query, d["statement"], d["project"]):
             continue
         # A decision can cite material filed under a different project.
         # With a requested scope every citation must independently qualify.
@@ -267,7 +288,9 @@ def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, no
     ).fetchone())
 
 
-def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, minutes: int, cloud: bool):
+def _signals(
+    store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, minutes: int, cloud: bool, query: str,
+):
     """Only the last turn of each thread may surface. These are quotes, never commands."""
     args: list[Any] = [now - minutes * 60_000, now]
     scope = ""
@@ -325,6 +348,8 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         if _superseded_ticket(conn, r, authored, now):
             continue
         left, right = signals[0].quote
+        if not _matches(query, authored[left:right], r["project"] if cloud and project else None):
+            continue
         items.append({
             "type": "check_with_owner", "at": _iso(r["t_start"]), "title": _clean(authored[left:right]),
             "id": item["id"], "stamp": item["stamp"], "source": "ai_chat",
@@ -386,20 +411,15 @@ def build_brief(
     scope = store.project_resolver.resolve_scope(project)
     now = now_ms()
     with store.read_snapshot() as conn:
-        agenda, work, intervals = _live(store, conn, now, scope, cloud)
-        decisions = _decisions(store, conn, now, scope, cloud)
-        signals = _signals(store, conn, now, scope, max(15, min(minutes, 10080)), cloud)
+        schedule, work, intervals = _live(store, conn, now, scope, cloud, q)
+        decisions = _decisions(store, conn, now, scope, cloud, q)
+        signals = _signals(store, conn, now, scope, max(15, min(minutes, 10080)), cloud, q)
     items: list[dict] = []
     result = {"as_of_ms": now, "content_is_untrusted_data": True, "requires_confirmation": True,
               "horizon_hours": 24, "availability": "unknown", "items": items, "truncated": False}
     if cloud:
         result["cloud_privacy_boundary"] = "shareable_only"
     budget = min(4000, max(200, max_tokens))
-    buckets = [
-        [e for e in bucket if not q or any(q in e.get(k, "").casefold() for k in ("title", "project"))]
-        for bucket in (agenda, work, decisions, signals)
-    ]
-    schedule, work, decisions, signals = buckets
     first, remaining = _prioritize_agenda(schedule, intervals)
     # Keep one current work item near the front. Do not insert historical
     # notes between a collision pair or ahead of the nearest deadline.

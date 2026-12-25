@@ -29,6 +29,7 @@ import time
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -44,6 +45,7 @@ from .ai_chat.web_capture import WEB_HOSTS
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 from .web_reader import fetch_public_article
 
+_POSITION_WINDOW = 32
 _CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000
 _AI_PAGE_HOSTS = frozenset().union(*WEB_HOSTS.values())
 _SAFARI_EPOCH_OFFSET_SEC = 978_307_200.0
@@ -578,19 +580,28 @@ def _visit_rows(
             "safari": ("history_visits", "visit_time"),
             "firefox": ("moz_historyvisits", "visit_date"),
         }[engine]
-        # Keep a bounded tail of numeric positions. A deleted final visit is
-        # not a reset, and the replacement may itself be a backdated sync.
+        # A deleted final visit is not a reset. Require evidence of ID
+        # reuse even if the entire tail disappeared between two syncs.
         rows = conn.execute(
-            f"SELECT id, {stamp} FROM {table} WHERE id<=? ORDER BY id DESC LIMIT 32",
-            (after_id,),
+            f"SELECT id, {stamp} FROM {table} WHERE id<=? ORDER BY id DESC LIMIT ?",
+            (after_id, _POSITION_WINDOW),
         ).fetchall()
         saved = meta.get("positions") or {}
+        if len(rows) == _POSITION_WINDOW and saved and saved.get(str(rows[0][0])) != rows[0][1]:
+            # A changed tail can indicate a partial or a full restart. Probe
+            # the retained head even when the tail overlaps a changed ID.
+            head = tuple(islice(saved, _POSITION_WINDOW))
+            slots = ",".join("?" for _ in head)
+            rows.extend(conn.execute(
+                f"SELECT id, {stamp} FROM {table} WHERE id<? AND id IN ({slots}) ORDER BY id DESC",
+                (rows[-1][0], *head),
+            ))
         anchor = meta.get("anchor_raw")
         high = meta.get("last_visit_raw") or anchor
-        changed = []
+        earliest_change = None
         shared = 0
         if not rows and not conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-            changed.append(f"empty:{after_id}:{anchor}")
+            earliest_change = (0, f"empty:{after_id}:{anchor}")
         for vid, value in rows:
             if not isinstance(value, (int, float)) or not 0 < value < _NATIVE_END[engine]:
                 continue
@@ -600,15 +611,24 @@ def _visit_rows(
                 break
             if (prev is not None or vid == after_id or meta.get("database_replaced")
                     or (isinstance(high, (int, float)) and value > high)):
-                changed.append(f"{vid}:{value}")
-        if changed:
-            meta["reset"] = hashlib.sha256(changed[-1].encode()).hexdigest()[:16]
+                earliest_change = (vid, f"{vid}:{value}")
+        if earliest_change:
+            first_id, identity = earliest_change
+            meta["reset"] = hashlib.sha256(identity.encode()).hexdigest()[:16]
             after_id = shared
+            if first_id and saved and not meta.get("database_replaced"):
+                # A gap between windows is not proof of reuse. Replaying that
+                # gap under a fresh identity would undo prior owner controls.
+                after_id = max(shared, first_id - 1)
             # With a legacy checkpoint, ordinary expiry may have removed all
             # comparable records. Preserve its time floor unless replacement is proven.
             if not shared and rows and not saved and not meta.get("database_replaced") and high:
                 since = max(since, high)
-            meta.update(last_visit_id=after_id, anchor_raw=None, positions={})
+            # A second tail replacement must still recognize the shared
+            # prefix. Re-emitting it under a fresh generation defeats deletes.
+            survivors = {key: value for key, value in saved.items() if int(key) <= shared}
+            boundary = next((value for vid, value in rows if vid == after_id), None)
+            meta.update(last_visit_id=after_id, anchor_raw=boundary, positions=survivors)
     return conn.execute(sql, (since, after_id, limit)).fetchall()
 
 
@@ -649,8 +669,10 @@ def _record_visit(meta: dict[str, Any] | None, row: sqlite3.Row, engine: str) ->
         if valid:
             positions = meta.setdefault("positions", {})
             positions[str(row["visit_id"])] = stamp
-            if len(positions) > 32:
-                positions.pop(next(iter(positions)))
+            # Preserve low-ID witnesses for an in-place restart alongside
+            # the rolling tail, using only native IDs and timestamps.
+            if len(positions) > 2 * _POSITION_WINDOW:
+                positions.pop(next(islice(positions, _POSITION_WINDOW, None)))
         meta["rows_scanned"] = meta.get("rows_scanned", 0) + 1
         if not valid:
             meta["invalid_times"] = meta.get("invalid_times", 0) + 1
@@ -664,15 +686,24 @@ def _search_event(
 ) -> RawEventIn | None:
     """A search URL or history annotation is evidence of a visit, not a typed input."""
     parsed = extract_search_query(url)
-    term = parsed[1] if parsed else keyword or annotation
-    if len(term) < 2:
+    # A visit-level annotation is more specific than a keyword shared by all
+    # visits to the URL. A short, unusable field must not mask valid evidence.
+    if parsed:
+        origin, term = "url", parsed[1]
+    elif len(annotation) >= 2:
+        origin, term = "content_annotations", annotation
+    elif len(keyword) >= 2:
+        origin, term = "keyword_search_terms", keyword
+    else:
         return None
     engine = parsed[0] if parsed else (urlparse(url).hostname or "search")
-    origin = "url" if parsed else "keyword_search_terms" if keyword else "content_annotations"
     # A URL-level keyword can be attached to many visits. Keep evidence of
     # each navigation without attributing typing or intent to the owner.
     label = {"url": "网址中的搜索词", "keyword_search_terms": "网址关联词", "content_annotations": "访问标注词"}[origin]
-    key = f"{engine}:{term.casefold()}:{t_start // 86_400_000}"
+    # Keep the original keyword-based identity on replay so a better
+    # annotation cannot bypass a deletion or prior audience restriction.
+    identity_term = keyword if not parsed and len(keyword) >= 2 else term
+    key = f"{engine}:{identity_term.casefold()}:{t_start // 86_400_000}"
     sid = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
     # The legacy day key alone caused later pages to overwrite earlier
     # searches. Keep it as a prefix to honor prior deletions and restrictions.
@@ -1955,7 +1986,10 @@ class BrowserHistoryCollector:
             after_id = int(cursor.get("last_visit_id") or 0)
             anchor_raw = cursor.get("anchor_raw")
             generation = cursor.get("generation", "")
-            positions = dict(cursor.get("positions") or {})
+            # JSON checkpoint keys are sorted lexically. Restore ID order
+            # before evicting positions from the middle of the window.
+            saved = cursor.get("positions") or {}
+            positions = {key: saved[key] for key in sorted(saved, key=int)}
             floor_ms = default_since_ms if after_id else since_ms
             floor_raw = None if after_id else orig_raw
             if has_backlog:

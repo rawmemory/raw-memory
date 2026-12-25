@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -13,7 +14,9 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .agent_pause import paused, paused_result
 from .browser_ingest import EXTENSION_ORIGINS, prepare_events
+from .context_http import check_query
 from .context_stream import RawContext, Scope
 from .curation_rules import (
     build_curator_prompt,
@@ -368,18 +371,23 @@ def create_app(
     def context_health() -> dict[str, Any]:
         return store.get_context_health()
 
+    def context_read(role: str, read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        # A scan or blob read may finish after the owner has paused delivery.
+        if role == "agent" and paused(data_dir):
+            return paused_result()
+        result = read()
+        return paused_result() if role == "agent" and paused(data_dir) else result
+
     @app.get("/api/v2/context/coverage")
     def context_coverage(
         request: Request, days: int = 30, role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        # A caller asking for project counts must never silently receive a
-        # device inventory. Keep project names out of request URLs.
-        if set(request.query_params) - {"days"} or len(request.query_params.getlist("days")) > 1:
-            raise HTTPException(422, "This endpoint accepts days only. Use CLI or MCP for scoped coverage.")
-        return RawContext(store).coverage(days=days, owner=role == "owner")
+        check_query(request, "days")
+        return context_read(role, lambda: RawContext(store).coverage(days=days, owner=role == "owner"))
 
     @app.get("/api/v2/context/timeline")
     def context_timeline(
+        request: Request,
         project: str | None = None,
         session_id: str | None = None,
         source: str | None = None,
@@ -389,37 +397,47 @@ def create_app(
         cursor: str | None = None,
         limit: int = 40,
         excerpt: int = 500,
-        _: str = Depends(resolve_role),
+        role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return RawContext(store).page(
+        check_query(request, "project", "session_id", "source", "query", "since_ms", "until_ms",
+                    "cursor", "limit", "excerpt")
+        if cursor is not None and not cursor.strip():
+            raise HTTPException(422, "Omit the cursor to start a new timeline")
+        return context_read(role, lambda: RawContext(store).page(
             Scope(since_ms, until_ms, project, source, session_id, query),
             cursor=cursor, limit=limit, excerpt=excerpt,
-        )
+        ))
 
     @app.get("/api/v2/context/evidence/{raw_id}")
     def context_evidence(
+        request: Request,
         raw_id: str, stamp: str | None = None, offset: int = 0, limit: int = 4000,
-        _: str = Depends(resolve_role),
+        role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return RawContext(store).expand(raw_id, stamp=stamp, offset=offset, limit=limit)
+        check_query(request, "stamp", "offset", "limit")
+        return context_read(role, lambda: RawContext(store).expand(raw_id, stamp=stamp, offset=offset, limit=limit))
 
     @app.get("/api/v2/context/exchange/{raw_id}")
     def context_exchange(
+        request: Request,
         raw_id: str, stamp: str, excerpt: int = 1200,
-        _: str = Depends(resolve_role),
+        role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         from .context_exchange import exchange
 
-        return exchange(RawContext(store), raw_id, stamp, excerpt)
+        check_query(request, "stamp", "excerpt")
+        return context_read(role, lambda: exchange(RawContext(store), raw_id, stamp, excerpt))
 
     @app.get("/api/v2/context/around/{raw_id}")
     def context_around(
+        request: Request,
         raw_id: str, stamp: str, radius: int = 3, excerpt: int = 600,
-        _: str = Depends(resolve_role),
+        role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         from .context_exchange import around
 
-        return around(RawContext(store), raw_id, stamp, radius=radius, excerpt=excerpt)
+        check_query(request, "stamp", "radius", "excerpt")
+        return context_read(role, lambda: around(RawContext(store), raw_id, stamp, radius=radius, excerpt=excerpt))
 
     @app.get("/api/v2/stats")
     def stats(role: str = Depends(resolve_role)) -> dict[str, Any]:

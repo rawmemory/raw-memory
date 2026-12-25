@@ -352,6 +352,7 @@ class RawContext:
         if (
             not 1 <= limit <= 250
             or not 0 <= excerpt <= 4000
+            or any(v is not None and not v.strip() for v in (scope.source, scope.session_id))
             or not 0 <= scope.since_ms < 2**63
             or (scope.query is not None and not 1 <= len(scope.query.strip()) <= 240)
             or (scope.until_ms is not None and not scope.since_ms < scope.until_ms < 2**63)
@@ -414,7 +415,7 @@ class RawContext:
             try:
                 state = (
                     token.decode(cursor)
-                    if cursor
+                    if cursor is not None
                     else {"phase": "initial", "seq": token.high, "at": now}
                 )
             except Resnapshot as exc:

@@ -771,18 +771,25 @@
     if (selected!==row.task_id) notice("这条答复已更新，请重新核对。",true);
     else $('.td-row[aria-current="true"]')?.scrollIntoView?.({block:"nearest"});
   }
-  async function showBrief() {
+  async function showBrief(scope=project) {
     briefItems=[];
+    briefProject=scope;
     const key=modal("简报",loading("正在核对当前可读的日程、进展和决定…"));
-    const scope=project;
-    const summary=await api("/brief",scope?{project:scope}:undefined);
+    let summary;
+    try {
+      summary=await api("/brief",scope?{project:scope}:undefined);
+      if (!summary.paused && !Array.isArray(summary.items)) throw new Error("简报读取不完整，请重试。");
+    } catch(err) {
+      if (key===dialogRun) modal("简报",`<p class="td-warning">${e(err.message)}</p>`,
+        button("close","返回","outlined")+button("brief","重试","tonal",'data-from="brief"'));
+      return;
+    }
     if (key!==dialogRun) return;
     if (summary.paused) {
       modal("简报",loading("已暂停向 Agent 提供上下文。"));
       return;
     }
     briefItems=summary.items;
-    briefProject=scope;
     const groups=[
       ["接下来 24 小时",["meeting","tentative","all_day","tentative_day","due"]],
       ["项目进展",["blocked","review"]],
@@ -809,20 +816,27 @@
     modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅列出 Agent 可读的记录，不会自动派发。</p>
       <p class="td-meta">${schedule}${scopeNote}</p>${body}
       ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
-      button("coverage","来源覆盖","text",'data-from="brief"')+button("brief","刷新简报","tonal"));
+      button("coverage","来源覆盖","text",'data-from="brief"')+button("brief","刷新简报","tonal",'data-from="brief"'));
   }
-  async function briefRead(i,offset) {
-    const item=briefItems[i];
+  async function briefRead(i,offset=0) {
+    const item=briefItems[i], scope=briefProject;
     if (!item) return;
-    const key=modal("核对依据",loading("正在核对记录版本…"),button("brief","返回简报"));
-    const raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset,project:briefProject||undefined});
+    const back=button("brief","返回简报","tonal",'data-from="brief"');
+    const key=modal("核对依据",loading("正在核对记录版本…"),back);
+    let raw;
+    try { raw=await api("/brief/read",{id:item.id,stamp:item.stamp,offset,project:scope||undefined}); }
+    catch(err) {
+      if (key===dialogRun) modal("核对依据",`<p class="td-warning">${e(err.message)}</p>`,
+        button("brief","返回简报","outlined",'data-from="brief"')+button("brief-read","重试","tonal",`data-i="${i}" data-offset="${offset}"`));
+      return;
+    }
     if (key!==dialogRun) return;
     const paging=raw.next_offset!=null?
       button("brief-read","下一段","outlined",`data-i="${i}" data-offset="${Number(raw.next_offset)}"`):"";
     const prev=offset?button("brief-read","上一段","text",`data-i="${i}" data-offset="${Math.max(0,offset-4000)}"`):"";
     modal("核对依据",`<p class="td-meta">${e(source(raw.source))} · ${e(briefLabels[item.type])} · ${e(briefTime(item))}</p>
       <h3>${e(item.title)}</h3><p class="td-brief-quote">${e(raw.text||"只有标题，没有正文。")}</p>`,
-      prev+paging+button("brief","返回简报"));
+      prev+paging+back);
   }
   const captureNames={browser:"浏览器",ai_chat:"本机对话",voice:"录音",clipboard:"剪贴板"};
   const chatProviders={codex:"Codex",antigravity:"Antigravity",antigravity_cli:"Antigravity CLI",claude:"Claude Code",cursor:"Cursor",
@@ -893,11 +907,19 @@
     let detail="",hint="";
     if (id==="browser") {
       detail=row("已核对档案",fmt(s.compared)+" / "+fmt(s.profiles));
-      for (const [key,label] of [["page_visit","页面匹配"],["search_query","搜索匹配"]]) {
+      for (const [key,label] of [["page_visit","页面匹配"],["search_query","搜索证据匹配"]]) {
         const b=a.by_kind[key];
         detail+=row(label,b.eligible?fmt(b.matched)+" / "+fmt(b.eligible):"无样本");
       }
       hint=`${fmt(s.distinct_visits)} 次访问中，${fmt(s.any_matched_visits)} 次有记录，${fmt(s.fully_matched_visits)} 次证据齐全。一次访问可能同时产生页面和搜索证据。`;
+      const origins=a.by_search_source;
+      if (origins && a.by_kind.search_query.eligible) {
+        for (const [key,label] of [["url","网址中的搜索词"],["content_annotations","访问标注词"],["keyword_search_terms","网址关联词"]]) {
+          const part=origins[key];
+          if (part?.eligible) detail+=row(label,fmt(part.matched)+" / "+fmt(part.eligible));
+        }
+        if (origins.keyword_search_terms?.eligible) hint+=" 同一网址的多次访问可能共用关联词，条数不代表主动搜索次数。";
+      }
     } else if (id==="ai_chat") {
       detail=row("已核对文件",fmt(s.compared));
       if (c.eligible) detail+=row("本人未匹配",fmt(s.owner_unmatched))+row("子助手未匹配",fmt(s.subagent_unmatched));
@@ -1087,10 +1109,10 @@
       case "reload": dismiss(); await reload({keep:true}); break;
       case "sync": await scan(); break;
       case "restart": dismiss(); await scan(true); break;
-      case "brief": await showBrief(); break;
+      case "brief": void showBrief(d.from==="brief"?briefProject:project).catch(alertError); break;
       case "reviews": await showReviews(); break;
       case "review-pick": await openReview(Number(d.i)); break;
-      case "brief-read": await briefRead(Number(d.i),Number(d.offset||0)); break;
+      case "brief-read": void briefRead(Number(d.i),Number(d.offset||0)).catch(alertError); break;
       case "coverage":
         briefItems=[];
         await coverage(d.from==="brief"?briefProject:d.from==="all"?"":project);

@@ -706,6 +706,90 @@ def test_reused_ids_detected_when_highest_remaining_id_is_older_synced_visit(tmp
     assert _sync(store, collector).events_emitted == 0
 
 
+@pytest.mark.parametrize(("engine", "count"), [("chromium", 3), ("firefox", 3), ("safari", 37)])
+def test_backdated_history_restart_below_retained_tail(tmp_path: Path, engine: str, count: int) -> None:
+    src = _source(tmp_path / "profile", engine)
+    _, _, pages, visits, _, _ = _ENGINES[engine]
+    now = int(time.time()) * 1000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        # The 32 latest IDs are well above the low IDs reused on restart.
+        _insert(src, [f"{_PAGE}/{i}" for i in range(4)], now)
+        _insert(src, ["about:blank"] * 64, now, first_id=100)
+        assert _sync(store, collector).created == 4
+        victim = next(row for row in store.list_raw() if row["context"]["visit_id"] == 4)
+        store.delete_raw(victim["id"])
+        with closing(sqlite3.connect(src.db_path)) as conn:
+            conn.executescript(f"DELETE FROM {pages} WHERE id>=100; DELETE FROM {visits} WHERE id>=100;")
+        # Losing the entire tail is not by itself proof of a reset.
+        expiry = _sync(store, collector)
+        assert expiry.events_emitted == expiry.profiles[0]["rows_scanned"] == 0
+        assert len(store.list_raw()) == 3
+
+        with closing(sqlite3.connect(src.db_path)) as conn:
+            conn.executescript(f"DELETE FROM {pages}; DELETE FROM {visits};")
+        _insert(src, [f"{_PAGE}/{i}" for i in range(count)], now - 60_000)
+        recovered = _sync(store, collector)
+        assert recovered.created == count and recovered.updated == 0
+        assert recovered.profiles[0]["rows_scanned"] == count
+        assert recovered.profiles[0]["visit_ids_reused"] is True
+        assert len(store.list_raw(limit=100)) == 3 + count
+        assert _sync(store, collector).events_emitted == 0
+
+
+def test_consecutive_tail_reuse_does_not_replay_surviving_visits(tmp_path: Path) -> None:
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        _insert(src, [f"{_PAGE}/{i}" for i in range(5)], now)
+        assert _sync(store, collector).created == 5
+        original = {row["context"]["visit_id"]: row["id"] for row in store.list_raw()}
+        store.delete_raw(original[1])
+        store.update_raw_privacy(original[2], "local_only")
+        for vid in (5, 4):
+            with closing(sqlite3.connect(src.db_path)) as conn:
+                conn.executescript(f"DELETE FROM urls WHERE id>={vid}; DELETE FROM visits WHERE id>={vid};")
+            _insert(src, [f"{_PAGE}/{vid - 1}"], now - vid * 60_000, first_id=vid)
+            recovered = _sync(store, collector)
+            assert recovered.created == recovered.profiles[0]["rows_scanned"] == 1
+            assert recovered.updated == 0
+            assert all(row["context"]["visit_id"] > 2 for row in store.list_raw(agent=True))
+        assert len(store.list_raw()) == 6
+        assert _sync(store, collector).events_emitted == 0
+
+
+@pytest.mark.parametrize(("start", "end"), [(69, 69), (69, 100), (1, 69)])
+def test_reuse_at_first_tail_anchor_does_not_replay_unwitnessed_prefix(tmp_path: Path, start: int, end: int) -> None:
+    src = _source(tmp_path / "profile")
+    now = int(time.time()) * 1000
+    with closing(HubStore(tmp_path / "hub")) as store:
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        # Numeric positions include filtered visits. Keep real events in both
+        # the retained head and the gap between the two checkpoint windows.
+        original = ["about:blank"] * 100
+        for vid in (1, 33, 68, 69):
+            original[vid - 1] = f"{_PAGE}/{vid}"
+        _insert(src, original, now)
+        assert _sync(store, collector).created == 4
+        active = {row["context"]["visit_id"]: row["id"] for row in store.list_raw()}
+        store.delete_raw(active[33])
+        store.update_raw_privacy(active[68], "local_only")
+        with closing(sqlite3.connect(src.db_path)) as conn:
+            conn.executescript(f"DELETE FROM urls WHERE id>={start}; DELETE FROM visits WHERE id>={start};")
+        _insert(src, original[start - 1:end], now - 60_000, first_id=start)
+        report = _sync(store, collector)
+        assert report.profiles[0]["rows_scanned"] == end - start + 1
+        assert report.created == (4 if start == 1 else 1)
+        assert report.updated == 0
+        if start == 69:
+            rows = store.list_raw()
+            assert sorted(row["context"]["visit_id"] for row in rows) == [1, 68, 69, 69]
+            assert next(row for row in rows if row["id"] == active[68])["privacy"]["tier"] == "local_only"
+            assert all(row["context"]["visit_id"] != 68 for row in store.list_raw(agent=True))
+        assert _sync(store, collector).events_emitted == 0
+
+
 def test_partial_multipage_policy_change_retains_checkpoint_and_prevents_duplicates_after_reset(tmp_path: Path) -> None:
     hub = tmp_path / "hub"
     store = HubStore(hub)

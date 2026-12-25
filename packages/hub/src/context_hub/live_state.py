@@ -303,10 +303,17 @@ def _scope(
 
 def brief_rows(
     conn: sqlite3.Connection, now: int, *, project: str | None, shareable_only: bool,
+    query: str = "",
 ) -> tuple[str, dict[str, Any]]:
     """Use the same validity and project rules as recall. Keep deadlines separate from TTL."""
     sql, args = _scope(conn, now, days=1, project=project, agent=True)
     shareable = "AND r.privacy_tier='shareable'" if shareable_only else ""
+    match = ""
+    if query:
+        args["query"] = query
+        match = """AND rm_brief_match(:query, r.title,
+            CASE WHEN COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0
+                 THEN r.project END)"""
     work = """((a.source LIKE 'work.%' OR a.source LIKE 'dev.%' OR a.source LIKE 'tasks.%')
         AND a.t_start<=:now AND (
             (a.kind IN ('workflow_run','ci_run')
@@ -334,13 +341,19 @@ def brief_rows(
         for key in ("transparency", "availability", "show_as")
     )
     sql += f""", ranked AS (
-        SELECT a.id, CASE WHEN {work} THEN 'work'
+        SELECT a.id,r.t_end, CASE WHEN {work} THEN 'work'
                           WHEN a.kind IN ('reminder','task') THEN 'due'
                           WHEN json_extract(r.event_json,'$.context.all_day')=1 THEN 'day'
                           WHEN r.t_end IS NULL OR r.t_end<=a.t_start OR ({free}) THEN 'info'
                           ELSE 'busy' END AS bucket,
                CASE WHEN {work} THEN -a.t_start
-                    WHEN a.kind IN ('reminder','task') THEN COALESCE(r.t_end,a.t_start)
+                    WHEN a.kind IN ('reminder','task') THEN COALESCE(
+                        rm_brief_day_rank(json_extract(r.event_json,'$.context.due_local_date'),
+                            json_extract(r.event_json,'$.context.due'),
+                            json_extract(r.event_json,'$.context.due_date'),
+                            json_extract(r.event_json,'$.context.deadline'),
+                            json_extract(r.event_json,'$.context.timezone')),
+                        r.t_end,a.t_start)
                     ELSE a.t_start END AS due
         FROM candidates a CROSS JOIN raw_events r ON r.id=a.id
         WHERE (a.deadline IS NULL OR a.deadline>:now) {shareable}
@@ -372,10 +385,20 @@ def brief_rows(
                             OR json_extract(r.event_json,'$.context.deadline') GLOB '????-??-??'))))
             OR {work}
           )
+          {match}
+    ), ordered AS (
+        SELECT *,row_number() OVER sequence AS ordinal,lag(t_end) OVER sequence AS previous_end
+        FROM ranked WINDOW sequence AS (PARTITION BY bucket ORDER BY due,id)
+    ), collision AS (
+        SELECT min(ordinal) AS second FROM ordered WHERE bucket='busy' AND previous_end>due
     ), selected AS (
-        SELECT *,row_number() OVER(PARTITION BY bucket ORDER BY due,id) AS position FROM ranked
+        SELECT id,bucket,due,row_number() OVER(
+            PARTITION BY bucket ORDER BY
+                CASE WHEN bucket='busy' AND ordinal IN (second-1,second) THEN 0 ELSE 1 END,
+                ordinal
+        ) AS position FROM ordered CROSS JOIN collision
     )
-    SELECT r.*,s.bucket AS brief_bucket FROM selected s CROSS JOIN raw_events r ON r.id=s.id
+    SELECT r.*,s.bucket AS brief_bucket,s.due AS brief_due FROM selected s CROSS JOIN raw_events r ON r.id=s.id
     WHERE s.position<=48 ORDER BY s.due,s.id"""
     return sql, args
 

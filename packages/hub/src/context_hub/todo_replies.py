@@ -13,7 +13,7 @@ Reason = Literal["decision", "blocked", "reported_delivery", "response"]
 _NONCLAIM = re.compile(
     r"举例|比如|示例|例如|占位|上次|之前|曾经|原先|原本|当时|一度|刚才说|假设|如果|假如|倘若|一旦|可能会"
     r"|请勿|请不要|暂不|不再|不用|不必|无需|不需要|不用等|没必要|已(?:经)?(?:不再|取消|无需)|还没(?!恢复|解决|修好)|并没|并未|尚未完成|未能|没有完成|不是说|未完成|不要说"
-    r"|\b(?:if|unless|once|suppose|example|quote[d]?|sample (?:text|notice|field)|previously|formerly|yesterday|"
+    r"|\be\.g\.|\b(?:if|unless|once|suppose|example|quote[d]?|sample (?:text|notice|field)|previously|formerly|yesterday|"
     r"used to|no longer|not|never|no|none|nothing|without evidence|placeholder|dry[- ]run|(?:do|does|is|was|were|are|did|have|has|had|wo|would|should|could)n't|can(?:not|'t) say|no need|will be|would be|might be|could be)\b", re.I,
 )
 _PARTIAL = re.compile(
@@ -60,29 +60,59 @@ _DELIVERY = re.compile(
 )
 
 _CORRECTION = re.compile(r"更正[，。,:： ]|刚才说错|表述有误|收回前言|\b(?:correction[,:!]|I was (?:wrong|mistaken))", re.I)
-_STATEMENT = re.compile(r"[^。！？!?.；;]+[。！？!?.；;]*")
-_QUOTED = re.compile(r"""["“”「」『』‘]|`+|(?<![a-zA-Z])'""")
+# Keep conditionals attached to file names, versions and abbreviations.
+_STATEMENT = re.compile(
+    r"(?:[^。！？!?.；;]|\.(?=[a-z0-9_])|(?<=\b(?:e\.g|i\.e))\.)+[。！？!?.；;]*", re.I,
+)
+_WITHDRAWAL = re.compile(
+    r"(?:(?:现?已(?:经)?解决|resolved)[，,:：—\s-]+)?"
+    r"(?:(?:不再需要|不需要|不用|无需|不必)(?:你|您)?再?(?:确认|审批|批准)了?"
+    r"|(?:no need for|(?:I |we )?no longer need) your (?:confirmation|approval)"
+    r"|no need to (?:confirm|approve))\s*[.。!！;；]*", re.I,
+)
+_CONFIRM = re.compile(r"确认|\bconfirm(?:ation)?\b", re.I)
+_APPROVE = re.compile(r"审批|批准|\bapprov(?:e|al)\b", re.I)
+# Ignore word-internal apostrophes. After a word, a single quote may
+# close a quotation but must not start one (as in a plural possessive).
+_QUOTED = re.compile(
+    r"""["“”「」『』‘]|`+|(?<![a-zA-Z0-9_])'|(?P<end>['’](?![a-zA-Z0-9_]))"""
+)
+_MEASURE_OR_DECADE = re.compile(r"""(?<=\d)"|'(?=\d{2}[sS]\b)""")
 _CLOSE = {'"': '"', "'": "'", "“": "”", "「": "」", "『": "』", "‘": "’"}
 
 
-def _outside_quotes(line: str) -> str:
-    """Skip unbalanced quotes in one pass. Never shift the original offsets."""
+def _outside_quotes(line: str, closing: list[str]) -> str:
+    """Carry nested quotes across lines in one pass, preserving offsets."""
     pieces = []
     start = 0
-    while m := _QUOTED.search(line, start):
-        end = m[0] if m[0].startswith('`') else _CLOSE.get(m[0])
+    for m in _QUOTED.finditer(line):
+        mark = m[0]
+        if closing:
+            if mark == closing[-1]:
+                closing.pop()
+                if not closing:
+                    pieces.append(" " * (m.end() - start))
+                    start = m.end()
+            elif _CLOSE.get(mark) == closing[-1]:
+                # Only another opener of this pair can hide its closer.
+                closing.append(closing[-1])
+            continue
+        # A digit can precede a real closing quote, as in "page 14".
+        if m.lastgroup == "end" or _MEASURE_OR_DECADE.match(line, m.start()):
+            continue
+        end = mark if mark.startswith("`") else _CLOSE.get(mark)
         if end is None:
             return ""
-        right = line.find(end, m.end())
-        if right < 0:
-            return ""
-        right += len(end)
-        pieces.extend((line[start:m.start()], " " * (right - m.start())))
-        start = right
-    return "".join([*pieces, line[start:]]) if pieces else line
+        pieces.append(line[start:m.start()])
+        start = m.start()
+        closing.append(end)
+    if not closing:
+        pieces.append(line[start:])
+    return "".join(pieces)
 
 
-def _statements(text: str) -> Iterator[tuple[int, str]]:
+def _prose_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Markdown blocks never open or close a quotation in surrounding prose."""
     offset = 0
     fence = ""
     for line in text.splitlines(keepends=True):
@@ -98,24 +128,55 @@ def _statements(text: str) -> Iterator[tuple[int, str]]:
             continue
         if clean.startswith((">", "│", "|")):
             continue
-        for part in _STATEMENT.finditer(_outside_quotes(line)):
-            statement = part[0].replace("’", "'")
-            if not _NONCLAIM.search(statement):
-                yield start + part.start(), statement
+        yield start, line
+
+
+def _statements(text: str) -> Iterator[tuple[int, str]]:
+    lines = list(_prose_lines(text))
+    # An unmatched straight quote can only mask its own line. Check possible
+    # closers once so a genuine multiline quote can span a Markdown block.
+    last = {
+        m[0]: start + m.start()
+        for start, line in lines for m in _QUOTED.finditer(line) if m[0] in {"'", '"'}
+    }
+    closing: list[str] = []
+    for start, line in lines:
+        visible = _outside_quotes(line, closing)
+        if closing and last.get(closing[-1], len(text)) < start + len(line):
+            closing.clear()
+        for part in _STATEMENT.finditer(visible):
+            yield start + part.start(), part[0].replace("’", "'")
+
+
+def _action(request: str) -> str:
+    if _CONFIRM.search(request):
+        return "confirm"
+    if _APPROVE.search(request):
+        return "approve"
+    return "other"
 
 
 def reply_reason(text: str) -> tuple[Reason, int]:
     """Choose a reason and the literal offset of its supporting statement."""
-    if _CORRECTION.search(text):
-        return "response", 0
+    decisions: dict[str, int] = {}
     block = delivery = None
     for start, statement in _statements(text):
+        if _CORRECTION.search(statement):
+            return "response", 0
+        # Only a standalone withdrawal can revoke a matching earlier ask.
+        if _WITHDRAWAL.fullmatch(statement.strip()):
+            decisions.pop(_action(statement), None)
+            continue
+        if _NONCLAIM.search(statement):
+            continue
         if m := _DECISION.search(statement):
-            return "decision", start + m.start()
+            decisions.setdefault(_action(m[0]), start + m.start())
         if block is None and (m := _BLOCKED.search(statement)):
             block = start + m.start()
         if delivery is None and (m := _DELIVERY.search(statement)):
             delivery = start + m.start()
+    if decisions:
+        return "decision", min(decisions.values())
     if block is not None:
         if not _RESOLVED.search(text[block:]):
             return "blocked", block
