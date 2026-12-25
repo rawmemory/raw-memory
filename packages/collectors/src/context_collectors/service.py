@@ -110,6 +110,12 @@ def _should_install_audio_asr(data_dir: Path) -> bool:
     return platform.system() == "Darwin"
 
 
+def _should_install_semantic(data_dir: Path) -> bool:
+    """Return True when local ONNX semantic search (`[semantic]` extra: `fastembed` + `numpy` + `socksio`) should be provisioned."""
+    del data_dir
+    return True
+
+
 def _wheel_version_key(wheel_path: Path) -> tuple[int, Version, int, str]:
     """Sort wheels by PEP 440 version (so 0.5.0b10 > 0.5.0b9) instead of lexicographically."""
     parts = wheel_path.name.split("-")
@@ -160,6 +166,7 @@ def install_isolated_runtime(
     data_dir: Path,
     repo_root: Path | None = None,
     install_audio_asr: bool | None = None,
+    install_semantic: bool | None = None,
 ) -> dict[str, Any]:
     """Deploy a TCC-safe self-contained runtime venv under `<data_dir>/runtime`.
 
@@ -246,6 +253,43 @@ def install_isolated_runtime(
                 file=sys.stderr,
             )
 
+    # Best-effort non-fatal local semantic search provisioning (`[semantic]` extra: fastembed + numpy + socksio)
+    want_semantic = (
+        _should_install_semantic(data_dir)
+        if install_semantic is None
+        else bool(install_semantic)
+    )
+    semantic_installed = False
+    semantic_error: str | None = None
+    if want_semantic:
+        semantic_target = f"{install_target}[semantic]"
+        try:
+            subprocess.run(
+                [
+                    uv_bin,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(runtime_py),
+                    semantic_target,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=240.0,
+            )
+            semantic_installed = True
+        except (OSError, subprocess.SubprocessError) as exc:
+            err_detail = ""
+            if isinstance(exc, subprocess.CalledProcessError):
+                err_detail = (exc.stderr or exc.stdout or "").strip()
+            semantic_error = err_detail or str(exc)
+            print(
+                f"[raw-memory] warning: optional semantic extra ([semantic]) install failed "
+                f"(continuing with lexical BM25 recall): {semantic_error[:240]}",
+                file=sys.stderr,
+            )
+
     # Also stage built MV3 browser extension dist/ outside TCC folders so Workbench can serve its path
     staged_ext_dist: str | None = None
     src_ext_dist = root / "extensions" / "browser" / "dist"
@@ -265,6 +309,9 @@ def install_isolated_runtime(
         "asr_requested": want_asr,
         "asr_installed": asr_installed,
         "asr_install_error": asr_install_error,
+        "semantic_requested": want_semantic,
+        "semantic_installed": semantic_installed,
+        "semantic_error": semantic_error,
     }
 
 
@@ -489,6 +536,12 @@ def install_macos_services(
                 "asr_requested": False,
                 "asr_installed": importlib.util.find_spec("sherpa_onnx") is not None,
                 "asr_install_error": None,
+                "semantic_requested": False,
+                "semantic_installed": (
+                    importlib.util.find_spec("fastembed") is not None
+                    and importlib.util.find_spec("numpy") is not None
+                ),
+                "semantic_error": None,
             }
         else:
             runtime_info = install_isolated_runtime(data_dir=resolved_data)

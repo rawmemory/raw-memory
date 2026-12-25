@@ -26,15 +26,17 @@ import re
 import subprocess
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from context_hub.models import Provenance, RawEventIn, now_ms
+from context_hub.device_identity import equivalent_device_ids, is_local_device_id
+from context_hub.models import EventLinkInput, Provenance, RawEventIn, now_ms
 from context_hub.privacy import (
     extract_high_confidence_api_keys,
     sanitize_http_url,
@@ -44,6 +46,7 @@ from context_hub.privacy import (
 
 from .runtime import (
     CheckpointBackend,
+    DirectHubSink,
     HttpHubSink,
     HubSink,
     SyncReport,
@@ -51,7 +54,7 @@ from .runtime import (
     is_loopback_url,
     open_loopback_aware,
 )
-from .window import sanitize_ax_document
+from .window import is_blocked_window, is_sensitive_document_name, sanitize_ax_document
 
 _CONCEALED_UTIS = {
     "org.nspasteboard.concealedtype",
@@ -677,6 +680,9 @@ def _item_collection_membership(
 
 
 _DEFAULT_STALE_AFTER_SECONDS = 300.0
+_DEFAULT_TARGET_SWITCH_WINDOW_MS = 90_000
+_SOURCE_WINDOW_OVERLAP_TOLERANCE_MS = 2_000
+_SOURCE_WINDOW_NEARBY_MS = 15_000
 
 
 def _format_age_label(seconds: float) -> str:
@@ -750,6 +756,305 @@ def probe_clipcontext_producer() -> dict[str, Any]:
     }
 
 
+@dataclass(slots=True)
+class _WindowSpan:
+    event_id: str
+    t_start: int
+    t_end: int
+    app_name: str
+    app_bundle: str
+    window_title: str
+    document_name: str
+    document_path: str
+    document_project: str
+    project: str
+
+
+def _merge_query_ranges(
+    timestamps: list[int],
+    *,
+    pad_before_ms: int = 60_000,
+    pad_after_ms: int = 120_000,
+    merge_gap_ms: int = 300_000,
+    max_ranges: int = 16,
+) -> list[tuple[int, int]]:
+    """Cluster batch copy timestamps into bounded time intervals (newest-first) so old items never starve recent ones."""
+    if not timestamps:
+        return []
+    ordered = sorted(timestamps)
+    ranges: list[tuple[int, int]] = []
+    for ts in ordered:
+        lo = ts - pad_before_ms
+        hi = ts + pad_after_ms
+        if ranges and lo <= ranges[-1][1] + merge_gap_ms:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+        else:
+            ranges.append((lo, hi))
+    # Prioritize the most recent clusters if a huge historical backfill spans > max_ranges disjoint days.
+    return list(reversed(ranges[-max_ranges:]))
+
+
+class _WindowContextIndex:
+    """Clustered read-only shareable window timeline for clipboard causal correlation.
+
+    Fail-closed privacy invariant: loads ONLY `privacy_tier = 'shareable'`, non-deleted,
+    non-expired, non-blocked `window` events on the same device (or local host aliases) so
+    `local_only`, expired, blocked, or remote-device windows can never leak into clipboard context.
+    """
+
+    def __init__(
+        self,
+        spans: list[_WindowSpan],
+        *,
+        target_switch_window_ms: int = _DEFAULT_TARGET_SWITCH_WINDOW_MS,
+    ):
+        self._spans = sorted(spans, key=lambda s: (s.t_start, s.t_end))
+        self._target_window_ms = max(1_000, int(target_switch_window_ms))
+
+    @classmethod
+    def from_sink(
+        cls,
+        sink: HubSink,
+        items: list[dict[str, Any]],
+        *,
+        device_id: str,
+        target_switch_window_ms: int = _DEFAULT_TARGET_SWITCH_WINDOW_MS,
+        local_device_aliases: Iterable[str] | None = None,
+    ) -> _WindowContextIndex | None:
+        if not isinstance(sink, DirectHubSink) or not items:
+            return None
+        timestamps: list[int] = []
+        for it in items:
+            if _is_blocked_item(it):
+                continue
+            with suppress(ValueError, TypeError, OverflowError, OSError):
+                _, t_last = _copy_times(it)
+                if t_last > 0:
+                    timestamps.append(t_last)
+        if not timestamps:
+            return None
+        ranges = _merge_query_ranges(
+            timestamps,
+            pad_before_ms=60_000,
+            pad_after_ms=max(target_switch_window_ms, 90_000) + 30_000,
+        )
+        # Bridge local-host device_id namespaces (ClipContext UUID <-> macOS ComputerName /
+        # LocalHostName / hostname) while keeping remote devices strictly isolated to exact ID.
+        if local_device_aliases is not None:
+            dev_ids = equivalent_device_ids(device_id, local_aliases=local_device_aliases)
+            allow_empty_dev = is_local_device_id(device_id, local_aliases=local_device_aliases)
+        else:
+            dev_ids = sink.store.resolve_device_id_aliases(device_id)
+            store_aliases = getattr(sink.store, "_local_device_aliases", None)
+            allow_empty_dev = is_local_device_id(device_id, local_aliases=store_aliases)
+        if not dev_ids:
+            return None
+        dev_ph = ",".join("?" for _ in dev_ids)
+        dev_clause = (
+            f"(device_id IN ({dev_ph}) OR device_id IS NULL OR device_id = '')"
+            if allow_empty_dev
+            else f"device_id IN ({dev_ph})"
+        )
+        per_cluster_limit = max(250, 2000 // max(1, len(ranges)))
+        cur_ms = now_ms()
+        seen_ids: set[str] = set()
+        spans: list[_WindowSpan] = []
+        try:
+            with sink.store._tx(False) as conn:
+                for lo, hi in ranges:
+                    rows = conn.execute(
+                        f"""SELECT id, t_start, t_end, project, title, event_json
+                           FROM raw_events
+                           WHERE deleted = 0
+                             AND source = 'window'
+                             AND privacy_tier = 'shareable'
+                             AND (valid_until IS NULL OR valid_until > ?)
+                             AND {dev_clause}
+                             AND COALESCE(t_end, t_start) >= ?
+                             AND t_start <= ?
+                           ORDER BY t_start DESC
+                           LIMIT ?""",
+                        (cur_ms, *dev_ids, lo, hi, per_cluster_limit),
+                    ).fetchall()
+                    for r in rows:
+                        rid = str(r["id"])
+                        if rid in seen_ids:
+                            continue
+                        seen_ids.add(rid)
+                        t_s = int(r["t_start"] or 0)
+                        t_e = int(r["t_end"] or t_s)
+                        if t_e < t_s:
+                            t_e = t_s
+                        ctx: dict[str, Any] = {}
+                        with suppress(Exception):
+                            ev_obj = json.loads(r["event_json"] or "{}")
+                            if isinstance(ev_obj, dict) and isinstance(ev_obj.get("context"), dict):
+                                ctx = ev_obj["context"]
+                        app_name = str(ctx.get("app_name") or "").strip()
+                        app_bundle = str(ctx.get("app_bundle") or "").strip()
+                        win_title = scrub_inline_urls(str(ctx.get("window_title") or "").strip())
+                        if not app_name:
+                            raw_title = str(r["title"] or "").strip()
+                            app_name = raw_title.split(":", 1)[0].strip() if raw_title else ""
+                        if not app_name or is_blocked_window(app_name, app_bundle, win_title):
+                            continue
+                        raw_doc_path = str(ctx.get("document_path") or "").strip()
+                        raw_doc_name = str(ctx.get("document_name") or "").strip()
+                        doc_meta = sanitize_ax_document(raw_doc_path) if raw_doc_path else None
+                        # Fail-closed: if raw_doc_path was rejected, NEVER fall back to raw_doc_name.
+                        if raw_doc_path and doc_meta is None:
+                            doc_path = doc_name = doc_proj = ""
+                        else:
+                            doc_path = (doc_meta or {}).get("document_path", "")
+                            cand_doc_name = (doc_meta or {}).get("document_name") or raw_doc_name
+                            doc_name = (
+                                ""
+                                if (cand_doc_name and is_sensitive_document_name(cand_doc_name))
+                                else cand_doc_name[:160]
+                            )
+                            doc_proj = (doc_meta or {}).get("document_project", "")
+                        spans.append(
+                            _WindowSpan(
+                                event_id=rid,
+                                t_start=t_s,
+                                t_end=t_e,
+                                app_name=app_name[:120],
+                                app_bundle=app_bundle[:160],
+                                window_title=win_title[:240],
+                                document_name=doc_name[:160],
+                                document_path=doc_path[:320],
+                                document_project=doc_proj[:80],
+                                project=str(r["project"] or "").strip()[:80],
+                            )
+                        )
+        except Exception:  # noqa: BLE001
+            return None
+        return cls(spans, target_switch_window_ms=target_switch_window_ms) if spans else None
+
+    @staticmethod
+    def _bundle_matches(span: _WindowSpan, app_bundle: str | None) -> bool:
+        b1 = span.app_bundle.strip().lower()
+        b2 = str(app_bundle or "").strip().lower()
+        if not b1 or not b2:
+            return False
+        return b1 == b2
+
+    @staticmethod
+    def _bundle_conflicts(span: _WindowSpan, app_bundle: str | None) -> bool:
+        b1 = span.app_bundle.strip().lower()
+        b2 = str(app_bundle or "").strip().lower()
+        return bool(b1 and b2 and b1 != b2)
+
+    @staticmethod
+    def _app_name_matches_bundle(span: _WindowSpan, app_bundle: str | None) -> bool:
+        if not app_bundle:
+            return True
+        hint = _humanize_bundle_name(app_bundle).strip().lower()
+        if not hint:
+            return True
+        sp_name = span.app_name.strip().lower()
+        return hint in sp_name or sp_name in hint
+
+    @staticmethod
+    def _is_distinct_target(
+        cand: _WindowSpan,
+        src: _WindowSpan | None,
+        copy_app_bundle: str | None,
+    ) -> bool:
+        if src is not None:
+            if cand.event_id == src.event_id:
+                return False
+            same_app = (
+                (
+                    cand.app_bundle
+                    and src.app_bundle
+                    and cand.app_bundle.lower() == src.app_bundle.lower()
+                )
+                or cand.app_name.lower() == src.app_name.lower()
+            )
+            if not same_app:
+                return True
+            return (cand.window_title != src.window_title) or (
+                cand.document_name != src.document_name
+            )
+        if copy_app_bundle and cand.app_bundle:
+            return cand.app_bundle.lower() != copy_app_bundle.strip().lower()
+        return True
+
+    def lookup(self, t_copy_ms: int, app_bundle: str | None = None) -> dict[str, Any] | None:
+        if not self._spans or t_copy_ms <= 0:
+            return None
+        # 1. Resolve causal source window (t_start <= t_copy_ms, covering or ending within 15s),
+        #    strictly rejecting future windows and conflicting app bundles.
+        best_src: _WindowSpan | None = None
+        best_src_rank: tuple[int, int] | None = None
+        for sp in self._spans:
+            if sp.t_start > t_copy_ms:
+                break
+            if sp.t_end < t_copy_ms - _SOURCE_WINDOW_NEARBY_MS:
+                continue
+            # Never misattribute a copy from App B (or a local_only app excluded from index) to App A!
+            if self._bundle_conflicts(sp, app_bundle):
+                continue
+            overlaps = sp.t_start <= t_copy_ms <= sp.t_end + _SOURCE_WINDOW_OVERLAP_TOLERANCE_MS
+            if (
+                not overlaps
+                and not sp.app_bundle
+                and app_bundle
+                and not self._app_name_matches_bundle(sp, app_bundle)
+            ):
+                continue
+            if overlaps:
+                delta = 0 if sp.t_start <= t_copy_ms <= sp.t_end else abs(t_copy_ms - sp.t_end)
+            else:
+                delta = abs(t_copy_ms - sp.t_end)
+            bundle_ok = self._bundle_matches(sp, app_bundle)
+            bucket = (0 if bundle_ok else 1) if overlaps else (2 if bundle_ok else 3)
+            rank = (bucket, delta)
+            if best_src_rank is None or rank < best_src_rank:
+                best_src_rank = rank
+                best_src = sp
+
+        # 2. Resolve causal post-copy target window switch within (t_copy_ms, t_copy_ms + target_window_ms]
+        target: _WindowSpan | None = None
+        for sp in self._spans:
+            if sp.t_start <= t_copy_ms:
+                continue
+            if sp.t_start > t_copy_ms + self._target_window_ms:
+                break
+            if self._is_distinct_target(sp, best_src, app_bundle):
+                target = sp
+                break
+
+        if best_src is None and target is None:
+            return None
+
+        out: dict[str, Any] = {}
+        if best_src is not None:
+            out["source_app"] = best_src.app_name
+            if best_src.window_title:
+                out["source_window_title"] = best_src.window_title
+            if best_src.document_name:
+                out["source_document"] = best_src.document_name
+            if best_src.document_path:
+                out["source_document_path"] = best_src.document_path
+            out["source_window_event_id"] = best_src.event_id
+            proj = best_src.project or best_src.document_project
+            if proj:
+                out["source_project"] = proj
+        if target is not None:
+            out["target_app"] = target.app_name
+            if target.app_bundle:
+                out["target_app_bundle"] = target.app_bundle
+            if target.window_title:
+                out["target_window_title"] = target.window_title
+            if target.document_name:
+                out["target_document"] = target.document_name
+            out["target_switch_delay_ms"] = max(0, target.t_start - t_copy_ms)
+            out["target_window_event_id"] = target.event_id
+        return out
+
+
 def _item_to_event(
     item: dict[str, Any],
     *,
@@ -757,6 +1062,7 @@ def _item_to_event(
     locator_prefix: str,
     pinned_ids: set[str] | None = None,
     boards_by_item: dict[str, list[str]] | None = None,
+    window_ctx: dict[str, Any] | None = None,
 ) -> RawEventIn | None:
     if _is_blocked_item(item):
         return None
@@ -793,26 +1099,37 @@ def _item_to_event(
     if source_url:
         content["source_url"] = source_url
 
+    wctx = window_ctx if isinstance(window_ctx, dict) else {}
     app_bundle = str(item.get("application") or "").strip() or None
     explicit_src_app = str(item.get("sourceAppName") or item.get("source_app") or "").strip()
-    source_app = explicit_src_app or _humanize_bundle_name(app_bundle)
+    source_app = (
+        explicit_src_app
+        or str(wctx.get("source_app") or "").strip()
+        or _humanize_bundle_name(app_bundle)
+    )
 
     explicit_win_title = str(item.get("windowTitle") or item.get("window_title") or "").strip()
-    source_window_title = explicit_win_title[:240]
+    source_window_title = scrub_inline_urls(
+        explicit_win_title or str(wctx.get("source_window_title") or "").strip()
+    )[:240]
 
     explicit_raw_doc = item.get("sourceDocument") or item.get("source_document")
-    explicit_doc_meta = sanitize_ax_document(str(explicit_raw_doc)) if isinstance(explicit_raw_doc, str) and explicit_raw_doc.strip() else None
+    explicit_doc_meta = (
+        sanitize_ax_document(str(explicit_raw_doc))
+        if isinstance(explicit_raw_doc, str) and explicit_raw_doc.strip()
+        else None
+    )
     source_document = (
         (explicit_doc_meta or {}).get("document_name")
-        or ""
+        or str(wctx.get("source_document") or "").strip()
     )[:160]
     source_document_path = (
         (explicit_doc_meta or {}).get("document_path")
-        or ""
+        or str(wctx.get("source_document_path") or "").strip()
     )[:320]
     source_project = (
         (explicit_doc_meta or {}).get("document_project")
-        or ""
+        or str(wctx.get("source_project") or "").strip()
     )[:80] or None
 
     is_pinned, shelf_boards = _item_collection_membership(item, pinned_ids, boards_by_item)
@@ -831,6 +1148,37 @@ def _item_to_event(
         context["source_document"] = source_document
     if source_document_path:
         context["source_document_path"] = source_document_path
+    if wctx.get("source_window_event_id") and explicit_doc_meta is None:
+        context["source_window_event_id"] = str(wctx["source_window_event_id"])
+
+    target_app = str(wctx.get("target_app") or "").strip()[:120]
+    target_app_bundle = str(wctx.get("target_app_bundle") or "").strip()[:160]
+    target_window_title = scrub_inline_urls(str(wctx.get("target_window_title") or "").strip())[:240]
+    target_document = str(wctx.get("target_document") or "").strip()[:160]
+    target_delay_ms = wctx.get("target_switch_delay_ms")
+    target_win_id = str(wctx.get("target_window_event_id") or "").strip()
+    if target_app:
+        context["target_app"] = target_app
+    if target_app_bundle:
+        context["target_app_bundle"] = target_app_bundle
+    if target_window_title:
+        context["target_window_title"] = target_window_title
+    if target_document:
+        context["target_document"] = target_document
+    if isinstance(target_delay_ms, (int, float)) and target_delay_ms >= 0:
+        context["target_switch_delay_ms"] = int(target_delay_ms)
+    if target_win_id:
+        context["target_window_event_id"] = target_win_id
+    if source_app and target_app:
+        src_desc = f"{source_app} ({source_document})" if source_document else source_app
+        dst_desc = f"{target_app} ({target_document})" if target_document else target_app
+        delay_suffix = (
+            f" (+{round(int(target_delay_ms) / 1000.0, 1)}s)"
+            if isinstance(target_delay_ms, (int, float)) and target_delay_ms >= 0
+            else ""
+        )
+        context["workflow_trail"] = f"{src_desc} -> {dst_desc}{delay_suffix}"[:240]
+
     if shelf_boards:
         context["shelf_boards"] = shelf_boards
     if source_url:
@@ -844,6 +1192,31 @@ def _item_to_event(
     if is_saved or int(item.get("numberOfCopies") or 1) >= 2:
         context["curation_tier"] = "auto_curated"
 
+    links: list[EventLinkInput] = []
+    if wctx.get("source_window_event_id"):
+        links.append(
+            EventLinkInput(
+                target_id=str(wctx["source_window_event_id"]),
+                relation="copied_from_window",
+                confidence=0.92,
+                evidence="copy_source_window",
+            )
+        )
+    if target_win_id:
+        delay_ev = (
+            f"copy_then_switch:{int(target_delay_ms)}ms"
+            if isinstance(target_delay_ms, (int, float)) and target_delay_ms >= 0
+            else "copy_then_switch"
+        )
+        links.append(
+            EventLinkInput(
+                target_id=target_win_id,
+                relation="switched_to_window",
+                confidence=0.84,
+                evidence=delay_ev,
+            )
+        )
+
     return RawEventIn(
         source="clipboard",
         kind="copy",
@@ -854,6 +1227,7 @@ def _item_to_event(
         project=source_project,
         content=content,
         context=context,
+        links=links,
         provenance={
             "connector": "clipcontext",
             "source_id": f"{device_id}:{item_id}",
@@ -880,6 +1254,9 @@ class ClipContextCollector:
         producer_probe: Callable[[], dict[str, Any]] | None = None,
         check_producer_health: bool | None = None,
         stale_after_seconds: float = _DEFAULT_STALE_AFTER_SECONDS,
+        window_context_lookup: Callable[[int, str | None], dict[str, Any] | None] | None = None,
+        target_switch_window_ms: int = _DEFAULT_TARGET_SWITCH_WINDOW_MS,
+        local_device_aliases: Iterable[str] | None = None,
     ):
         default_snap, default_manifest = default_clipcontext_paths()
         self.snapshot_path = snapshot_path if snapshot_path is not None else default_snap
@@ -893,6 +1270,13 @@ class ClipContextCollector:
         self.producer_probe = producer_probe
         self.check_producer_health = check_producer_health
         self.stale_after_seconds = max(0.0, float(stale_after_seconds))
+        self.window_context_lookup = window_context_lookup
+        self.target_switch_window_ms = max(1_000, int(target_switch_window_ms))
+        self.local_device_aliases: frozenset[str] | None = (
+            frozenset(str(a).strip() for a in local_device_aliases if str(a or "").strip())
+            if local_device_aliases is not None
+            else None
+        )
         self._uses_default_paths = (
             self.snapshot_path == default_snap and self.raw_manifest_path == default_manifest
         )
@@ -929,6 +1313,24 @@ class ClipContextCollector:
         mtime_ms = newest_mtime_ns // 1_000_000
         age_sec = max(0.0, time.time() - (newest_mtime_ns / 1_000_000_000.0))
         return mtime_ms, round(age_sec, 1)
+
+    def _resolve_window_context(
+        self,
+        item: dict[str, Any],
+        win_index: _WindowContextIndex | None,
+    ) -> dict[str, Any] | None:
+        _, t_copy = _copy_times(item)
+        if t_copy <= 0:
+            return None
+        app_bundle = str(item.get("application") or "").strip() or None
+        if self.window_context_lookup is not None:
+            with suppress(Exception):
+                res = self.window_context_lookup(t_copy, app_bundle)
+                if isinstance(res, dict):
+                    return res
+        if win_index is not None:
+            return win_index.lookup(t_copy, app_bundle)
+        return None
 
     def _resolve_proposal_endpoint(self, sink: HubSink | None) -> str | None:
         base = self.workbench_url
@@ -1188,6 +1590,22 @@ class ClipContextCollector:
                 continue
             current_fps[iid] = _fingerprint(item)
 
+        new_items_for_window = [
+            current_items[iid]
+            for iid in current_fps
+            if prior_fps.get(iid) != current_fps[iid]
+        ]
+        win_index = (
+            _WindowContextIndex.from_sink(
+                sink,
+                new_items_for_window,
+                device_id=device_id,
+                target_switch_window_ms=self.target_switch_window_ms,
+                local_device_aliases=self.local_device_aliases,
+            )
+            if self.window_context_lookup is None and new_items_for_window
+            else None
+        )
         events: list[RawEventIn] = []
         for iid in current_fps:
             if prior_fps.get(iid) == current_fps[iid]:
@@ -1197,6 +1615,7 @@ class ClipContextCollector:
                 item_obj,
                 device_id=device_id,
                 locator_prefix="clipcontext://Agent/clipboard.json",
+                window_ctx=self._resolve_window_context(item_obj, win_index),
             )
             if ev is not None:
                 events.append(ev)
@@ -1462,6 +1881,17 @@ class ClipContextCollector:
 
         for chunk_path, digest in changed:
             parsed_items, _ = _verified_chunk(chunk_path, digest)
+            win_index = (
+                _WindowContextIndex.from_sink(
+                    sink,
+                    parsed_items,
+                    device_id=device_id,
+                    target_switch_window_ms=self.target_switch_window_ms,
+                    local_device_aliases=self.local_device_aliases,
+                )
+                if self.window_context_lookup is None and parsed_items
+                else None
+            )
             chunk_events: list[RawEventIn] = []
             for item in parsed_items:
                 if _is_blocked_item(item):
@@ -1479,6 +1909,7 @@ class ClipContextCollector:
                     locator_prefix=f"clipcontext://Raw/chunks/{chunk_path.name}",
                     pinned_ids=pinned_ids,
                     boards_by_item=boards_by_item,
+                    window_ctx=self._resolve_window_context(item, win_index),
                 )
                 if ev is not None:
                     if archive_id:
@@ -1508,6 +1939,17 @@ class ClipContextCollector:
                     if _item_contains_api_key(item):
                         continue
                     dirty_items.append(item)
+                rescan_win_index = (
+                    _WindowContextIndex.from_sink(
+                        sink,
+                        dirty_items,
+                        device_id=device_id,
+                        target_switch_window_ms=self.target_switch_window_ms,
+                        local_device_aliases=self.local_device_aliases,
+                    )
+                    if self.window_context_lookup is None and dirty_items
+                    else None
+                )
                 updated_events: list[RawEventIn] = []
                 for item in dirty_items:
                     ev = _item_to_event(
@@ -1516,6 +1958,7 @@ class ClipContextCollector:
                         locator_prefix=f"clipcontext://Raw/chunks/{chunk_path.name}",
                         pinned_ids=pinned_ids,
                         boards_by_item=boards_by_item,
+                        window_ctx=self._resolve_window_context(item, rescan_win_index),
                     )
                     if ev is not None:
                         if archive_id:
