@@ -532,6 +532,11 @@ def main(argv: list[str] | None = None) -> int:
     gd_p.add_argument("--folder-id", required=True, help="Google Drive folder ID")
     gd_p.add_argument("--access-token", required=True, help="Google OAuth access token")
 
+    check_p = sub.add_parser(
+        "check-chat", help="Inspect a selected chat file and compare with a compatible local Hub, counts only",
+    )
+    check_p.add_argument("file", type=Path)
+
     imp_p = sub.add_parser(
         "import-chat",
         help="Import AI web JSON/ZIP (ChatGPT, Claude, DeepSeek, Gemini) and local Agent transcripts",
@@ -605,6 +610,25 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "channels":
         print(json.dumps({"channels": list_channel_specs()}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "check-chat":
+        import sqlite3
+
+        from .ai_chat.coverage import check_file
+
+        if args.hub_url or args.workbench_url or args.token:
+            print(json.dumps({"status": "local_only"}))
+            return 1
+        try:
+            result = check_file(resolved_data_dir, args.file)
+        except (ValueError, RecursionError, OverflowError):
+            print(json.dumps({"status": "invalid_file"}))
+            return 1
+        except (OSError, HubStoreError, sqlite3.Error, KeyError, TypeError):
+            print(json.dumps({"status": "unavailable"}))
+            return 1
+        print(json.dumps(result, sort_keys=True))
         return 0
 
     if args.command == "audit":

@@ -751,6 +751,13 @@ def _cloud_turn_keys(event: dict[str, Any], *, withdrawing: bool = False) -> set
     for key in ("message_id", "web_message_id"):
         if context.get("native_session_id") and context.get(key):
             keys.add(f"{context['native_session_id']}:{context[key]}")
+    if withdrawing and context.get("native_session_id") and context.get("role"):
+        digest = (event.get("content") or {}).get("source_hash")
+        if digest and context.get("identity_source"):
+            keys.add(local_turns.manual_retry_key(
+                context["native_session_id"], context["role"], digest,
+                missing_id=context["identity_source"] != "content_occurrence",
+            ))
     # ID-less retries cannot identify a withdrawn row after a window shift.
     # The additional tombstone is only consulted for those legacy requests.
     if withdrawing and context.get("identity_source") == "rendered_key":
@@ -1617,9 +1624,9 @@ class HubStore:
         # Repeated timeline URLs and foreground checkpoints are not topic
         # evidence. Keep their raw text searchable by the owner, without
         # generating an episode, project guess or links to neighbouring posts.
-        # Unbound CLI requests can be scripted. Do not assign their quoted
+        # Unbound requests can be scripted. Do not assign their quoted
         # issue IDs, paths or neighbouring foreground activity to a project.
-        observation = browser_ingest.observation_only(model.source, model.kind) or local_turns.unbound_cli(event)
+        observation = browser_ingest.observation_only(model.source, model.kind) or local_turns.unbound_input(event)
         if observation:
             event.pop("episode_id", None)
             context.pop("project", None)
@@ -3362,7 +3369,7 @@ class HubStore:
         *,
         fresh_fts: bool = False,
     ) -> int:
-        if local_turns.unbound_cli(event):
+        if local_turns.unbound_input(event):
             return 0
         created = 0
         ev_id = event["id"]
@@ -12981,7 +12988,7 @@ class HubStore:
                             and _is_calendar_name_project(h[len("project:") :], cal_name, list_name)
                         )
                     ]
-                new_proj = None if local_turns.unbound_cli(ev_obj) else self.project_resolver.resolve(
+                new_proj = None if local_turns.unbound_input(ev_obj) else self.project_resolver.resolve(
                     ev_obj, hints, prefer_path=True, resolve_path=path_lookup
                 )
                 if cal_polluted and new_proj is None:

@@ -2,7 +2,7 @@
 
 Local-first Manifest V3 extension for Chrome / Arc / Ego Lite / Edge / Brave (part of the **`X for Agent`** family powering **[Raw Memory](../../README.md)**):
 
-There are two independent packages. The desktop companion described below is the local installation. The [store review build](#store-review-build) starts with collection off and has its own permission flow. Do not enable both in the same browser profile. Each installation creates independent visit identifiers.
+Choose one package per browser profile. The [manual desktop edition](#manual-desktop-edition) also supports saving the loaded text of an open conversation. The desktop companion described below is the local installation. The [store review build](#store-review-build) starts with collection off and has its own permission flow. Running multiple copies generates separate identifiers for the same visit.
 
 See [浏览器上下文的证据边界](../../docs/browser-context.md) for attribution, privacy settings, known gaps and end-to-end verification. Use the matching Hub and Workbench versions. Foreground summaries and observed link navigation are enabled by default and locked to this device. Detailed click, scroll, submit and foreground events are opt-in. The sidebar is off on first install. No popup interaction is needed.
 
@@ -44,6 +44,14 @@ npm --prefix extensions/browser run package
 The packager checks the manifest name, description and version. It copies the nine reviewed runtime assets into a temporary folder, checks for linked files, and normalizes their times and modes. Unrelated development files stay out of the archive.
 
 Check the ZIP and its SHA-256 sidecar in `extensions/browser/dist-release/`. The browser numeric version is `0.5.0` and the display version is `0.5.0-beta.9`.
+
+## Manual desktop edition
+
+With the same reviewed profile inputs, run `npm --prefix extensions/browser run package:visible`. This stages the desktop build with two additional scripts and produces `dist-release/read-for-agent-visible-v0.5.0.zip` plus a checksum. Use it alone in a dedicated normal profile. Its ordinary reading features and host permissions match the desktop companion. Incognito access is disabled. This option cannot be combined with `--store`.
+
+Open a supported conversation, wait for a complete reply and click **预览本页对话** in the popup. This explicit step reads loaded message text from that one page. It does not request a history list, fetch images or post the conversation. The popup displays a count. To download a plaintext file containing the recognized text and identifiers, click **保存 JSON**. Avoid shared or cloud-synced download locations. A changed page, replacement tab or preview older than two minutes requires a new preview. The popup does not certify that the download succeeded.
+
+In a matching local Workbench, use **数据源 → AI 对话 → 历史导入** to compare the file and then explicitly import it. The [import guide](../../channels/ai-chat/README.md) explains missing messages, local-only privacy, unverified authors and withdrawal checks. Only visible text on recognized HTTPS routes is supported. A downloaded file cannot measure complete account coverage.
 
 ## Store review build
 

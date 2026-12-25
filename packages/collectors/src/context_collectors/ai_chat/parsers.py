@@ -3475,6 +3475,7 @@ def parse_export_file(
     from .archive import (
         WEB_PROVIDERS,
         ArchiveResult,
+        is_visible_document,
         load_cli_document,
         parse_archive_data,
         parse_web_archive,
@@ -3533,6 +3534,8 @@ def parse_export_file(
         return events
 
     data = load_cli_document(path) if source == "auto" else _load_json_or_jsonl(path)
+    if is_visible_document(data):
+        return archive_rows(parse_archive_data(data, source=source, project=project))
     if source == "gemini":
         return parse_gemini_export(data, project=project)
     if source == "atif":

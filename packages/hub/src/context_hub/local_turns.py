@@ -10,12 +10,22 @@ from typing import Any
 from . import replay_guards
 
 
-def unbound_cli(event: dict[str, Any]) -> bool:
-    """Standalone input logs lack proof of human authorship or an active workspace."""
-    return (
-        event.get("source") == "ai_chat"
-        and (event.get("provenance") or {}).get("connector") == "chat-history/antigravity-cli"
+def unbound_input(event: dict[str, Any]) -> bool:
+    """Scripts and portable files cannot establish who typed a prompt or where."""
+    return event.get("source") == "ai_chat" and (
+        (event.get("provenance") or {}).get("connector") == "chat-history/antigravity-cli"
+        or (event.get("context") or {}).get("manual_snapshot") is True
     )
+
+
+def manual_retry_key(session: str, role: str, digest: str, *, missing_id: bool) -> str:
+    """Withdrawal guard for a later snapshot with the opposite kind of identity.
+
+    A partial render can lose an ID, or acquire one as the page finishes
+    loading. Never use this guard to equate two different stable IDs.
+    """
+    kind = "missing" if missing_id else "identified"
+    return f"{session}:manual~{kind}~{role}~{digest}"
 
 
 def occurrence_id(key: str, stamp: int) -> str:

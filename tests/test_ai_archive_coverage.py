@@ -297,6 +297,17 @@ def test_compare_action_jsdom(tmp_path):
         assert(!host.textContent.includes('原始节点'));
         manifest.dispatchEvent(new win.Event('change',{bubbles:true}));
         assert(!host.querySelector('[data-ch-action="ai-import"]').disabled);
+        report.reference_type = "archive";
+        report.manual_file = {new:2,existing:3,conflicts:4,deleted_skipped:5};
+        win.fmtNum = n => Number(n).toLocaleString();
+        await click('ai-compare');
+        assert.match(host.textContent,/预计新增 2 条 · 本机已有 3 条/);
+        assert.match(host.textContent,/已撤回跳过 5 条 · 正文或角色冲突 4 条/);
+        assert(!host.textContent.includes("逐条核实"));
+        assert(!host.textContent.includes("原始节点"));
+        assert.equal(host.querySelector('input[type=file]').files[0],file);
+        assert(!host.querySelector('[data-ch-action="ai-import"]').disabled);
+        assert(host.textContent.includes('不含附件'));
         win.close();
     })().catch(err=>{ console.error(err);process.exitCode=1; });
     """

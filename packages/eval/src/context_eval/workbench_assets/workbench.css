@@ -15976,3 +15976,51 @@
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+
+.ch-import {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  max-width: 680px;
+  margin-inline: auto;
+  padding: clamp(0px, calc((100% - 380px) / 8), 20px);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.ch-import-form { padding: 18px; }
+.ch-import strong { font-size: 14px; }
+.ch-import-hint, #aiArchiveName { color: var(--muted); font-size: 12px; }
+.ch-import p { margin-top: 5px; }
+.ch-import-file, .ch-import-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.ch-import-file {
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container-low);
+}
+.ch-import-file label { position: relative; overflow: hidden; cursor: pointer; }
+.ch-import-file label:focus-within { outline: 2px solid var(--md-sys-color-accent); outline-offset: 2px; }
+.ch-import-file input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+#aiArchiveName { min-width: 80px; flex: 1; }
+#aiSourceNotice:empty { display: none; }
+.ch-import-help { padding-inline: 4px; }
+.ch-import-help summary { cursor: pointer; padding-block: 5px; }
+.ch-import-help p, .ch-import-help pre { color: var(--muted); margin-bottom: 8px; }
+.ch-import pre { min-width: 0; max-width: 100%; }
+@media (max-width: 480px) {
+  .ch-import-form { padding: 14px; }
+  .ch-import-actions { gap: 6px; }
+  .ch-import-actions .md-btn { min-height: 34px; }
+}
