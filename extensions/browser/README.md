@@ -53,6 +53,14 @@ Open a supported conversation, wait for a complete reply and click **预览本�
 
 In a matching local Workbench, use **数据源 → AI 对话 → 历史导入** to compare the file and then explicitly import it. The [import guide](../../channels/ai-chat/README.md) explains missing messages, local-only privacy, unverified authors and withdrawal checks. Only visible text on recognized HTTPS routes is supported. A downloaded file cannot measure complete account coverage.
 
+### Toolbar sizing check
+
+Run `python3 scripts/smoke_browser_popup.py extensions/browser/dist extensions/browser/dist-store`
+from the repository root with Python Playwright and Chromium installed. You can also
+pass directories unpacked from the ZIPs. The test uses disposable profiles and opens
+the actual toolbar action. Check a 320 px wide tab separately. A tab alone can hide
+a sizing regression because the toolbar starts with a near-zero viewport.
+
 ## Store review build
 
 With the same reviewed profile inputs, run `npm --prefix extensions/browser run package:store`. The build writes `dist-store/` and `dist-release/read-for-agent-store-v0.5.0.zip` with a SHA-256 sidecar. It never updates a desktop installation. A local ZIP or an unpacked test build does not imply publication, review approval or automatic updates.

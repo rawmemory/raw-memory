@@ -14,7 +14,12 @@
 @media (prefers-color-scheme: dark) {
   :root { --paper:#152220; --text:#e4f2ed; --muted:#b2c9c0; --line:#3b534c; --accent:#8ce1c9; --pale:#233e35; --button:#132825; --danger:#ffaea5; }
 }
-body { color: var(--text); background:var(--paper); width:372px; max-width:100vw; max-height:600px; margin:0; padding:0 20px; overflow-y:auto; font:13px/1.45 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+body { color: var(--text); background:var(--paper); width:372px; max-height:600px; margin:0; padding:0 20px; overflow-y:auto; font:13px/1.45 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+/* Chrome measures the toolbar at near-zero width before it opens.
+   Apply the viewport cap only once the popup has a usable size. */
+@media (min-width: 280px) {
+  body { max-width: 100vw; }
+}
 header,footer,.row { display:flex; align-items:center; gap:9px; }
 header { padding:14px 0 12px; border-bottom:1px solid var(--line); }
 header strong { font-size:14px; }
