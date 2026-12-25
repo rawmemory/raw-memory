@@ -22,12 +22,20 @@ from typing import Any
 
 from .ai_chat import AIChatCollector
 from .ai_chat.parsers import parse_codex_file
-from .browser import BrowserHistoryCollector, _chromium_page_id, _db_freshness_signature, _scope_events, _scoped_id
+from .browser import (
+    BrowserHistoryCollector,
+    BrowserProfileSource,
+    _chromium_page_id,
+    _db_freshness_signature,
+    _scope_events,
+    _scoped_id,
+    _snapshot_sqlite_run,
+)
 from .registry import is_builtin_module_enabled
 from .runtime import default_device_id, is_privacy_paused
 
 DAY = 86_400_000
-MAX_VISITS = 50_000
+MAX_VISITS = 2_000  # Per page, never a cap on the comparison window.
 _BUCKETS = ("eligible", "matched", "deleted", "time_only", "unmatched")
 
 
@@ -223,65 +231,39 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
             if profile and type(visit.get("visit_id")) is int:
                 key = (connector, profile, kind, visit["visit_id"], at, signature)
                 if key not in anchors or not deleted:
-                    anchors[key] = deleted
+                    # A grouped child is proved by the archived membership,
+                    # independent of where the comparator splits pages.
+                    anchors[key] = (deleted, native is not None and visit["visit_id"] != native)
     return ids, anchors, times
 
 
-def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
-    collector = BrowserHistoryCollector(
-        data_dir=root, include_bookmarks=False, max_events_per_source=MAX_VISITS, since_days=days
-    )
-    policy = collector._load_policy()
-    if policy.get("config_error"):
-        raise _Blocked
-    sources = collector._sources()
-    stats = Counter(
-        profiles=len(sources), compared=0, distinct_visits=0, fully_matched_visits=0, any_matched_visits=0,
-        search_url=0, search_keyword_search_terms=0, search_content_annotations=0,
-    )
-    by_kind = {"page_visit": _counts(), "search_query": _counts()}
-    origins = {name: _counts() for name in ("url", "keyword_search_terms", "content_annotations")}
-    counts = _counts()
-    ids, anchors, times = _indexed_visits(db, start, end)
-    readers = {name: getattr(collector, "_read_" + name) for name in ("safari", "chromium", "firefox")}
-    for src in sources:
-        cp = _position(db, collector.name, src.source_key)
-        if cp is None:
-            stats["untracked"] += 1
-            continue
-        _check(root, collector.name)
-        if collector._load_policy() != policy:
-            raise _Blocked
-        if _has_symlink(src.db_path, ("", "-wal", "-shm")):
-            stats["read_errors"] += 1
-            continue
-        meta: dict[str, Any] = {}
-        try:
-            cursor = json.loads(cp["cursor_json"] or "{}")
-            label = f"{src.browser}:{src.profile}" if src.engine != "safari" else "safari"
-            owner = _position(db, collector.name, f"browser_profile_owner:{label}")
-            ref = json.loads(owner["cursor_json"] or "{}").get("profile_ref") if owner else None
-            namespace = (src.profile_ref if ref and ref != src.profile_ref else "") + (cursor.get("generation") or "")
-            before = _db_freshness_signature(src.db_path)
-            events, _, more = readers[src.engine](src, start - 1, policy=policy, meta=meta)
-            if (
-                before is None
-                or _has_symlink(src.db_path, ("", "-wal", "-shm"))
-                or before != _db_freshness_signature(src.db_path)
-            ):
-                stats["changed_during_read"] += 1
-                continue
-            if meta.get("wal_copy_failed"):
-                stats["incomplete_read"] += 1
-                continue
-        except Exception:
-            stats["read_errors"] += 1
-            continue
-        stats["compared"] += 1
-        stats["backlog"] += int(bool(cursor.get("has_more")))
-        stats["truncated"] += int(more)
-        for key in ("rows_scanned", "grouped_visits", "filtered_short", "invalid_times"):
-            stats[key] += meta.get(key, 0)
+class _BrowserCounts:
+    """Keep one profile's aggregates private until its last page is verified."""
+
+    def __init__(self) -> None:
+        self.stats = Counter(
+            compared=0, distinct_visits=0, fully_matched_visits=0, any_matched_visits=0,
+            grouped_visits=0, truncated=0, search_url=0, search_keyword_search_terms=0,
+            search_content_annotations=0,
+        )
+        self.by_kind = {"page_visit": _counts(), "search_query": _counts()}
+        self.origins = {name: _counts() for name in ("url", "keyword_search_terms", "content_annotations")}
+        self.counts = _counts()
+
+    def merge(self, other: _BrowserCounts) -> None:
+        self.stats.update(other.stats)
+        self.counts.update(other.counts)
+        for kind, counts in other.by_kind.items():
+            self.by_kind[kind].update(counts)
+        for origin, counts in other.origins.items():
+            self.origins[origin].update(counts)
+
+    def add_page(
+        self, src: BrowserProfileSource, events: list, namespace: str,
+        index: tuple[dict, dict, set], start: int, end: int,
+    ) -> None:
+        ids, anchors, times = index
+        stats, counts, by_kind, origins = self.stats, self.counts, self.by_kind, self.origins
         # One navigation can yield both a search annotation and a page.
         # Keep per-kind evidence and distinct visit denominators separate.
         visit_status = {}
@@ -301,7 +283,7 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
                     continue
                 connector = event.provenance.connector
                 key = (connector, src.profile_ref, event.kind, visit["visit_id"], stamp, signature)
-                deleted = anchors.get(key)
+                deleted, grouped = anchors.get(key, (None, False))
                 # Historical rows may lack profile/visit metadata. A grouped
                 # parent's ID cannot prove the other visits were persisted.
                 own_id = sid
@@ -331,17 +313,114 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
                 native = (visit["visit_id"], stamp)
                 if result == "matched":
                     matched_visits.add(native)
+                    if grouped and event.kind == "page_visit":
+                        stats["grouped_visits"] += 1
                 visit_status[native] = visit_status.get(native, True) and result == "matched"
                 if result == "unmatched" and (visit.get("dwell_ms") or 0) >= 30_000:
                     stats["long_unmatched"] += 1
         stats["distinct_visits"] += len(visit_status)
         stats["any_matched_visits"] += len(matched_visits)
         stats["fully_matched_visits"] += sum(visit_status.values())
+
+
+def _compare_profile(
+    root: Path, src: BrowserProfileSource, collector: BrowserHistoryCollector, policy: dict,
+    namespace: str, index: tuple[dict, dict, set], start: int, end: int, pending: _BrowserCounts,
+) -> str | None:
+    before = _db_freshness_signature(src.db_path)
+    if before is None:
+        return "changed_during_read"
+    copy_meta: dict[str, Any] = {}
+    reader = {"safari": collector._read_safari, "firefox": collector._read_firefox,
+              "chromium": collector._read_chromium}[src.engine]
+    options = {"group_visits": False} if src.engine == "chromium" else {}
+
+    def stale() -> bool:
+        return (_has_symlink(src.db_path, ("", "-wal", "-shm"))
+                or before != _db_freshness_signature(src.db_path))
+
+    def check_access() -> None:
+        _check(root, collector.name)
+        if collector._load_policy() != policy:
+            raise _Blocked
+
+    def compare_pages(snapshot: sqlite3.Connection) -> str | None:
+        if copy_meta.get("wal_copy_failed"):
+            return "incomplete_read"
+        if stop := _stop.get():
+            snapshot.set_progress_handler(stop.is_set, 4096)
+        after = 0
+        while True:
+            check_access()
+            # Never paginate by timestamp. A native row can emit both kinds
+            # of evidence, or be filtered without producing any event.
+            meta: dict[str, Any] = {"last_visit_id": after, "fixed_snapshot": True}
+            events, _, more = reader(src, start - 1, policy=policy, meta=meta, snapshot=snapshot, **options)
+            check_access()
+            if stale():
+                return "changed_during_read"
+            next_id = meta.get("last_visit_id")
+            if (meta.get("wal_copy_failed") or meta.get("reset") or type(next_id) is not int
+                    or (next_id <= after and (more or events or meta.get("rows_scanned")))):
+                return "incomplete_read"
+            for key in ("rows_scanned", "filtered_short", "invalid_times"):
+                pending.stats[key] += meta.get(key, 0)
+            pending.add_page(src, events, namespace, index, start, end)
+            if not more:
+                return None
+            after = next_id
+
+    failure = _snapshot_sqlite_run(src.db_path, compare_pages, meta=copy_meta)
+    return "changed_during_read" if stale() else failure
+
+
+def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
+    collector = BrowserHistoryCollector(
+        data_dir=root, include_bookmarks=False, max_events_per_source=MAX_VISITS, since_days=days
+    )
+    policy = collector._load_policy()
+    if policy.get("config_error"):
+        raise _Blocked
+    sources = collector._sources()
+    totals = _BrowserCounts()
+    stats = totals.stats
+    stats["profiles"] = len(sources)
+    index = _indexed_visits(db, start, end)
+    for src in sources:
+        cp = _position(db, collector.name, src.source_key)
+        if cp is None:
+            stats["untracked"] += 1
+            continue
+        _check(root, collector.name)
+        if collector._load_policy() != policy:
+            raise _Blocked
+        if _has_symlink(src.db_path, ("", "-wal", "-shm")):
+            stats["read_errors"] += 1
+            continue
+        pending = _BrowserCounts()
+        try:
+            cursor = json.loads(cp["cursor_json"] or "{}")
+            label = f"{src.browser}:{src.profile}" if src.engine != "safari" else "safari"
+            owner = _position(db, collector.name, f"browser_profile_owner:{label}")
+            ref = json.loads(owner["cursor_json"] or "{}").get("profile_ref") if owner else None
+            namespace = (src.profile_ref if ref and ref != src.profile_ref else "") + (cursor.get("generation") or "")
+            failure = _compare_profile(root, src, collector, policy, namespace, index, start, end, pending)
+        except _Blocked:
+            raise
+        except Exception:
+            stats["read_errors"] += 1
+            continue
+        if failure:
+            stats[failure] += 1
+            continue
+        stats["compared"] += 1
+        stats["backlog"] += int(bool(cursor.get("has_more")))
+        totals.merge(pending)
     if collector._load_policy() != policy:
         raise _Blocked
     return {
-        "unit": "visit_evidence", "counts": dict(counts), "sources": dict(stats),
-        "by_kind": by_kind, "by_search_source": origins,
+        "unit": "visit_evidence", "counts": dict(totals.counts), "sources": dict(stats),
+        "by_kind": totals.by_kind, "by_search_source": totals.origins,
     }
 
 

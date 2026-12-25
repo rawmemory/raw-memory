@@ -527,9 +527,12 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
 
 
 def _snapshot_sqlite_run(
-    db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None
+    db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None, snapshot: sqlite3.Connection | None = None,
 ) -> Any:
-    """Snapshot regular files only. SQLite rebuilds the transient WAL index in private storage."""
+    """Snapshot regular files only. An offline audit borrows one private copy across pages."""
+    if snapshot is not None:
+        return fn(snapshot)
+
     def copy_regular(src: Path, dest: Path) -> None:
         before = os.lstat(src)
         if not stat.S_ISREG(before.st_mode):
@@ -575,7 +578,7 @@ def _visit_rows(
 ) -> list[sqlite3.Row]:
     """Check the last native row before trusting a high ID after history deletion or DB replacement."""
     after_id = int((meta or {}).get("last_visit_id") or 0)
-    if after_id and meta and not meta.get("wal_copy_failed"):
+    if after_id and meta and not meta.get("wal_copy_failed") and not meta.get("fixed_snapshot"):
         table, stamp = {
             "chromium": ("visits", "visit_time"),
             "safari": ("history_visits", "visit_time"),
@@ -1303,6 +1306,7 @@ class BrowserHistoryCollector:
         since_raw: int | float | None = None,
         group_visits: bool = True,
         meta: dict[str, Any] | None = None,
+        snapshot: sqlite3.Connection | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
         if since_raw is None:
@@ -1401,7 +1405,7 @@ class BrowserHistoryCollector:
                     rows.extend(late.lookup(conn, select, meta["last_visit_id"]))
             return rows, kw_map, has_more_rows
 
-        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta)
+        rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta, snapshot=snapshot)
         events: list[RawEventIn] = []
         max_ms = 0
         max_raw = since_us
@@ -1552,6 +1556,7 @@ class BrowserHistoryCollector:
         policy: dict[str, Any],
         since_raw: int | float | None = None,
         meta: dict[str, Any] | None = None,
+        snapshot: sqlite3.Connection | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
         if since_raw is None:
@@ -1579,7 +1584,8 @@ class BrowserHistoryCollector:
         """
         fetch_limit = self.max_events_per_source * 3 + 1
         rows = _snapshot_sqlite_run(
-            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_mac_sec, fetch_limit, meta), meta=meta
+            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_mac_sec, fetch_limit, meta),
+            meta=meta, snapshot=snapshot,
         )
         has_more_rows = len(rows) > fetch_limit - 1
         if has_more_rows:
@@ -1675,6 +1681,7 @@ class BrowserHistoryCollector:
         policy: dict[str, Any],
         since_raw: int | float | None = None,
         meta: dict[str, Any] | None = None,
+        snapshot: sqlite3.Connection | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
         if since_raw is None:
@@ -1702,7 +1709,8 @@ class BrowserHistoryCollector:
         """
         fetch_limit = self.max_events_per_source * 3 + 1
         rows = _snapshot_sqlite_run(
-            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_us, fetch_limit, meta), meta=meta
+            src.db_path, lambda conn: _visit_rows(conn, src.engine, sql, since_us, fetch_limit, meta),
+            meta=meta, snapshot=snapshot,
         )
         has_more_rows = len(rows) > fetch_limit - 1
         if has_more_rows:
