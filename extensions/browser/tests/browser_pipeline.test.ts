@@ -1636,3 +1636,33 @@ describe('configured Hub boundaries', () => {
     expect(await store.load(10)).toBeNull();
   });
 });
+
+describe('immediate manual delivery', () => {
+  const clip = buildFallbackActiveClipEvent({ url: 'https://docs.example/topic', selectionText: 'Example' });
+  it('distinguishes a down Hub from a dropped response after delivery', async () => {
+    const spool = new EventSpool(memoryStorage());
+    const offline = vi.fn(async () => { throw new TypeError('offline'); });
+    const settings = { ...DEFAULT_SETTINGS, hubUrl: 'http://127.0.0.1:9876' };
+    expect(await postBatchToHub(settings, [clip], offline, spool)).toEqual({ ok: false });
+    expect(offline).toHaveBeenCalledWith(settings.hubUrl + '/api/v2/health', expect.objectContaining({
+      method: 'GET', redirect: 'error', credentials: 'omit',
+    }));
+
+    const lost = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === 'GET') return new Response('{}');
+      throw new TypeError('lost response');
+    });
+    expect(await postBatchToHub(DEFAULT_SETTINGS, [clip], lost, spool))
+      .toMatchObject({ ok: false, status: 'unconfirmed' });
+    expect(lost).toHaveBeenCalledTimes(2);
+  });
+  it('retains a deletion obligation for an older queued revision after a newer write', async () => {
+    const spool = new EventSpool(memoryStorage());
+    await spool.enqueue(clip);
+    const updated = { ...clip, context: { ...clip.context, capture_seq: 2 } };
+    const result = await postBatchToHub(DEFAULT_SETTINGS, [updated],
+      async () => new Response(JSON.stringify({ created: 1 })), spool);
+    expect(result.ok).toBe(true);
+    expect(await spool.withdraw(clip.provenance.source_id)).toEqual({ removed: true, needsReceipt: true });
+  });
+});

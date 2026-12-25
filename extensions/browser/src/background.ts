@@ -189,14 +189,14 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
   return headers;
 }
 
-async function checkEndpointHealth(baseUrl: string): Promise<boolean> {
+async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch): Promise<boolean | null> {
   try {
-    const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
+    const resp = await fetchFn(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
       method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(2500),
     });
     return resp.ok;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -381,10 +381,20 @@ export async function postBatchToHub(
   settings: ExtensionSettings,
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
+  directSpool?: EventSpool,
 ): Promise<BatchPostResult> {
   const endpoints = hubEndpoints(settings.hubUrl);
   if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
+  // A failed fetch cannot distinguish an offline machine from a lost
+  // acknowledgement. Probe only reversible user actions so a truly offline
+  // clip can still be undone locally, without adding requests to passive reads.
+  const reversible = directSpool && events.some(event =>
+    ['excerpt', 'content_note', 'page_pin'].includes(event.kind));
   for (const base of endpoints) {
+    if (reversible && (await checkEndpointHealth(base, fetchFn)) === null) continue;
+    if (directSpool) {
+      for (const event of events) await directSpool.markPending(event.provenance.source_id);
+    }
     if (__READER_STORE__) {
       const current = await loadSettings();
       if (!current.readerSession || current.readerSession !== settings.readerSession
@@ -401,7 +411,9 @@ export async function postBatchToHub(
       });
     } catch (error) {
       // An elapsed request can already have committed on the first Hub.
-      if (error instanceof Error && error.name === 'TimeoutError') return { ok: false, status: 'unconfirmed' };
+      if (reversible || (error instanceof Error && error.name === 'TimeoutError')) {
+        return { ok: false, status: 'unconfirmed' };
+      }
       continue; // unreachable, never bypass a response from this server
     }
     if (!resp.ok) {
@@ -590,12 +602,12 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
   const settings = await loadSettings();
   return spool.flush(async (batch) => {
     const latest = await loadSettings();
-    if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return false;
-    if (!batch.every(ev => allowed(latest, ev))) return false;
+    if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return 'not_sent';
+    if (!batch.every(ev => allowed(latest, ev))) return 'not_sent';
     const result = await postBatchToHub(latest, batch);
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
-    if (result.status === 'disabled') return false;
+    if (result.status === 'disabled' || result.status === 'invalid_endpoint') return 'not_sent';
     if (needsDeletionReceipt(result)) return 'unconfirmed';
     if (result.status === 'deleted_skipped') return 'deleted';
     return result.rejected ? 'rejected' : result.ok;
@@ -707,7 +719,7 @@ async function handleActiveSelectionClipCommand(
   });
   if (!allowed(settings, ev)) return;
   await attributeTab(ev, tab, undefined, settings.browserLabel);
-  const postRes = await postBatchToHub(settings, [ev]);
+  const postRes = await postBatchToHub(settings, [ev], fetch, spool);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
     const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes)).catch(() => undefined);
@@ -1178,7 +1190,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           return;
         }
         await attributeTab(ev, sender.tab!, sender.documentId, settings.browserLabel);
-        const postRes = await postBatchToHub(settings, [ev]);
+        const postRes = await postBatchToHub(settings, [ev], fetch, spool);
         if (postRes.rejected) {
           sendResponse({ ok: false, reason: postRes.status });
           return;
