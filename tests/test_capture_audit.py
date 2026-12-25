@@ -358,3 +358,37 @@ def test_history_identity_is_scoped_even_for_identical_timestamps(store, history
     result = compare_capture(store.data_dir, "browser")
     assert result["status"] == "compared"
     assert result["counts"]["unmatched"] == 3 and result["counts"]["matched"] == 0
+
+
+def test_audit_checks_each_chromium_child_identity_across_page_boundaries(store, history):
+    # Real sync can split a grouped visit across batches. Older receipts lack
+    # a position but their own scoped navigation key is still conclusive.
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, max_events_per_source=1)
+    first, _, more = b._read_chromium(history, 0, policy=b._load_policy())
+    assert more
+    following, _, _ = b._read_chromium(history, first[0].t_start, policy=b._load_policy())
+    child = following[0]
+    assert child.context["visit_id"] == 2
+    store.set_collector_checkpoint("browser", history.source_key, cursor={"generation": "test"})
+    browser._scope_events([child], "test")
+    child.context = {}
+    saved = store.ingest_event(child)["event"]
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=3, matched=1, deleted=0, time_only=0, unmatched=2)
+    store.delete_raw(saved["id"])
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=3, matched=0, deleted=1, time_only=0, unmatched=2)
+
+
+def test_audit_child_is_not_proven_by_parent_or_timestamp(store, history):
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, max_events_per_source=1)
+    parent, _, _ = b._read_chromium(history, 0, policy=b._load_policy())
+    child, _, _ = b._read_chromium(history, parent[0].t_start, policy=b._load_policy())
+    store.set_collector_checkpoint("browser", history.source_key)
+    store.ingest_event(parent[0])
+    child[0].context = {}
+    child[0].provenance.source_id = "wrong"
+    store.ingest_event(child[0])
+    assert compare_capture(store.data_dir, "browser")["counts"] == dict(
+        eligible=3, matched=1, deleted=0, time_only=1, unmatched=1,
+    )

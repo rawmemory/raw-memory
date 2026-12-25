@@ -22,7 +22,7 @@ from typing import Any
 
 from .ai_chat import AIChatCollector
 from .ai_chat.parsers import parse_codex_file
-from .browser import BrowserHistoryCollector, _db_freshness_signature, _scope_events
+from .browser import BrowserHistoryCollector, _chromium_page_id, _db_freshness_signature, _scope_events, _scoped_id
 from .registry import is_builtin_module_enabled
 from .runtime import default_device_id, is_privacy_paused
 
@@ -287,6 +287,9 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
         visit_status = {}
         matched_visits = set()
         for event in events:
+            # Keep the original canonical value only in memory. Sanitization
+            # can remove query parameters used to derive legacy source IDs.
+            canonical = event.content.get("url_norm")
             # Compare the same sanitized search term that enters the archive.
             if event.kind == "search_query" or namespace:
                 _scope_events([event], namespace)
@@ -301,8 +304,13 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
                 deleted = anchors.get(key)
                 # Historical rows may lack profile/visit metadata. A grouped
                 # parent's ID cannot prove the other visits were persisted.
-                if deleted is None and stamp == event.t_start and visit["visit_id"] == event.context.get("visit_id"):
-                    entry = ids.get((connector, sid, event.kind, stamp))
+                own_id = sid
+                if stamp != event.t_start or visit["visit_id"] != event.context.get("visit_id"):
+                    own_id = None
+                    if src.engine == "chromium" and event.kind == "page_visit" and canonical:
+                        own_id = _scoped_id(_chromium_page_id(src, visit["visit_id"], canonical), namespace)
+                if deleted is None and own_id is not None:
+                    entry = ids.get((connector, own_id, event.kind, stamp))
                     if _matches_receipt(entry, src.profile_ref, visit["visit_id"], signature):
                         deleted = entry[1]
                     elif event.kind == "search_query":

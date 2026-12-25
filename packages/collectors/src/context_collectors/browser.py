@@ -632,6 +632,11 @@ def _visit_rows(
     return conn.execute(sql, (since, after_id, limit)).fetchall()
 
 
+def _chromium_page_id(src: BrowserProfileSource, visit_id: int, url_norm: str) -> str:
+    """Identity of an individual navigation, independent of batch grouping."""
+    return hashlib.sha256(f"{src.browser}:{src.profile}:{visit_id}:{url_norm}".encode()).hexdigest()[:24]
+
+
 def _history_page_ref(profile_ref: str, url: str) -> str:
     # The original route may include a fragment that canonical URLs cannot retain.
     return "hist-" + hashlib.sha256(f"{profile_ref}:{url}".encode()).hexdigest()[:24]
@@ -1271,6 +1276,7 @@ class BrowserHistoryCollector:
         *,
         policy: dict[str, Any],
         since_raw: int | float | None = None,
+        group_visits: bool = True,
         meta: dict[str, Any] | None = None,
     ) -> tuple[list[RawEventIn], int, bool]:
         ctx_raw, ctx_meta = _SYNC_READ_CTX.get()
@@ -1418,7 +1424,7 @@ class BrowserHistoryCollector:
 
             url_norm = canonicalize_url(url)
             if (
-                prev is not None
+                group_visits and prev is not None
                 and prev.content["url"] == url
                 and 0 <= t_start - prev.t_start <= 120_000
                 and prev.context.get("synced_visit") == history.get("synced_visit")
@@ -1446,9 +1452,7 @@ class BrowserHistoryCollector:
             attention, curation_tier, is_low_sig = _page_visit_signal_meta(
                 url_norm, base_attention=base_att, dwell_ms=dwell_ms
             )
-            source_id = hashlib.sha256(
-                f"{src.browser}:{src.profile}:{r['visit_id']}:{url_norm}".encode()
-            ).hexdigest()[:24]
+            source_id = _chromium_page_id(src, r["visit_id"], url_norm)
             summary = f"{title} ({host})" + (f" · dwell {dwell_ms // 1000}s" if dwell_ms >= 1000 else "")
             ctx: dict[str, Any] = {
                 **history,
