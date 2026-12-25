@@ -609,3 +609,24 @@ def test_snapshot_malformed_capture_policy_cannot_release_a_quote(board, capsys,
     result = _once(board, capsys)
     assert result["state"] == "paused" and result["items"] == []
     assert path.read_text() == flag and not list(path.parent.glob("privacy_pause.json.corrupt-*"))
+
+
+@pytest.mark.parametrize("key", ["early", "zlate"])
+def test_tied_backfill_clears_a_decision_on_delta_and_on_rebuild(board, key):
+    at = now_ms() - HOUR
+    _turn(board, "question", at, owner=True, text="FERN-42 请你准备图样。")
+    _turn(board, "reply", at + 1000, text="需要你确认页码。")
+    _scan(board)
+    assert _view(board)["items"][0]["reason"] == "decision"
+    _turn(board, key, at, text="另一条答复。")
+
+    def projection():
+        _scan(board)
+        assert not _view(board)["items"]
+        item, = board.listing(history=True)["items"]
+        assert not item["can_dispatch"] and not item["progress"]
+        return item["latest"], item["status"], item["progress"]
+
+    incremental = projection()
+    board.scan(restart=True)
+    assert projection() == incremental

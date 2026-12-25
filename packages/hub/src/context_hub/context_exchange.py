@@ -51,13 +51,11 @@ def _turns(cursor):
             any(type(row["ord"]) is not int for row in rows)
             or len({row["ord"] for row in rows}) != len(rows)
         )
-        # Multiple later questions cannot invalidate an earlier answer.
-        # A competing reply or tool at the boundary can, in either ID order.
-        uncertain_tail = ambiguous and any(
-            row["role"] in ("assistant", "tool") and not _barrier(row) for row in rows
-        )
-        for row in rows:
-            yield row, ambiguous, uncertain_tail
+        if ambiguous:
+            yield rows[0], rows
+        else:
+            for row in rows:
+                yield row, None
 
 
 def exchanges(
@@ -144,35 +142,43 @@ def exchanges(
                             needed[key] = public_id(key)
                 count, tail, ask, selected = 0, "", None, False
 
-            for r, unordered, uncertain_tail in _turns(cursor):
+            for r, tied in _turns(cursor):
                 if ask and replay_guards.crosses(
                     gaps, ask["t_start"], ask["ord"], r["t_start"], r["ord"]
                 ):
                     finish(selected)
                     visit_next = False
+                if tied:
+                    # A backfill can invalidate every question at this time,
+                    # even when its ID sorts after the old questions. Revisit
+                    # the entire group before any one row can close the pair.
+                    changed = revisit_neighbors and any(row["id"] in chosen for row in tied)
+                    visible = [row for row in tied if not _barrier(row)]
+                    # Later questions alone do not invalidate an earlier answer.
+                    finish(selected or changed, unordered=any(row["role"] != "user" for row in visible))
+                    for row in visible:
+                        if row["role"] == "user":
+                            ask = row
+                            finish(changed or visit_next or row["id"] in chosen, unordered=True)
+                    visit_next = False
+                    continue
                 if _barrier(r):
-                    finish(selected or (revisit_neighbors and r["id"] in chosen), unordered=uncertain_tail)
+                    finish(selected or (revisit_neighbors and r["id"] in chosen))
                     visit_next = False
                     continue
                 if r["role"] == "user":
                     changed = r["id"] in chosen
-                    finish(selected or (revisit_neighbors and changed), unordered=uncertain_tail)
+                    finish(selected or (revisit_neighbors and changed))
                     ask, selected = r, changed or visit_next
                     visit_next = revisit_neighbors and changed
-                    if unordered:
-                        finish(selected, unordered=True)
                     continue
                 if ask is None:
                     continue
                 if any(r[k] != ask[k] for k in ("cwd", "project")):
-                    finish(selected or (revisit_neighbors and r["id"] in chosen), unordered=uncertain_tail)
+                    finish(selected or (revisit_neighbors and r["id"] in chosen))
                     visit_next = False
                     continue
                 selected = selected or r["id"] in chosen
-                if unordered:
-                    finish(selected, unordered=True)
-                    visit_next = False
-                    continue
                 if _tool(r):
                     tail = None
                 else:

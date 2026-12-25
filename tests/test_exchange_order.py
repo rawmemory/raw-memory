@@ -86,3 +86,23 @@ def test_later_tied_questions_cannot_erase_an_earlier_answer(chat):
     turn("alpha", 3, "user")
     turn("beta", 3, "user")
     assert [row["id"] for row in exchange(stream, *start)["items"]] == [start[0], reply[0]]
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+@pytest.mark.parametrize("order", [("alpha", "beta"), ("beta", "alpha")])
+def test_backfill_revisits_the_whole_ambiguous_boundary(chat, role, order):
+    stream, turn = chat
+    previous = turn("start", 1, "user")
+    draft = turn("draft", 2, "assistant")
+    question = turn(order[0], 3, "user")
+    answer = turn("later", 4, "assistant")
+    assert [i["id"] for i in exchange(stream, *question)["items"]] == [question[0], answer[0]]
+    backfill = turn(order[1], 3, role)
+    delta = exchanges(stream, dict([backfill]), revisit_neighbors=True)
+    seen = {q["id"]: (q.get("reply_status"), a and a["id"]) for q, a in delta}
+    assert seen[question[0]] == ("unordered", None)
+    if role == "user":
+        assert seen[backfill[0]] == ("unordered", None)
+        assert seen[previous[0]] == (None, draft[0])
+    else:
+        assert seen[previous[0]] == ("unordered", None)
