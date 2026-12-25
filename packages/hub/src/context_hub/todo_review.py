@@ -122,6 +122,7 @@ class Review:
             or kind not in {"", "commitment", "project", "recurring", "change"}
             or len(query) > 120
             or len(project) > 500
+            or (project and not project.strip())
             or offset < 0
             or not 1 <= limit <= 25
         ):
@@ -130,9 +131,10 @@ class Review:
         queue = _queue(board, self.hints)
         candidates = [x for x, _ in queue.values() if not kind or x.kind == kind]
         query = query.strip()
+        scope = self.todos.hub.project_resolver.resolve_scope(project)
         pattern = re.compile(re.escape(query), re.I) if query else None
         excluded = clipped = 0
-        if project or pattern:
+        if scope or pattern:
             # Never save a separate search index of private or expired snippets.
             # Re-read the result page afterwards to catch mid-search revocations.
             matched = []
@@ -143,7 +145,11 @@ class Review:
                     if _key(lead) not in docs:
                         continue
                     item, reply = docs[_key(lead)]
-                    if project and item["project"] != project:
+                    if scope and (
+                        item["project"] != scope
+                        or item["project_inferred"]
+                        or (reply and reply["project_inferred"])
+                    ):
                         continue
                     if pattern:
                         if any(x and x.get("next_offset") is not None for x in (item, reply)):

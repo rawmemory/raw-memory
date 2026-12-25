@@ -117,13 +117,13 @@ class TodoBoard:
                 root = docs[proposal.evidence.id]
                 if root["t_start"] < board.since_ms:
                     raise HubStoreError("Outside review window", 409)
-                for p in [*proposal.supporting, *proposal.contradicting]:
-                    if (
-                        docs[p.id]["project"]
-                        and root["project"]
-                        and docs[p.id]["project"] != root["project"]
-                    ):
-                        raise HubStoreError("Cross-project proposal", 409)
+                projects = {
+                    docs[p.id]["project"]
+                    for p in [proposal.evidence, *proposal.supporting, *proposal.contradicting]
+                    if docs[p.id]["project"]
+                }
+                if len(projects) > 1:
+                    raise HubStoreError("Cross-project proposal", 409)
                 index.add(propose(root, proposal))
         return {"submitted": len(proposals), "state": "awaiting_owner_review"}
 
