@@ -71,8 +71,9 @@
   const reason = key => reasons[key] || "当前无法操作，请重新核对。";
   const taskPath = id => "/"+encodeURIComponent(id);
   const fmt = v => Number(v || 0).toLocaleString("zh-CN");
-  async function api(path="",body) {
+  async function api(path="",body,signal) {
     const opts={method:body?"POST":"GET",cache:"no-store",headers:{"X-Raw-Memory-Workbench":"todos"}};
+    if (signal) opts.signal=signal;
     if (root.dataset.trial) opts.headers["X-Local-Trial"]=location.hash.slice(1);
     if (body) { opts.headers["Content-Type"]="application/json"; opts.body=JSON.stringify(body); }
     let response;
@@ -384,10 +385,16 @@
       wait:"改为等待",ignore:"忽略",reject:"退回",flagged:"从查漏中选入",unresolved_change:"有待核实的变更"})[op] || "更新";
   }
 
-  let modalTask=null;
+  let modalTask=null, comparison=null;
+  function stopComparison() {
+    comparison?.abort();
+    comparison=null;
+  }
+  window.addEventListener("pagehide",()=>{ if (comparison) dismiss(); });
   function modal(label,body,footer="") {
     const box=$("dialog");
     if (!box) return;
+    stopComparison();
     ++dialogRun;
     modalTask=current;
     box.innerHTML=`<div class="td-between td-dhead"><h2 id="td-dialog-title">${e(label)}</h2>
@@ -402,6 +409,7 @@
     return dialogRun;
   }
   function dismiss() {
+    stopComparison();
     ++dialogRun;
     const box=$("dialog"), pr=preview;
     reviewRows=[];
@@ -801,7 +809,7 @@
     modal("简报",`<p class="td-meta">${e(scope||"全部项目")} · 更新于 ${e(stamp)} · 仅列出 Agent 可读的记录，不会自动派发。</p>
       <p class="td-meta">${schedule}${scopeNote}</p>${body}
       ${summary.truncated?'<p class="td-meta">已选取部分记录。可在事项清单中查看其他线索。</p>':""}`,
-      button("coverage","来源覆盖","text")+button("brief","刷新简报","tonal"));
+      button("coverage","来源覆盖","text",'data-from="brief"')+button("brief","刷新简报","tonal"));
   }
   async function briefRead(i,offset) {
     const item=briefItems[i];
@@ -930,7 +938,6 @@
   }
   async function compareSource(id,days) {
     if (!Object.hasOwn(captureNames,id)) return;
-    const back=button("coverage","返回来源覆盖");
     const body={collector:id};
     if (id==="ai_chat") {
       const provider=$("#td-compare-provider")?.value;
@@ -939,23 +946,55 @@
       if (provider!=="codex") body.provider=provider;
     }
     const label=id==="ai_chat"?chatProviders[selectedChat]:captureNames[id];
-    const key=modal("采集核对 · "+label,loading("正在本机核对，较大的来源可能需要几分钟。关闭此页后，本次核对仍会完成。"),back);
+    const key=modal("采集核对 · "+label,loading("正在本机核对，较大的来源可能需要几分钟。离开后会在下一个检查点停止。"),
+      button("coverage","停止核对并返回","outlined",'data-from="all"'));
+    const controller=new AbortController();
+    comparison=controller;
     try {
-      const result=await api("/sources/compare",body);
+      const result=await api("/sources/compare",body,controller.signal);
       if (key===dialogRun) $(".td-dbody").innerHTML=captureResult(id,days,result);
     } catch (err) {
       if (key===dialogRun) $(".td-dbody").innerHTML=loading(err.message);
+    } finally {
+      if (comparison===controller) {
+        comparison=null;
+        $('dialog .td-dfoot [data-td="coverage"]').textContent="返回来源覆盖";
+      }
     }
   }
-  async function coverage() {
-    const key=modal("来源覆盖",loading("正在核对连接、记录和整理进度…"));
-    const [cov,batches]=await Promise.all([api("/coverage"),api("/batches?limit=6")]);
+  async function coverage(scope) {
+    const key=modal("来源覆盖",loading(scope?"正在核对该项目的可读来源…":"正在核对连接、记录和整理进度…"));
+    let cov,batches;
+    try {
+      if (scope) cov=await api("/coverage",{project:scope});
+      else [cov,batches]=await Promise.all([api("/coverage"),api("/batches?limit=6")]);
+    } catch(err) {
+      if (key===dialogRun) modal("来源覆盖",`<p class="td-warning">${e(err.message)}</p>`);
+      return;
+    }
     if (key!==dialogRun) return;
     const stat=(name,value)=>`<div><strong>${fmt(value)}</strong><span>${name}</span></div>`;
+    const channels=cov.channels;
+    const hasCalendar=channels.some(ch=>ch.source?.startsWith("calendar.") && ch.available>0);
+    if (scope) {
+      const readable=channels.reduce((n,ch)=>n+(ch.available||0),0);
+      const sourceCount=new Set(channels.filter(ch=>ch.available>0).map(ch=>ch.source).filter(Boolean)).size;
+      const days=new Set(channels.flatMap(ch=>ch.days_utc||[])).size;
+      modal("来源覆盖",`<p>${e(scope)} · ${date(cov.since_ms)} 至 ${date(cov.as_of_ms)} · 仅统计明确归入此项目的可读记录。天数按 UTC 日期去重。</p>
+        <p class="td-meta">${hasCalendar?"":"过去 30 天未读到该项目已开始的日历记录，可检查权限、同步状态或项目归属。"}这里不统计未来的安排，接下来 24 小时的记录请看简报。</p>
+        <div class="td-stats">${stat("可读记录",readable)}
+          ${stat("来源",sourceCount)}${stat("有记录日",days)}</div>
+        <section class="td-section"><h3>近 30 天的项目记录</h3>
+        ${channels.map(ch=>`<details class="td-coverage"><summary>${e(source(ch.source))} · ${e(ch.connector)}
+          <span>${fmt(ch.available)} 可读${ch.days_utc?.length?` · ${fmt(ch.days_utc.length)} 天有记录`:""}</span></summary>
+          <p>最早可读 ${date(ch.first_ms,true)} · 最近可读 ${date(ch.latest_ms,true)}</p>
+          </details>`).join("")||"<p>该项目在这段时间内没有可读记录，可查看全库来源或检查项目归属。</p>"}</section>`,
+        button("coverage-all","查看全库来源","outlined")+button("close","返回","tonal"));
+      return;
+    }
     const withheld=cov.channels.reduce((n,ch)=>n+ch.withheld,0);
     const held=Object.values(data.excluded).reduce((a,b)=>a+b,0);
-    const hasCalendar=cov.channels.some(ch=>ch.source?.startsWith("calendar.") && ch.available>0);
-    modal("来源覆盖",`<p>${date(cov.since_ms)} 至 ${date(cov.as_of_ms)} · 记录数不代表事项数。没有观测记录的日期可能未同步，也可能没有活动。</p>
+    modal("来源覆盖 · 全库",`<p>${date(cov.since_ms)} 至 ${date(cov.as_of_ms)} · 记录数不代表事项数。没有观测记录的日期可能未同步，也可能没有活动。</p>
       <p class="td-meta">${hasCalendar?"":"过去 30 天未读到已开始的日历记录，可检查权限和同步状态。"}这里不统计未来的安排，接下来 24 小时的记录请看简报。</p>
       <div class="td-stats">${stat("可读记录",cov.channels.reduce((n,ch)=>n+ch.available,0))}
         ${stat("权限受限",withheld)}${stat("正文不可读",data.gaps)}</div>
@@ -993,7 +1032,7 @@
     return change(op,{edits},c);
   }
   async function auditSources() {
-    const back=button("coverage","返回来源覆盖");
+    const back=button("coverage","返回来源覆盖","outlined",'data-from="all"');
     const key=modal("核对原始记录",loading("正在对照近 30 天归档、索引和原文…"));
     const a=await api("/sources/audit",{});
     if (key!==dialogRun) return;
@@ -1052,7 +1091,11 @@
       case "reviews": await showReviews(); break;
       case "review-pick": await openReview(Number(d.i)); break;
       case "brief-read": await briefRead(Number(d.i),Number(d.offset||0)); break;
-      case "coverage": briefItems=[]; await coverage(); break;
+      case "coverage":
+        briefItems=[];
+        await coverage(d.from==="brief"?briefProject:d.from==="all"?"":project);
+        break;
+      case "coverage-all": await coverage(""); break;
       case "compare": void compareSource(d.collector,Number(d.days)); break;
       case "audit": await auditSources(); break;
       case "lookup": await findOriginal(query); break;

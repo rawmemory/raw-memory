@@ -369,7 +369,13 @@ def create_app(
         return store.get_context_health()
 
     @app.get("/api/v2/context/coverage")
-    def context_coverage(days: int = 30, role: str = Depends(resolve_role)) -> dict[str, Any]:
+    def context_coverage(
+        request: Request, days: int = 30, role: str = Depends(resolve_role),
+    ) -> dict[str, Any]:
+        # A caller asking for project counts must never silently receive a
+        # device inventory. Keep project names out of request URLs.
+        if set(request.query_params) - {"days"} or len(request.query_params.getlist("days")) > 1:
+            raise HTTPException(422, "This endpoint accepts days only. Use CLI or MCP for scoped coverage.")
         return RawContext(store).coverage(days=days, owner=role == "owner")
 
     @app.get("/api/v2/context/timeline")

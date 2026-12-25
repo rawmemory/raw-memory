@@ -135,6 +135,56 @@ def parse_coverage_file(path: Path) -> ArchiveResult | _Reference:
         return _read(chain((first,), documents), None, "auto", compare=True)
 
 
+def check_file(data_dir: Path, path: Path) -> dict:
+    """Describe the selected file without attaching a writer, creating or upgrading a Hub."""
+    from contextlib import closing
+
+    from .archive import VISIBLE_SCHEMA
+
+    result = parse_coverage_file(path)
+    if isinstance(result, ArchiveResult):
+        stats = {
+            "type": VISIBLE_SCHEMA if result.warnings.get("visible_page_only") else "archive",
+            "providers": result.providers,
+            "sessions": result.sessions,
+            "turns": len(result.events),
+            "roles": dict(Counter(e.context["role"] for e in result.events)),
+            "recorded_times": sum(e.context.get("timestamp_status") == "recorded" for e in result.events),
+            "native_ids": sum(e.context.get("identity_source") == "native" for e in result.events),
+            "attachments": sum(e.context.get("attachment_count", 0) for e in result.events),
+            "truncated": sum(bool(e.context.get("truncated")) for e in result.events),
+            "warnings": dict(result.warnings),
+        }
+    else:
+        turns = [t for values in result.turns.values() for t in values]
+        stats = {
+            "type": REFERENCE_SCHEMA,
+            "providers": sorted(result.turns.keys() | result.session_only.keys()),
+            "sessions": sum(map(len, result.session_only.values())) + sum(
+                len({t.session for t in group}) for group in result.turns.values()
+            ),
+            "turns": len(turns),
+            "roles": dict(Counter(t.evidence.role for t in turns)),
+            "recorded_times": sum(t.evidence.at is not None for t in turns),
+            "native_ids": sum(t.mid is not None for t in turns),
+        }
+    stats["status"] = "file_only"
+    if not (data_dir / "hub.sqlite3").is_file():
+        return stats
+    with closing(HubStore(data_dir, read_only=True)) as store, store.read_snapshot() as db:
+        required = {
+            "raw_events": {"id", "source", "connector", "source_id", "deleted", "valid_until", "event_json"},
+            "ai_turn_aliases": {"alias_hash", "raw_id"},
+            "ai_withdrawn_keys": {"source_hash"},
+        }
+        for table, columns in required.items():
+            present = {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+            if not columns <= present:
+                return stats
+        stats.update(status="compared", comparison=archive_coverage(store, result))
+    return stats
+
+
 def _archive_reference(result: ArchiveResult) -> _Reference:
     ref = _Reference()
     for provider, sid in result.scope.session_only:
@@ -430,7 +480,11 @@ def archive_coverage(store: HubStore, result: ArchiveResult | _Reference) -> dic
         "recall": _recall(totals),
         **totals,
     }
-    if archive:
+    if archive and result.warnings.get("visible_page_only"):
+        from .web_capture import preview_manual_file
+
+        report["manual_file"] = preview_manual_file(store, result.events)
+    elif archive:
         scope = result.scope
         attachment_only = sum(gap.attachment_only for gap in scope.gaps.values())
         report["archive_scope"] = {

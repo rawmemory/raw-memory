@@ -104,6 +104,60 @@ def test_no_local_discovery_from_a_demo_or_unrelated_archive(personal, monkeypat
         app.state.board.hub.close()
 
 
+def test_owner_disconnect_stops_the_reader_before_unlocking(personal, monkeypatch):
+    import asyncio
+    import threading
+
+    client, root = personal
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def scan(*args, **kwargs):
+        started.set()
+        for _ in range(350):
+            try:
+                capture_audit._check(root, "browser")
+            except capture_audit._Blocked:
+                stopped.set()
+                return {"status": "disabled_or_paused"}
+            stopped.wait(0.01)
+        return example("browser")
+
+    async def request():
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "method": "POST",
+            "path": ENDPOINT, "scheme": "http", "query_string": b"",
+            "server": ("127.0.0.1", 19872), "client": ("127.0.0.1", 12345),
+            "headers": [
+                (b"host", b"127.0.0.1:19872"), (b"origin", BASE.encode()),
+                (b"x-raw-memory-workbench", b"todos"), (b"x-local-trial", b"fixture"),
+                (b"content-type", b"application/json"),
+            ],
+        }
+        submitted = False
+
+        async def receive():
+            nonlocal submitted
+            if not submitted:
+                submitted = True
+                return {"type": "http.request", "body": b'{"collector":"browser"}'}
+            assert await asyncio.to_thread(started.wait, 5)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            assert b"counts" not in message.get("body", b"")
+
+        await asyncio.wait_for(client.app(scope, receive, send), 8)
+
+    monkeypatch.setattr(capture_audit, "compare_capture", scan)
+    asyncio.run(request())
+    assert stopped.wait(0.5)
+    # No leaked cancellation or lock on a fresh request.
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: example("browser"))
+    response = client.post(ENDPOINT, json={"collector": "browser"})
+    assert response.is_success and response.json()["counts"] == counts(2)
+
+
 def test_fixed_projection_and_shared_lock(personal, monkeypatch):
     client, _ = personal
     obj = example("browser")
@@ -194,7 +248,7 @@ w.fetch=async(path,opts)=>{
   if(path.endsWith('/sources/compare')) return new Promise(resolve=>{
     assert.equal(opts.method,'POST');
     assert.equal(opts.headers['X-Raw-Memory-Workbench'],'todos');
-    request.push({body:JSON.parse(opts.body),send:value=>resolve({ok:true,json:async()=>value})});
+    request.push({body:JSON.parse(opts.body),signal:opts.signal,send:value=>resolve({ok:true,json:async()=>value})});
   });
   const value=path.includes("batches")?f.batches:path.endsWith("/coverage")?f.coverage:f.list;
   return {ok:true,json:async()=>value};
@@ -211,7 +265,10 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(w.document.querySelectorAll('[data-td="compare"]').length,4);
   select('browser'); await next();
   assert.deepEqual(request[0].body,{collector:'browser'});
+  assert.match(prompt(),/停止核对/);
+  assert.equal(request[0].signal.aborted,false);
   click('close'); await next();
+  assert.equal(request[0].signal.aborted,true);
   const sample={status:'partial',through_ms:1700000000000,counts:{eligible:16,matched:8,unmatched:6,time_only:1,deleted:1},
     sources:{compared:1,profiles:2,untracked:1,distinct_visits:12,any_matched_visits:7,fully_matched_visits:5},
     by_kind:{page_visit:{matched:7,eligible:11},search_query:{matched:1,eligible:5}}};
@@ -264,6 +321,20 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
     through_ms:1700000000000,sources:{compared:6},cloud_receipts:receipts});
   await next();assert.match(prompt(),/2\s*\/\s*3/);assert.match(prompt(),/4\s*\/\s*5/);
   assert.doesNotMatch(prompt(),/6\s*\/\s*8/);
+  find('dialog [data-td="coverage"]').click(); await next();select('browser');await next();
+  const delayed=request.at(-1);
+  assert.equal(delayed.signal.aborted,false);
+  find('dialog [data-td="coverage"]').click();await next();
+  assert.equal(delayed.signal.aborted,true);
+  delayed.send(sample);await next();
+  assert(find('#td-compare-provider'));
+  select('browser');await next();
+  const hidden=request.at(-1);
+  w.closeWorkInventory();
+  assert.equal(hidden.signal.aborted,true);
+  hidden.send(sample);await next();
+  assert(!find('dialog'));
+  await w.openWorkInventory();await next();click('coverage');await next();
   click('close'); f.coverage.capture_windows={};await next();click('coverage');await next();
   assert(!find('[data-td="compare"]'));
   w.close();

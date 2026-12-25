@@ -4,7 +4,7 @@ Authoritative map of Raw Memory's subsystems, source-of-truth files, core invari
 
 | Subsystem | Owning Files | Core Contract & Invariants | Verification |
 | --- | --- | --- | --- |
-| **[AI conversation evidence](../../channels/ai-chat/README.md)** | `context_collectors/ai_chat/{collector,parsers,archive,archive_turns,coverage,web_capture,local_stores}.py`, `context_eval/workbench_ai_capture.py`, `scripts/benchmark_ai_chat.py` | Recheck incremental file boundaries and reply revisions before advancing checkpoints. Preserve native IDs, explicit time provenance, local-only archive defaults and withdrawals across retries. Strip structured private memory citations before wire deduplication. For reused user steps, `context_hub/local_turns.py` resolves restricted occurrences in the write transaction. Preserve both native-key tombstones, the tighter expiry and existing references through compaction and cold replay. Count original nodes, normalized messages, unverifiable content and partial sequences separately. Owner comparisons never ingest the reference or follow paths in it. Pause blocks writes. | `uv run pytest tests/test_ai_local_integrity.py tests/test_conversation_fidelity.py tests/test_ai_web_capture.py tests/test_ai_archive_import.py tests/test_ai_archive_coverage.py tests/test_ai_desktop_stores.py tests/test_ai_chat_benchmark.py` |
+| **[AI conversation evidence](../../channels/ai-chat/README.md)** | `context_collectors/ai_chat/{collector,parsers,archive,archive_turns,coverage,web_capture,visible_file,local_stores}.py`, `extensions/browser/src/visible-chat/`, `context_eval/workbench_ai_capture.py`, `scripts/benchmark_ai_chat.py` | Recheck incremental file boundaries and reply revisions before advancing checkpoints. Preserve native IDs, explicit time provenance, local-only archive defaults and withdrawals across retries. Strip structured private memory citations before wire deduplication. For reused user steps, `context_hub/local_turns.py` resolves restricted occurrences in the write transaction. Preserve both native-key tombstones, the tighter expiry and existing references through compaction and cold replay. Count original nodes, normalized messages, unverifiable content and partial sequences separately. Owner comparisons never ingest the reference or follow paths in it. The manual desktop edition requires separate preview and save actions. A selected text file cannot prove independent browser capture or authorship. Pause blocks writes. | `uv run pytest tests/test_ai_local_integrity.py tests/test_conversation_fidelity.py tests/test_ai_web_capture.py tests/test_ai_archive_import.py tests/test_ai_archive_coverage.py tests/test_visible_transcript.py tests/test_ai_desktop_stores.py tests/test_ai_chat_benchmark.py` |
 | **[Brief, evidence and coverage](../context-brief.md)** | `context_hub/{context_brief,context_stream,context_exchange,context_commands,conversation_envelopes,live_state,mcp_server,remote_mcp}.py`, `context_collectors/{capture_audit,capture_conversations,capture_receipts,capture_rollouts,capture_voice_history}.py`, `context_eval/workbench_todos.py` | Read through a single snapshot, enforce live scope, version and pause on expansion. Read schedules and decisions separately from unconfirmed owner statements. Return bounded citations and require confirmation for action. Cloud briefs require a read grant and shareable evidence. Keep source comparisons separate from visible inventory. | `uv run pytest tests/test_context_brief.py tests/test_context_stream.py tests/test_context_guards.py tests/test_capture_audit.py tests/test_capture_receipts.py tests/test_work_inventory_trial.py` |
 | **[Browser evidence](../browser-context.md)** | `context_collectors/browser.py`, `extensions/browser/src/{page_evidence,content_note,reading,feed,feed_*,object_*,observations,navigation}.ts`, `context_hub/browser_ingest.py`, `context_hub/browser_evidence.py`, `context_hub/browser_context.py`, `context_hub/browser_quality.py`, `context_hub/browser_discovery.py` | Derive owner-only browser objects, observed states and paginated evidence history. Hide placeholder visits from default retrieval and preserve explicit evidence access. Separate profile, visit, article snapshot, private progress, scoped feed exposure, opt-in semantic objects and media progress, observed control changes, explicit local Note marks and native bookmark diffs. Resolve related evidence only by scoped identifiers. | `uv run pytest tests/test_browser*.py`, `python3 scripts/smoke_browser_context.py`, `python3 scripts/bench_browser_attention.py --full` with a reviewed profile, `python3 scripts/smoke_browser_feed.py`, `python3 scripts/smoke_browser_feed_profiles.py` and `python3 scripts/smoke_browser_note.py` with the offline profiles, `python3 scripts/bench_browser_objects.py --output /tmp/objects.json`, `uv run python scripts/bench_browser_context_quality.py` |
 | **L0–L3 Storage, FTS & Retrieval** | `packages/hub/src/context_hub/store.py`<br>`packages/hub/src/context_hub/blob_store.py`<br>`packages/hub/src/context_hub/graph.py`<br>`packages/hub/src/context_hub/semantic.py`<br>`packages/hub/src/context_hub/models.py`<br>`packages/hub/src/context_hub/tokenizer.py`<br>`packages/hub/src/context_hub/cli.py`<br>`packages/hub/src/context_hub/atomic_io.py` | Immutable `L0` raw archive, L0.5 blob tiering + `raw_chunks_fts` offset-indexed chunk FTS5, incremental `entity_edges` 2-hop bipartite graph + opt-in local ONNX `semantic_vectors` (all with `local_only` / delete cascade sync), query-centered snippets with drill-down `offset`, SQLite WAL + CJK/EN hybrid BM25 + RRF (FTS-first top-K pre-filter + query-entity phrase coordination), fair Zone-1/Zone-2 token budget reservation, bi-temporal decisions (`supersede`/`retract`), strict `evidence_ids` provenance, atomic config I/O (`fsync` + `os.replace`). | `uv run pytest tests/test_hub*.py tests/test_raw_chunks_fts_and_snippets.py tests/test_incremental_graph_and_semantic_sync.py tests/test_retrieval_budget_and_tokenizer.py tests/test_engineering_guards.py` |
@@ -50,6 +50,17 @@ privacy and voice exclusions, including the legacy session layout.
 Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py`.
 
 - Authenticated Hub reads use `GET /api/v2/context/{coverage,timeline,evidence/{raw_id}}`.
+  The coverage endpoint accepts a single optional `days` parameter. For
+  scoped counts, use `context coverage` or the full MCP profile. Intersect
+  project (explicit assignments), source and session before aggregation.
+  Compact reads count distinct UTC days across connectors for each source.
+  Only the unfiltered owner inventory includes collector health. Workbench
+  posts the selected project in the body and fetches the device inventory
+  only on an explicit switch. See `tests/test_context_coverage_scope.py`.
+  Validate `raw_context` filters against the selected action before
+  FastMCP supplies defaults or drops unknown keys. Never echo a rejected
+  filter value. In particular, use `since_ms` and `until_ms` for windows
+  on timeline and snapshot, and reserve `days` for coverage.
   The full MCP profile exposes `raw_context` with `coverage`, `timeline`, `expand`,
   `exchange` and `around`. Use `GET /api/v2/context/around/{raw_id}?stamp=...`
   to read nearby turns, observing the returned before and after boundaries.
@@ -213,7 +224,10 @@ Accept at most one named local provider for AI chat, defaulting to Codex.
 Accept no paths or time ranges. Return a closed set of states and named integer
 counts. Keep missing samples, unreadable sources, partial comparisons,
 withdrawals and time-only matches distinct. No live source checks in sample
-or foreign archives. Test with `uv run pytest tests/test_owner_capture.py`.
+or foreign archives. Leaving a pending comparison aborts its request. On
+disconnect the worker stops at a cancellation checkpoint and drops counts.
+Keep the shared audit lock until the worker exits. Do not cancel other reads.
+Test with `uv run pytest tests/test_owner_capture.py`.
 
 For voice, `capture_voice_history.py` checks retained cloud sync checkpoints
 in the same local SQL snapshot. Use no checkpoint key as a path. Never open a
@@ -244,9 +258,15 @@ readers. Only the parent reads the index. Use the normal parser and redaction
 in each reader. Replies carry only counts, identifier and text digests,
 timestamps, roles, flags and source order. Recheck file identity in input
 order before counting.
-Stop the reader groups on pause, including any decompression children, and
-discard results. On a transport failure resume serially at the first
-unreported file. Small archives stay serial. Verify with
+Stop the reader groups on pause or cancellation, including decompression
+children. A pipe owned by the parent also ends each isolated group if the
+controller dies mid-file. Drop incomplete results. On transport failure,
+the CLI resumes serially at the first unreported file. An owner check
+with cancellation enabled instead stops without counts, so a stalled
+decoder cannot block the controller. Small archives stay serial.
+A cancellable POSIX owner check with a compressed input or any input at
+least 4 MiB uses one supervised reader even below the parallel threshold.
+Verify with
 `uv run pytest tests/test_receipt_workers.py tests/test_capture_audit.py`.
 
 `context_hub/todo_routing.py` verifies project, workspace, device and

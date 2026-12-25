@@ -177,7 +177,8 @@ const items = ["first","middle","other","last"].map(id=>({...f.detail,id,title:i
   project:id==="other"?"Other":"This",status:id==="last"?"reported":"verify"}));
 const changes = [];
 const when = (min,sec=0) => new Date(2026, 7, 4, 10, min,sec).toISOString();
-let historyAvailable=true,firstCalls=0,answerChanged=false;
+let pendingCoverage,failCoverage=false;
+let historyAvailable=true,firstCalls=0,answerChanged=false,scopedCalls=0,globalCalls=0,batches=0;
 w.fetch = async (path,opts) => {
   let value;
   if (path.endsWith("?history=true")) value = {...f.listing,items};
@@ -198,9 +199,17 @@ w.fetch = async (path,opts) => {
       {id:"tiny",type:"meeting",title:"Fold",at:when(80,30),until:when(80,55),overlaps:["quick"]},
     ]};
   } else if (path.endsWith("/coverage")) {
+    if (opts.method==="POST") {
+      assert.deepEqual(JSON.parse(opts.body),{project:"This"});
+      scopedCalls++;
+      if (failCoverage) return {ok:false,status:403,json:async()=>({})};
+      if (pendingCoverage) await pendingCoverage;
+    } else globalCalls++;
     value={since_ms:Date.now()-60000,as_of_ms:Date.now(),collectors:[],channels:historyAvailable?
-      [{source:"calendar.team",connector:"team",available:1,withheld:0,unobserved_days_utc:[]}]:[]};
+      [{source:"calendar.team",connector:"team",available:1,withheld:0,days_utc:[1,2],unobserved_days_utc:[]},
+       {source:"calendar.team",connector:"<img src=x>",available:2,withheld:0,days_utc:[2],unobserved_days_utc:[]}]:[]};
   } else if (path.endsWith("/batches?limit=6")) {
+    batches++;
     value={total:0,items:[]};
   } else if (path.endsWith("/brief/read")) {
     assert.deepEqual(JSON.parse(opts.body),{id:"demo",stamp:"pin",offset:0,project:"This"});
@@ -246,15 +255,52 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   assert.match(find("dialog").textContent,/11:20.*不足 1 分钟/);
   assert.doesNotMatch(find("dialog").textContent,/11:20\s*–\s*11:20/);
   assert.match(find("dialog .td-overlap").textContent,/10:20.*10:30/);
+  const setProject=value=>{
+    const select=find("[data-filter=project]");
+    select.value=value;
+    select.dispatchEvent(new w.Event("change",{bubbles:true}));
+  };
+  // A background list change cannot broaden a project brief to the whole device.
+  setProject("");
   await click('dialog [data-td=coverage]');
+  setProject("This");
+  assert.equal(scopedCalls,1);
+  assert.equal(globalCalls+batches,0);
+  assert.match(find("dialog").textContent,/This/);
+  assert.match(find("dialog").textContent,/3可读记录.*1来源.*2有记录日/s);
+  assert.doesNotMatch(find("dialog").textContent,/整理进度|原始归档|采集器/);
+  assert(!find('dialog [data-td="restart"]'));
+  assert(!find('dialog img'));
   assert.doesNotMatch(find("dialog").textContent,/没有可读的日历|未读到.*日历/);
   assert.match(find("dialog").textContent,/未来/);
   await click('dialog [data-td=close]');
   historyAvailable=false;
   await click('[data-td=coverage]');
+  assert.equal(scopedCalls,2);
+  assert.equal(globalCalls+batches,0);
   assert.match(find("dialog").textContent,/未读到.*日历/);
   assert.match(find("dialog").textContent,/未来/);
+  await click('dialog [data-td=coverage-all]');
+  assert.equal(globalCalls,1);
+  assert.equal(batches,1);
+  assert.match(find("dialog").textContent,/整.*进度/);
+  assert(find('dialog [data-td="restart"]'));
   await click('dialog [data-td=close]');
+  assert.equal(find('[data-filter=project]').value,'This');
+  failCoverage=true;
+  await click("[data-td=coverage]");
+  assert.match(find("dialog").textContent,/无权访问/);
+  assert.doesNotMatch(find("dialog").textContent,/正在核对|全库/);
+  await click('dialog [data-td=close]');
+  failCoverage=false;
+  let finish;
+  pendingCoverage=new Promise(resolve=>{finish=resolve;});
+  await click("[data-td=coverage]");
+  await click("dialog [data-td=close]");
+  finish(); await tick();
+  assert(!find("dialog[open]"));
+  assert.equal(scopedCalls,4);
+  assert.equal(globalCalls+batches,2);
   await click("[data-td=brief]");
   await click("[data-td=brief-read]");
   assert.match(find("dialog").textContent,/Scoped source/);

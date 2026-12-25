@@ -171,7 +171,10 @@ def test_worker_enrollment_and_no_path_arguments(archive, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["startup", "framing", "oversize", "timeout"])
-def test_worker_transport_fallback_preserves_exactly_once(archive, monkeypatch, failure):
+@pytest.mark.parametrize("owner", [False, True], ids=["cli", "owner"])
+def test_worker_transport_failure_retries_only_for_cli(archive, monkeypatch, failure, owner):
+    from threading import Event
+
     from context_collectors import capture_rollouts as workers
 
     data, _ = archive
@@ -189,6 +192,8 @@ def test_worker_transport_fallback_preserves_exactly_once(archive, monkeypatch, 
     if failure == "timeout":
         monkeypatch.setattr(workers, "_TIMEOUT", 0)
     if failure == "framing":
+        # Force a commit before the next frame, regardless of reader order.
+        monkeypatch.setattr(workers, "_MAX_AHEAD", 1)
         base = workers._validate
         applied = []
 
@@ -206,9 +211,37 @@ def test_worker_transport_fallback_preserves_exactly_once(archive, monkeypatch, 
 
         monkeypatch.setattr(capture_audit, "_record", accepted)
         monkeypatch.setattr(workers, "_validate", invalid)
+    if owner:
+        def unexpected(*args):
+            pytest.fail("A cancellable comparison retried in the parent")
+
+        monkeypatch.setattr(workers, "_inspect_file", unexpected)
+        with capture_audit.stop_comparison_on(Event()):
+            res = capture_audit.compare_capture(data, "ai_chat", days=30)
+        assert res["status"] == "comparison_failed"
+        assert "counts" not in res and "sources" not in res
+        return
     res = capture_audit.compare_capture(data, "ai_chat", days=30)
     for field in ("status", "sources", "counts"):
         assert res[field] == expected[field]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+def test_disconnect_during_single_reader_timeout_takes_precedence(tmp_path, monkeypatch):
+    from threading import Event
+
+    from context_collectors import capture_rollouts as workers
+
+    cancel = Event()
+    jobs = [(0, 1, 8, tmp_path / "rollout-1.jsonl.zst")]
+
+    def timeout(*args):
+        cancel.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(workers, "_readers", timeout)
+    with capture_audit.stop_comparison_on(cancel), pytest.raises(capture_audit._Blocked):
+        list(capture_audit._receipts(tmp_path, jobs, 0, 1))
 
 
 def test_does_not_launch_for_small_archives_or_limited_cpu(tmp_path, monkeypatch):
@@ -293,3 +326,121 @@ def test_large_valid_reply_uses_multiple_pipe_reads(tmp_path, monkeypatch):
 
     monkeypatch.setattr(workers, "_inspect_file", no_fallback)
     assert list(workers.ordered(root, [job], 0, end)) == [expected]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+@pytest.mark.parametrize("exit_mode", ["controller_exit", "reader_exit", "cancel"])
+def test_reader_group_releases_a_blocked_decoder(tmp_path, exit_mode):
+    """The decoder can outlive its reader even after receiving SIGTERM."""
+    import fcntl
+    import subprocess
+    import sys
+
+    root = tmp_path / "data"
+    root.mkdir()
+    sample = tmp_path / "rollout-blocked.jsonl.zst"
+    sample.write_bytes(b"fixture")
+    # A private test decoder holds a lock until its process exits. Probing
+    # the lock also works when a container init hasn't reaped a zombie yet.
+    decoder = tmp_path / "zstd"
+    decoder.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "parent = pathlib.Path(__file__).parent\n"
+        "lock = (parent/'held').open('a')\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "(parent/'ready').touch()\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not (parent/'stop').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+    )
+    decoder.chmod(0o700)
+    controller = """
+import json, os, signal, sys
+from pathlib import Path
+from context_collectors.capture_rollouts import _reader
+base = Path(sys.argv[1])
+path = base / 'rollout-blocked.jsonl.zst'
+st = path.stat()
+with _reader() as proc:
+    print(proc.pid, flush=True)
+    request = [str(base / 'data'), 0, 1, st.st_mtime_ns, st.st_ino, st.st_size, str(path)]
+    proc.stdin.write((json.dumps(request) + '\\n').encode())
+    sys.stdin.readline()
+    if sys.argv[2] == "controller_exit":
+        os._exit(0)
+    if sys.argv[2] == "reader_exit":
+        os.kill(proc.pid, signal.SIGKILL)
+        assert proc.stdout.read(1) == b""  # Observe EOF without reaping the leader.
+"""
+    env = {**os.environ, "PATH": f"{tmp_path}:{Path(sys.executable).parent}:{os.environ['PATH']}"}
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", controller, str(tmp_path), exit_mode],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+    ) as owner:
+        reader = int(owner.stdout.readline())
+        try:
+            deadline = time.monotonic() + 12
+            while not (tmp_path / "ready").is_file():
+                assert time.monotonic() < deadline, "worker did not reach the synthetic decoder"
+                time.sleep(0.02)
+            assert os.getpgid(reader) == reader == os.getsid(reader)
+            with (tmp_path / "held").open() as lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                owner.stdin.close()
+                assert owner.wait(timeout=5) == 0
+                deadline = time.monotonic() + 3
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        assert time.monotonic() < deadline, "decoder outlived the audit owner"
+                        time.sleep(0.02)
+        finally:
+            (tmp_path / "stop").touch()
+            if owner.poll() is None:
+                owner.kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+def test_reader_never_signals_a_reaped_pid(monkeypatch):
+    from context_collectors import capture_rollouts as workers
+
+    def unexpected(*args):
+        pytest.fail("A reaped group leader's PID may have been reused")
+
+    with workers._reader() as reader:
+        reader.stdin.close()
+        assert reader.wait(timeout=10) == 0
+        monkeypatch.setattr(workers.os, "killpg", unexpected)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+@pytest.mark.parametrize("suffix,size", [(".jsonl.zst", 8), (".jsonl", 4 * 1024**2)])
+def test_serial_owner_check_is_interruptible_without_changing_cli(tmp_path, monkeypatch, suffix, size):
+    from threading import Event
+
+    from context_collectors import capture_rollouts
+
+    monkeypatch.setattr(capture_audit.os, "cpu_count", lambda: 2)
+    jobs = [(0, 1, size, tmp_path / ("rollout-1" + suffix))]
+    calls = []
+
+    def isolated(root, items, start, end, *, single=False):
+        calls.append((items, single))
+        yield [0, [], 0, 0]
+
+    monkeypatch.setattr(capture_rollouts, "ordered", isolated)
+    monkeypatch.setattr(capture_audit, "_inspect_file", lambda *a: "serial")
+    cancel = Event()
+    with capture_audit.stop_comparison_on(cancel):
+        assert list(capture_audit._receipts(tmp_path, jobs, 0, 1)) == [[0, [], 0, 0]]
+        assert calls == [(jobs, True)]
+        cancel.set()
+        with pytest.raises(capture_audit._Blocked):
+            capture_audit._check(tmp_path, "ai_chat")
+    assert list(capture_audit._receipts(tmp_path, jobs, 0, 1)) == ["serial"]
+    assert len(calls) == 1

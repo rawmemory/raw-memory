@@ -12,8 +12,11 @@ import sqlite3
 import stat
 import time
 from collections import Counter
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from .ai_chat import AIChatCollector
@@ -31,7 +34,23 @@ class _Blocked(Exception):
     """Drop all counts if the owner pauses mid-comparison."""
 
 
+_stop: ContextVar[Event | None] = ContextVar("source_comparison_stop", default=None)
+
+
+@contextmanager
+def stop_comparison_on(event: Event) -> Iterator[None]:
+    """Bind cancellation to just this local comparison, never to a shared worker."""
+    token = _stop.set(event)
+    try:
+        yield
+    finally:
+        _stop.reset(token)
+
+
 def _check(root: Path, source: str) -> None:
+    stop = _stop.get()
+    if stop is not None and stop.is_set():
+        raise _Blocked
     if is_privacy_paused(root) or not is_builtin_module_enabled(root, source):
         raise _Blocked
 
@@ -111,6 +130,16 @@ def _receipts(root: Path, jobs: list, start: int, end: int):
         from .capture_rollouts import ordered
 
         yield from ordered(root, jobs, start, end)
+        return
+    # A single compressed file can expand to a very long serial parse.
+    # Give a cancellable owner request one supervised reader in this case,
+    # without making small archives or low-core machines run in parallel.
+    if os.name == "posix" and _stop.get() is not None and any(
+        size >= 4 * 1024**2 or path.suffix in {".zst", ".zstd"} for _, _, size, path in jobs
+    ):
+        from .capture_rollouts import ordered
+
+        yield from ordered(root, jobs, start, end, single=True)
         return
     for item in jobs:
         _check(root, "ai_chat")
@@ -298,6 +327,8 @@ def compare_capture(
             return {**report, "status": "archive_unavailable"}
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
             db.row_factory = sqlite3.Row
+            if stop := _stop.get():
+                db.set_progress_handler(stop.is_set, 4096)
             db.execute("PRAGMA query_only=ON")
             if source != "ai_chat":  # Chat releases its snapshot before long transcript reads.
                 db.execute("BEGIN")

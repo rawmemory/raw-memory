@@ -25,6 +25,10 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     actions = context.add_subparsers(dest="action", required=True)
     coverage = actions.add_parser("coverage", help="Visible counts by source, with observed gaps")
     coverage.add_argument("--days", type=int, default=30)
+    coverage.add_argument("--project", help="Explicit project assignments only")
+    coverage.add_argument("--source")
+    coverage.add_argument("--session-id")
+    coverage.add_argument("--compact", action="store_true", help="One row per source without day lists")
     reviews = actions.add_parser("reviews", help="Check up to five recent reply pairs from a scanned local inventory")
     reviews.add_argument("--project", help="Explicit project filter")
     reviews.add_argument("--limit", type=int, default=5)
@@ -76,7 +80,10 @@ def _read(store: HubStore, args: argparse.Namespace) -> dict:
         )
     stream = RawContext(store)
     if args.action == "coverage":
-        return stream.coverage(days=args.days)
+        return stream.coverage(
+            days=args.days, project=args.project, source=args.source,
+            session_id=args.session_id, compact=args.compact,
+        )
     if args.action == "expand":
         return stream.expand(args.id, stamp=args.stamp, offset=args.offset, limit=args.limit)
     if args.action == "around":
