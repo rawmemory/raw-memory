@@ -41,11 +41,13 @@ def episode_scope_sql(alias: str = "episodes", *, at_ms: int | None = None) -> s
     return evidence_sql("episode", alias, at_ms=at_ms)
 
 
-def link_scope_sql() -> str:
-    """Avoid exposing an inaccessible endpoint through a neighbor's link metadata."""
+def link_scope_sql(*, history: bool = False) -> str:
+    """Only related() rechecks historical eligibility before returning each neighbor."""
+    scope = raw_scope_sql("target", at_ms=None if history else now_ms())
     return " AND ".join(
         f"EXISTS (SELECT 1 FROM raw_events target WHERE target.id=links.{key} "
-        f"AND target.deleted=0 AND {raw_scope_sql('target')})"
+        f"AND target.deleted=0 AND {scope} "
+        "AND (target.source!='voice' OR rm_voice_allowed(target.event_json,target.body_text,target.privacy_tier)>=1))"
         for key in ("src_id", "dst_id")
     )
 
@@ -262,6 +264,16 @@ def _visible_evidence_ids(
             ):
                 allowed.add(row["id"])
     return allowed
+
+
+def visible_event_links(conn: sqlite3.Connection, source: str, links: Any) -> list[dict]:
+    """Check embedded producer links in bounded ID batches, including the source."""
+    if not isinstance(links, list):
+        return []
+    valid = [link for link in links if isinstance(link, dict) and isinstance(link.get("target_id"), str)]
+    ids = {link["target_id"] for link in valid}
+    allowed = _visible_evidence_ids(conn, ids | {source}, allow_dialogue_fact=True)
+    return [link for link in valid if link["target_id"] in allowed] if source in allowed else []
 
 
 def visible_profiles(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:

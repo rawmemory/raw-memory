@@ -69,6 +69,7 @@ from .evidence_visibility import (
     raw_scope_sql,
     register_evidence_policy,
     unchanged_index_inputs,
+    visible_event_links,
     visible_profiles,
     withheld_project_refs,
 )
@@ -3627,6 +3628,8 @@ class HubStore:
         )
         if tv is not None:
             payload["transcript_verification"] = tv
+        if agent and payload.get("links"):
+            payload["links"] = visible_event_links(conn, row["id"], payload["links"])
         return agent_voice_record(payload) if agent else payload
 
     def get_raw(self, raw_id: str, *, agent: bool = False) -> dict[str, Any]:
@@ -12416,7 +12419,8 @@ class HubStore:
                 related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
 
             if seed_ids:
-                link_scope = " AND " + link_scope_sql() if agent else ""
+                # The seed and each neighbor have separate live/history checks.
+                link_scope = " AND " + link_scope_sql(history=True) if agent else ""
                 ph = ",".join("?" for _ in seed_ids)
                 for lr in conn.execute(
                     f"SELECT * FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} ORDER BY confidence DESC LIMIT ?",

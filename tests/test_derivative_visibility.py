@@ -395,3 +395,48 @@ def test_semantic_index_rechecks_sources_after_slow_embedding(stale, monkeypatch
     inputs.clear()
     assert store.index_semantic(kinds=("memory",), agent=True)["indexed"]["memory"] == 0
     assert not inputs
+
+
+@pytest.mark.parametrize("outgoing", [True, False])
+@pytest.mark.parametrize("restriction", ["expired", "private"])
+def test_agent_episode_and_queue_drop_ineligible_link_endpoints(tmp_path, outgoing, restriction):
+    from contextlib import closing
+
+    from context_hub.api import create_app
+
+    at = now_ms()
+    with closing(HubStore(tmp_path)) as hub:
+        def add(key, *targets):
+            hub.ingest_event({
+                "id": f"ev_{key}", "episode_id": f"ep_{key}", "project": key,
+                "kind": "note", "source": "notes.unit", "actor": "self", "t_start": at - 9000,
+                "privacy": {"tier": "local_only" if key == "old" and restriction == "private" else "shareable"},
+                "valid_until": at - 1000 if key == "old" and restriction == "expired" else None,
+                "content": {"text": f"Example {key}"},
+                "provenance": {"connector": "fixture", "source_id": key},
+                "links": [{"target_id": f"ev_{target}", "relation": "references",
+                           "evidence": HIDDEN if "old" in (key, target) else VISIBLE} for target in targets],
+            })
+
+        add("keep")
+        if outgoing:
+            add("old")
+            add("live", "keep", "old")
+        else:
+            add("live", "keep")
+            add("old", "live")
+
+    app = create_app(tmp_path, allow_loopback_owner=False)
+    headers = {"Authorization": f"Bearer {app.state.agent_token}"}
+    with TestClient(app) as client:
+        assert client.get("/api/v2/episodes/ep_old", headers=headers).status_code == 404
+        for resource in ("episodes/ep_live", "curation/queue?project=live", "events/ev_live"):
+            response = client.get("/api/v2/" + resource, headers=headers)
+            assert response.status_code == 200
+            assert VISIBLE in response.text and "ev_keep" in response.text
+            assert HIDDEN not in response.text and "ev_old" not in response.text
+        owner = {"Authorization": f"Bearer {app.state.owner_token}"}
+        episode = client.get("/api/v2/episodes/ep_live", headers=owner).json()
+        assert HIDDEN in str(episode["links"])
+        if outgoing:
+            assert HIDDEN in str(episode["events"][0]["links"])
