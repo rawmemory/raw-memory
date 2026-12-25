@@ -6915,16 +6915,16 @@ function renderWarehouse() {
         petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxEff}" d="${_whRingArc(cx, cy, 110, 128, a0, a0 + effSpan)}" fill="${col}" fill-opacity="0.96" stroke="${seam}" stroke-width="2" stroke-linejoin="round" />`;
       }
 
-      // Ring 2B (Outer Faint): Local-only / Expired / Short Noise (stepped 12px band)
+      // Ring 2B (Outer Faint): Filtered / Expired / Short Noise (stepped 12px band)
       if (span - effSpan > 0.4) {
         const filtered = Math.max(0, s.total - s.effective);
         const reasons = [];
-        if (s.local_only > 0) reasons.push(`仅本机 ${_whFmtCount(s.local_only)}`);
+        if (s.local_only > 0) reasons.push(`已排除 ${_whFmtCount(s.local_only)}`);
         if (s.expired > 0) reasons.push(`已过期 ${_whFmtCount(s.expired)}`);
         if (s.filtered_short > 0) reasons.push(`短噪音 ${_whFmtCount(s.filtered_short)}`);
         const idxFlt = _whArcMeta.length;
         _whArcMeta.push({
-          k: `${lbl} · 未生效/隔离`,
+          k: `${lbl} · 已过滤`,
           v: `${_whFmtCount(filtered)} 条`,
           s: reasons.length ? reasons.join(" · ") : "未进入 AI 有效召回池",
           isFiltered: true,
@@ -6989,7 +6989,9 @@ function renderWarehouse() {
       ? "wh-row-st warn"
       : (s.health_state === "paused" ? "wh-row-st paused" : (isLive ? "wh-row-st live" : "wh-row-st"));
     const rateCls = rate < 30 ? "wh-row-rate low" : "wh-row-rate";
-    const metaExtra = s.im_summary ? ` · 已放行 ${s.im_summary.allowed_sessions}/${s.im_summary.total_sessions}` : "";
+    const metaExtra = s.im_summary && Number(s.im_summary.total_sessions || 0) > 0
+      ? ` · ${fmtNum(s.im_summary.total_sessions)} 个会话`
+      : "";
     return `
       <div class="wh-row" data-sid="${esc(s.source)}" role="button" tabindex="0" aria-label="配置 ${esc(sLabel)}">
         <div class="wh-row-id">
@@ -7052,7 +7054,7 @@ function renderWarehouse() {
               <div class="wh-ring-key">
                 <span class="wh-rk-item"><span class="wh-rk-bar" style="background:${cols[0]};"></span>内环 总入仓</span>
                 <span class="wh-rk-item"><span class="wh-rk-bar eff" style="background:${cols[0]};"></span>外环 有效</span>
-                <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>浅色 隔离</span>
+                <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>浅色 已过滤</span>
               </div>
               <div class="md-seg wh-scale-seg" role="tablist" aria-label="旭日图比例视角">
                 <button type="button" class="md-seg-btn ${scaleMode === "balanced" ? "on" : ""}" data-wh-action="set-scale" data-scale="balanced">均衡视角</button>
@@ -7097,7 +7099,7 @@ function renderWarehouse() {
             </div>
             <div class="wh-rows">${unifiedRowsHtml}</div>
             ${warnBannerHtml}
-            <div class="wh-foot-hint">悬停圆环或脉搏查看明细 · 点击任一数据源管理采集开关与隐私边界</div>
+            <div class="wh-foot-hint">悬停圆环或脉搏查看明细 · 点击任一数据源管理采集开关与排除规则</div>
           </div>
         </div>
       </div>
@@ -7206,7 +7208,7 @@ function _bindWarehouseConfigEvents() {
         showToast(`更新会话权限失败：${data.detail || `HTTP ${r.status}`}`);
         return;
       }
-      showToast(nextAllow ? "已放行该会话给 AI" : "已恢复为仅本机隔离");
+      showToast(nextAllow ? "已开启该会话采集" : "已排除该会话");
       await loadWarehouse(true);
     } else if (act === "voice-import") {
       const inp = modal.querySelector("#whVoiceUploadInput");
@@ -7709,8 +7711,8 @@ function _renderWarehouseConfigModal() {
     bodySection = `
       <div class="wh-cfg-sec">
         <div class="wh-cfg-sec-hd">
-          <span>AI 放行名单（仅控制边界，不展示聊天正文）</span>
-          <span class="muted">已放行 ${allowedCnt} / ${sessions.length}</span>
+          <span>参与采集的会话（仅控制采集范围，不展示聊天正文）</span>
+          <span class="muted">已开启 ${allowedCnt} / ${sessions.length}</span>
         </div>
         <input id="whImSearchInput" type="text" class="wh-cfg-search" value="${esc(STATE.warehouseImSearch || "")}" placeholder="搜索联系人或群聊名称…" />
         <div class="wh-im-allow-list">
@@ -7725,7 +7727,7 @@ function _renderWarehouseConfigModal() {
                   <div class="wh-im-name">${esc(sName)}</div>
                   <div class="wh-im-meta">${kindLbl} · ${Number(s.message_count || 0)} 条${proj ? ` · ${esc(proj)}` : ""}</div>
                 </div>
-                <button type="button" class="md-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-wh-cfg-action="toggle-im-session" data-session-id="${esc(s.session_id)}" data-next="${on ? "0" : "1"}" aria-label="切换 ${esc(sName)} AI 放行"></button>
+                <button type="button" class="md-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-wh-cfg-action="toggle-im-session" data-session-id="${esc(s.session_id)}" data-next="${on ? "0" : "1"}" aria-label="切换 ${esc(sName)} 会话采集"></button>
               </div>`;
           }).join("") : `<div class="muted" style="padding:12px 0;text-align:center;">暂无匹配的会话</div>`}
           ${sessions.length > 60 ? `<div class="muted" style="padding:8px 2px 2px;font-size:11.5px;text-align:center;">已展示前 60 个会话（共 ${sessions.length} 个），可输入关键词筛选</div>` : ""}
