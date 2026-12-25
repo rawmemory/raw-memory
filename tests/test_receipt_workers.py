@@ -192,6 +192,8 @@ def test_worker_transport_failure_retries_only_for_cli(archive, monkeypatch, fai
     if failure == "timeout":
         monkeypatch.setattr(workers, "_TIMEOUT", 0)
     if failure == "framing":
+        # Force a commit before the next frame, regardless of reader order.
+        monkeypatch.setattr(workers, "_MAX_AHEAD", 1)
         base = workers._validate
         applied = []
 
@@ -327,10 +329,10 @@ def test_large_valid_reply_uses_multiple_pipe_reads(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
-def test_abrupt_parent_exit_releases_a_blocked_decoder(tmp_path):
-    """Keep stdin busy in an isolated worker even after its controller dies."""
+@pytest.mark.parametrize("exit_mode", ["controller_exit", "reader_exit", "cancel"])
+def test_reader_group_releases_a_blocked_decoder(tmp_path, exit_mode):
+    """The decoder can outlive its reader even after receiving SIGTERM."""
     import fcntl
-    import signal
     import subprocess
     import sys
 
@@ -343,16 +345,19 @@ def test_abrupt_parent_exit_releases_a_blocked_decoder(tmp_path):
     decoder = tmp_path / "zstd"
     decoder.write_text(
         "#!/usr/bin/env python3\n"
-        "import fcntl, pathlib, time\n"
+        "import fcntl, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "parent = pathlib.Path(__file__).parent\n"
         "lock = (parent/'held').open('a')\n"
         "fcntl.flock(lock, fcntl.LOCK_EX)\n"
         "(parent/'ready').touch()\n"
-        "time.sleep(30)\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not (parent/'stop').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
     )
     decoder.chmod(0o700)
     controller = """
-import json, os, sys
+import json, os, signal, sys
 from pathlib import Path
 from context_collectors.capture_rollouts import _reader
 base = Path(sys.argv[1])
@@ -363,11 +368,15 @@ with _reader() as proc:
     request = [str(base / 'data'), 0, 1, st.st_mtime_ns, st.st_ino, st.st_size, str(path)]
     proc.stdin.write((json.dumps(request) + '\\n').encode())
     sys.stdin.readline()
-    os._exit(0)
+    if sys.argv[2] == "controller_exit":
+        os._exit(0)
+    if sys.argv[2] == "reader_exit":
+        os.kill(proc.pid, signal.SIGKILL)
+        assert proc.stdout.read(1) == b""  # Observe EOF without reaping the leader.
 """
     env = {**os.environ, "PATH": f"{tmp_path}:{Path(sys.executable).parent}:{os.environ['PATH']}"}
     with subprocess.Popen(
-        [sys.executable, "-I", "-B", "-c", controller, str(tmp_path)],
+        [sys.executable, "-I", "-B", "-c", controller, str(tmp_path), exit_mode],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
     ) as owner:
         reader = int(owner.stdout.readline())
@@ -391,13 +400,22 @@ with _reader() as proc:
                         assert time.monotonic() < deadline, "decoder outlived the audit owner"
                         time.sleep(0.02)
         finally:
+            (tmp_path / "stop").touch()
             if owner.poll() is None:
                 owner.kill()
-            try:
-                if os.getpgid(reader) == reader == os.getsid(reader):
-                    os.killpg(reader, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+def test_reader_never_signals_a_reaped_pid(monkeypatch):
+    from context_collectors import capture_rollouts as workers
+
+    def unexpected(*args):
+        pytest.fail("A reaped group leader's PID may have been reused")
+
+    with workers._reader() as reader:
+        reader.stdin.close()
+        assert reader.wait(timeout=10) == 0
+        monkeypatch.setattr(workers.os, "killpg", unexpected)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
