@@ -19,6 +19,7 @@ from typing import Literal, get_args
 
 from context_hub.local_turns import occurrence_id
 from context_hub.models import RawEventIn
+from context_hub.raw_log import native_key
 
 from . import capture_audit as audit
 from .ai_chat import AIChatCollector, parsers
@@ -40,11 +41,17 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _key(connector: str, sid: str) -> str:
+    # Use the same channel-scoped identity as L0 withdrawals. Workers still
+    # return only a digest, even when no indexed row survives a cold rebuild.
+    return native_key({"source": "ai_chat", "provenance": {"connector": connector, "source_id": sid}})
+
+
 def fact(turn: RawEventIn) -> list:
     """Single internal representation for serial and parallel comparisons."""
     ctx = turn.context
     return [
-        _digest(turn.provenance.source_id), turn.t_start,
+        _key(turn.provenance.connector, turn.provenance.source_id), turn.t_start,
         bool(ctx.get("is_subagent")), turn.actor in ("user", "self", "owner"),
         _digest(turn.content["text"]), ctx["role"], ctx.get("source_order"),
     ]
@@ -78,8 +85,14 @@ def _index(
         sid, stamp, deleted, blob, inline, role, order = row
         if isinstance(sid, str):
             digest = blob or (_digest(inline) if isinstance(inline, str) else None)
-            known[_digest(sid)] = _Entry(deleted, stamp, digest, role, order)
+            known[_key(connector, sid)] = _Entry(deleted, stamp, digest, role, order)
         dates.add(stamp)
+    # A restored withdrawal has no raw_events row or reliable date. Preserve
+    # the active index when present and never infer a date from a tombstone.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone():
+        withdrawn = _Entry(1, 0, None, None, None)
+        for (key,) in db.execute("SELECT key FROM replay_tombstones"):
+            known.setdefault(key, withdrawn)
     return known, dates
 
 
@@ -238,7 +251,7 @@ def _others(
                             and turn.context.get("role") == "user"
                             and turn.provenance.source_id.rpartition(":")[2].startswith("step-")
                         ):
-                            entry.append(_digest(occurrence_id(turn.provenance.source_id, turn.t_start)))
+                            entry.append(_key(connector, occurrence_id(turn.provenance.source_id, turn.t_start)))
                         facts.append(entry)
             yield malformed, facts, pending, missing_clock
         except audit._Blocked:

@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 from context_hub.cloud_files import local_file_stat, safe_directory
+from context_hub.raw_log import native_key
 from context_hub.voice_quality import RECORDING_TRANSPORTS
 
 from . import capture_voice_history, clipcontext
@@ -214,6 +215,7 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
         """SELECT source_id,deleted FROM raw_events WHERE source='clipboard'
            AND connector='clipcontext' AND kind='copy'""",
     ))
+    withdrawals = db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone()
     seen = set()
     checked = {}
     remaining = _MAX_CLIPBOARD_BYTES
@@ -270,7 +272,16 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
                 stats["filtered"] += 1
                 continue
             stats["retained"] += 1
-            _record(counts, known.get(f"{device}:{key}"), False)
+            sid = f"{device}:{key}"
+            deleted = known.get(sid)
+            if deleted is None and withdrawals:
+                # A cold rebuild retains the withdrawal key, not the copy.
+                digest = native_key({"source": "clipboard", "provenance": {
+                    "connector": "clipcontext", "source_id": sid,
+                }})
+                if db.execute("SELECT 1 FROM replay_tombstones WHERE key=?", (digest,)).fetchone():
+                    deleted = 1
+            _record(counts, deleted, False)
         # A chunk may contain attachments. Do not retain them across iterations.
         if items:
             del item
