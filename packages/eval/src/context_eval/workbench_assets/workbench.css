@@ -15825,9 +15825,9 @@
     .ma-topbar.mv2-topbar,
     .ma-topbar.mv2-topbar.mdm-topbar { padding: 12px 14px 8px; }
     .mv2-canvas-scroll { padding: 8px 14px 40px; }
-    .mv2-header-inner { flex-direction: column; align-items: stretch; gap: 10px; }
+    .mv2-header-inner { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 10px; }
     .mv2-header-l { width: 100%; justify-content: space-between; gap: 6px 10px; }
-    .mv2-header-r { width: 100%; flex: 1 1 100%; justify-content: flex-start; gap: 8px; }
+    .mv2-header-r { width: 100%; flex: 0 0 auto; justify-content: flex-start; gap: 8px; }
     .mv2-header-r .mv2-search-pill { width: 100%; flex: 1 1 100%; min-width: 0; }
     .mv2-header-acts { width: 100%; gap: 6px; }
     .mv2-header-acts [data-ma-action="md-open-create"] { margin-left: auto; }

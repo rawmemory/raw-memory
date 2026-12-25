@@ -174,6 +174,18 @@ class PluginActionSpec(BaseModel):
     args: list[str] = Field(default_factory=list, max_length=32)
 
 
+_LEGACY_SAFE_CONFIG_FILES: frozenset[str] = frozenset(
+    {
+        # Legacy v0.4.x chat connector manifests share this exact allowlist path.
+        "inbox/chat/chat_allowlist.json",
+    }
+)
+
+
+def _is_legacy_safe_config_file(raw_parts: list[str], norm_posix: str) -> bool:
+    return norm_posix in _LEGACY_SAFE_CONFIG_FILES and raw_parts == norm_posix.split("/")
+
+
 class ConnectorManifest(BaseModel):
     schema_version: Literal[1, 2] = 1
     id: str = Field(..., min_length=2, max_length=64)
@@ -259,11 +271,14 @@ class ConnectorManifest(BaseModel):
             part in {"", ".", ".."} for part in p.parts
         ):
             raise ValueError("config_file must be a safe relative path inside 'plugin_configs/' without '..'")
+        norm = p.as_posix()
+        if _is_legacy_safe_config_file(raw_parts, norm):
+            return norm
         if len(raw_parts) < 2 or raw_parts[0] != "plugin_configs":
             raise ValueError(
                 "config_file must stay strictly inside 'plugin_configs/' (e.g. 'plugin_configs/<plugin_id>.json')"
             )
-        return p.as_posix()
+        return norm
 
 
 def _safe_rel_path(member: str) -> Path:
@@ -787,10 +802,6 @@ class PluginManager:
         return ConnectorManifest.model_validate(data)
 
     def resolve_config_path(self, manifest: ConnectorManifest) -> Path:
-        base_dir = self.root / "plugin_configs"
-        if base_dir.is_symlink():
-            raise ValueError("Unsafe symlink detected for 'plugin_configs' directory")
-        resolved_base = base_dir.resolve()
         if manifest.config_file:
             raw = manifest.config_file.strip()
             raw_parts = raw.split("/")
@@ -801,14 +812,36 @@ class PluginManager:
                 or p.is_absolute()
                 or any(part in {"", ".", ".."} for part in raw_parts)
                 or any(part in {"", ".", ".."} for part in p.parts)
-                or len(raw_parts) < 2
-                or raw_parts[0] != "plugin_configs"
             ):
                 raise ValueError(
                     f"Unsafe config_file '{manifest.config_file}': must stay strictly inside 'plugin_configs/'"
                 )
+            norm = p.as_posix()
+            if _is_legacy_safe_config_file(raw_parts, norm):
+                cur = self.root
+                for part in p.parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise ValueError(f"Unsafe symlink in legacy plugin config path: {cur.name}")
+                resolved_root = self.root.resolve()
+                resolved_target = (self.root / p).resolve()
+                if resolved_target != (resolved_root / p):
+                    raise ValueError(f"Legacy plugin config path escapes data root: {manifest.config_file}")
+                return self.root / p
+            if len(raw_parts) < 2 or raw_parts[0] != "plugin_configs":
+                raise ValueError(
+                    f"Unsafe config_file '{manifest.config_file}': must stay strictly inside 'plugin_configs/'"
+                )
+            base_dir = self.root / "plugin_configs"
+            if base_dir.is_symlink():
+                raise ValueError("Unsafe symlink detected for 'plugin_configs' directory")
+            resolved_base = base_dir.resolve()
             target = self.root / p
         else:
+            base_dir = self.root / "plugin_configs"
+            if base_dir.is_symlink():
+                raise ValueError("Unsafe symlink detected for 'plugin_configs' directory")
+            resolved_base = base_dir.resolve()
             target = base_dir / f"{manifest.id}.json"
 
         rel_to_base = target.relative_to(base_dir)
@@ -2582,14 +2615,17 @@ class PluginManager:
                 raw_cfg = manifest.config_file.strip()
                 raw_cfg_parts = raw_cfg.split("/")
                 cfg_p = Path(raw_cfg)
+                cfg_norm = cfg_p.as_posix()
                 if (
                     "\x00" in raw_cfg
                     or "\\" in raw_cfg
                     or cfg_p.is_absolute()
                     or any(part in {"", ".", ".."} for part in raw_cfg_parts)
                     or any(part in {"", ".", ".."} for part in cfg_p.parts)
-                    or len(raw_cfg_parts) < 2
-                    or raw_cfg_parts[0] != "plugin_configs"
+                    or (
+                        not _is_legacy_safe_config_file(raw_cfg_parts, cfg_norm)
+                        and (len(raw_cfg_parts) < 2 or raw_cfg_parts[0] != "plugin_configs")
+                    )
                 ):
                     errors.append(
                         f"config_file '{manifest.config_file}' must stay strictly inside 'plugin_configs/'"
