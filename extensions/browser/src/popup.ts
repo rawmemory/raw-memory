@@ -15,7 +15,7 @@ let settings: ExtensionSettings;
 let workbench = '';
 let currentTab: chrome.tabs.Tab | undefined;
 let domain = '';
-let pinStatus: 'none' | 'marked' | 'queued' = 'none';
+let pinStatus: 'none' | 'marked' | 'queued' | 'unconfirmed' = 'none';
 let lastClip: (Pick<ClipSelectionResult, 'sourceId' | 'activeHubUrl'> & { clipTabId?: number }) | undefined;
 
 function feedback(text = '') {
@@ -142,8 +142,10 @@ async function showPage(tab?: chrome.tabs.Tab) {
   pin.hidden = !!site;
   const marked = pinStatus !== 'none';
   pin.disabled = !!site || marked;
-  pin.classList.toggle('marked', marked);
-  el('pinLabel').textContent = pinStatus === 'queued' ? '标记待补传' : marked ? '已标为重要' : '标为重要';
+  pin.classList.toggle('marked', pinStatus === 'marked');
+  el('pinLabel').textContent = {
+    none: '标为重要', marked: '已标为重要', queued: '标记待补传', unconfirmed: '标记待核对',
+  }[pinStatus];
   const canClip = page.hasSelection && lastClip?.clipTabId !== tab.id;
   el('noteBtn').hidden = pin.disabled && !canClip;
   showNote(!el('noteBtn').hidden && !!input('pinNote').value);
@@ -163,7 +165,9 @@ function showQueue(queued: number, lost: number) {
     lost && '队列曾超限，累计丢弃 ' + lost + ' 条',
   ].filter(Boolean).join(' · ');
   el('spool').textContent = '待补传 ' + queued + ' 条 · 已屏蔽 ' + settings.blockedDomains.length + ' 个域名';
-  button('flushBtn').hidden = button('flushBtn').disabled = !queued;
+  const flush = button('flushBtn');
+  if (!queued && document.activeElement === flush) el('connection').querySelector('summary')?.focus();
+  flush.hidden = flush.disabled = !queued;
 }
 
 function showConnection(online: boolean) {
@@ -173,6 +177,7 @@ function showConnection(online: boolean) {
 
 async function refresh() {
   const status = el('status');
+  const focused = [button('blockDomainBtn'), button('captureBtn')].find(btn => btn === document.activeElement);
   try {
     const [res, [tab]] = await Promise.all([
       chrome.runtime.sendMessage({ type: 'GET_STATUS' }),
@@ -184,6 +189,9 @@ async function refresh() {
     status.textContent = res.online ? '本机在线' : '本机离线';
     status.dataset.state = res.online ? 'online' : 'offline';
     showConnection(!!res.online);
+    // The queue can also drain by eviction or withdrawal. Its empty state is
+    // not a delivery receipt for a specific pin.
+    if (pinStatus === 'queued' && res.queuedCount === 0) pinStatus = 'unconfirmed';
     showQueue(res.queuedCount ?? 0, res.lostCount ?? 0);
     await showPage(tab);
     button('settingsBtn').disabled = false;
@@ -196,6 +204,11 @@ async function refresh() {
     el('pageMeta').textContent = '无法确认采集状态，请重试';
     button('settingsBtn').disabled = true;
     el('queueDetails').hidden = true;
+  }
+  if (focused && !el('overview').hidden &&
+      (document.activeElement === document.body || document.activeElement === focused)) {
+    if (!focused.hidden && !focused.disabled) focused.focus();
+    else button(button('openBtn').hidden ? 'retryBtn' : 'openBtn').focus();
   }
 }
 
@@ -280,6 +293,9 @@ async function refreshVault() {
   const pair = button('pairVaultBtn');
   const fill = button('pullFillBtn');
   const badge = el('vaultPairBadge');
+  if (vault().contains(document.activeElement) && document.activeElement?.closest('button')) {
+    vault().querySelector('summary')?.focus();
+  }
   pair.hidden = fill.hidden = pair.disabled = fill.disabled = true;
   button('retryVaultBtn').hidden = el('manualFill').hidden = true;
   input('blindGrantToken').disabled = button('blindFillBtn').disabled = true;
@@ -317,8 +333,11 @@ async function capture(clip: boolean) {
   const res: ClipSelectionResult | null = await chrome.tabs.sendMessage(tab.id, {
     type: clip ? 'CLIP_SELECTION' : 'CAPTURE_NOW', pageUrl: tab.url, note: el('noteBox').hidden ? '' : note.value.trim(),
   }).catch(() => null);
-  if (!res?.ok || (clip && !res.sourceId)) {
-    return feedback(res?.reason === 'content_too_short' ? '未找到正文，可选中文字后剪藏' :
+  if (typeof res?.ok !== 'boolean' || (clip && res.ok && (typeof res.sourceId !== 'string' || !res.sourceId.trim()))) {
+    return feedback(clip ? '无法确认剪藏，请在工作台核对。' : '无法确认标记，请在工作台核对。');
+  }
+  if (!res.ok) {
+    return feedback(res.reason === 'content_too_short' ? '未找到正文，可选中文字后剪藏' :
       clip ? '剪藏失败，请重新选择文字' : '未能标记，请刷新网页后重试');
   }
   note.value = '';

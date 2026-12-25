@@ -131,10 +131,15 @@ async function currentTab() {
 
 async function capture(clip: boolean) {
   const current = await currentTab();
-  const result: ClipSelectionResult = await chrome.tabs.sendMessage(current.id!, {
+  const result: ClipSelectionResult | null = await chrome.tabs.sendMessage(current.id!, {
     type: clip ? 'CLIP_SELECTION' : 'CAPTURE_NOW', pageUrl: current.url,
-  });
-  if (!result?.ok) return notice(t('未保存，请刷新网页或重新选择文字。', 'Could not save. Refresh or select text again.'), last);
+  }).catch(() => null);
+  if (typeof result?.ok !== 'boolean' ||
+      (clip && result.ok && (typeof result.sourceId !== 'string' || !result.sourceId.trim()))) {
+    const previous = last ? t('撤销仅适用于上次剪藏。', ' Undo applies to the previous clip.') : '';
+    return notice(t('无法确认保存，请在工作台核对。', 'Save unconfirmed. Check Workbench.') + previous, last);
+  }
+  if (!result.ok) return notice(t('未保存，请刷新网页或重新选择文字。', 'Could not save. Refresh or select text again.'), last);
   notice(result.spooled ? t('已暂存，等待补传', 'Waiting for delivery') : t('已保存', 'Saved'),
     clip ? { sourceId: result.sourceId, activeHubUrl: result.activeHubUrl, clipTabId: current.id } : last);
   await refresh();

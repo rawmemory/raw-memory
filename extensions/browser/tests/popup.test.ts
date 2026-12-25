@@ -21,6 +21,7 @@ async function mount(options: {
   vaultOffline?: boolean;
   paired?: boolean;
   undoFails?: boolean;
+  focusable?: boolean;
 } = {}) {
   const tab = { id: 7, url: options.url ?? 'https://reading.example/article', incognito: !!options.incognito };
   const settings = { ...DEFAULT_SETTINGS, ...options.settings };
@@ -56,7 +57,16 @@ async function mount(options: {
     query: async () => [tab], sendMessage: send, create,
   } });
   // A fresh document per popup also isolates the module's DOMContentLoaded listener.
-  vi.stubGlobal('document', new DOMParser().parseFromString(html, 'text/html'));
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+  if (options.focusable) {
+    // Detached DOMParser documents have no browsing context and ignore focus().
+    const frame = document.createElement('iframe');
+    document.body.append(frame);
+    const doc = frame.contentDocument!;
+    doc.body.innerHTML = parsed.body.innerHTML;
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('HTMLDetailsElement', doc.defaultView!.HTMLDetailsElement);
+  } else vi.stubGlobal('document', parsed);
   await import('../src/popup');
   document.dispatchEvent(new Event('DOMContentLoaded'));
   await settle();
@@ -65,6 +75,7 @@ async function mount(options: {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  document.querySelector('iframe')?.remove();
   vi.resetModules();
 });
 
@@ -355,4 +366,60 @@ it('retries Vault without pairing automatically and clears a nested token on clo
   await vi.waitFor(() => expect(field.value).toBe(''));
   expect(manual.open).toBe(false);
   expect(runtime.mock.calls.some(([m]) => /FILL|PAIR_START/.test(m.type))).toBe(false);
+});
+
+it.each([0, 1])('returns focus to diagnostics and keeps unsaved changes after flushing %i items', async sent => {
+  const options = { focusable: true, queued: 1, offline: true };
+  const { runtime, send } = await mount(options);
+  send.mockResolvedValueOnce({ ok: true, spooled: true });
+  el('captureBtn').focus();
+  el('captureBtn').click();
+  await settle();
+  expect(document.activeElement).toBe(el('retryBtn'));
+  expect(el('pinLabel').textContent).toContain('待补传');
+  el('queueDetails').click();
+  el('trackReading').click();
+  el('flushBtn').focus();
+  options.queued = 0;
+  options.offline = false;
+  runtime.mockResolvedValueOnce({ sent, remaining: 0 });
+  el('flushBtn').click();
+  await settle();
+  expect(document.activeElement).toBe(el('connection').querySelector('summary'));
+  escape();
+  expect((el('connection') as HTMLDetailsElement).open).toBe(false);
+  expect(el('settingsView').hidden).toBe(false);
+  expect((el('trackReading') as HTMLInputElement).checked).toBe(false);
+  el('backBtn').click();
+  expect(el('pinLabel').textContent).toBe('标记待核对');
+  expect(el('captureBtn').classList.contains('marked')).toBe(false);
+  expect(disabled('captureBtn')).toBe(true);
+});
+
+it('keeps keyboard focus in the Vault section while checking the connection', async () => {
+  const options = { focusable: true, vaultOffline: true };
+  await mount(options);
+  el('settingsBtn').click();
+  const header = el('vaultSection').querySelector('summary')!;
+  header.click();
+  await vi.waitFor(() => expect(el('retryVaultBtn').hidden).toBe(false));
+  options.vaultOffline = false;
+  el('retryVaultBtn').focus();
+  el('retryVaultBtn').click();
+  await settle();
+  expect(document.activeElement).toBe(header);
+  escape();
+  expect(el('settingsView').hidden).toBe(false);
+});
+
+it('does not discard a note or claim a failed or successful save when a clip receipt is lost', async () => {
+  const { send } = await mount({ page: { hasSelection: true } });
+  el('noteBtn').click();
+  (el('pinNote') as HTMLInputElement).value = 'fixture draft';
+  send.mockRejectedValueOnce(new Error('fixture channel closed'));
+  el('clipSelectionBtn').click();
+  await settle();
+  expect(el('feedback').textContent).toContain('无法确认剪藏');
+  expect((el('pinNote') as HTMLInputElement).value).toBe('fixture draft');
+  expect(el('undoClipBtn').hidden).toBe(true);
 });

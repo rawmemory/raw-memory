@@ -216,3 +216,18 @@ it('preserves explicit clip withdrawal across a site pause', async () => {
   await tick();
   expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
 });
+
+it('does not claim a new save or replace the last withdrawal target without a clip receipt', async () => {
+  const { send, runtime } = await mount({ enabled: true });
+  el('clip').click();
+  await tick();
+  send.mockResolvedValueOnce({ ok: true });
+  el('clip').click();
+  await tick();
+  expect(el('message').textContent).toContain('unconfirmed');
+  expect(el('message').textContent).toContain('previous clip');
+  expect(el('undo').hidden).toBe(false);
+  el('undo').click();
+  await tick();
+  expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
+});
