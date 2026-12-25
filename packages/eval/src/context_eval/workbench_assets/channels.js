@@ -1930,6 +1930,14 @@ function channelSyncOptions(collector) {
   return collector === "browser" ? { collector } : { collector, since_days: 14.0 };
 }
 
+// An HTTP success only means that the collector returned a report.
+function channelSyncIssue(report) {
+  if (!report || typeof report.status !== "string") return "未收到同步结果，请重试";
+  if (report.has_gaps || report.skipped_errors || report.errors?.length ||
+      !["ok", "idle"].includes(report.status)) return "同步未完成，请检查数据源状态";
+  return "";
+}
+
 async function triggerChannelSync(collector, btnEl) {
   if (btnEl) {
     if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = (btnEl.textContent || "").trim() || "立即同步";
@@ -1937,16 +1945,21 @@ async function triggerChannelSync(collector, btnEl) {
     btnEl.textContent = "同步中…";
   }
   try {
-    const res = await fetch("/api/channels/sync", {
+    const response = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(channelSyncOptions(collector)),
-    }).then(r => r.json());
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const res = await response.json();
     const rep = res.report || {};
     await loadChannels();
+    const issue = channelSyncIssue(rep);
+    if (issue) return showToast(issue);
     showToast(`${_collectorDisplayName(collector)} 同步完成 · 新增 ${rep.created || 0} 条，已有 ${rep.existing || 0} 条`);
   } catch (e) {
     showToast(`同步失败: ${e}`);
+  } finally {
     if (btnEl) { btnEl.disabled = false; btnEl.textContent = btnEl.dataset.origLabel || "立即同步"; }
   }
 }
@@ -2563,13 +2576,15 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     await loadChannels();
     if (source === "ai_chat") {
       STATE.aiLastSync = rep;
-      await loadAIChatSessions();
-      if (rep.has_gaps || (rep.status && !["ok","idle"].includes(rep.status))) {
+      if (STATE.selectedChannel === source) await loadAIChatSessions();
+      if (channelSyncIssue(rep)) {
         showToast("本机同步有缺口 · 新增 " + (rep.created || 0) + " 条，详情见 AI 对话设置");
         return;
       }
     }
-    else await loadSourceRawStream(source);
+    else if (STATE.selectedChannel === source) await loadSourceRawStream(source);
+    const issue = channelSyncIssue(rep);
+    if (issue) return showToast(issue);
     const createdN = Number(rep.created || 0);
     const existingN = Number(rep.existing || 0);
     if (source === "clipboard" && createdN === 0 && existingN === 0) {
@@ -2991,6 +3006,7 @@ function setRawStreamDomain(dom) {
 function setClipboardTab(tab) {
   const next = tab === "saved" || tab === "history" ? tab : "history";
   const closed = _closeAllChannelPopovers();
+  if (STATE.clipboardTab !== next) STATE.rawStreamSub = "all";
   STATE.clipboardTab = next;
   if (next === "history") STATE.clipboardBoard = "all";
   STATE.rawJumpFocusEventId = null;
@@ -5462,8 +5478,10 @@ function renderClipboardWorkspace(ch) {
     selectAction: "set-raw-privacy",
     source: "clipboard",
   });
-  const showBoardDropdown = activeTab === "saved" && boardEntries.length > 0;
-  const showTypeDropdown = !showBoardDropdown && subEntries.length > 1;
+  const showBoardDropdown = activeTab === "saved" &&
+    (boardEntries.length > 0 || (STATE.clipboardBoard && STATE.clipboardBoard !== "all"));
+  const showTypeDropdown = !showBoardDropdown &&
+    (subEntries.length > 1 || (STATE.rawStreamSub && STATE.rawStreamSub !== "all"));
   const activeBoardLbl = STATE.clipboardBoard && STATE.clipboardBoard !== "all" ? STATE.clipboardBoard : "全部看板";
   const activeTypeLbl = STATE.rawStreamSub && STATE.rawStreamSub !== "all" ? _subFacetLabel(STATE.rawStreamSub) : "全部类型";
   const leftFacetPopHtml = showBoardDropdown
@@ -6646,7 +6664,8 @@ async function _warehouseSyncOne(ch) {
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) return { ok: false, detail: String(data.detail || `HTTP ${r.status}`) };
-      return { ok: true, detail: "" };
+      const issue = channelSyncIssue(data.report);
+      return { ok: !issue, detail: issue };
     } catch (err) {
       return { ok: false, detail: String((err && err.message) || err || "同步失败") };
     }

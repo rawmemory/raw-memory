@@ -438,3 +438,8 @@ it('keeps retry available only for the permitted part of the queue', async () =>
   expect(el('spool').textContent).toContain('3 条已暂停');
   expect(el('flushBtn').hidden).toBe(false);
 });
+
+it('keeps numeric hostname labels in reading order while preserving suffix ellipsis', async () => {
+  await mount({ url: 'https://123.456.reading.example/' });
+  expect(el('curDomain').querySelector('bdi[dir=ltr]')?.textContent).toBe('123.456.reading.example');
+});

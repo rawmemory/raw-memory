@@ -384,7 +384,10 @@ async function run() {
   const clipHasCtxKv = Boolean(chTab.querySelector('.ctx-kv-grid'));
   const clipHasMetaStrip = Boolean(chTab.querySelector('.ch-meta-strip'));
   const clipTitleClean = !(chTab.querySelector('.ch-dhead-title-txt')?.textContent || '').includes('\u21a9');
-  const clipCopyInsideHover = Boolean(chTab.querySelector('.mid-item .ch-hover-acts [data-action="copy-raw-body"]'));
+  const clipCopy = chTab.querySelector('.mid-item .ch-hover-acts [data-action="copy-raw-body"]');
+  const clipCopyInsideHover = Boolean(clipCopy);
+  const copyKey = new w.KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true});
+  clipCopy.dispatchEvent(copyKey);
   const clipBoardChip = chTab.querySelector('.ch-clip-board-chip')?.textContent?.trim() || '';
 
   // Switch to 剪贴历史 and click ☆ 收藏
@@ -410,7 +413,7 @@ async function run() {
     clipHasCtxKv,
     clipHasMetaStrip,
     clipTitleClean,
-    clipCopyInsideHover,
+    clipCopyInsideHover, copyKeyClaimedByRow: copyKey.defaultPrevented,
     clipBoardChip,
     histTabSelected,
     starPosts: w.__starPosts,
@@ -434,6 +437,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["clipHasMetaStrip"] is True
     assert out["clipTitleClean"] is True
     assert out["clipCopyInsideHover"] is True
+    assert out["copyKeyClaimedByRow"] is False
     assert out["clipBoardChip"] == "Research"
     assert out["histTabSelected"] is True
     assert out["starPosts"] == [{"event_id": "clip_h1", "saved": True}]

@@ -31,14 +31,14 @@ function clipReceipt(text = '', clip?: typeof lastClip) {
   el('clipReceipt').hidden = el('undoClipBtn').hidden = !clip?.sourceId;
 }
 
-function showNote(visible: boolean) {
+function showNote(visible: boolean, focus = false) {
   el('noteBox').hidden = !visible;
   const label = visible ? '取消批注' : '添加批注';
   el('noteBtn').setAttribute('aria-expanded', String(visible));
   el('noteBtn').setAttribute('aria-label', label);
   el('noteBtn').title = label;
   el('noteLabel').textContent = visible ? '取消批注' : '批注';
-  if (visible) input('pinNote').focus();
+  if (visible && focus) input('pinNote').focus();
 }
 
 function duration(ms: number) {
@@ -82,7 +82,11 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
   const web = !tab?.incognito && /^https?:\/\//i.test(url) && tab?.id !== undefined;
   domain = web ? extractDomain(url) : '';
   el('curDomain').title = domain;
-  el('curDomain').textContent = tab?.incognito ? '无痕窗口' : domain || '浏览器页面';
+  // Keep the suffix visible under ellipsis without reordering numeric labels.
+  const name = document.createElement('bdi');
+  name.dir = 'ltr';
+  name.textContent = tab?.incognito ? '无痕窗口' : domain || '浏览器页面';
+  el('curDomain').replaceChildren(name);
   const pin = button('captureBtn');
   const block = button('blockDomainBtn');
   pin.hidden = pin.disabled = block.hidden = block.disabled = true;
@@ -168,7 +172,7 @@ function showQueue(total: number, lost: number, held = 0) {
     held && held + ' 条已暂停',
     lost && '队列曾超限，累计丢弃 ' + lost + ' 条',
   ].filter(Boolean).join(' · ');
-  el('spool').textContent = ['待补传 ' + queued + ' 条', held && held + ' 条已暂停',
+  el('spool').textContent = ['待补传 ' + queued + ' 条', held && held + ' 条已暂停', lost && '累计丢弃 ' + lost + ' 条',
     '已屏蔽 ' + settings.blockedDomains.length + ' 个域名'].filter(Boolean).join(' · ');
   const flush = button('flushBtn');
   if (!queued && document.activeElement === flush) el('connection').querySelector('summary')?.focus();
@@ -418,7 +422,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   button('noteBtn').addEventListener('click', () => {
     if (!el('noteBox').hidden) input('pinNote').value = '';
-    showNote(el('noteBox').hidden);
+    showNote(el('noteBox').hidden, true);
   });
   for (const detail of document.querySelectorAll('details')) {
     detail.addEventListener('toggle', () => {
