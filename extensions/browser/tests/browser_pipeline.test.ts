@@ -1533,3 +1533,24 @@ describe('REC-287 Native Markdown First, Full-Fidelity HTML->MD & SPA Settlement
     );
   });
 });
+
+it('handles a synchronous invalidated-runtime error when refreshing clip settings', async () => {
+  vi.stubGlobal('chrome', { runtime: { sendMessage() { throw new Error('Extension context invalidated.'); } } });
+  try {
+    expect(await clipActiveSelection('Sample text for manual clip', undefined, 'https://docs.example.org/'))
+      .toMatchObject({ ok: false, reason: 'unavailable' });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('never confirms a dropped clip from a zero-length spool', async () => {
+  vi.stubGlobal('chrome', { runtime: { sendMessage: async ({ type }: { type: string }) =>
+    type === 'GET_CONFIG' ? { settings: DEFAULT_SETTINGS } : { ok: false, spooled: true, queued: 0 } } });
+  try {
+    expect(await clipActiveSelection('Sample text from a lost revision', undefined, 'https://docs.example.org/'))
+      .toMatchObject({ ok: false, spooled: false });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

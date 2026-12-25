@@ -113,3 +113,41 @@ it('distinguishes a feed and generic view sharing a sequence and preserves expli
   await spool.enqueueMany([explicit, feed, like, generic]);
   expect(await spool.list()).toEqual([explicit, feed, like]);
 });
+
+it('acknowledges only the exact revision retained by this write, even when the queue is nonempty', async () => {
+  const spool = queue(1);
+  const pin = view(1);
+  pin.kind = 'page_pin';
+  await spool.enqueue(pin);
+  expect(await spool.enqueueWithReceipt([view(2)])).toEqual({ queued: 1, retained: 0 });
+  const stale = structuredClone(pin);
+  stale.context.capture_seq = 1;
+  expect(await spool.enqueueWithReceipt([stale])).toEqual({ queued: 1, retained: 0 });
+  expect(await spool.list()).toEqual([pin]);
+  expect(await spool.enqueueWithReceipt([pin])).toEqual({ queued: 1, retained: 1 });
+});
+
+it('preserves a queued snapshot when a larger revision cannot fit by itself', async () => {
+  const spool = queue(2, 1500);
+  const before = view(1);
+  const after = structuredClone(before);
+  after.context.capture_seq = 3;
+  after.content.text = '文'.repeat(1000);
+  await spool.enqueue(before);
+  expect(await spool.enqueueWithReceipt([after])).toEqual({ queued: 1, retained: 0 });
+  expect(await spool.list()).toEqual([before]);
+  expect(await spool.lost()).toBe(1);
+});
+
+it('retains a manual note and a manual clip ahead of later automatic captures', async () => {
+  const spool = queue(2);
+  const note = view(1);
+  note.kind = 'content_note';
+  const clip = view(2);
+  clip.kind = 'excerpt';
+  clip.context.curation_tier = 'pinned';
+  const page = view(3);
+  page.kind = 'page_read';
+  await spool.enqueueMany([note, clip, page]);
+  expect(await spool.list()).toEqual([note, clip]);
+});

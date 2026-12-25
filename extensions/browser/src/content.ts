@@ -275,7 +275,13 @@ let lastScrollable = false;
 const observations: BrowserRawEvent[] = [];
 
 function pageRequest(message: object) {
-  return chrome.runtime.sendMessage(__READER_STORE__ ? { ...message, readerSession: readerTab.session } : message);
+  // An extension update invalidates existing pages. Chrome can throw before
+  // returning a Promise, including inside a pagehide listener.
+  try {
+    return chrome.runtime.sendMessage(__READER_STORE__ ? { ...message, readerSession: readerTab.session } : message);
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 function permitted(s: ExtensionSettings | null = settings, url = currentUrl) {
@@ -761,7 +767,7 @@ function showClipToast(opts: {
         activeHubUrl: opts.activeHubUrl,
       })
       .then((res) => {
-        if (res?.ok) {
+        if (res?.ok === true && res.deleted === true) {
           recordClipUndo(opts.sourceId);
           if (visibleClip !== opts.sourceId) return;
           dot.style.background = '#a1a1aa';
@@ -906,17 +912,18 @@ export async function clipActiveSelection(
   // copy them into the next automatic page payload.
   try {
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
-    const ok = Boolean(resp?.ok || resp?.spooled);
+    const queued = resp?.spooled === true && resp.queued > 0;
+    const ok = resp?.ok === true || queued;
     if (ok && requestedSession === sessionKey) {
       showClipToast({
         sourceId: event.provenance.source_id,
-        spooled: Boolean(resp?.spooled),
+        spooled: queued,
         activeHubUrl: typeof resp?.activeHubUrl === 'string' ? resp.activeHubUrl : undefined,
       });
     }
     return {
       ok,
-      spooled: Boolean(resp?.spooled),
+      spooled: queued,
       sourceId: event.provenance.source_id,
       eventId: typeof resp?.eventId === 'string' ? resp.eventId : undefined,
       status: typeof resp?.status === 'string' ? resp.status : undefined,
@@ -1137,10 +1144,11 @@ async function emitPageEvent(opts: {
     if (settings.clipPrivacyTier === 'local_only' && (hasExcerpts || pinned)) event.privacy = { tier: 'local_only' };
     if (preview) previewState = 'pending';
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
-    const ok = Boolean(resp?.ok || resp?.spooled);
+    const queued = resp?.spooled === true && resp.queued > 0;
+    const ok = resp?.ok === true || queued;
     if (ok && captureSession === sessionKey && !pinned && seq > pageSeq) {
       pageSeq = seq;
-      pageSpooled = Boolean(resp?.spooled) && seq > deliveredThrough;
+      pageSpooled = queued && seq > deliveredThrough;
       previewState = preview ? 'saved' : 'attempted';
       captured = !preview;
       lastSource = article.contentSource;
@@ -1159,7 +1167,7 @@ async function emitPageEvent(opts: {
     }
     return {
       ok,
-      spooled: Boolean(resp?.spooled),
+      spooled: queued,
       wordCount: article.wordCount,
       extractor: article.extractor,
       format: article.format,

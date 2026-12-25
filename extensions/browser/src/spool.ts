@@ -19,6 +19,7 @@ export const MAX_SPOOL_BYTES = 6 * 1024 * 1024;
 const REJECTION_BUDGET = 12;
 
 function priority(item: BrowserRawEvent) {
+  if (item.kind === 'content_note' || item.kind === 'page_pin' || item.context.curation_tier === 'pinned') return 3;
   if (item.kind === 'object_view' || item.kind === 'media_progress' || item.kind === 'feed_view' || item.kind === 'reading_progress') return 0;
   if (item.kind === 'link_follow' || item.kind === 'object_action' || item.kind === 'feed_reaction') return 1;
   return 2;
@@ -37,11 +38,14 @@ function trimOverflow(items: BrowserRawEvent[], sizes: number[], maxItems: numbe
     keep.add(i);
   };
 
-  // Explicit captures keep their existing priority over observations.
+  // Reserve space for user actions before automatic reads, even recent ones.
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind === 'feed_view' || item.kind === 'object_view') views.set(item.provenance.source_id, i);
-    if (priority(item) === 2) take(i);
+    if (priority(item) === 3) take(i);
+  }
+  for (let i = items.length - 1; i >= 0 && keep.size < maxItems; i--) {
+    if (priority(items[i]) === 2) take(i);
   }
   for (let i = items.length - 1; i >= 0 && keep.size < maxItems; i--) {
     const item = items[i];
@@ -119,32 +123,49 @@ export class EventSpool {
     return this.enqueueMany([event]);
   }
 
-  enqueueMany(events: BrowserRawEvent[]): Promise<number> {
+  async enqueueMany(events: BrowserRawEvent[]): Promise<number> {
+    return (await this.enqueueWithReceipt(events)).queued;
+  }
+
+  enqueueWithReceipt(events: BrowserRawEvent[]) {
     return this.update(() => this.put(events));
   }
 
-  private async put(events: BrowserRawEvent[]): Promise<number> {
+  private async put(events: BrowserRawEvent[]) {
     const items = await this.list();
+    const encoder = new TextEncoder();
+    const sizes = new Map<BrowserRawEvent, number>();
+    const sizeOf = (event: BrowserRawEvent) => {
+      const size = sizes.get(event) ?? encoder.encode(JSON.stringify(event)).length + 1;
+      sizes.set(event, size);
+      return size;
+    };
+    let lost = 0;
     const byId = new Map(items.map(it => [it.provenance.source_id, it]));
     for (const event of events) {
       const id = event.provenance.source_id;
       const before = byId.get(id);
       if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) continue;
+      // An oversize upgrade must not evict the last deliverable revision.
+      if (sizeOf(event) + 2 > this.maxBytes) {
+        lost++;
+        continue;
+      }
       byId.delete(id);
       byId.set(id, event);
     }
     const filtered = [...byId.values()];
-    const encoder = new TextEncoder();
-    // Keep the common (online) path linear. Only rank entries when full.
-    const sizes = filtered.map(e => encoder.encode(JSON.stringify(e)).length + 1);
-    const bytes = 2 + sizes.reduce((a, b) => a + b, 0);
+    const lengths = filtered.map(sizeOf);
+    const bytes = 2 + lengths.reduce((a, b) => a + b, 0);
     const trimmed = filtered.length > this.maxItems || bytes > this.maxBytes
-      ? trimOverflow(filtered, sizes, this.maxItems, this.maxBytes) : filtered;
-    if (filtered.length > trimmed.length) {
-      await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + filtered.length - trimmed.length);
-    }
+      ? trimOverflow(filtered, lengths, this.maxItems, this.maxBytes) : filtered;
+    lost += filtered.length - trimmed.length;
+    if (lost) await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + lost);
     await this.storage.set(SPOOL_STORAGE_KEY, trimmed);
-    return trimmed.length;
+    // Compute under the write lock, before a drain or withdrawal. Matching
+    // just the source ID could acknowledge a different revision.
+    const incoming = new Set(events);
+    return { queued: trimmed.length, retained: trimmed.filter(item => incoming.has(item)).length };
   }
 
   removeBySourceId(sourceId: string): Promise<boolean> {

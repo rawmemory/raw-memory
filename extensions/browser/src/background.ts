@@ -640,20 +640,20 @@ let drainingObservations = false;
 let needDrain = false;
 let retryAfter = 0;
 async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings) {
-  if (!__READER_STORE__) return spool.enqueueMany(events);
+  if (!__READER_STORE__) return spool.enqueueWithReceipt(events);
   // A response arriving after revocation must not refill the retry queue,
   // even when the user has since started a different consent session.
   return changeReader(async () => {
     const current = await loadSettings();
     if (!current.readerSession || current.readerSession !== settings.readerSession ||
-        !events.every(event => allowed(current, event))) return 0;
+        !events.every(event => allowed(current, event))) return undefined;
     for (const event of events) readerVisibility(event, current);
-    return spool.enqueueMany(events);
+    return spool.enqueueWithReceipt(events);
   });
 }
 
 async function queueObservations(events: BrowserRawEvent[], settings: ExtensionSettings) {
-  if (!await queueBatch(events, settings)) return;
+  if (!(await queueBatch(events, settings))?.queued) return;
   needDrain = true;
   if (drainingObservations || Date.now() < retryAfter) return;
   drainingObservations = true;
@@ -697,11 +697,11 @@ async function registerContextMenus() {
   })]);
 }
 
-async function flashClipBadge(tabId: number | undefined, ok: boolean): Promise<void> {
+async function flashClipBadge(tabId: number | undefined, ok: boolean | 'queued'): Promise<void> {
   if (tabId === undefined || typeof chrome === 'undefined' || !chrome.action) return;
-  await chrome.action.setBadgeText({ tabId, text: ok ? '✓' : '!' }).catch(() => {});
+  await chrome.action.setBadgeText({ tabId, text: ok === 'queued' ? '…' : ok ? '✓' : '!' }).catch(() => {});
   await chrome.action
-    .setBadgeBackgroundColor({ tabId, color: ok ? '#16a34a' : '#dc2626' })
+    .setBadgeBackgroundColor({ tabId, color: ok === 'queued' ? '#b45309' : ok ? '#16a34a' : '#dc2626' })
     .catch(() => {});
   setTimeout(() => {
     void chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
@@ -738,10 +738,10 @@ async function handleActiveSelectionClipCommand(
   const postRes = await postBatchToHub(settings, [ev]);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
-    await queueBatch([ev], settings);
-  } else {
-    void flushSpool();
+    const receipt = await queueBatch([ev], settings).catch(() => undefined);
+    return flashClipBadge(tab.id, receipt?.retained ? 'queued' : false);
   }
+  void flushSpool();
   await flashClipBadge(tab.id, true);
 }
 
@@ -1211,12 +1211,13 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           return;
         }
         if (!postRes.ok) {
-          const queued = await queueBatch([ev], settings);
-          if (__READER_STORE__ && !queued) return sendResponse({ ok: false, reason: 'disabled' });
+          const receipt = await queueBatch([ev], settings);
+          if (!receipt) return sendResponse({ ok: false, reason: 'disabled' });
+          if (!receipt.retained) return sendResponse({ ok: false, reason: 'not_queued' });
           sendResponse({
             ok: false,
             spooled: true,
-            queued,
+            queued: receipt.queued,
             sourceId: ev.provenance.source_id,
           });
           return;
