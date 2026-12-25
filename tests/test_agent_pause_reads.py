@@ -135,6 +135,31 @@ def test_already_running_mcp_rechecks_pause_then_supports_resume(hub, profile, t
     assert CANARY in str(asyncio.run(read()))
 
 
+@pytest.mark.parametrize("action", ["reviews", "review_candidates"])
+def test_paused_reviews_keep_their_state_without_excerpts(hub, capsys, action, monkeypatch):
+    flag = hub.data_dir / cli.PAUSE_SNAPSHOT_FILENAME
+    server = mcp_server.build_mcp_server(hub, profile="full")
+
+    def stop(*args, **kwargs):
+        flag.write_text('{"paused":true}')
+        return {"state": "ok", "items": [CANARY]}
+
+    monkeypatch.setattr("context_hub.todo_attention.recent_reviews", stop)
+    expected = {"paused": True, "state": "paused", "items": []}
+
+    async def read():
+        _, result = await server.call_tool("raw_context", {"action": action})
+        return result
+
+    for _ in range(2):
+        assert asyncio.run(read()) == expected
+    flag.unlink()
+    args = ["context", "reviews"] + (["--unclassified"] if action == "review_candidates" else [])
+    for _ in range(2):
+        assert cli.main(["--data-dir", str(hub.data_dir), *args]) == 0
+        assert json.loads(capsys.readouterr().out) == expected
+
+
 def test_pause_during_mcp_read_drops_the_completed_result(hub, monkeypatch):
     server = mcp_server.build_mcp_server(hub, profile="lite")
 

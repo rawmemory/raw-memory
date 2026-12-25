@@ -51,3 +51,10 @@ def read_pause_snapshot(root: Path) -> dict[str, Any] | None:
 def paused(root: Path) -> bool:
     snapshot = read_pause_snapshot(root)
     return snapshot is None or snapshot["paused"]
+
+
+def paused_result(action: str | None = None) -> dict[str, Any]:
+    """Return no payload. Keep the local review client's explicit state contract."""
+    if action in ("reviews", "review_candidates"):
+        return {"paused": True, "state": "paused", "items": []}
+    return {"paused": True, "items": []}
