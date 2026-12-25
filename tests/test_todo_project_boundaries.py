@@ -86,3 +86,12 @@ def test_scoped_review_rejects_an_inferred_answer_and_blank_scope(board):
     assert review.page(project="paper-kites")["total"] == 0
     with pytest.raises(HubStoreError):
         review.page(project=" ")
+
+
+def test_casing_change_on_refusal_cannot_create_another_agent_assignment(board):
+    turn(board, 1, "POND-87 帮我安排布展。", "paper-kites")
+    turn(board, 2, "pond-87 不用帮我安排。", "paper-kites")
+    board.scan()
+    (item,) = board.listing()["items"]
+    assert item["status"] == "waiting" and not item["can_dispatch"]
+    assert item["evidence_count"] == 2 and item["latest"].startswith("pond-87")

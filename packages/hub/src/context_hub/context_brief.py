@@ -41,14 +41,14 @@ def brief_text(result: dict[str, Any], *, text_pins: TextPins = ()) -> str:
     rows = ["Evidence only. Availability unknown. Confirm actions."]
     for index, item in enumerate(result["items"]):
         flag = " [overlapping times]" if item.get("overlaps") else ""
+        end = f" to {item['until']}" if item.get("until") else ""
         if text_pins:
             ref, version = text_pins[index]
-            end = f" to {item['until']}" if item.get("until") else ""
             rows.append(
                 f"id={ref} stamp={version} {item['type']} {item['at']}{end}{flag} {compact_json(item['title'])}"
             )
         else:
-            rows.append(f"{item['type']} {item['at']}{flag} {item['title']}")
+            rows.append(f"{item['type']} {item['at']}{end}{flag} {item['title']}")
     return "\n".join(rows) if len(rows) > 1 else "No qualifying evidence in the selected window. Availability unknown."
 
 
@@ -91,18 +91,33 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
     if row["kind"] in ("reminder", "task"):
         if ctx.get("has_due_date") is False:
             return None
-        text = str(ctx.get("due") or ctx.get("due_date") or ctx.get("deadline") or "").strip()
-        if not text and ctx.get("has_due_date") is not True:
+        declarations = [str(ctx[k]).strip() for k in ("due", "due_date", "deadline") if ctx.get(k)]
+        if not declarations and ctx.get("has_due_date") is not True:
             return None
         due = end or (start if ctx.get("has_due_date") is True else 0)
         # A date-only deadline represents the whole civil day. Midnight
         # in a storage format is not an assertion that the task is overdue.
         try:
-            day = ctx.get("due_local_date")
-            if not day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-                day = text
-            if day or ctx.get("due_all_day") is True:
-                key = ctx.get("timezone")
+            day = str(ctx.get("due_local_date") or "").strip()
+            key = ctx.get("timezone")
+            timed = None
+            for text in declarations:
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                    if day and day != text:
+                        return None
+                    day = text
+                else:
+                    parsed = datetime.fromisoformat(text)
+                    if parsed.tzinfo is None or abs(parsed.timestamp() * 1000 - due) >= 1000:
+                        return None
+                    timed = timed or parsed
+            # A local date can describe a precise timestamp. It must never
+            # turn an expired appointment into an all-day reminder.
+            if day and timed:
+                local = timed.astimezone(ZoneInfo(str(key))) if key else timed
+                if local.date() != date.fromisoformat(day):
+                    return None
+            if (day and not timed) or ctx.get("due_all_day") is True:
                 if not day and not key:
                     return None
                 zone = ZoneInfo(str(key)) if key else None
@@ -114,10 +129,6 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
                 return row["brief_due"], {"type": "due", "at": date_due.isoformat()}
             if not now <= due < now + _DAY:
                 return None
-            if text:
-                parsed = datetime.fromisoformat(text)
-                if parsed.tzinfo is None or abs(parsed.timestamp() * 1000 - due) >= 1000:
-                    return None
             return due, {"type": "due", "at": _iso(due)}
         except (ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
             return None
@@ -137,7 +148,10 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
         zone = ctx.get("timezone")
         try:
             if ctx.get("start_local_date"):
-                info["at"] = date.fromisoformat(str(ctx["start_local_date"])).isoformat()
+                day = date.fromisoformat(str(ctx["start_local_date"]).strip())
+                if zone and datetime.fromtimestamp(start / 1000, ZoneInfo(str(zone))).date() != day:
+                    return None
+                info["at"] = day.isoformat()
             elif isinstance(zone, str) and zone:
                 info["at"] = datetime.fromtimestamp(start / 1000, ZoneInfo(zone)).date().isoformat()
             else:
@@ -272,7 +286,7 @@ def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, no
     """Another thread may supersede the last ask. Suppression never reveals its content."""
     from .todo_signals import ticket_refs
 
-    tickets = ticket_refs(text)
+    tickets = ticket_refs(text.upper())
     if not tickets:
         return False
     if len(tickets) != 1 or not row["project"]:
@@ -283,7 +297,7 @@ def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, no
     return bool(conn.execute(
         """SELECT 1 FROM raw_events WHERE project=? AND id<>? AND t_start BETWEEN ? AND ?
            AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
-           AND ((' ' || title || ' ') GLOB ? OR (' ' || body_text || ' ') GLOB ?
+           AND ((' ' || upper(title) || ' ') GLOB ? OR (' ' || upper(body_text) || ' ') GLOB ?
                 OR NULLIF(body_blob_sha256,'') IS NOT NULL)
            LIMIT 1""",
         (row["project"], row["id"], row["t_start"], now, pattern, pattern),

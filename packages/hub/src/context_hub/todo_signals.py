@@ -26,6 +26,7 @@ from .todo_model import Event, Kind, Owner, Pin, Record, Signal
 from .todo_replies import reply_reason
 
 _TICKET = re.compile(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9]{1,11}-[1-9]\d{0,7})(?![a-zA-Z0-9])")
+_FOLDED_TICKET = re.compile(_TICKET.pattern, re.I | re.ASCII)
 _NAMED = re.compile(r"(?:【([^】\n]{3,56})】|《([^》\n]{3,56})》)")
 _EXPIRES = re.compile(
     r"(?:链接|邀请|密码|验证码|优惠|地址|下载|文件|有效期).{0,18}(?:过期|失效|到期|有效)|到期时间|expires?|valid until",
@@ -307,6 +308,10 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
     shared = _clue(body)
     segments = [(0, len(body[:640]), body[:640])] if calendar else list(_segments(body))
     for start, end, text in segments:
+        # A differently cased ticket must not turn an explicit refusal
+        # into a fresh assignment. Never broaden positive grouping here.
+        if item["role"] == "self" and not calendar and declined_help(_FOLDED_TICKET.sub("", text)):
+            text = _FOLDED_TICKET.sub(lambda match: match.group().upper(), text)
         clue = _clue(text) or shared
         classified = _classify(item, text, clue)
         if not classified:

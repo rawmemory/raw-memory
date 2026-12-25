@@ -1,0 +1,89 @@
+"""Exercise calendar and owner reminders through the actual brief selection path."""
+
+from contextlib import closing
+from datetime import UTC, datetime
+
+import pytest
+
+from context_hub import context_brief
+from context_hub.store import HubStore, HubStoreError
+
+NOW = int(datetime(2026, 6, 4, 15, tzinfo=UTC).timestamp() * 1000)
+HOUR = 3_600_000
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(context_brief, "now_ms", lambda: NOW)
+    with closing(HubStore(tmp_path)) as hub:
+        yield hub
+
+
+def add(store, key, at, *, kind="task", end=None, text=None, tier="shareable", **context):
+    chat = kind == "chat_turn"
+    store.ingest_event({
+        "id": "ev_" + key,
+        "source": "ai_chat" if chat else "calendar.team",
+        "kind": kind,
+        "actor": "self" if chat else "owner",
+        "device_id": "local",
+        "project": "fixture",
+        "t_start": at,
+        "t_end": end if end is not None else at,
+        "valid_until": NOW + 72 * HOUR,
+        "privacy": {"tier": tier},
+        "context": ({"session_id": key, "role": "user", "origin": "user"} if chat else
+                    {"timezone": "UTC", **context}),
+        "content": {"title": text or key, "text": text or key},
+        "provenance": {"connector": "fixture", "source_id": key},
+    })
+
+
+@pytest.mark.parametrize("delta, fields", [
+    (-6, {"due_local_date": "2026-06-04", "due": "2026-06-04T09:00:00Z"}),
+    (1, {"due_all_day": True, "due": "2026-05-01T16:00:00Z"}),
+    (1, {"due_local_date": "2026-06-04", "deadline": "2026-06-05"}),
+    (1, {"due": "2026-06-04T16:00:00Z", "deadline": "2026-06-04T18:00:00Z"}),
+])
+def test_conflicting_or_expired_deadline_does_not_become_a_reminder(store, delta, fields):
+    add(store, "task", NOW + delta * HOUR, has_due_date=True, **fields)
+    assert not context_brief.build_brief(store)["items"]
+
+
+def test_local_date_hint_preserves_a_live_timed_deadline_and_a_true_date(store):
+    add(store, "timed", NOW + HOUR, due="2026-06-04T16:00:00Z", due_local_date="2026-06-04")
+    add(store, "day", NOW - HOUR, due_local_date=" 2026-06-04 ", has_due_date=True)
+    rows = {r["id"]: r["at"] for r in context_brief.build_brief(store)["items"]}
+    assert rows["ev_day"] == "2026-06-04"
+    assert datetime.fromisoformat(rows["ev_timed"]).timestamp() * 1000 == NOW + HOUR
+
+
+def test_brief_text_shows_end_time_even_without_short_aliases(store):
+    add(store, "appointment", NOW + HOUR, end=NOW + 2 * HOUR, kind="calendar_event")
+    brief = context_brief.build_brief(store, transport=True)
+    (appointment,) = brief["items"]
+    assert appointment["until"] in context_brief.brief_text(brief)
+    assert context_brief._fits(brief, 1000, True)
+
+
+@pytest.mark.parametrize("initial, correction", [("POND-87", "pond-87"), ("pond-87", "Pond-87")])
+def test_case_variant_withdrawal_suppresses_old_ask_and_pin(store, initial, correction):
+    add(store, "request", NOW - 60_000, kind="chat_turn", text=f"{initial} 帮我安排布展。")
+    add(store, "other", NOW - 30_000, kind="chat_turn", text="POND-870 不用帮我安排。")
+    (old,) = context_brief.build_brief(store, cloud=True)["items"]
+    assert old["id"] == "ev_request"
+    add(store, "stop", NOW - 5_000, kind="chat_turn", text=f"{correction} 不用帮我安排。", tier="local_only")
+    assert not context_brief.build_brief(store, cloud=True)["items"]
+    with pytest.raises(HubStoreError, match="Brief changed"):
+        context_brief.read_citation(store, old["id"], old["stamp"])
+
+
+def test_lowercase_refusal_is_not_a_fresh_request(store):
+    add(store, "stop", NOW - 60_000, kind="chat_turn", text="pond-87 不用帮我安排。")
+    assert not context_brief.build_brief(store)["items"]
+
+
+def test_explicit_calendar_zone_disagrees_with_the_declared_day(store):
+    add(store, "meeting", NOW + 2 * HOUR, kind="calendar_event", end=NOW + 4 * HOUR,
+        all_day=True, start_local_date="2026-05-01")
+    assert not context_brief.build_brief(store)["items"]
