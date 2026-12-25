@@ -284,7 +284,11 @@ def _resolve_echoes(entries: list, known: dict[str, _Entry]) -> None:
                 or (row.at, row.body, row.role, row.order) == (stamp, entry[4], entry[5], order)
             ):
                 matches.append((key, stamp, order))
-        if len(matches) == 1:
+        # Two earlier wire lines can carry one withdrawn ID. A tombstone
+        # identifies the turn, never a source line or another timestamp.
+        if len(matches) == 1 or (
+            matches and known[matches[0][0]].deleted and len({m[:2] for m in matches}) == 1
+        ):
             entry[0], entry[1], entry[6] = matches[0]
 
 
@@ -299,8 +303,8 @@ class _Observation(NamedTuple):
 
 
 def _accept(
-    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict[str, _Observation | None],
-    stats: Counter, counts: Counter, deferred: list | None = None,
+    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict[str, _Observation],
+    repeats: dict[str, int | None], stats: Counter, counts: Counter, deferred: list | None = None,
 ) -> None:
     for entry in entries:
         key, stamp, sub, owner, digest, role, order, *alternate = entry
@@ -321,19 +325,24 @@ def _accept(
             row = known.get(key)
         observed = _Observation(stamp, digest, role, order, sub, owner, reused)
         if key in seen:
+            # Keep the first timestamp for routing independent user steps
+            # even when revisions conflict. Only repeated keys need state.
+            copies = repeats.get(key, 0)
+            if copies is None:
+                continue
             prior = seen[key]
-            if prior is not None:
-                if prior == observed:
-                    stats["duplicate"] += 1
-                else:
-                    # Conflicting revisions have no unambiguous receipt.
-                    # Remove exactly the contribution from the first file.
-                    old_stats, old_counts = Counter(), Counter()
-                    _score(prior, row, dates, old_stats, old_counts)
-                    stats.subtract(old_stats)
-                    counts.subtract(old_counts)
-                    stats["identity_conflicts"] += 1
-                    seen[key] = None
+            if prior == observed:
+                repeats[key] = copies + 1
+                stats["duplicate"] += 1
+            else:
+                # Remove the original score and any copies already counted.
+                old_stats, old_counts = Counter(), Counter()
+                _score(prior, row, dates, old_stats, old_counts)
+                stats.subtract(old_stats)
+                counts.subtract(old_counts)
+                stats["identity_conflicts"] += 1
+                stats["duplicate"] -= copies
+                repeats[key] = None
             continue
         seen[key] = observed
         _score(observed, row, dates, stats, counts)
@@ -380,22 +389,23 @@ def compare(
     finally:
         db.rollback()
     seen = {}
+    repeats = {}
     deferred = []
     receipts = (
         audit._receipts(root, jobs, start, end) if provider == "codex"
         else _others(root, jobs, start, end, provider, connector, signatures)
     )
     for job, receipt in zip(jobs, receipts, strict=True):
-        if isinstance(receipt, str):
-            stats[receipt] += 1
-            continue
         # Recheck after any wait for preceding files. Do not count stale input.
         try:
-            if not _stable(job, signatures):
+            if receipt == "changed_during_read" or not _stable(job, signatures):
                 stats["changed_during_read"] += 1
                 continue
         except OSError:
             stats["read_errors"] += 1
+            continue
+        if isinstance(receipt, str):
+            stats[receipt] += 1
             continue
         malformed, facts, pending, missing_clock = receipt
         stats["compared"] += 1
@@ -404,8 +414,8 @@ def compare(
         stats["invalid_times"] += missing_clock
         if provider == "codex":
             _resolve_echoes(facts, known)
-        _accept(facts, known, dates, seen, stats, counts, deferred)
-    _accept(deferred, known, dates, seen, stats, counts)
+        _accept(facts, known, dates, seen, repeats, stats, counts, deferred)
+    _accept(deferred, known, dates, seen, repeats, stats, counts)
     if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
         stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
         stats["order_gaps"] = stats["order_compared"] - stats["order_matched"]

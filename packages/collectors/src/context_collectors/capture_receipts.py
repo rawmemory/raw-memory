@@ -65,6 +65,18 @@ def _transcripts(db: sqlite3.Connection) -> dict[str, int]:
     return known
 
 
+def _withdrawn_recording(db: sqlite3.Connection, key: str, rid: str) -> bool:
+    # The live recording index folds ASCII case, but a cold replay retains
+    # only case-sensitive native keys. Try exact spellings before the fold.
+    for source_id in dict.fromkeys((rid, key)):
+        digests = tuple(native_key({"source": "voice", "provenance": {
+            "connector": connector, "source_id": source_id,
+        }}) for connector in RECORDING_TRANSPORTS)
+        if db.execute("SELECT 1 FROM replay_tombstones WHERE key IN (?,?,?) LIMIT 1", digests).fetchone():
+            return True
+    return False
+
+
 def _unavailable(folder: Path) -> str:
     # An owner may sync recordings exclusively through the cloud transport.
     # Distinguish a missing inbox from an unsafe or unreadable directory.
@@ -86,7 +98,15 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
     counts = _counts()
     result = {"unit": "inbox_transcript_receipt", "counts": counts, "sources": stats}
     known = _transcripts(db)
-    receipts = capture_voice_history.history(root, db, known, _MAX_FILES)
+    withdrawals = db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone()
+    if withdrawals:
+        withdrawals = db.execute("SELECT 1 FROM replay_tombstones LIMIT 1").fetchone()
+
+    def observe(key: str, rid: str) -> None:
+        if withdrawals and key not in known and _withdrawn_recording(db, key, rid):
+            known[key] = 1
+
+    receipts = capture_voice_history.history(root, db, known, _MAX_FILES, observe)
     if receipts:
         result["cloud_receipts"] = receipts
     if not safe_directory(folder):
@@ -138,16 +158,19 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
         except (OSError, ValueError, TypeError, RecursionError, OverflowError):
             stats["read_errors"] += 1
             continue
+        in_window = start <= stamp <= end
+        if in_window:
+            assets = cur.get("assets")
+            if "assets" in cur and (not isinstance(assets, dict) or assets != sibling_assets(path, inbox=True)):
+                stats["pending_or_changed"] += 1
+                continue
         stats["compared"] += 1
         if stamp <= 0:
             stats["invalid_times"] += 1
             continue
-        if not start <= stamp <= end:
+        if not in_window:
             continue
-        assets = cur.get("assets")
-        if "assets" in cur and (not isinstance(assets, dict) or assets != sibling_assets(path, inbox=True)):
-            stats["pending_or_changed"] += 1
-            continue
+        observe(key, rid)
         if "assets" not in cur:
             unsigned.add(key)
         observation = stamp, inbox_outcome(cur)
@@ -270,7 +293,7 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
                 continue
             if not start <= stamp <= end:
                 continue
-            if key not in retained or key in unsupported:
+            if key not in retained:
                 stats["filtered"] += 1
                 continue
             sid = f"{device}:{key}"
@@ -282,7 +305,9 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
                 }})
                 if db.execute("SELECT 1 FROM replay_tombstones WHERE key=?", (digest,)).fetchone():
                     deleted = 1
-            if deleted is None and not clipcontext._possible_payload(item):
+            # Unsupported revisions keep the earlier copy in the inventory.
+            # Only an unknown ID with no usable payload is a filtered item.
+            if deleted is None and (key in unsupported or not clipcontext._possible_payload(item)):
                 stats["filtered"] += 1
                 continue
             stats["retained"] += 1

@@ -178,3 +178,16 @@ def test_legacy_inventory_counts_only_provably_unsupported_payloads_as_filtered(
     assert result["counts"] == dict(eligible=4, matched=0, deleted=1, time_only=0, unmatched=3)
     assert result["sources"]["filtered"] == 2 and result["sources"]["retained"] == 4
     assert hub.list_collector_checkpoints() == before
+
+
+def test_retained_metadata_keeps_prior_receipts_and_withdrawals(clipboard):
+    hub, _, sync, publish, now = clipboard
+    image = _copy(now, "image", contents=[{"type": "public.png"}], pin="board")
+    publish(1, _copy(now, "saved", title="Example") + _copy(now, "removed", title="Gone") + image)
+    assert sync().created == 3
+    hub.delete_raw_by_source("clipboard", "clipcontext", "unit:removed")
+    publish(2, _copy(now, "saved") + _copy(now, "removed") + _copy(now, "never") + image)
+    assert sync().revoked == 0
+    result = capture_audit.compare_capture(hub.data_dir, "clipboard")
+    assert result["counts"] == dict(eligible=3, matched=2, deleted=1, time_only=0, unmatched=0)
+    assert result["sources"]["filtered"] == 1

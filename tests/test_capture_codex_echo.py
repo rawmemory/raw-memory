@@ -125,3 +125,31 @@ def test_worker_rejects_unbounded_or_unverifiable_echoes(copies):
     row = ["a" * 64, 10000, False, True, "b" * 64, "user", 3, copies]
     with pytest.raises(ValueError):
         _validate(json.dumps([0, [row], 0, 0]).encode(), 1, 10001)
+
+
+def test_two_wire_lines_can_have_the_same_single_withdrawal(history):
+    now, file, store, sync = history
+    for _ in range(2):
+        _line(file, "event_msg", now, type="user_message", message="One withdrawn item")
+    assert sync().created == 1
+    store.delete_raw(store.list_raw()[0]["id"])
+    _native(file, now + 1, "One withdrawn item")
+    assert sync().events_emitted == 0
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["counts"] == dict(eligible=1, matched=0, deleted=1, time_only=0, unmatched=0)
+
+
+@pytest.mark.parametrize("failure", ["incomplete_read", "read_errors"])
+def test_source_changed_while_waiting_for_failed_reader(history, monkeypatch, failure):
+    now, file, store, sync = history
+    _line(file, "event_msg", now, type="user_message", message="Initial sample")
+    assert sync().created == 1
+
+    def failed(*args):
+        _line(file, "event_msg", now + 1, type="user_message", message="Late sample")
+        yield failure
+
+    monkeypatch.setattr(capture_audit, "_receipts", failed)
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["sources"].get("changed_during_read") == 1
+    assert not result["sources"].get(failure) and not result["counts"]["eligible"]

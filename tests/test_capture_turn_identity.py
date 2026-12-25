@@ -102,3 +102,33 @@ def test_distinct_source_orders_for_same_turn_are_ambiguous(archive, tmp_path):
     result = capture_audit.compare_capture(store.data_dir, "ai_chat", provider="claude")
     assert result["status"] == "partial" and result["sources"]["identity_conflicts"] == 1
     assert result["counts"]["eligible"] == 0 and result["sources"]["order_compared"] == 0
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_primary_conflict_does_not_hide_unindexed_reused_step(archive, tmp_path, reverse):
+    store, sync, at = archive
+    name = "unit/.system_generated/logs/transcript.jsonl"
+    first, second = tmp_path / "primary" / name, tmp_path / "secondary" / name
+    item = {"step_index": 2, "type": "USER_INPUT", "content": "Initial", "created_at": at}
+    _write(first, item)
+    assert sync().created == 1
+    _write(second, {**item, "content": "Conflict"}, {**item, "content": "Independent", "created_at": at + 10})
+    os.utime(second, times=(time.time(), first.stat().st_mtime + (5 if reverse else -5)))
+    _pin(store, "antigravity", second)
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat", provider="antigravity")
+    assert result["sources"]["identity_conflicts"] == 1
+    assert result["counts"] == dict(eligible=1, matched=0, deleted=0, unmatched=1, time_only=0)
+    assert result["sources"]["owner_unmatched"] == result["sources"]["reused_steps"] == 1
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_conflicted_turn_cannot_leave_order_dependent_duplicates(archive, tmp_path, reverse):
+    store, _, at = archive
+    for i, text in enumerate(["Same", "Same", "Different"]):
+        path = tmp_path / "claude" / f"{i}.jsonl"
+        _write(path, _user(at, text))
+        os.utime(path, times=(time.time(), at / 1000 + (-i if reverse else i)))
+        _pin(store, "claude", path)
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat", provider="claude")
+    assert result["sources"]["identity_conflicts"] == 1
+    assert result["counts"]["eligible"] == result["sources"].get("duplicate", 0) == 0
