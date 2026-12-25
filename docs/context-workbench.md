@@ -16,7 +16,11 @@ to stop. No collector, desktop installation or existing configuration is changed
 uv run python scripts/try_work_inventory.py --open
 ```
 
-1. Select POND-87 and open 交回原会话. Check the target and cross-session
+1. Select POND-87 and open 交回原会话. The latest request heads the card.
+   The first request remains visible under 原任务 and still matches search.
+   This presentation applies to clear, short revisions or waits from the owner.
+   It leaves manually edited headings and unresolved changes alone. Verify
+   the complete current instructions in the preview. Check the target and cross-session
    evidence. Session A wrote three titles. B asks to keep only the second and
    turn it into an English question. Close the preview. There should be no attempt.
 2. Preview again, confirm, and inspect the **simulated** artifact. Approve or

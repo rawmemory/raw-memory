@@ -66,6 +66,9 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   entries to 48 candidates. Prioritize the nearest occupied slot, the first overlapping pair
   and the earliest due item only after project, visibility and query filtering. A collision
   requires both citations on the same page. Availability always remains unknown.
+  A work card may lead with a complete, current owner amendment or waiting
+  condition (`show_revision`). Preserve the original title, search, preview and
+  send contract. Never promote unverified, proposed or withdrawn text.
   The compact profile keeps its existing tools. Owner health includes withheld counts, collector
   status and last checkpoint. Days without observations do not prove a missed event.
 - Pin scope (`since_ms` inclusive, `until_ms` exclusive, canonical project, source,

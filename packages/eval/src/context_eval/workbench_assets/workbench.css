@@ -15722,6 +15722,8 @@
   }
   .td-detail h2, .td-start h2 { font-size: 22px; font-weight: 610; margin: 10px 0 18px; letter-spacing: -.3px; line-height: 1.45; }
   .td-detail p, .td-dbody p { margin: 7px 0; color: var(--fg-2); line-height: 1.65; }
+  .td-detail .td-original { color: var(--muted); margin: -10px 0 18px; font-size: 13px; overflow-wrap: anywhere; }
+  .td-original span { margin-right: 6px; }
   .td-facts {
     display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 20px;
     font-size: 13px; line-height: 1.65; margin: 8px 0 16px; color: var(--fg);

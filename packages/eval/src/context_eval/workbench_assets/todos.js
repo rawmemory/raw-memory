@@ -62,7 +62,8 @@
   const icon = path => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" aria-hidden="true"><path d="${path}"/></svg>`;
   const button = (act,text,style="tonal",attrs="") => `<button type="button" class="md-btn md-btn--${style}" data-td="${act}" ${attrs}>${text}</button>`;
   const options = (choices,key) => Object.entries(choices).map(([k,v])=>`<option value="${e(k)}" ${key===k?"selected":""}>${e(v)}</option>`).join("");
-  const title = c => nice(c.title,150) || "未命名事项";
+  const revised = c => c.show_revision && !c.unavailable && !c.needs_review && c.next_step;
+  const title = c => revised(c) || nice(c.title,150) || "未命名事项";
   const triage = x => priority.includes(x.status) ? "open" : ["reported","verify"].includes(x.status) ? "verify" : "history";
   const due = c => c.trigger || (c.due_ms ? date(c.due_ms,true) : c.due) || (c.proposed_ms?date(c.proposed_ms,true)+" · 待定":"");
   const source = x => sources[x] || x || "未知来源";
@@ -163,7 +164,8 @@
     list.innerHTML=items.slice(0,pageSize).map((c,i)=>{
       const head=(mode==="open" && c.status!==items[i-1]?.status)?
         `<h2 class="td-group">${e(status[c.status])} <span>${items.filter(v=>v.status===c.status).length}</span></h2>`:"";
-      const desc=due(c) || (c.next_step!==c.title ? c.next_step : c.latest!==c.title ? c.latest : "");
+      const desc=revised(c)?(!c.trigger&&due(c) || "原任务 · "+c.title):
+        due(c) || (c.next_step!==c.title ? c.next_step : c.latest!==c.title ? c.latest : "");
       return head+`<button type="button" data-td="pick" class="td-row" data-id="${e(c.id)}" aria-current="${c.id===selected}">
         <span class="td-row-meta"><span>${e(c.project||"未归项目")}${mode!=="open"?" · "+e(status[c.status]):""}</span>
         <time>${e(date(c.last_ms||c.changed))}</time></span>
@@ -294,7 +296,9 @@
     } else if (root.dataset.trial==="local" && c.status==="agent") {
       actions='<span class="td-meta">试用中已关闭派发</span>';
     }
-    if (c.manual!=="taken") actions+=button("take","我来做",actions?"outlined":"filled");
+    if (c.manual!=="taken") {
+      actions+=button("take",c.status==="self"?"确认由我负责":"我来做",actions?"outlined":"filled");
+    }
     if (latest?.status!=="review") actions+=button("done",c.status==="reported"?"我已核实完成":"标记完成","tonal");
     actions+=button("edit","纠正","text")+button("manage","更多","text");
     return actions;
@@ -351,6 +355,7 @@
       <div class="td-overline"><span>${e(c.project||"未归项目")}</span>
         <strong class="${["unknown","blocked","verify"].includes(c.status)?"td-warning":c.status==="done"?"td-ok":""}">${e(status[c.status])}</strong></div>
       <h2>${e(title(c))}</h2>
+      ${revised(c)?`<p class="td-original"><span>原任务</span> ${e(c.title)}</p>`:""}
       ${c.conflicts?.length?`<p class="td-warning">另一条变更可能影响这件事。请核对后再继续。</p>
         <div class="td-actions">${c.conflicts.filter(id=>data.items.some(i=>i.id===id)).map((id,i)=>button("conflict","查看可能的变更"+(i?" "+(i+1):""),"tonal",`data-id="${e(id)}"`)).join("")}</div>`:""}
       ${incomplete?'<p class="td-warning">材料还未核对完。请先完成整理再交给会话。</p>':""}
@@ -359,7 +364,7 @@
         <dt>${c.trigger?"等待条件":c.proposed_ms?"拟定时间":c.due_ms?"约定时间":"时间"}</dt><dd>${e(due(c)||"未约定")}${c.due && c.due_origin?` <span>据 ${date(c.due_origin)} 原文</span>`:""}</dd>
         ${c.deliverable&&c.deliverable!==c.title?`<dt>交付物</dt><dd>${e(c.deliverable)}</dd>`:""}
         ${c.acceptance?`<dt>验收要求</dt><dd>${e(c.acceptance)}</dd>`:""}</dl>
-        ${!closed.includes(c.status) && c.next_step&&c.next_step!==c.title?`<div class="td-next"><h3>下一步</h3><p>${e(c.next_step)}</p></div>`:""}
+        ${!revised(c)&&!closed.includes(c.status) && c.next_step&&c.next_step!==c.title?`<div class="td-next"><h3>下一步</h3><p>${e(c.next_step)}</p></div>`:""}
         ${changed?`<p class="td-change"><strong>${e(verbs[c.reason]||"最新变化")}</strong> ${e(nice(c.latest,240))}</p>`:""}
         ${c.status==="reported"?'<p class="td-warning">原文提到交付，尚未核对产物。请先查看依据。</p>':c.needs_review?'<p class="td-warning">责任人、状态或来源还有疑点。核实后才能交给会话。</p>':""}
         ${c.status==="elapsed"?'<p class="td-meta">这段日程的时间已过，未核实是否参加。</p>':""}
