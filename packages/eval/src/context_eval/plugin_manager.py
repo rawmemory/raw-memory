@@ -1943,7 +1943,8 @@ class PluginManager:
     ) -> bool:
         """Return True iff `incoming` is an authorized same-namespace replacement for `installed`.
 
-        Authorized cases (strictly scoped to the identical `source_namespace`):
+        Authorized cases (strictly scoped to the identical `source_namespace` and never allowing
+        schema-version downgrades `incoming.schema_version < installed.schema_version`):
           1. Explicit `replaces` metadata in `incoming.replaces` naming `installed.id`.
           2. Same-family legacy schema upgrade (`installed.schema_version < incoming.schema_version`)
              where `incoming.id` is a canonical specialization of `installed.id` for the same
@@ -1952,6 +1953,8 @@ class PluginManager:
         Unrelated plugins claiming the same namespace are strictly rejected.
         """
         if incoming.id == installed.id or incoming.source_namespace != installed.source_namespace:
+            return False
+        if incoming.schema_version < installed.schema_version:
             return False
         if installed.id in incoming.replaces:
             return True

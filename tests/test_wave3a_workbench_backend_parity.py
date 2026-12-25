@@ -791,6 +791,22 @@ def test_unrelated_namespace_collisions_and_downgrades_strictly_rejected(tmp_pat
     with pytest.raises(ValueError, match="already claimed"):
         pm.install_from_local_dir(v1_lark)
 
+    # 4b. Downgrade (v1 -> v2) MUST remain rejected even when v1 explicitly declares `replaces=[v2_id]`!
+    v1_lark_replaces_v2 = _write_plugin(
+        tmp_path / "v1_lark_replaces_v2",
+        plugin_id="rawmemory-connector-lark-downgrade",
+        name="Legacy Downgrade Attempt",
+        source_namespace="im.lark",
+        schema_version=1,
+        replaces=["rawmemory-connector-lark-im"],
+    )
+    with pytest.raises(ValueError, match="already claimed"):
+        pm.install_from_local_dir(v1_lark_replaces_v2)
+    with pytest.raises(ValueError, match="already claimed"):
+        pm.install_from_zip_bytes(_zip_dir_bytes(v1_lark_replaces_v2))
+    assert pm._plugin_dir("rawmemory-connector-lark-im").is_dir()
+    assert not pm._plugin_dir("rawmemory-connector-lark-downgrade").exists()
+
     # 5. Same schema_version (v2 -> v2) without explicit `replaces` MUST be rejected
     v2_alpha = _write_plugin(
         tmp_path / "v2_alpha",
