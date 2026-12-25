@@ -587,9 +587,9 @@ def _visit_rows(
             (after_id, _POSITION_WINDOW),
         ).fetchall()
         saved = meta.get("positions") or {}
-        if len(rows) == _POSITION_WINDOW and saved and not any(str(row[0]) in saved for row in rows):
-            # A backdated restart can already have more than one window of
-            # rows. Probe only previously observed IDs below this tail.
+        if len(rows) == _POSITION_WINDOW and saved and saved.get(str(rows[0][0])) != rows[0][1]:
+            # A changed tail can indicate a partial or a full restart. Probe
+            # the retained head even when the tail overlaps a changed ID.
             head = tuple(islice(saved, _POSITION_WINDOW))
             slots = ",".join("?" for _ in head)
             rows.extend(conn.execute(
@@ -598,10 +598,10 @@ def _visit_rows(
             ))
         anchor = meta.get("anchor_raw")
         high = meta.get("last_visit_raw") or anchor
-        changed = []
+        earliest_change = None
         shared = 0
         if not rows and not conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-            changed.append(f"empty:{after_id}:{anchor}")
+            earliest_change = (0, f"empty:{after_id}:{anchor}")
         for vid, value in rows:
             if not isinstance(value, (int, float)) or not 0 < value < _NATIVE_END[engine]:
                 continue
@@ -611,10 +611,15 @@ def _visit_rows(
                 break
             if (prev is not None or vid == after_id or meta.get("database_replaced")
                     or (isinstance(high, (int, float)) and value > high)):
-                changed.append(f"{vid}:{value}")
-        if changed:
-            meta["reset"] = hashlib.sha256(changed[-1].encode()).hexdigest()[:16]
+                earliest_change = (vid, f"{vid}:{value}")
+        if earliest_change:
+            first_id, identity = earliest_change
+            meta["reset"] = hashlib.sha256(identity.encode()).hexdigest()[:16]
             after_id = shared
+            if first_id and saved and not meta.get("database_replaced"):
+                # A gap between windows is not proof of reuse. Replaying that
+                # gap under a fresh identity would undo prior owner controls.
+                after_id = max(shared, first_id - 1)
             # With a legacy checkpoint, ordinary expiry may have removed all
             # comparable records. Preserve its time floor unless replacement is proven.
             if not shared and rows and not saved and not meta.get("database_replaced") and high:
@@ -622,7 +627,8 @@ def _visit_rows(
             # A second tail replacement must still recognize the shared
             # prefix. Re-emitting it under a fresh generation defeats deletes.
             survivors = {key: value for key, value in saved.items() if int(key) <= shared}
-            meta.update(last_visit_id=after_id, anchor_raw=survivors.get(str(shared)), positions=survivors)
+            boundary = next((value for vid, value in rows if vid == after_id), None)
+            meta.update(last_visit_id=after_id, anchor_raw=boundary, positions=survivors)
     return conn.execute(sql, (since, after_id, limit)).fetchall()
 
 
