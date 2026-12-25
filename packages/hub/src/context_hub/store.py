@@ -848,6 +848,26 @@ class _ReadSnapshot(threading.local):
 class HubStore:
     """Unified L0-L3 storage engine for Context Hub v2."""
 
+    # WAL & write-lock stability tuning (prevents multi-hundred-MB WAL growth and 45s lock storms)
+    SQLITE_WAL_AUTOCHECKPOINT_PAGES: int = 2000
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES: int = 64 * 1024 * 1024
+    SQLITE_WAL_PASSIVE_CHECKPOINT_BYTES: int = 32 * 1024 * 1024
+    SQLITE_WAL_PASSIVE_CHECKPOINT_INTERVAL_S: float = 60.0
+    SQLITE_WAL_PASSIVE_CHECKPOINT_COOLDOWN_S: float = 15.0
+    SQLITE_WAL_PASSIVE_CHECKPOINT_COMMITS: int = 250
+
+    # Truthful context health staleness & daemon degradation constants
+    _HIGH_FREQ_STALE_SOURCES: frozenset[str] = frozenset(
+        {"clipboard", "browser", "window", "ai_chat"}
+    )
+    _HIGH_FREQ_STALE_DAYS: int = 3
+    _NARRATIVE_STALE_DAYS: int = 7
+    _LIVE_STATE_STALE_DAYS: int = 14
+    _DEGRADED_DAEMON_STATUSES: frozenset[str] = frozenset(
+        {"degraded", "error", "failed", "permission_required", "unhealthy"}
+    )
+    _OK_DAEMON_STATUSES: frozenset[str] = frozenset({"ok", "healthy", "running"})
+
     def __init__(
         self,
         data_dir: Path,
@@ -870,6 +890,9 @@ class HubStore:
         self._batch = _WriteBatch()
         self._read_snapshot = _ReadSnapshot()
         self._withdrawal_pending: set[sqlite3.Connection] = set()
+        self._wal_checkpoint_lock = threading.Lock()
+        self._last_wal_checkpoint_mono: float = 0.0
+        self._write_commits_since_checkpoint: int = 0
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
@@ -903,11 +926,13 @@ class HubStore:
             self._migration_dropped_indexes = self._migrate_schema(mem)
             self._mem_conn = mem
         elif not read_only:
-            init_conn = sqlite3.connect(str(self.db_path), timeout=20, isolation_level=None)
+            init_conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
             try:
+                init_conn.execute("PRAGMA busy_timeout=30000")
                 init_conn.execute("PRAGMA journal_mode=WAL")
-                init_conn.execute("PRAGMA synchronous=NORMAL")
-                init_conn.execute("PRAGMA foreign_keys=ON")
+                self._apply_sqlite_connection_pragmas(
+                    init_conn, write=True, busy_timeout_ms=30000
+                )
                 init_conn.executescript(_SCHEMA_SQL)
                 self._migration_dropped_indexes = self._migrate_schema(init_conn)
             finally:
@@ -1305,11 +1330,13 @@ class HubStore:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         _register_read_functions(conn, blobs=self.blobs)
+        committed_write = False
         try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            if batch:
-                conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
+            self._apply_sqlite_connection_pragmas(
+                conn,
+                write=write,
+                busy_timeout_ms=2000 if write else 30000,
+            )
             if write:
                 self._begin_with_retry(conn, budget_s=45.0)
             else:
@@ -1317,11 +1344,124 @@ class HubStore:
             conn.execute("PRAGMA busy_timeout=30000")
             yield conn
             conn.commit()
+            committed_write = write
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
+        else:
+            if committed_write:
+                self._maybe_passive_wal_checkpoint(conn)
         finally:
             conn.close()
+
+    @classmethod
+    def _apply_sqlite_connection_pragmas(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        write: bool,
+        busy_timeout_ms: int = 30000,
+    ) -> None:
+        """Apply consistent per-connection WAL stability and foreign-key pragmas."""
+        conn.execute(f"PRAGMA busy_timeout={max(0, int(busy_timeout_ms))}")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA foreign_keys=ON")
+        if write:
+            # Per-connection in SQLite: NORMAL is crash-safe in WAL mode and avoids
+            # per-commit fsync lock storms on multi-GB databases.
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA wal_autocheckpoint={int(cls.SQLITE_WAL_AUTOCHECKPOINT_PAGES)}")
+            conn.execute(f"PRAGMA journal_size_limit={int(cls.SQLITE_JOURNAL_SIZE_LIMIT_BYTES)}")
+
+    def _wal_file_size_bytes(self) -> int:
+        if self.in_memory:
+            return 0
+        wal_path = Path(f"{self.db_path}-wal")
+        with suppress(OSError):
+            if wal_path.is_file() and not wal_path.is_symlink():
+                return int(wal_path.stat().st_size)
+        return 0
+
+    def _maybe_passive_wal_checkpoint(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        force: bool = False,
+    ) -> dict[str, int] | None:
+        """Run a non-blocking PASSIVE WAL checkpoint periodically or when WAL grows large."""
+        if self.in_memory or self.read_only:
+            return None
+        now_mono = time.monotonic()
+        should_run = False
+        with self._wal_checkpoint_lock:
+            self._write_commits_since_checkpoint += 1
+            elapsed = now_mono - self._last_wal_checkpoint_mono
+            if force:
+                should_run = True
+            elif elapsed >= self.SQLITE_WAL_PASSIVE_CHECKPOINT_COOLDOWN_S:
+                wal_bytes = self._wal_file_size_bytes()
+                if wal_bytes >= self.SQLITE_WAL_PASSIVE_CHECKPOINT_BYTES or (
+                    self._write_commits_since_checkpoint >= self.SQLITE_WAL_PASSIVE_CHECKPOINT_COMMITS
+                    and elapsed >= self.SQLITE_WAL_PASSIVE_CHECKPOINT_INTERVAL_S
+                ):
+                    should_run = True
+            if should_run:
+                self._last_wal_checkpoint_mono = now_mono
+                self._write_commits_since_checkpoint = 0
+        if not should_run:
+            return None
+        with suppress(sqlite3.Error):
+            # PASSIVE never blocks concurrent readers or writers and never invokes busy_handler.
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if row is not None:
+                return {
+                    "busy": int(row[0] or 0),
+                    "log_frames": int(row[1] or 0),
+                    "checkpointed_frames": int(row[2] or 0),
+                }
+        return None
+
+    def checkpoint_wal(self, *, mode: str = "PASSIVE") -> dict[str, Any]:
+        """Explicitly run a validated SQLite WAL checkpoint (`PASSIVE` by default, non-blocking)."""
+        norm_mode = str(mode or "PASSIVE").strip().upper()
+        if norm_mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise HubStoreError(f"Unsupported WAL checkpoint mode: {mode!r}", status=400)
+        if self.read_only:
+            raise HubStoreError("HubStore is open in read-only mode", status=403)
+        if self.in_memory:
+            return {
+                "ok": True,
+                "mode": norm_mode,
+                "busy": 0,
+                "log_frames": 0,
+                "checkpointed_frames": 0,
+                "wal_bytes_before": 0,
+                "wal_bytes_after": 0,
+            }
+        before_bytes = self._wal_file_size_bytes()
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        try:
+            self._apply_sqlite_connection_pragmas(conn, write=True, busy_timeout_ms=5000)
+            row = conn.execute(f"PRAGMA wal_checkpoint({norm_mode})").fetchone()
+            busy = int(row[0] or 0) if row is not None else 0
+            log_frames = int(row[1] or 0) if row is not None else 0
+            checkpointed_frames = int(row[2] or 0) if row is not None else 0
+            with self._wal_checkpoint_lock:
+                self._last_wal_checkpoint_mono = time.monotonic()
+                self._write_commits_since_checkpoint = 0
+        finally:
+            conn.close()
+        after_bytes = self._wal_file_size_bytes()
+        return {
+            "ok": busy == 0,
+            "mode": norm_mode,
+            "busy": busy,
+            "log_frames": log_frames,
+            "checkpointed_frames": checkpointed_frames,
+            "wal_bytes_before": before_bytes,
+            "wal_bytes_after": after_bytes,
+        }
 
     @staticmethod
     def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
@@ -1334,7 +1474,7 @@ class HubStore:
         conn: sqlite3.Connection,
         *,
         budget_s: float = 45.0,
-        max_attempts: int = 12,
+        max_attempts: int = 24,
     ) -> None:
         deadline = time.monotonic() + max(0.0, float(budget_s))
         for attempt in range(max(1, int(max_attempts))):
@@ -1349,7 +1489,7 @@ class HubStore:
                     or remaining <= 0
                 ):
                     raise
-                delay = min(1.5, 0.12 * (2**attempt)) + random.uniform(0.01, 0.08)
+                delay = min(0.75, 0.08 * (1.6**attempt)) + random.uniform(0.01, 0.06)
                 time.sleep(min(delay, remaining))
 
     def _seed_default_privacy_rules(self, conn: sqlite3.Connection) -> None:
@@ -14238,6 +14378,168 @@ class HubStore:
             )
         return indexed
 
+    def _read_plugin_daemon_health(self, plugin_id: str) -> dict[str, Any] | None:
+        """Safely read `<data_dir>/plugin_state/<plugin_id>/daemon_health.json` (rejecting symlinks)."""
+        if self.in_memory:
+            return None
+        pid = str(plugin_id or "").strip()
+        if not pid or pid.startswith(".") or "/" in pid or "\\" in pid or ".." in pid or "\x00" in pid:
+            return None
+        state_root = self.data_dir / "plugin_state"
+        pdir = state_root / pid
+        hpath = pdir / "daemon_health.json"
+        if state_root.is_symlink() or pdir.is_symlink() or hpath.is_symlink():
+            return None
+        if not hpath.is_file():
+            return None
+        try:
+            if hpath.stat().st_size > 65_536:
+                return None
+            parsed = json.loads(hpath.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @classmethod
+    def _classify_daemon_health(
+        cls,
+        health: dict[str, Any] | None,
+    ) -> tuple[bool, str | None, str]:
+        """Classify persistent `daemon_health.json` telemetry into `(is_degraded, status, error_code)`."""
+        if not isinstance(health, dict) or not health:
+            return False, None, ""
+        status = str(health.get("status") or "").strip().lower()
+        error_code = str(health.get("last_error_code") or "").strip()
+        if bool(health.get("paused", False)) or status == "paused":
+            return False, "paused", ""
+        try:
+            delivery_failures = int(health.get("consecutive_delivery_failures") or 0)
+        except (TypeError, ValueError):
+            delivery_failures = 0
+        if status in cls._DEGRADED_DAEMON_STATUSES:
+            return True, status, error_code
+        if error_code and status not in cls._OK_DAEMON_STATUSES:
+            return True, status or "degraded", error_code
+        if delivery_failures >= 3:
+            return True, status or "degraded", error_code or "delivery_failures"
+        return False, status or "ok", error_code
+
+    def _discover_plugins_for_health(self, raw_sources: set[str]) -> list[dict[str, Any]]:
+        """Discover installed plugins & daemon health when `get_context_health(plugins=None)` is called."""
+        if self.in_memory:
+            return []
+        discovered: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        plugins_dir = self.data_dir / "plugins"
+        state_path = self.data_dir / "plugins_state.json"
+        state_obj: dict[str, Any] | None = None
+        if state_path.is_file() and not state_path.is_symlink():
+            loaded, is_corrupt = read_json_dict_safe(state_path)
+            if not is_corrupt and isinstance(loaded, dict):
+                state_obj = loaded
+        enabled_map = state_obj.get("enabled") if isinstance(state_obj, dict) else None
+        last_syncs = state_obj.get("last_syncs") if isinstance(state_obj, dict) else None
+        last_runs = state_obj.get("last_runs") if isinstance(state_obj, dict) else None
+
+        has_installed_manifests = False
+        if plugins_dir.is_dir() and not plugins_dir.is_symlink():
+            with suppress(OSError):
+                for entry in sorted(plugins_dir.iterdir()):
+                    if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    mpath = entry / "manifest.json"
+                    if mpath.is_symlink() or not mpath.is_file():
+                        continue
+                    try:
+                        manifest = json.loads(mpath.read_text(encoding="utf-8", errors="replace"))
+                    except (OSError, ValueError, TypeError):
+                        continue
+                    if not isinstance(manifest, dict):
+                        continue
+                    pid = str(manifest.get("id") or entry.name).strip()
+                    ns = str(manifest.get("source_namespace") or "").strip().lower()
+                    if not pid or not ns:
+                        continue
+                    has_installed_manifests = True
+                    seen_ids.add(pid)
+                    if isinstance(enabled_map, dict):
+                        enabled = bool(enabled_map.get(pid, False))
+                    else:
+                        enabled = True
+                    last_run = None
+                    if isinstance(last_syncs, dict) and isinstance(last_syncs.get(pid), dict):
+                        last_run = last_syncs.get(pid)
+                    elif isinstance(last_runs, dict) and isinstance(last_runs.get(pid), dict):
+                        last_run = last_runs.get(pid)
+                    discovered.append(
+                        {
+                            "id": pid,
+                            "name": str(manifest.get("name") or pid),
+                            "source_namespace": ns,
+                            "schema_version": int(manifest.get("schema_version") or 1),
+                            "consumption_mode": str(manifest.get("consumption_mode") or ""),
+                            "default_privacy": str(manifest.get("default_privacy") or ""),
+                            "enabled": enabled,
+                            "last_run": last_run,
+                        }
+                    )
+
+        # Fallback for lightweight stores that only have plugin_state/<id>/daemon_health.json
+        # (never picks up orphaned plugin_state dirs when an installed plugins/ directory exists).
+        state_root = self.data_dir / "plugin_state"
+        if not has_installed_manifests and state_root.is_dir() and not state_root.is_symlink():
+            with suppress(OSError):
+                for pdir in sorted(state_root.iterdir()):
+                    if pdir.is_symlink() or not pdir.is_dir() or pdir.name.startswith("."):
+                        continue
+                    pid = pdir.name.strip()
+                    if not pid or pid in seen_ids:
+                        continue
+                    if isinstance(enabled_map, dict) and not bool(enabled_map.get(pid, False)):
+                        continue
+                    dhealth = self._read_plugin_daemon_health(pid)
+                    if not dhealth:
+                        continue
+                    ns = str(
+                        dhealth.get("source_namespace") or dhealth.get("source") or ""
+                    ).strip().lower()
+                    if not ns:
+                        low_pid = pid.lower()
+                        prefix = "rawmemory-connector-"
+                        suffix = low_pid[len(prefix) :] if low_pid.startswith(prefix) else low_pid
+                        if suffix in raw_sources:
+                            ns = suffix
+                        else:
+                            for cand in sorted(raw_sources):
+                                if cand.endswith(f".{suffix}") or cand == suffix:
+                                    ns = cand
+                                    break
+                    if not ns:
+                        continue
+                    discovered.append(
+                        {
+                            "id": pid,
+                            "name": str(dhealth.get("plugin_name") or ""),
+                            "source_namespace": ns,
+                            "enabled": True,
+                            "daemon_health": dhealth,
+                        }
+                    )
+        return discovered
+
+    @staticmethod
+    def _daemon_degraded_detail(error_code: str) -> str:
+        code = str(error_code or "").strip().lower()
+        if code == "tcc_accessibility_denied":
+            return "辅助功能权限未授予，实时消息监听已降级，请在系统设置中开启辅助功能权限。"
+        if code == "tcc_screen_capture_denied":
+            return "屏幕录制权限未授予，后台采集已降级，请在系统设置中开启屏幕录制权限。"
+        if code == "tcc_screen_and_accessibility_denied":
+            return "屏幕录制与辅助功能权限未授予，请在系统设置中开启权限后重试。"
+        if code:
+            return f"后台采集进程状态异常（{code}），请前往连接器面板检查授权或运行状态。"
+        return "后台采集进程运行降级，请前往连接器面板检查授权或运行状态。"
+
     def get_context_health(
         self,
         *,
@@ -14458,6 +14760,12 @@ class HubStore:
             memory_dir=mem_dir_for_health,
         )
 
+        if plugins is None:
+            for pl in self._discover_plugins_for_health(set(raw_stats.keys())):
+                ns = str(pl.get("source_namespace") or "").strip().lower()
+                if ns and ns not in plugin_by_src:
+                    plugin_by_src[ns] = pl
+
         all_sources = sorted(set(raw_stats.keys()) | set(ep_stats.keys()) | set(plugin_by_src.keys()))
         curated_by_src = {s: ep_stats.get(s, {}).get("episodes_curated", 0) for s in all_sources}
 
@@ -14511,6 +14819,7 @@ class HubStore:
                 or "local_only"
             )
             label = str((pl or {}).get("name") or default_labels.get(src) or src)
+            enabled = bool(pl.get("enabled", True)) if pl else True
             last_run = (pl or {}).get("last_run") if isinstance((pl or {}).get("last_run"), dict) else None
             last_sync_ok = True if last_run is None else bool(last_run.get("ok", True))
             last_sync_at = live_state.sync_time(last_run, cur_ms)
@@ -14518,6 +14827,36 @@ class HubStore:
                 last_run, cur_ms, "last_success_at_ms",
             )
             fresh_at = max(last_ev_ms, last_success or 0)
+
+            # Inspect persistent plugin daemon health (`plugin_state/<id>/daemon_health.json`)
+            daemon_health_doc: dict[str, Any] | None = None
+            if pl and enabled:
+                embedded_dh = pl.get("daemon_health")
+                if isinstance(embedded_dh, dict):
+                    daemon_health_doc = embedded_dh
+                elif pl.get("id"):
+                    daemon_health_doc = self._read_plugin_daemon_health(str(pl["id"]))
+            daemon_degraded, daemon_status, daemon_error_code = self._classify_daemon_health(
+                daemon_health_doc
+            )
+
+            # Staleness uses real last ingested event timestamp (`last_ev_ms`) for continuous
+            # builtins (3d) and narrative channels/plugins (7d) so silent-`ok` stalls cannot hide
+            # behind `last_success`; live_state/hybrid trackers retain 14d observation renewal.
+            if src in self._HIGH_FREQ_STALE_SOURCES:
+                stale_threshold_days = self._HIGH_FREQ_STALE_DAYS
+                stale_ref_ms = last_ev_ms
+            elif cmode == "narrative":
+                stale_threshold_days = self._NARRATIVE_STALE_DAYS
+                stale_ref_ms = last_ev_ms
+            else:
+                stale_threshold_days = self._LIVE_STATE_STALE_DAYS
+                stale_ref_ms = fresh_at
+            is_stale = bool(
+                enabled
+                and last_ev_ms > 0
+                and (cur_ms - stale_ref_ms) > stale_threshold_days * 86_400_000
+            )
 
             other_curated = any(c > 0 for s2, c in curated_by_src.items() if s2 != src)
             is_narrative_lane = cmode in {"narrative", "hybrid"} and src != "window"
@@ -14534,7 +14873,7 @@ class HubStore:
                 "source": src,
                 "label": label,
                 "plugin_id": str(pl["id"]) if pl and pl.get("id") else None,
-                "enabled": bool(pl.get("enabled", True)) if pl else True,
+                "enabled": enabled,
                 "consumption_mode": cmode,
                 "effective_privacy": eff_priv,
                 "raw_total": raw_tot,
@@ -14551,20 +14890,20 @@ class HubStore:
                 "last_sync_ok": last_sync_ok,
                 "last_sync_at_ms": last_sync_at,
                 "last_successful_sync_at_ms": last_success,
+                "daemon_status": daemon_status,
+                "daemon_degraded": daemon_degraded,
+                "daemon_error_code": daemon_error_code,
+                "stale": is_stale,
+                "stale_threshold_days": stale_threshold_days,
                 "starving": starving,
             }
             sources_out.append(entry)
             by_source[src] = entry
-            if pl and pl.get("enabled", True) and not last_sync_ok:
+            if pl and enabled and (not last_sync_ok or daemon_degraded):
                 failing_plugins.append(entry)
             if starving:
                 starving_sources.append(entry)
-            if (
-                pl
-                and pl.get("enabled", True)
-                and last_ev_ms > 0
-                and (cur_ms - fresh_at) > 14 * 86_400_000
-            ):
+            if is_stale:
                 stale_sources.append(entry)
 
         def _dim_status(score: int) -> str:
@@ -14626,7 +14965,7 @@ class HubStore:
         elif blocked[Withheld.EXPIRED]:
             fresh_summary = f"{blocked[Withheld.EXPIRED]} 条记忆或决策的证据已过期，已从召回中排除"
         elif stale_sources:
-            fresh_summary = f"{len(stale_sources)} 个数据源超过 14 天未更新"
+            fresh_summary = f"{len(stale_sources)} 个数据源近期未采集到新内容"
         else:
             fresh_summary = (
                 f"实时态势 {live_total} 条活跃，内容保持新鲜"
@@ -14668,6 +15007,9 @@ class HubStore:
                 "metrics": {
                     "sources_count": len(sources_out),
                     "failing_plugins": len(failing_plugins),
+                    "degraded_daemons": [
+                        fp["source"] for fp in failing_plugins if fp.get("daemon_degraded")
+                    ],
                     "total_events": total_raw,
                 },
             },
@@ -14753,17 +15095,43 @@ class HubStore:
                     "action_label": "检查权限",
                 }
             )
+        failing_source_set = {fp["source"] for fp in failing_plugins}
         for fp in failing_plugins:
+            is_daemon_only = bool(fp.get("daemon_degraded")) and bool(fp.get("last_sync_ok", True))
+            fp_title = f"{fp['label']}运行降级" if is_daemon_only else f"{fp['label']}同步异常"
+            fp_detail = (
+                self._daemon_degraded_detail(str(fp.get("daemon_error_code") or ""))
+                if fp.get("daemon_degraded")
+                else "最近一次同步未完成，请前往连接器市场查看授权或配置。"
+            )
             alerts.append(
                 {
                     "id": f"sync:{fp['source']}",
                     "dimension": "ingestion",
                     "severity": "error",
                     "source": fp["source"],
-                    "title": f"{fp['label']}同步异常",
-                    "detail": "最近一次同步未完成，请前往连接器市场查看授权或配置。",
+                    "title": fp_title,
+                    "detail": fp_detail,
                     "action": "open_plugins",
                     "action_label": "查看连接器",
+                }
+            )
+        for st in stale_sources:
+            if st["source"] in failing_source_set:
+                continue
+            alerts.append(
+                {
+                    "id": f"stale:{st['source']}",
+                    "dimension": "freshness",
+                    "severity": "warn",
+                    "source": st["source"],
+                    "title": f"{st['label']}长时间未更新",
+                    "detail": (
+                        f"最近一次采集距今超过 {st['stale_threshold_days']} 天，"
+                        "请检查对应采集器或连接器是否正常运行。"
+                    ),
+                    "action": "open_plugins",
+                    "action_label": "检查数据源",
                 }
             )
         for st in starving_sources:

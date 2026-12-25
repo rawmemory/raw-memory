@@ -4,7 +4,7 @@ Makes `<data_dir>/memory/` the single, zero-SQLite source of truth for durable p
 memory, decisions, and project profiles:
 
     memory/
-    ├── MEMORY.md                   # Hot TOC (hard-capped <= 50 lines, zero ev_... IDs)
+    ├── MEMORY.md                   # Hot TOC (hard-capped <= 200 lines, zero ev_... IDs)
     ├── .raw-memory-manifest.json   # Externalized evidence_ids, SHA-256 & privacy metadata
     ├── .md_memory.lock             # Advisory fcntl lock serializing concurrent writers
     ├── user/                       # profile.md + global preferences / workflows / facts
@@ -60,7 +60,7 @@ from .privacy import detect_outbound_sensitive, redact_sensitive_text
 from .project_resolver import normalize_project_slug
 from .tokenizer import extract_salient_query_units, normalize_text, score_query_salience
 
-MEMORY_TOC_MAX_LINES = 50
+MEMORY_TOC_MAX_LINES = 200
 MANIFEST_FILENAME = ".raw-memory-manifest.json"
 LOCK_FILENAME = ".md_memory.lock"
 MANIFEST_SCHEMA_VERSION = 1
@@ -226,18 +226,73 @@ def _norm_project_key(project: str | None) -> str | None:
     return raw.casefold()
 
 
+_BACKTICK_RUN_RE = re.compile(r"`+")
+
+
+def _find_unclosed_backtick_run(text: str) -> tuple[int, int] | None:
+    """Return `(start_index, run_len)` of an unclosed Markdown code-span backtick run, else None."""
+    open_idx = -1
+    open_len = 0
+    for m in _BACKTICK_RUN_RE.finditer(text):
+        run_len = m.end() - m.start()
+        if open_len == 0:
+            open_idx = m.start()
+            open_len = run_len
+        elif run_len == open_len:
+            open_idx = -1
+            open_len = 0
+    if open_len > 0:
+        return open_idx, open_len
+    return None
+
+
+def _strip_unclosed_backtick(text: str) -> str:
+    """Remove any unmatched backtick delimiter so Markdown inline code stays balanced."""
+    cur = text
+    for _ in range(4):
+        unclosed = _find_unclosed_backtick_run(cur)
+        if unclosed is None:
+            return cur
+        idx, run_len = unclosed
+        cur = cur[:idx] + cur[idx + run_len :]
+    return cur.replace("`", "")
+
+
 def _one_line(text: str, max_len: int = 100) -> str:
     flat = re.sub(r"\s+", " ", (text or "").strip())
     flat = re.sub(r"^[#>*\-•\s]+", "", flat).strip()
-    if len(flat) <= max_len:
-        return flat
-    return flat[: max(1, max_len - 1)].rstrip() + "…"
+    cap = max(1, int(max_len))
+    if len(flat) <= cap:
+        return _strip_unclosed_backtick(flat)
+    cut = flat[: max(1, cap - 1)].rstrip()
+    unclosed = _find_unclosed_backtick_run(cut)
+    if unclosed is None:
+        return cut + "…"
+    open_idx, open_len = unclosed
+    before = cut[:open_idx]
+    inner = cut[open_idx + open_len :]
+    max_inner_len = cap - open_idx - (2 * open_len) - 1
+    if max_inner_len >= 1 and inner.strip():
+        inner_trimmed = inner[:max_inner_len].rstrip("`").rstrip()
+        if inner_trimmed:
+            candidate = f"{before}{'`' * open_len}{inner_trimmed}{'`' * open_len}…"
+            if len(candidate) <= cap and _find_unclosed_backtick_run(candidate) is None:
+                return candidate
+    before_clean = before.rstrip()
+    if before_clean:
+        candidate = before_clean + "…"
+        if len(candidate) <= cap and _find_unclosed_backtick_run(candidate) is None:
+            return candidate
+    fallback = _strip_unclosed_backtick(cut)[: max(1, cap - 1)].rstrip()
+    return _strip_unclosed_backtick(fallback) + "…"
 
 
 def _toc_safe_text(text: str, max_len: int) -> str:
     """Sanitize card title/summary for `MEMORY.md` so embedded links/secrets/ev_IDs never break lint."""
     cleaned = _RAW_EV_ID_RE.sub("", str(text or ""))
     cleaned, _ = redact_sensitive_text(cleaned)
+    # Collapse fenced code markers (```+) into single inline backtick so a TOC line never opens a fence
+    cleaned = re.sub(r"`{3,}", "`", cleaned)
     # Flatten Markdown links [label](target) -> label
     for _ in range(3):
         updated = _MD_LINK_RE.sub(r"\1", cleaned)
@@ -1364,7 +1419,7 @@ class MarkdownMemoryStore:
         max_lines: int = MEMORY_TOC_MAX_LINES,
         manifest: dict[str, Any] | None = None,
     ) -> str:
-        """Render Prompt-Cache-stable `MEMORY.md` strictly capped at `<= max_lines` (default 50)."""
+        """Render Prompt-Cache-stable `MEMORY.md` strictly capped at `<= max_lines` (default 200)."""
         cap = max(20, min(int(max_lines), 200))
         all_cards = self._scan_all_cards(include_archived=True, manifest=manifest)
         today = _today_iso()

@@ -622,6 +622,41 @@ def build_safe_field_hint(record_kind: str, field_key: str, value: Any, tier: Ac
     return "需审批后放行" if tier == "approval_required" else "仅盲用"
 
 
+_BIRTH_DATE_ALIASES: frozenset[str] = frozenset(
+    {"birth_date", "birthdate", "birthday", "dob", "date_of_birth", "出生日期", "生日"}
+)
+_BIRTH_DATE_RE = re.compile(r"^(\d{4})([-/.年])\d{1,2}([-/.月])\d{1,2}(日?)$")
+
+
+def _canonical_profile_field_key(field_key: str) -> str:
+    """Canonicalize known self-profile field aliases (notably `birth_date`) to prevent duplicates."""
+    raw = str(field_key or "").strip()
+    if not raw:
+        return ""
+    if raw.casefold() in _BIRTH_DATE_ALIASES:
+        return "birth_date"
+    return raw
+
+
+def _is_duplicate_of_basic_fields(key: str, basic_fields: dict[str, Any]) -> bool:
+    """Return True if `key` (or its alias/display label) already exists in `basic_fields`."""
+    raw = str(key or "").strip()
+    if not raw:
+        return True
+    canon = _canonical_profile_field_key(raw)
+    if canon in basic_fields:
+        return True
+    low = raw.casefold()
+    for bk in basic_fields:
+        bk_str = str(bk).strip()
+        if low == bk_str.casefold():
+            return True
+        lbl = FIELD_DISPLAY_LABELS.get(bk_str, "")
+        if lbl and low == lbl.casefold():
+            return True
+    return False
+
+
 def extract_record_fields_with_tiers(
     record_kind: str,
     payload: dict[str, Any],
@@ -643,10 +678,39 @@ def extract_record_fields_with_tiers(
             if not str(effective_payload.get(k) or "").strip() and v:
                 effective_payload[k] = v
 
+    # Deduplicate canonical birth_date aliases (prefer explicit `birth_date` if non-empty)
+    explicit_birth_date = str(effective_payload.get("birth_date") or "").strip()
+    top_level_canonical: dict[str, Any] = {}
+    ordered_items: list[tuple[str, Any]] = []
+    seen_canonical: set[str] = set()
     for raw_key, raw_val in effective_payload.items():
-        fk = str(raw_key).strip()
-        if not fk or not _is_non_empty(raw_val):
+        fk_raw = str(raw_key).strip()
+        if not fk_raw or not _is_non_empty(raw_val):
             continue
+        fk = _canonical_profile_field_key(fk_raw)
+        if fk == "birth_date":
+            if "birth_date" in seen_canonical:
+                continue
+            if fk_raw != "birth_date" and explicit_birth_date:
+                continue
+        if fk in seen_canonical:
+            continue
+        seen_canonical.add(fk)
+        if fk != "custom_fields":
+            top_level_canonical[fk] = raw_val
+        ordered_items.append((fk, raw_val))
+
+    for fk, raw_val in ordered_items:
+        val_out = raw_val
+        if fk == "custom_fields" and isinstance(raw_val, dict):
+            cleaned_custom = {
+                str(ck): cv
+                for ck, cv in raw_val.items()
+                if _is_non_empty(cv) and not _is_duplicate_of_basic_fields(str(ck), top_level_canonical)
+            }
+            if not cleaned_custom:
+                continue
+            val_out = cleaned_custom
         tier = resolve_field_tier(
             record_kind,
             fk,
@@ -660,8 +724,8 @@ def extract_record_fields_with_tiers(
                 "field_label": field_display_label(fk, record_kind=record_kind),
                 "tier": tier,
                 "hard_blind": is_hard_blind_field(record_kind, fk),
-                "hint": build_safe_field_hint(record_kind, fk, raw_val, tier),
-                "value": raw_val,
+                "hint": build_safe_field_hint(record_kind, fk, val_out, tier),
+                "value": val_out,
             }
         )
     return entries
@@ -674,16 +738,31 @@ def mask_value(kind: str, value: str) -> str:
         return ""
     if kind == "name":
         if len(s) <= 1:
-            return "*"
+            return "***"
         return s[0] + "*" * (len(s) - 1) if len(s) <= 4 else f"{s[:2]}***{s[-1]}"
+    if kind in {"text", "short"}:
+        if len(s) <= 2:
+            return "***"
+        if len(s) <= 4:
+            return f"{s[0]}***{s[-1]}"
+        return f"{s[:2]}***{s[-1]}"
+    if kind in {"birth_date", "date"}:
+        m = _BIRTH_DATE_RE.match(s)
+        if m:
+            return f"{m.group(1)}{m.group(2)}**{m.group(3)}**{m.group(4) or ''}"
+        if len(s) <= 4:
+            return "***"
+        return f"{s[:4]}-**-**" if s[:4].isdigit() else "***"
     if kind == "phone":
         digits = re.sub(r"\s+", "", s)
-        if len(digits) <= 4:
+        if len(digits) <= 7:
             return "****"
         return f"{digits[:3]}****{digits[-4:]}"
     if kind == "email":
         if "@" in s:
             local, domain = s.split("@", 1)
+            if len(local) <= 1:
+                return f"***@{domain}"
             prefix = local[:2] if len(local) > 2 else local[:1]
             return f"{prefix}***@{domain}"
         return "***"
@@ -697,6 +776,8 @@ def mask_value(kind: str, value: str) -> str:
     # doc_number / credit_code / bank_account / generic secret
     if len(s) <= 6:
         return "***"
+    if len(s) <= 8:
+        return f"{s[:2]}***{s[-2:]}"
     return f"{s[:4]}{'*' * min(10, len(s) - 8)}{s[-4:]}"
 
 
@@ -738,6 +819,10 @@ def mask_field_preview(field_key: str, value: str) -> str:
         return mask_value("address", value)
     if fk in {"full_name", "legal_name_en", "holder_name", "holder_name_en", "cardholder_name", "legal_representative"}:
         return mask_value("name", value)
+    if fk in {"gender", "nationality", "nickname", "role_relation"}:
+        return mask_value("text", value)
+    if fk in _BIRTH_DATE_ALIASES:
+        return mask_value("birth_date", value)
     if fk in {"value", "secret", "api_key", "token"}:
         s = (value or "").strip()
         if len(s) <= 8:
@@ -865,8 +950,12 @@ def flatten_autofill_bundle_fields(
         if doc.get("company_name"):
             flat.setdefault("company_name", str(doc["company_name"]))
     for ck, cv in (bundle.get("custom_fields") or {}).items():
-        if _is_non_empty(cv):
-            flat.setdefault(str(ck), cv)
+        ck_str = str(ck).strip()
+        if not ck_str or not _is_non_empty(cv):
+            continue
+        if _is_duplicate_of_basic_fields(ck_str, flat):
+            continue
+        flat.setdefault(ck_str, cv)
 
     if fields:
         wanted = {str(f).strip() for f in fields if str(f).strip()}
@@ -913,6 +1002,14 @@ def merge_autofill_bundle(
     seen_emails: set[str] = set()
     seen_addrs: set[str] = set()
     seen_banks: set[str] = set()
+    pending_custom_fields: dict[str, str] = {}
+
+    def _extract_birth_date(sec_map: dict[str, Any]) -> str:
+        for alias in ("birth_date", "birthdate", "birthday", "dob", "date_of_birth", "出生日期", "生日"):
+            cand = str(sec_map.get(alias) or "").strip()
+            if cand:
+                return cand
+        return ""
 
     def _set_basic(key: str, val: str, mask_kind: str = "generic", *, overwrite: bool = False) -> None:
         v = (val or "").strip()
@@ -990,11 +1087,11 @@ def merge_autofill_bundle(
         if kind in {"person_profile", "profile"}:
             _set_basic("full_name", str(sec.get("full_name") or sec.get("name") or ""), "name", overwrite=True)
             _set_basic("legal_name_en", str(sec.get("legal_name_en") or sec.get("english_name") or ""), "name", overwrite=True)
-            _set_basic("nickname", str(sec.get("nickname") or ""), "plain", overwrite=True)
-            _set_basic("role_relation", str(sec.get("role_relation") or ""), "plain", overwrite=True)
-            _set_basic("birth_date", str(sec.get("birth_date") or ""), "plain", overwrite=True)
-            _set_basic("gender", str(sec.get("gender") or ""), "plain", overwrite=True)
-            _set_basic("nationality", str(sec.get("nationality") or ""), "plain", overwrite=True)
+            _set_basic("nickname", str(sec.get("nickname") or ""), "text", overwrite=True)
+            _set_basic("role_relation", str(sec.get("role_relation") or ""), "text", overwrite=True)
+            _set_basic("birth_date", _extract_birth_date(sec), "birth_date", overwrite=True)
+            _set_basic("gender", str(sec.get("gender") or ""), "text", overwrite=True)
+            _set_basic("nationality", str(sec.get("nationality") or ""), "text", overwrite=True)
             for flat_loc_key in ("country", "province", "city", "postal_code"):
                 if sec.get(flat_loc_key):
                     _set_basic(flat_loc_key, str(sec.get(flat_loc_key) or ""), "plain", overwrite=True)
@@ -1036,7 +1133,10 @@ def merge_autofill_bundle(
                 if isinstance(b, dict):
                     _add_bank(b)
             for ck, cv in (sec.get("custom_fields") or {}).items():
-                base["custom_fields"][str(ck)] = _m("generic", str(cv))
+                ck_str = str(ck).strip()
+                cv_str = str(cv or "").strip()
+                if ck_str and cv_str:
+                    pending_custom_fields[ck_str] = cv_str
 
         elif kind == "address":
             _add_addr(
@@ -1085,7 +1185,10 @@ def merge_autofill_bundle(
                 if isinstance(b, dict):
                     _add_bank(b)
             for ck, cv in (sec.get("custom_fields") or {}).items():
-                base["custom_fields"][str(ck)] = _m("generic", str(cv))
+                ck_str = str(ck).strip()
+                cv_str = str(cv or "").strip()
+                if ck_str and cv_str:
+                    pending_custom_fields[ck_str] = cv_str
 
     # Pass 2: Extract & backfill missing autofill fields from linked Identity Docs, Licenses, Cards & Credentials
     for rec in decrypted_records:
@@ -1097,9 +1200,9 @@ def merge_autofill_bundle(
             auto_cn = extract_cn_id_metadata(doc_num) if doc_type == "cn_id_card" else {}
             _set_basic("full_name", str(sec.get("holder_name") or ""), "name")
             _set_basic("legal_name_en", str(sec.get("holder_name_en") or ""), "name")
-            _set_basic("birth_date", str(sec.get("birth_date") or auto_cn.get("birth_date") or ""), "plain")
-            _set_basic("gender", str(sec.get("gender") or auto_cn.get("gender") or ""), "plain")
-            _set_basic("nationality", str(sec.get("nationality") or ""), "plain")
+            _set_basic("birth_date", _extract_birth_date(sec) or str(auto_cn.get("birth_date") or ""), "birth_date")
+            _set_basic("gender", str(sec.get("gender") or auto_cn.get("gender") or ""), "text")
+            _set_basic("nationality", str(sec.get("nationality") or ""), "text")
             if sec.get("address"):
                 _add_addr({"label": f"证件住址({doc_type})", "full_address": sec["address"]})
             base["documents"].append(
@@ -1188,5 +1291,14 @@ def merge_autofill_bundle(
                     "allowed_commands": rec.get("allowed_commands") or [],
                 }
             )
+
+    # Pass 3: Deduplicate custom_fields against basic_fields (e.g. avoid duplicate birth_date / 出生日期 rows)
+    for ck, cv in pending_custom_fields.items():
+        if _canonical_profile_field_key(ck) == "birth_date":
+            _set_basic("birth_date", cv, "birth_date")
+            continue
+        if _is_duplicate_of_basic_fields(ck, base["basic_fields"]):
+            continue
+        base["custom_fields"][ck] = _m("generic", cv)
 
     return base
