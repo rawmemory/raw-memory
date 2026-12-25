@@ -173,7 +173,7 @@ const find = s => w.document.querySelector(s);
 const items = ["first","middle","other","last"].map(id=>({...f.detail,id,title:id,
   project:id==="other"?"Other":"This",status:id==="last"?"reported":"verify"}));
 const changes = [];
-const when = min => new Date(2026, 7, 4, 10, min).toISOString();
+const when = (min,sec=0) => new Date(2026, 7, 4, 10, min,sec).toISOString();
 let historyAvailable=true;
 w.fetch = async (path,opts) => {
   let value;
@@ -184,6 +184,8 @@ w.fetch = async (path,opts) => {
       {id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting",at:when(0),until:when(30),overlaps:["peer"]},
       {id:"peer",type:"tentative",title:"Review",at:when(20),until:when(50),overlaps:["demo"]},
       {id:"later",type:"meeting",title:"Later",at:when(55),until:when(75),overlaps:["unavailable"]},
+      {id:"quick",type:"meeting",title:"Check",at:when(80,5),until:when(80,33),overlaps:["tiny"]},
+      {id:"tiny",type:"meeting",title:"Fold",at:when(80,30),until:when(80,55),overlaps:["quick"]},
     ]};
   } else if (path.endsWith("/coverage")) {
     value={since_ms:Date.now()-60000,as_of_ms:Date.now(),collectors:[],channels:historyAvailable?
@@ -217,7 +219,9 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   await click("[data-td=brief]");
   assert.match(find("dialog").textContent,/This.*更新于/);
   assert.match(find("dialog").textContent,/跨项目/);
-  assert.equal(w.document.querySelectorAll("dialog .td-overlap").length,2);
+  assert.equal(w.document.querySelectorAll("dialog .td-overlap").length,4);
+  assert.match(find("dialog").textContent,/11:20.*不足 1 分钟/);
+  assert.doesNotMatch(find("dialog").textContent,/11:20\s*–\s*11:20/);
   assert.match(find("dialog .td-overlap").textContent,/10:20.*10:30/);
   await click('dialog [data-td=coverage]');
   assert.doesNotMatch(find("dialog").textContent,/没有可读的日历|未读到.*日历/);

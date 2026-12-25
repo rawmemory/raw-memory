@@ -286,6 +286,37 @@ def test_cli_scope_flags_after_action_and_mcp_expansion_limit(hub, capsys):
     asyncio.run(check_limit())
 
 
+@pytest.mark.parametrize("transport", [False, True])
+def test_small_brief_preserves_conflict_and_deadline_before_historical_notes(hub, monkeypatch, transport):
+    now = now_ms()
+    monkeypatch.setattr(context_brief, "now_ms", lambda: now)
+    put(hub, "open", now + HOUR, end=now + HOUR * 2)
+    put(hub, "review", now + HOUR + 600_000, end=now + HOUR * 3)
+    put(hub, "due", now - HOUR, end=now + HOUR * 4, kind="task", ctx={"has_due_date": True})
+    put(hub, "hold", now - HOUR, source="work.board", kind="issue",
+        state="blocked", ctx={"work_lifecycle": "blocked"})
+    put(hub, "statement", now - 9000, kind="note", source="notes.manual", actor="self")
+    hub.commit_curation_batch({"curator_agent": "owner", "decisions": [{
+        "project": "paper-kites", "topic": "paper", "statement": "Use the board-approved stock",
+        "authority": "user_confirmed", "valid_at": now - 500, "evidence_ids": ["ev_statement"],
+    }]}, sync_md=False)
+    put(hub, "owner", now - 5000, source="ai_chat", kind="chat_turn", actor="self",
+        title="我来提交纸鸢的最终稿。", ctx={"role": "user", "origin": "user", "session_id": "planning"})
+    full = build_brief(hub, transport=transport, max_tokens=4000)
+    assert len(full["items"]) == 6
+    core = [i for i in full["items"] if i["type"] in ("meeting", "due", "blocked")]
+    assert len(core) == 4
+    # Exactly enough room for these four, not for every category.
+    subset = {**full, "items": core}
+    cap = next(n for n in range(200, 2000) if context_brief._fits(subset, n, transport))
+    brief = build_brief(hub, transport=transport, max_tokens=cap)
+    assert brief["truncated"] and context_brief._fits(brief, cap, transport)
+    rows = {i["id"]: i for i in brief["items"]}
+    assert set(rows) == {"ev_open", "ev_review", "ev_hold", "ev_due"}
+    assert rows["ev_open"]["overlaps"] == ["ev_review"]
+    assert rows["ev_review"]["overlaps"] == ["ev_open"]
+
+
 def test_filter_reserves_space_for_matching_work_before_calendar_fills_budget(hub):
     now = now_ms()
     put(hub, "noise", now - 1, source="tasks.board", kind="task", state="blocked",

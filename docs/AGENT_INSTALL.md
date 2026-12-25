@@ -24,6 +24,12 @@ You are helping the user download, install, initialize, generate their first rea
 - Optional AutoDream curation can send a brief to a cloud-lightweight model through a user-configured runner. The [default configuration](../packages/hub/src/context_hub/dream_runner.py) enables scheduling with `auto` runner selection, which can discover an existing cloud-backed CLI. The [macOS installer](../scripts/install-beta.sh) can register the nightly job. Check the settings before syncing and explain the manual-only option in Step 8.
 - [Remote MCP](../packages/hub/src/context_hub/remote_mcp.py) is opt-in. Its Hard Cloud Privacy Wall blocks `local_only` records and encrypted Vault secrets. A client with `knowledge:read` can still request Markdown summaries.
 
+The optional [edge bridge](context-brief.md) accepts cited reads only when both endpoints
+are compatible and explicitly connected. Confirm the advertised tool schemas before
+sending any query. A direct local HTTP connection takes `id` for pinned evidence.
+The edge uses `record_id`. Both require the matching `stamp`. Missing or unreachable
+bridges must leave the schedule unknown. Never create a tunnel as part of local setup.
+
 ## Step 1 · Detect Environment & Install (Idempotent)
 
 Inspect the OS, CPU architecture, and whether Raw Memory is already installed:

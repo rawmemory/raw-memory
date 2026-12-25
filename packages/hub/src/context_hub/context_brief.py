@@ -72,8 +72,13 @@ def _clean(value: Any, size: int = 112) -> str:
     return text if len(text) <= size else text[:size - 1].rstrip() + "…"
 
 
-def _iso(at: int) -> str:
-    return datetime.fromtimestamp(at / 1000, UTC).astimezone().isoformat(timespec="minutes")
+def _iso(at: int, *, meeting: bool = False) -> str:
+    # Intersection tests use half-open millisecond intervals. Truncating a
+    # short meeting can invalidate its interval or erase a real overlap.
+    precision = "minutes"
+    if meeting and at % 60_000:
+        precision = "milliseconds" if at % 1000 else "seconds"
+    return datetime.fromtimestamp(at / 1000, UTC).astimezone().isoformat(timespec=precision)
 
 
 def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
@@ -125,7 +130,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
         return None
     tentative = any(str(ctx.get(k) or "").lower() in ("tentative", "needsaction", "pending")
                     for k in ("state", "status", "rsvp_status", "self_rsvp_status"))
-    info = {"type": "tentative" if tentative else "meeting", "at": _iso(start)}
+    info = {"type": "tentative" if tentative else "meeting", "at": _iso(start, meeting=True)}
     if ctx.get("all_day") is True:
         # A date-only invitation is anchored in its calendar's zone, never midnight on the host.
         zone = ctx.get("timezone")
@@ -140,7 +145,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
             return None
         info["type"] = "tentative_day" if tentative else "all_day"
     elif end and end > start:
-        info["until"] = _iso(end)
+        info["until"] = _iso(end, meeting=True)
     return start, info
 
 
@@ -336,13 +341,16 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         items.append({
             "type": "check_with_owner", "at": _iso(r["t_start"]), "title": _clean(authored[left:right]),
             "id": item["id"], "stamp": item["stamp"], "source": "ai_chat",
+            **({"project": _clean(r["project"], 64)} if cloud and project else {}),
         })
         if len(items) == 3:
             break
     return items
 
 
-def _prioritize_agenda(rows: list[dict], intervals: dict[str, tuple[int, int]]) -> list[dict]:
+def _prioritize_agenda(
+    rows: list[dict], intervals: dict[str, tuple[int, int]],
+) -> tuple[list[dict], list[dict]]:
     """Reserve the next occupied slot, the first collision and the nearest deadline in scope."""
     due = next((row["id"] for row in rows if row["type"] == "due"), None)
     priority = {due} if due else set()
@@ -361,7 +369,10 @@ def _prioritize_agenda(rows: list[dict], intervals: dict[str, tuple[int, int]]) 
         previous = key
     # Stable order within each group. The budget pass below still requires
     # both references to fit before it labels a conflict.
-    return sorted(rows, key=lambda row: row["id"] not in priority)
+    if not priority:
+        return rows[:1], rows[1:]
+    return ([row for row in rows if row["id"] in priority],
+            [row for row in rows if row["id"] not in priority])
 
 
 def _fits(result: dict[str, Any], budget: int, transport: bool, text_pins: TextPins = ()) -> bool:
@@ -401,9 +412,14 @@ def build_brief(
         [e for e in bucket if not q or any(q in e.get(k, "").casefold() for k in ("title", "project"))]
         for bucket in (agenda, work, decisions, signals)
     ]
-    buckets[0] = _prioritize_agenda(buckets[0], intervals)
-    # Reserve one place for each source of value before taking another from a busy calendar.
-    candidates = [*(e for b in buckets for e in b[:1]), *(e for b in buckets for e in b[1:])]
+    schedule, work, decisions, signals = buckets
+    first, remaining = _prioritize_agenda(schedule, intervals)
+    # Keep one current work item near the front. Do not insert historical
+    # notes between a collision pair or ahead of the nearest deadline.
+    candidates = [
+        *first[:1], *work[:1], *first[1:], *decisions[:1], *signals[:1],
+        *remaining, *work[1:], *decisions[1:], *signals[1:],
+    ]
     for entry in candidates:
         if len(items) >= MAX_BRIEF_ITEMS:
             result["truncated"] = True
