@@ -195,11 +195,14 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
     own = role == "self"
     helper = role == "agent"
     if item["source"] == "calendar.local":
+        state = state.strip()
         if state in ("cancelled", "canceled", "deleted"):
             return "change", "cancel", "unknown", not own
         if item["kind"] == "reminder" and item.get("completed"):
             return "change", "confirmed", "self" if own else "unknown", not own
-        if state in ("tentative", "unconfirmed", "declined"):
+        if state in ("tentative", "unconfirmed", "declined") or (
+            item["kind"] == "calendar_event" and state in ("needsaction", "pending")
+        ):
             return "commitment", "schedule", "unknown", True
         return "commitment", "schedule", "self" if own else "unknown", not own
     if _EXPIRES.search(text) or _QUOTED.search(text) or (not own and _PASSIVE.search(text)):

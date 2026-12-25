@@ -127,8 +127,10 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
         str(ctx.get(key) or "").casefold() in ("holiday", "birthday") for key in ("calendar_type", "calendar_kind")
     ):
         return None
-    tentative = any(str(ctx.get(k) or "").lower() in ("tentative", "needsaction", "pending")
-                    for k in ("state", "status", "rsvp_status", "self_rsvp_status"))
+    tentative = any(
+        str(ctx.get(k) or "").strip().lower() in ("tentative", "unconfirmed", "needsaction", "pending")
+        for k in ("state", "status", "rsvp_status", "self_rsvp_status")
+    )
     info = {"type": "tentative" if tentative else "meeting", "at": _iso(start, meeting=True)}
     if ctx.get("all_day") is True:
         # A date-only invitation is anchored in its calendar's zone, never midnight on the host.

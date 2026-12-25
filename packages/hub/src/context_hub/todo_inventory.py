@@ -14,7 +14,7 @@ from .todo_model import Batch, Board, BoardFile, Lead, Pin, Signal, Task, Transi
 from .todo_projection import unlisted
 from .todo_signals import extract, refers_back, with_response
 
-REPLY_VIEW = "reply-reasons-v3"
+REPLY_VIEW = "reply-reasons-v4"
 
 
 class InventoryScope(Scope):

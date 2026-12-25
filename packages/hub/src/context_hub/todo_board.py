@@ -200,6 +200,8 @@ class TodoBoard:
                     task.edited = Edits()
                     task.needs_review = True
                 _apply_edits(task, action.edits)
+                if op in {"edit", "confirm"} and task.manual == "waiting" and task.edited.trigger == "":
+                    task.manual = "open"
             if op == "take":
                 task.manual = "taken"
                 task.edited.owner = "self"
@@ -207,10 +209,8 @@ class TodoBoard:
             elif op == "edit":
                 if action.edits.owner and task.manual == "taken" and action.edits.owner != "self":
                     task.manual = "open"
-                if task.manual == "waiting" and action.edits.trigger == "":
-                    task.manual = "open"
             elif op == "wait":
-                if not (task.edited.trigger or view["trigger"]):
+                if not project_task(task, records)["trigger"]:
                     raise HubStoreError("Waiting condition required")
                 task.manual = "waiting"
                 _accept(task)
