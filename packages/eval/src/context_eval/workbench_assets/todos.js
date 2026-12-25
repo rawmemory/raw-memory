@@ -541,7 +541,9 @@
   async function showSourceTask(id,modeName) {
     dismiss(); selected=id; mode=modeName; project=filter=kind=query="";
     root.classList.add("td-picked");
-    await reload({keep:true});
+    const request=reload({keep:true}), run=epoch;
+    await request;
+    if (run!==epoch || STATE.tab!=="todos") return;
     if (selected!==id) notice("原事项已有变化，请更新清单后重新核对。",true);
   }
   const leadTypes = {independent:"模型线索",long:"较长记录",question:"单次追问",report:"单独的交付说法",hold:"尚未匹配事项的暂停要求"};
@@ -809,7 +811,9 @@
     dismiss();
     selected=row.task_id; mode="verify";
     root.classList.add("td-picked");
-    await reload({keep:true});
+    const request=reload({keep:true}), run=epoch;
+    await request;
+    if (run!==epoch || STATE.tab!=="todos") return;
     if (selected!==row.task_id) notice("这条答复已更新，请重新核对。",true);
     else $('.td-row[aria-current="true"]')?.scrollIntoView?.({block:"nearest"});
   }
