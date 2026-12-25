@@ -16024,3 +16024,59 @@
   .ch-import-actions { gap: 6px; }
   .ch-import-actions .md-btn { min-height: 34px; }
 }
+
+/* Work inventory, brief and contextual actions. */
+#tab-todos .td-tools { gap: 4px; }
+#tab-todos .td-tools button,
+#tab-todos .td-task-actions button,
+#tab-todos .td-dhead button,
+#tab-todos .td-dfoot button { min-height: 36px; font-size: 13px; }
+#tab-todos .td-tools .md-btn--text,
+#tab-todos .td-task-actions [data-td="manage"] { color: var(--fg-2); }
+#tab-todos .td-tools [aria-expanded=true] { background: var(--card-2); color: var(--fg); }
+#tab-todos .td-tools [aria-expanded=true] svg { transform: rotate(180deg); }
+#td-tools-panel:not([hidden]) { display: flex; justify-content: flex-end; gap: 10px; padding: 0 8px 12px; }
+#tab-todos #td-list > [data-td=reload] { display: flex; margin: 0 auto; }
+#tab-todos .td-selects select { height: 33px; font-size: 13px; }
+#tab-todos .td-task-actions { gap: 10px; margin-top: 16px; }
+#tab-todos .td-links { gap: 4px; }
+#tab-todos .td-links button { min-height: 32px; }
+#tab-todos .td-option {
+  display: flex; align-items: center; width: 100%; gap: 12px; padding: 13px 4px;
+  min-height: 48px; text-align: left; border-top: 1px solid var(--line-2);
+}
+#tab-todos .td-option span { margin-right: auto; flex: none; font-weight: 550; }
+#tab-todos .td-option small { text-align: right; color: var(--fg-2); }
+#tab-todos .td-option svg { flex: none; color: var(--muted); }
+#tab-todos .td-option:disabled { color: var(--muted); cursor: not-allowed; }
+#tab-todos .td-option[data-td=cancel] span { color: var(--red); }
+#tab-todos .td-brief-intro { position: relative; font-size: 13px; color: var(--fg-2); line-height: 1.6; }
+#tab-todos .td-brief-intro > span { display: block; padding-right: 92px; }
+#tab-todos .td-brief-intro summary { position: absolute; top: -6px; right: 0; padding: 6px 2px 6px 6px; }
+#tab-todos .td-brief-intro p { margin-bottom: 0; }
+#tab-todos .td-brief-group { margin-top: 16px; }
+#tab-todos .td-brief-group h3 { margin: 0 0 3px; }
+#tab-todos .td-brief-item {
+  width: 100%; text-align: left; color: var(--fg); gap: 10px; padding: 12px 4px;
+}
+#tab-todos .td-brief-item > span:first-child { min-width: 0; }
+#tab-todos .td-brief-item strong { margin-top: 3px; }
+#tab-todos .td-brief-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+#tab-todos .td-brief-meta time { flex-shrink: 1; min-width: 0; color: var(--fg-2); overflow-wrap: anywhere; }
+#tab-todos .td-brief-meta :is(.td-brief-kind,.td-overlap) { margin: 0; }
+#tab-todos .td-read-link { display: inline-flex; align-items: center; gap: 2px; color: var(--fg-2); font-size: 12px; }
+#tab-todos :is(.td-option:not(:disabled),.td-brief-item):is(:hover,:focus-visible) { background: var(--md-sys-color-surface-rail-hover); }
+#tab-todos .td-brief-item:is(:hover,:focus-visible) .td-read-link { color: var(--accent); }
+@media (max-width: 560px) {
+  #tab-todos .td-bar { gap: 6px; padding: 6px 0; }
+  #tab-todos #td-fresh { flex: 1 1 auto; text-align: right; order: initial; }
+  #tab-todos .td-tools { width: 100%; justify-content: space-between; gap: 2px; }
+  #tab-todos .td-tools button { padding-inline: 6px; gap: 2px; min-height: 40px; }
+  #tab-todos .td-tools [data-td=sync] svg { display: none; }
+  #tab-todos .td-task-actions { gap: 6px; }
+  #tab-todos .td-task-actions button { min-height: 40px; padding-inline: 11px; }
+  #tab-todos .td-links button { min-height: 38px; padding-inline: 9px; }
+  #tab-todos .td-option { gap: 8px; }
+  #tab-todos .td-brief-item { padding-inline: 0; }
+  #tab-todos .td-brief-intro > span { padding-right: 77px; }
+}
