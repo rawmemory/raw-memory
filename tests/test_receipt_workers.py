@@ -225,13 +225,18 @@ def test_does_not_launch_for_small_archives_or_limited_cpu(tmp_path, monkeypatch
 @pytest.mark.parametrize(
     "invalid",
     [
-        ["untrusted", []],
-        [False, []],
-        [0, [["sample", 2, True, True]]],
-        [0, [["0" * 64, 1, False, False]]],
-        [0, [["0" * 64, 2, "yes", True]]],
-        [0, ["row"]],
-        [0, [[None, 2, True, False]]],
+        ["untrusted", [], 0, 0],
+        [False, [], 0, 0],
+        [0, [], 1, 0],
+        [0, [], 0, True],
+        [0, [["sample", 2, True, True, "1" * 64, "user", 2]], 0, 0],
+        [0, [["0" * 64, 1, False, False, "1" * 64, "assistant", 1]], 0, 0],
+        [0, [["0" * 64, 2, "yes", True, "1" * 64, "user", 3]], 0, 0],
+        [0, ["row"], 0, 0],
+        [0, [[None, 2, True, False, "1" * 64, "user", 3]], 0, 0],
+        [0, [["0" * 64, 2, True, False, "untrusted", "user", 3]], 0, 0],
+        [0, [["0" * 64, 2, True, False, "1" * 64, "untrusted", 3]], 0, 0],
+        [0, [["0" * 64, 2, True, False, "1" * 64, "user", False]], 0, 0],
     ],
 )
 def test_worker_reply_is_bounded_to_valid_identity_facts(invalid):

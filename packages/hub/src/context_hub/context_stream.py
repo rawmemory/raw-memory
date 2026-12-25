@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .context_changes import Cursor, Resnapshot, digest
+from .conversation_envelopes import CHAT_VIEW, project_turn
 from .conversation_signals import is_pseudo_self_turn
 from .evidence_visibility import ordinary_source, raw_scope_sql
 from .models import now_ms
@@ -75,7 +76,7 @@ def event_stamp(row: sqlite3.Row) -> str:
     ctx = payload.get("context") or {}
     if not isinstance(ctx, dict):
         raise HubStoreError("Malformed evidence metadata", 409)
-    return digest(
+    stamp = digest(
         row["id"],
         row["revision"],
         row["source"],
@@ -94,6 +95,10 @@ def event_stamp(row: sqlite3.Row) -> str:
         payload.get("tz"),
         payload.get("tz_source"),
     )
+    if row["source"] == "ai_chat" and row["kind"] == "chat_turn":
+        # A citation offset is only valid against its original projection.
+        return digest(CHAT_VIEW, stamp)
+    return stamp
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,11 @@ class Scope:
     source: str | None = None
     session_id: str | None = None
     query: str | None = None
+
+    def signature(self) -> str:
+        if self.source in (None, "ai_chat"):
+            return digest(CHAT_VIEW, asdict(self))
+        return digest(asdict(self))
 
     def predicate(self, old: bool = False) -> tuple[str, list[Any]]:
         start = "c.old_start" if old else "r.t_start"
@@ -255,18 +265,34 @@ class RawContext:
         return result
 
     def _record(
-        self, row: sqlite3.Row, *, size: int, offset: int = 0, query: str | None = None
+        self, row: sqlite3.Row, *, size: int | None, offset: int = 0, query: str | None = None
     ) -> dict[str, Any]:
         # A zero-character budget must still verify the pin. Compaction may
         # truncate a runtime envelope, so even metadata needs the original.
         blob = row["body_blob_sha256"]
         text = self.store.blobs.verify_blob_text(blob) if blob else (row["body_text"] or "")
         item = _metadata(row, text)
+        chat = row["source"] == "ai_chat" and row["kind"] == "chat_turn"
         if text is None:
+            if chat:
+                item["title"] = ""
             return {**item, "text": "", "gap": "unavailable_blob", "next_offset": None}
-        clean = _safe(text) if size or query else ""
+        if chat:
+            text, filtered = project_turn(text, item["wire_role"])
+            # A legacy title may be a truncated prefix of a machine block.
+            # Reconstruct it from the cleaned body, never a partial envelope.
+            if filtered or ("<" in item["title"] and item["title"] not in text):
+                item["title"] = _safe(text).partition("\n")[0][:240]
+            if filtered:
+                item["reflexive_filtered"] = True
+                if item["role"] == "self" and is_pseudo_self_turn(text)[0]:
+                    item["role"] = "automation"
+        # None is internal full-text lookup. Public outputs always pass a bound.
+        clean = _safe(text) if size != 0 or query else ""
         if query and query.casefold() not in (item["title"] + "\n" + clean).casefold():
             return {}
+        if size is None:
+            size = len(clean)
         end = offset + size
         return {
             **item,
@@ -358,7 +384,7 @@ class RawContext:
     ) -> dict[str, Any]:
         scope = self._checked_scope(scope, limit, excerpt)
         with self.store.read_snapshot() as conn:
-            token = Cursor(conn, digest(asdict(scope)))
+            token = Cursor(conn, scope.signature())
             now = now_ms()
             try:
                 state = (

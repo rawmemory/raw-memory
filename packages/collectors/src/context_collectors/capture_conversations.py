@@ -1,0 +1,342 @@
+"""Source comparisons for one explicitly selected local chat provider.
+
+Read only files with stable collector checkpoints. Project markers, secondary
+workspace databases, cloud exports and unrelated sources are outside this
+audit. Only the owner sees totals. No opaque identities leave this process
+except the digests exchanged with local Codex readers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, get_args
+
+from context_hub.local_turns import occurrence_id
+from context_hub.models import RawEventIn
+
+from . import capture_audit as audit
+from .ai_chat import AIChatCollector, parsers
+from .runtime import read_incremental_jsonl
+
+ChatProvider = Literal[
+    "codex", "antigravity", "claude", "cursor", "opencode", "gemini_cli",
+    "workbuddy", "qclaw", "deepseek",
+]
+PROVIDERS = get_args(ChatProvider)
+_DATABASES = ("cursor", "opencode")
+_ALIASES = {"gemini_cli": "gemini", "deepseek": "deepseek-harness"}
+_METRICS = ("fully_matched", "body_matched", "role_matched", "time_matched",
+            "order_compared", "order_matched")
+Job = tuple[int, int, int, Path]
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def fact(turn: RawEventIn) -> list:
+    """Single internal representation for serial and parallel comparisons."""
+    ctx = turn.context
+    return [
+        _digest(turn.provenance.source_id), turn.t_start,
+        bool(ctx.get("is_subagent")), turn.actor in ("user", "self", "owner"),
+        _digest(turn.content["text"]), ctx["role"], ctx.get("source_order"),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    deleted: int
+    at: int
+    body: str | None
+    role: str | None
+    order: int | None
+
+
+def _index(
+    db: sqlite3.Connection, connector: str, start: int, end: int,
+) -> tuple[dict[str, _Entry], set[int]]:
+    known, dates = {}, set()
+    # Compare the indexed text or the stored blob pointer. The separate L0
+    # integrity check proves that the referenced blob can actually be opened.
+    for row in db.execute(
+        """SELECT source_id,t_start,deleted,
+                  CASE WHEN deleted=0 THEN body_blob_sha256 END,
+                  CASE WHEN deleted=0 AND body_blob_sha256 IS NULL THEN body_text END,
+                  CASE WHEN deleted=0 THEN json_extract(event_json,'$.context.role') END,
+                  CASE WHEN deleted=0 THEN json_extract(event_json,'$.context.source_order') END
+             FROM raw_events WHERE source='ai_chat' AND kind='chat_turn'
+              AND connector=? AND t_start BETWEEN ? AND ?""",
+        (connector, start, end),
+    ):
+        sid, stamp, deleted, blob, inline, role, order = row
+        if isinstance(sid, str):
+            digest = blob or (_digest(inline) if isinstance(inline, str) else None)
+            known[_digest(sid)] = _Entry(deleted, stamp, digest, role, order)
+        dates.add(stamp)
+    return known, dates
+
+
+def _files(collector: AIChatCollector, provider: str, stats: Counter) -> list[Job]:
+    paths = collector.paths
+    if provider == "codex":
+        return collector._scan_codex_entries()[0]
+    if provider == "antigravity":
+        return [(m, i, n, f) for m, i, n, _, f in collector._scan_antigravity_entries()[0]]
+    if provider == "gemini_cli":
+        return collector._scan_gemini_cli_entries()[0]
+    if provider in _DATABASES:
+        path = paths.cursor_global_db if provider == "cursor" else paths.opencode_db
+        if path is None:
+            return []
+        try:
+            if audit._has_symlink(path, ("", "-journal", "-wal", "-shm")):
+                stats["read_errors"] += 1
+            elif path.is_file() and collector._db_within_since_days(path):
+                st = path.lstat()
+                return [(st.st_mtime_ns, st.st_ino, st.st_size, path)]
+        except OSError:
+            stats["read_errors"] += 1
+        return []
+    root = {
+        "workbuddy": paths.workbuddy_dir, "qclaw": paths.qclaw_dir,
+        "claude": paths.claude_projects, "deepseek": paths.deepseek_dir,
+    }[provider]
+    return collector._scan_suffix_entries(root, (".jsonl",))[0]
+
+
+def _enrolled(
+    root: Path, db: sqlite3.Connection, collector: AIChatCollector, provider: str, stats: Counter,
+) -> tuple[list[Job], dict[Path, tuple]]:
+    jobs, signatures = [], {}
+    files = _files(collector, provider, stats)
+    stats["files"] = len(files)
+    for index, job in enumerate(files):
+        if index % 128 == 0:
+            audit._check(root, collector.name)
+        mtime, inode, size, path = job
+        checkpoint = audit._position(db, collector.name, f"{provider}:{path}")
+        if checkpoint is None:
+            stats["untracked"] += 1
+            continue
+        meta = dict(checkpoint)
+        wal = {}
+        try:
+            if provider in _DATABASES:
+                fresh = _fresh(path)
+                signatures[path] = fresh
+                meta["cursor"] = json.loads(meta.get("cursor_json") or "{}")
+                if not isinstance(meta["cursor"], dict):
+                    raise ValueError
+                wal = {"wal_ino": fresh[3], "wal_size": fresh[4], "wal_mtime_ns": fresh[5]}
+            if not audit._same_file(job) or not collector._stat_matches_checkpoint(
+                meta, inode=inode, file_size=size, mtime_ns=mtime, **wal,
+                require_full_offset=provider not in (*_DATABASES, "gemini_cli"),
+            ):
+                stats["pending_or_changed"] += 1
+                continue
+        except (OSError, ValueError, TypeError):
+            stats["read_errors"] += 1
+            continue
+        jobs.append(job)
+    return jobs, signatures
+
+
+def _fresh(path: Path) -> tuple:
+    if audit._has_symlink(path, ("", "-wal", "-shm", "-journal")):
+        raise OSError
+    fresh = AIChatCollector._db_freshness(path)
+    if fresh is None:
+        raise OSError
+    return fresh
+
+
+def _transcript(root: Path, name: str, path: Path, size: int):
+    """Drain complete lines with the collector's normal batch and state semantics."""
+    previous, state = None, {}
+    while True:
+        audit._check(root, "ai_chat")
+        batch = read_incremental_jsonl(path, previous)
+        if batch.file_size != size:
+            raise FileNotFoundError
+        rows = batch.records
+        if name == "antigravity":
+            turns, state = parsers.parse_antigravity_records(
+                rows, conversation_id=path.parents[2].name, path=path, state=state,
+            )
+        elif name == "claude":
+            turns, state = parsers.parse_claude_code_records(rows, path=path, state=state)
+        elif name == "deepseek":
+            turns, state = parsers.parse_deepseek_records(rows, path=path, state=state)
+        else:
+            turns, state = parsers.parse_workbuddy_or_qclaw_records(name, rows, path=path, state=state)
+        errors = batch.skipped_errors + int(state.pop("malformed", 0))
+        yield turns, errors, 0
+        if batch.next_offset == size:
+            return
+        if batch.next_offset <= (previous or {}).get("byte_offset", 0):
+            raise EOFError
+        previous = {
+            "inode": batch.inode, "file_size": size, "mtime_ns": batch.mtime_ns,
+            "byte_offset": batch.next_offset, "cursor": {"line_no": batch.next_line_no},
+        }
+
+
+def _batches(root: Path, provider: str, job: Job):
+    _, _, size, path = job
+    if provider == "gemini_cli":
+        # No need to read .project_root for this comparison.
+        yield parsers.parse_gemini_export(json.loads(path.read_bytes())), 0, 0
+    elif provider in _DATABASES:
+        with parsers.sqlite_chat_progress({}) as progress:
+            if provider == "cursor":
+                turns, _ = parsers.parse_cursor_db(path, workspaces_dir=None)
+            else:
+                turns, _ = parsers.parse_opencode_db(path)
+        yield turns, 0, progress.get("pending_bodies", 0)
+    else:
+        yield from _transcript(root, provider, path, size)
+
+
+def _stable(job: Job, signatures: dict[Path, tuple]) -> bool:
+    path = job[3]
+    return audit._same_file(job) and (path not in signatures or _fresh(path) == signatures[path])
+
+
+def _others(
+    root: Path, jobs: list[Job], start: int, end: int, provider: str, connector: str,
+    signatures: dict[Path, tuple],
+):
+    for job in jobs:
+        audit._check(root, "ai_chat")
+        try:
+            if not _stable(job, signatures):
+                yield "changed_during_read"
+                continue
+            facts = []
+            malformed = pending = missing_clock = 0
+            for turns, errors, missing in _batches(root, provider, job):
+                malformed += errors
+                pending += missing
+                for turn in turns:
+                    if turn.provenance.connector != connector or turn.kind != "chat_turn":
+                        raise ValueError
+                    if turn.t_start <= 0:
+                        missing_clock += 1
+                    elif start <= turn.t_start <= end:
+                        entry = fact(turn)
+                        if (
+                            provider == "antigravity" and turn.context.get("role") == "user"
+                            and turn.provenance.source_id.rpartition(":")[2].startswith("step-")
+                        ):
+                            entry.append(_digest(occurrence_id(turn.provenance.source_id, turn.t_start)))
+                        facts.append(entry)
+            yield malformed, facts, pending, missing_clock
+        except audit._Blocked:
+            raise
+        except EOFError:
+            yield "incomplete_read"
+        except FileNotFoundError:
+            yield "changed_during_read"
+        except Exception:
+            # Neither parser exceptions nor source paths are owner results.
+            yield "read_errors"
+
+
+def _accept(
+    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict,
+    stats: Counter, counts: Counter,
+) -> None:
+    # A legacy index can hold either of two user inputs at a reused
+    # step. Reserve its original key for the matching timestamp.
+    primary = {
+        item[0] for item in entries if len(item) == 8
+        and item[0] in known and known[item[0]].at == item[1]
+    }
+    for key, stamp, sub, owner, digest, role, order, *alternate in entries:
+        row = known.get(key)
+        version = stamp, digest, role
+        reused = bool(alternate) and (
+            alternate[0] in known or (key in primary and row.at != stamp)
+            or (key in seen and seen[key][0] != stamp)
+        )
+        if reused:
+            key = alternate[0]
+            row = known.get(key)
+        if key in seen:
+            stats["duplicate" if seen[key] == version else "identity_conflicts"] += 1
+            continue
+        seen[key] = version
+        if reused:
+            stats["reused_steps"] += 1
+        result = audit._record(counts, row.deleted if row else None, stamp in dates)
+        if sub:
+            stats["subagent"] += 1
+            stats["subagent_unmatched"] += int(result == "unmatched")
+        elif owner and result == "unmatched":
+            stats["owner_unmatched"] += 1
+        if result != "matched":
+            continue
+        stats["body_matched"] += int(row.body == digest)
+        stats["role_matched"] += int(row.role == role)
+        stats["time_matched"] += int(row.at == stamp)
+        stats["fully_matched"] += int((row.at, row.body, row.role) == version)
+        if type(row.order) is int and type(order) is int:
+            stats["order_compared"] += 1
+            stats["order_matched"] += int(row.order == order)
+
+
+def compare(
+    root: Path, db: sqlite3.Connection, start: int, end: int, days: int, provider: str,
+    factory: Callable[..., AIChatCollector],
+) -> dict:
+    collector = factory(since_days=days)
+    if provider not in collector.paths.enabled_providers:
+        raise audit._Blocked
+    stats = Counter(dict.fromkeys(_METRICS, 0), compared=0)
+    counts = audit._counts()
+    connector = "chat-history/" + _ALIASES.get(provider, provider)
+    # Checkpoints and indexed rows must share a snapshot. Materialize them
+    # before parsing the source files so the WAL can be checkpointed meanwhile.
+    db.execute("BEGIN")
+    try:
+        jobs, signatures = _enrolled(root, db, collector, provider, stats)
+        known, dates = _index(db, connector, start, end) if jobs else ({}, set())
+    finally:
+        db.rollback()
+    seen = {}
+    receipts = (
+        audit._receipts(root, jobs, start, end) if provider == "codex"
+        else _others(root, jobs, start, end, provider, connector, signatures)
+    )
+    for job, receipt in zip(jobs, receipts, strict=True):
+        if isinstance(receipt, str):
+            stats[receipt] += 1
+            continue
+        # Recheck after any wait for preceding files. Do not count stale input.
+        try:
+            if not _stable(job, signatures):
+                stats["changed_during_read"] += 1
+                continue
+        except OSError:
+            stats["read_errors"] += 1
+            continue
+        malformed, facts, pending, missing_clock = receipt
+        stats["compared"] += 1
+        stats["malformed_lines"] += malformed
+        stats["pending_bodies"] += pending
+        stats["invalid_times"] += missing_clock
+        _accept(facts, known, dates, seen, stats, counts)
+    if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
+        stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
+        stats["order_gaps"] = stats["order_compared"] - stats["order_matched"]
+    return {
+        "unit": "codex_turn" if provider == "codex" else "chat_turn", "provider": provider,
+        "counts": dict(counts), "sources": dict(stats),
+    }

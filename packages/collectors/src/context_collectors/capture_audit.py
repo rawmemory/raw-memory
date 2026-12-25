@@ -1,12 +1,11 @@
 """Offline upstream comparison. No collector sync, sink, Hub initialization or fetch.
 
-This compares source identities, never private text. An unmatched identity is a
+This compares source identities and normalized fingerprints. An unmatched identity is a
 lead for investigation, not proof that a collector lost data. In particular the
 owner may have excluded it or enabled the channel part way through the window.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sqlite3
@@ -62,10 +61,6 @@ def _position(db: sqlite3.Connection, channel: str, key: str) -> sqlite3.Row | N
     ).fetchone()
 
 
-def _identity(sid: str) -> str:
-    return hashlib.sha256(sid.encode("utf-8")).hexdigest()
-
-
 def _same_file(item: tuple[int, int, int, Path]) -> bool:
     mtime, inode, size, path = item
     try:
@@ -85,17 +80,18 @@ def _inspect_file(item: tuple[int, int, int, Path], start: int, end: int) -> lis
             return "changed_during_read"
         if state.get("next_offset") != item[2]:
             return "incomplete_read"
+        from .capture_conversations import fact
+
         facts = []
+        missing_clock = 0
         for turn in turns:
-            if not start <= turn.t_start <= end:
-                continue
             if turn.provenance.connector != "chat-history/codex" or turn.kind != "chat_turn":
                 return "read_errors"
-            facts.append([
-                _identity(turn.provenance.source_id), turn.t_start,
-                bool(turn.context.get("is_subagent")), turn.actor in ("user", "self", "owner"),
-            ])
-        return [state.get("malformed", 0), facts]
+            if turn.t_start <= 0:
+                missing_clock += 1
+            elif start <= turn.t_start <= end:
+                facts.append(fact(turn))
+        return [state.get("malformed", 0), facts, 0, missing_clock]
     except FileNotFoundError:
         return "changed_during_read"
     except Exception:
@@ -119,68 +115,6 @@ def _receipts(root: Path, jobs: list, start: int, end: int):
     for item in jobs:
         _check(root, "ai_chat")
         yield _inspect_file(item, start, end)
-
-
-def _codex(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
-    collector = AIChatCollector(since_days=days)
-    files, _, _ = collector._scan_codex_entries()
-    stats = Counter(files=len(files), compared=0)
-    counts = _counts()
-    known = {}
-    stamps = set()
-    for row in db.execute(
-        """SELECT source_id,kind,t_start,deleted FROM raw_events
-           WHERE source='ai_chat' AND connector='chat-history/codex' AND t_start BETWEEN ? AND ?""", (start, end),
-    ):
-        sid, kind, stamp, deleted = row
-        if isinstance(sid, str):
-            key = _identity(sid)
-            if key not in known or not deleted:
-                known[key] = deleted
-        if kind == "chat_turn":
-            stamps.add(stamp)
-    seen = set()
-    jobs = []
-    for index, (mtime, inode, size, path) in enumerate(files):
-        if index % 128 == 0:
-            _check(root, collector.name)
-        cp = _position(db, collector.name, f"codex:{path}")
-        if cp is None:
-            stats["untracked"] += 1
-            continue
-        if path.is_symlink() or not collector._stat_matches_checkpoint(
-            dict(cp), inode=inode, file_size=size, mtime_ns=mtime, require_full_offset=True
-        ):
-            stats["pending_or_changed"] += 1
-            continue
-        jobs.append((mtime, inode, size, path))
-    for job, receipt in zip(jobs, _receipts(root, jobs, start, end), strict=True):
-        if isinstance(receipt, str):
-            stats[receipt] += 1
-            continue
-        # A result can wait for an earlier input. Do not count a stale file.
-        try:
-            if not _same_file(job):
-                stats["changed_during_read"] += 1
-                continue
-        except OSError:
-            stats["read_errors"] += 1
-            continue
-        malformed, entries = receipt
-        stats["compared"] += 1
-        stats["malformed_lines"] += malformed
-        for key, stamp, subagent, owner in entries:
-            if key in seen:
-                stats["duplicate"] += 1
-                continue
-            seen.add(key)
-            status = _record(counts, known.get(key), stamp in stamps)
-            if subagent:
-                stats["subagent"] += 1
-                stats["subagent_unmatched"] += int(status == "unmatched")
-            elif owner and status == "unmatched":
-                stats["owner_unmatched"] += 1
-    return {"unit": "codex_turn", "counts": dict(counts), "sources": dict(stats)}
 
 
 def _visits(ctx: dict, stamp: int) -> list[dict]:
@@ -337,11 +271,21 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
     return {"unit": "visit_evidence", "counts": dict(counts), "sources": dict(stats), "by_kind": by_kind}
 
 
-def compare_capture(root: Path, source: str, *, days: int = 7, settle_minutes: int = 10) -> dict:
+def compare_capture(
+    root: Path, source: str, *, days: int = 7, settle_minutes: int = 10, provider: str | None = None,
+) -> dict:
     """Return only fixed aggregate metrics. Never print exceptions, paths, IDs or content."""
+    from functools import partial
+
+    from .capture_conversations import PROVIDERS, compare
     from .capture_receipts import clipboard, voice
 
-    readers = {"browser": _browser, "ai_chat": _codex, "clipboard": clipboard, "voice": voice}
+    if provider is not None and (source != "ai_chat" or provider not in PROVIDERS):
+        raise ValueError("Choose one supported local provider with ai_chat")
+    readers = {
+        "browser": _browser, "clipboard": clipboard, "voice": voice,
+        "ai_chat": partial(compare, provider=provider or "codex", factory=AIChatCollector),
+    }
     if source not in readers or not 1 <= days <= 90 or not 0 <= settle_minutes < days * 1440:
         raise ValueError("Use browser, ai_chat, clipboard or voice, a 1-90 day window and a shorter settling interval")
     now = time.time_ns() // 1_000_000
@@ -355,7 +299,8 @@ def compare_capture(root: Path, source: str, *, days: int = 7, settle_minutes: i
         with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
+            if source != "ai_chat":  # Chat releases its snapshot before long transcript reads.
+                db.execute("BEGIN")
             result = readers[source](root, db, start, end, days)
         _check(root, source)
     except _Blocked:
@@ -368,7 +313,7 @@ def compare_capture(root: Path, source: str, *, days: int = 7, settle_minutes: i
     elif any(stats.get(key) for key in (
         "changed_during_read", "read_errors", "incomplete_read", "pending_or_changed",
         "truncated", "backlog", "malformed_lines", "invalid_times", "untracked", "legacy", "duplicate",
-        "missing_asset_signature",
+        "missing_asset_signature", "pending_bodies", "identity_conflicts", "fidelity_gaps", "order_gaps",
     )):
         status = "partial"
     else:

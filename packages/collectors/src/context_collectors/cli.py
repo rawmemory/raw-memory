@@ -35,6 +35,7 @@ from .audio import (
     probe_cloud_endpoints,
 )
 from .browser import BrowserHistoryCollector
+from .capture_conversations import PROVIDERS
 from .chat import (
     ChatInboxCollector,
     _decode_chat_bytes,
@@ -431,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     audit_p.add_argument("--collector", choices=("browser", "ai_chat", "voice", "clipboard"), required=True)
     audit_p.add_argument("--days", type=int, default=7)
     audit_p.add_argument("--settle-minutes", type=int, default=10)
+    audit_p.add_argument("--provider", choices=PROVIDERS, help="One local ai_chat provider (default: codex)")
 
     doc_p = sub.add_parser("doctor", help="Inspect local core channel availability & health without mutating state")
     doc_p.add_argument(
@@ -610,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             result = compare_capture(
                 resolved_data_dir, args.collector, days=args.days, settle_minutes=args.settle_minutes,
+                provider=args.provider,
             )
         except ValueError as exc:
             parser.error(str(exc))

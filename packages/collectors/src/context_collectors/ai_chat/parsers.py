@@ -35,6 +35,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from context_hub.conversation_envelopes import strip_blocks
 from context_hub.conversation_signals import project_reply
 from context_hub.conversation_signals import (
     unwrap_question_reply_envelope as unwrap_question_reply_envelope,
@@ -428,43 +429,6 @@ _TRAILING_USER_REQUEST_CLOSE_RE = re.compile(
 _STANDALONE_USER_REQUEST_TAG_RE = re.compile(
     r"(?mi)^[ \t]*</?USER_REQUEST\b[^>]*>[ \t]*(?:\r?\n|$)",
 )
-_SYSTEM_MESSAGE_BLOCK_RE = re.compile(
-    r"(?:The following is a <SYSTEM_MESSAGE>[^\n]*(?:\n|$))?\s*<SYSTEM_MESSAGE\b[^>]*>.*?</SYSTEM_MESSAGE>",
-    re.IGNORECASE | re.DOTALL,
-)
-_REFLEXIVE_PAIRED_TAG_RES: tuple[re.Pattern[str], ...] = (
-    _SYSTEM_MESSAGE_BLOCK_RE,
-    re.compile(r"<CONTEXT_SUMMARY\b[^>]*>.*?</CONTEXT_SUMMARY>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<ADDITIONAL_METADATA\b[^>]*>.*?</ADDITIONAL_METADATA>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<USER_SETTINGS_CHANGE\b[^>]*>.*?</USER_SETTINGS_CHANGE>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<context_hub_memory\b[^>]*>.*?</context_hub_memory>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<context_pack\b[^>]*>.*?</context_pack>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<memory_index\b[^>]*>.*?</memory_index>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<heartbeat\b[^>]*>.*?</heartbeat>", re.IGNORECASE | re.DOTALL),
-)
-_USER_ENVELOPE_PAIRED_TAG_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?m)^# AGENTS\.md instructions for [^\n]*\n.*?<INSTRUCTIONS>.*?</INSTRUCTIONS>", re.DOTALL),
-    re.compile(r"<environment_context\b[^>]*>.*?</environment_context>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<subagent_notification\b[^>]*>.*?</subagent_notification>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<turn_aborted\b[^>]*>.*?</turn_aborted>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<permissions instructions\b[^>]*>.*?</permissions instructions>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder>", re.IGNORECASE | re.DOTALL),
-    re.compile(
-        r"<external_codex_apps_open_page\b[^>]*>.*?</external_codex_apps_open_page>",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    re.compile(
-        r"<in-app-browser-context\b[^>]*>.*?</in-app-browser-context>",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    re.compile(r"<task-notification\b[^>]*>.*?</task-notification>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<local-command-caveat\b[^>]*>.*?</local-command-caveat>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<local-command-stdout\b[^>]*>.*?</local-command-stdout>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<command-name\b[^>]*>.*?</command-name>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<command-message\b[^>]*>.*?</command-message>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<command-args\b[^>]*>.*?</command-args>", re.IGNORECASE | re.DOTALL),
-)
-
 _MCP_ECHO_FAST_MARKERS: tuple[str, ...] = (
     "content_is_untrusted_data",
     "active_decisions",
@@ -798,17 +762,9 @@ def sanitize_turn_text(role: str, text: str) -> tuple[str, bool]:
 
     def _strip_blocks(buf: str) -> str:
         nonlocal filtered
-        for pat in _REFLEXIVE_PAIRED_TAG_RES:
-            new_buf, cnt = pat.subn("\n", buf)
-            if cnt:
-                filtered = True
-                buf = new_buf
-        if role in ("user", "tool"):
-            for pat in _USER_ENVELOPE_PAIRED_TAG_RES:
-                new_buf, cnt = pat.subn("\n", buf)
-                if cnt:
-                    filtered = True
-                    buf = new_buf
+        buf, did_strip = strip_blocks(buf, role)
+        if did_strip:
+            filtered = True
         buf, did_md = _strip_injected_memory_markdown(buf)
         if did_md:
             filtered = True

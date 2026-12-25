@@ -15750,10 +15750,27 @@
   .td-links { margin-top: 7px; gap: 2px; }
   .td-links > span { margin-right: 10px; overflow-wrap: anywhere; }
   .td-compare-actions {
-    display: grid; gap: 8px; margin: 14px 0 10px;
-    grid-template-columns: repeat(auto-fit,minmax(min(122px,100%),1fr));
+    display: grid; gap: 8px; margin: 14px 0 8px;
+    grid-template-columns: repeat(3,minmax(0,1fr));
   }
-  .td-compare-actions .md-btn { font-size: 12px; min-height: 36px; padding-inline: 6px; }
+  .td-compare-chat {
+    display: grid; gap: 8px; align-items: center; margin: 8px 0 10px;
+    grid-template-columns: auto minmax(0,1fr) minmax(82px,calc((100% - 16px)/3));
+    font-size: 13px; color: var(--fg-2);
+  }
+  .td-compare-chat select {
+    min-width: 0; padding: 5px 7px; font-size: 13px; height: 36px;
+    background: var(--card); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; cursor: pointer;
+  }
+  .td-compare-actions .md-btn, .td-compare-chat .md-btn {
+    font-size: 12px; min-height: 36px; min-width: 0; padding-inline: 5px; white-space: normal;
+  }
+  @media (max-width: 420px) {
+    .td-compare-chat { grid-template-columns: minmax(0,1fr) auto; }
+    .td-compare-chat label { grid-column: 1 / -1; }
+    .td-compare-chat .md-btn { min-width: 88px; }
+  }
   .td-compare-summary, .td-compare-reasons { font-variant-numeric: tabular-nums; }
   .td-compare-summary {
     display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px;

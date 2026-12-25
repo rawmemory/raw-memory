@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Self
 
+from pydantic import model_validator
+
+from context_collectors.capture_conversations import ChatProvider
 from context_hub.store import HubStore
 from context_hub.todo_model import Record
 
 
 class CompareSource(Record):
     collector: Literal["browser", "ai_chat", "voice", "clipboard"]
+    provider: ChatProvider | None = None
+
+    @model_validator(mode="after")
+    def single_conversation_provider(self) -> Self:
+        if "provider" in self.model_fields_set and (self.provider is None or self.collector != "ai_chat"):
+            raise ValueError("A provider is only valid for a local conversation check")
+        return self
 
 
 _WINDOWS = {"browser": 7, "ai_chat": 30, "voice": 90, "clipboard": 90}
@@ -29,7 +39,11 @@ _FLAGS = (
 )
 _FIELDS = {
     "browser": ("profiles", "distinct_visits", "any_matched_visits", "fully_matched_visits"),
-    "ai_chat": ("owner_unmatched", "subagent_unmatched"),
+    "ai_chat": (
+        "owner_unmatched", "subagent_unmatched", "pending_bodies", "identity_conflicts",
+        "fully_matched", "role_matched", "body_matched", "time_matched",
+        "order_compared", "order_matched", "reused_steps",
+    ),
     "voice": ("no_transcript", "legacy", "legacy_without_text", "missing_asset_signature"),
     "clipboard": ("manifest_age_minutes", "chunks", "filtered"),
 }
@@ -64,12 +78,22 @@ def _counts(raw: dict) -> dict[str, int]:
     return values
 
 
-def compare(hub: HubStore, source: str) -> dict:
+def _verify_fidelity(stats: dict, matched: int) -> None:
+    exact = stats["fully_matched"]
+    parts = [stats[k] for k in ("role_matched", "body_matched", "time_matched")]
+    if not sum(parts) - 2 * matched <= exact <= min(parts) <= max(parts) <= matched:
+        raise ValueError
+    if not stats["order_matched"] <= stats["order_compared"] <= matched:
+        raise ValueError
+
+
+def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) -> dict:
     """Only named counts cross the boundary. Never forward an exception or a file label."""
     from context_collectors.capture_audit import compare_capture
 
     try:
-        result = compare_capture(hub.data_dir, source, days=_WINDOWS[source], settle_minutes=10)
+        options = {"provider": provider} if provider is not None else {}
+        result = compare_capture(hub.data_dir, source, days=_WINDOWS[source], settle_minutes=10, **options)
         status = result["status"]
         if status in ("disabled_or_paused", "archive_unavailable", "comparison_failed"):
             return {"status": status}
@@ -78,12 +102,17 @@ def compare(hub: HubStore, source: str) -> dict:
             or result["collector"] != source
         ):
             raise ValueError
+        verify = source == "ai_chat" and (provider is not None or "provider" in result)
+        if verify and result.get("provider") != (provider or "codex"):
+            raise ValueError
         stats = _numbers(result["sources"], _FLAGS + _FIELDS[source])
         if status == "no_comparable_source":
             return {"status": status, "sources": stats}
         if not stats.get("compared"):
             raise ValueError
         counts = _counts(result["counts"])
+        if verify:
+            _verify_fidelity(stats, counts["matched"])
         projection = {
             "status": status,
             "counts": counts,

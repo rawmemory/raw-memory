@@ -12,6 +12,7 @@ from typing import Any
 
 from .context_changes import Cursor, Resnapshot, digest
 from .context_stream import RawContext, _eligible, _safe, internal_id, public_id
+from .conversation_envelopes import CHAT_VIEW
 from .evidence_visibility import ordinary_source
 from .models import now_ms
 from .store import HubStoreError
@@ -63,7 +64,7 @@ def mentions(
     scanned = missing = 0
     next_page = ""
     with stream.store.read_snapshot() as conn:
-        codec = Cursor(conn, digest("owner-mentions-v1", since_ms, query, mine))
+        codec = Cursor(conn, digest("owner-mentions-v1", CHAT_VIEW, since_ms, query, mine))
         filters = ["r.t_start>=?", _eligible(now_ms())]
         params: list[Any] = [since_ms]
         if mine:
@@ -103,13 +104,13 @@ def mentions(
                 for value in (row["project"] or "", workspace, row["title"] or "", body)
             ):
                 continue
-            item = stream._record(row, size=32000)
+            item = stream._record(row, size=None)
             if item.get("gap"):
                 missing += 1
                 continue
             if mine and item["role"] != "self":
                 continue
-            text = _safe(body) if item["next_offset"] else item["text"]
+            text = item["text"]
             fields = {"project": item["project"], "workspace": workspace, "title": item["title"]}
             matches = [key for key, value in fields.items() if pattern.search(value)]
             found = pattern.search(text)

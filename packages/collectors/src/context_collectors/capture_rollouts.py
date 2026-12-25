@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -45,19 +46,22 @@ def _validate(raw: bytearray, start: int, end: int) -> list | str:
         raise _Blocked
     if isinstance(reply, str) and reply in _ERRORS:
         return reply
-    if not isinstance(reply, list) or len(reply) != 2:
+    if not isinstance(reply, list) or len(reply) != 4:
         raise ValueError
-    malformed, turns = reply
-    if type(malformed) is not int or malformed < 0 or not isinstance(turns, list):
+    malformed, turns, pending, undated = reply
+    if not isinstance(turns, list) or any(
+        type(x) is not int or x < 0 for x in (malformed, pending, undated)
+    ) or pending:
         raise ValueError
     for item in turns:
-        if not isinstance(item, list) or len(item) != 4:
+        if not isinstance(item, list) or len(item) != 7:
             raise ValueError
-        digest, stamp, sub, owner = item
+        digest, stamp, sub, owner, body, role, order = item
         if (
-            not isinstance(digest, str)
-            or len(digest) != 64
-            or not set(digest) <= set("0123456789abcdef")
+            not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or not isinstance(body, str) or not re.fullmatch("[0-9a-f]{64}", body)
+            or role not in ("user", "assistant", "tool")
+            or type(order) is not int or order < 1
             or type(stamp) is not int
             or not start <= stamp <= end
             or type(sub) is not bool
