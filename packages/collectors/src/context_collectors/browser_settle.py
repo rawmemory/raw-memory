@@ -107,7 +107,9 @@ class LateVisits:
             if len(self.pending) > _LIMIT:
                 del self.pending[min(self.pending, key=int)]
 
-    def emit(self, sink: HubSink, name: str, events: list[RawEventIn]) -> dict[str, int]:
+    def emit(
+        self, sink: HubSink, name: str, events: list[RawEventIn], aliases: dict[str, str],
+    ) -> dict[str, int]:
         # Serialize absence checks with local ingest, including checkpoint retries
         # after a crash. A prior page or search excludes the entire visit.
         with self.store.batch_write(), self.store.read_snapshot() as conn:
@@ -116,14 +118,14 @@ class LateVisits:
             refused = {
                 str(ev.context["visit_id"]) for ev in events
                 if str(ev.context["visit_id"]) in self.retries
-                and (not allowed or not _absent(conn, ev)
+                and (not allowed or not _absent(conn, ev, aliases)
                      or resolve_privacy_tier(ev.model_dump(), rules)[0] != "shareable")
             }
             events[:] = [ev for ev in events if str(ev.context["visit_id"]) not in refused]
             return sink.emit_batch(name, events)
 
 
-def _absent(conn: sqlite3.Connection, event: RawEventIn) -> bool:
+def _absent(conn: sqlite3.Connection, event: RawEventIn, aliases: dict[str, str]) -> bool:
     # Grouped pages retain child timestamps, unless deletion scrubbed the
     # evidence. Treat ambiguity as prior delivery. idx_raw_source_time bounds this.
     at = event.t_start
@@ -138,7 +140,9 @@ def _absent(conn: sqlite3.Connection, event: RawEventIn) -> bool:
           ) END LIMIT 1""", (at - _WINDOW_MS, at, at, vid, vid, at, vid)).fetchone():
         return False
     prov = event.provenance.model_dump()
-    for sid in {prov["source_id"], prov["source_id"].partition(":v")[0]}:
+    identity = prov["source_id"]
+    visits = {identity, aliases.get(identity, identity)}
+    for sid in visits | {value.partition(":v")[0] for value in visits}:
         key = {"id": "", "source": "browser", "provenance": {**prov, "source_id": sid}}
         if deleted(conn, key) or conn.execute(
             "SELECT 1 FROM raw_events WHERE source='browser' AND connector=? AND source_id=?",

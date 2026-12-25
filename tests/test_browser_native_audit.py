@@ -233,3 +233,41 @@ def test_noncanonical_retry_id_is_not_an_alias_for_a_visit(native):
         db.executescript("UPDATE urls SET title='Ready'")
     assert not _sync(store, collector).events_emitted
     assert "pending_visits" not in store.get_collector_checkpoint("browser", src.source_key)["cursor"]
+
+
+@pytest.mark.parametrize("protected", [None, "keyword", "annotation", "keyword_deleted", "annotation_deleted"])
+def test_late_annotation_uses_current_identity_but_checks_both_daily_controls(native, protected):
+    src, store, collector, _ = native
+    at = int(time.time() * 1000) - 30_000
+    _insert(src, [_PAGE], at)
+    with closing(sqlite3.connect(src.db_path)) as db:
+        db.executescript("""
+            UPDATE urls SET title='';
+            CREATE TABLE content_annotations(visit_id INTEGER PRIMARY KEY, search_terms TEXT);
+            CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        """)
+        assert _sync(store, collector).created == 0
+        db.executescript("INSERT INTO content_annotations VALUES(1,'specific')")
+        (old_retry,), _, _ = collector._read_chromium(src, 0, policy=collector._load_policy())
+        db.executescript("INSERT INTO keyword_search_terms VALUES(1,'shared')")
+    (current,), _, _ = collector._read_chromium(src, 0, policy=collector._load_policy())
+    assert old_retry.provenance.source_id != current.provenance.source_id
+    if protected:
+        legacy = current if protected.startswith("keyword") else old_retry
+        legacy.provenance.source_id = legacy.provenance.source_id.partition(":v")[0]
+        legacy.t_start = legacy.t_end = at + 1_000
+        prior = store.ingest_event(legacy)["event"]
+        if protected.endswith("_deleted"):
+            store.delete_raw(prior["id"])
+        else:
+            store.update_raw_privacy(prior["id"], "local_only")
+        assert _sync(store, collector).events_emitted == 0
+        return
+    assert _sync(store, collector).created == 1
+    row, = store.list_raw()
+    assert row["context"]["search_source"] == "content_annotations"
+    assert row["context"]["search_query"] == "specific"
+    store.delete_raw(row["id"])
+    report = capture_audit.compare_capture(store.data_dir, "browser", settle_minutes=0)
+    assert report["by_kind"]["search_query"]["deleted"] == 1
+    assert row["provenance"]["source_id"] == current.provenance.source_id

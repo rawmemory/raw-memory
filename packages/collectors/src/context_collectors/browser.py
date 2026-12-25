@@ -720,6 +720,7 @@ def _search_event(
     src: BrowserProfileSource, url: str, history: dict[str, Any], t_start: int,
     *, local_only_domains: list[str], device_id: str,
     dwell_ms: int = 0, keyword: str = "", annotation: str = "",
+    retry_aliases: dict[str, str] | None = None,
 ) -> RawEventIn | None:
     """A search URL or history annotation is evidence of a visit, not a typed input."""
     parsed = extract_search_query(url)
@@ -729,7 +730,8 @@ def _search_event(
         origin, term = "url", parsed[1]
     elif len(annotation) >= 2:
         origin, term = "content_annotations", annotation
-    elif len(keyword) >= 2:
+    elif retry_aliases is None and len(keyword) >= 2:
+        # A URL-level term cannot establish which visit settled later.
         origin, term = "keyword_search_terms", keyword
     else:
         return None
@@ -740,11 +742,18 @@ def _search_event(
     # Keep the original keyword-based identity on replay so a better
     # annotation cannot bypass a deletion or prior audience restriction.
     identity_term = keyword if not parsed and len(keyword) >= 2 else term
-    key = f"{engine}:{identity_term.casefold()}:{t_start // 86_400_000}"
-    sid = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
-    # The legacy day key alone caused later pages to overwrite earlier
-    # searches. Keep it as a prefix to honor prior deletions and restrictions.
-    sid += f":v{history['visit_id']}"
+
+    def source_id(value: str) -> str:
+        key = f"{engine}:{value.casefold()}:{t_start // 86_400_000}"
+        daily = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
+        # A day can contain multiple visits. Keep the prefix for legacy controls.
+        return f"{daily}:v{history['visit_id']}"
+
+    sid = source_id(identity_term)
+    if retry_aliases is not None and identity_term != term:
+        # Previous releases used the annotation alone for a retry. Check
+        # that old identity as well before releasing the whole visit.
+        retry_aliases[sid] = source_id(term)
     url_norm = canonicalize_url(url)
     return RawEventIn(
         source="browser",
@@ -1372,6 +1381,16 @@ class BrowserHistoryCollector:
             has_more_rows = len(rows) > fetch_limit - 1
             if has_more_rows:
                 rows = rows[:-1]
+            if late and meta:
+                if meta.get("reset"):
+                    late.pending.clear()
+                    late.retries.clear()
+                    late.policy = None
+                else:
+                    select = f"{fields} {annotation} AS ann_search_terms {source}"
+                    # Consume the previous bounded queue before new empty
+                    # rows can evict retries already settled in this snapshot.
+                    rows = late.lookup(conn, select, meta["last_visit_id"]) + rows
             kw_map: dict[int, str] = {}
             if (self.include_searches and "keyword_search_terms" in tables and rows
                     and {"url_id", "term"} <= {col[1] for col in conn.execute("PRAGMA table_info(keyword_search_terms)")}):
@@ -1390,18 +1409,6 @@ class BrowserHistoryCollector:
                             uid = int(kr["url_id"])
                             if kw_map.setdefault(uid, term) != term:
                                 kw_map[uid] = ""
-            # Only a direct visit annotation can settle later. A new URL-level
-            # keyword might belong to a different visit.
-            if late and meta:
-                if meta.get("reset"):
-                    late.pending.clear()
-                    late.retries.clear()
-                    late.policy = None
-                else:
-                    select = f"{fields} {annotation} AS ann_search_terms {source}"
-                    # Consume the previous bounded queue before new empty
-                    # rows can evict retries already settled in this snapshot.
-                    rows = late.lookup(conn, select, meta["last_visit_id"]) + rows
             return rows, kw_map, has_more_rows
 
         rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta, snapshot=snapshot)
@@ -1457,7 +1464,8 @@ class BrowserHistoryCollector:
                 search = _search_event(
                     src, url, history, t_start, local_only_domains=local_only_domains,
                     device_id=device_id, dwell_ms=dwell_ms,
-                    keyword="" if retry else kw_map.get(int(r["url_id"]), ""),
+                    keyword=kw_map.get(int(r["url_id"]), ""),
+                    retry_aliases=meta.setdefault("retry_aliases", {}) if retry and meta else None,
                     annotation=r["ann_search_terms"].strip() if isinstance(r["ann_search_terms"], str) else "",
                 )
                 if search:
@@ -2155,7 +2163,11 @@ class BrowserHistoryCollector:
                         break
                     _scope_events(events, namespace + generation)
                     if late and late.retries:
-                        res = late.emit(sink, self.name, events)
+                        aliases = {
+                            _scoped_id(sid, namespace + generation): _scoped_id(old, namespace + generation)
+                            for sid, old in page_meta.get("retry_aliases", {}).items()
+                        }
+                        res = late.emit(sink, self.name, events, aliases)
                     else:
                         res = sink.emit_batch(self.name, events)
                     if not report.complete(res, len(events)):
