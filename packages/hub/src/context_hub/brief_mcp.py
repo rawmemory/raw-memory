@@ -14,6 +14,7 @@ def build_brief_server(store: HubStore):
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
     from mcp.types import ToolAnnotations
+    from pydantic import Field
 
     from .mcp_server import _brief_result
 
@@ -70,7 +71,7 @@ def build_brief_server(store: HubStore):
     read = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
     @server.tool(annotations=read)
-    def get_brief(project: str = "", budget: int = 1000) -> Any:
+    def get_brief(project: str = Field(default_factory=str, pattern=r"\S"), budget: int = 1000) -> Any:
         """Read a cited brief. Budget 200–4000. Each line starts with a fresh id and stamp pair."""
         nonlocal scope, tokens, text_pins
         scope, tokens = project or None, budget
