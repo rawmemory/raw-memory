@@ -50,6 +50,10 @@ privacy and voice exclusions, including the legacy session layout.
 Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py`.
 
 - Authenticated Hub reads use `GET /api/v2/context/{coverage,timeline,evidence/{raw_id}}`.
+  Check filters before reading. Reject repeated or unsupported keys and
+  check agent pause again after a read. Workbench POST filters live in
+  the body. A failed brief refresh retires both text aliases and raw pins.
+  Verify with `tests/test_context_read_boundaries.py`.
   The coverage endpoint accepts a single optional `days` parameter. For
   scoped counts, use `context coverage` or the full MCP profile. Intersect
   project (explicit assignments), source and session before aggregation.
@@ -64,6 +68,8 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   The full MCP profile exposes `raw_context` with `coverage`, `timeline`, `expand`,
   `exchange` and `around`. Use `GET /api/v2/context/around/{raw_id}?stamp=...`
   to read nearby turns, observing the returned before and after boundaries.
+  Keep device and connector separate even for identical native session IDs.
+  Never use a storage ID to break a conversational tie. See `tests/test_exchange_order.py`.
   The local CLI hook, agent recall and expansion, stdio memory readers and
   memory resources share the `agent_pause.py` check. Recheck before delivery,
   including on already-open sessions. Local admin operations, collection and
@@ -197,6 +203,13 @@ can scan in batches, inspect sources and dated evidence, correct or take
 a task, return an artifact, and approve it. All mutations use a version.
 The UI keeps unsent material in memory only. The Agent API, MCP and
 collectors have no dispatch route. Diagnostics omit sensitive parameters.
+
+Browser history checkpoints retain up to 32 low and 32 recent native ID
+and timestamp pairs to distinguish ID reuse from deletions. A missing
+tail alone cannot justify replay. For source comparisons, prefer the
+per-visit annotation to a shared keyword and verify route and search
+evidence where available. A match does not establish full coverage.
+See `tests/test_browser_history_integrity.py` and `tests/test_capture_audit.py`.
 
 Owner-only POST routes under `/api/todos/sources` keep queries and pins out
 of request URLs. `search` scans current authorized originals independently
