@@ -1757,12 +1757,22 @@ function browserRules(prefix) {
   };
 }
 
-function _browserPanelAction(btn, act) {
+async function _browserPanelAction(btn, act) {
   const panel = btn.closest(".wh-browser");
-  if (act === "browser-reload" && !_canLeaveBrowserPolicy(panel)) return;
-  if (act === "browser-check" || act === "browser-reload") return _checkBrowserConnection(panel, act === "browser-reload");
-  if (act === "browser-save") return saveBrowserConfig(panel);
   if (act === "browser-copy-page" || act === "browser-copy-path") return copyTextVal(btn.dataset.value || "chrome://extensions", "已复制");
+  if (act === "browser-reload" && !_canLeaveBrowserPolicy(panel)) return;
+  const focused = document.activeElement === btn;
+  if (act === "browser-save") await saveBrowserConfig(panel);
+  else if (act === "browser-check" || act === "browser-reload") await _checkBrowserConnection(panel, act === "browser-reload");
+  else return;
+  // A pending request disables the trigger and can replace it entirely.
+  // Restore only lost focus, never a user's newly selected control.
+  if (!focused || !panel.isConnected || document.activeElement !== document.body) return;
+  const action = panel.id === "whBrowser" ? "data-wh-cfg-action" : "data-ch-action";
+  const next = panel.querySelector(`[${action}="${act}"]:not(:disabled):not([hidden])`)
+    || panel.querySelector(".wh-br-reload:not([hidden])")
+    || panel.querySelector(".wh-br-check");
+  next?.focus();
 }
 
 function _validBrowserPolicy(data) {

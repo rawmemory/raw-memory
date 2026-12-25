@@ -119,6 +119,7 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       assert.equal(confirmations,3);
       assert.equal(w.eval('STATE.selectedChannel'),'browser');
       assert.equal(get('#brBlocked').value,'draft.example');
+      get('[data-ch-action=browser-save]').focus();
       click('save');
       click('save');
       click('check');
@@ -127,7 +128,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       configs()[1].respond({config:{...policy,blocked_domains:['draft.example']},revision:'v2'});
       await turn();
       assert.match(get('#brResult').textContent,/已保存/);
-      get('[data-ch-action=close-config]').click();
+      assert.equal(w.document.activeElement,get('[data-ch-action=browser-save]'));
+      w.document.activeElement.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
       assert.equal(confirmations,3);
       assert.equal(w.document.activeElement,get('[data-ch-action=open-config]'));
       assert.ok(get('.browser-object'));
