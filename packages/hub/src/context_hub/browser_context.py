@@ -21,6 +21,7 @@ from .browser_ingest import OBJECT_KINDS, observation_only
 from .browser_quality import preview
 from .models import now_ms
 from .privacy import redact_sensitive_text
+from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 
 _VIEW = ("object_view", "feed_view")
 _ITEM = (*OBJECT_KINDS, "feed_view", "feed_reaction")
@@ -720,16 +721,321 @@ def object_detail(
 
 _AGENT_HIGH_SIGNAL_KINDS = ("page_pin", "excerpt", "bookmark", "page_read", "page_visit")
 _AGENT_DELIBERATE_KINDS = frozenset({"page_pin", "excerpt", "bookmark"})
-_AGENT_QUERY_TOKEN_RE = re.compile(
-    r"[a-z0-9][a-z0-9_./#-]{1,}|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}"
+_AGENT_TRACKER_RE = re.compile(r"\b([A-Za-z]{2,10}-\d{1,6})\b")
+_AGENT_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b")
+_AGENT_DOMAIN_RE = re.compile(r"\b([a-z0-9][a-z0-9-]{1,}\.[a-z]{2,}(?:\.[a-z]{2,})?)\b")
+_AGENT_ZH_GLUE_PHRASES: tuple[str, ...] = (
+    "是不是", "有没有", "为什么", "怎么样", "的时候", "里面有", "告诉我",
+    "关于", "有关", "针对", "之前", "上次", "刚才", "刚刚", "最近", "请问", "帮我",
+    "记得", "说过", "说了", "说说", "提到", "提过", "写过", "看过", "读过", "聊过",
+    "问过", "做过", "里面", "什么", "怎么", "如何", "哪些", "哪个",
 )
-_AGENT_QUERY_STOPWORDS = frozenset(
+_AGENT_GENERIC_ZH = frozenset(
     {
-        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where",
-        "which", "who", "why", "how", "are", "was", "were", "been", "have", "has",
-        "had", "did", "does", "about", "into", "over", "under", "page", "site", "web",
+        "语音", "录音", "笔记", "文档", "记录", "聊天", "对话", "消息", "网页", "页面",
+        "链接", "文章", "邮件", "会议", "日程", "日历", "记忆", "卡片", "摘要", "内容",
+        "信息", "资料", "文件", "代码", "项目", "问题", "方案", "思路", "计划", "建议",
+        "结论", "结果", "原因", "细节", "情况", "方式", "方法", "流程", "步骤", "规则",
+        "原则", "标准", "规范", "策略", "机制", "模式", "架构", "设计", "开发", "实现",
+        "功能", "系统", "产品", "工具", "平台", "服务", "接口", "版本", "更新", "进度",
+        "状态", "任务", "目标", "需求", "阶段", "结构", "配置", "设置", "测试", "评测",
+        "数据", "用户", "界面", "性能", "优化", "模型", "讨论", "反思", "思考", "总结",
+        "复盘", "整理", "分析", "研究", "调研", "对比", "选择", "决策", "决定", "看法",
+        "观点", "想法", "经验", "重点", "核心", "关键", "主要", "工作", "日常", "通用",
+        "默认", "基础", "历史", "当前", "最新", "最终", "时间", "今天", "昨天", "事情",
+        "东西", "浏览器", "进展",
     }
 )
+_AGENT_GENERIC_EN = frozenset(
+    {
+        "page", "site", "web", "link", "url", "article", "doc", "docs", "note", "notes",
+        "file", "files", "chat", "voice", "audio", "meeting", "calendar", "email", "mail",
+        "message", "clipboard", "memory", "card", "cards", "project", "projects", "item",
+        "items", "task", "tasks", "issue", "issues", "status", "state", "latest", "recent",
+        "update", "updates", "check", "summary", "discuss", "discussed", "discussion",
+        "thought", "thoughts", "plan", "plans", "design", "system", "feature", "features",
+        "code", "test", "tests", "review", "help", "find", "show", "list", "context",
+        "data", "info", "detail", "details", "work", "working", "rule", "rules", "config",
+        "setting", "settings", "version", "release", "build", "deploy", "change", "changes",
+        "current", "today", "yesterday", "week", "month", "year", "user", "users", "team",
+        "app", "tool", "tools", "service", "services", "api", "model", "mode", "type",
+        "format", "output", "input", "result", "results", "error", "errors", "fix", "bug",
+        "log", "logs", "report", "spec", "guide", "readme", "history", "record", "records",
+        "session", "sessions", "agent", "agents", "ai", "ui", "pr", "ci", "os", "db", "io",
+        "id", "ok", "vs", "v1", "v2",
+    }
+)
+_AGENT_PLATFORM_EN = frozenset(
+    {
+        "obsidian", "github", "gitlab", "chrome", "safari", "firefox", "browser", "vscode",
+        "cursor", "xcode", "slack", "discord", "notion",
+        "linear", "jira", "figma", "twitter", "youtube", "reddit", "google", "apple",
+        "macos", "ios", "android", "iphone", "mac", "linux", "python", "swift",
+        "typescript", "javascript", "rust", "claude", "codex", "chatgpt", "openai",
+        "gemini", "llm", "mcp", "cli",
+    }
+)
+
+
+def _clean_browser_query(q_raw: str) -> str:
+    cleaned = q_raw
+    for phrase in _AGENT_ZH_GLUE_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned if cleaned else q_raw
+
+
+def _extract_en_token_set(norm_text: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _WORD_RUN.finditer(norm_text):
+        word = match.group(0).strip(".-_")
+        if not word:
+            continue
+        tokens.add(word)
+        stem = _en_stem(word)
+        if len(stem) >= 3:
+            tokens.add(stem)
+        if any(sep in word for sep in (".", "-", "_")):
+            for sub in re.split(r"[._-]+", word):
+                if sub:
+                    tokens.add(sub)
+                    sub_stem = _en_stem(sub)
+                    if len(sub_stem) >= 3:
+                        tokens.add(sub_stem)
+    return tokens
+
+
+def _ascii_bounded_in(needle: str, haystack: str) -> bool:
+    if not needle or not haystack:
+        return False
+    if all(ord(ch) < 128 for ch in needle):
+        return re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+    return needle in haystack
+
+
+def _generic_zh_char_mask(val: str, generic_set: frozenset[str]) -> list[bool]:
+    mask = [False] * len(val)
+    for idx in range(len(val)):
+        for span in (2, 3):
+            if idx + span <= len(val) and val[idx : idx + span] in generic_set:
+                for pos in range(idx, idx + span):
+                    mask[pos] = True
+    return mask
+
+
+def _score_zh_unit_in_text(
+    val: str,
+    bgs: tuple[str, ...],
+    norm_text: str,
+    generic_set: frozenset[str],
+) -> tuple[float, bool]:
+    """Return `(matched_ratio, exact_or_strong_hit)` while rejecting weak 1-bigram noise."""
+    if not norm_text:
+        return 0.0, False
+    if val in norm_text:
+        return 1.0, True
+    if len(bgs) < 2:
+        return 0.0, False
+    hits = [bg in norm_text for bg in bgs]
+    bg_hits = sum(1 for h in hits if h)
+    # A single 2-char bigram out of a >=3-char CJK chunk is noise — reject outright.
+    if bg_hits < 2:
+        return 0.0, False
+    mask = _generic_zh_char_mask(val, generic_set)
+    spec_bg_hits = sum(
+        1 for i, h in enumerate(hits) if h and not (mask[i] and mask[i + 1])
+    )
+    if spec_bg_hits < 1:
+        return 0.0, False
+    max_contig = 0
+    cur_contig = 0
+    for h in hits:
+        if h:
+            cur_contig += 1
+            if cur_contig > max_contig:
+                max_contig = cur_contig
+        else:
+            cur_contig = 0
+    ratio = bg_hits / len(bgs)
+    if ratio >= 0.45 or (max_contig >= 2 and spec_bg_hits >= 2):
+        return min(1.0, ratio), (ratio >= 0.60 or (max_contig >= 2 and spec_bg_hits >= 2))
+    return 0.0, False
+
+
+def _score_en_unit_in_set(val: str, stem: str, doc_en: set[str]) -> bool:
+    if val in doc_en or stem in doc_en:
+        return True
+    if len(stem) >= 4:
+        for tok in doc_en:
+            if (tok.startswith(stem) and len(tok) - len(stem) <= 4) or (
+                stem.startswith(tok) and len(tok) >= 4 and len(stem) - len(tok) <= 4
+            ):
+                return True
+    if "-" in val or "_" in val:
+        parts = [p for p in re.split(r"[-_]", val) if len(p) >= 2]
+        if parts and all(p in doc_en or _en_stem(p) in doc_en for p in parts):
+            return True
+    return False
+
+
+def _prepare_browser_query_profile(q_raw: str, project: str | None) -> dict[str, Any]:
+    q_norm = normalize_text(q_raw).strip()
+    cleaned = _clean_browser_query(q_raw)
+    raw_units = extract_salient_query_units(cleaned, project=project)
+    non_zh1 = [u for u in raw_units if u[0] != "zh1"]
+    active_units = non_zh1 if non_zh1 else raw_units
+
+    cues: list[str] = []
+    for m in _AGENT_TRACKER_RE.findall(q_raw):
+        cues.append(normalize_text(m).strip())
+    for m in _AGENT_PR_RE.findall(q_raw):
+        cues.append(normalize_text(m).strip())
+    for m in _AGENT_DOMAIN_RE.findall(q_raw.lower()):
+        cues.append(normalize_text(m).strip())
+    cues = list(dict.fromkeys(c for c in cues if c))
+
+    unit_specs: list[tuple[str, str, str | tuple[str, ...], bool, bool]] = []
+    for kind, val, aux in active_units:
+        if kind == "zh1":
+            unit_specs.append((kind, val, aux, False, False))
+        elif kind == "en":
+            assert isinstance(aux, str)
+            has_id_shape = any(ch.isdigit() for ch in val) or ("-" in val) or ("_" in val) or ("." in val)
+            is_spec = has_id_shape or (
+                len(val) >= 2 and val not in _AGENT_GENERIC_EN and aux not in _AGENT_GENERIC_EN
+            )
+            is_platform = (not has_id_shape) and (val in _AGENT_PLATFORM_EN or aux in _AGENT_PLATFORM_EN)
+            unit_specs.append((kind, val, aux, is_spec, is_platform))
+        else:
+            if len(val) == 2:
+                is_spec = val not in _AGENT_GENERIC_ZH
+            else:
+                mask = _generic_zh_char_mask(val, _AGENT_GENERIC_ZH)
+                is_spec = (val not in _AGENT_GENERIC_ZH) and (not all(mask))
+            unit_specs.append((kind, val, aux, is_spec, False))
+
+    return {
+        "q_norm": q_norm,
+        "cues": cues,
+        "units": unit_specs,
+        "spec_total": sum(1 for _, _, _, sp, _ in unit_specs if sp),
+        "non_platform_spec_total": sum(1 for _, _, _, sp, plat in unit_specs if sp and not plat),
+        "all_total": len(unit_specs),
+    }
+
+
+def _score_browser_item_salience(
+    profile: dict[str, Any],
+    *,
+    title_dom: str,
+    extra_hay: str,
+) -> tuple[bool, float, bool]:
+    """Evaluate `(admitted, normalized_relevance_score, strong_match)` for one browser object."""
+    q_norm = profile["q_norm"]
+    cues: list[str] = profile["cues"]
+    units = profile["units"]
+    spec_total: int = profile["spec_total"]
+    non_platform_spec_total: int = profile["non_platform_spec_total"]
+    all_total: int = profile["all_total"]
+
+    title_norm = normalize_text(title_dom)
+    extra_norm = normalize_text(extra_hay)
+    all_norm = f"{title_norm}\n{extra_norm}"
+    title_en = _extract_en_token_set(title_norm)
+    all_en = title_en | _extract_en_token_set(extra_norm)
+
+    has_cue_title = any(_ascii_bounded_in(c, title_norm) for c in cues)
+    has_cue_any = has_cue_title or any(_ascii_bounded_in(c, extra_norm) for c in cues)
+
+    has_phrase_title = len(q_norm) >= 2 and _ascii_bounded_in(q_norm, title_norm)
+    has_phrase_any = has_phrase_title or (len(q_norm) >= 2 and _ascii_bounded_in(q_norm, extra_norm))
+
+    spec_matched = 0.0
+    spec_title_matched = 0.0
+    spec_non_platform_matched = 0.0
+    all_matched = 0.0
+    title_matched = 0.0
+
+    for kind, val, aux, is_spec, is_platform in units:
+        t_val = 0.0
+        a_val = 0.0
+        if kind == "en":
+            assert isinstance(aux, str)
+            if _score_en_unit_in_set(val, aux, title_en):
+                t_val = 1.0
+                a_val = 1.0
+            elif _score_en_unit_in_set(val, aux, all_en):
+                a_val = 0.85
+        elif kind == "zh":
+            assert isinstance(aux, tuple)
+            t_r, _ = _score_zh_unit_in_text(val, aux, title_norm, _AGENT_GENERIC_ZH)
+            a_r, _ = _score_zh_unit_in_text(val, aux, all_norm, _AGENT_GENERIC_ZH)
+            t_val = t_r
+            a_val = max(t_r, a_r * 0.9 if t_r == 0.0 else a_r)
+        else:
+            if val in title_norm:
+                t_val = 1.0
+                a_val = 1.0
+            elif val in extra_norm:
+                a_val = 0.7
+
+        all_matched += a_val
+        title_matched += t_val
+        if is_spec:
+            spec_matched += a_val
+            spec_title_matched += t_val
+            if not is_platform:
+                spec_non_platform_matched += a_val
+
+    spec_cov = (spec_matched / spec_total) if spec_total > 0 else (all_matched / max(1, all_total))
+    all_cov = all_matched / max(1, all_total)
+
+    if has_cue_any or has_phrase_any:
+        admitted = True
+    elif spec_total == 1:
+        admitted = spec_matched >= 0.70
+    elif spec_total == 2:
+        admitted = (spec_matched >= 1.40) or (
+            non_platform_spec_total == 1 and spec_non_platform_matched >= 0.80
+        )
+    elif spec_total >= 3:
+        admitted = (
+            spec_matched >= 1.50
+            and spec_cov >= 0.35
+            and (non_platform_spec_total == 0 or spec_non_platform_matched >= 0.75)
+        )
+    else:
+        admitted = all_matched >= 1.0 and all_cov >= 0.50 and title_matched >= 0.70
+
+    if not admitted:
+        return False, 0.0, False
+
+    raw_rel = (
+        0.40 * min(1.0, spec_cov)
+        + 0.15 * min(1.0, all_cov)
+        + 0.25 * min(1.0, title_matched / max(1.0, min(2.0, float(spec_total or all_total or 1))))
+        + (0.35 if has_cue_title else (0.20 if has_cue_any else 0.0))
+        + (0.25 if has_phrase_title else (0.12 if has_phrase_any else 0.0))
+    )
+    # Strictly differentiate title/domain hits from body/snippet-only hits so title matches
+    # always outrank newer snippet-only mentions when scores are high.
+    has_title_hit = bool(has_cue_title or has_phrase_title or title_matched > 0.0)
+    cap_rel = 1.0 if has_title_hit else 0.85
+    rel_score = round(min(cap_rel, max(0.0, raw_rel)), 3)
+    strong_match = bool(
+        has_cue_any
+        or has_phrase_any
+        or (spec_total == 1 and spec_title_matched >= 0.75)
+        or (non_platform_spec_total == 1 and spec_title_matched >= 0.75 and spec_non_platform_matched >= 0.80)
+        or (
+            spec_total >= 2
+            and spec_matched >= 1.50
+            and (non_platform_spec_total == 0 or spec_non_platform_matched >= 0.75)
+            and (spec_cov >= 0.50 or spec_title_matched >= 1.0)
+        )
+        or (spec_total == 0 and all_cov >= 0.75 and title_matched >= 1.0)
+    )
+    return True, rel_score, strong_match
 
 
 def _clean_agent_text(value: Any, max_len: int) -> str:
@@ -771,10 +1077,7 @@ def recall_high_signal_objects(
     cur_ms = int(now) if now is not None else now_ms()
     q_raw = (query or "").strip()
     q_low = q_raw.casefold()
-    q_tokens = [t for t in _AGENT_QUERY_TOKEN_RE.findall(q_low) if t not in _AGENT_QUERY_STOPWORDS]
-    if not q_tokens and q_low:
-        q_tokens = _AGENT_QUERY_TOKEN_RE.findall(q_low)
-    q_tokens = list(dict.fromkeys(q_tokens))[:12]
+    query_profile = _prepare_browser_query_profile(q_raw, project) if (q_low and not match_projected_only) else None
 
     has_blob = _has_blob_column(conn)
     eff_blobs = blobs if blobs is not None else _blobs_for_conn(conn)
@@ -918,7 +1221,7 @@ def recall_high_signal_objects(
             }
         )
 
-    scored: list[tuple[tuple[int, int, int, int], _J]] = []
+    scored: list[tuple[tuple[int, float, int, int, int], _J]] = []
     for oid, members in groups.items():
         members.sort(key=lambda m: (m["rank"], m["t_end"], m["t_start"], str(m["row"]["id"])), reverse=True)
         best = members[0]
@@ -936,15 +1239,18 @@ def recall_high_signal_objects(
         safe_url = str(best["url"] or "").strip()[:320]
         clean_author = _clean_agent_text(best["author"], 64) if best["author"] else ""
 
-        match_score = 0
+        rel_score = 0.0
+        strong_match = False
         if q_low:
             proj_hay = " ".join(part for part in (clean_title, domain, clean_project or "", clean_snippet) if part).casefold()
             if match_projected_only:
                 if q_low not in proj_hay:
                     continue
-                match_score = 4
+                rel_score = 1.0
+                strong_match = True
             else:
-                title_dom = f"{clean_title} {domain} {clean_project or ''}".casefold()
+                assert query_profile is not None
+                title_dom = f"{clean_title} {domain} {clean_project or ''}"
                 extra_hay = " ".join(
                     part
                     for part in (
@@ -954,17 +1260,13 @@ def recall_high_signal_objects(
                         _clean_agent_text(best["blob_text"][:1600], 1600) if best["blob_text"] else "",
                     )
                     if part
-                ).casefold()
-                if q_low in title_dom:
-                    match_score += 6
-                elif q_low in extra_hay:
-                    match_score += 4
-                for tok in q_tokens:
-                    if tok in title_dom:
-                        match_score += 2
-                    elif tok in extra_hay:
-                        match_score += 1
-                if match_score == 0:
+                )
+                admitted, rel_score, strong_match = _score_browser_item_salience(
+                    query_profile,
+                    title_dom=title_dom,
+                    extra_hay=extra_hay,
+                )
+                if not admitted:
                     continue
 
         shareable_eids = list(dict.fromkeys([best_id, *(str(m["row"]["id"]) for m in members)]))[:4]
@@ -985,13 +1287,16 @@ def recall_high_signal_objects(
             item["snippet"] = clean_snippet
         if clean_project:
             item["project"] = clean_project
+        if q_low:
+            item["relevance_score"] = rel_score
+            item["strong_match"] = strong_match
         if include_stamp and event_stamp is not None:
             try:
                 item["stamp"] = event_stamp(best_row)
             except Exception:
                 continue
 
-        scored.append(((match_score, 1 if best["is_deliberate"] else 0, latest_ms, len(members)), item))
+        scored.append(((1 if strong_match else 0, rel_score, 1 if best["is_deliberate"] else 0, latest_ms, len(members)), item))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [item for _, item in scored[:eff_limit]]
