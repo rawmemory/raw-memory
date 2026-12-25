@@ -361,6 +361,17 @@ def main(argv: list[str] | None = None) -> int:
     pers_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
     pers_cmd.add_argument("--bench", type=Path, default=None)
     pers_cmd.add_argument("--engine-label", type=str, default="raw-memory-v0.5.0-live")
+    pers_cmd.add_argument(
+        "--surface",
+        choices=("pack", "mcp", "both"),
+        default="pack",
+        help="Evaluation surface: pack (get_context_pack), mcp (execute_recall), or both (default: pack)",
+    )
+    pers_cmd.add_argument(
+        "--full-corpus-audit",
+        action="store_true",
+        help="Scan all shareable raw_events and audit every sensitive expansion (default: bounded recent 10,000 rows and 50 expansions)",
+    )
     pers_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
     pers_cmd.add_argument("--aggregate-only", action="store_true", help="Only numeric JSON and fixed gate names, including for --out and --json-out")
     pers_cmd.add_argument("--release-gate", action="store_true", help="Check nine channels, Vault, complete sensitive expansions and the 75%% baseline")
@@ -722,6 +733,8 @@ def main(argv: list[str] | None = None) -> int:
             args.data_dir,
             bench_path=bpath,
             engine_label=args.engine_label,
+            surface=args.surface,
+            full_corpus_audit=args.full_corpus_audit,
         )
         failures = personal_gate_failures(
             report, release=args.release_gate, min_pass_rate=args.min_pass_rate

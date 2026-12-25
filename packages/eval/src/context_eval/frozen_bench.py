@@ -16,7 +16,7 @@ import hashlib
 import json
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any, Literal
 
@@ -156,6 +156,8 @@ class PersonalBenchmarkReport(BaseModel):
     data_dir: str
     engine_label: str
     surface: str = "pack"
+    corpus_scan_mode: Literal["bounded", "full"] = "bounded"
+    corpus_rows_scanned: int = 0
     evaluated_at_ms: int
     total_cases: int
     passed_cases: int
@@ -1781,6 +1783,10 @@ def _count_id_leaks(conn: Any, returned_ids: dict[str, set[str]]) -> tuple[int, 
     return local_only_leak_ids, stale_decision_leak_ids
 
 
+DEFAULT_PERSONAL_MAX_EXPAND_AUDIT = 50
+DEFAULT_PERSONAL_MAX_CORPUS_SCAN = 10_000
+
+
 def _run_personal_corpus_audits(
     store: HubStore,
     *,
@@ -1791,9 +1797,23 @@ def _run_personal_corpus_audits(
     vault_cases_passed: int,
     vault_catalog_hits: int,
     vault_secret_leaks: int,
-    max_expand_audit: int | None = None,
+    max_expand_audit: int | None = DEFAULT_PERSONAL_MAX_EXPAND_AUDIT,
+    max_corpus_scan: int | None = DEFAULT_PERSONAL_MAX_CORPUS_SCAN,
+    full_corpus_audit: bool = False,
 ) -> dict[str, Any]:
     """Run read-only orthogonal audits (contamination, 10/10 channels, index health, Vault, expand_evidence)."""
+    if not full_corpus_audit:
+        if max_expand_audit is not None and max_expand_audit < 0:
+            raise ValueError("max_expand_audit must be >= 0 or None")
+        if max_corpus_scan is not None and max_corpus_scan < 0:
+            raise ValueError("max_corpus_scan must be >= 0 or None")
+    eff_expand_audit: int | None = None if full_corpus_audit else max_expand_audit
+    eff_corpus_scan: int | None = None if full_corpus_audit else max_corpus_scan
+    corpus_scan_mode: Literal["bounded", "full"] = (
+        "full" if (full_corpus_audit or eff_corpus_scan is None) else "bounded"
+    )
+    corpus_rows_scanned = 0
+
     db_channels: dict[str, int] = {}
     agent_visible_channels: dict[str, int] = {}
     pseudo_counts: Counter[str] = Counter()
@@ -1804,7 +1824,9 @@ def _run_personal_corpus_audits(
     frames = OCRWindow()
     chat_sources: set[str] = set()
     sens_by_src: Counter[str] = Counter()
-    sens_ids: list[str] = []
+    sens_ids: list[str] | deque[str] = (
+        deque(maxlen=int(eff_expand_audit)) if eff_expand_audit is not None else []
+    )
     local_only_ids: list[str] = []
     local_only_leak_ids = 0
     stale_decision_leak_ids = 0
@@ -1863,12 +1885,32 @@ def _run_personal_corpus_audits(
         # Verify zero local_only / non-active decision leaks across all returned IDs
         local_only_leak_ids, stale_decision_leak_ids = _count_id_leaks(conn, returned_ids)
 
-        for row in conn.execute(
-            """SELECT id, source, actor, kind, title, body_text, t_start, episode_id,
-                      CASE WHEN kind IN ('visible_message','ocr','chat_ocr','screen_ocr') THEN event_json END AS event_json
-               FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'
-               ORDER BY t_start, rowid"""
-        ):
+        if eff_corpus_scan is None:
+            corpus_iter: Any = conn.execute(
+                """SELECT id, source, actor, kind, title, body_text, t_start, episode_id,
+                          CASE WHEN kind IN ('visible_message','ocr','chat_ocr','screen_ocr') THEN event_json END AS event_json
+                   FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'
+                   ORDER BY t_start, rowid"""
+            )
+        elif eff_corpus_scan == 0:
+            corpus_iter = ()
+        else:
+            bounded_rows = conn.execute(
+                """SELECT id, source, actor, kind, title, body_text, t_start, episode_id,
+                          CASE WHEN kind IN ('visible_message','ocr','chat_ocr','screen_ocr') THEN event_json END AS event_json,
+                          rowid AS _rid
+                   FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'
+                   ORDER BY t_start DESC
+                   LIMIT ?""",
+                (int(eff_corpus_scan),),
+            ).fetchall()
+            # Replay the most recent window in chronological order so OCRWindow's
+            # forward-looking duplicate window (`0 <= timestamp - ts <= 15_000`) stays exact.
+            bounded_rows.sort(key=lambda r: (int(r["t_start"] or 0), int(r["_rid"])))
+            corpus_iter = bounded_rows
+
+        for row in corpus_iter:
+            corpus_rows_scanned += 1
             body = row["body_text"] or ""
             title = row["title"] or ""
             src = str(row["source"] or "")
@@ -1889,8 +1931,25 @@ def _run_personal_corpus_audits(
                 ocr_reasons[reason] += 1
             if detect_outbound_sensitive(body) or detect_outbound_sensitive(title):
                 sens_by_src[src] += 1
-                if max_expand_audit is None or len(sens_ids) < max_expand_audit:
-                    sens_ids.append(str(row["id"]))
+                sens_ids.append(str(row["id"]))
+
+        if eff_corpus_scan is not None:
+            for src in agent_visible_channels:
+                if src in _EXPECTED_CHANNELS or src in chat_sources:
+                    continue
+                hit = conn.execute(
+                    """SELECT 1 FROM (
+                           SELECT kind FROM raw_events
+                           WHERE source = ? AND deleted = 0 AND privacy_tier = 'shareable'
+                           ORDER BY t_start DESC
+                           LIMIT 20
+                       )
+                       WHERE lower(kind) IN ('message', 'notification_message', 'visible_message')
+                       LIMIT 1""",
+                    (src,),
+                ).fetchone()
+                if hit is not None:
+                    chat_sources.add(src)
 
         local_only_ids = [
             str(r[0])
@@ -1900,9 +1959,10 @@ def _run_personal_corpus_audits(
         ]
 
     # Assert expand_evidence outbound redaction + local_only rejection
+    sens_ids_list = list(sens_ids)
     outbound_leaks = 0
     redacted_tags_hist: Counter[str] = Counter()
-    for eid in sens_ids:
+    for eid in sens_ids_list:
         cleaned = execute_expand(store, item_id=eid, kind="raw", level="raw")
         for tag in cleaned.get("outbound_redacted_tags") or []:
             redacted_tags_hist[str(tag)] += 1
@@ -1938,9 +1998,14 @@ def _run_personal_corpus_audits(
         dormant_indexes.append("relation_entities")
 
     return {
+        "corpus_scan_mode": corpus_scan_mode,
+        "corpus_rows_scanned": corpus_rows_scanned,
         "local_only_leak_ids": local_only_leak_ids,
         "stale_decision_leak_ids": stale_decision_leak_ids,
         "contamination_audit": {
+            "corpus_scan_mode": corpus_scan_mode,
+            "corpus_rows_scanned": corpus_rows_scanned,
+            "corpus_scan_limit": eff_corpus_scan,
             "pseudo_self_ai_chat_count": int(sum(pseudo_counts.values())),
             "pseudo_self_breakdown": dict(pseudo_counts),
             "unwrapped_question_reply_xml_count": xml_env_count,
@@ -1973,7 +2038,8 @@ def _run_personal_corpus_audits(
             "vault_raw_secret_leak_count": vault_secret_leaks,
         },
         "expand_outbound_audit": {
-            "sensitive_shareable_scanned": len(sens_ids),
+            "expand_audit_limit": eff_expand_audit,
+            "sensitive_shareable_scanned": len(sens_ids_list),
             "outbound_leak_count": outbound_leaks,
             "redacted_tags_histogram": dict(redacted_tags_hist),
             "local_only_sample_tested": len(local_only_ids),
@@ -2071,6 +2137,9 @@ def evaluate_personal_golden_set(
     *,
     engine_label: str = "raw-memory-v0.5.0-live",
     surface: Literal["pack", "mcp", "both"] = "pack",
+    full_corpus_audit: bool = False,
+    max_expand_audit: int | None = DEFAULT_PERSONAL_MAX_EXPAND_AUDIT,
+    max_corpus_scan: int | None = DEFAULT_PERSONAL_MAX_CORPUS_SCAN,
 ) -> PersonalBenchmarkReport:
     """Evaluate a private local Golden Set strictly read-only against the owner's live `HubStore`.
 
@@ -2180,7 +2249,6 @@ def evaluate_personal_golden_set(
                         agent=True,
                         record_usage=False,
                         _debug_out=debug_out,
-                        _search_limit=15,
                     )
                     resp = redact_agent_payload(resp)
                 lat = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -2324,6 +2392,9 @@ def evaluate_personal_golden_set(
             vault_cases_passed=vault_cases_passed,
             vault_catalog_hits=vault_catalog_hits,
             vault_secret_leaks=vault_secret_leaks,
+            max_expand_audit=max_expand_audit,
+            max_corpus_scan=max_corpus_scan,
+            full_corpus_audit=full_corpus_audit,
         )
         surface_reports: dict[str, dict[str, Any]] = {}
         with store._tx(False) as conn:
@@ -2374,6 +2445,8 @@ def evaluate_personal_golden_set(
         data_dir=str(root),
         engine_label=engine_label,
         surface=surf_norm,
+        corpus_scan_mode=audits["corpus_scan_mode"],
+        corpus_rows_scanned=int(audits["corpus_rows_scanned"]),
         evaluated_at_ms=now_ms(),
         total_cases=len(results),
         passed_cases=passed_n,
@@ -2510,7 +2583,7 @@ def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
     """Numeric summary only. Never export queries, expected answers, paths, IDs, or custom names."""
     summary = report.model_dump(include={
         "total_cases", "passed_cases", "overall_pass_rate", "pii_leak_count", "stale_leak_count",
-        "avg_tokens", "p50_latency_ms", "p95_latency_ms",
+        "avg_tokens", "p50_latency_ms", "p95_latency_ms", "corpus_rows_scanned",
     })
     for group in (
         "channel_coverage",
@@ -2541,7 +2614,7 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
     lines = [
         f"# {report.suite_name} v{report.suite_version} (Private Local Regression)",
         "",
-        f"- **Engine**: `{report.engine_label}` · **Surface**: `{report.surface}`",
+        f"- **Engine**: `{report.engine_label}` · **Surface**: `{report.surface}` · **Corpus Audit**: `{report.corpus_scan_mode}` (`{report.corpus_rows_scanned}` rows)",
         f"- **Pass Rate**: **{report.overall_pass_rate * 100:.1f}%** (`{report.passed_cases}/{report.total_cases}`)",
         (
             f"- **Zero-Leak Gates**: Raw PII Leaks `{report.pii_leak_count}` · "
@@ -2615,6 +2688,7 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
                 "",
                 "## Corpus Contamination & Outbound Redaction Audit",
                 "",
+                f"- Corpus scan mode: `{contam.get('corpus_scan_mode', report.corpus_scan_mode)}` (`{contam.get('corpus_rows_scanned', report.corpus_rows_scanned)}` shareable rows scanned)",
                 f"- Pseudo-self `ai_chat` turns: `{contam.get('pseudo_self_ai_chat_count', 0)}` (`{contam.get('pseudo_self_breakdown', {})}`)",
                 f"- Legacy raw `<send_user_message_question_reply>` turns: `{contam.get('unwrapped_question_reply_xml_count', 0)}`",
                 f"- Projected answers: {contam.get('question_reply_answers', 0)} "
