@@ -57,6 +57,10 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   Only the unfiltered owner inventory includes collector health. Workbench
   posts the selected project in the body and fetches the device inventory
   only on an explicit switch. See `tests/test_context_coverage_scope.py`.
+  Validate `raw_context` filters against the selected action before
+  FastMCP supplies defaults or drops unknown keys. Never echo a rejected
+  filter value. In particular, use `since_ms` and `until_ms` for windows
+  on timeline and snapshot, and reserve `days` for coverage.
   The full MCP profile exposes `raw_context` with `coverage`, `timeline`, `expand`,
   `exchange` and `around`. Use `GET /api/v2/context/around/{raw_id}?stamp=...`
   to read nearby turns, observing the returned before and after boundaries.

@@ -177,3 +177,47 @@ def test_http_coverage_rejects_unsupported_or_repeated_parameters(archive):
                            [("days", 7), ("days", 90)]):
             assert client.get(path, params=parameters).status_code == 422
         assert client.get(path, params={"days": 14}).json() == RawContext(hub).coverage(days=14)
+
+
+def test_full_mcp_rejects_inapplicable_filters_before_they_can_be_dropped(archive):
+    hub, _ = archive
+
+    async def check():
+        server = build_mcp_server(hub, profile="full")
+
+        async def call(**args):
+            _, result = await server.call_tool("raw_context", args)
+            return result
+
+        # Includes explicit default values and misspellings. The framework
+        # otherwise fills defaults and silently discards unknown arguments.
+        for invalid in (
+            {"action": "brief", "source": "ai_chat"},
+            {"action": "brief", "session_id": "east"},
+            {"action": "brief", "since_ms": 10},
+            {"action": "snapshot", "days": 30},
+            {"action": "timeline", "minutes": 240},
+            {"action": "coverage", "since_ms": 0},
+            {"action": "coverage", "session": "east"},
+            {"action": "coverage", "projects": ["glass-house"]},
+            {"action": "review_candidates", "source": "notes.manual"},
+            {"action": "reviews", "days": 30},
+            {"action": "expand", "raw_id": "ev_pane", "project": "paper-sails"},
+            {"action": "around", "raw_id": "ev_pane", "until_ms": 10},
+            {"action": "exchange", "raw_id": "ev_pane", "session_id": "north"},
+            {"action": ["coverage"]},
+            {"project_name": "paper-sails"},
+        ):
+            with pytest.raises(ToolError, match="filter") as failure:
+                await server.call_tool("raw_context", invalid)
+            assert "paper-sails" not in str(failure.value)
+
+        snap = await call(action="snapshot", project="glass-house", source="ai_chat", session_id="east")
+        assert {item["id"] for item in snap["items"]} == {
+            "ev_pane", "ev_window", "ev_estimate", "ev_expired_window",
+        }
+        report = await call(action="coverage", days=7, project="glass-house", compact=True)
+        assert sum(item["available"] for item in report["channels"]) == 4
+        assert (await call(project="paper-sails"))["items"][0]["id"] == "ev_boat"
+
+    asyncio.run(check())
