@@ -121,6 +121,18 @@ def _resume_jsonl(cp: dict[str, Any] | None, path: Path, inode: int, size: int) 
     return cursor.get("boundary") == _boundary(path, inode=inode, offset=offset)
 
 
+def _can_resume_turns(provider: str, state: Any) -> bool:
+    """A legacy offset can land between a private request and its answer."""
+    if provider not in {"antigravity", "codex", "claude"}:
+        return True
+    if not isinstance(state, dict):
+        return False
+    if provider == "claude":
+        pending = state.get("handoff_sessions")
+        return isinstance(pending, list) and all(isinstance(s, str) and s for s in pending)
+    return type(state.get("handoff_turn")) is bool
+
+
 def _report_jsonl_gaps(report: AIChatSyncReport, provider: str, cp: dict[str, Any] | None) -> None:
     if not cp:
         return
@@ -748,7 +760,8 @@ class AIChatCollector:
         cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
         # Replay pre-integrity cursors once, including files with unchanged
         # mtime. Their previous watermarks could have passed missing messages.
-        if cp and "boundary" not in (cp.get("cursor") or {}):
+        cursor = (cp or {}).get("cursor")
+        if not isinstance(cursor, dict) or "boundary" not in cursor:
             cp = None
         if stat_tuple is not None:
             st_mtime_ns, st_ino, st_size = stat_tuple
@@ -762,6 +775,9 @@ class AIChatCollector:
                 report.sources_unchanged += 1
                 _report_jsonl_gaps(report, provider, cp)
                 return
+        if cp and not _can_resume_turns(provider, cursor.get("state")):
+            # Reconstruct once when a pre-filter log changes.
+            cp = None
         try:
             before, original = _start_read(path, st_ino if stat_tuple is not None else None)
             if not _resume_jsonl(cp, path, before.st_ino, before.st_size):
@@ -915,6 +931,7 @@ class AIChatCollector:
                         and _resume_jsonl(cp, path, before.st_ino, before.st_size)
                         and isinstance(prev_state, dict)
                         and prev_state.get("format_version") == 1
+                        and _can_resume_turns("codex", prev_state)
                     )
                     next_state: dict[str, Any] = {}
                     events = parse_codex_file(

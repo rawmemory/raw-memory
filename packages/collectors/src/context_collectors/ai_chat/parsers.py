@@ -895,6 +895,18 @@ def extract_text_blocks(content: Any, allowed_types: tuple[str, ...]) -> str:
     return "\n".join(parts).strip()
 
 
+_PRIVATE_PROMPT_PREFIXES = ("<raw_memory_todo_dispatch id=", "<raw_memory_headless_dream>")
+
+
+def _is_private_prompt(text: Any) -> bool:
+    """Check before sanitization can remove the marker or re-order a quoted request."""
+    if not isinstance(text, str):
+        return False
+    opening = _LEADING_USER_REQUEST_OPEN_RE.match(text)
+    body = text[opening.end():] if opening else text
+    return body.lstrip().startswith(_PRIVATE_PROMPT_PREFIXES)
+
+
 def is_human_visible_turn(role: str, text: str) -> bool:
     """Filter out injected runtime envelopes that carry `role=user` without human authorship."""
     if not text or not text.strip():
@@ -1156,6 +1168,7 @@ def parse_antigravity_records(
     known_project = normalize_project_slug(raw_known) if isinstance(raw_known, str) else None
     known_cwd = meta.get("cwd")
     seen_user_input = bool(meta.get("seen_user_input"))
+    handoff_turn = bool(meta.get("handoff_turn"))
     is_subagent = bool(meta.get("is_subagent"))
     parent_session_id: str | None = meta.get("parent_session_id")
     turn_index = int(meta.get("turn_index") or 0)
@@ -1176,23 +1189,32 @@ def parse_antigravity_records(
 
         if step_type not in ("USER_INPUT", "PLANNER_RESPONSE"):
             continue
+        role = "user" if step_type == "USER_INPUT" else "assistant"
+        source_tag = str(obj.get("source") or "")
+        # A confirmed handoff already has a restricted receipt. Do not import
+        # the prompt, its replies or their paths into ordinary conversation.
+        if handoff_turn and (role != "user" or source_tag not in ("USER_EXPLICIT", "")):
+            continue
+        content = obj.get("content")
+        if role == "user" and _is_private_prompt(content):
+            handoff_turn = True
+            continue
+        cleaned, reflexive_filtered = sanitize_turn_text(role, content)
+        if role == "user" and cleaned:
+            handoff_turn = False
+        if handoff_turn:
+            continue
         if not known_project:
             inferred_proj, inferred_cwd = _infer_project_from_antigravity_step(obj)
             if inferred_proj:
                 known_project = inferred_proj
                 known_cwd = inferred_cwd
-        content = obj.get("content")
-        if not isinstance(content, str) or not content.strip():
-            # Tool-only PLANNER_RESPONSE steps carry thinking/tool_calls without visible content
-            continue
-        role = "user" if step_type == "USER_INPUT" else "assistant"
-        cleaned, reflexive_filtered = sanitize_turn_text(role, content)
+        # Tool-only replies can establish the workspace without adding a turn.
         if not cleaned:
             continue
         step_idx = obj.get("step_index")
         msg_id = f"step-{step_idx}" if isinstance(step_idx, int) else f"line-{line_no}"
         ts = parse_timestamp_ms(obj.get("created_at"))
-        source_tag = str(obj.get("source") or "")
         if is_subagent:
             origin = "subagent"
         else:
@@ -1242,6 +1264,7 @@ def parse_antigravity_records(
     meta["project"] = known_project
     meta["cwd"] = known_cwd
     meta["seen_user_input"] = seen_user_input
+    meta["handoff_turn"] = handoff_turn
     meta["is_subagent"] = is_subagent
     meta["parent_session_id"] = parent_session_id
     meta["turn_index"] = turn_index
@@ -1317,6 +1340,7 @@ def parse_codex_file(
     saw_tool_call = bool(resume_state.get("saw_tool_call"))
     last_dialog_role = resume_state.get("last_dialog_role")
     handoff_turn = bool(resume_state.get("handoff_turn"))
+    framed = bool(resume_state.get("task_boundaries", handoff_turn))
     raw_last_ts = resume_state.get("last_ts_ms")
     last_ts_ms: int | None = int(raw_last_ts) if isinstance(raw_last_ts, int) else None
 
@@ -1330,7 +1354,7 @@ def parse_codex_file(
 
     def _consume_line(raw_line: bytes, number: int) -> None:
         nonlocal session, origin, cwd, model, parent_session_id, is_subagent, own
-        nonlocal saw_tool_call, last_ts_ms, handoff_turn, malformed
+        nonlocal saw_tool_call, last_ts_ms, handoff_turn, framed, malformed
         if not raw_line.strip():
             return
         try:
@@ -1410,7 +1434,10 @@ def parse_codex_file(
         # A confirmed handoff already has its own permission-bound receipt.
         # Re-ingesting the prompt and response as ordinary conversation would
         # lose those dependencies and turn a dispatch into a second user task.
-        if own and tag == "event_msg" and p.get("type") == "task_started":
+        if own and tag == "event_msg" and p.get("type") == "task_started" and (
+            p.get("thread_id") in (None, session)
+        ):
+            framed = True
             handoff_turn = False
         if own and (
             (tag == "event_msg" and (
@@ -1424,8 +1451,15 @@ def parse_codex_file(
             body = p.get("message") or extract_text_blocks(
                 item.get("content") or p.get("content"), ("text", "Text", "input_text")
             )
-            if isinstance(body, str) and body.lstrip().startswith("<raw_memory_todo_dispatch id="):
+            if _is_private_prompt(body):
                 handoff_turn = True
+            elif (
+                handoff_turn and not framed and p.get("recipient") in (None, "all")
+                and p.get("thread_id") in (None, session) and sanitize_turn_text("user", body)[0]
+            ):
+                # Sparse exports have no explicit task boundary. An empty
+                # envelope or tool notification must not reopen the reply.
+                handoff_turn = False
         if handoff_turn:
             return
         if (
@@ -1663,6 +1697,7 @@ def parse_codex_file(
                 "tool_calls_by_id": tool_calls_by_id,
                 "saw_tool_call": saw_tool_call,
                 "handoff_turn": handoff_turn,
+                "task_boundaries": framed,
                 "last_ts_ms": last_ts_ms,
             }
         )
@@ -1682,6 +1717,7 @@ def parse_claude_code_records(
     meta = dict(state or {})
     turn_index = int(meta.get("turn_index") or 0)
     session_turns = dict(meta.get("session_turns") or {})
+    handoff_sessions = set(meta.get("handoff_sessions") or [])
     session_cwds = dict(meta.get("session_cwds") or {})
     malformed = 0
     tool_names_by_id: dict[str, str] = {
@@ -1723,7 +1759,20 @@ def parse_claude_code_records(
 
         raw_content = msg.get("content")
         text = extract_text_blocks(raw_content, ("text",))
+        if role == "user" and _is_private_prompt(text):
+            handoff_sessions.add(session)
+            continue
         cleaned_text, reflexive_filtered = sanitize_turn_text(role, text) if text else ("", False)
+        # Parallel sessions can share one log. Tool results use the user role
+        # but cannot start a new human turn or reopen a private response.
+        if session in handoff_sessions:
+            if role != "user" or not cleaned_text or (
+                isinstance(raw_content, list) and any(
+                    isinstance(item, dict) and item.get("type") == "tool_result" for item in raw_content
+                )
+            ):
+                continue
+            handoff_sessions.remove(session)
 
         tool_summaries: list[str] = []
         tool_names: list[str] = []
@@ -1877,6 +1926,7 @@ def parse_claude_code_records(
     meta["session_projects"] = session_projects
     meta.pop("cwd", None)
     meta["session_turns"] = session_turns
+    meta["handoff_sessions"] = sorted(handoff_sessions)
     meta["session_cwds"] = session_cwds
     meta["malformed"] = malformed
     meta["last_ts_ms"] = last_ts_ms
@@ -2358,6 +2408,7 @@ def parse_gemini_export(
         if not sid:
             continue
         turn_idx = 0
+        handoff_turn = False
         for idx, m in enumerate(sess.get("messages") or []):
             if not isinstance(m, dict):
                 continue
@@ -2365,8 +2416,13 @@ def parse_gemini_export(
             text = extract_text_blocks(m.get("content"), ("", "text"))
             if not role:
                 continue
+            if role == "user" and _is_private_prompt(text):
+                handoff_turn = True
+                continue
             cleaned, filtered = sanitize_turn_text(role, text)
-            if cleaned:
+            if role == "user" and cleaned:
+                handoff_turn = False
+            if cleaned and not handoff_turn:
                 mid = safe_id(m.get("id")) or f"msg-{idx}"
                 ev = make_chat_event(
                     provider="gemini",

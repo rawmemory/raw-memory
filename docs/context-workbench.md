@@ -111,6 +111,21 @@ the real host adapter. The adapter supports text tasks in an isolated read-only
 execution mode. It intentionally disables tools, plugins and hooks. It does not
 authorize editing repositories, publishing, paying or messaging anyone.
 
+### Collecting the originating chat
+
+When a host saves the reserved dispatch or headless curation prompt, a normal
+chat import would otherwise treat the request as the user's words. The local
+readers for Antigravity, Claude, Codex and Gemini skip that turn and its
+responses. The restricted task receipt remains available to its owner while
+the underlying evidence permits it. Text that merely mentions a dispatch
+marker in a sentence remains ordinary conversation.
+
+Incremental readers remember a pending private turn, including across a restart.
+They re-read a changed transcript when the saved offset lacks the necessary
+turn state. This does not erase any previously archived evidence. This rule
+depends on the host preserving its prompt marker. Unsupported export formats
+and sessions missing their original prompt cannot be inferred from a reply.
+
 ## Verify the evidence independently
 
 Open 来源覆盖 and select 核对原始记录 to run an on-demand comparison.
