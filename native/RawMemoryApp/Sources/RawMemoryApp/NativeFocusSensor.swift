@@ -52,6 +52,8 @@ final class NativeFocusSensor {
 
     private static let blockedAppTokens = [
         "1password", "bitwarden", "keychain", "keepass", "passwords",
+        "lastpass", "dashlane", "keepersecurity", "enpass", "protonpass",
+        "com.apple.wallet",
         "loginwindow", "screensaver", "securityagent", "authagent",
         "usernotificationcenter", "notificationcenter", "controlcenter",
         "coreservicesuiagent", "coreautha", "localauthentication.uiagent",
@@ -62,10 +64,27 @@ final class NativeFocusSensor {
         "dock", "spotlight", "windowmanager", "systemuiserver", "coreauthui",
     ]
     private static let blockedTitleTokens = [
-        "incognito", "inprivate", "private browsing", "无痕", "隐私浏览", "password", "密码",
+        "incognito", "inprivate", "private browsing", "无痕", "隐私浏览",
+        "password", "密码", "passkey", "私钥", "助记词", "seed phrase",
     ]
-    private static let localOnlyApps = [
-        "mail", "outlook", "messages", "chat", "messenger",
+    // Shift-left single-layer gate (REC-319): match sensitive email/SMS/banking/wallet apps
+    // precisely by bundle ID or exact app name — never via a broad `"chat"` substring that
+    // quarantined everyday AI assistants and desktop collaboration apps into `local_only`.
+    private static let sensitiveWindowBundleIDs: Set<String> = [
+        "com.apple.mail",
+        "com.microsoft.outlook",
+        "com.apple.mobilesms",
+        "com.apple.wallet",
+        "com.readdle.smartemail-macos",
+        "com.freron.mailmate",
+        "com.postbox-inc.postbox",
+        "org.mozilla.thunderbird",
+    ]
+    private static let sensitiveWindowExactNames: Set<String> = [
+        "mail", "apple mail", "microsoft outlook", "outlook", "messages", "wallet",
+    ]
+    private static let sensitiveWindowTokens = [
+        "banking", "mobilebank", "ledger live", "trezor", "metamask",
     ]
     private static let sensitiveDocFilenames: Set<String> = [
         ".env", ".netrc", ".npmrc", ".pypirc",
@@ -112,6 +131,16 @@ final class NativeFocusSensor {
         }
         let titleLow = windowTitle.lowercased()
         return blockedTitleTokens.contains(where: { titleLow.contains($0) })
+    }
+
+    private static func isSensitiveWindowApp(appName: String, bundleID: String) -> Bool {
+        let exactName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exactBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if sensitiveWindowExactNames.contains(exactName) || sensitiveWindowBundleIDs.contains(exactBundle) {
+            return true
+        }
+        let appLow = "\(exactName) \(exactBundle)"
+        return sensitiveWindowTokens.contains(where: { appLow.contains($0) })
     }
 
     private static func hasControlChars(_ value: String) -> Bool {
@@ -475,8 +504,7 @@ final class NativeFocusSensor {
             return nil
         }
 
-        let appLow = "\(activeAppName) \(activeBundleID)".lowercased()
-        let isLocalOnly = Self.localOnlyApps.contains(where: { appLow.contains($0) })
+        let isSensitiveApp = Self.isSensitiveWindowApp(appName: activeAppName, bundleID: activeBundleID)
         let dwellSec = (Double(dwellMs) / 1000.0 * 10.0).rounded() / 10.0
         let docLabel = activeDocumentName.isEmpty ? activeDocumentPath : activeDocumentName
         let title: String
@@ -534,8 +562,8 @@ final class NativeFocusSensor {
                 "locator": "window://\(activeBundleID.isEmpty ? activeAppName : activeBundleID)#\(sessionStartMs)",
             ],
             "privacy": [
-                "tier": isLocalOnly ? "local_only" : "shareable",
-                "pii_tags": isLocalOnly ? ["sensitive_app"] : [],
+                "tier": isSensitiveApp ? "local_only" : "shareable",
+                "pii_tags": isSensitiveApp ? ["sensitive_app"] : [],
             ],
         ]
 

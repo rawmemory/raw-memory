@@ -500,7 +500,8 @@ function _maskVaultText(raw) {
     .replace(/^[(\[{（［【《「『\s]+/g, "");
   if (!core) return "***";
   const chars = Array.from(core);
-  if (chars.length <= 2) return `${chars[0] || "*"}***`;
+  if (chars.length <= 1) return "***";
+  if (chars.length === 2) return `${chars[0]}***`;
   const tail = chars[chars.length - 1];
   if (chars.length <= 4) return `${chars[0]}***${tail}`;
   const head = chars.slice(0, 2).join("").replace(/[(\[{（［【《「『]+$/g, "") || chars[0];
@@ -1214,11 +1215,18 @@ function _renderLockedDirectPreview(v) {
     const entries = Object.entries(rec.fields || {});
     if (!entries.length) continue;
     if (!groupsMap.has(rawSubj)) {
-      groupsMap.set(rawSubj, { subjectId: rawSubj, label: subjLabel, rows: [] });
+      groupsMap.set(rawSubj, { subjectId: rawSubj, label: subjLabel, rows: [], seenKeys: new Set() });
     }
     const grp = groupsMap.get(rawSubj);
     for (const [fk, val] of entries) {
       const lbl = _VAULT_FIELD_LABELS[fk] || fk;
+      const rawFmt = _formatDirectPreviewVal(val).trim();
+      const dedupeVal = fk === "birth_date"
+        ? (_maskVaultBirthDate(rawFmt) || rawFmt)
+        : rawFmt;
+      const dedupeKey = `${fk}::${dedupeVal}`;
+      if (dedupeVal && grp.seenKeys.has(dedupeKey)) continue;
+      if (dedupeVal) grp.seenKeys.add(dedupeKey);
       const displayVal = masked
         ? (fk === "birth_date" ? _maskVaultBirthDate(val) : _maskDirectPreviewVal(val))
         : _formatDirectPreviewVal(val);
@@ -2806,6 +2814,7 @@ async function loadAutofillPreview() {
   };
 
   const rows = [];
+  const seenBasicFieldKeys = new Set();
   for (const [k, v] of Object.entries(res.basic_fields || {})) {
     const lbl = fieldLabels[k] || k;
     let dispVal = v;
@@ -2813,6 +2822,8 @@ async function loadAutofillPreview() {
       if (k === "birth_date") dispVal = _maskVaultBirthDate(v);
       else if (k === "nickname") dispVal = _maskVaultText(v);
     }
+    seenBasicFieldKeys.add(`${lbl}::${String(dispVal || "").trim()}`);
+    if (k === "birth_date") seenBasicFieldKeys.add(`birth_date::${_maskVaultBirthDate(v) || String(v || "").trim()}`);
     rows.push(row(lbl, "", dispVal, dispVal, "", fieldToggle(k, lbl)));
   }
   for (const p of (res.phones || [])) {
@@ -2849,6 +2860,10 @@ async function loadAutofillPreview() {
     rows.push(row(`密钥 · ${ak.label}`, "bad", ak.value || "••••••••", ak.value || "", sub, secretRecordToggle(ak.record_id, ak.label, ak.auto_blind)));
   }
   for (const [k, v] of Object.entries(res.custom_fields || {})) {
+    const normVal = String(v || "").trim();
+    const isDupBirth = (k === "birth_date" || k === "出生日期")
+      && seenBasicFieldKeys.has(`birth_date::${_maskVaultBirthDate(normVal) || normVal}`);
+    if (isDupBirth || seenBasicFieldKeys.has(`${k}::${normVal}`)) continue;
     rows.push(row(k, "mono", v, v, "", fieldToggle("custom_fields", k)));
   }
   box.innerHTML = rows.join("") || `<div class="empty">主体 <strong>${esc(_formatVaultSubjectLabel(STATE.vaultSubject))}</strong> 暂无可填表字段，点击右上角「+ 添加」录入。</div>`;

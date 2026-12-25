@@ -2464,6 +2464,49 @@ window.addEventListener("hashchange", () => {
   } catch (_) {}
 });
 
+function loadDebugOverview(opts = {}) {
+  const force = Boolean(opts && opts.force);
+  if (!force && STATE.overview && !STATE.project) {
+    return Promise.resolve(STATE.overview);
+  }
+  const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
+  return fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
+    STATE.overview = ov;
+    if (!STATE.project && ov && Array.isArray(ov.projects)) {
+      STATE.globalOverviewProjects = ov.projects;
+      if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
+    }
+    if (STATE.tab === "profiles" && typeof renderProfiles === "function") renderProfiles();
+    if (STATE.tab === "debug") {
+      if (STATE.debugSub === "memory" && typeof renderFidelityDebug === "function") {
+        const fEl = document.getElementById("tab-debug-fidelity");
+        if (fEl) renderFidelityDebug(fEl);
+      } else if (STATE.debugSub === "benchmarks" && typeof renderBenchmarks === "function") {
+        renderBenchmarks();
+      } else if (STATE.debugSub === "raw" && typeof renderDebugRawInspector === "function") {
+        renderDebugRawInspector();
+      } else if (typeof renderQuery === "function") {
+        renderQuery();
+      }
+    }
+    scheduleSidebarRender();
+    return ov;
+  }).catch(() => {
+    if (STATE.tab === "profiles" && typeof renderProfiles === "function") renderProfiles();
+    return null;
+  });
+}
+
+function loadDebugBenchmarks(opts = {}) {
+  const force = Boolean(opts && opts.force);
+  if (!force && STATE.benchmarks) return Promise.resolve(STATE.benchmarks);
+  return fetch("/api/debug/benchmarks").then(r => r.json()).then(bm => {
+    STATE.benchmarks = bm;
+    if (STATE.tab === "debug" && typeof renderBenchmarks === "function") renderBenchmarks();
+    return bm;
+  }).catch(() => null);
+}
+
 function switchTab(name, channelSource) {
   if (name !== "feedback" && typeof _leaveBrowserSettings === "function" && !_leaveBrowserSettings(name, channelSource)) {
     _syncRouteHash();
@@ -2555,14 +2598,13 @@ function switchTab(name, channelSource) {
     if (STATE.overview) {
       renderProfiles();
     } else {
-      const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
-      fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
-        STATE.overview = ov;
-        if (STATE.tab === "profiles") renderProfiles();
-      }).catch(() => renderProfiles());
+      loadDebugOverview();
     }
   }
-  if (STATE.tab === "debug") setDebugSub(STATE.debugSub || "query");
+  if (STATE.tab === "debug") {
+    if (!STATE.overview) loadDebugOverview();
+    setDebugSub(STATE.debugSub || "query");
+  }
 }
 
 function setDebugSub(sub) {
@@ -2578,7 +2620,10 @@ function setDebugSub(sub) {
   if (fEl) fEl.classList.toggle("hidden", sub !== "memory");
   if (sub === "query") renderQuery();
   if (sub === "raw" && typeof renderDebugRawInspector === "function") renderDebugRawInspector();
-  if (sub === "benchmarks") renderBenchmarks();
+  if (sub === "benchmarks") {
+    if (!STATE.benchmarks) loadDebugBenchmarks();
+    renderBenchmarks();
+  }
   if (sub === "memory" && fEl) {
     renderFidelityDebug(fEl);
   }
@@ -2633,12 +2678,8 @@ async function loadTimeline() {
 async function refreshTimelineAndOverview() {
   await loadTimeline();
   try {
-    const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
-    const ov = await fetch("/api/debug/overview" + qs).then(r => r.json());
-    STATE.overview = ov;
-    if (!STATE.project && ov && Array.isArray(ov.projects)) {
-      STATE.globalOverviewProjects = ov.projects;
-      if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
+    if (STATE.tab === "debug" || STATE.tab === "profiles") {
+      await loadDebugOverview({ force: true });
     }
     if (typeof loadMemoryLibrary === "function") {
       await loadMemoryLibrary({ silent: true });
@@ -2746,25 +2787,12 @@ async function reloadAll(announce) {
         loadAutofillPreview();
       }
     });
-    const pBm = fetch("/api/debug/benchmarks").then(r => r.json()).then(bm => {
-      STATE.benchmarks = bm;
-      if (STATE.tab === "debug") safeRender(renderBenchmarks, "tab-benchmarks");
-    });
-    const pOv = fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
-      STATE.overview = ov;
-      if (!STATE.project && ov && Array.isArray(ov.projects)) {
-        STATE.globalOverviewProjects = ov.projects;
-        if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
-      }
-      if (STATE.tab === "profiles") safeRender(renderProfiles, "tab-profiles");
-      if (STATE.tab === "debug") {
-        if (STATE.debugSub === "memory") safeRender(renderFidelityDebug, "tab-debug-fidelity");
-        else if (STATE.debugSub === "benchmarks") safeRender(renderBenchmarks, "tab-benchmarks");
-        else if (STATE.debugSub === "raw" && typeof renderDebugRawInspector === "function") safeRender(renderDebugRawInspector, "tab-debug-raw");
-        else safeRender(renderQuery, "tab-query");
-      }
-      scheduleSidebarRender();
-    });
+    const pBm = STATE.tab === "debug"
+      ? loadDebugBenchmarks({ force: Boolean(announce) })
+      : Promise.resolve();
+    const pOv = (STATE.tab === "debug" || STATE.tab === "profiles")
+      ? loadDebugOverview({ force: Boolean(announce) })
+      : Promise.resolve();
     const pUpd = fetch("/api/v1/app/update")
       .then(r => (r && r.ok ? r.json() : null))
       .then(u => {
@@ -2956,7 +2984,7 @@ function renderSidebar() {
   } else {
     Object.keys(ovProfiles).forEach(k => { if (k && k !== "unassigned") profiledSet.add(k); });
   }
-  // Keep sidebar project ranking anchored to global counts; never overwrite with project-filtered STATE.memAtlas
+  // Keep sidebar project ranking anchored to global curated counts (MD projects, memories, decisions, profiles).
   const artifactCounts = {};
   if (STATE.memAtlasGlobalCounts && typeof STATE.memAtlasGlobalCounts === "object") {
     Object.entries(STATE.memAtlasGlobalCounts).forEach(([k, v]) => {
@@ -2968,6 +2996,15 @@ function renderSidebar() {
         const p = String((item && (item.project || (item.effective_scope && item.effective_scope.project))) || "").trim();
         if (p && p !== "unassigned") artifactCounts[p] = (artifactCounts[p] || 0) + 1;
       });
+  }
+  const mdIdx = STATE.maMdIndex;
+  if (mdIdx && mdIdx.enabled && mdIdx.groups && Array.isArray(mdIdx.groups.projects)) {
+    mdIdx.groups.projects.forEach(card => {
+      const p = String((card && card.project) || "").trim();
+      if (!p || p === "unassigned") return;
+      if (!artifactCounts[p]) artifactCounts[p] = 1;
+      if (card.kind === "project") profiledSet.add(p);
+    });
   }
 
   const ovProjects = Array.isArray(STATE.globalOverviewProjects) && STATE.globalOverviewProjects.length
@@ -3002,21 +3039,23 @@ function renderSidebar() {
     }
   });
 
-  const projNames = Array.from(projMap.values())
-    .sort((a, b) => {
-      const aPri = (a.hasProfile || a.artifacts > 0) ? 1 : 0;
-      const bPri = (b.hasProfile || b.artifacts > 0) ? 1 : 0;
-      if (bPri !== aPri) return bPri - aPri;
-      if (b.artifacts !== a.artifacts) return b.artifacts - a.artifacts;
-      if (b.events !== a.events) return b.events - a.events;
-      return a.idx - b.idx;
-    })
-    .map(p => p.name);
+  const SB_TOP_PROJECTS_CAP = 5;
+  const allRanked = Array.from(projMap.values()).sort((a, b) => {
+    const aPri = (a.hasProfile || a.artifacts > 0) ? 1 : 0;
+    const bPri = (b.hasProfile || b.artifacts > 0) ? 1 : 0;
+    if (bPri !== aPri) return bPri - aPri;
+    if (b.artifacts !== a.artifacts) return b.artifacts - a.artifacts;
+    if (b.events !== a.events) return b.events - a.events;
+    return a.idx - b.idx;
+  });
+  // Curate sidebar projects: only show profiled / memory-backed projects instead of dumping hundreds of raw event slugs.
+  // On a brand-new workspace with zero curated projects yet, fall back to top 5 active event projects.
+  const curatedRanked = allRanked.filter(p => p.hasProfile || p.artifacts > 0);
+  const projNames = (curatedRanked.length > 0 ? curatedRanked : allRanked.slice(0, SB_TOP_PROJECTS_CAP)).map(p => p.name);
 
   if (STATE.project && !projNames.includes(STATE.project)) {
     projNames.unshift(STATE.project);
   }
-  const SB_TOP_PROJECTS_CAP = 5;
   const projExpanded = Boolean(STATE.sidebarProjectsExpanded);
   const hasMoreProjs = projNames.length > SB_TOP_PROJECTS_CAP;
   let visibleProjs = projExpanded ? projNames : projNames.slice(0, SB_TOP_PROJECTS_CAP);
@@ -3157,7 +3196,13 @@ const _MODAL_CLOSE_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" f
 function _formatVersionTag(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
-  return /^\d/.test(s) ? `v${s}` : s;
+  let body = s.replace(/^[vV]/, "");
+  body = body
+    .replace(/^(\d+\.\d+\.\d+)a(\d+)$/i, "$1-alpha.$2")
+    .replace(/^(\d+\.\d+\.\d+)b(\d+)$/i, "$1-beta.$2")
+    .replace(/^(\d+\.\d+\.\d+)rc(\d+)$/i, "$1-rc.$2")
+    .replace(/^(\d+\.\d+\.\d+)\.dev(\d+)$/i, "$1-dev.$2");
+  return /^\d/.test(body) ? `v${body}` : s;
 }
 
 function _upgradeModalHeaderCloseBtn(modal, dataAttr, dataVal) {
@@ -4020,7 +4065,7 @@ function _bindUpdateModalEvents() {
     } else if (act === "copy-agent") {
       const upd = STATE.appUpdate || {};
       const cmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
-      const targetVer = upd.latest_version ? `（${upd.latest_version}）` : "";
+      const targetVer = upd.latest_version ? `（${_formatVersionTag(upd.latest_version)}）` : "";
       const prompt = `请帮我将本机的 Raw Memory 升级到最新版本${targetVer}：先阅读 https://rawmemory.app/agent-install.md，然后执行 \`${cmd}\`，完成后确认版本号和本地引擎状态。`;
       _copyUpdateText(prompt, "已复制升级指令，直接粘贴给你的 AI Agent 即可");
     } else if (act === "native-update") {

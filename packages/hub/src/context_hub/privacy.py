@@ -183,12 +183,53 @@ OUTBOUND_SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 SENSITIVE_DOMAINS: tuple[str, ...] = (
     "mail.google.com",
     "outlook.live.com",
+    "outlook.office.com",
+    "outlook.office365.com",
+    "mail.qq.com",
     "icbc.com.cn",
     "cmbchina.com",
+    "ccb.com",
+    "abchina.com",
+    "boc.cn",
+    "chase.com",
+    "bankofamerica.com",
     "alipay.com",
     "paypal.com",
+    "dashboard.stripe.com",
     "1password.com",
     "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "pass.proton.me",
+)
+
+# Host+path prefixes that are sensitive even when the root domain hosts public documentation.
+SENSITIVE_DOMAIN_PATHS: tuple[tuple[str, str], ...] = (
+    ("stripe.com", "/dashboard"),
+)
+
+# Approved non-sensitive capture sources that default to `shareable` under REC-319 shift-left
+# privacy when no stricter rule, secret, sensitive domain, or private observation kind applies.
+SHIFT_LEFT_DEFAULT_SHAREABLE_SOURCES: frozenset[str] = frozenset({"browser", "window"})
+
+_HARD_SENSITIVE_WINDOW_APP_TOKENS: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keychain",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "keepersecurity",
+    "enpass",
+    "protonpass",
+)
+_HARD_PRIVATE_WINDOW_TITLE_TOKENS: tuple[str, ...] = (
+    "incognito",
+    "inprivate",
+    "private browsing",
+    "无痕",
+    "隐私浏览",
 )
 
 TRACKING_PARAMS = {
@@ -368,7 +409,10 @@ def privacy_is_locked(privacy: dict[str, Any]) -> bool:
     tags = {str(tag).casefold() for tag in privacy.get("pii_tags") or []}
     return bool(
         privacy.get("locked") or tags & HARD_SECRET_PII_TAGS
-        or (privacy.get("tier") == "local_only" and tags & {"unlisted_im_chat", "sensitive_domain", "user_local_only_domain"})
+        or (
+            privacy.get("tier") == "local_only"
+            and tags & {"unlisted_im_chat", "sensitive_domain", "user_local_only_domain", "sensitive_app"}
+        )
     )
 
 
@@ -706,22 +750,65 @@ def sanitize_raw_event_urls(ev: RawEventIn) -> RawEventIn:
     return ev.model_copy(update={"content": content, "context": context, "provenance": provenance})
 
 
-def extract_domain(event: dict[str, Any]) -> str | None:
+def _extract_event_url(event: dict[str, Any]) -> str | None:
     content = event.get("content") or {}
     context = event.get("context") or {}
-    url = (
-        content.get("url_norm")
-        or content.get("url")
-        or context.get("url_norm")
-        or context.get("url")
-    )
-    if not isinstance(url, str) or not url:
-        return None
-    try:
-        host = urlsplit(url).hostname
-        return host.lower() if host else None
-    except ValueError:
-        return None
+    for candidate in (
+        content.get("url_norm"),
+        content.get("url"),
+        context.get("url_norm"),
+        context.get("url"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def extract_domain(event: dict[str, Any]) -> str | None:
+    url = _extract_event_url(event)
+    if url:
+        try:
+            host = urlsplit(url).hostname
+            if host:
+                return host.lower().rstrip(".")
+        except ValueError:
+            pass
+    ctx_domain = (event.get("context") or {}).get("domain")
+    if isinstance(ctx_domain, str) and ctx_domain.strip():
+        return ctx_domain.strip().lower().rstrip(".")
+    return None
+
+
+def _is_sensitive_url_or_domain(event: dict[str, Any], domain: str | None) -> bool:
+    if not domain:
+        return False
+    if any(domain == d or domain.endswith("." + d) for d in SENSITIVE_DOMAINS):
+        return True
+    url = _extract_event_url(event)
+    if url:
+        try:
+            path = (urlsplit(url).path or "/").lower()
+        except ValueError:
+            path = "/"
+        for dom, prefix in SENSITIVE_DOMAIN_PATHS:
+            if (domain == dom or domain.endswith("." + dom)) and (
+                path == prefix or path.startswith(prefix + "/")
+            ):
+                return True
+    return False
+
+
+def _is_hard_sensitive_window_event(event: dict[str, Any]) -> bool:
+    """Hub-side defense-in-depth guard for password managers & incognito window focus events."""
+    if str(event.get("source") or "").split(".")[0].lower() != "window":
+        return False
+    ctx = event.get("context") or {}
+    content = event.get("content") or {}
+    app_low = f"{ctx.get('app_name') or ''} {ctx.get('app_bundle') or ''}".lower()
+    if any(tok in app_low for tok in _HARD_SENSITIVE_WINDOW_APP_TOKENS):
+        return True
+    title_low = f"{ctx.get('window_title') or ''} {content.get('title') or ''}".lower()
+    return any(tok in title_low for tok in _HARD_PRIVATE_WINDOW_TITLE_TOKENS)
 
 
 def resolve_privacy_tier(
@@ -731,14 +818,21 @@ def resolve_privacy_tier(
     """Determine effective privacy tier and detected pii_tags for an incoming event."""
     privacy = event.get("privacy") or {}
     existing_tags = list(dict.fromkeys(privacy.get("pii_tags") or []))
+    content = event.get("content") or {}
+    context = event.get("context") or {}
     text_parts = [
-        str(event.get("content", {}).get("text") or ""),
-        str(event.get("content", {}).get("summary") or ""),
-        str(event.get("content", {}).get("title") or ""),
+        str(content.get("text") or ""),
+        str(content.get("summary") or ""),
+        str(content.get("title") or ""),
     ]
     if event.get("source") == "browser":
-        text_parts.append(str(event.get("content", {}).get("note") or ""))
-    for ex in event.get("content", {}).get("excerpts") or []:
+        text_parts.append(str(content.get("note") or ""))
+        text_parts.append(str(context.get("search_query") or ""))
+    elif event.get("source") == "window":
+        text_parts.append(str(context.get("window_title") or ""))
+        text_parts.append(str(context.get("document_path") or ""))
+        text_parts.append(str(context.get("document_name") or ""))
+    for ex in content.get("excerpts") or []:
         if isinstance(ex, dict) and ex.get("text"):
             text_parts.append(str(ex["text"]))
         if event.get("source") == "browser" and isinstance(ex, dict) and ex.get("context"):
@@ -755,13 +849,13 @@ def resolve_privacy_tier(
     if any(tag.casefold() in HARD_SECRET_PII_TAGS for tag in all_tags):
         return "local_only", all_tags
 
-    # Sensitive domains default to local_only unless explicitly overridden as redacted
+    # Hard defense-in-depth firewall for password manager or incognito/private window events
+    if _is_hard_sensitive_window_event(event):
+        return "local_only", list(dict.fromkeys(all_tags + ["sensitive_app"]))
+
+    # Sensitive domains / dashboard paths default to local_only unless explicitly overridden as redacted
     domain = extract_domain(event)
-    if (
-        domain
-        and any(domain == d or domain.endswith("." + d) for d in SENSITIVE_DOMAINS)
-        and privacy.get("tier") != "redacted"
-    ):
+    if _is_sensitive_url_or_domain(event, domain) and privacy.get("tier") != "redacted":
         return "local_only", list(dict.fromkeys(all_tags + ["sensitive_domain"]))
 
     explicit = privacy.get("tier")
@@ -770,7 +864,7 @@ def resolve_privacy_tier(
     source = str(event.get("source") or "")
     source_root = source.split(".")[0]
     connector = str((event.get("provenance") or {}).get("connector") or "")
-    project = str(event.get("project") or (event.get("context") or {}).get("project") or "")
+    project = str(event.get("project") or context.get("project") or "")
 
     def _match_rules(rule_list: list[dict[str, Any]]) -> PrivacyTier | None:
         for rule in rule_list:
@@ -810,5 +904,11 @@ def resolve_privacy_tier(
     def_tier = _match_rules(default_rules)
     if def_tier is not None:
         return def_tier, all_tags
+
+    # Shift-left single-layer gate (REC-319): approved non-sensitive browser/window captures
+    # that passed all secret, sensitive-domain, sensitive-app, and private-kind checks above
+    # default cleanly to shareable; unknown/unconfigured external sources still fail closed.
+    if source_root.lower() in SHIFT_LEFT_DEFAULT_SHAREABLE_SOURCES:
+        return "shareable", all_tags
 
     return "local_only", all_tags

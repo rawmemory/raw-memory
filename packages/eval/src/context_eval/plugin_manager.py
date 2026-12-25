@@ -204,6 +204,7 @@ class ConnectorManifest(BaseModel):
     actions: list[PluginActionSpec] = Field(default_factory=list)
     env_passthrough: list[str] = Field(default_factory=list, max_length=16)
     sync_interval_seconds: int | None = Field(default=None, ge=60, le=86400)
+    replaces: list[str] = Field(default_factory=list, max_length=16)
 
     @field_validator("id")
     @classmethod
@@ -212,6 +213,27 @@ class ConnectorManifest(BaseModel):
         if not PLUGIN_ID_RE.match(s):
             raise ValueError(f"Invalid plugin id '{v}': use lowercase letters, digits, '.', '-', '_'")
         return s
+
+    @field_validator("replaces", mode="before")
+    @classmethod
+    def _check_replaces(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        raw_items = [v] if isinstance(v, str) else list(v)
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw_items:
+            s = str(item or "").strip().lower()
+            if not s:
+                continue
+            if not PLUGIN_ID_RE.match(s):
+                raise ValueError(
+                    f"Invalid replaces plugin id '{item}': use lowercase letters, digits, '.', '-', '_'"
+                )
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+        return out
 
     @field_validator("source_namespace")
     @classmethod
@@ -1765,6 +1787,7 @@ class PluginManager:
             "origin": str(meta.get("origin") or "local"),
             "sha256": str(meta.get("sha256") or ""),
             "sha256_verified": bool(meta.get("sha256_verified", False)),
+            "replaced_plugins": list(meta.get("replaced_plugins") or []),
         }
 
     def list_plugins_detailed(
@@ -1913,18 +1936,51 @@ class PluginManager:
             self._reset_daemon_backoff(plugin_id)
         return {"ok": True, "uninstalled": plugin_id}
 
+    @staticmethod
+    def _can_replace_installed_plugin(
+        incoming: ConnectorManifest,
+        installed: ConnectorManifest,
+    ) -> bool:
+        """Return True iff `incoming` is an authorized same-namespace replacement for `installed`.
+
+        Authorized cases (strictly scoped to the identical `source_namespace` and never allowing
+        schema-version downgrades `incoming.schema_version < installed.schema_version`):
+          1. Explicit `replaces` metadata in `incoming.replaces` naming `installed.id`.
+          2. Same-family legacy schema upgrade (`installed.schema_version < incoming.schema_version`)
+             where `incoming.id` is a canonical specialization of `installed.id` for the same
+             namespace category (e.g. `<legacy_id>-<ns_prefix>` or `<legacy_id>-v<schema_version>`).
+
+        Unrelated plugins claiming the same namespace are strictly rejected.
+        """
+        if incoming.id == installed.id or incoming.source_namespace != installed.source_namespace:
+            return False
+        if incoming.schema_version < installed.schema_version:
+            return False
+        if installed.id in incoming.replaces:
+            return True
+        if installed.schema_version < incoming.schema_version:
+            ns_prefix = incoming.source_namespace.split(".", 1)[0]
+            allowed_evolved_ids = {
+                f"{installed.id}-{ns_prefix}",
+                f"{installed.id}-v{incoming.schema_version}",
+            }
+            if incoming.id in allowed_evolved_ids:
+                return True
+        return False
+
     def _check_namespace_allowed(
         self,
         manifest: ConnectorManifest,
         *,
         check_installed_conflicts: bool = True,
-    ) -> None:
+    ) -> list[tuple[Path, ConnectorManifest]]:
         if manifest.source_namespace in ACTIVE_CORE_NAMESPACES:
             raise ValueError(
                 f"source_namespace '{manifest.source_namespace}' conflicts with an active built-in core channel"
             )
+        superseded: list[tuple[Path, ConnectorManifest]] = []
         if not check_installed_conflicts or not self.plugins_dir.is_dir():
-            return
+            return superseded
         for entry in sorted(self.plugins_dir.iterdir()):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
@@ -1936,9 +1992,13 @@ class PluginManager:
             except Exception:
                 continue
             if other.id != manifest.id and other.source_namespace == manifest.source_namespace:
-                raise ValueError(
-                    f"source_namespace '{manifest.source_namespace}' is already claimed by installed plugin '{other.id}'"
-                )
+                if self._can_replace_installed_plugin(manifest, other):
+                    superseded.append((entry, other))
+                else:
+                    raise ValueError(
+                        f"source_namespace '{manifest.source_namespace}' is already claimed by installed plugin '{other.id}'"
+                    )
+        return superseded
 
     @staticmethod
     def _preserve_upgrade_artifacts(backup_dir: Path | None, target_dir: Path) -> None:
@@ -1949,6 +2009,98 @@ class PluginManager:
         new_ckpt = target_dir / "checkpoint.json"
         if old_ckpt.is_file() and not new_ckpt.exists():
             shutil.copy2(old_ckpt, new_ckpt)
+
+    def _migrate_superseded_plugin_data(
+        self,
+        manifest: ConnectorManifest,
+        legacy_manifest: ConnectorManifest,
+        legacy_backup_dir: Path,
+        target_dir: Path,
+    ) -> None:
+        """Carry over user config, runtime state, and local checkpoints from a replaced legacy plugin.
+
+        Copies non-destructively so original `plugin_configs/<legacy_id>.json` and
+        `plugin_state/<legacy_id>/` stay intact on disk as backups.
+        """
+        self._preserve_upgrade_artifacts(legacy_backup_dir, target_dir)
+
+        new_cfg_path = self.resolve_config_path(manifest)
+        if not new_cfg_path.is_file():
+            cfg_candidates: list[Path] = []
+            with contextlib.suppress(ValueError):
+                legacy_cfg = self.resolve_config_path(legacy_manifest)
+                if legacy_cfg.resolve() != new_cfg_path.resolve():
+                    cfg_candidates.append(legacy_cfg)
+            cfg_candidates.append(legacy_backup_dir / "config.json")
+            for cand in cfg_candidates:
+                if not cand.is_file() or cand.is_symlink():
+                    continue
+                raw_cfg, is_corrupt = read_json_dict_safe(cand)
+                if not is_corrupt and isinstance(raw_cfg, dict):
+                    new_cfg_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    atomic_write_json(new_cfg_path, raw_cfg, mode=0o600)
+                    break
+
+        legacy_state_dir = self.resolve_state_dir(legacy_manifest.id, create=False)
+        new_state_dir = self.resolve_state_dir(manifest.id, create=True)
+        if (
+            legacy_state_dir.is_dir()
+            and not legacy_state_dir.is_symlink()
+            and legacy_state_dir.resolve() != new_state_dir.resolve()
+        ):
+            for item in sorted(legacy_state_dir.iterdir()):
+                if item.is_symlink():
+                    continue
+                dst = new_state_dir / item.name
+                if dst.exists():
+                    continue
+                if item.is_file():
+                    shutil.copy2(item, dst)
+                elif item.is_dir():
+                    shutil.copytree(item, dst, symlinks=False)
+
+    def _commit_installed_state(
+        self,
+        manifest: ConnectorManifest,
+        *,
+        origin: str,
+        sha256: str,
+        sha256_verified: bool,
+        superseded: list[ConnectorManifest],
+    ) -> None:
+        replaced_ids = [m.id for m in superseded]
+        with self._state_lock:
+            state = self._load_state()
+            overrides = dict(state.get("privacy_overrides") or {})
+            for legacy in superseded:
+                if manifest.id not in overrides and legacy.id in overrides:
+                    overrides[manifest.id] = overrides[legacy.id]
+                state["enabled"].pop(legacy.id, None)
+                state["meta"].pop(legacy.id, None)
+                state.setdefault("last_runs", {}).pop(legacy.id, None)
+                state.setdefault("last_syncs", {}).pop(legacy.id, None)
+                overrides.pop(legacy.id, None)
+                state.setdefault("daemon_desired", {}).pop(legacy.id, None)
+            state["privacy_overrides"] = overrides
+            state["enabled"][manifest.id] = True
+            meta_entry: dict[str, Any] = {
+                "installed_at_ms": now_ms(),
+                "origin": origin,
+                "sha256": sha256,
+                "sha256_verified": sha256_verified,
+            }
+            if replaced_ids:
+                meta_entry["replaced_plugins"] = replaced_ids
+            state["meta"][manifest.id] = meta_entry
+            self._save_state(state)
+        for legacy in superseded:
+            self._reset_daemon_backoff(legacy.id)
+        self._reset_daemon_backoff(manifest.id)
+        if replaced_ids:
+            self._append_plugin_log(
+                manifest.id,
+                f"upgraded namespace '{manifest.source_namespace}' replacing legacy plugin(s): {', '.join(replaced_ids)}",
+            )
 
     def install_from_zip_bytes(
         self,
@@ -2001,9 +2153,16 @@ class PluginManager:
 
             manifest = ConnectorManifest.model_validate(json.loads(manifest_raw.decode("utf-8")))
             self._ensure_dirs()
-            self._check_namespace_allowed(manifest, check_installed_conflicts=True)
+            superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
             target_dir = self._plugin_dir(manifest.id)
-            with self._daemon_lock(manifest.id):
+            lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
+            with contextlib.ExitStack() as lock_stack:
+                for lid in lock_ids:
+                    lock_stack.enter_context(self._daemon_lock(lid))
+                superseded = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
+                for extra_lid in sorted({m.id for _, m in superseded} - set(lock_ids)):
+                    lock_stack.enter_context(self._daemon_lock(extra_lid))
+
                 if target_dir.is_dir():
                     stop_res = self.stop_daemon(manifest.id, clear_desired=False)
                     if not stop_res.get("ok"):
@@ -2011,6 +2170,16 @@ class PluginManager:
                             str(stop_res.get("error") or f"Failed to stop running daemon before upgrading '{manifest.id}'")
                         )
                     self._migrate_legacy_config_if_needed(manifest, target_dir)
+                for _, legacy_manifest in superseded:
+                    stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=True)
+                    if not stop_leg.get("ok"):
+                        raise RuntimeError(
+                            str(
+                                stop_leg.get("error")
+                                or f"Failed to stop running daemon for legacy plugin '{legacy_manifest.id}' before replacement"
+                            )
+                        )
+
                 ensure_valid_tempdir()
                 with tempfile.TemporaryDirectory(prefix="rm_plug_ext_") as tmp:
                     stage = Path(tmp) / manifest.id
@@ -2044,33 +2213,46 @@ class PluginManager:
                         if unix_mode & 0o111 or (rel.parts and rel.parts[0] == "bin") or rel.suffix == ".sh":
                             dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
-                    # Safe rollback-protected swap into plugins/<id>
+                    # Safe rollback-protected swap into plugins/<id> (and backup of any replaced legacy plugin)
+                    ts_bak = now_ms()
                     backup_dir: Path | None = None
+                    legacy_backups: list[tuple[Path, Path, ConnectorManifest]] = []
                     if target_dir.exists():
-                        backup_dir = target_dir.with_name(f".{manifest.id}.bak-{now_ms()}")
+                        backup_dir = target_dir.with_name(f".{manifest.id}.bak-{ts_bak}")
                         target_dir.rename(backup_dir)
                     try:
+                        for legacy_dir, legacy_manifest in superseded:
+                            if legacy_dir.exists():
+                                leg_bak = legacy_dir.with_name(f".{legacy_manifest.id}.replaced-bak-{ts_bak}")
+                                legacy_dir.rename(leg_bak)
+                                legacy_backups.append((legacy_dir, leg_bak, legacy_manifest))
                         shutil.move(str(stage), str(target_dir))
                         self._preserve_upgrade_artifacts(backup_dir, target_dir)
+                        for _, leg_bak, legacy_manifest in legacy_backups:
+                            self._migrate_superseded_plugin_data(manifest, legacy_manifest, leg_bak, target_dir)
                     except Exception:
+                        if target_dir.exists():
+                            shutil.rmtree(target_dir, ignore_errors=True)
                         if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
                             backup_dir.rename(target_dir)
+                        for legacy_dir, leg_bak, _ in reversed(legacy_backups):
+                            if leg_bak.exists() and not legacy_dir.exists():
+                                leg_bak.rename(legacy_dir)
                         raise
                     if backup_dir is not None and backup_dir.exists():
                         shutil.rmtree(backup_dir, ignore_errors=True)
+                    for _, leg_bak, _ in legacy_backups:
+                        if leg_bak.exists():
+                            shutil.rmtree(leg_bak, ignore_errors=True)
 
                 self.resolve_state_dir(manifest.id, create=True)
-                with self._state_lock:
-                    state = self._load_state()
-                    state["enabled"][manifest.id] = True
-                    state["meta"][manifest.id] = {
-                        "installed_at_ms": now_ms(),
-                        "origin": origin,
-                        "sha256": sha256,
-                        "sha256_verified": bool(norm_expected),
-                    }
-                    self._save_state(state)
-                self._reset_daemon_backoff(manifest.id)
+                self._commit_installed_state(
+                    manifest,
+                    origin=origin,
+                    sha256=sha256,
+                    sha256_verified=bool(norm_expected),
+                    superseded=[m for _, m in superseded],
+                )
         return self.get_plugin(manifest.id)
 
     def install_from_local_dir(self, source_dir: Path, *, origin: str | None = None) -> dict[str, Any]:
@@ -2079,21 +2261,55 @@ class PluginManager:
             raise FileNotFoundError(f"Plugin directory not found: {src}")
         manifest = self._load_manifest(src)
         self._ensure_dirs()
-        self._check_namespace_allowed(manifest, check_installed_conflicts=True)
+        superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
         target_dir = self._plugin_dir(manifest.id)
-        if target_dir.resolve() == src:
-            self._migrate_legacy_config_if_needed(manifest, target_dir)
-            self.resolve_state_dir(manifest.id, create=True)
-            with self._state_lock:
-                state = self._load_state()
-                state["enabled"][manifest.id] = True
-                state["meta"].setdefault(
-                    manifest.id,
-                    {"installed_at_ms": now_ms(), "origin": origin or "local", "sha256_verified": False},
+        lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
+        with contextlib.ExitStack() as lock_stack:
+            for lid in lock_ids:
+                lock_stack.enter_context(self._daemon_lock(lid))
+            superseded = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
+            for extra_lid in sorted({m.id for _, m in superseded} - set(lock_ids)):
+                lock_stack.enter_context(self._daemon_lock(extra_lid))
+
+            if target_dir.resolve() == src:
+                for _, legacy_manifest in superseded:
+                    stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=True)
+                    if not stop_leg.get("ok"):
+                        raise RuntimeError(
+                            str(
+                                stop_leg.get("error")
+                                or f"Failed to stop running daemon for legacy plugin '{legacy_manifest.id}' before replacement"
+                            )
+                        )
+                ts_bak = now_ms()
+                legacy_backups_in_place: list[tuple[Path, Path, ConnectorManifest]] = []
+                try:
+                    for legacy_dir, legacy_manifest in superseded:
+                        if legacy_dir.exists():
+                            leg_bak = legacy_dir.with_name(f".{legacy_manifest.id}.replaced-bak-{ts_bak}")
+                            legacy_dir.rename(leg_bak)
+                            legacy_backups_in_place.append((legacy_dir, leg_bak, legacy_manifest))
+                    self._migrate_legacy_config_if_needed(manifest, target_dir)
+                    for _, leg_bak, legacy_manifest in legacy_backups_in_place:
+                        self._migrate_superseded_plugin_data(manifest, legacy_manifest, leg_bak, target_dir)
+                except Exception:
+                    for legacy_dir, leg_bak, _ in reversed(legacy_backups_in_place):
+                        if leg_bak.exists() and not legacy_dir.exists():
+                            leg_bak.rename(legacy_dir)
+                    raise
+                for _, leg_bak, _ in legacy_backups_in_place:
+                    if leg_bak.exists():
+                        shutil.rmtree(leg_bak, ignore_errors=True)
+                self.resolve_state_dir(manifest.id, create=True)
+                self._commit_installed_state(
+                    manifest,
+                    origin=origin or "local",
+                    sha256="",
+                    sha256_verified=False,
+                    superseded=[m for _, m in superseded],
                 )
-                self._save_state(state)
-            return self.get_plugin(manifest.id)
-        with self._daemon_lock(manifest.id):
+                return self.get_plugin(manifest.id)
+
             if target_dir.is_dir():
                 stop_res = self.stop_daemon(manifest.id, clear_desired=False)
                 if not stop_res.get("ok"):
@@ -2101,6 +2317,15 @@ class PluginManager:
                         str(stop_res.get("error") or f"Failed to stop running daemon before upgrading '{manifest.id}'")
                     )
                 self._migrate_legacy_config_if_needed(manifest, target_dir)
+            for _, legacy_manifest in superseded:
+                stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=True)
+                if not stop_leg.get("ok"):
+                    raise RuntimeError(
+                        str(
+                            stop_leg.get("error")
+                            or f"Failed to stop running daemon for legacy plugin '{legacy_manifest.id}' before replacement"
+                        )
+                    )
 
             # Reject symlinks escaping the plugin source directory
             for cand in src.rglob("*"):
@@ -2120,32 +2345,45 @@ class PluginManager:
                     if p.is_file() and ((p.parent.name == "bin") or p.suffix == ".sh"):
                         p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
 
+                ts_bak = now_ms()
                 backup_dir: Path | None = None
+                legacy_backups: list[tuple[Path, Path, ConnectorManifest]] = []
                 if target_dir.exists():
-                    backup_dir = target_dir.with_name(f".{manifest.id}.bak-{now_ms()}")
+                    backup_dir = target_dir.with_name(f".{manifest.id}.bak-{ts_bak}")
                     target_dir.rename(backup_dir)
                 try:
+                    for legacy_dir, legacy_manifest in superseded:
+                        if legacy_dir.exists():
+                            leg_bak = legacy_dir.with_name(f".{legacy_manifest.id}.replaced-bak-{ts_bak}")
+                            legacy_dir.rename(leg_bak)
+                            legacy_backups.append((legacy_dir, leg_bak, legacy_manifest))
                     shutil.move(str(stage), str(target_dir))
                     self._preserve_upgrade_artifacts(backup_dir, target_dir)
+                    for _, leg_bak, legacy_manifest in legacy_backups:
+                        self._migrate_superseded_plugin_data(manifest, legacy_manifest, leg_bak, target_dir)
                 except Exception:
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir, ignore_errors=True)
                     if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
                         backup_dir.rename(target_dir)
+                    for legacy_dir, leg_bak, _ in reversed(legacy_backups):
+                        if leg_bak.exists() and not legacy_dir.exists():
+                            leg_bak.rename(legacy_dir)
                     raise
                 if backup_dir is not None and backup_dir.exists():
                     shutil.rmtree(backup_dir, ignore_errors=True)
+                for _, leg_bak, _ in legacy_backups:
+                    if leg_bak.exists():
+                        shutil.rmtree(leg_bak, ignore_errors=True)
 
             self.resolve_state_dir(manifest.id, create=True)
-            with self._state_lock:
-                state = self._load_state()
-                state["enabled"][manifest.id] = True
-                state["meta"][manifest.id] = {
-                    "installed_at_ms": now_ms(),
-                    "origin": origin or str(src),
-                    "sha256": "",
-                    "sha256_verified": False,
-                }
-                self._save_state(state)
-            self._reset_daemon_backoff(manifest.id)
+            self._commit_installed_state(
+                manifest,
+                origin=origin or str(src),
+                sha256="",
+                sha256_verified=False,
+                superseded=[m for _, m in superseded],
+            )
         return self.get_plugin(manifest.id)
 
     def install_from_url(
@@ -2432,6 +2670,7 @@ class PluginManager:
             "repository": repo,
             "download_url": download_url,
             "sha256": sha256,
+            **({"replaces": list(manifest.replaces)} if manifest.replaces else {}),
         }
         (target_out / "registry-entry.json").write_text(
             json.dumps(registry_entry, ensure_ascii=False, indent=2) + "\n",

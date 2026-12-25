@@ -89,17 +89,32 @@ _NOISE_PATH_MARKERS = (
     "/authorize",
     "/captcha",
 )
+_PASSWORD_MANAGER_HOST_PATTERNS = (
+    "1password.",
+    "bitwarden.",
+    "lastpass.",
+    "dashlane.",
+    "keepersecurity.",
+    "pass.proton.me",
+)
 _SENSITIVE_DOMAIN_SUBSTRINGS = (
     "mail.google.com",
     "outlook.live.com",
     "outlook.office",
+    "outlook.office.com",
+    "outlook.office365.com",
     "mail.qq.com",
     "1password.",
     "bitwarden.",
+    "lastpass.",
+    "dashlane.",
+    "keepersecurity.",
+    "pass.proton.me",
     "icloud.com",
     "alipay.com",
     "paypal.com",
     "stripe.com/dashboard",
+    "dashboard.stripe.com",
     "chase.com",
     "bankofamerica.com",
     "cmbchina.com",
@@ -443,6 +458,36 @@ def extract_search_query(url: str) -> tuple[str, str] | None:
     return None
 
 
+def _host_matches_sensitive_pattern(host: str, path: str, pattern: str) -> bool:
+    """Match sensitive domain/path rules strictly against URL host (and optional path prefix), never query strings."""
+    if not host or not pattern:
+        return False
+    if "/" in pattern:
+        dom, _, prefix = pattern.partition("/")
+        if not (host == dom or host.endswith("." + dom)):
+            return False
+        want = "/" + prefix.strip("/")
+        return path == want or path.startswith(want + "/")
+    if pattern.endswith("."):
+        return host.startswith(pattern) or ("." + pattern) in host
+    if pattern == "outlook.office":
+        return host == "outlook.office.com" or host.startswith("outlook.office.") or host.startswith("outlook.office365.")
+    return host == pattern or host.endswith("." + pattern)
+
+
+def _is_sensitive_browser_url(url: str) -> bool:
+    """Return True when URL's host (or explicit host/path rule) belongs to a sensitive domain."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return True
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    if not host:
+        return True
+    path = (parsed.path or "/").casefold()
+    return any(_host_matches_sensitive_pattern(host, path, pat) for pat in _SENSITIVE_DOMAIN_SUBSTRINGS)
+
+
 def _is_noise_url(
     url: str, title: str, *, blocked_domains: list[str] | None = None, allow_search: bool = False,
 ) -> bool:
@@ -460,6 +505,9 @@ def _is_noise_url(
     if not host or "%" in host or any(c.isspace() for c in host) or host in _NOISE_HOSTS or host.endswith(".local"):
         return True
     if any(host.startswith(pref) for pref in _NOISE_HOST_PREFIXES):
+        return True
+    # Shift-left capture gate: drop password manager vault URLs at capture rather than storing them.
+    if any(_host_matches_sensitive_pattern(host, "", pat) for pat in _PASSWORD_MANAGER_HOST_PATTERNS):
         return True
     if blocked_domains and any(_host_matches_rule(host, rule) for rule in blocked_domains):
         return True
@@ -479,8 +527,7 @@ def _is_noise_url(
 
 
 def _privacy_for_url(url: str, *, local_only_domains: list[str] | None = None) -> dict[str, Any]:
-    low = url.casefold()
-    if any(sub in low for sub in _SENSITIVE_DOMAIN_SUBSTRINGS):
+    if _is_sensitive_browser_url(url):
         return {"tier": "local_only", "pii_tags": ["sensitive_domain"]}
     if local_only_domains:
         host = (urlparse(url).hostname or "").casefold().rstrip(".")

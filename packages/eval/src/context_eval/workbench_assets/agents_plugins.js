@@ -1694,7 +1694,7 @@ function _renderRemoteAgentsTabHtml(chub) {
       <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
       </svg>
-      <span>云端安全隔离：仅开放允许共享的记忆与知识库，严禁读取仅本机记录与加密资料库密码/密钥，每个云端助手独立访问密钥可随时吊销</span>
+      <span>云端安全隔离：仅开放允许共享的记忆与知识库，严禁读取排除列表内容与加密资料库密码/密钥，每个云端助手独立访问密钥可随时吊销</span>
     </div>
 
     <section class="md-surface-card ap-card chub-remote-card">
@@ -1862,7 +1862,7 @@ function _renderPortableBriefTabHtml(chub) {
       <svg class="chub-privacy-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
       </svg>
-      <span>脱敏导出：仅包含允许共享的记忆、决策与知识库摘要，自动移除仅本机记录与加密资料库中的敏感信息。</span>
+      <span>脱敏导出：仅包含已开启来源沉淀的记忆、决策与知识库摘要，自动移除排除内容与加密资料库中的敏感信息。</span>
     </div>
 
     <section class="md-surface-card ap-card chub-brief-card">
@@ -1971,7 +1971,7 @@ function renderAgents() {
       ${pack ? `
         <div class="ap-sub-block">
           <div style="font-size:12px;font-weight:650;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span>本机模拟预览（≤1000 tokens · 已过滤仅本机内容）</span>
+            <span>本机模拟预览（≤1000 tokens · 仅含已开启来源）</span>
             <span class="mono" style="font-size:11px;color:var(--muted);">决策 ${(pack.active_decisions || []).length} · 记忆 ${(pack.memories || []).length} · 情景 ${(pack.episodes || []).length}</span>
           </div>
           ${(pack.active_decisions || []).slice(0, 3).map(d => {
@@ -2083,7 +2083,7 @@ function renderAgents() {
             <span class="ag-how-num" aria-hidden="true">3</span>
             <span class="ag-how-step-title">边聊边记，严守私密边界</span>
           </div>
-          <div class="ag-how-step-desc">对话里说一句「记住这个」即可即时沉淀；标为「仅本机」的内容绝不传给 AI，敏感凭据仅在授权后盲用。</div>
+          <div class="ag-how-step-desc">对话里说一句「记住这个」即可即时沉淀；未开启或已排除的来源绝不入库，敏感凭据自动隔离至 Vault 仅盲用。</div>
         </div>
       </div>
       <div class="chub-arch-map chub-arch-map--compact" aria-label="系统结构与 Skill 位置">
@@ -2194,6 +2194,7 @@ function renderAgents() {
             ${bulkBtnLabel}
           </button>
         </div>
+        <div class="chub-local-scope-note">接入后默认按需读取：<strong>记忆 · 知识库 · Vault T1</strong>（可在各客户端「详情」中按层调整）</div>
       ` : ""}
     </div>
   `;
@@ -2216,8 +2217,10 @@ function renderAgents() {
           ? `<span class="chip amber">已暂停</span>`
           : (c.connected
             ? (!needsUp ? `<span class="chip ok">已接入</span>` : `<span class="chip accent">有新版</span>`)
-            : `<span class="chip"${isDetected ? "" : ' style="opacity:.68;"'}>未接入</span>`);
+            : "");
+        const cardBadgesHtml = (isClientPaused || c.connected) ? stPill : detectPill;
         const scopeLabel = _formatScopeSummary(c.scope_summary);
+        const hasCustomScope = Boolean(c.connected && !isClientPaused && scopeLabel && scopeLabel !== "记忆 · 知识库 · Vault T1");
         const primaryConnectedAct = isLegacy && !isLocalPaused
           ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="slim-down-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${chub.hygieneBusy ? "disabled" : ""}>切换轻量</button>`
           : (needsUp
@@ -2240,21 +2243,21 @@ function renderAgents() {
                   <strong style="font-size:14px;">${esc(c.name)}</strong>
                   <span style="font-size:11px;color:var(--muted);">${esc(c.vendor)}</span>
                 </div>
-                <div class="chub-client-badges">${detectPill}${stPill}</div>
+                <div class="chub-client-badges">${cardBadgesHtml}</div>
               </div>
-              ${(c.connected && !isClientPaused) || modeBadge ? `<div class="chub-scope-row">
-                ${c.connected && !isClientPaused ? `<span class="chub-scope-pill">${esc(scopeLabel)}</span>` : ""}
+              ${hasCustomScope || modeBadge ? `<div class="chub-scope-row">
+                ${hasCustomScope ? `<span class="chub-scope-pill">${esc(scopeLabel)}</span>` : ""}
                 ${modeBadge ? `<span class="chub-tok-pill ${modeBadge.cls} tnum">${esc(modeBadge.label)}</span>` : ""}
               </div>` : ""}
               ${c.parse_error ? `<div style="font-size:11px;color:var(--red);margin-top:5px;">配置解析提示：${esc(c.parse_error)}</div>` : ""}
               ${isDetailOpen ? _renderClientDetailBlock(c, isLocalPaused, chub) : ""}
             </div>
             <div class="ag-client-foot">
-              <div class="ag-client-foot-meta" style="flex-wrap:nowrap;overflow:hidden;">
+              <div class="ag-client-foot-meta">
                 ${c.restart_hint ? `<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(c.restart_hint)}">${esc(c.restart_hint)}</span>` : ""}
                 ${hasDetail ? `<button type="button" class="ag-detail-toggle" style="flex:none;white-space:nowrap;" data-ag-action="toggle-client-detail" data-client-id="${esc(c.id)}" aria-expanded="${isDetailOpen ? "true" : "false"}">${isDetailOpen ? "收起详情 ▴" : "详情 ▾"}</button>` : ""}
               </div>
-              <div style="display:flex;gap:6px;flex:none;">${btnHtml}</div>
+              <div class="ag-client-foot-acts">${btnHtml}</div>
             </div>
           </article>
         `;
@@ -2294,7 +2297,7 @@ function renderAgents() {
 
     <div class="tl-group-lbl">${briefTest ? "只读简报" : "极简 MCP"} 的工具（共 ${tools.length} 项）</div>
     <section class="md-surface-card ap-card">
-      <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">按需读取（自动过滤仅本机数据）</div>
+      <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">按需读取（仅读取已开启来源，高敏凭据自动隔离至 Vault）</div>
       <div class="tool-grid" style="margin-bottom:14px;">
         ${readTools.map(t => `<div class="tool-card"><div class="mono" style="font-size:11.5px;font-weight:600;color:var(--fg);">${esc(t.name)}</div><div style="font-size:11.5px;color:var(--fg-2);margin-top:2px;">${esc(t.desc)}</div></div>`).join("")}
       </div>
@@ -2361,6 +2364,30 @@ async function loadPlugins() {
   } catch (err) {
     console.error(err);
   }
+}
+
+function _humanizeRegistryError(rawErr) {
+  const s = String(rawErr || "").trim();
+  if (!s) return "暂时无法刷新社区目录，请稍后重试";
+  if (/backend\.max_conn|max_conn\s+reached|too many connections|503\b|service unavailable/i.test(s)) {
+    return "社区目录源（GitHub CDN）当前连接繁忙，请稍后点击「重试刷新」";
+  }
+  if (/timed?\s*out|timeout|ETIMEDOUT/i.test(s)) {
+    return "连接社区目录超时，请检查网络或代理设置后重试";
+  }
+  if (/ENOTFOUND|getaddrinfo|nodename nor servname|name or service not known|DNS/i.test(s)) {
+    return "无法解析目录源域名，请检查网络连接或代理配置";
+  }
+  if (/429\b|rate limit/i.test(s)) {
+    return "请求过于频繁触发限流，请稍后再试";
+  }
+  if (/ECONNREFUSED|connection refused|failed to fetch|networkerror/i.test(s)) {
+    return "暂时无法连接社区目录源，请检查网络后重试";
+  }
+  if (/404\b|not found/i.test(s)) {
+    return "未找到社区目录文件（404），请检查订阅地址是否正确";
+  }
+  return s.replace(/\s*\(Backend\.[^)]*\)/gi, "");
 }
 
 async function prefetchSubscribedRegistries(forceRefresh) {
@@ -3042,9 +3069,9 @@ async function fetchPluginRegistryCatalog(url) {
     delete STATE.pluginRegistryErrors[url];
     renderPlugins();
   } catch (err) {
-    STATE.pluginRegistryErrors[url] = String(err.message || err);
+    STATE.pluginRegistryErrors[url] = _humanizeRegistryError(err.message || err);
     renderPlugins();
-    showToast("拉取目录失败：" + String(err.message || err));
+    showToast("拉取目录失败：" + _humanizeRegistryError(err.message || err));
   }
 }
 
@@ -3370,7 +3397,7 @@ function renderPlugins() {
           ${regErrors.map(([rUrl, rErr]) => `
             <div class="pl-alert-row">
               <span class="mono" style="font-size:11.5px;color:var(--fg);overflow-wrap:anywhere;word-break:normal;">${esc(rUrl)}</span>
-              <span style="color:var(--fg-2);">${esc(rErr)}</span>
+              <span style="color:var(--fg-2);">${esc(_humanizeRegistryError(rErr))}</span>
             </div>
           `).join("")}
         ` : ""}
@@ -3476,10 +3503,6 @@ function renderPlugins() {
                   <span>${detailItem.enabled ? "已启用" : "已停用"}</span>
                   <button type="button" class="md-switch ${detailItem.enabled ? "on" : ""}" role="switch" aria-checked="${detailItem.enabled ? "true" : "false"}" data-pl-action="toggle-enabled" data-plugin-id="${esc(detailItem.id)}" data-enabled="${detailItem.enabled ? "0" : "1"}"></button>
                 </label>
-                <label class="md-switch-wrap pl-priv-switch" title="切换该连接器内容是否允许 AI 读取">
-                  <span>允许 AI 读取</span>
-                  <button type="button" class="md-switch ${detailShareable ? "on" : ""}" role="switch" aria-checked="${detailShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(detailItem.id)}" data-next-tier="${detailShareable ? "local_only" : "shareable"}"></button>
-                </label>
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? ((Array.isArray(detailItem.ui_views) && detailItem.ui_views.length > 0 && detailItem.ui_views.every(v => v === "status_only"))
                   ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">连接状态与配置 →</button>`
@@ -3509,7 +3532,6 @@ function renderPlugins() {
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
             <span class="scope-tag">分类: ${esc(_MARKET_CATEGORY_LABELS[_marketCategoryFor(detailItem)] || "扩展连接器")}</span>
-            <span class="scope-tag">当前可见范围: ${detailShareable ? "允许 AI 读取" : "仅本机"}</span>
             ${detailItem.installed && !detailFunnelHtml ? `<span class="scope-tag">已收录 ${fmtNum(detailItem.counts_total)} 条</span>` : ""}
             ${detailItem.installed && detailItem.last_run && detailItem.last_run.ok !== false ? _renderPluginLastRunHtml(detailItem.last_run, false, detailItem.source_namespace) : ""}
             ${detailItem.sha256_verified
@@ -3598,13 +3620,7 @@ function renderPlugins() {
                   ${_renderPluginContextFunnelHtml(item)}
                   ${!isOff && item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true, item.source_namespace) : ""}
                 </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
-                  ${!isOff && item.installed ? `
-                    <label class="md-switch-wrap pl-priv-switch" title="开启后该连接器采集的内容可供 AI 助手读取">
-                      <span>允许 AI 读取</span>
-                      <button type="button" class="md-switch ${isShareable ? "on" : ""}" role="switch" aria-checked="${isShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(item.id)}" data-next-tier="${isShareable ? "local_only" : "shareable"}"></button>
-                    </label>
-                  ` : `<span class="chip ${isLocalOnly ? "amber" : "ok"}">${isLocalOnly ? "仅本机" : "允许 AI 读取"}</span>`}
+                <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
                   <div style="display:flex;gap:6px;align-items:center;">
                     ${isOff ? (item.enabled ? (item.unified_into === "knowledge" ? `
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-knowledge">前往知识库 →</button>
@@ -3655,7 +3671,7 @@ function renderPlugins() {
                     <span class="origin-badge community">社区</span>
                     <span class="chip tnum">${fmtNum(communityItems.length)}</span>
                   </div>
-                  <div class="pl-section-sub">由开源社区独立维护的外置扩展包，保持 SHA-256 完整性校验与默认仅本机私密隔离边界。</div>
+                  <div class="pl-section-sub">由开源社区独立维护的外置扩展包，保持 SHA-256 完整性校验与独立进程沙箱边界，采集开关即隐私边界。</div>
                 </div>
                 <div class="agent-grid">${communityItems.map(renderCard).join("")}</div>
               </section>

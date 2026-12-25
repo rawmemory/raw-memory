@@ -14,7 +14,7 @@ description: Recall personal cross-channel context (decisions, episodes, durable
 ## 1. Just-in-Time 渐进式召回协议（保护注意力与 Prompt Cache）
 
 1. **先读热目录，再按需轻量召回**：
-   - 若会话启动 Hook 已注入 `Raw Memory · Personal Memory Index`（`plan-d-shallow` `memory/MEMORY.md` ≤50 行目录），先直接对照其中的项目名、生效决策与记忆路径。
+   - 若会话启动 Hook 已注入 `Raw Memory · Personal Memory Index`（`plan-d-shallow` `memory/MEMORY.md` ≤200 行目录），先直接对照其中的项目名、生效决策与记忆路径。
    - 需要检索具体话题或近期上下文时，调用 `recall_memory(query=..., project=..., max_tokens=1000)`（兼容 Full 模式下的 `get_context_pack` / `what_was_i_doing` / `search_context`）。
    - 单次默认预算控制在 `~1000 tokens`，避免把整段原始日志灌入上下文造成 Context Rot。
 2. **仅在需要逐字核对时下钻原文**：

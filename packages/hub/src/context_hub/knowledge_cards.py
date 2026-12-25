@@ -99,12 +99,9 @@ DEFAULT_KNOWLEDGE_CONFIG: dict[str, Any] = {
     "include_voice_clusters": True,
     "include_browser_reads": True,
     "browser_min_chars": 500,
-    "local_only_channels_enabled": False,
-    "local_only_title_allowlist": [],
     "runner_mode": "auto",  # auto | deterministic | claude | codex | gemini | agy | openai_compat
     "git_auto_commit": True,
     "archive_subdir": "knowledge",
-    "allow_local_only": False,
 }
 
 _RUNNER_COOLDOWN_SECONDS = 1800.0
@@ -537,20 +534,9 @@ def _sanitize_knowledge_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["include_browser_reads"] = bool(raw["include_browser_reads"])
     with contextlib.suppress(TypeError, ValueError):
         cfg["browser_min_chars"] = max(200, min(3000, int(raw.get("browser_min_chars", cfg["browser_min_chars"]))))
-    if "local_only_channels_enabled" in raw:
-        cfg["local_only_channels_enabled"] = bool(raw["local_only_channels_enabled"])
-    if isinstance(raw.get("local_only_title_allowlist"), list):
-        clean_allow: list[str] = []
-        seen_allow: set[str] = set()
-        for entry in raw["local_only_title_allowlist"]:
-            val = str(entry or "").strip()[:80]
-            low = val.casefold()
-            if val and low not in seen_allow:
-                seen_allow.add(low)
-                clean_allow.append(val)
-            if len(clean_allow) >= 40:
-                break
-        cfg["local_only_title_allowlist"] = clean_allow
+    # Legacy REC-319 secondary-release keys (`local_only_channels_enabled`,
+    # `local_only_title_allowlist`, `allow_local_only`) in pre-existing on-disk
+    # `knowledge_config.json` are intentionally ignored (fail-closed shift-left privacy).
     mode = str(raw.get("runner_mode") or "auto").strip().lower()
     if mode in VALID_KNOWLEDGE_RUNNER_MODES:
         cfg["runner_mode"] = mode
@@ -558,8 +544,6 @@ def _sanitize_knowledge_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["git_auto_commit"] = bool(raw["git_auto_commit"])
     subdir = re.sub(r"[^A-Za-z0-9_/-]+", "", str(raw.get("archive_subdir") or "knowledge").strip()).strip("/")
     cfg["archive_subdir"] = subdir or "knowledge"
-    if "allow_local_only" in raw:
-        cfg["allow_local_only"] = bool(raw["allow_local_only"])
     return cfg
 
 
@@ -1330,48 +1314,9 @@ class KnowledgeCardStore:
         return meta, cleaned
 
     def list_local_only_channel_names(self, *, lookback_days: int = 14, limit: int = 40) -> list[dict[str, Any]]:
-        """Discover recent private/local_only conversation titles (100% platform-neutral) for opt-in allowlisting."""
-        hub_conn = self._connect_hub_ro()
-        if hub_conn is None:
-            return []
-        since_ms = now_ms() - max(1, int(lookback_days)) * 86_400_000
-        try:
-            rows = hub_conn.execute(
-                """SELECT e.title, e.primary_source, COUNT(*) AS ep_cnt, MAX(e.t_end) AS last_t_end
-                   FROM episodes e
-                   WHERE e.privacy_tier = 'local_only'
-                     AND e.t_end >= ?
-                     AND e.primary_source NOT IN ('window', 'vault', 'notes.manual', 'browser')
-                     AND e.title IS NOT NULL AND TRIM(e.title) != ''
-                   GROUP BY e.title, e.primary_source
-                   ORDER BY ep_cnt DESC, last_t_end DESC
-                   LIMIT ?""",
-                (since_ms, max(1, min(80, int(limit)))),
-            ).fetchall()
-        finally:
-            hub_conn.close()
-
-        out: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for r in rows:
-            title = _clean_plain(str(r["title"] or ""), 70)
-            if " · " in title:
-                left_t, right_t = title.split(" · ", 1)
-                if left_t.strip() and left_t.strip().casefold() == right_t.strip().casefold():
-                    title = left_t.strip()
-            low = title.casefold()
-            if not title or low in seen or _BROWSER_NAV_NOISE_RE.search(title):
-                continue
-            seen.add(low)
-            out.append(
-                {
-                    "title": title,
-                    "source": str(r["primary_source"] or "private"),
-                    "episode_count": int(r["ep_cnt"] or 0),
-                    "last_date": _fmt_local_date(int(r["last_t_end"] or 0)),
-                }
-            )
-        return out
+        """Deprecated (REC-319): secondary release of local_only channels is removed; always fail closed."""
+        _ = (lookback_days, limit)
+        return []
 
     def get_daily_budget_status(self, *, now_ts_ms: int | None = None) -> dict[str, Any]:
         cfg = load_knowledge_config(self.root)
@@ -1444,7 +1389,7 @@ class KnowledgeCardStore:
         """Discover recent multi-source Episodes & AI Sessions ready for manual or idle drafting."""
         cfg = load_knowledge_config(self.root)
         hours = int(lookback_hours or cfg["lookback_hours"])
-        allow_lo = cfg["allow_local_only"] if allow_local_only is None else bool(allow_local_only)
+        allow_lo = False if allow_local_only is None else bool(allow_local_only)
         now = now_ms()
         since_ms = now - hours * 3_600_000
         idle_ms = int(cfg["idle_minutes"]) * 60_000
@@ -1542,7 +1487,6 @@ class KnowledgeCardStore:
                             "idle_minutes_ago": max(0, int((now - t_end_v) // 60_000)),
                             "idle_ready": (now - t_end_v) >= idle_ms,
                             "knowledge_priority": 0.96,
-                            "allow_local_only_override": False,
                             "existing_card_id": ex["id"] if ex else None,
                             "existing_status": ex["status"] if ex else None,
                             "has_new_activity": has_new_activity,
@@ -1608,7 +1552,6 @@ class KnowledgeCardStore:
                             "idle_minutes_ago": max(0, int((now - t_end_b) // 60_000)),
                             "idle_ready": (now - t_end_b) >= idle_ms,
                             "knowledge_priority": 0.78,
-                            "allow_local_only_override": False,
                             "existing_card_id": ex["id"] if ex else None,
                             "existing_status": ex["status"] if ex else None,
                             "has_new_activity": False,
@@ -1709,7 +1652,6 @@ class KnowledgeCardStore:
                         "idle_minutes_ago": max(0, int((now - t_end) // 60_000)),
                         "idle_ready": idle_ready,
                         "knowledge_priority": _candidate_knowledge_priority(clean_ep_title, src_name, ev_cnt),
-                        "allow_local_only_override": False,
                         "existing_card_id": ex["id"] if ex else None,
                         "existing_status": ex["status"] if ex else None,
                         "has_new_activity": has_new_activity,
@@ -1717,76 +1659,8 @@ class KnowledgeCardStore:
                     }
                 )
 
-            # Channel 4: Opt-In Allowlisted Private Conversations (strict 0-token substance filter, 100% platform-neutral)
-            allowlist = [str(x).strip().casefold() for x in (cfg.get("local_only_title_allowlist") or []) if str(x).strip()]
-            if cfg.get("local_only_channels_enabled", False) and allowlist and not allow_lo:
-                priv_rows = hub_conn.execute(
-                    """SELECT e.id, e.title, e.summary, e.project, e.primary_source,
-                              e.t_start, e.t_end, e.privacy_tier,
-                              COUNT(rv.id) AS ev_cnt,
-                              COALESCE(SUM(COALESCE(rv.body_char_len, length(rv.body_text))), 0) AS tot_chars,
-                              COALESCE(MAX(COALESCE(rv.body_char_len, length(rv.body_text))), 0) AS max_chars
-                       FROM episodes e
-                       JOIN episode_events ee ON ee.episode_id = e.id
-                       JOIN raw_events rv ON rv.id = ee.raw_id
-                            AND rv.deleted = 0
-                            AND rv.source != 'vault' COLLATE NOCASE
-                            AND rv.source NOT LIKE 'vault.%'
-                            AND (rv.valid_until IS NULL OR rv.valid_until > ?)
-                       WHERE e.privacy_tier = 'local_only'
-                         AND e.t_end >= ?
-                         AND e.primary_source NOT IN ('window', 'vault', 'notes.manual', 'browser')
-                         AND e.primary_source != 'vault' COLLATE NOCASE
-                         AND e.primary_source NOT LIKE 'vault.%'
-                       GROUP BY e.id
-                       HAVING tot_chars >= 600 AND max_chars >= 120
-                       ORDER BY e.t_end DESC
-                       LIMIT 40""",
-                    (now, since_ms),
-                ).fetchall()
-                for pe in priv_rows:
-                    ep_id = str(pe["id"])
-                    skey = f"ep:{ep_id}"
-                    if skey in seen_keys:
-                        continue
-                    clean_pt = _clean_plain(str(pe["title"] or ""), 90)
-                    pt_low = clean_pt.casefold()
-                    if not any(tok in pt_low for tok in allowlist):
-                        continue
-                    ex = existing_map.get(skey)
-                    has_new_activity = bool(ex and int(pe["t_end"] or 0) > int(ex.get("source_last_t_end") or 0))
-                    if ex and not include_drafted and not has_new_activity:
-                        continue
-                    sk = skipped_map.get(skey)
-                    if sk and not include_drafted and int(pe["t_end"] or 0) <= int(sk.get("source_last_t_end") or 0):
-                        continue
-                    t_end_p = int(pe["t_end"] or 0)
-                    seen_keys.add(skey)
-                    by_src["private_allowlist"].append(
-                        {
-                            "source_key": skey,
-                            "candidate_kind": "episode",
-                            "episode_id": ep_id,
-                            "session_id": None,
-                            "voice_cluster_id": None,
-                            "raw_id": None,
-                            "title": clean_pt or "私密讨论",
-                            "project": (str(pe["project"] or "").strip() or None),
-                            "primary_source": str(pe["primary_source"] or "private"),
-                            "source_label": "白名单会话",
-                            "event_count": int(pe["ev_cnt"] or 0),
-                            "t_start": int(pe["t_start"] or 0),
-                            "t_end": t_end_p,
-                            "idle_minutes_ago": max(0, int((now - t_end_p) // 60_000)),
-                            "idle_ready": (now - t_end_p) >= idle_ms,
-                            "knowledge_priority": 0.86,
-                            "allow_local_only_override": True,
-                            "existing_card_id": ex["id"] if ex else None,
-                            "existing_status": ex["status"] if ex else None,
-                            "has_new_activity": has_new_activity,
-                            "privacy_tier": "local_only",
-                        }
-                    )
+            # REC-319 Shift-Left Privacy: secondary-release `local_only_channels_enabled`
+            # channel is permanently removed; `local_only` episodes never enter knowledge cards.
 
             src_order = sorted(by_src.keys(), key=lambda s: -int(by_src[s][0]["t_end"]))
             round_idx = 0
@@ -1863,7 +1737,7 @@ class KnowledgeCardStore:
         idle_ms = int(cfg["idle_minutes"]) * 60_000
         min_ev = int(cfg["min_events_to_draft"])
         cap = int(max_cards or cfg["max_cards_per_scan"])
-        allow_lo = cfg["allow_local_only"] if allow_local_only is None else bool(allow_local_only)
+        allow_lo = False if allow_local_only is None else bool(allow_local_only)
         use_ai = bool(use_runner and cfg.get("runner_mode", "auto") != "deterministic")
 
         # 1. Prevent inbox flooding: auto-sweeps cap pending unreviewed drafts calmly
@@ -1938,7 +1812,7 @@ class KnowledgeCardStore:
                     if trigger_reason == "idle_timeout" and (now - t_end_c) < idle_ms:
                         skipped_active += 1
                         continue
-                    cand_allow_lo = allow_lo or bool(cand.get("allow_local_only_override"))
+                    cand_allow_lo = allow_lo
                     skey, meta, events = self._load_source_bundle(
                         hub_conn,
                         episode_id=cand.get("episode_id"),
@@ -2072,7 +1946,7 @@ class KnowledgeCardStore:
             if trigger_reason == "idle_timeout" and not is_idle:
                 skipped_active += 1
                 continue
-            cand_allow_lo = allow_lo or bool(cand.get("allow_local_only_override"))
+            cand_allow_lo = allow_lo
             res = self.generate_card_for_source(
                 episode_id=cand.get("episode_id"),
                 session_id=cand.get("session_id"),
@@ -3019,7 +2893,7 @@ class KnowledgeCardStore:
     ) -> dict[str, Any]:
         """Generate or incrementally refresh a Knowledge Card from an Episode, Session, Voice Cluster, or Web Read."""
         cfg = load_knowledge_config(self.root)
-        allow_lo = cfg["allow_local_only"] if allow_local_only is None else bool(allow_local_only)
+        allow_lo = False if allow_local_only is None else bool(allow_local_only)
         min_ev = int(min_events_override if min_events_override is not None else cfg["min_events_to_draft"])
 
         hub_conn = self._connect_hub_ro()

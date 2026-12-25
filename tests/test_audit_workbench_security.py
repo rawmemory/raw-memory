@@ -727,7 +727,7 @@ def test_p2_7_p2_8_plugin_manifest_deeplinks_curator_skill_and_web_readme() -> N
 
     plugin_json = json.loads((_REPO_ROOT / "plugins/context-hub/plugin.json").read_text(encoding="utf-8"))
     assert "7-tool compact JIT MCP" in plugin_json["description"]
-    assert "<=50-line" in plugin_json["description"]
+    assert "<=200-line" in plugin_json["description"]
     assert plugin_json["deeplinks"]
     for name, route in plugin_json["deeplinks"].items():
         tab = route.removeprefix("/#/").split("/")[0].split("?")[0]
@@ -750,8 +750,8 @@ def test_p2_7_p2_8_plugin_manifest_deeplinks_curator_skill_and_web_readme() -> N
         _REPO_ROOT / "packages/hub/src/context_hub/bundled_skills/context-curator/SKILL.md"
     ).read_text(encoding="utf-8")
     assert repo_curator == bundled_curator
-    assert "`MEMORY.md` 当前行数（硬上限 200 行）" not in repo_curator
-    assert "硬上限 `<= 50` 行" in repo_curator
+    assert "硬上限 `<= 200` 行" in repo_curator
+    assert "硬上限 `<= 50` 行" not in repo_curator
 
     web_readme = _REPO_ROOT / "web/README.md"
     assert web_readme.is_file()

@@ -50,7 +50,7 @@ MCP_INSTRUCTIONS = (
     "When the user states a Vault rule in natural language (e.g. always ask before using a card, use a bound login directly, switch to strict Touch ID), call `vault_request(action='set_preference', ...)`. "
     "For T2 `approval_required` plaintext fields (phone, ID number, bank account), call `vault_request(action='request_fields', ...)` for owner approval. "
     "Maintenance (AutoDream / Agent-as-Curator): use consolidate_memory (or get_curation_rules + get_curation_queue + commit_curation_batch) "
-    "to distill pending episodes, convert relative dates to YYYY-MM-DD, merge duplicates, and keep MEMORY.md <= 50 lines."
+    "to distill pending episodes, convert relative dates to YYYY-MM-DD, merge duplicates, and keep MEMORY.md <= 200 lines."
 )
 
 
@@ -1337,7 +1337,7 @@ def build_mcp_server(
             user_profile: dict[str, Any] | None = None,
             notes: str = "",
         ) -> dict[str, Any]:
-            """Agent-as-Curator & AutoDream memory maintenance tool. Call when asked to organize/consolidate/prune memory or when SessionStart indicates AutoDream consolidation is due. Actions: 'status', 'rules', 'queue', 'commit', 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream' (prune stale items & rebuild <=50-line plan-d-shallow MEMORY.md), 'lint', 'reindex'."""
+            """Agent-as-Curator & AutoDream memory maintenance tool. Call when asked to organize/consolidate/prune memory or when SessionStart indicates AutoDream consolidation is due. Actions: 'status', 'rules', 'queue', 'commit', 'upsert_project_profile', 'upsert_user_profile', 'correct_decision', 'delete_memory', 'retract_decision', 'finish_dream' (prune stale items & rebuild <=200-line plan-d-shallow MEMORY.md), 'lint', 'reindex'."""
             return redact_agent_payload(_handle_consolidate_memory(
                 action=action,
                 curator_agent=curator_agent,

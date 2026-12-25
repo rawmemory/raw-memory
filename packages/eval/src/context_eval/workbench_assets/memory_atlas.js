@@ -5754,13 +5754,39 @@ async function _maDeleteMdCard(relPath) {
   }
 }
 
+function _maIsEnglishUi() {
+  try {
+    const lang = String(
+      (typeof STATE !== "undefined" && STATE && STATE.lang)
+      || (typeof document !== "undefined" && document.documentElement && document.documentElement.lang)
+      || "",
+    ).trim().toLowerCase();
+    return lang === "en" || lang.startsWith("en-");
+  } catch (_) {
+    return false;
+  }
+}
+
+function _maLocalizeTocBody(tocBody) {
+  const src = String(tocBody || "");
+  if (!src) return "";
+  const isEn = _maIsEnglishUi();
+  const replacement = isEn
+    ? "> Local Markdown memory index. Open linked cards directly; L0 raw evidence provenance is tracked automatically."
+    : "> 本地 Markdown 记忆热目录，点击下方条目可直接阅读与编辑；L0 原始证据溯源自动保存在本地清单中。";
+  return src.replace(
+    /^>\s*Shared Markdown memory index\b[^\n]*$/m,
+    replacement,
+  );
+}
+
 function _maRenderMarkdownOnlyPage(el) {
   const idx = STATE.maMdIndex || {};
   const counts = idx.counts || {};
   const activeCnt = Number(counts.active || 0);
   const pendingCnt = Number(counts.pending_review || 0);
   const tocLines = Number(idx.memory_md_lines || 0);
-  const tocCap = Number(idx.memory_md_cap || 50);
+  const tocCap = Number(idx.memory_md_cap || 200);
   const countText = `${fmtNum(activeCnt)} 篇生效 · MEMORY.md ${tocLines}/${tocCap} 行`;
 
   const headerHtml = `
@@ -5803,14 +5829,16 @@ function _maRenderMarkdownOnlyPage(el) {
               ? `<button type="button" class="mv2-search-clear" data-ma-action="clear-search" aria-label="清空搜索">×</button>`
               : ""}
           </div>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder" title="在 Finder 中打开 memory/ 目录">Finder</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex" title="扫描外部修改并重新生成 MEMORY.md">重建索引</button>
-          <button
-            type="button"
-            class="md-btn ${STATE.maMdShowCreate ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact"
-            data-ma-action="md-open-create"
-            aria-pressed="${STATE.maMdShowCreate ? "true" : "false"}"
-          >+ 记一条</button>
+          <div class="mv2-header-acts">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder" title="在 Finder 中打开 memory/ 目录">Finder</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex" title="扫描外部修改并重新生成 MEMORY.md">重建索引</button>
+            <button
+              type="button"
+              class="md-btn ${STATE.maMdShowCreate ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact"
+              data-ma-action="md-open-create"
+              aria-pressed="${STATE.maMdShowCreate ? "true" : "false"}"
+            >+ 记一条</button>
+          </div>
         </div>
       </div>
     </header>
@@ -5912,7 +5940,7 @@ function _maRenderMarkdownView(opts) {
     <aside class="mdm-rail">
       ${!hideRailBar ? `
         <div class="mdm-rail-bar">
-          <span class="mdm-badge tnum">MEMORY.md · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
+          <span class="mdm-badge tnum">MEMORY.md · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 200} 行</span>
           <div class="mdm-rail-acts">
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-mode="finder">Finder</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reindex">重建索引</button>
@@ -5924,7 +5952,7 @@ function _maRenderMarkdownView(opts) {
         ${statusFilter === "all" && !projFilter ? `
           <button type="button" class="mdm-item mdm-item--toc ${selPath === "MEMORY.md" ? "on" : ""}" data-ma-action="md-select-file" data-path="MEMORY.md">
             <span class="mdm-item-title">MEMORY.md</span>
-            <span class="mdm-item-meta">热目录索引 · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
+            <span class="mdm-item-meta">热目录索引 · ${idx.memory_md_lines || 0}/${idx.memory_md_cap || 200} 行</span>
           </button>
         ` : ""}
         ${groupsHtml || `
@@ -6000,15 +6028,17 @@ function _maRenderMarkdownView(opts) {
     const strippedToc = typeof _parseYamlFrontmatter === "function"
       ? _parseYamlFrontmatter(idx.memory_md || "").body
       : String(idx.memory_md || "").replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
-    const tocBody = _maStripDuplicateLeadingH1(strippedToc, "Memory");
+    const tocBody = _maLocalizeTocBody(_maStripDuplicateLeadingH1(strippedToc, "Memory"));
+    const isEnUi = _maIsEnglishUi();
+    const layoutChipLabel = isEnUi ? "Markdown Index" : "纯 Markdown 目录";
     detailHtml = `
       <section class="mv2-sheet ma-sheet mdm-sheet">
         <div class="mdm-sheet-hd">
           <div>
             <h2 class="mdm-doc-title">MEMORY.md</h2>
             <div class="mdm-meta-chips">
-              <span class="mdm-chip">plan-d-shallow</span>
-              <span class="mdm-chip tnum">${idx.memory_md_lines || 0}/${idx.memory_md_cap || 50} 行</span>
+              <span class="mdm-chip">${esc(layoutChipLabel)}</span>
+              <span class="mdm-chip tnum">${idx.memory_md_lines || 0}/${idx.memory_md_cap || 200} 行</span>
               <span class="mdm-path">${esc(idx.root || "")}/MEMORY.md</span>
             </div>
           </div>
@@ -6112,7 +6142,7 @@ function _maRenderMarkdownView(opts) {
             : `<article class="md-prose mdm-prose">${_maRenderMdProse(displayBody)}</article>`}
           ${evs.length ? `
             <details class="mdm-ev-box">
-              <summary>L0 原始证据溯源（${evs.length} 条 · 存于 .raw-memory-manifest.json）</summary>
+              <summary>L0 原始证据溯源（${evs.length} 条 · 本地溯源清单）</summary>
               <div class="mdm-ev-list">
                 ${evs.map((e) => `
                   <div class="mdm-ev-row">

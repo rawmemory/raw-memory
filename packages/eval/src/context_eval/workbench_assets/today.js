@@ -2324,7 +2324,7 @@ function _homeHumanTitle(rawTitle, body) {
 }
 
 function _homeVisibilityText(privacy, topoModel, project) {
-  if (privacy === "local_only") return "仅本机";
+  if (privacy === "local_only") return "已排除（历史）";
   if (topoModel && topoModel.localPaused) return "已暂停对 Agent 生效";
   const names = (topoModel && Array.isArray(topoModel.connectedNames)) ? topoModel.connectedNames : [];
   if (names.length > 0) {
@@ -2790,7 +2790,6 @@ function _renderHomeFeedCard(row, topoModel) {
                 >${_HB_MORE_DOTS_SVG}</button>
                 ${menuOpen ? `
                   <div class="pop-menu hb-card-pop${TODAY_PULSE_STATE.openMenuDropup ? " is-dropup" : ""}" role="menu">
-                    <button type="button" class="pop-item" role="menuitem" data-home-action="toggle-row-privacy" data-row-key="${esc(row.rowKey)}">${row.privacy === "local_only" ? "允许 AI 读取" : "切换为仅本机"}</button>
                     <button type="button" class="pop-item" role="menuitem" data-home-action="open-memory" data-id="${esc(row.memoryId)}" data-kind="${esc(row.artifactType)}" data-title="${esc(row.title)}">在记忆全景查看</button>
                   </div>
                 ` : ""}
@@ -2923,6 +2922,82 @@ async function loadContextHealth(force) {
   return CONTEXT_HEALTH_STATE.data;
 }
 
+function _computeTodaySourceHealthSummary(topoModel) {
+  const chList = (STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [];
+  const realChannels = chList.filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault");
+  let channelFailingCount = 0;
+  let latestSyncMs = 0;
+  let activeChCount = 0;
+  for (const ch of realChannels) {
+    const cnt = Number((ch.counts && ch.counts.total) || 0);
+    const lastT = Number((ch.counts && ch.counts.last_t_start) || (ch.last_run && ch.last_run.finished_at) || 0);
+    if (cnt > 0) activeChCount += 1;
+    if (lastT > latestSyncMs) latestSyncMs = lastT;
+    const runBad = Boolean(
+      ch.last_run
+      && (ch.last_run.ok === false || ["failed", "error", "auth_required"].includes(String(ch.last_run.status || "").toLowerCase())),
+    );
+    const daemonBad = Boolean(
+      ch.daemon_status && ["failed", "error", "degraded"].includes(String(ch.daemon_status.status || "").toLowerCase()),
+    );
+    if (runBad || daemonBad) channelFailingCount += 1;
+  }
+
+  const healthData = (CONTEXT_HEALTH_STATE && CONTEXT_HEALTH_STATE.data) || {};
+  const ingDim = (healthData.dimensions && healthData.dimensions.ingestion) || {};
+  const healthFailing = Number(ingDim.failing_plugins ?? healthData.failing_plugins ?? 0) || 0;
+  const staleSources = Array.isArray(ingDim.stale_sources)
+    ? ingDim.stale_sources
+    : (Array.isArray(healthData.stale_sources) ? healthData.stale_sources : []);
+  const healthAlerts = Array.isArray(healthData.alerts) ? healthData.alerts : [];
+  const ingestionAlerts = healthAlerts.filter((al) => al && (
+    al.dimension === "ingestion"
+    || al.severity === "error"
+    || String(al.id || "").startsWith("stale")
+    || String(al.id || "").startsWith("failing")
+  ));
+  const hasErrorAlert = ingestionAlerts.some((al) => al.severity === "error");
+  const failingCount = Math.max(channelFailingCount, healthFailing);
+  const staleCount = staleSources.length;
+  const hasDegraded = failingCount > 0 || staleCount > 0 || ingestionAlerts.length > 0;
+
+  let statusTagCls = "is-ok";
+  let statusDotCls = "ok";
+  let statusLabel = "正常运转";
+  if (topoModel && topoModel.localPaused) {
+    statusTagCls = "is-paused";
+    statusDotCls = "amber";
+    statusLabel = "已暂停注入";
+  } else if (failingCount > 0 || hasErrorAlert) {
+    statusTagCls = "is-error";
+    statusDotCls = "error";
+    statusLabel = failingCount > 0 ? `${fmtNum(failingCount)} 个源同步异常` : "数据源同步异常";
+  } else if (staleCount > 0 || ingestionAlerts.length > 0) {
+    statusTagCls = "is-warn";
+    statusDotCls = "amber";
+    statusLabel = staleCount > 0 ? `${fmtNum(staleCount)} 个源待同步` : "同步需关注";
+  }
+
+  const totalActive = Math.max(Number((topoModel && topoModel.activeSourceCount) || 0), activeChCount);
+  const degradedCount = Math.min(totalActive, failingCount + staleCount);
+  const healthyCount = Math.max(0, totalActive - degradedCount);
+
+  return {
+    failingCount,
+    staleCount,
+    staleSources,
+    healthAlerts,
+    latestSyncMs,
+    activeChCount,
+    totalActive,
+    healthyCount,
+    hasDegraded,
+    statusTagCls,
+    statusDotCls,
+    statusLabel,
+  };
+}
+
 function _buildRailActionItems(topoModel) {
   const items = [];
 
@@ -2970,42 +3045,29 @@ function _buildRailActionItems(topoModel) {
     });
   }
 
-  // 3. Failing connectors & healthy sources summary
-  const chList = (STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [];
-  const realChannels = chList.filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault");
-  let failingCount = 0;
-  let latestSyncMs = 0;
-  let activeChCount = 0;
-  for (const ch of realChannels) {
-    const cnt = Number((ch.counts && ch.counts.total) || 0);
-    const lastT = Number((ch.counts && ch.counts.last_t_start) || (ch.last_run && ch.last_run.finished_at) || 0);
-    if (cnt > 0) activeChCount += 1;
-    if (lastT > latestSyncMs) latestSyncMs = lastT;
-    const runBad = Boolean(
-      ch.last_run
-      && (ch.last_run.ok === false || ["failed", "error", "auth_required"].includes(String(ch.last_run.status || "").toLowerCase())),
-    );
-    const daemonBad = Boolean(
-      ch.daemon_status && ["failed", "error"].includes(String(ch.daemon_status.status || "").toLowerCase()),
-    );
-    if (runBad || daemonBad) failingCount += 1;
-  }
-  if (failingCount > 0) {
+  // 3. Failing connectors, stale sources & truthful healthy sources summary
+  const srcHealth = _computeTodaySourceHealthSummary(topoModel);
+  if (srcHealth.failingCount > 0) {
     items.push({
       dotCls: "error",
-      title: `${fmtNum(failingCount)} 个数据源同步异常`,
+      title: `${fmtNum(srcHealth.failingCount)} 个数据源同步异常`,
       sub: "查看连接器状态与授权设置",
       tab: "plugins",
       key: "sources-error",
     });
+  } else if (srcHealth.staleCount > 0 && !srcHealth.healthAlerts.some((al) => al && al.dimension === "ingestion")) {
+    items.push({
+      dotCls: "amber",
+      title: `${fmtNum(srcHealth.staleCount)} 个数据源长时间未更新`,
+      sub: "点击检查采集状态或手动触发同步",
+      tab: "plugins",
+      key: "sources-stale",
+    });
   }
 
   // 3b. Actionable Context Health alerts (only surfaced when a real issue/backlog exists)
-  const healthAlerts = (CONTEXT_HEALTH_STATE.data && Array.isArray(CONTEXT_HEALTH_STATE.data.alerts))
-    ? CONTEXT_HEALTH_STATE.data.alerts
-    : [];
-  const visibleHealthAlerts = healthAlerts
-    .filter((al) => al && !(al.dimension === "ingestion" && failingCount > 0))
+  const visibleHealthAlerts = srcHealth.healthAlerts
+    .filter((al) => al && !(al.dimension === "ingestion" && srcHealth.failingCount > 0))
     .slice(0, 2);
   for (const al of visibleHealthAlerts) {
     const isDream = al.action === "open_dream";
@@ -3019,14 +3081,25 @@ function _buildRailActionItems(topoModel) {
     });
   }
 
-  const healthyCount = Math.max(Number((topoModel && topoModel.activeSourceCount) || 0), activeChCount);
-  items.push({
-    dotCls: healthyCount > 0 ? "ok" : "muted",
-    title: healthyCount > 0 ? `${fmtNum(healthyCount)} 个数据源采集正常` : "开启本地上下文采集",
-    sub: latestSyncMs > 0 ? `最近同步 · ${_homeCardRelTime(latestSyncMs)}` : "按需开启浏览器、剪贴板与对话来源",
-    tab: "plugins",
-    key: "sources-healthy",
-  });
+  if (srcHealth.hasDegraded) {
+    if (srcHealth.healthyCount > 0) {
+      items.push({
+        dotCls: "ok",
+        title: `其余 ${fmtNum(srcHealth.healthyCount)} 个数据源正常`,
+        sub: srcHealth.latestSyncMs > 0 ? `最近同步 · ${_homeCardRelTime(srcHealth.latestSyncMs)}` : "点击查看各数据源状态",
+        tab: "plugins",
+        key: "sources-healthy",
+      });
+    }
+  } else {
+    items.push({
+      dotCls: srcHealth.healthyCount > 0 ? "ok" : "muted",
+      title: srcHealth.healthyCount > 0 ? `${fmtNum(srcHealth.healthyCount)} 个数据源采集正常` : "开启本地上下文采集",
+      sub: srcHealth.latestSyncMs > 0 ? `最近同步 · ${_homeCardRelTime(srcHealth.latestSyncMs)}` : "按需开启浏览器、剪贴板与对话来源",
+      tab: "plugins",
+      key: "sources-healthy",
+    });
+  }
 
   return items;
 }
@@ -3084,6 +3157,7 @@ function renderTodayRailHtml() {
     );
   }
 
+  const srcHealth = _computeTodaySourceHealthSummary(topo);
   const actionRows = _buildRailActionItems(topo);
   const actionRowsHtml = actionRows.map((a) => `
     <button type="button" class="hb-action-row" data-home-action="${esc(a.homeAction || "open-tab")}" data-tab="${esc(a.tab)}" data-rail-item="${esc(a.key)}">
@@ -3169,9 +3243,9 @@ function renderTodayRailHtml() {
       <div class="hb-rail-sec">
         <div class="hb-rail-head">
           <span class="hb-rail-title">连接与状态</span>
-          <span class="hb-status-tag ${topo.localPaused ? "is-paused" : "is-ok"}">
-            <span class="hb-dot ${topo.localPaused ? "amber" : "ok"}"></span>
-            ${topo.localPaused ? "已暂停注入" : "正常运转"}
+          <span class="hb-status-tag ${esc(srcHealth.statusTagCls)}">
+            <span class="hb-dot ${esc(srcHealth.statusDotCls)}"></span>
+            ${esc(srcHealth.statusLabel)}
           </span>
         </div>
 

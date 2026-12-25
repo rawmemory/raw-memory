@@ -1912,17 +1912,17 @@ def test_followup_gap3_execute_recall_unified_budget_and_50_line_alignment(tmp_p
     from context_hub.md_memory import MarkdownMemoryStore
     from context_hub.models import CurationBatchIn
 
-    # 1. Verify stale MEMORY.md <= 200 lines references updated to <= 50 lines
-    assert "<= 50 lines" in mcp_server.MCP_INSTRUCTIONS
-    assert "<= 200 lines" not in mcp_server.MCP_INSTRUCTIONS
-    assert "≤ 50 lines" in curation_rules.ALWAYS_ON_MEMORY_RULE
-    assert "200" not in curation_rules.ALWAYS_ON_MEMORY_RULE
-    assert "50 行" in curation_rules._FALLBACK_RULES
-    assert "200 行" not in curation_rules._FALLBACK_RULES
-    assert "≤50 行" in curation_rules.build_curator_prompt()
-    assert "200" not in curation_rules.build_curator_prompt()
-    assert "≤50 行" in curation_rules.build_dream_prompt()
-    assert "200" not in curation_rules.build_dream_prompt()
+    # 1. Verify MEMORY.md <= 200 lines cap alignment (Wave 3A raised cap from 50 to 200)
+    assert "<= 200 lines" in mcp_server.MCP_INSTRUCTIONS
+    assert "<= 50 lines" not in mcp_server.MCP_INSTRUCTIONS
+    assert "≤ 200 lines" in curation_rules.ALWAYS_ON_MEMORY_RULE
+    assert "≤ 50 lines" not in curation_rules.ALWAYS_ON_MEMORY_RULE
+    assert "200 行" in curation_rules._FALLBACK_RULES
+    assert "50 行" not in curation_rules._FALLBACK_RULES
+    assert "≤200 行" in curation_rules.build_curator_prompt()
+    assert "≤50 行" not in curation_rules.build_curator_prompt()
+    assert "≤200 行" in curation_rules.build_dream_prompt()
+    assert "≤50 行" not in curation_rules.build_dream_prompt()
 
     # 2. Verify execute_recall allocates a single unified max_tokens budget (no double-spend!)
     hub_dir = tmp_path / "hub_gap3_budget"

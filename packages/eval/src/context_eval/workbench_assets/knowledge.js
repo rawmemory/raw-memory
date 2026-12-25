@@ -577,9 +577,6 @@ function _knCaptureVaultSettingsDraft() {
   setChk("knCfgVoice", "include_voice_clusters");
   setChk("knCfgBrowser", "include_browser_reads");
   setChk("knCfgAiChat", "include_ai_chat");
-  setChk("knCfgPrivateEnabled", "local_only_channels_enabled");
-  const extraEl = document.getElementById("knCfgAllowlistExtra");
-  if (extraEl) KN_STATE.settingsDraftExtraKeywords = String(extraEl.value || "");
   KN_STATE.vaultSettingsDraft = draft;
   return draft;
 }
@@ -992,42 +989,6 @@ async function saveVaultTriggerAndContextSettings() {
   const aiChatEl = document.getElementById("knCfgAiChat");
   const voiceEl = document.getElementById("knCfgVoice");
   const browserEl = document.getElementById("knCfgBrowser");
-  const privEl = document.getElementById("knCfgPrivateEnabled");
-  const extraEl = document.getElementById("knCfgAllowlistExtra");
-
-  const allowSet = new Set();
-  const allowMap = new Map();
-  const checkedBoxes = document.querySelectorAll("[data-kn-allowlist-title]");
-  if (checkedBoxes.length) {
-    checkedBoxes.forEach((box) => {
-      if (box instanceof HTMLInputElement && box.checked) {
-        const val = String(box.dataset.knAllowlistTitle || "").trim();
-        if (val && !allowSet.has(val.toLowerCase())) {
-          allowSet.add(val.toLowerCase());
-          allowMap.set(val.toLowerCase(), val);
-        }
-      }
-    });
-  } else if (Array.isArray(KN_STATE.settingsDraftAllowlist)) {
-    KN_STATE.settingsDraftAllowlist.forEach((raw) => {
-      const val = String(raw || "").trim();
-      if (val && !allowSet.has(val.toLowerCase())) {
-        allowSet.add(val.toLowerCase());
-        allowMap.set(val.toLowerCase(), val);
-      }
-    });
-  }
-  const extraRaw = extraEl ? String(extraEl.value || "") : String(KN_STATE.settingsDraftExtraKeywords || "");
-  extraRaw
-    .split(/[,，\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .forEach((val) => {
-      if (!allowSet.has(val.toLowerCase())) {
-        allowSet.add(val.toLowerCase());
-        allowMap.set(val.toLowerCase(), val);
-      }
-    });
 
   const ov = KN_STATE.vaultOverview || {};
   const vcfg = ov.config || {};
@@ -1080,8 +1041,6 @@ async function saveVaultTriggerAndContextSettings() {
     include_ai_chat: _boolOr(aiChatEl, vd.include_ai_chat, ccfg.include_ai_chat, false),
     include_voice_clusters: _boolOr(voiceEl, vd.include_voice_clusters, ccfg.include_voice_clusters, true),
     include_browser_reads: _boolOr(browserEl, vd.include_browser_reads, ccfg.include_browser_reads, true),
-    local_only_channels_enabled: privEl ? Boolean(privEl.checked) : Boolean(KN_STATE.settingsDraftPrivateEnabled),
-    local_only_title_allowlist: Array.from(allowMap.values()),
   };
 
   try {
@@ -1632,44 +1591,8 @@ async function saveKnowledgeSettingsForm() {
   const aiChatEl = document.getElementById("knCfgAiChat");
   const voiceEl = document.getElementById("knCfgVoice");
   const browserEl = document.getElementById("knCfgBrowser");
-  const privEl = document.getElementById("knCfgPrivateEnabled");
-  const extraEl = document.getElementById("knCfgAllowlistExtra");
   const gitEl = document.getElementById("knCfgGit");
   const runnerEl = document.getElementById("knCfgRunner");
-
-  const allowSet = new Set();
-  const allowMap = new Map();
-  const checkedBoxes = document.querySelectorAll("[data-kn-allowlist-title]");
-  if (checkedBoxes.length) {
-    checkedBoxes.forEach((box) => {
-      if (box instanceof HTMLInputElement && box.checked) {
-        const val = String(box.dataset.knAllowlistTitle || "").trim();
-        if (val && !allowSet.has(val.toLowerCase())) {
-          allowSet.add(val.toLowerCase());
-          allowMap.set(val.toLowerCase(), val);
-        }
-      }
-    });
-  } else if (Array.isArray(KN_STATE.settingsDraftAllowlist)) {
-    KN_STATE.settingsDraftAllowlist.forEach((raw) => {
-      const val = String(raw || "").trim();
-      if (val && !allowSet.has(val.toLowerCase())) {
-        allowSet.add(val.toLowerCase());
-        allowMap.set(val.toLowerCase(), val);
-      }
-    });
-  }
-  const extraRaw = extraEl ? String(extraEl.value || "") : String(KN_STATE.settingsDraftExtraKeywords || "");
-  extraRaw
-    .split(/[,，\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .forEach((val) => {
-      if (!allowSet.has(val.toLowerCase())) {
-        allowSet.add(val.toLowerCase());
-        allowMap.set(val.toLowerCase(), val);
-      }
-    });
 
   const patch = {
     enabled: enabledEl ? Boolean(enabledEl.checked) : true,
@@ -1681,8 +1604,6 @@ async function saveKnowledgeSettingsForm() {
     include_ai_chat: aiChatEl ? Boolean(aiChatEl.checked) : true,
     include_voice_clusters: voiceEl ? Boolean(voiceEl.checked) : true,
     include_browser_reads: browserEl ? Boolean(browserEl.checked) : true,
-    local_only_channels_enabled: privEl ? Boolean(privEl.checked) : Boolean(KN_STATE.settingsDraftPrivateEnabled),
-    local_only_title_allowlist: Array.from(allowMap.values()),
     git_auto_commit: gitEl ? Boolean(gitEl.checked) : true,
     runner_mode: runnerEl ? String(runnerEl.value || "auto") : "auto",
   };
@@ -2817,31 +2738,7 @@ function renderKnowledgeVaultView(el) {
   const trigModeDraft = vd.trigger_mode !== undefined
     ? String(vd.trigger_mode || "manual")
     : (KN_STATE.vaultTriggerModeDraft || String(vcfg.trigger_mode || "manual"));
-  const privEnabledDraft = KN_STATE.settingsDraftPrivateEnabled !== null
-    ? Boolean(KN_STATE.settingsDraftPrivateEnabled)
-    : (vd.local_only_channels_enabled !== undefined ? Boolean(vd.local_only_channels_enabled) : Boolean(ccfg.local_only_channels_enabled));
   const lintReport = KN_STATE.vaultLintReport || ov.lint || null;
-  const allowlistDraft = Array.isArray(KN_STATE.settingsDraftAllowlist)
-    ? KN_STATE.settingsDraftAllowlist
-    : (Array.isArray(ccfg.local_only_title_allowlist) ? ccfg.local_only_title_allowlist : []);
-  const allowLowerSet = new Set(allowlistDraft.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean));
-  const mergedPrivateChannels = (() => {
-    const seen = new Set();
-    const out = [];
-    (KN_STATE.privateChannels || []).forEach((ch) => {
-      const t = String((ch && ch.title) || "").trim();
-      if (!t || seen.has(t.toLowerCase())) return;
-      seen.add(t.toLowerCase());
-      out.push({ title: t, episode_count: Number(ch.episode_count || 0) });
-    });
-    allowlistDraft.forEach((raw) => {
-      const t = String(raw || "").trim();
-      if (!t || seen.has(t.toLowerCase())) return;
-      seen.add(t.toLowerCase());
-      out.push({ title: t, episode_count: 0 });
-    });
-    return out;
-  })();
 
   const isGraphMode = KN_STATE.vaultViewMode !== "list";
   const headerHtml = `
@@ -3050,25 +2947,6 @@ function renderKnowledgeVaultView(el) {
                   <input id="knCfgAiChat" type="checkbox" ${aiChatDraft ? "checked" : ""} />
                   <span>AI 对话（含编程/研究会话）</span>
                 </label>
-                <label class="kn-pop-check">
-                  <input id="knCfgPrivateEnabled" type="checkbox" ${privEnabledDraft ? "checked" : ""} />
-                  <span>私密/社交会话按白名单纳入</span>
-                </label>
-                ${privEnabledDraft ? `
-                  <div class="kn-allowlist-wrap">
-                    <div class="kn-allowlist-hint">仅勾选的会话进入本地快速筛选（不消耗 AI 额度）</div>
-                    <div class="kn-allowlist-box">
-                      ${mergedPrivateChannels.length ? mergedPrivateChannels.map((ch) => `
-                        <label class="kn-allowlist-item">
-                          <input type="checkbox" data-kn-allowlist-title="${esc(ch.title)}" ${allowLowerSet.has(ch.title.toLowerCase()) ? "checked" : ""} />
-                          <span class="kn-allowlist-name" title="${esc(ch.title)}">${esc(ch.title)}</span>
-                          ${ch.episode_count > 0 ? `<span class="kn-allowlist-cnt tnum">${fmtNum(ch.episode_count)}</span>` : ""}
-                        </label>
-                      `).join("") : `<div class="kn-allowlist-empty">${KN_STATE.privateChannelsLoaded ? "近 14 天暂无本地私密会话" : "读取可选会话…"}</div>`}
-                    </div>
-                    <input id="knCfgAllowlistExtra" class="kn-allowlist-extra" type="text" value="${esc(KN_STATE.settingsDraftExtraKeywords || "")}" placeholder="手动追加关键词（逗号分隔）" />
-                  </div>
-                ` : ""}
                 ${ov.configured ? `
                   <div class="kn-pop-maint">
                     <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-open" data-rel-path="" data-open-mode="reveal">打开目录</button>
@@ -3395,8 +3273,6 @@ function renderKnowledge() {
     include_voice_clusters: true,
     include_browser_reads: true,
     browser_min_chars: 500,
-    local_only_channels_enabled: false,
-    local_only_title_allowlist: [],
     git_auto_commit: true,
     runner_mode: "auto",
   };
@@ -3406,30 +3282,6 @@ function renderKnowledge() {
     remaining: Number(cfg.daily_llm_budget || 4),
     batch_size: Number(cfg.batch_size || 4),
   };
-  const privEnabledDraft = KN_STATE.settingsDraftPrivateEnabled !== null
-    ? Boolean(KN_STATE.settingsDraftPrivateEnabled)
-    : Boolean(cfg.local_only_channels_enabled);
-  const allowlistDraft = Array.isArray(KN_STATE.settingsDraftAllowlist)
-    ? KN_STATE.settingsDraftAllowlist
-    : (Array.isArray(cfg.local_only_title_allowlist) ? cfg.local_only_title_allowlist : []);
-  const allowLowerSet = new Set(allowlistDraft.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean));
-  const mergedPrivateChannels = (() => {
-    const seen = new Set();
-    const out = [];
-    (KN_STATE.privateChannels || []).forEach((ch) => {
-      const t = String((ch && ch.title) || "").trim();
-      if (!t || seen.has(t.toLowerCase())) return;
-      seen.add(t.toLowerCase());
-      out.push({ title: t, episode_count: Number(ch.episode_count || 0) });
-    });
-    allowlistDraft.forEach((raw) => {
-      const t = String(raw || "").trim();
-      if (!t || seen.has(t.toLowerCase())) return;
-      seen.add(t.toLowerCase());
-      out.push({ title: t, episode_count: 0 });
-    });
-    return out;
-  })();
   const listData = KN_STATE.listData || { items: [], draft_count: 0, archived_count: 0, total: 0 };
   const listItems = Array.isArray(listData.items) ? listData.items : [];
   const card = KN_STATE.selectedCardId ? (KN_STATE.cardCache[KN_STATE.selectedCardId] || null) : null;
@@ -3542,25 +3394,6 @@ function renderKnowledge() {
                   <input id="knCfgBrowser" type="checkbox" ${cfg.include_browser_reads !== false ? "checked" : ""} />
                   <span>网页精读长文独立成卡（≥${fmtNum(cfg.browser_min_chars || 500)} 字）</span>
                 </label>
-                <label class="kn-pop-check">
-                  <input id="knCfgPrivateEnabled" type="checkbox" ${privEnabledDraft ? "checked" : ""} />
-                  <span>私密/社交会话按白名单纳入</span>
-                </label>
-                ${privEnabledDraft ? `
-                  <div class="kn-allowlist-wrap">
-                    <div class="kn-allowlist-hint">仅勾选的会话进入本地快速筛选（不消耗 AI 额度，≥600 字且单条 ≥120 字）</div>
-                    <div class="kn-allowlist-box">
-                      ${mergedPrivateChannels.length ? mergedPrivateChannels.map((ch) => `
-                        <label class="kn-allowlist-item">
-                          <input type="checkbox" data-kn-allowlist-title="${esc(ch.title)}" ${allowLowerSet.has(ch.title.toLowerCase()) ? "checked" : ""} />
-                          <span class="kn-allowlist-name" title="${esc(ch.title)}">${esc(ch.title)}</span>
-                          ${ch.episode_count > 0 ? `<span class="kn-allowlist-cnt tnum">${fmtNum(ch.episode_count)}</span>` : ""}
-                        </label>
-                      `).join("") : `<div class="kn-allowlist-empty">${KN_STATE.privateChannelsLoaded ? "近 14 天暂未发现本地私密会话标题" : "正在读取可选会话列表…"}</div>`}
-                    </div>
-                    <input id="knCfgAllowlistExtra" class="kn-allowlist-extra" type="text" value="${esc(KN_STATE.settingsDraftExtraKeywords || "")}" placeholder="手动追加会话关键词（逗号分隔，可选）" />
-                  </div>
-                ` : ""}
                 <label class="kn-pop-field">
                   <span>提炼模式</span>
                   <select id="knCfgRunner">
@@ -3829,29 +3662,6 @@ function _knBindEvents(host) {
         KN_STATE.vaultSelectedRawKeys[rk] = Boolean(t.checked);
         renderKnowledge();
       }
-    } else if (t.id === "knCfgPrivateEnabled") {
-      _knCaptureVaultSettingsDraft();
-      KN_STATE.settingsDraftPrivateEnabled = Boolean(t.checked);
-      if (KN_STATE.vaultSettingsDraft) KN_STATE.vaultSettingsDraft.local_only_channels_enabled = Boolean(t.checked);
-      if (KN_STATE.settingsDraftPrivateEnabled && !KN_STATE.privateChannelsLoaded) {
-        loadKnowledgePrivateChannels(false).then(() => {
-          if (KN_STATE.showSettings) {
-            _knCaptureVaultSettingsDraft();
-            renderKnowledge();
-          }
-        });
-      }
-      renderKnowledge();
-    } else if (t.hasAttribute("data-kn-allowlist-title")) {
-      const title = String(t.getAttribute("data-kn-allowlist-title") || "").trim();
-      const curCfg = (KN_STATE.vaultOverview && KN_STATE.vaultOverview.context_config) || (KN_STATE.status && KN_STATE.status.config) || {};
-      const list = Array.isArray(KN_STATE.settingsDraftAllowlist)
-        ? [...KN_STATE.settingsDraftAllowlist]
-        : [...(curCfg.local_only_title_allowlist || [])];
-      const low = title.toLowerCase();
-      const filtered = list.filter((x) => String(x || "").trim().toLowerCase() !== low);
-      if (t.checked && title) filtered.push(title);
-      KN_STATE.settingsDraftAllowlist = filtered;
     }
   });
 
@@ -3996,20 +3806,11 @@ function _knBindEvents(host) {
       KN_STATE.confirmClearDrafts = false;
       KN_STATE.confirmUnbindVault = false;
       if (KN_STATE.showSettings) {
-        const curCfg = (KN_STATE.vaultOverview && KN_STATE.vaultOverview.context_config) || (KN_STATE.status && KN_STATE.status.config) || {};
         KN_STATE.vaultSettingsDraft = null;
         KN_STATE.vaultTriggerModeDraft = "";
-        KN_STATE.settingsDraftPrivateEnabled = Boolean(curCfg.local_only_channels_enabled);
-        KN_STATE.settingsDraftAllowlist = Array.isArray(curCfg.local_only_title_allowlist)
-          ? [...curCfg.local_only_title_allowlist]
-          : [];
+        KN_STATE.settingsDraftPrivateEnabled = null;
+        KN_STATE.settingsDraftAllowlist = null;
         KN_STATE.settingsDraftExtraKeywords = "";
-        loadKnowledgePrivateChannels(false).then(() => {
-          if (KN_STATE.showSettings) {
-            _knCaptureVaultSettingsDraft();
-            renderKnowledge();
-          }
-        });
       } else {
         KN_STATE.vaultSettingsDraft = null;
         KN_STATE.vaultTriggerModeDraft = "";

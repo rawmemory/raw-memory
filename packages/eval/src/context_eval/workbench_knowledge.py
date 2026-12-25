@@ -40,11 +40,8 @@ class KnowledgeConfigPatchIn(BaseModel):
     include_voice_clusters: bool | None = None
     include_browser_reads: bool | None = None
     browser_min_chars: int | None = Field(default=None, ge=200, le=3000)
-    local_only_channels_enabled: bool | None = None
-    local_only_title_allowlist: list[str] | None = None
     runner_mode: str | None = None
     git_auto_commit: bool | None = None
-    allow_local_only: bool | None = None
 
 
 class KnowledgeScanIn(BaseModel):
@@ -324,11 +321,13 @@ def build_knowledge_router(
         include_drafted: bool = Query(default=False),
         allow_local_only: bool | None = Query(default=None),
     ) -> dict[str, Any]:
+        # REC-319 Shift-Left Privacy: fail closed — `local_only` rows never enter knowledge cards via API.
+        _ = allow_local_only
         items = kstore.list_candidate_contexts(
             limit=limit,
             lookback_hours=lookback_hours,
             include_drafted=include_drafted,
-            allow_local_only=allow_local_only,
+            allow_local_only=False,
         )
         return {"total": len(items), "items": items}
 
@@ -339,7 +338,7 @@ def build_knowledge_router(
             trigger_reason=req.trigger_reason,
             use_runner=req.use_runner,
             max_cards=req.max_cards,
-            allow_local_only=req.allow_local_only,
+            allow_local_only=False,
         )
 
     @router.post("/api/v1/knowledge/generate")
@@ -356,7 +355,7 @@ def build_knowledge_router(
             raw_id=body.raw_id,
             trigger_reason=body.trigger_reason,
             use_runner=body.use_runner,
-            allow_local_only=body.allow_local_only,
+            allow_local_only=False,
         )
         if not res.get("ok"):
             raise HTTPException(status_code=404, detail=str(res.get("error") or "No eligible context found"))
@@ -367,8 +366,9 @@ def build_knowledge_router(
         lookback_days: int = Query(default=14, ge=1, le=90),
         limit: int = Query(default=40, ge=1, le=80),
     ) -> dict[str, Any]:
-        items = kstore.list_local_only_channel_names(lookback_days=lookback_days, limit=limit)
-        return {"total": len(items), "items": items}
+        # REC-319 Shift-Left Privacy: secondary release of private/local_only channels is removed.
+        _ = (lookback_days, limit)
+        return {"total": 0, "items": []}
 
     @router.post("/api/v1/knowledge/prune-drafts")
     def prune_knowledge_drafts(body: KnowledgePruneIn | None = None) -> dict[str, Any]:
