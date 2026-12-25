@@ -450,7 +450,7 @@ const dom = new JSDOM(payload.html, {
     assert res["builtinHasZeroPluginClutter"] is True
     assert res["obsKnowledgeCta"] is True
     assert res["commHasToggle"] is True
-    assert res["commHasPrivacyToggle"] is True
+    assert res["commHasPrivacyToggle"] is False
     assert res["hasWarehouseNav"] is True
     assert res["sidebarBefore"] == []
     assert res["sidebarAfter"] == []

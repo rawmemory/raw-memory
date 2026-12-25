@@ -3190,6 +3190,7 @@ def build_channels_and_vault_router(
             _invalidate_im_sessions_cache(root / "hub.sqlite3")
         with channels_ro_db["state_lock"]:
             channels_ro_db["im_by_key_sig"] = None
+            channels_ro_db["im_seed"] = None
         with known_sessions_ro_db["state_lock"]:
             known_sessions_ro_db["cache_key"] = None
             known_sessions_ro_db["dirty"] = True
@@ -5480,6 +5481,8 @@ def build_channels_and_vault_router(
                         snap_sig = db_sig
                         in_tx = False
                         im_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                        ch_max_rid = 0
+                        ch_src_sig: tuple[tuple[str, str, int], ...] = ()
                         try:
                             conn.execute("BEGIN")
                             in_tx = True
@@ -5489,6 +5492,11 @@ def build_channels_and_vault_router(
                             inv = _inventory_by_source(db_path, conn=conn)
                             browser_bk = _browser_breakdown(db_path, conn=conn)
                             im_by_key = _get_im_sessions_by_key(db_path, source_filter=None, conn=conn)
+                            max_rid_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+                            ch_max_rid = int(max_rid_row[0] or 0) if max_rid_row else 0
+                            ch_src_sig = _probe_known_sources_sig(
+                                conn, tuple(sorted({src for _, src in im_by_key}))
+                            )
                             raw_im_sessions = _materialize_im_sessions(im_by_key, {})
                         finally:
                             if in_tx:
@@ -5507,6 +5515,13 @@ def build_channels_and_vault_router(
                             channels_ro_db["inv_data"] = inv
                             channels_ro_db["im_by_key_sig"] = snap_sig
                             channels_ro_db["im_by_key"] = im_by_key
+                            channels_ro_db["im_seed"] = (
+                                (snap_sig[0], snap_sig[1]),
+                                im_by_key,
+                                ch_max_rid,
+                                ch_src_sig,
+                                time.monotonic(),
+                            )
 
         # Apply live display-name overlay in memory (zero DB re-query on chat rename & zero read/stat race)
         im_sessions = [
@@ -7237,8 +7252,23 @@ def build_channels_and_vault_router(
                 cached_dirty = bool(known_sessions_ro_db["dirty"])
                 cached_max_rid = int(known_sessions_ro_db["max_rid"] or 0)
                 cached_src_sig = tuple(known_sessions_ro_db["src_sig"] or ())
-                cached_age = now_mono - float(known_sessions_ro_db["built_at"] or 0.0)
+                cached_built_at = float(known_sessions_ro_db["built_at"] or 0.0)
+                cached_age = now_mono - cached_built_at
                 ttl_s = float(known_sessions_ro_db["ttl_s"])
+
+            seeded_from_channels = False
+            if cached_by_key is None:
+                with channels_ro_db["state_lock"]:
+                    seed = channels_ro_db.get("im_seed")
+                if seed is not None and seed[0] == (db_sig[0], db_sig[1]):
+                    cached_by_key = seed[1]
+                    cached_max_rid = int(seed[2])
+                    cached_src_sig = tuple(seed[3])
+                    cached_built_at = float(seed[4])
+                    cached_age = now_mono - cached_built_at
+                    cached_dirty = False
+                    cached_sig = None
+                    seeded_from_channels = True
 
             if not cached_dirty and cached_by_key is not None and cached_sig == db_sig:
                 sessions = _materialize_im_sessions(cached_by_key, display_map, source_filter=source)
@@ -7280,6 +7310,11 @@ def build_channels_and_vault_router(
                                 with known_sessions_ro_db["state_lock"]:
                                     known_sessions_ro_db["cache_key"] = probe_sig
                                     known_sessions_ro_db["max_rid"] = cur_max_rid
+                                    if seeded_from_channels:
+                                        known_sessions_ro_db["cache_data"] = cached_by_key
+                                        known_sessions_ro_db["src_sig"] = cached_src_sig
+                                        known_sessions_ro_db["built_at"] = cached_built_at
+                                        known_sessions_ro_db["dirty"] = False
                                 sessions = _materialize_im_sessions(
                                     cached_by_key, display_map, source_filter=source
                                 )

@@ -1022,9 +1022,9 @@ async function run() {
   modeSel.value = 'weekly';
   modeSel.dispatchEvent(new w.Event('change', { bubbles: true }));
 
+  // REC-319: legacy secondary-release local_only checkbox is removed from Knowledge settings
   const privChk = tab.querySelector('#knCfgPrivateEnabled');
-  privChk.checked = true;
-  privChk.dispatchEvent(new w.Event('change', { bubbles: true }));
+  if (privChk) throw new Error('Legacy #knCfgPrivateEnabled toggle should be removed');
 
   const pathPreservedAfterToggles = tab.querySelector('#knVaultCfgPath')?.value || '';
   const hourPreservedAfterToggles = tab.querySelector('#knVaultCfgHour')?.value || '';

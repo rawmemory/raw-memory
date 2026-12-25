@@ -564,9 +564,15 @@ const dom = new JSDOM(data.html, {
             { id: 'm1', project: 'profiled-alpha', kind: 'fact', title: 'A1', body: 'B' },
             { id: 'm2', project: 'profiled-alpha', kind: 'fact', title: 'A2', body: 'B' },
             { id: 'm3', project: 'profiled-beta', kind: 'fact', title: 'B1', body: 'B' },
+            { id: 'm4', project: 'curated-1', kind: 'fact', title: 'C1', body: 'B' },
+            { id: 'm5', project: 'curated-2', kind: 'fact', title: 'C2', body: 'B' },
+            { id: 'm6', project: 'curated-3', kind: 'fact', title: 'C3', body: 'B' },
+            { id: 'm7', project: 'curated-4', kind: 'fact', title: 'C4', body: 'B' },
+            { id: 'm8', project: 'curated-5', kind: 'fact', title: 'C5', body: 'B' },
+            { id: 'm9', project: 'curated-6', kind: 'fact', title: 'C6', body: 'B' },
           ],
           decisions: [],
-          summary: { active_memories: 3, active_decisions: 0 },
+          summary: { active_memories: 9, active_decisions: 0 },
         });
       }
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: {} });
@@ -599,8 +605,8 @@ async function run() {
   const moreText1 = doc.querySelector('.sb-proj-more')?.textContent?.trim();
   const moreExp1 = doc.querySelector('.sb-proj-more')?.getAttribute('aria-expanded');
 
-  // Select the 8th project ('ev-only-6'), then collapse -> active project stays visible in collapsed cap of 5
-  doc.querySelector('.sb-proj-item[data-project="ev-only-6"]')?.click();
+  // Select the 8th curated project ('curated-6'), then collapse -> active project stays visible in collapsed cap of 5
+  doc.querySelector('.sb-proj-item[data-project="curated-6"]')?.click();
   doc.querySelector('.sb-proj-more')?.click();
   const collapsedWithActive = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
 
@@ -610,6 +616,7 @@ async function run() {
     moreText0,
     moreExp0,
     expandedCount: expandedList.length,
+    expandedList,
     moreText1,
     moreExp1,
     collapsedWithActive,
@@ -624,9 +631,10 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["collapsedList"][:2] == ["profiled-alpha", "profiled-beta"], f"Expected profiled/memory projects first, got {out['collapsedList']}"
     assert out["moreText0"] == "展开全部项目 (8)" and out["moreExp0"] == "false"
     assert out["expandedCount"] == 8
+    assert not any(p.startswith("ev-only-") for p in out["expandedList"]), "Raw uncurated event slugs must not leak into sidebar"
     assert out["moreText1"] == "收起项目" and out["moreExp1"] == "true"
     assert len(out["collapsedWithActive"]) == 5
-    assert "ev-only-6" in out["collapsedWithActive"]
+    assert "curated-6" in out["collapsedWithActive"]
 
 
 def test_rec181_agents_memory_consumption_guide_jsdom(tmp_path: Path) -> None:

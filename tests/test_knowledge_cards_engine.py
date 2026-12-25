@@ -923,13 +923,11 @@ def test_opt_in_private_allowlist_and_zero_token_substance_filter(tmp_path: Path
     default_cands = kstore.list_candidate_contexts(limit=20, for_auto_scan=True)
     assert all(c["privacy_tier"] != "local_only" for c in default_cands)
 
-    # 2. Private channel discovery lists both titles cleanly
+    # 2. REC-319 shift-left privacy: legacy local_only channel discovery & secondary release are removed (fail-closed)
     discovered = kstore.list_local_only_channel_names(lookback_days=7)
-    disc_titles = {d["title"] for d in discovered}
-    assert "产品架构深度讨论群" in disc_titles
-    assert "周末拼车出行群" in disc_titles
+    assert discovered == []
 
-    # 3. Opt-in allowlist -> ONLY Episode A passes 0-token substance filter; B (chatter) & C (unlisted) rejected
+    # 3. Legacy opt-in payload keys are ignored; local_only episodes remain strictly excluded
     save_knowledge_config(
         tmp_path,
         {
@@ -938,11 +936,7 @@ def test_opt_in_private_allowlist_and_zero_token_substance_filter(tmp_path: Path
         },
     )
     opt_in_cands = kstore.list_candidate_contexts(limit=20, for_auto_scan=True)
-    priv_cands = [c for c in opt_in_cands if c["privacy_tier"] == "local_only"]
-    assert len(priv_cands) == 1
-    assert priv_cands[0]["title"] == "产品架构深度讨论群"
-    assert priv_cands[0]["allow_local_only_override"] is True
-    assert priv_cands[0]["source_label"] == "白名单会话"
+    assert all(c["privacy_tier"] != "local_only" for c in opt_in_cands)
 
 
 def test_batched_single_cli_call_and_daily_llm_budget_cap(tmp_path: Path, monkeypatch) -> None:
@@ -1145,13 +1139,12 @@ def test_knowledge_api_private_channels_config_and_generate_routes(tmp_path: Pat
     app = create_workbench_app(tmp_path)
     client = TestClient(app)
 
-    # Static route `/private-channels` must resolve cleanly (not intercepted by `/cards/{card_id}`)
+    # Static route `/private-channels` resolves cleanly and returns empty under REC-319 shift-left privacy
     r_priv = client.get("/api/v1/knowledge/private-channels?lookback_days=7")
     assert r_priv.status_code == 200
-    priv_items = r_priv.json()["items"]
-    assert any(x["title"] == "核心设计评审群" for x in priv_items)
+    assert r_priv.json()["items"] == []
 
-    # Config roundtrip for new budget/batch/channel fields
+    # Config roundtrip for budget/batch/channel fields; legacy local_only_* keys ignored (fail-closed)
     r_cfg = client.post(
         "/api/v1/knowledge/config",
         json={
@@ -1168,8 +1161,8 @@ def test_knowledge_api_private_channels_config_and_generate_routes(tmp_path: Pat
     assert cfg["daily_llm_budget"] == 6
     assert cfg["batch_size"] == 3
     assert cfg["include_browser_reads"] is False
-    assert cfg["local_only_channels_enabled"] is True
-    assert cfg["local_only_title_allowlist"] == ["核心设计评审群"]
+    assert "local_only_channels_enabled" not in cfg
+    assert "local_only_title_allowlist" not in cfg
 
     # Status exposes budget block matching updated limits
     r_st = client.get("/api/v1/knowledge/status")

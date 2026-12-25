@@ -138,7 +138,16 @@ const dom = new JSDOM(data.html, {
       if (u.startsWith('/api/timeline/memory')) return ok({ items: [], summary: { returned: 42, memories_active: 18 } });
       if (u.startsWith('/api/memory/atlas')) {
         win.__atlasCalls.push(u);
-        return ok({ memories: [], decisions: [], summary: { active_memories: 18, active_decisions: 4 }, user_profile: {}, project_profiles: {} });
+        return ok({
+          memories: [],
+          decisions: [],
+          summary: { active_memories: 18, active_decisions: 4 },
+          user_profile: {},
+          project_profiles: {
+            'alpha-core': { summary: 'Alpha Core' },
+            'beta-docs': { summary: 'Beta Docs' },
+          },
+        });
       }
       if (u.startsWith('/api/channels/status')) {
         return ok({
@@ -668,8 +677,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["leakedRawPrivacy"] is False, "Raw privacy enum must not leak on Today feed cards"
     assert out["decCardsCount"] == 1
     assert out["menuOpen"] is True
-    assert out["menuItems"] == ["切换为仅本机", "在记忆全景查看"]
-    assert out["privacyPostCalled"] is True
+    assert out["menuItems"] == ["在记忆全景查看"]
+    assert out["privacyPostCalled"] is False
     assert out["filledWhileEditing"] == ["保存"]
     assert out["annotateNote"] == "已确认，长期生效"
     assert out["ackCalled"] is True

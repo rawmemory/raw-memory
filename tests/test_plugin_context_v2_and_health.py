@@ -1198,10 +1198,11 @@ setTimeout(async () => {
     assert "长期沉淀" in out["plText"]
     assert "已同步 12 条 · 衍生 4 条记忆 · 被 AI 召回 7 次" in out["plText"]
     assert "有积压待整理" in out["plText"]
-    assert "允许 AI 读取" in out["plText"]
-    assert out["beforeChecked"] == "false"
-    assert out["afterChecked"] == "true"
-    assert out["privacyPosts"] == [{"privacy_tier": "shareable", "apply_existing": True}]
+    # REC-319 shift-left privacy: secondary-release per-plugin toggle removed
+    assert "允许 AI 读取" not in out["plText"]
+    assert out["beforeChecked"] is None
+    assert out["afterChecked"] is None
+    assert out["privacyPosts"] == []
     assert out["hasAlertRow"] is True
     assert "Obsidian 本地笔记有 6 段内容积压待整理" in out["railText"]
     for banned in _BANNED_UI_JARGON:
