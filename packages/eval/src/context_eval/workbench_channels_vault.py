@@ -1937,6 +1937,7 @@ def _merge_ai_chat_row(
             "first_t_start": t_start,
             "last_t_start": t_start,
             "last_time_status": str(ctx.get("timestamp_status") or ""),
+            "last_manual_snapshot": ctx.get("manual_snapshot") is True,
             "title_rank": title_rank,
             "title": clean_title,
             "preview_rank": preview_rank,
@@ -1962,6 +1963,7 @@ def _merge_ai_chat_row(
     if t_start > existing["last_t_start"]:
         existing["last_t_start"] = t_start
         existing["last_time_status"] = str(ctx.get("timestamp_status") or "")
+        existing["last_manual_snapshot"] = ctx.get("manual_snapshot") is True
     if title_rank < existing["title_rank"]:
         raw_txt = str(r["body_head"] or r["title"] or "").strip()
         first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
@@ -11020,6 +11022,7 @@ def build_channels_and_vault_router(
                     "first_t_start": int(s["first_t_start"]),
                     "last_t_start": int(s["last_t_start"]),
                     "last_time_status": s.get("last_time_status", ""),
+                    "last_manual_snapshot": bool(s.get("last_manual_snapshot")),
                 }
             )
         return {
@@ -11079,7 +11082,9 @@ def build_channels_and_vault_router(
                 ctx = ev.get("context") if isinstance(ev, dict) and isinstance(ev.get("context"), dict) else {}
                 try:
                     sort_index = ctx.get("turn_index")
-                    if ctx.get("capture_method") == "web_dom" and "web_position" in ctx:
+                    if "web_position" in ctx and (
+                        ctx.get("capture_method") == "web_dom" or ctx.get("manual_snapshot")
+                    ):
                         windowed = True
                         t_idx_sort = float(ctx["web_position"])
                     else:
@@ -11131,6 +11136,7 @@ def build_channels_and_vault_router(
                     "cwd": str(ctx.get("cwd") or ""),
                     "capture_method": ctx.get("capture_method") or "",
                     "history": ctx.get("capture_method") == "web_dom" and ctx.get("history") is True,
+                    "manual_snapshot": ctx.get("manual_snapshot") is True,
                     "timestamp_status": ctx.get("timestamp_status") or "",
                     "timestamp_source": ctx.get("timestamp_source") or "",
                     "branch_status": ctx.get("branch_status") or "",

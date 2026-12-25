@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from context_hub.browser_ingest import host_matches_rule, load_domain_policy
 from context_hub.dream_runner import is_capture_privacy_paused
+from context_hub.local_turns import manual_retry_key
 from context_hub.models import Privacy, RawEventIn, now_ms
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore, HubStoreError
@@ -95,14 +96,18 @@ class WebObservation(BaseModel):
 
 
 def check_site(store: HubStore, web: WebObservation) -> None:
-    if web.host not in WEB_HOSTS.get(web.provider, set()):
+    _check_source(store, web.host, web.provider, web.observed_at)
+
+
+def _check_source(store: HubStore, host: str, provider: str, observed_at: int) -> None:
+    if host not in WEB_HOSTS.get(provider, set()):
         raise HubStoreError("Unsupported AI site", 403)
     policy = load_domain_policy(store.data_dir / "browser_config.json")
     if policy.get("config_error"):
         raise HubStoreError("Browser policy unavailable", 503)
-    if any(host_matches_rule(web.host, s) for s in policy.get("blocked_domains", ())):
+    if any(host_matches_rule(host, s) for s in policy.get("blocked_domains", ())):
         raise HubStoreError("Blocked domain", 403)
-    if web.observed_at > now_ms() + 300_000:
+    if observed_at > now_ms() + 300_000:
         raise HubStoreError("Future observation", 400)
 
 
@@ -238,7 +243,7 @@ def _position_window(events: list[RawEventIn], known: dict) -> None:
     """
     identity = events[0].context.get("identity_source")
     if identity not in {"native", "rendered_key"} or not all(
-        ev.context.get("capture_method") == "web_dom"
+        (ev.context.get("capture_method") == "web_dom" or ev.context.get("manual_snapshot"))
         and not ev.context.get("history")
         and ev.context.get("incomplete")
         and ev.context.get("identity_source") == identity
@@ -582,7 +587,7 @@ def _alternate_dom_keys(events: list[RawEventIn]) -> dict[str, str]:
     for event in events:
         ctx = event.context
         provider = ctx.get("provider")
-        if ctx.get("capture_method") != "web_dom":
+        if ctx.get("capture_method") != "web_dom" and not ctx.get("manual_snapshot"):
             continue
         identity = ctx.get("identity_source")
         if identity in _RENDERED:
@@ -602,9 +607,22 @@ def _alternate_dom_keys(events: list[RawEventIn]) -> dict[str, str]:
     return result
 
 
+def preview_manual_file(store: HubStore, events: list[RawEventIn]) -> dict[str, int]:
+    """Reconcile one untrusted file using the importer's read-only decision path."""
+    counts = Counter(new=0, existing=0, deleted_skipped=0, conflicts=0)
+    _remember(store, [ev.model_copy(deep=True) for ev in events], counts, {}, compare_manual=True)
+    return dict(counts)
+
+
 def _remember(
-    store: HubStore, events: list[RawEventIn], counts: Counter, previews: dict[str, bytes]
+    store: HubStore, events: list[RawEventIn], counts: Counter, previews: dict[str, bytes],
+    *, compare_manual: bool = False,
 ) -> None:
+    if compare_manual and (
+        not events or not all(e.context.get("manual_snapshot") for e in events)
+        or len({(e.provenance.connector, e.context["session_id"]) for e in events}) != 1
+    ):
+        raise ValueError("Expected one manual conversation")
     # Bound candidate lookup to the provenance index. No body reads or global
     # scan. Never collapse identical successive prompts with distinct IDs.
     connector = events[0].provenance.connector
@@ -612,19 +630,32 @@ def _remember(
     alternate = _alternate_dom_keys(events)
     with store._tx(False) as db:
         withdrawn = set()
-        if alternate:
-            # One indexed query per observation, at most 24 turns.
-            hashes = [_fingerprint(connector, key) for key in alternate.values()]
-            marks = ",".join("?" for _ in hashes)
-            withdrawn = {
+        hashes = [_fingerprint(connector, key) for key in alternate.values()]
+        manual = bool(events[0].context.get("manual_snapshot"))
+        manual_guards = {}
+        for event in events:
+            guard = manual_retry_key(
+                sid, event.context["role"], event.content["source_hash"],
+                missing_id=event.context["identity_source"] == "content_occurrence",
+                manual_origin=not manual,
+            )
+            manual_guards[event.provenance.source_id] = _fingerprint(connector, guard)
+        hashes.extend(manual_guards.values())
+        # After a rebuild only the withdrawal ledger may remain. Keep
+        # each query below the older SQLite bound on host parameters.
+        hashes.extend(_fingerprint(connector, e.provenance.source_id) for e in events)
+        for start in range(0, len(hashes), 500):
+            group = hashes[start:start + 500]
+            marks = ",".join("?" for _ in group)
+            withdrawn.update(
                 row[0]
                 for row in db.execute(
                     f"SELECT source_hash FROM ai_withdrawn_keys WHERE source_hash IN ({marks})",
-                    hashes,
+                    group,
                 )
-            }
+            )
         rows = db.execute(
-            """SELECT source_id, deleted, json_extract(event_json,'$.context') ctx,
+            """SELECT source_id, deleted, valid_until, json_extract(event_json,'$.context') ctx,
                json_extract(event_json,'$.content.source_hash') fingerprint
                FROM raw_events WHERE source='ai_chat' AND connector=? AND source_id>=? AND source_id<?""",
             (connector, sid + ":", sid + ";"),
@@ -640,15 +671,21 @@ def _remember(
         )
         same = defaultdict(list)
         by_position = defaultdict(list)
+        now = now_ms()
         for row in rows:
             ctx = json.loads(row["ctx"] or "{}")
             key = row["source_id"]
-            known[key] = (ctx, row["fingerprint"], row["deleted"])
+            expired = (manual or ctx.get("manual_snapshot")) and (
+                row["valid_until"] is not None and row["valid_until"] <= now
+            )
+            known[key] = (ctx, row["fingerprint"], row["deleted"] or expired)
             if ctx.get("message_id"):
                 aliases[_fingerprint(connector, f"{sid}:{ctx['message_id']}")] = key
+            if ctx.get("manual_snapshot") and ctx.get("web_message_id"):
+                aliases[_fingerprint(connector, f"{sid}:{ctx['web_message_id']}")] = key
             pair = (ctx.get("role"), row["fingerprint"])
             same[pair].append(key)
-            if alternate:
+            if alternate or manual or ctx.get("manual_snapshot"):
                 by_position[pair, ctx.get("turn_index")].append(key)
     _position_window(events, known)
     incoming = Counter((ev.context["role"], ev.content["source_hash"]) for ev in events)
@@ -656,6 +693,9 @@ def _remember(
         ctx = ev.context
         key = ev.provenance.source_id
         alias_hash = _fingerprint(connector, key)
+        if alias_hash in withdrawn:
+            counts["deleted_skipped"] += 1
+            continue
         if key not in known and alias_hash in aliases:
             key = aliases[alias_hash]
             ev.provenance.source_id = key
@@ -665,6 +705,24 @@ def _remember(
         # Exact content can align one synthetic turn to a native archive
         # message only when the role and position also agree.
         candidates = same[pair]
+        matches = by_position.get((pair, ctx["turn_index"]), ())
+        if key not in known:
+            # Repeated prompts can still have a unique counterpart in each
+            # slot. Never bind two stable IDs or overwrite a surviving copy
+            # when a different occurrence of this text has been withdrawn.
+            guarded = manual_guards[key] in withdrawn
+            if len(matches) == 1:
+                prior, _, deleted = known[matches[0]]
+                weak = ctx["identity_source"] == "content_occurrence"
+                prior_weak = prior.get("identity_source") == "content_occurrence" and not prior.get("web_message_id")
+                if (manual or prior.get("manual_snapshot")) and weak != prior_weak:
+                    if manual or guarded or deleted:
+                        counts["deleted_skipped" if deleted else "existing"] += 1
+                        continue
+                    key = matches[0]
+            if guarded:
+                counts["deleted_skipped"] += 1
+                continue
         if key not in known and key in alternate:
             other = alternate[key]
             if (other in known and known[other][2]) or _fingerprint(connector, other) in withdrawn:
@@ -672,14 +730,13 @@ def _remember(
                 continue
             # An identical message at another position is a separate turn,
             # including when both positions arrive in the same window.
-            matches = by_position[pair, ctx["turn_index"]]
             if len(matches) == 1:
                 prior = known[matches[0]][0].get("identity_source")
                 if prior == "content_occurrence" and ctx["identity_source"] in _RENDERED:
                     key = matches[0]
                 elif prior in _RENDERED and ctx["identity_source"] == "content_occurrence":
                     # Do not bind a weak occurrence to this position permanently.
-                    counts["existing"] += 1
+                    counts["deleted_skipped" if known[matches[0]][2] else "existing"] += 1
                     continue
         # Older ChatGPT imports used the mapping node, not message.id.
         legacy = f"{sid}:{ctx.get('archive_node_id')}"
@@ -691,10 +748,11 @@ def _remember(
             and not known[legacy][0].get("capture_method")
         ):
             key = legacy
-        elif key not in known and len(candidates) == incoming[pair] == 1:
+        elif not manual and key not in known and len(candidates) == incoming[pair] == 1:
             prior = known[candidates[0]][0]
             if (
-                prior.get("turn_index") == ctx.get("turn_index")
+                not prior.get("manual_snapshot")
+                and prior.get("turn_index") == ctx.get("turn_index")
                 and (
                     prior.get("capture_method") != ctx.get("capture_method")
                     or (
@@ -711,6 +769,17 @@ def _remember(
                 in (prior.get("identity_source"), ctx.get("identity_source"))
             ):
                 key = candidates[0]
+        # Manual files can neither assert a new alias nor revise an existing
+        # event. Stop here for previews before entering any write path.
+        if manual:
+            if key in known:
+                before, old_hash, deleted = known[key]
+                same_turn = before.get("role") == ctx["role"] and old_hash == fingerprint
+                counts["deleted_skipped" if deleted else "existing" if same_turn else "conflicts"] += 1
+                continue
+            if compare_manual:
+                counts["new"] += 1
+                continue
         if key != ev.provenance.source_id:
             ev.provenance.source_id = key
             with store._tx(True) as db:
@@ -823,6 +892,11 @@ def save_turns(
         # A pause can begin during archive parsing or between two sessions.
         if is_capture_privacy_paused(store.data_dir):
             raise HubStoreError("Capture is paused", status=423)
+        for host, provider, at in {
+            (e.context["source_host"], e.context["provider"], e.context["observed_at_ms"])
+            for e in group if e.context.get("manual_snapshot")
+        }:
+            _check_source(store, host, provider, at)
         with store.batch_write():
             _remember(store, [ev.model_copy(deep=True) for ev in group], counts, previews or {})
     return dict(counts)

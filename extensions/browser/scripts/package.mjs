@@ -9,6 +9,8 @@ import { files, releaseManifest, validateReader } from './release_manifest.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const store = process.argv.includes('--store');
+const visible = process.argv.includes('--visible-chat');
+if (visible && store) throw new Error('Manual chat saving is desktop only');
 const dist = resolve(root, store ? 'dist-store' : 'dist');
 const outDir = resolve(root, 'dist-release');
 
@@ -17,20 +19,27 @@ execFileSync(process.execPath, [resolve(root, 'scripts/build.mjs'), '--release',
 
 const manifest = releaseManifest(dist);
 if (store) validateReader(dist, manifest);
-const zipName = `read-for-agent-${store ? 'store' : 'mv3'}-v${manifest.version}.zip`;
+const zipName = `read-for-agent-${store ? 'store' : visible ? 'visible' : 'mv3'}-v${manifest.version}.zip`;
 mkdirSync(outDir, { recursive: true });
 const stage = mkdtempSync(resolve(outDir, '.mv3-'));
 try {
   // Only normalize scratch copies. Do not change a developer's unpacked extension.
   mkdirSync(resolve(stage, 'icons'));
   for (const file of files) {
+    copyFileSync(resolve(dist, file), resolve(stage, file));
+  }
+  const members = [...files];
+  if (visible) {
+    const { addManualSaving } = await import('./visible-chat.mjs');
+    members.push(...await addManualSaving(root, stage));
+  }
+  for (const file of members) {
     const target = resolve(stage, file);
-    copyFileSync(resolve(dist, file), target);
     chmodSync(target, 0o644);
     utimesSync(target, 946684800, 946684800);
   }
   const zipPath = resolve(stage, zipName);
-  execFileSync('zip', ['-q', '-X', zipName, ...files], {
+  execFileSync('zip', ['-q', '-X', zipName, ...members], {
     cwd: stage, stdio: 'inherit', env: { ...process.env, TZ: 'UTC', ZIPOPT: '', COPYFILE_DISABLE: '1' },
   });
   const digest = createHash('sha256').update(readFileSync(zipPath)).digest('hex');

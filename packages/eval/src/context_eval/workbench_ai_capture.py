@@ -48,7 +48,7 @@ def install_ai_capture(router: APIRouter, store: HubStore, invalidate: Callable[
                 422,
                 "无法识别核对文件，请检查格式、重复项和文件大小。"
                 if compare
-                else "请使用完整的官方 JSON 或 ZIP 文件。独立核对清单不能导入。",
+                else "请使用官方 JSON、ZIP 或手动保存的对话 JSON。独立清单仅供核对。",
             ) from None
         if compare:
             try:

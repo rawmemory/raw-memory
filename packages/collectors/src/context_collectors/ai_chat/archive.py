@@ -22,6 +22,7 @@ from .archive_turns import ArchiveError, ArchiveScope, detect_provider, iter_tur
 
 MAX_UPLOAD_BYTES = 128 * 1024 * 1024
 REFERENCE_SCHEMA = "ai-chat-reference-v1"
+VISIBLE_SCHEMA = "visible-chat-v1"
 _MAX_ZIP_ENTRIES = 8192
 _MAX_JSON_FILES = 256
 _MAX_EVENTS = 100_000
@@ -81,6 +82,12 @@ def load_cli_document(path: Path) -> Any:
         return _decode(stream.read(MAX_UPLOAD_BYTES + 1), allow_lines=True)
 
 
+def is_visible_document(data: Any) -> bool:
+    """Keep this file family out of unrelated parsers even on version skew."""
+    schema = data.get("schema") if isinstance(data, dict) else None
+    return isinstance(schema, str) and schema.startswith("visible-chat-")
+
+
 def _documents(stream: BinaryIO) -> Iterator[Any]:
     magic = stream.read(4)
     stream.seek(0)
@@ -126,7 +133,10 @@ def _documents(stream: BinaryIO) -> Iterator[Any]:
                 data = raw.read(info.file_size + 1)
             if len(data) != info.file_size:
                 raise ArchiveError("invalid_archive_zip")
-            yield _decode(data)
+            document = _decode(data)
+            if is_visible_document(document):
+                raise ArchiveError("standalone_snapshot_only")
+            yield document
 
 
 def _read(
@@ -142,10 +152,21 @@ def _read(
         result.files += 1
         if isinstance(data, dict) and data.get("schema") == REFERENCE_SCHEMA:
             raise ArchiveError("comparison_only")
+        if is_visible_document(data):
+            from .visible_file import visible_turns
+
+            if result.files != 1 or any(True for _ in documents) or source != "auto" or project:
+                raise ArchiveError("standalone_snapshot_only")
+            events, warnings = visible_turns(data)
+            return ArchiveResult(
+                events=events, files=1, sessions=1, providers=[data["provider"]], warnings=warnings,
+            )
         if isinstance(data, dict) and isinstance(data.get("conversations"), list):
             data = data["conversations"]
         records = data if isinstance(data, list) else [data]
         for record in records:
+            if is_visible_document(record):
+                raise ArchiveError("standalone_snapshot_only")
             provider = detect_provider(record, source)
             if not provider:
                 result.warnings["unrecognized_record"] += 1
