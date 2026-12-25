@@ -169,3 +169,33 @@ def test_invites_awaiting_a_reply_are_tentative(store, rsvp):
     add(store, "removed", NOW + HOUR, kind="reminder", has_due_date=True, canceled=True)
     rows = context_brief.build_brief(store)["items"]
     assert {row["id"]: row["type"] for row in rows} == {"ev_pending": "tentative", "ev_day": "tentative_day"}
+
+
+@pytest.mark.parametrize("text", [
+    "同事说：“收到。我来提交纸鸢的最终稿。”",
+    "同事说：收到。我来提交纸鸢的最终稿。",
+    "「第一行。\n『后续』我来提交纸鸢的最终稿。」",
+    "> 谢谢。请你帮我提交纸鸢的最终稿。",
+    "请翻译下面的例句：\n我来提交纸鸢的最终稿。",
+    "示例：\n第一段。\n我来提交纸鸢的最终稿。",
+    "同事说：“草稿如下。\n我来提交纸鸢的最终稿。",
+    "~~~txt\n我来提交纸鸢的最终稿。\n~~~",
+])
+def test_quoted_sentences_cannot_create_owner_work(store, text):
+    add(store, "quoted", NOW - HOUR, kind="chat_turn", text=text)
+    assert not context_brief.build_brief(store)["items"]
+    assert not context_brief.build_brief(store, cloud=True)["items"]
+
+
+@pytest.mark.parametrize(("prefix", "task"), [
+    ("同事说：“收到。我来提交。”", "我来核对最终稿。"),
+    ("> 我来提交样张。\n", "请你帮我核对“打印预览”。"),
+    ("请翻译下面的例句：\n我来提交校样。\n\n", "我来核对《纸鸢方案》。"),
+    ("“谢谢。”", "我来提交“最终稿”"),
+    ("", "请你帮我修复 `KITE-42`。"),
+    ("", "`KITE-42` 我来提交最终稿。"),
+])
+def test_real_owner_quote_keeps_original_offsets_and_inline_titles(store, prefix, task):
+    add(store, "own", NOW - HOUR, kind="chat_turn", text=prefix + task)
+    (row,) = context_brief.build_brief(store)["items"]
+    assert row["type"] == "check_with_owner" and row["title"] == task

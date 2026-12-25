@@ -131,7 +131,8 @@ def _prose_lines(text: str) -> Iterator[tuple[int, str]]:
         yield start, line
 
 
-def _statements(text: str) -> Iterator[tuple[int, str]]:
+def prose_lines(text: str) -> Iterator[tuple[int, str, str]]:
+    """Yield source offsets, original lines and unquoted prose for both sides of a turn."""
     lines = list(_prose_lines(text))
     # An unmatched straight quote can only mask its own line. Check possible
     # closers once so a genuine multiline quote can span a Markdown block.
@@ -144,6 +145,11 @@ def _statements(text: str) -> Iterator[tuple[int, str]]:
         visible = _outside_quotes(line, closing)
         if closing and last.get(closing[-1], len(text)) < start + len(line):
             closing.clear()
+        yield start, line, visible
+
+
+def _statements(text: str) -> Iterator[tuple[int, str]]:
+    for start, _, visible in prose_lines(text):
         for part in _STATEMENT.finditer(visible):
             yield start + part.start(), part[0].replace("’", "'")
 

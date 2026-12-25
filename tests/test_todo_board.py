@@ -1195,3 +1195,22 @@ def test_waiting_change_cannot_promote_an_assistant_or_overwrite_a_correction(bo
     put(board, 3, "OAK-25 改为直接发送。", session="b", role="assistant")
     after, = sync(board)
     assert not after["show_revision"] and "直接发送" not in after["next_step"]
+
+
+def test_quote_alone_cannot_become_a_task_via_assistant_reply(board):
+    put(board, 1, "> 收到。我来提交样稿。")
+    put(board, 2, "需要你确认内容。", role="assistant")
+    assert not sync(board)
+
+
+def test_quoted_ticket_cannot_capture_an_unrelated_owner_promise(board):
+    put(board, 1, "KITE-41 我来提交样稿。")
+    put(board, 2, "> KITE-41 收到。\n我来整理纸鸢的最终稿。", session="other")
+    assert len(sync(board)) == 2
+
+
+def test_inline_ticket_still_links_to_the_owner_correction(board):
+    put(board, 1, "请你帮我整理 `KITE-42` 的校样。")
+    put(board, 2, "KITE-42 取消。", session="other")
+    (task,) = sync(board)
+    assert task["status"] == "cancelled"
