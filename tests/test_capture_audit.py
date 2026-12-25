@@ -199,6 +199,93 @@ def test_one_native_visit_can_have_page_and_search_evidence(store, history, monk
     assert {e["content"]["title"] for e in terms} == {"网址关联词：fictional"}
 
 
+def test_visit_annotation_wins_over_shared_keyword_without_bypassing_prior_policy(store, history):
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'shared');
+        CREATE TABLE content_annotations(visit_id INTEGER PRIMARY KEY, search_terms TEXT);
+        """)
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[history])
+    prior, _, _ = b._read_chromium(history, 0, policy=b._load_policy())
+    old = next(e for e in prior if e.kind == "search_query" and e.context["visit_id"] == 2)
+    # A prior restriction is attached to the original URL-keyword identity.
+    store.ingest_event(old)
+    store.update_raw_privacy(store.list_raw()[0]["id"], "local_only")
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        INSERT INTO content_annotations VALUES(2,'specific'),(3,'another');
+        INSERT INTO keyword_search_terms VALUES(2,'x');
+        """)
+    b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    terms = {e["context"]["visit_id"]: e for e in store.list_raw() if e["kind"] == "search_query"}
+    assert {i: (e["context"]["search_source"], e["context"]["search_query"]) for i, e in terms.items()} == {
+        1: ("keyword_search_terms", "shared"),
+        2: ("content_annotations", "specific"),
+        3: ("content_annotations", "another"),
+    }
+    assert terms[2]["provenance"]["source_id"] == old.provenance.source_id
+    assert terms[2]["privacy"]["tier"] == "local_only"
+    assert not any(e["kind"] == "search_query" and e["context"]["visit_id"] == 2 for e in store.list_raw(agent=True))
+    result = compare_capture(store.data_dir, "browser")
+    assert result["by_kind"]["search_query"]["matched"] == 3
+    assert result["sources"]["search_content_annotations"] == 2
+
+
+def test_audit_same_visit_and_time_do_not_prove_changed_search_or_route(store, history):
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'shared');
+        CREATE TABLE content_annotations(visit_id INTEGER PRIMARY KEY, search_terms TEXT);
+        INSERT INTO content_annotations VALUES(2,'specific');
+        """)
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[history])
+    b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    assert compare_capture(store.data_dir, "browser")["counts"]["matched"] == 5
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        UPDATE content_annotations SET search_terms='changed';
+        UPDATE urls SET url='https://example.org/b#changed' WHERE id=2;
+        """)
+    result = compare_capture(store.data_dir, "browser")
+    assert result["counts"] == dict(eligible=5, matched=3, deleted=0, time_only=2, unmatched=0)
+    assert result["by_kind"]["search_query"]["time_only"] == 1
+    assert result["by_kind"]["page_visit"]["time_only"] == 1
+    assert result["sources"]["fully_matched_visits"] == 1
+    assert result["sources"]["any_matched_visits"] == 2
+    assert all(value not in json.dumps(result) for value in ("specific", "example.org", "#changed", "shared"))
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.execute("UPDATE urls SET url='https://example.org/other' WHERE id=1")
+        db.commit()
+    # A grouped child must prove the route too, even when the parent ID changes.
+    assert compare_capture(store.data_dir, "browser")["counts"]["time_only"] == 5
+
+
+def test_search_receipts_preserve_deletions_and_compare_scrubbed_queries(store, history):
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        CREATE TABLE keyword_search_terms(url_id INTEGER, term TEXT);
+        INSERT INTO keyword_search_terms VALUES(1,'shared');
+        CREATE TABLE content_annotations(visit_id INTEGER PRIMARY KEY, search_terms TEXT);
+        """)
+    b = browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[history])
+    prior, _, _ = b._read_chromium(history, 0, policy=b._load_policy())
+    old = next(e for e in prior if e.kind == "search_query" and e.context["visit_id"] == 2)
+    store.ingest_event(old)
+    store.delete_raw(store.list_raw()[0]["id"])
+    with closing(sqlite3.connect(history.db_path)) as db:
+        db.executescript("""
+        INSERT INTO content_annotations VALUES(2,'specific'),(3,'https://example.org/page?utm_source=demo');
+        """)
+    b.sync(DirectHubSink(store), HubCheckpointStore(store))
+    terms = {e["context"]["visit_id"]: e for e in store.list_raw() if e["kind"] == "search_query"}
+    assert set(terms) == {1, 3}
+    assert "utm_source" not in terms[3]["context"]["search_query"]
+    result = compare_capture(store.data_dir, "browser")
+    assert result["by_kind"]["search_query"] == dict(eligible=3, matched=2, deleted=1, time_only=0, unmatched=0)
+
+
 def test_ambiguous_url_keywords_never_override_per_visit_evidence(store, history):
     from context_hub.browser_evidence import browser_evidence
 

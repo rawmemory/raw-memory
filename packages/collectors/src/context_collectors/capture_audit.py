@@ -6,6 +6,7 @@ owner may have excluded it or enabled the channel part way through the window.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -21,7 +22,7 @@ from typing import Any
 
 from .ai_chat import AIChatCollector
 from .ai_chat.parsers import parse_codex_file
-from .browser import BrowserHistoryCollector, _db_freshness_signature, _scoped_id
+from .browser import BrowserHistoryCollector, _db_freshness_signature, _scope_events
 from .registry import is_builtin_module_enabled
 from .runtime import default_device_id, is_privacy_paused
 
@@ -153,6 +154,31 @@ def _visits(ctx: dict, stamp: int) -> list[dict]:
     return [{"visit_id": ctx.get("visit_id"), "t_start": stamp, "dwell_ms": ctx.get("dwell_ms")}]
 
 
+def _visit_signature(ctx: dict, kind: str) -> tuple | None:
+    """Compare the original route and sanitized search evidence, without retaining query text."""
+    page = ctx.get("page_ref")
+    term = ctx.get("search_query") if kind == "search_query" else None
+    origin = ctx.get("search_source") if kind == "search_query" else None
+    if any(value is not None and (not isinstance(value, str) or not value) for value in (page, term, origin)):
+        return None
+    return page, hashlib.sha256(term.casefold().encode()).digest() if term else None, origin
+
+
+def _matches_receipt(
+    entry: tuple | None, profile: str, native: int, signature: tuple | None, *, daily: bool = False
+) -> bool:
+    # Missing fields on old receipts are allowed only with a matching source
+    # ID. A day bucket alone cannot prove any particular visit.
+    if not entry or signature is None:
+        return False
+    old_profile, _, old_native, old_signature = entry
+    if old_profile not in (None, profile) or old_native not in (None, native):
+        return False
+    if daily and old_native is None:
+        return False
+    return all(old is None or old == new for old, new in zip(old_signature, signature, strict=True))
+
+
 def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict, dict, set]:
     """Only accept the current device and the matching native history connector.
 
@@ -169,7 +195,7 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
         connector, sid, kind, stamp, deleted, raw = row
         if raw is None and deleted:
             # Tombstones keep the device and scoped source ID but no body or context.
-            ids[connector, sid, kind, stamp] = (None, deleted, None)
+            ids[connector, sid, kind, stamp] = (None, deleted, None, (None, None, None))
             continue
         if not isinstance(raw, str):
             continue
@@ -185,14 +211,17 @@ def _indexed_visits(db: sqlite3.Connection, start: int, end: int) -> tuple[dict,
         native = ctx.get("visit_id")
         if native is not None and type(native) is not int:
             continue
-        ids[connector, sid, kind, stamp] = (profile, deleted, native)
+        signature = _visit_signature(ctx, kind)
+        if signature is None:
+            continue
+        ids[connector, sid, kind, stamp] = (profile, deleted, native, signature)
         for visit in _visits(ctx, stamp):
             if not isinstance(visit, dict) or type(visit.get("t_start")) is not int:
                 continue
             at = visit["t_start"]
             times.add((connector, profile, kind, at))
             if profile and type(visit.get("visit_id")) is int:
-                key = (connector, profile, kind, visit["visit_id"], at)
+                key = (connector, profile, kind, visit["visit_id"], at, signature)
                 if key not in anchors or not deleted:
                     anchors[key] = deleted
     return ids, anchors, times
@@ -257,26 +286,27 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
         visit_status = {}
         matched_visits = set()
         for event in events:
+            # Compare the same sanitized search term that enters the archive.
+            if event.kind == "search_query" or namespace:
+                _scope_events([event], namespace)
             sid = event.provenance.source_id
-            if namespace:
-                sid = _scoped_id(sid, namespace)
+            signature = _visit_signature(event.context, event.kind)
             for visit in _visits(event.context, event.t_start):
                 stamp = visit["t_start"]
                 if not start <= stamp <= end:
                     continue
                 connector = event.provenance.connector
-                key = (connector, src.profile_ref, event.kind, visit["visit_id"], stamp)
+                key = (connector, src.profile_ref, event.kind, visit["visit_id"], stamp, signature)
                 deleted = anchors.get(key)
                 # Historical rows may lack profile/visit metadata. A grouped
                 # parent's ID cannot prove the other visits were persisted.
                 if deleted is None and stamp == event.t_start and visit["visit_id"] == event.context.get("visit_id"):
                     entry = ids.get((connector, sid, event.kind, stamp))
-                    if entry and entry[0] in (None, src.profile_ref) and entry[2] in (None, visit["visit_id"]):
+                    if _matches_receipt(entry, src.profile_ref, visit["visit_id"], signature):
                         deleted = entry[1]
                     elif event.kind == "search_query":
-                        # A day bucket alone cannot prove any particular visit.
                         old = ids.get((connector, sid.partition(":v")[0], event.kind, stamp))
-                        if old and old[0] in (None, src.profile_ref) and old[2] == visit["visit_id"]:
+                        if _matches_receipt(old, src.profile_ref, visit["visit_id"], signature, daily=True):
                             deleted = old[1]
                 weak = any((connector, p, event.kind, stamp) in times for p in (None, src.profile_ref))
                 result = _record(counts, deleted, weak)

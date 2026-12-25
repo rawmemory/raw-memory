@@ -664,15 +664,24 @@ def _search_event(
 ) -> RawEventIn | None:
     """A search URL or history annotation is evidence of a visit, not a typed input."""
     parsed = extract_search_query(url)
-    term = parsed[1] if parsed else keyword or annotation
-    if len(term) < 2:
+    # A visit-level annotation is more specific than a keyword shared by all
+    # visits to the URL. A short, unusable field must not mask valid evidence.
+    if parsed:
+        origin, term = "url", parsed[1]
+    elif len(annotation) >= 2:
+        origin, term = "content_annotations", annotation
+    elif len(keyword) >= 2:
+        origin, term = "keyword_search_terms", keyword
+    else:
         return None
     engine = parsed[0] if parsed else (urlparse(url).hostname or "search")
-    origin = "url" if parsed else "keyword_search_terms" if keyword else "content_annotations"
     # A URL-level keyword can be attached to many visits. Keep evidence of
     # each navigation without attributing typing or intent to the owner.
     label = {"url": "网址中的搜索词", "keyword_search_terms": "网址关联词", "content_annotations": "访问标注词"}[origin]
-    key = f"{engine}:{term.casefold()}:{t_start // 86_400_000}"
+    # Keep the original keyword-based identity on replay so a better
+    # annotation cannot bypass a deletion or prior audience restriction.
+    identity_term = keyword if not parsed and len(keyword) >= 2 else term
+    key = f"{engine}:{identity_term.casefold()}:{t_start // 86_400_000}"
     sid = hashlib.sha256(f"search:{src.browser}:{src.profile}:{key}".encode()).hexdigest()[:24]
     # The legacy day key alone caused later pages to overwrite earlier
     # searches. Keep it as a prefix to honor prior deletions and restrictions.
