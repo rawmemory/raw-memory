@@ -299,8 +299,8 @@ class _Observation(NamedTuple):
 
 
 def _accept(
-    entries: list, known: dict[str, _Entry], seen: dict[str, _Observation | None], stats: Counter,
-    deferred: list | None = None,
+    entries: list, known: dict[str, _Entry], dates: set[int], seen: dict[str, _Observation | None],
+    stats: Counter, counts: Counter, deferred: list | None = None,
 ) -> None:
     for entry in entries:
         key, stamp, sub, owner, digest, role, order, *alternate = entry
@@ -318,6 +318,7 @@ def _accept(
         )
         if reused:
             key = alternate[0]
+            row = known.get(key)
         observed = _Observation(stamp, digest, role, order, sub, owner, reused)
         if key in seen:
             prior = seen[key]
@@ -326,41 +327,38 @@ def _accept(
                     stats["duplicate"] += 1
                 else:
                     # Conflicting revisions have no unambiguous receipt.
-                    # Never silently score whichever file was scanned first.
+                    # Remove exactly the contribution from the first file.
+                    old_stats, old_counts = Counter(), Counter()
+                    _score(prior, row, dates, old_stats, old_counts)
+                    stats.subtract(old_stats)
+                    counts.subtract(old_counts)
                     stats["identity_conflicts"] += 1
                     seen[key] = None
             continue
         seen[key] = observed
+        _score(observed, row, dates, stats, counts)
 
 
 def _score(
-    root: Path, seen: dict[str, _Observation | None], known: dict[str, _Entry], dates: set[int],
-    stats: Counter, counts: Counter,
+    entry: _Observation, row: _Entry | None, dates: set[int], stats: Counter, counts: Counter,
 ) -> None:
-    for index, (key, entry) in enumerate(seen.items()):
-        if index % 2048 == 0:
-            audit._check(root, "ai_chat")
-        if entry is None:
-            continue
-        stamp, digest, role, order, sub, owner, reused = entry
-        row = known.get(key)
-        if reused:
-            stats["reused_steps"] += 1
-        result = audit._record(counts, row.deleted if row else None, stamp in dates)
-        if sub:
-            stats["subagent"] += 1
-            stats["subagent_unmatched"] += int(result == "unmatched")
-        elif owner and result == "unmatched":
-            stats["owner_unmatched"] += 1
-        if result != "matched":
-            continue
-        stats["body_matched"] += int(row.body == digest)
-        stats["role_matched"] += int(row.role == role)
-        stats["time_matched"] += int(row.at == stamp)
-        stats["fully_matched"] += int((row.at, row.body, row.role) == (stamp, digest, role))
-        if type(row.order) is int and type(order) is int:
-            stats["order_compared"] += 1
-            stats["order_matched"] += int(row.order == order)
+    if entry.reused:
+        stats["reused_steps"] += 1
+    result = audit._record(counts, row.deleted if row else None, entry.at in dates)
+    if entry.subagent:
+        stats["subagent"] += 1
+        stats["subagent_unmatched"] += int(result == "unmatched")
+    elif entry.owner and result == "unmatched":
+        stats["owner_unmatched"] += 1
+    if result != "matched" or row is None:
+        return
+    stats["body_matched"] += int(row.body == entry.body)
+    stats["role_matched"] += int(row.role == entry.role)
+    stats["time_matched"] += int(row.at == entry.at)
+    stats["fully_matched"] += int((row.at, row.body, row.role) == (entry.at, entry.body, entry.role))
+    if type(row.order) is int and type(entry.order) is int:
+        stats["order_compared"] += 1
+        stats["order_matched"] += int(row.order == entry.order)
 
 
 def compare(
@@ -406,9 +404,8 @@ def compare(
         stats["invalid_times"] += missing_clock
         if provider == "codex":
             _resolve_echoes(facts, known)
-        _accept(facts, known, seen, stats, deferred)
-    _accept(deferred, known, seen, stats)
-    _score(root, seen, known, dates, stats, counts)
+        _accept(facts, known, dates, seen, stats, counts, deferred)
+    _accept(deferred, known, dates, seen, stats, counts)
     if counts["matched"] != stats["fully_matched"] or stats["order_compared"] != stats["order_matched"]:
         stats["fidelity_gaps"] = counts["matched"] - stats["fully_matched"]
         stats["order_gaps"] = stats["order_compared"] - stats["order_matched"]
