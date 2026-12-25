@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 
 from .browser_quality import history_metadata_only, preview
+from .models import now_ms
 
 
 def page_signal(event_json: str) -> int:
@@ -26,7 +27,10 @@ def signal(event: dict) -> int:
         return 0
     content = event["content"]
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
-    if content.get("excerpts"):
+    excerpts = content.get("excerpts")
+    if isinstance(excerpts, list) and any(
+        isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip() for item in excerpts
+    ):
         return 2
     if content.get("body_blob_sha256") and (
         event.get("kind") != "page_visit" or not history_metadata_only(ctx, content)
@@ -53,7 +57,9 @@ def raw_filter(alias: str = "r", *, include_titles: bool) -> str:
         WHEN {alias}.kind='page_visit' AND {alias}.body_blob_sha256 IS NULL
          AND {alias}.body_text IN ({alias}.title||char(10)||{alias}.locator,{alias}.locator)
          AND instr({alias}.event_json,'"excerpts"')=0 THEN 0"""
-    return f"""(CASE WHEN {alias}.source!='browser' OR {alias}.kind NOT IN ('page_visit','page_read') THEN 1
+    return f"""(CASE WHEN {alias}.source!='browser' THEN 1
+        WHEN {alias}.valid_until IS NOT NULL AND {alias}.valid_until<={int(now_ms())} THEN 0
+        WHEN {alias}.kind NOT IN ('page_visit','page_read') THEN 1
         {skip_stub}
         ELSE rm_browser_signal({alias}.event_json)>={1 if include_titles else 2} END)"""
 

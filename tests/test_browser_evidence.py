@@ -141,3 +141,50 @@ def test_route_visit_and_profile_are_independent():
     assert browser_evidence(event)["page_ref"] != first["page_ref"]
     event["context"].update(profile_ref="refexample", page_ref="another", visit_id="trip")
     assert browser_evidence(event)["visit_ref"] != first["visit_ref"]
+
+
+def test_deliberate_page_signals_keep_evidence_after_later_activity(tmp_path):
+    from contextlib import closing
+
+    with closing(HubStore(tmp_path)) as store, TestClient(create_workbench_app(tmp_path)) as client:
+        page = _event("page_read", 1, content_source="dom")
+        pin = _event("page_pin", 2, content_source="metadata", action_source="extension_command")
+        pin["content"]["text"] = ""
+        clip = _event("excerpt", 3, capture_trigger="active_selection", action_source="extension_command")
+        activity = _event("page_activity", 4, action="scroll", action_source="viewport")
+        store.ingest_batch([page, pin, clip, activity])
+        ids = {row["kind"]: row["id"] for row in store.list_raw(agent=False)}
+        path = "/api/channels/browser/objects"
+        item, = client.get(path, params={"domain": "docs.example.org", "action": "pin"}).json()["items"]
+        assert client.get(path, params={"domain": "docs.example.org.", "action": "pin"}).json()["items"] == [item]
+        assert item["last_action"]["action"] == "scroll"
+        assert set(item["evidence_ids"]) == set(ids.values())
+        assert item["relationship"]["pinned"]["evidence_id"] == ids["page_pin"]
+        assert item["relationship"]["clipped"]["evidence_id"] == ids["excerpt"]
+        detail = client.get(path + "/" + item["id"]).json()
+        assert {r["kind"] for r in detail["history"] if r["evidence"] == "extension_command"} == {
+            "page_pin", "excerpt",
+        }
+        store.delete_raw(ids["page_pin"])
+        assert not client.get(path, params={"action": "pin"}).json()["items"]
+        remaining, = client.get(path).json()["items"]
+        assert ids["page_pin"] not in remaining["evidence_ids"]
+        assert remaining["relationship"]["pinned"]["value"] is None
+        assert remaining["relationship"]["clipped"]["value"] is True
+
+
+def test_placeholder_reads_never_extend_a_later_article_or_outlive_it(tmp_path):
+    from contextlib import closing
+
+    with closing(HubStore(tmp_path)) as store, TestClient(create_workbench_app(tmp_path)) as client:
+        for seq, (title, dwell) in enumerate([("Loading", 14000), ("Guide", 2000), ("Redirecting", 5000)], 1):
+            event = _event("page_read", seq, content_source="dom", visit_id=f"v{seq}", dwell_ms=dwell)
+            event["provenance"]["source_id"] = f"mv3:v{seq}"
+            event["content"].update(title=title, text="Article text" if seq == 2 else title)
+            store.ingest_event(event)
+        path = "/api/channels/browser/objects"
+        item, = client.get(path).json()["items"]
+        assert item["attention"]["foreground_ms"] == 2000 and item["attention"]["visits"] == 1
+        store.delete_raw(item["content_evidence_id"])
+        assert client.get(path + "/" + item["id"]).status_code == 404
+        assert len(store.list_raw(agent=False)) == 2

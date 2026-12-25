@@ -412,3 +412,46 @@ def test_instant_save_beats_placeholder_and_binds_only_the_exact_exposure(tmp_pa
     store.delete_raw(_objects(client)[0]["content_evidence_id"])
     assert client.get(_OBJECTS).json()["quality"]["linked_actions"] == 0
     assert _objects(client, state="saved")
+
+
+def test_owner_does_not_attach_expired_cross_page_previews(tmp_path):
+    store = HubStore(tmp_path)
+    try:
+        store.ingest_batch([sample("feed_view"), sample("link_follow", visit="v2")])
+        rows = store.list_raw(agent=False)
+        with store.read_snapshot() as conn:
+            assert owner_visit_details(conn, rows)["mv3:v2#follow"]["item"]["title"]
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET valid_until=t_start WHERE kind='feed_view'")
+        with store.read_snapshot() as conn:
+            assert "item" not in owner_visit_details(conn, rows)["mv3:v2#follow"]
+    finally:
+        store.close()
+
+
+def test_placeholder_retains_navigation_binding_but_not_attention(tmp_path):
+    store = HubStore(tmp_path)
+    link = sample("link_follow", visit="other")
+    del link["context"]["from_item"], link["context"]["view_seq"]
+    pending = {
+        "source": "browser", "kind": "page_read", "actor": "self", "t_start": _START,
+        "context": {"capture_method": "mv3", "profile_ref": "testProfile", "page_ref": "list",
+                    "capture_seq": 1, "visit_id": "v1", "duration_source": "foreground", "dwell_ms": 8000},
+        "content": {"url": _PAGE, "url_norm": _PAGE, "title": "Loading", "text": "Loading"},
+        "provenance": {"connector": "browser-mv3", "source_id": "mv3:v1", "locator": _PAGE},
+    }
+    store.ingest_batch([pending, link])
+    client = TestClient(create_workbench_app(tmp_path))
+    assert not _objects(client)
+    store.ingest_event({
+        **pending, "context": {**pending["context"], "visit_id": "later", "dwell_ms": 2000},
+        "content": {**pending["content"], "title": "Guide", "text": "Article body"},
+        "provenance": {**pending["provenance"], "source_id": "mv3:later"},
+    })
+    page, = _objects(client)
+    assert page["attention"]["foreground_ms"] == 2000
+    path = _OBJECTS + "/" + page["id"]
+    assert any(r["direction"] == "outgoing" for r in client.get(path).json()["history"])
+    store.delete_raw(page["content_evidence_id"])
+    assert client.get(path).status_code == 404
+    store.close()

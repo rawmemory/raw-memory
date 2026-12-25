@@ -24,6 +24,7 @@ _RELATIONS = {
     "liked": ("like", "unlike"), "saved": ("save", "unsave"), "reposted": ("repost", "unrepost"),
     "upvoted": ("upvote", "unupvote"), "downvoted": ("downvote", "undownvote"),
     "followed": ("follow", "unfollow"), "bookmarked": ("added", "removed"), "noted": ("note",),
+    "pinned": ("pin",), "clipped": ("clip",),
 }
 _CHANGES = {verb: (relation, index == 0) for relation, verbs in _RELATIONS.items()
             for index, verb in enumerate(verbs)}
@@ -67,7 +68,7 @@ def _strings(event: _J) -> _J:
         "title": title,
         "author": str(content.get("author") or "")[:96],
         "text": text,
-        "url": url, "page_url": page, "domain": urlsplit(url or page).hostname or "",
+        "url": url, "page_url": page, "domain": (urlsplit(url or page).hostname or "").rstrip("."),
     }
 
 
@@ -105,10 +106,13 @@ def _fact(row: sqlite3.Row) -> tuple | None:
         return None
     oid, item_type, _ = _identity(event, ev, rid)
     info = _strings(event)
-    if kind == "page_visit" and not info["title"] and not info["text"]:
-        # Only the scoped ID and invalidation data are needed for a pure
-        # placeholder. Keep its full visit trail exclusively in raw_events.
-        return rid, oid, kind, None, None, None, None, row["valid_until"], None, 0
+    if kind in ("page_visit", "page_read") and not info["title"] and not info["text"]:
+        # A placeholder contributes no exposure, but a scoped MV3 visit
+        # can still be the exact origin of a separate link observation.
+        binding = None
+        if ev["capture_method"] == "mv3" and ev["profile_ref"] and ev["visit_ref"]:
+            binding = _key("page-visit", ev["visit_ref"])
+        return rid, oid, kind, None, None, None, binding, row["valid_until"], None, 0
     action = ev.get("bookmark_change") or ev["action"]
     if action in ("unknown", "none"):
         action = ""
@@ -144,6 +148,8 @@ def _fact(row: sqlite3.Row) -> tuple | None:
     meta = {"rank": priority, "domain_key": _key(info["domain"]) if info["domain"] else None}
     if ev["visit_ref"]:
         meta["visit_ref"] = ev["visit_ref"][:32]
+    if kind in ("page_pin", "excerpt") and ev.get("action_source") == "extension_command":
+        meta["action_source"] = "extension_command"
     if kind == "bookmark_reconcile":
         fields = ("bookmark_state",)
     elif kind == "content_note":
@@ -243,7 +249,7 @@ def _summarize(rows: list[sqlite3.Row]) -> tuple:
             continue
         if not verb or kind == "link_follow":
             continue
-        evidence = _EVIDENCE.get(kind, meta.get("reaction_evidence", "observed"))
+        evidence = _EVIDENCE.get(kind, meta.get("action_source") or meta.get("reaction_evidence", "observed"))
         last_action = {"action": verb, "at_ms": at, "evidence": evidence, "evidence_id": rid}
         if verb in _CHANGES:
             field, value = _CHANGES[verb]
@@ -420,8 +426,13 @@ def _refresh(conn: sqlite3.Connection, now: int) -> None:
     ):
         adjust(*row, -1)
     conn.execute("DELETE FROM browser_object WHERE oid IN (SELECT value FROM json_each(?))", (keys,))
-    summaries = [_summarize(rs) for rs in groups.values()]
-    summaries.extend((oid, None, None, None, None, None, 0, None, 0, 0, 0) for oid in empty.difference(groups))
+    summaries = []
+    for oid, rows in groups.items():
+        if oid in empty and all(r["outgoing"] for r in rows):
+            continue  # An outbound link has no content for its source page.
+        summaries.append(_summarize(rows))
+        empty.discard(oid)
+    summaries.extend((oid, None, None, None, None, None, 0, None, 0, 0, 0) for oid in empty)
     for summary in summaries:
         adjust(summary[6], *summary[8:], 1)
     conn.executemany("INSERT INTO browser_object VALUES(?,?,?,?,?,?,?,?,?,?,?)", summaries)
@@ -547,7 +558,7 @@ def list_objects(
         args.append(since)
     if domain:
         where.append("o.domain_key=?")
-        args.append(_key(domain.strip().lower()))
+        args.append(_key(domain.strip().lower().rstrip(".")))
     if state in _RELATIONS:
         where.append("json_extract(o.summary,?)=1")
         args.append("$.relationship." + state + ".value")
@@ -624,7 +635,8 @@ def object_detail(
             history.append({
                 **info, "kind": r["kind"], "evidence_id": r["raw_id"],
                 "at_ms": r["at_ms"], "end_ms": r["end_ms"], "action": r["action"] or None,
-                "evidence": _EVIDENCE.get(r["kind"], ev.get("reaction_evidence")),
+                "evidence": _EVIDENCE.get(r["kind"], ev.get("reaction_evidence") or ev.get("action_source")),
+                "action_source": ev.get("action_source"),
                 "visible_ms": ev.get("item_visible_ms"),
                 "source_object_id": r["origin"], "target_object_id": r["oid"] if r["kind"] == "link_follow" else None,
                 "direction": ("outgoing" if r["origin"] == object_id else "incoming")
