@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import time
 from collections import Counter
 from pathlib import Path
@@ -12,7 +13,7 @@ from pathlib import Path
 from context_hub.cloud_files import local_file_stat, safe_directory
 from context_hub.voice_quality import RECORDING_TRANSPORTS
 
-from . import clipcontext
+from . import capture_voice_history, clipcontext
 from .audio.collector import _parse_iso_or_ms
 from .audio.icloud import inbox_outcome, sibling_assets
 from .capture_audit import _check, _counts, _position, _record
@@ -63,17 +64,36 @@ def _transcripts(db: sqlite3.Connection) -> dict[str, int]:
     return known
 
 
+def _unavailable(folder: Path) -> str:
+    # An owner may sync recordings exclusively through the cloud transport.
+    # Distinguish a missing inbox from an unsafe or unreadable directory.
+    try:
+        for part in (*reversed(folder.parents), folder):
+            if not stat.S_ISDIR(part.lstat().st_mode):
+                return "read_errors"
+    except FileNotFoundError:
+        return "missing_inbox"
+    except OSError:
+        return "read_errors"
+    return "read_errors"
+
+
 def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
     """Compare metadata only for local inbox receipts. Never read audio, text files or cloud folders."""
     folder = Path(os.environ.get("CONTEXT_AUDIO_INBOX_DIR", root / "inbox" / "audio")).expanduser()
     stats = Counter(compared=0, files=0, no_transcript=0, legacy=0, legacy_without_text=0)
     counts = _counts()
     result = {"unit": "inbox_transcript_receipt", "counts": counts, "sources": stats}
-    if not safe_directory(folder):
-        stats["read_errors"] += 1
-        return result
     known = _transcripts(db)
-    seen = set()
+    receipts = capture_voice_history.history(root, db, known, _MAX_FILES)
+    if receipts:
+        result["cloud_receipts"] = receipts
+    if not safe_directory(folder):
+        stats[_unavailable(folder)] += 1
+        return result
+    seen: dict[str, tuple[int, bool | None]] = {}
+    conflicts: set[str] = set()
+    unsigned: set[str] = set()
     remaining = _MAX_BYTES
     for path in folder.iterdir():
         if path.name.startswith(".") or path.suffix.lower() != ".json":
@@ -84,7 +104,13 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
         stats["files"] += 1
         if stats["files"] % 64 == 1:
             _check(root, "voice")
-        cp = _position(db, "audio", f"inbox:{path.name}")
+        cp = db.execute(
+            """SELECT inode, file_size, mtime_ns,
+                      CASE WHEN length(CAST(cursor_json AS BLOB)) <= ?
+                           THEN CAST(cursor_json AS BLOB) END AS cursor_json
+               FROM collector_checkpoints WHERE collector='audio' AND source_key=?""",
+            (capture_voice_history.MAX_CURSOR, f"inbox:{path.name}"),
+        ).fetchone()
         if cp is None:
             stats["untracked"] += 1
             continue
@@ -92,16 +118,19 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
         if not st or not clipcontext._matches_checkpoint(dict(cp), st):
             stats["pending_or_changed"] += 1
             continue
-        if st.st_size > remaining:
+        if not 0 < st.st_size <= 1024**2 or not cp["cursor_json"]:
+            stats["read_errors"] += 1
+            continue
+        used = st.st_size + len(cp["cursor_json"])
+        if used > remaining:
             stats["truncated"] += 1
             break
-        remaining -= st.st_size
+        remaining -= used
         try:
-            cur = json.loads(cp["cursor_json"])
-            meta = json.loads(_read(path, st, 1024 * 1024))
-            if not isinstance(meta, dict) or not isinstance(cur, dict):
-                raise ValueError
-            rid = str(meta.get("id") or path.stem)
+            cur = capture_voice_history.receipt(cp["cursor_json"])
+            meta = capture_voice_history.receipt(_read(path, st, 1024**2))
+            rid = meta.get("id") or path.stem
+            key = capture_voice_history.recording_id(rid)
             if rid != cur.get("recording_id"):
                 raise ValueError
             stamp = _parse_iso_or_ms(meta.get("startedAt"))
@@ -118,15 +147,23 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
         if "assets" in cur and (not isinstance(assets, dict) or assets != sibling_assets(path, inbox=True)):
             stats["pending_or_changed"] += 1
             continue
-        key = rid.lower()
+        if "assets" not in cur:
+            unsigned.add(key)
+        observation = stamp, inbox_outcome(cur)
         if key in seen:
             stats["duplicate"] += 1
+            if seen[key] != observation:
+                conflicts.add(key)
+        else:
+            seen[key] = observation
+    if unsigned:
+        stats["missing_asset_signature"] = len(unsigned)
+    if conflicts:
+        stats["identity_conflicts"] = len(conflicts)
+    for key, (_, outcome) in seen.items():
+        if key in conflicts:
             continue
-        seen.add(key)
         state = known.get(key)
-        if "assets" not in cur:
-            stats["missing_asset_signature"] += 1
-        outcome = inbox_outcome(cur)
         if outcome is None:
             stats["legacy"] += 1
             stats["legacy_without_text"] += int(state is None)

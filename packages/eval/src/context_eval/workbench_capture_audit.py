@@ -44,7 +44,10 @@ _FIELDS = {
         "fully_matched", "role_matched", "body_matched", "time_matched",
         "order_compared", "order_matched", "reused_steps",
     ),
-    "voice": ("no_transcript", "legacy", "legacy_without_text", "missing_asset_signature"),
+    "voice": (
+        "missing_inbox", "no_transcript", "legacy", "legacy_without_text", "missing_asset_signature",
+        "identity_conflicts",
+    ),
     "clipboard": ("manifest_age_minutes", "chunks", "filtered"),
 }
 
@@ -87,6 +90,21 @@ def _verify_fidelity(stats: dict, matched: int) -> None:
         raise ValueError
 
 
+def _voice_history(raw: dict) -> dict[str, int]:
+    buckets = (
+        "invalid", "duplicate", "conflicts", "unknown", "superseded", "silence", "no_transcript", "eligible",
+    )
+    outcomes = ("matched", "unmatched", "deleted")
+    stats = _numbers(raw, buckets + outcomes + ("checked", "truncated"))
+    if (
+        stats["truncated"] > 1
+        or stats["checked"] != sum(stats[k] for k in buckets)
+        or stats["eligible"] != sum(stats[k] for k in outcomes)
+    ):
+        raise ValueError
+    return stats
+
+
 def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) -> dict:
     """Only named counts cross the boundary. Never forward an exception or a file label."""
     from context_collectors.capture_audit import compare_capture
@@ -106,14 +124,18 @@ def compare(hub: HubStore, source: str, provider: ChatProvider | None = None) ->
         if verify and result.get("provider") != (provider or "codex"):
             raise ValueError
         stats = _numbers(result["sources"], _FLAGS + _FIELDS[source])
+        extra = {}
+        if source == "voice" and "cloud_receipts" in result:
+            extra["cloud_receipts"] = _voice_history(result["cloud_receipts"])
         if status == "no_comparable_source":
-            return {"status": status, "sources": stats}
+            return {"status": status, "sources": stats, **extra}
         if not stats.get("compared"):
             raise ValueError
         counts = _counts(result["counts"])
         if verify:
             _verify_fidelity(stats, counts["matched"])
         projection = {
+            **extra,
             "status": status,
             "counts": counts,
             "sources": stats,
