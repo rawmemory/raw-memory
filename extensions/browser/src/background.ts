@@ -765,16 +765,21 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
 // negative signal too. After a worker restart, refresh that window once.
 const activeByWindow = new Map<number, number>();
 let broadcastGeneration = 0;
-async function broadcastSignalState(changedWindow?: number): Promise<void> {
+const windowBroadcasts = new Map<number, number>();
+export async function broadcastSignalState(changedWindow?: number): Promise<void> {
   const generation = ++broadcastGeneration;
+  if (changedWindow !== undefined) windowBroadcasts.set(changedWindow, generation);
   const previous = changedWindow === undefined ? undefined : activeByWindow.get(changedWindow);
-  const tabs = await chrome.tabs.query(changedWindow !== undefined && previous === undefined
-    ? { windowId: changedWindow } : { active: true });
+  const tabs = await chrome.tabs.query(changedWindow === undefined
+    ? { active: true } : { windowId: changedWindow, ...(previous === undefined ? {} : { active: true }) });
   if (previous !== undefined && !tabs.some(t => t.id === previous)) {
     const old = await chrome.tabs.get(previous).catch(() => null);
-    if (old) tabs.push(old);
+    if (old && old.windowId === changedWindow) tabs.push(old);
   }
-  if (generation !== broadcastGeneration && changedWindow === undefined) return;
+  // A slower activation may finish after a newer one in the same window.
+  // Activations in unrelated windows must still deliver their negative signal.
+  if (changedWindow === undefined ? generation !== broadcastGeneration
+    : generation !== windowBroadcasts.get(changedWindow)) return;
   for (const tab of tabs) {
     if (tab.id !== undefined && !tab.incognito) {
       if (tab.active) activeByWindow.set(tab.windowId, tab.id);
@@ -885,7 +890,10 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener(forgetTab);
-  chrome.windows.onRemoved.addListener(id => activeByWindow.delete(id));
+  chrome.windows.onRemoved.addListener(id => {
+    activeByWindow.delete(id);
+    windowBroadcasts.delete(id);
+  });
 }
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
@@ -920,6 +928,18 @@ function extractHttpOrigin(rawUrl?: string): string {
     // ignore invalid URL
   }
   return '';
+}
+
+async function sendBoundFill(
+  tabId: number, url: string, boundOrigin: string | undefined,
+  fields: Record<string, unknown>, selectorMap: Record<string, string>,
+) {
+  if (!boundOrigin || boundOrigin !== extractHttpOrigin(url)) return null;
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current?.active || current.incognito || current.pendingUrl || current.url !== url) return null;
+  return chrome.tabs.sendMessage(tabId, {
+    type: 'APPLY_BLIND_FILL', boundOrigin, fields, selectorMap,
+  }, { frameId: 0 }).catch(() => null);
 }
 
 async function pollAndApplyPendingBlindFill(
@@ -994,15 +1014,9 @@ async function pollAndApplyPendingBlindFill(
   if (!pulled.has_pending || !pulled.fields) {
     return { ok: true, hasPending: false, boundOrigin: currentOrigin };
   }
-  const fillRes = await chrome.tabs
-    .sendMessage(tabId, {
-      type: 'APPLY_BLIND_FILL',
-      fields: pulled.fields,
-      selectorMap,
-    })
-    .catch(() => null);
+  const fillRes = await sendBoundFill(tabId, tabUrl, pulled.bound_origin, pulled.fields, selectorMap);
   if (!fillRes) {
-    return { ok: false, error: 'Content script unavailable — refresh this page and retry' };
+    return { ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' };
   }
   const filledFields = Array.isArray(fillRes.filledFields) ? (fillRes.filledFields as string[]) : [];
   const skippedFields = Array.isArray(fillRes.skippedFields) ? (fillRes.skippedFields as string[]) : [];
@@ -1269,7 +1283,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
 }
 
 // Only the desktop companion supports pairing, fill and active-tab lookup.
-async function desktopMessage(
+export async function desktopMessage(
   msg: Record<string, unknown>,
   sender: chrome.runtime.MessageSender,
   sendResponse: (response: unknown) => void,
@@ -1389,7 +1403,7 @@ async function desktopMessage(
         return;
       }
       const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (!tab?.url || tab.incognito) {
+      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito) {
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }
@@ -1411,7 +1425,7 @@ async function desktopMessage(
         return;
       }
       const tab = await chrome.tabs.get(targetTabId).catch(() => null);
-      if (!tab?.url || tab.incognito) {
+      if (!tab?.url || !tab.active || tab.pendingUrl || tab.incognito) {
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }
@@ -1464,15 +1478,11 @@ async function desktopMessage(
         sendResponse({ ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' });
         return;
       }
-      const fillRes = await chrome.tabs
-        .sendMessage(targetTabId, {
-          type: 'APPLY_BLIND_FILL',
-          fields: redeemed.fields,
-          selectorMap: (msg.selectorMap && typeof msg.selectorMap === 'object') ? msg.selectorMap : {},
-        })
-        .catch(() => null);
+      const selectorMap = msg.selectorMap && typeof msg.selectorMap === 'object'
+        ? msg.selectorMap as Record<string, string> : {};
+      const fillRes = await sendBoundFill(targetTabId, tab.url, redeemed.bound_origin, redeemed.fields, selectorMap);
       if (!fillRes) {
-        sendResponse({ ok: false, error: 'Content script unavailable — refresh this page and retry' });
+        sendResponse({ ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' });
         return;
       }
       sendResponse({

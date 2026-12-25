@@ -1785,6 +1785,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       return true;
     }
     if (!__READER_STORE__ && msg?.type === 'APPLY_BLIND_FILL') {
+      // Navigation can also finish after the worker's last tab check.
+      if (window.top !== window || _sender.id !== chrome.runtime.id ||
+          document.hidden || msg.boundOrigin !== location.origin) {
+        sendResponse(null);
+        return true;
+      }
       const fields = (msg.fields && typeof msg.fields === 'object') ? (msg.fields as Record<string, unknown>) : {};
       const selMap = (msg.selectorMap && typeof msg.selectorMap === 'object') ? (msg.selectorMap as Record<string, string>) : {};
       const res = fillFieldsInDocument(document, fields, selMap);

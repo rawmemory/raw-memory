@@ -1,0 +1,71 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { broadcastSignalState, desktopMessage } from '../src/background';
+
+afterEach(() => { vi.unstubAllGlobals(); });
+
+it('does not replay an older active tab when an earlier lookup returns last', async () => {
+  const tab = (id: number, active = true) => ({ id, windowId: 27, active });
+  const query = vi.fn().mockResolvedValueOnce([tab(1)]).mockResolvedValueOnce([tab(2)]).mockResolvedValueOnce([tab(3)]);
+  let finish!: () => void;
+  const get = vi.fn().mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve(tab(1, false));
+  })).mockResolvedValue(tab(1, false));
+  const sendMessage = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('chrome', { tabs: { query, get, sendMessage } });
+  await broadcastSignalState(27);
+  const earlier = broadcastSignalState(27);
+  await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+  await broadcastSignalState(27);
+  sendMessage.mockClear();
+  finish();
+  await earlier;
+  expect(sendMessage).not.toHaveBeenCalled();
+});
+
+const origin = 'https://form.example';
+const tab = { id: 3, url: origin + '/form', active: true };
+for (const type of ['VAULT_BLIND_FILL', 'VAULT_POLL_PENDING_FILL']) {
+  it.each([
+    { target: { ...tab, url: 'https://other.example/' }, bound: origin },
+    { target: { ...tab, active: false }, bound: origin },
+    { target: { ...tab, incognito: true }, bound: origin },
+    { target: { ...tab, pendingUrl: origin + '/other' }, bound: origin },
+    { target: tab, bound: 'https://other.example' },
+    { target: tab, bound: '' },
+    { target: tab, bound: origin },
+  ])(type + ' delivers only to the intended top document %#', async ({ target, bound }) => {
+    const sendMessage = vi.fn().mockResolvedValue({ filledFields: ['city'] });
+    const get = vi.fn().mockResolvedValueOnce(tab).mockResolvedValue(target);
+    const config = { context_hub_settings_v1: { vaultExtensionToken: 'fixture' } };
+    vi.stubGlobal('chrome', { tabs: { get, sendMessage }, storage: { local: { get: async () => config } } });
+    vi.stubGlobal('fetch', async () => Response.json({
+      ok: true, fields: { city: 'Sample' }, bound_origin: bound, has_pending: true,
+    }));
+    const reply = vi.fn();
+    await desktopMessage({ type, grantToken: 'fixture', tabId: 3 }, {}, reply);
+    if (target === tab && bound === origin) {
+      expect(sendMessage).toHaveBeenCalledWith(3, expect.objectContaining({ boundOrigin: origin }), { frameId: 0 });
+      expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+    } else {
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ok: false }));
+    }
+  });
+}
+
+it('checks the actual top document before accepting a bound fill', async () => {
+  const onMessage = { addListener: vi.fn() };
+  vi.stubGlobal('chrome', { runtime: { onMessage, id: 'test-companion' } });
+  await import('../src/content');
+  const listener = onMessage.addListener.mock.calls.at(-1)![0];
+  const reply = vi.fn();
+  const request = { type: 'APPLY_BLIND_FILL', boundOrigin: location.origin, fields: {} };
+  for (const [msg, id] of [[{ ...request, boundOrigin: origin }, 'test-companion'], [request, 'other']]) {
+    reply.mockClear();
+    listener(msg, { id }, reply);
+    expect(reply).toHaveBeenCalledWith(null);
+  }
+  reply.mockClear();
+  listener(request, { id: 'test-companion' }, reply);
+  expect(reply).toHaveBeenCalledWith({ filledFields: [], skippedFields: [] });
+});
