@@ -40,15 +40,25 @@ export function matchesPath(path: string, pattern: string) {
 
 export function feedSite(raw: string, profiles = feedProfiles) {
   if (profiles.length === 0) return;
-  const u = new URL(raw);
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return;
+  }
   return profiles.find(r => r.hosts.includes(u.hostname.toLowerCase().replace(/\.$/, '')));
 }
 
 export function feedAllowed(raw: string, profile: FeedRecipe) {
-  const u = new URL(raw);
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
   if (u.protocol !== 'https:' || u.port || u.username || u.password ||
       !profile.hosts.includes(u.hostname.toLowerCase()) || /^#!?\//.test(u.hash)) return false;
-  const first = u.pathname.split('/')[1].toLowerCase();
+  const first = (u.pathname.split('/')[1] || '').toLowerCase();
   return profile.routes.some(r => (!r.startsWith('/:') || !profile.exclude.includes(first))
     && matchesPath(u.pathname, r));
 }

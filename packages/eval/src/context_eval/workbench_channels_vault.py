@@ -70,6 +70,8 @@ from context_hub.browser_ingest import load_domain_policy, prepare_events, rule_
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import has_private_evidence
+from context_hub.md_memory import ARCHIVE_DIR, MarkdownMemoryStore
+from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -120,6 +122,7 @@ from .plugin_manager import (
 )
 from .telemetry import maybe_send_daily_telemetry, maybe_send_error_telemetry
 from .workbench_decision_versions import restore_version
+from .workbench_md_memory import md_card_timestamp_ms, mirror_to_markdown_store
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
@@ -513,6 +516,10 @@ def _sanitize_v2_url(raw_url: str) -> str:
 
 class VaultPassphraseIn(BaseModel):
     passphrase: str = Field(..., min_length=1, max_length=256)
+
+
+class VaultOptionalPassphraseIn(BaseModel):
+    passphrase: str | None = Field(default=None, max_length=256)
 
 
 class VaultRecordIn(BaseModel):
@@ -2414,8 +2421,7 @@ def _get_im_sessions_by_key(
                      AND kind NOT IN ('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')
                      AND json_extract(event_json, '$.context.session_id') IS NOT NULL
                      AND json_extract(event_json, '$.context.session_id') != ''
-                     AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_surface_%'
-                     AND json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_art_%'
+                     AND json_extract(event_json, '$.context.article_id') IS NULL
                    GROUP BY sid, source"""
 
             if delta_base is not None:
@@ -3744,12 +3750,6 @@ def build_channels_and_vault_router(
             return False
         return True
 
-    def _require_unlocked() -> str:
-        if not _is_vault_unlocked():
-            raise HTTPException(status_code=403, detail="Vault is locked. Unlock with passphrase first.")
-        session_state["last_active"] = time.monotonic()
-        return str(session_state["passphrase"])
-
     def _issue_owner_session(passphrase: str, response: Response) -> str:
         token = secrets.token_urlsafe(32)
         session_state["passphrase"] = passphrase
@@ -4952,7 +4952,7 @@ def build_channels_and_vault_router(
         from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
 
         gh_url = body.github_issue_url.strip()
-        if gh_url and not (gh_url.startswith("https://github.com/") or gh_url.startswith("http://")):
+        if gh_url and not gh_url.startswith("https://github.com/"):
             gh_url = ""
         cat = body.category.strip().lower()
         if cat not in {"bug", "ux", "feature", "general"}:
@@ -5048,13 +5048,13 @@ def build_channels_and_vault_router(
     @router.post("/api/v2/events/revoke")
     def v2_revoke_event_by_source(body: RevokeSourceV2In, request: Request) -> dict[str, Any]:
         origin = (request.headers.get("origin") or "").strip().lower()
-        if origin.startswith(_EXT_ORIGIN_PREFIXES) and (
-            body.source != "browser" or body.connector != "browser-mv3"
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="Browser extension origin may only revoke browser-mv3 events",
-            )
+        if origin.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
+            if body.source != "browser" or body.connector != "browser-mv3":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Browser extension origin may only revoke browser-mv3 events",
+                )
         try:
             res = store.delete_raw_by_source(body.source, body.connector, body.source_id)
         except HubStoreError as exc:
@@ -5085,7 +5085,11 @@ def build_channels_and_vault_router(
         text: str | None = None,
         limit: int = 15,
     ) -> dict[str, Any]:
-        _note_paired_extension_activity(request)
+        origin_hdr = (request.headers.get("origin") or "").strip().lower()
+        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
+        if agent_paused(root):
+            return {"content_is_untrusted_data": True, "paused": True, "items": []}
         return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
 
     @router.post("/api/v2/browser/active-tab")
@@ -6334,7 +6338,9 @@ def build_channels_and_vault_router(
 
     @router.get("/api/channels/browser/config")
     def browser_get_config(request: Request) -> dict[str, Any]:
-        _note_paired_extension_activity(request)
+        origin_hdr = (request.headers.get("origin") or "").strip().lower()
+        if origin_hdr.startswith(_EXT_ORIGIN_PREFIXES):
+            _verify_paired_extension(request)
         config = load_browser_config(browser_cfg_path)
         with ext_pair_lock:
             last = browser_last_contact
@@ -7265,8 +7271,7 @@ def build_channels_and_vault_router(
                 f"kind NOT IN {_CONNECTOR_FEED_KINDS_SQL}",
                 "json_extract(event_json, '$.context.session_id') IS NOT NULL",
                 "json_extract(event_json, '$.context.session_id') != ''",
-                "json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_surface_%'",
-                "json_extract(event_json, '$.context.session_id') NOT LIKE 'wx_art_%'",
+                "json_extract(event_json, '$.context.article_id') IS NULL",
             ]
             params: list[Any] = [since_ms]
             if source_clean:
@@ -7494,7 +7499,7 @@ def build_channels_and_vault_router(
                     ],
                     notes="Distilled from connector chat",
                 )
-                committed = store.commit_curation_batch(batch, allow_local_only=True)
+                committed = store.commit_curation_batch(batch, allow_local_only=True, sync_md=False)
                 created_id = str(committed["committed"]["decisions"][0])
                 with store._tx(True) as conn:
                     conn.execute(
@@ -7524,6 +7529,7 @@ def build_channels_and_vault_router(
                     ),
                     author="owner",
                     allow_local_only=True,
+                    sync_md=False,
                 )
                 created_id = str(mem["id"])
                 with store._tx(True) as conn:
@@ -7550,6 +7556,20 @@ def build_channels_and_vault_router(
                     )
                 artifact_type = "memory"
 
+            md_card = mirror_to_markdown_store(
+                store,
+                root,
+                card_id=created_id,
+                title=title,
+                body=body_text,
+                kind="decision" if artifact_type == "decision" else item.target_type,
+                project=proj,
+                privacy_tier=item.privacy_tier,
+                tags=clean_tags,
+                evidence_ids=ev_ids,
+                expires_at_ms=expires_at,
+                author="owner",
+            )
             _append_timeline_adjudication(
                 target_kind=artifact_type,
                 target_id=created_id,
@@ -7558,16 +7578,18 @@ def build_channels_and_vault_router(
                 project=proj,
                 snapshot_summary=f"{title}: {body_text}",
             )
-            created.append(
-                {
-                    "id": created_id,
-                    "artifact_type": artifact_type,
-                    "memory_kind": item.target_type,
-                    "title": title,
-                    "privacy_tier": item.privacy_tier,
-                    "evidence_ids": ev_ids,
-                }
-            )
+            created_item: dict[str, Any] = {
+                "id": created_id,
+                "artifact_type": artifact_type,
+                "memory_kind": item.target_type,
+                "title": title,
+                "privacy_tier": item.privacy_tier,
+                "evidence_ids": ev_ids,
+            }
+            if md_card is not None:
+                created_item["md_card_id"] = md_card["id"]
+                created_item["md_rel_path"] = md_card["rel_path"]
+            created.append(created_item)
             all_ev_ids.update(ev_ids)
             touched_projects.add(proj)
 
@@ -7919,7 +7941,9 @@ def build_channels_and_vault_router(
         }
 
     @router.delete("/api/vault/extension/pair")
-    def vault_extension_pair_revoke() -> dict[str, Any]:
+    def vault_extension_pair_revoke(request: Request) -> dict[str, Any]:
+        if vault.is_initialized():
+            _resolve_owner_passphrase(request, None)
         with ext_pair_lock:
             ext_pair_pending.clear()
             ext_activity["last_seen_ms"] = 0
@@ -7958,7 +7982,12 @@ def build_channels_and_vault_router(
         }
 
     @router.post("/api/vault/blind-delegate/disarm")
-    def vault_disarm_blind_delegate() -> dict[str, Any]:
+    def vault_disarm_blind_delegate(
+        request: Request,
+        body: VaultOptionalPassphraseIn | None = None,
+    ) -> dict[str, Any]:
+        if vault.is_initialized():
+            _resolve_owner_passphrase(request, body.passphrase if body else None)
         session_state["blind_passphrase"] = None
         session_state["blind_disarmed_by_owner"] = True
         revoked = broker.revoke_all_ephemeral()
@@ -7988,11 +8017,7 @@ def build_channels_and_vault_router(
 
     @router.post("/api/vault/policy/field")
     def vault_set_global_field_tier(body: VaultFieldTierIn, request: Request) -> dict[str, Any]:
-        pw: str | None = None
-        if body.tier == "agent_readable" or body.passphrase:
-            pw = _resolve_owner_passphrase(request, body.passphrase)
-        elif _is_vault_unlocked():
-            pw = str(session_state["passphrase"])
+        pw = _resolve_owner_passphrase(request, body.passphrase)
         try:
             return vault.set_global_field_tier(body.field_key, body.tier, passphrase=pw)
         except VaultAuthError as exc:
@@ -8001,8 +8026,8 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/api/vault/sync-tiers")
-    def vault_sync_tiers() -> dict[str, Any]:
-        pw = _require_unlocked()
+    def vault_sync_tiers(request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, None)
         return {"ok": True, "synced": vault.sync_tier_projections(pw)}
 
     @router.get("/api/vault/audit")
@@ -8079,7 +8104,13 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=500, detail=str(exc)) from None
 
     @router.post("/api/vault/api-key/proposals/{proposal_id}/dismiss")
-    def vault_dismiss_api_key_proposal(proposal_id: str) -> dict[str, Any]:
+    def vault_dismiss_api_key_proposal(
+        proposal_id: str,
+        request: Request,
+        body: VaultOptionalPassphraseIn | None = None,
+    ) -> dict[str, Any]:
+        if vault.is_initialized():
+            _resolve_owner_passphrase(request, body.passphrase if body else None)
         try:
             return broker.api_key_proposals.dismiss_proposal(proposal_id)
         except KeyError as exc:
@@ -8204,19 +8235,17 @@ def build_channels_and_vault_router(
         request: Request,
         response: Response,
     ) -> dict[str, Any]:
-        pw: str | None = None
-        if body.approve:
-            pw = _resolve_owner_passphrase(
-                request,
-                body.passphrase,
-                keep_unlocked=body.keep_unlocked,
-                response=response,
-            )
+        pw = _resolve_owner_passphrase(
+            request,
+            body.passphrase,
+            keep_unlocked=body.keep_unlocked if body.approve else False,
+            response=response if body.approve else None,
+        )
         try:
             result = broker.decide_request(
                 request_id,
                 approve=body.approve,
-                passphrase=pw,
+                passphrase=pw if body.approve else None,
                 approved_fields=body.approved_fields,
                 approved_attachment_ids=body.approved_attachment_ids,
                 note=body.note,
@@ -8381,8 +8410,8 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.post("/api/vault/record")
-    def vault_save_record(body: VaultRecordIn) -> dict[str, Any]:
-        pw = _require_unlocked()
+    def vault_save_record(body: VaultRecordIn, request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, None)
         kind_defaults = {
             "person_profile": "个人资料",
             "company_entity": "企业档案",
@@ -8420,9 +8449,7 @@ def build_channels_and_vault_router(
         body: VaultRecordAllowedHostsIn,
         request: Request,
     ) -> dict[str, Any]:
-        pw: str | None = None
-        if body.allowed_hosts or body.passphrase:
-            pw = _resolve_owner_passphrase(request, body.passphrase)
+        pw = _resolve_owner_passphrase(request, body.passphrase)
         try:
             return {
                 "record": vault.set_record_allowed_hosts(
@@ -8445,11 +8472,7 @@ def build_channels_and_vault_router(
         body: VaultFieldTierIn,
         request: Request,
     ) -> dict[str, Any]:
-        pw: str | None = None
-        if body.tier == "agent_readable" or body.passphrase:
-            pw = _resolve_owner_passphrase(request, body.passphrase)
-        elif _is_vault_unlocked():
-            pw = str(session_state["passphrase"])
+        pw = _resolve_owner_passphrase(request, body.passphrase)
         try:
             return {
                 "record": vault.set_record_field_tier(
@@ -8529,16 +8552,16 @@ def build_channels_and_vault_router(
         }
 
     @router.get("/api/vault/record/{record_id}")
-    def vault_get_record(record_id: str) -> dict[str, Any]:
-        pw = _require_unlocked()
+    def vault_get_record(record_id: str, request: Request) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, None)
         try:
             return {"record": vault.get_record(pw, record_id, actor="workbench_owner")}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 
     @router.delete("/api/vault/record/{record_id}")
-    def vault_delete_record(record_id: str) -> dict[str, Any]:
-        _require_unlocked()
+    def vault_delete_record(record_id: str, request: Request) -> dict[str, Any]:
+        _resolve_owner_passphrase(request, None)
         try:
             return vault.delete_record(record_id, actor="workbench_owner", hub_store=store)
         except KeyError as exc:
@@ -8833,13 +8856,13 @@ def build_channels_and_vault_router(
         return Response(content=out_bytes, media_type=media_type, headers=headers)
 
     @router.get("/api/vault/autofill/{subject_id:path}")
-    def vault_autofill(subject_id: str, masked: bool = True) -> dict[str, Any]:
-        pw = _require_unlocked()
+    def vault_autofill(subject_id: str, request: Request, masked: bool = True) -> dict[str, Any]:
+        pw = _resolve_owner_passphrase(request, None)
         return vault.build_autofill_bundle(pw, subject_id, masked=masked, actor="workbench_owner")
 
     @router.post("/api/vault/sync-receipts")
-    def vault_sync_receipts() -> dict[str, Any]:
-        _require_unlocked()
+    def vault_sync_receipts(request: Request) -> dict[str, Any]:
+        _resolve_owner_passphrase(request, None)
         return vault.sync_masked_receipts_to_hub(store)
 
     # ---------------- Memory Artifact Timeline ("今天" Default View) & ⌘K Command Search ----------------
@@ -9138,15 +9161,23 @@ def build_channels_and_vault_router(
         dismissed_count = 0
         try:
             proj_filter = (project or "").strip() or None
+            md_active = is_markdown_memory_active(root)
+            md_store: MarkdownMemoryStore | None = None
+            md_all_cards: list[Any] = []
+            if md_active:
+                try:
+                    md_store = MarkdownMemoryStore(memory_root_dir(root))
+                    md_all_cards = md_store.list_cards(
+                        status=None,
+                        include_archived=True,
+                        include_expired=True,
+                    )
+                except (ValueError, OSError):
+                    md_active = False
+                    md_store = None
+                    md_all_cards = []
 
             # Summary counters across all Memory artifacts
-            dec_active = int(conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()[0])
-            mem_active = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND (expires_at IS NULL OR expires_at > ?)",
-                    (now,),
-                ).fetchone()[0]
-            )
             ep_curated = int(conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'curated'").fetchone()[0])
             ep_pending = int(
                 conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'pending_curation'").fetchone()[0]
@@ -9161,7 +9192,7 @@ def build_channels_and_vault_router(
                 ).fetchone()[0]
             )
             kind_counts: dict[str, int] = {
-                "decision": dec_active,
+                "decision": 0,
                 "preference": 0,
                 "fact": 0,
                 "commitment": 0,
@@ -9173,22 +9204,47 @@ def build_channels_and_vault_router(
                 "episode_curated": ep_curated,
                 "episode_pending": ep_today if range == "today" else ep_pending,
             }
-            for row in conn.execute(
-                "SELECT kind, COUNT(*) AS c FROM memories WHERE deleted = 0 GROUP BY kind"
-            ).fetchall():
-                mk_key = str(row["kind"] or "fact")
-                kind_counts[mk_key] = int(row["c"] or 0)
+            if md_active and md_store is not None:
+                md_active_cards = md_store.list_cards(include_archived=False, include_expired=False)
+                dec_active = sum(1 for c in md_active_cards if c.kind == "decision")
+                mem_active = sum(1 for c in md_active_cards if c.kind != "decision")
+                kind_counts["decision"] = dec_active
+                for c in md_active_cards:
+                    if c.kind != "decision":
+                        kind_counts[c.kind] = kind_counts.get(c.kind, 0) + 1
+                ep_proj_rows = conn.execute(
+                    "SELECT DISTINCT project FROM episodes WHERE project IS NOT NULL AND project != '' AND project != 'unassigned' ORDER BY project ASC LIMIT 30"
+                ).fetchall()
+                proj_set = {str(r[0]) for r in ep_proj_rows if r[0]}
+                for c in md_active_cards:
+                    if c.project and c.project != "unassigned":
+                        proj_set.add(c.project)
+                available_projects = sorted(proj_set)[:30]
+            else:
+                dec_active = int(conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()[0])
+                mem_active = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND (expires_at IS NULL OR expires_at > ?)",
+                        (now,),
+                    ).fetchone()[0]
+                )
+                kind_counts["decision"] = dec_active
+                for row in conn.execute(
+                    "SELECT kind, COUNT(*) AS c FROM memories WHERE deleted = 0 GROUP BY kind"
+                ).fetchall():
+                    mk_key = str(row["kind"] or "fact")
+                    kind_counts[mk_key] = int(row["c"] or 0)
 
-            proj_rows = conn.execute(
-                """SELECT DISTINCT project FROM (
-                       SELECT project FROM decisions WHERE project IS NOT NULL AND project != '' AND project != 'unassigned'
-                       UNION
-                       SELECT project FROM memories WHERE project IS NOT NULL AND project != '' AND project != 'unassigned'
-                       UNION
-                       SELECT project FROM episodes WHERE project IS NOT NULL AND project != '' AND project != 'unassigned'
-                   ) ORDER BY project ASC LIMIT 30"""
-            ).fetchall()
-            available_projects = [str(r[0]) for r in proj_rows if r[0]]
+                proj_rows = conn.execute(
+                    """SELECT DISTINCT project FROM (
+                           SELECT project FROM decisions WHERE project IS NOT NULL AND project != '' AND project != 'unassigned'
+                           UNION
+                           SELECT project FROM memories WHERE project IS NOT NULL AND project != '' AND project != 'unassigned'
+                           UNION
+                           SELECT project FROM episodes WHERE project IS NOT NULL AND project != '' AND project != 'unassigned'
+                       ) ORDER BY project ASC LIMIT 30"""
+                ).fetchall()
+                available_projects = [str(r[0]) for r in proj_rows if r[0]]
 
             def _batch_fetch_evidence(
                 link_table: str,
@@ -9237,9 +9293,124 @@ def build_channels_and_vault_router(
                             total_map[oid] = int(row["total_ev"] or 0)
                 return ev_map, total_map
 
-            # 1. Decisions
+            # 1 & 2. Decisions and Typed Memories (Markdown-First when active, else legacy SQLite)
             want_decisions = kind in {"all", "artifacts", "decision"}
-            if want_decisions:
+            want_memories = kind in {"all", "artifacts", "memory"} or kind in specific_mem_kinds
+            if md_active and md_store is not None:
+                today_iso = datetime.now(tz=local_tz).date().isoformat()
+                proj_norm_filter = (
+                    (store.project_resolver.resolve_scope(proj_filter) or proj_filter).casefold()
+                    if proj_filter
+                    else None
+                )
+                md_ev_ids = sorted({eid for c in md_all_cards for eid in c.evidence_ids})
+                raw_ev_by_id: dict[str, sqlite3.Row] = {}
+                if md_ev_ids:
+                    idx = 0
+                    while idx < len(md_ev_ids):
+                        chunk = md_ev_ids[idx : idx + 400]
+                        idx += 400
+                        ph = ",".join("?" for _ in chunk)
+                        for r in conn.execute(
+                            f"""SELECT id, source, connector, title,
+                                       substr(body_text, 1, 240) AS body_text,
+                                       actor, t_start, privacy_tier
+                                FROM raw_events
+                                WHERE deleted = 0 AND id IN ({ph})""",
+                            chunk,
+                        ).fetchall():
+                            raw_ev_by_id[str(r["id"])] = r
+
+                for c in md_all_cards:
+                    is_dec = c.kind == "decision"
+                    if is_dec and not want_decisions:
+                        continue
+                    if not is_dec:
+                        if not want_memories:
+                            continue
+                        if kind in specific_mem_kinds and c.kind != kind:
+                            continue
+                    c_proj_norm = (
+                        (store.project_resolver.resolve_scope(c.project) or c.project).casefold()
+                        if c.project
+                        else None
+                    )
+                    if proj_norm_filter:
+                        if is_dec and c_proj_norm != proj_norm_filter:
+                            continue
+                        if not is_dec and c_proj_norm is not None and c_proj_norm != proj_norm_filter:
+                            continue
+                    art_type = "decision" if is_dec else "memory"
+                    fb = _format_feedback_record(adjs.get(f"{art_type}:{c.id}"))
+                    is_archived = c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status in {
+                        "archived",
+                        "retracted",
+                        "superseded",
+                    }
+                    is_expired = bool(c.expires_at and c.expires_at[:10] < today_iso)
+                    is_dismissed = (
+                        is_archived
+                        or is_expired
+                        or bool(fb and fb["verdict"] in _DISMISS_VERDICTS)
+                    )
+                    if is_dismissed:
+                        dismissed_count += 1
+                        if not include_dismissed:
+                            continue
+                    ts = md_card_timestamp_ms(c, md_store.root)
+                    ev_rows = [raw_ev_by_id[eid] for eid in c.evidence_ids[:20] if eid in raw_ev_by_id]
+                    srcs = _group_evidence_sources(ev_rows)
+                    in_window = since_ms == 0 or ts >= since_ms
+                    mk = "decision" if is_dec else str(c.kind or "fact")
+                    meta = _MEM_KIND_META.get(mk, {"label": mk, "tone": "slate"})
+                    item_dict: dict[str, Any] = {
+                        "id": c.id,
+                        "rel_path": c.rel_path,
+                        "artifact_type": art_type,
+                        "memory_kind": mk,
+                        "bucket": "period_distilled" if in_window else "evergreen",
+                        "day_key": _day_key(ts),
+                        "kind_label": meta["label"],
+                        "kind_tone": meta["tone"],
+                        "title": c.title or ("决策记录" if is_dec else "记忆条目"),
+                        "body": c.body or c.summary,
+                        "tags": list(c.tags),
+                        "needs_review": c.status == "needs_review",
+                        "dismissed": is_dismissed,
+                        "dismiss_reason": (
+                            fb["verdict_label"]
+                            if fb and fb["verdict"] in _DISMISS_VERDICTS
+                            else (
+                                "已到期"
+                                if is_expired
+                                else (
+                                    "已撤回"
+                                    if c.status == "retracted"
+                                    else ("已被新决策替代" if c.status == "superseded" else ("已归档" if is_archived else ""))
+                                )
+                            )
+                        ),
+                        "feedback": fb,
+                        "t_ms": ts,
+                        "t_end_ms": ts,
+                        "sources": srcs,
+                        "evidence_count": len(ev_rows),
+                        "evidence_ids": [str(r["id"]) for r in ev_rows],
+                        "effective_scope": _scope_payload(
+                            scope_raw="project" if c.project else "global",
+                            project=c.project,
+                            privacy_tier=c.privacy_tier or "shareable",
+                            status=c.status,
+                            trust_level="user_direct" if c.author == "owner" else "curated_verified",
+                            curated_by=c.author,
+                        ),
+                    }
+                    if is_dec:
+                        item_dict["authority"] = "user_confirmed" if c.author == "owner" else "observed"
+                        item_dict["superseded_by"] = c.superseded_by
+                        item_dict["confidence"] = 1.0
+                    items.append(item_dict)
+            elif want_decisions:
                 dec_sql = "SELECT * FROM decisions WHERE 1=1"
                 dec_params: list[Any] = []
                 if proj_filter:
@@ -9319,8 +9490,7 @@ def build_channels_and_vault_router(
                     )
 
             # 2. Typed Memories (preference, fact, commitment, workflow, person, episode_note, manual)
-            want_memories = kind in {"all", "artifacts", "memory"} or kind in specific_mem_kinds
-            if want_memories:
+            if not md_active and want_memories:
                 # Pending and dismissed proposals have their own review flow. Filter
                 # before LIMIT so a large review queue cannot hide confirmed memories.
                 mem_sql = f"SELECT * FROM memories WHERE NOT {PROPOSAL_SQL}"
@@ -10018,7 +10188,7 @@ def build_channels_and_vault_router(
                 ],
                 notes="Created from timeline",
             )
-            committed = store.commit_curation_batch(batch, allow_local_only=True)
+            committed = store.commit_curation_batch(batch, allow_local_only=True, sync_md=False)
             created_id = str(committed["committed"]["decisions"][0])
             with store._tx(True) as conn:
                 conn.execute(
@@ -10043,6 +10213,7 @@ def build_channels_and_vault_router(
                 ),
                 author="owner",
                 allow_local_only=True,
+                sync_md=False,
             )
             created_id = str(mem["id"])
             with store._tx(True) as conn:
@@ -10071,6 +10242,20 @@ def build_channels_and_vault_router(
                     (now, payload.source_episode_id),
                 )
 
+        md_card = mirror_to_markdown_store(
+            store,
+            root,
+            card_id=created_id,
+            title=title,
+            body=body,
+            kind="decision" if artifact_type == "decision" else payload.target_type,
+            project=proj,
+            privacy_tier=payload.privacy_tier,
+            tags=clean_tags,
+            evidence_ids=ev_ids,
+            expires_at_ms=expires_at,
+            author="owner",
+        )
         _safe_sync_markdown(proj)
 
         fb = _append_timeline_adjudication(
@@ -10081,7 +10266,7 @@ def build_channels_and_vault_router(
             project=proj,
             snapshot_summary=f"{title}: {body}",
         )
-        return {
+        res_payload: dict[str, Any] = {
             "ok": True,
             "artifact_type": artifact_type,
             "id": created_id,
@@ -10089,6 +10274,10 @@ def build_channels_and_vault_router(
             "source_episode_id": payload.source_episode_id,
             "feedback": fb,
         }
+        if md_card is not None:
+            res_payload["md_card_id"] = md_card["id"]
+            res_payload["md_rel_path"] = md_card["rel_path"]
+        return res_payload
 
     @router.get("/api/command/search")
     def command_palette_search(q: str = "", limit: int = 20) -> dict[str, Any]:
@@ -10096,12 +10285,44 @@ def build_channels_and_vault_router(
         query = q.strip()
         capped = max(1, min(limit, 40))
         db_path = root / "hub.sqlite3"
-        if not db_path.is_file():
+        md_active = is_markdown_memory_active(root)
+        if not db_path.is_file() and not md_active:
             return {"query": query, "items": []}
+
+        out: list[dict[str, Any]] = []
+        if md_active:
+            with contextlib.suppress(ValueError, OSError):
+                ms = MarkdownMemoryStore(memory_root_dir(root))
+                if query:
+                    md_cards = [h.card for h in ms.search(query, limit=12, include_archived=False)]
+                else:
+                    md_cards = sorted(
+                        ms.list_cards(include_archived=False, include_expired=False),
+                        key=lambda c: (md_card_timestamp_ms(c, ms.root), c.id),
+                        reverse=True,
+                    )[:12]
+                for c in md_cards:
+                    is_dec = c.kind == "decision"
+                    out.append(
+                        {
+                            "id": c.id,
+                            "rel_path": c.rel_path,
+                            "artifact_type": "decision" if is_dec else "memory",
+                            "group": "记忆与决策",
+                            "kind": "决策" if is_dec else _MEM_KIND_LABELS.get(c.kind, "记忆"),
+                            "title": c.title,
+                            "subtitle": f"{'全局生效' if c.scope == 'global' else (c.project or '工作区')}",
+                            "body": c.body or c.summary,
+                            "privacy_tier": c.privacy_tier or "shareable",
+                            "t_ms": md_card_timestamp_ms(c, ms.root),
+                            "nav": "memory",
+                        }
+                    )
+        if not db_path.is_file():
+            return {"query": query, "items": out[:capped]}
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
-        out: list[dict[str, Any]] = []
         like = f"%{query}%"
         _builtin_channel_navs = {"browser", "ai_chat", "clipboard", "window", "voice"}
         try:
@@ -10119,51 +10340,52 @@ def build_channels_and_vault_router(
                     return "vault"
                 return "today"
 
-            # 1. Decisions
-            for r in conn.execute(
-                """SELECT id, topic, statement, project, status, privacy_tier, updated_at
-                   FROM decisions
-                   WHERE status != 'retracted' AND (? = '' OR topic LIKE ? OR statement LIKE ?)
-                   ORDER BY updated_at DESC LIMIT 6""",
-                (query, like, like),
-            ).fetchall():
-                out.append(
-                    {
-                        "id": str(r["id"]),
-                        "artifact_type": "decision",
-                        "group": "记忆与决策",
-                        "kind": "决策",
-                        "title": str(r["topic"] or ""),
-                        "subtitle": f"{r['project'] or '全局'} · {_STATUS_LABELS.get(str(r['status']), r['status'])}",
-                        "body": str(r["statement"] or ""),
-                        "privacy_tier": str(r["privacy_tier"] or "shareable"),
-                        "t_ms": int(r["updated_at"] or 0),
-                        "nav": "memory",
-                    }
-                )
+            if not md_active:
+                # 1. Decisions
+                for r in conn.execute(
+                    """SELECT id, topic, statement, project, status, privacy_tier, updated_at
+                       FROM decisions
+                       WHERE status != 'retracted' AND (? = '' OR topic LIKE ? OR statement LIKE ?)
+                       ORDER BY updated_at DESC LIMIT 6""",
+                    (query, like, like),
+                ).fetchall():
+                    out.append(
+                        {
+                            "id": str(r["id"]),
+                            "artifact_type": "decision",
+                            "group": "记忆与决策",
+                            "kind": "决策",
+                            "title": str(r["topic"] or ""),
+                            "subtitle": f"{r['project'] or '全局'} · {_STATUS_LABELS.get(str(r['status']), r['status'])}",
+                            "body": str(r["statement"] or ""),
+                            "privacy_tier": str(r["privacy_tier"] or "shareable"),
+                            "t_ms": int(r["updated_at"] or 0),
+                            "nav": "memory",
+                        }
+                    )
 
-            # 2. Memories
-            for r in conn.execute(
-                """SELECT id, title, body, kind, scope, project, privacy_tier, updated_at
-                   FROM memories
-                   WHERE deleted = 0 AND (? = '' OR title LIKE ? OR body LIKE ?)
-                   ORDER BY updated_at DESC LIMIT 6""",
-                (query, like, like),
-            ).fetchall():
-                out.append(
-                    {
-                        "id": str(r["id"]),
-                        "artifact_type": "memory",
-                        "group": "记忆与决策",
-                        "kind": _MEM_KIND_LABELS.get(str(r["kind"] or ""), "记忆"),
-                        "title": str(r["title"] or ""),
-                        "subtitle": f"{'全局生效' if r['scope'] == 'global' else (r['project'] or '工作区')}",
-                        "body": str(r["body"] or ""),
-                        "privacy_tier": str(r["privacy_tier"] or "shareable"),
-                        "t_ms": int(r["updated_at"] or 0),
-                        "nav": "memory",
-                    }
-                )
+                # 2. Memories
+                for r in conn.execute(
+                    """SELECT id, title, body, kind, scope, project, privacy_tier, updated_at
+                       FROM memories
+                       WHERE deleted = 0 AND (? = '' OR title LIKE ? OR body LIKE ?)
+                       ORDER BY updated_at DESC LIMIT 6""",
+                    (query, like, like),
+                ).fetchall():
+                    out.append(
+                        {
+                            "id": str(r["id"]),
+                            "artifact_type": "memory",
+                            "group": "记忆与决策",
+                            "kind": _MEM_KIND_LABELS.get(str(r["kind"] or ""), "记忆"),
+                            "title": str(r["title"] or ""),
+                            "subtitle": f"{'全局生效' if r['scope'] == 'global' else (r['project'] or '工作区')}",
+                            "body": str(r["body"] or ""),
+                            "privacy_tier": str(r["privacy_tier"] or "shareable"),
+                            "t_ms": int(r["updated_at"] or 0),
+                            "nav": "memory",
+                        }
+                    )
 
             # 3. IM / Connector Sessions
             al = load_chat_allowlist(allowlist_path)
@@ -10338,8 +10560,8 @@ def build_channels_and_vault_router(
                             "id": art_id,
                             "surface": "articles",
                             "surface_label": surf_lbl,
-                            "title": str(ctx.get("article_title") or title or "公众号文章"),
-                            "account_name": str(ctx.get("account_name") or r["actor"] or "公众号"),
+                            "title": str(ctx.get("article_title") or title or "订阅文章"),
+                            "account_name": str(ctx.get("account_name") or r["actor"] or "订阅源"),
                             "url": url,
                             "privacy_tier": tier,
                             "first_t_start": t_start,
@@ -10427,8 +10649,8 @@ def build_channels_and_vault_router(
     def connector_feed_privacy(body: FeedPrivacyIn) -> dict[str, Any]:
         """Toggle privacy_tier for a stitched article (all chunks) or a single feed/saved item."""
         target_ids: list[str] = []
-        if body.surface == "articles" or body.target_id.startswith("wx_art_") or body.target_id.startswith("art_"):
-            with store._tx(False) as conn:
+        with store._tx(False) as conn:
+            if body.surface == "articles":
                 rows = conn.execute(
                     """SELECT id FROM raw_events
                        WHERE deleted = 0
@@ -10437,9 +10659,17 @@ def build_channels_and_vault_router(
                               OR id = ?)""",
                     (body.target_id, body.target_id, body.target_id),
                 ).fetchall()
-                target_ids = [str(r["id"]) for r in rows]
-        else:
-            target_ids = [body.target_id]
+            else:
+                rows = conn.execute(
+                    """SELECT id FROM raw_events
+                       WHERE deleted = 0
+                         AND (id = ?
+                              OR (kind = 'article_read'
+                                  AND (json_extract(event_json, '$.context.article_id') = ?
+                                       OR json_extract(event_json, '$.context.session_id') = ?)))""",
+                    (body.target_id, body.target_id, body.target_id),
+                ).fetchall()
+            target_ids = [str(r["id"]) for r in rows]
 
         if not target_ids:
             raise HTTPException(status_code=404, detail="Feed item not found")
@@ -10457,18 +10687,16 @@ def build_channels_and_vault_router(
         """Soft-delete a feed/saved item or all chunks of a stitched article."""
         now = now_ms()
         with store._tx(True) as conn:
-            if target_id.startswith("wx_art_") or target_id.startswith("art_"):
-                rows = conn.execute(
-                    """SELECT id FROM raw_events
-                       WHERE deleted = 0
-                         AND (json_extract(event_json, '$.context.article_id') = ?
-                              OR json_extract(event_json, '$.context.session_id') = ?)""",
-                    (target_id, target_id),
-                ).fetchall()
-                ids = [str(r["id"]) for r in rows]
-            else:
-                row = conn.execute("SELECT id FROM raw_events WHERE id = ? AND deleted = 0", (target_id,)).fetchone()
-                ids = [str(row["id"])] if row else []
+            rows = conn.execute(
+                """SELECT id FROM raw_events
+                   WHERE deleted = 0
+                     AND (id = ?
+                          OR (kind = 'article_read'
+                              AND (json_extract(event_json, '$.context.article_id') = ?
+                                   OR json_extract(event_json, '$.context.session_id') = ?)))""",
+                (target_id, target_id, target_id),
+            ).fetchall()
+            ids = [str(r["id"]) for r in rows]
             if not ids:
                 raise HTTPException(status_code=404, detail="Feed item not found")
             del_res = store._soft_delete_raw_ids_in_tx(conn, ids, now=now)
@@ -10740,7 +10968,7 @@ def build_channels_and_vault_router(
                 ],
                 notes="Promoted from connector raw_stream",
             )
-            committed = store.commit_curation_batch(batch, allow_local_only=True)
+            committed = store.commit_curation_batch(batch, allow_local_only=True, sync_md=False)
             created_id = str(committed["committed"]["decisions"][0])
             with store._tx(True) as conn:
                 conn.execute(
@@ -10768,6 +10996,7 @@ def build_channels_and_vault_router(
                 ),
                 author="owner",
                 allow_local_only=True,
+                sync_md=False,
             )
             created_id = str(mem["id"])
             with store._tx(True) as conn:
@@ -10792,6 +11021,20 @@ def build_channels_and_vault_router(
                 )
             artifact_type = "memory"
 
+        md_card = mirror_to_markdown_store(
+            store,
+            root,
+            card_id=created_id,
+            title=title,
+            body=text,
+            kind="decision" if artifact_type == "decision" else body.target_type,
+            project=proj,
+            privacy_tier=effective_tier,
+            tags=clean_tags,
+            evidence_ids=ev_ids,
+            expires_at_ms=(now + 7 * 86_400_000) if (artifact_type != "decision" and eff_scope == "ephemeral") else None,
+            author="owner",
+        )
         _append_timeline_adjudication(
             target_kind=artifact_type,
             target_id=created_id,
@@ -10801,13 +11044,17 @@ def build_channels_and_vault_router(
             snapshot_summary=f"{title}: {text}",
         )
         _safe_sync_markdown(proj)
-        return {
+        res_out: dict[str, Any] = {
             "ok": True,
             "id": created_id,
             "artifact_type": artifact_type,
             "memory_kind": body.target_type,
             "privacy_tier": effective_tier,
         }
+        if md_card is not None:
+            res_out["md_card_id"] = md_card["id"]
+            res_out["md_rel_path"] = md_card["rel_path"]
+        return res_out
 
     @router.delete("/api/channels/source/event/{event_id}")
     def source_event_delete(event_id: str) -> dict[str, Any]:
@@ -11891,6 +12138,8 @@ def build_channels_and_vault_router(
             return {"ok": True, "plugin_id": plugin_id, "config": cfg}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/plugins/{plugin_id}/config")
     def plugins_save_config(plugin_id: str, body: PluginConfigIn) -> dict[str, Any]:

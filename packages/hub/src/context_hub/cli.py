@@ -1874,7 +1874,17 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 print(f"Error: {err}", file=sys.stderr)
             return 1
 
+        if args.dry_run and is_agent_injection_paused(root):
+            from .agent_pause import paused_result
+
+            if args.as_json:
+                print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
+            else:
+                print("[paused] Agent memory reads are paused.")
+            return 0
+
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+        from .privacy import redact_agent_payload
 
         store = HubStore(root)
         try:
@@ -1896,6 +1906,14 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                             dry_run=True,
                         ),
                     }
+                    if is_agent_injection_paused(root):
+                        from .agent_pause import paused_result
+
+                        if args.as_json:
+                            print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
+                        else:
+                            print("[paused] Agent memory reads are paused.")
+                        return 0
                     if args.as_json:
                         print(json.dumps(preview, ensure_ascii=False, indent=2))
                     else:
@@ -1933,31 +1951,46 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     if similar
                     else ""
                 )
-                preview = {
-                    "ok": True,
-                    "dry_run": True,
-                    "would_save": {
-                        "title": title,
-                        "body": body,
-                        "kind": args.kind,
-                        "project": norm_project,
-                        "scope": scope or ("project" if norm_project else "global"),
-                        "expires_at": expires_at,
-                        "tags": list(args.tags or []),
-                        "evidence_ids": ev_ids,
-                        "source_quote": quote,
-                        "replace_memory_id": args.replace_memory_id,
-                    },
-                    "similar_existing": similar,
-                    "conflict_hint": conflict_hint,
-                }
+                preview = redact_agent_payload(
+                    {
+                        "ok": True,
+                        "dry_run": True,
+                        "would_save": {
+                            "title": title,
+                            "body": body,
+                            "kind": args.kind,
+                            "project": norm_project,
+                            "scope": scope or ("project" if norm_project else "global"),
+                            "expires_at": expires_at,
+                            "tags": list(args.tags or []),
+                            "evidence_ids": ev_ids,
+                            "source_quote": quote,
+                            "replace_memory_id": args.replace_memory_id,
+                        },
+                        "similar_existing": similar,
+                        "conflict_hint": conflict_hint,
+                    }
+                )
+                if is_agent_injection_paused(root):
+                    from .agent_pause import paused_result
+
+                    if args.as_json:
+                        print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
+                    else:
+                        print("[paused] Agent memory reads are paused.")
+                    return 0
                 if args.as_json:
                     print(json.dumps(preview, ensure_ascii=False, indent=2))
                 else:
-                    print(f"[dry-run] Would save ({args.kind}) {title}: {_compact_snip(body, 140)}")
-                    if similar:
-                        print(f"  Warning: {conflict_hint}")
-                        for s in similar:
+                    redacted_ws = preview.get("would_save") or {}
+                    redacted_similar = preview.get("similar_existing") or []
+                    print(
+                        f"[dry-run] Would save ({args.kind}) {redacted_ws.get('title', title)}: "
+                        f"{_compact_snip(str(redacted_ws.get('body', body)), 140)}"
+                    )
+                    if redacted_similar:
+                        print(f"  Warning: {preview.get('conflict_hint', conflict_hint)}")
+                        for s in redacted_similar:
                             print(f"    - [{s.get('id', '')}] {s.get('title', '')}")
                 return 0
             else:
@@ -2519,74 +2552,74 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             repair_store.close()
         return 0
     store = HubStore(args.data_dir)
-    if args.command == "dream-status":
-        print(
-            json.dumps(
-                store.get_dream_status(
-                    min_hours=args.min_hours,
-                    min_pending_episodes=args.min_pending,
-                    agent=True,
-                ),
-                ensure_ascii=False,
-                indent=2,
+    try:
+        if args.command == "dream-status":
+            print(
+                json.dumps(
+                    store.get_dream_status(
+                        min_hours=args.min_hours,
+                        min_pending_episodes=args.min_pending,
+                        agent=True,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
             )
-        )
-    elif args.command == "status":
-        print(json.dumps(store.stats(), ensure_ascii=False, indent=2))
-    elif args.command == "seed-demo":
-        from .api import seed_demo_data
+        elif args.command == "status":
+            print(json.dumps(store.stats(), ensure_ascii=False, indent=2))
+        elif args.command == "seed-demo":
+            from .api import seed_demo_data
 
-        print(json.dumps(seed_demo_data(store), ensure_ascii=False, indent=2))
-    elif args.command == "rebuild":
-        print(json.dumps(store.rebuild_from_l0(), ensure_ascii=False, indent=2))
-    elif args.command == "backfill-chunks":
-        print(json.dumps(store.backfill_raw_chunks_fts(force=args.force), ensure_ascii=False, indent=2))
-    elif args.command == "index-graph":
-        kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("raw", "memory")
-        print(
-            json.dumps(
-                store.index_entity_graph(
+            print(json.dumps(seed_demo_data(store), ensure_ascii=False, indent=2))
+        elif args.command == "rebuild":
+            print(json.dumps(store.rebuild_from_l0(), ensure_ascii=False, indent=2))
+        elif args.command == "backfill-chunks":
+            print(json.dumps(store.backfill_raw_chunks_fts(force=args.force), ensure_ascii=False, indent=2))
+        elif args.command == "index-graph":
+            kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("raw", "memory")
+            print(
+                json.dumps(
+                    store.index_entity_graph(
+                        kinds=kinds,
+                        agent=True,
+                        incremental=not bool(args.force),
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        elif args.command == "index-semantic":
+            from .semantic import PersistentEmbedCache
+
+            kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("episode", "memory")
+            embed_cache = PersistentEmbedCache(store.data_dir / "embed_cache.sqlite3") if args.use_cache else None
+            try:
+                res = store.index_semantic(
                     kinds=kinds,
+                    model_name=args.model,
+                    embed_cache=embed_cache,
+                    limit_per_kind=args.limit,
+                    contextualize_turns=bool(args.contextualize_turns),
                     agent=True,
-                    incremental=not bool(args.force),
-                ),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-    elif args.command == "index-semantic":
-        from .semantic import PersistentEmbedCache
+                )
+            finally:
+                if embed_cache is not None:
+                    embed_cache.close()
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.command == "reconcile-projects":
+            print(json.dumps(store.reconcile_projects(), ensure_ascii=False, indent=2))
+        elif args.command == "relations":
+            def _parse_handles(values: list[str] | None) -> dict[str, list[str]] | None:
+                if not values:
+                    return None
+                out: dict[str, list[str]] = {}
+                for raw in values:
+                    if ":" not in raw:
+                        raise ValueError(f"Expected platform:handle format, got {raw!r}")
+                    plat, hnd = raw.split(":", 1)
+                    out.setdefault(plat.strip(), []).append(hnd.strip())
+                return out
 
-        kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip()) or ("episode", "memory")
-        embed_cache = PersistentEmbedCache(store.data_dir / "embed_cache.sqlite3") if args.use_cache else None
-        try:
-            res = store.index_semantic(
-                kinds=kinds,
-                model_name=args.model,
-                embed_cache=embed_cache,
-                limit_per_kind=args.limit,
-                contextualize_turns=bool(args.contextualize_turns),
-                agent=True,
-            )
-        finally:
-            if embed_cache is not None:
-                embed_cache.close()
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-    elif args.command == "reconcile-projects":
-        print(json.dumps(store.reconcile_projects(), ensure_ascii=False, indent=2))
-    elif args.command == "relations":
-        def _parse_handles(values: list[str] | None) -> dict[str, list[str]] | None:
-            if not values:
-                return None
-            out: dict[str, list[str]] = {}
-            for raw in values:
-                if ":" not in raw:
-                    raise ValueError(f"Expected platform:handle format, got {raw!r}")
-                plat, hnd = raw.split(":", 1)
-                out.setdefault(plat.strip(), []).append(hnd.strip())
-            return out
-
-        try:
             act = args.relations_action
             if act == "query":
                 res = store.query_relations(
@@ -2651,22 +2684,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             else:
                 res = {"ok": False, "error": f"Unknown relations action: {act}"}
             print(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            store.close()
-    elif args.command == "export-mobile":
-        from .mobile_export import (
-            discover_default_mobile_export_dir,
-            process_mobile_feedback_queues,
-        )
-
-        try:
+        elif args.command == "export-mobile":
+            from .mobile_export import (
+                discover_default_mobile_export_dir,
+                process_mobile_feedback_queues,
+            )
             from .mobile_sync import configure_mobile_sync, export_mobile_snapshot_with_retry
+
             if args.disable_sync:
                 configure_mobile_sync(store, None)
-                print(json.dumps({"ok":True, "sync_enabled":False}))
+                print(json.dumps({"ok": True, "sync_enabled": False}))
                 return 0
             if args.agent != "off" and not args.enable_sync:
-                print(json.dumps({"ok":False, "error":"--agent requires --enable-sync"}))
+                print(json.dumps({"ok": False, "error": "--agent requires --enable-sync"}))
                 return 1
             out_dir = args.output_dir or discover_default_mobile_export_dir()
             if out_dir is None:
@@ -2689,15 +2719,16 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             if queue_report is not None:
                 res["feedback_queues"] = queue_report
             print(json.dumps(res, ensure_ascii=False, indent=2))
-        finally:
-            store.close()
-    elif args.command == "mobile-bridge":
-        from .mobile_bridge import process_mobile_agent_inbox
-        from .mobile_export import process_mobile_feedback_queues
+        elif args.command == "mobile-bridge":
+            from .mobile_bridge import process_mobile_agent_inbox
+            from .mobile_export import process_mobile_feedback_queues
 
-        try:
             q_res = process_mobile_feedback_queues(store, args.bridge_dir)
-            b_res = process_mobile_agent_inbox(store, args.bridge_dir, max_tasks=args.max_tasks) if q_res["ok"] else {"ok":False}
+            b_res = (
+                process_mobile_agent_inbox(store, args.bridge_dir, max_tasks=args.max_tasks)
+                if q_res["ok"]
+                else {"ok": False}
+            )
             completed = q_res["ok"] and b_res["ok"]
             print(
                 json.dumps(
@@ -2707,9 +2738,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 )
             )
             return 0 if completed else 1
-        finally:
-            store.close()
-    else:
+    finally:
         store.close()
     return 0
 

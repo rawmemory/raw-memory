@@ -902,17 +902,25 @@ def _is_private_prompt(text: Any) -> bool:
     """Check before sanitization can remove the marker or re-order a quoted request."""
     if not isinstance(text, str):
         return False
-    opening = _LEADING_USER_REQUEST_OPEN_RE.match(text)
-    body = text[opening.end():] if opening else text
-    return body.lstrip().startswith(_PRIVATE_PROMPT_PREFIXES)
+    cur = text
+    while True:
+        prev = cur
+        cur, _ = strip_blocks(cur, "user")
+        cur = cur.lstrip()
+        opening = _LEADING_USER_REQUEST_OPEN_RE.match(cur)
+        if opening:
+            cur = cur[opening.end():].lstrip()
+        if cur == prev:
+            break
+    return cur.startswith(_PRIVATE_PROMPT_PREFIXES)
 
 
 def is_human_visible_turn(role: str, text: str) -> bool:
     """Filter out injected runtime envelopes that carry `role=user` without human authorship."""
     if not text or not text.strip():
         return False
-    # Anti-echo: never ingest headless AutoDream curator turns back into L0 ai_chat
-    if "<raw_memory_headless_dream>" in text:
+    # Anti-echo: never ingest headless AutoDream curator or internal dispatch turns back into L0 ai_chat
+    if "<raw_memory_headless_dream>" in text or _is_private_prompt(text):
         return False
     if role != "user":
         return True
@@ -1457,19 +1465,24 @@ def parse_codex_file(
         # A confirmed handoff already has its own permission-bound receipt.
         # Re-ingesting the prompt and response as ordinary conversation would
         # lose those dependencies and turn a dispatch into a second user task.
-        if own and tag == "event_msg" and p.get("type") == "task_started" and (
+        in_thread = own or bool(p.get("thread_id") and p.get("thread_id") == session)
+        if in_thread and tag == "event_msg" and p.get("type") == "task_started" and (
             p.get("thread_id") in (None, session)
         ):
             framed = True
             handoff_turn = False
-        if own and (
-            (tag == "event_msg" and (
-                p.get("type") == "user_message" or (
-                    p.get("type") == "item_completed" and item.get("type") == "UserMessage"
-                    and p.get("thread_id") in (None, session)
-                )
+        if (
+            (own and (
+                (tag == "event_msg" and p.get("type") == "user_message")
+                or (tag == "response_item" and p.get("role") == "user" and p.get("type") == "message")
             ))
-            or (tag == "response_item" and p.get("role") == "user" and p.get("type") == "message")
+            or (
+                in_thread
+                and tag == "event_msg"
+                and p.get("type") == "item_completed"
+                and item.get("type") == "UserMessage"
+                and p.get("thread_id") in (None, session)
+            )
         ):
             body = p.get("message") or extract_text_blocks(
                 item.get("content") or p.get("content"), ("text", "Text", "input_text")
@@ -2185,6 +2198,8 @@ def parse_cursor_db(
     workspaces_dir: Path | None = None,
     seen_header_counts: dict[str, int] | None = None,
     project: str | None = None,
+    conn: Any | None = None,
+    check_cancel: Any | None = None,
 ) -> tuple[list[RawEventIn], dict[str, int]]:
     """Read new visible bubbles from Cursor `globalStorage/state.vscdb` safely read-only."""
     prior_counts = dict(seen_header_counts or {})
@@ -2198,7 +2213,17 @@ def parse_cursor_db(
     links = _cursor_workspace_map(workspaces_dir)
     events: list[RawEventIn] = []
 
-    with open_readonly_sqlite(global_vscdb) as db:
+    @contextmanager
+    def _db_ctx():
+        if conn is not None:
+            yield conn
+        else:
+            with open_readonly_sqlite(global_vscdb) as opened:
+                yield opened
+
+    with _db_ctx() as db:
+        if check_cancel is not None:
+            check_cancel()
         composers = db.execute(
             """SELECT key, json_extract(value,'$.composerId') sid,
                       json_extract(value,'$.fullConversationHeadersOnly') headers,
@@ -2207,7 +2232,10 @@ def parse_cursor_db(
                FROM cursorDiskKV WHERE key GLOB 'composerData:*' ORDER BY key"""
         ).fetchall()
 
+        bubbles_checked = 0
         for row in composers:
+            if check_cancel is not None:
+                check_cancel()
             sid = safe_id(row["sid"])
             if not sid or row["key"] != f"composerData:{sid}":
                 continue
@@ -2233,6 +2261,9 @@ def parse_cursor_db(
             if tail and tail[1] < prev_len:
                 prev_len = tail[1]
             for idx in range(prev_len, len(headers)):
+                bubbles_checked += 1
+                if check_cancel is not None and bubbles_checked % 32 == 0:
+                    check_cancel()
                 mid = safe_id(ids[idx])
                 if not mid:
                     pending += 1
@@ -2246,7 +2277,9 @@ def parse_cursor_db(
                               json_extract(value,'$.parentBubbleId') parent,
                               json_extract(value,'$.skipRendering') hidden,
                               json_extract(value,'$.isNudge') nudge,
-                              json_extract(value,'$.isSynthetic') synthetic
+                              json_extract(value,'$.isSynthetic') synthetic,
+                              json_type(value,'$.toolFormerData') tool_data,
+                              json_extract(value,'$.capabilityType') capability_type
                        FROM cursorDiskKV WHERE key=?""",
                     (f"bubbleId:{sid}:{mid}",),
                 ).fetchone()
@@ -2258,6 +2291,19 @@ def parse_cursor_db(
                 text = bubble["text"]
                 if role and not any(bubble[k] for k in ("hidden", "nudge", "synthetic")):
                     if not isinstance(text, str) or not text.strip():
+                        # Tool-call / capability bubbles and already-superseded empty assistant
+                        # bubbles never receive display text — do not pin `committed` forever.
+                        is_tool_bubble = (
+                            bubble["tool_data"] not in (None, "null")
+                            or bubble["capability_type"] is not None
+                        )
+                        is_superseded_empty_assistant = (
+                            role == "assistant"
+                            and isinstance(text, str)
+                            and idx < len(headers) - 1
+                        )
+                        if is_tool_bubble or is_superseded_empty_assistant:
+                            continue
                         pending += 1
                         committed = min(committed, idx)
                         continue
@@ -2299,12 +2345,25 @@ def parse_opencode_db(
     *,
     after_time_created: int = 0,
     project: str | None = None,
+    conn: Any | None = None,
+    check_cancel: Any | None = None,
 ) -> tuple[list[RawEventIn], int]:
     """Read visible turns. Collector checkpoints also track insert order and late parts."""
     events: list[RawEventIn] = []
     max_created = after_time_created
     progress = _SQLITE_CHAT_PROGRESS.get()
-    with open_readonly_sqlite(db_path) as db:
+
+    @contextmanager
+    def _db_ctx():
+        if conn is not None:
+            yield conn
+        else:
+            with open_readonly_sqlite(db_path) as opened:
+                yield opened
+
+    with _db_ctx() as db:
+        if check_cancel is not None:
+            check_cancel()
         # A timestamp alone cannot distinguish simultaneous inserts. Validate
         # the last row before resuming, including after replacement or VACUUM.
         rowid = int((progress or {}).get("rowid", 0))
@@ -2337,12 +2396,16 @@ def parse_opencode_db(
                       json_extract(data,'$.role') role,
                       json_extract(data,'$.parentID') parent_id,
                       json_extract(data,'$.time.created') ts,
+                      json_extract(data,'$.time.completed') completed_ts,
+                      json_extract(data,'$.finish') finish_reason,
                       json_type(data,'$.summary') generated_summary
                FROM message WHERE """ + predicate + " ORDER BY time_created ASC, id ASC",
             args,
         ).fetchall()
 
         for row_idx, row in enumerate(msg_rows):
+            if check_cancel is not None and row_idx % 32 == 0:
+                check_cancel()
             if progress is not None and row["insertion"] > rowid:
                 rowid = row["insertion"]
                 progress.update(rowid=rowid, anchor=row["id"])
@@ -2375,7 +2438,14 @@ def parse_opencode_db(
             if sid not in next_tails or turn_idx > next_tails[sid][1]:
                 next_tails[sid] = [mid, turn_idx, digest]
             if not text:
-                if parts or not db.execute(
+                # Non-text parts (`step-start`, `reasoning`, `tool`) commonly precede the final
+                # `text` part on in-progress assistant turns. Keep tracking `mid` as pending
+                # until it finishes without text (explicit `time.completed` or terminal `finish`).
+                is_completed = row["completed_ts"] is not None or (
+                    isinstance(row["finish_reason"], str)
+                    and row["finish_reason"].strip() not in ("", "unknown")
+                )
+                if not is_completed or parts or not db.execute(
                     "SELECT 1 FROM part WHERE session_id=? AND message_id=? LIMIT 1", (sid, mid)
                 ).fetchone():
                     next_pending[mid] = turn_idx

@@ -229,10 +229,19 @@ class ConnectorManifest(BaseModel):
         s = v.strip()
         if not s:
             return ""
+        if "\x00" in s or "\\" in s:
+            raise ValueError("config_file must be a safe POSIX relative path inside 'plugin_configs/'")
+        raw_parts = s.split("/")
         p = Path(s)
-        if p.is_absolute() or ".." in p.parts:
-            raise ValueError("config_file must be a safe relative path without '..'")
-        return s
+        if p.is_absolute() or any(part in {"", ".", ".."} for part in raw_parts) or any(
+            part in {"", ".", ".."} for part in p.parts
+        ):
+            raise ValueError("config_file must be a safe relative path inside 'plugin_configs/' without '..'")
+        if len(raw_parts) < 2 or raw_parts[0] != "plugin_configs":
+            raise ValueError(
+                "config_file must stay strictly inside 'plugin_configs/' (e.g. 'plugin_configs/<plugin_id>.json')"
+            )
+        return p.as_posix()
 
 
 def _safe_rel_path(member: str) -> Path:
@@ -756,9 +765,47 @@ class PluginManager:
         return ConnectorManifest.model_validate(data)
 
     def resolve_config_path(self, manifest: ConnectorManifest) -> Path:
+        base_dir = self.root / "plugin_configs"
+        if base_dir.is_symlink():
+            raise ValueError("Unsafe symlink detected for 'plugin_configs' directory")
+        resolved_base = base_dir.resolve()
         if manifest.config_file:
-            return self.root / manifest.config_file
-        return self.root / "plugin_configs" / f"{manifest.id}.json"
+            raw = manifest.config_file.strip()
+            raw_parts = raw.split("/")
+            p = Path(raw)
+            if (
+                "\x00" in raw
+                or "\\" in raw
+                or p.is_absolute()
+                or any(part in {"", ".", ".."} for part in raw_parts)
+                or any(part in {"", ".", ".."} for part in p.parts)
+                or len(raw_parts) < 2
+                or raw_parts[0] != "plugin_configs"
+            ):
+                raise ValueError(
+                    f"Unsafe config_file '{manifest.config_file}': must stay strictly inside 'plugin_configs/'"
+                )
+            target = self.root / p
+        else:
+            target = base_dir / f"{manifest.id}.json"
+
+        rel_to_base = target.relative_to(base_dir)
+        cur = base_dir
+        for part in rel_to_base.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Unsafe symlink in plugin config path: {cur.name}")
+
+        resolved_target = target.resolve()
+        try:
+            resolved_target.relative_to(resolved_base)
+        except ValueError as exc:
+            raise ValueError(
+                f"Plugin config path escapes 'plugin_configs/': {manifest.config_file}"
+            ) from exc
+        if resolved_target == resolved_base:
+            raise ValueError("Plugin config path must name a file inside 'plugin_configs/'")
+        return target
 
     def _migrate_legacy_config_if_needed(self, manifest: ConnectorManifest, pdir: Path | None = None) -> Path:
         cfg_path = self.resolve_config_path(manifest)
@@ -2293,6 +2340,22 @@ class PluginManager:
                 errors.append(
                     f"source_namespace '{manifest.source_namespace}' conflicts with an active built-in core channel"
                 )
+            if manifest.config_file:
+                raw_cfg = manifest.config_file.strip()
+                raw_cfg_parts = raw_cfg.split("/")
+                cfg_p = Path(raw_cfg)
+                if (
+                    "\x00" in raw_cfg
+                    or "\\" in raw_cfg
+                    or cfg_p.is_absolute()
+                    or any(part in {"", ".", ".."} for part in raw_cfg_parts)
+                    or any(part in {"", ".", ".."} for part in cfg_p.parts)
+                    or len(raw_cfg_parts) < 2
+                    or raw_cfg_parts[0] != "plugin_configs"
+                ):
+                    errors.append(
+                        f"config_file '{manifest.config_file}' must stay strictly inside 'plugin_configs/'"
+                    )
             if not manifest.disclaimer:
                 warnings.append("建议在 manifest.json 中填写 disclaimer（社区免责声明）")
             if manifest.daemon:

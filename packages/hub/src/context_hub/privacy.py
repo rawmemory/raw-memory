@@ -316,14 +316,6 @@ DEFAULT_CHANNEL_POLICIES: list[dict[str, Any]] = [
         "description": "物理位置轨迹默认仅本机可见，按需开启共享",
     },
     {
-        "id": "default-wechat",
-        "scope": "source",
-        "match_value": "wechat",
-        "default_tier": "local_only",
-        "priority": 100,
-        "description": "微信聊天默认仅本机可见；工作群/项目对话可按项目或联系人规则放行",
-    },
-    {
         "id": "default-vault",
         "scope": "source",
         "match_value": "vault",
@@ -337,7 +329,7 @@ DEFAULT_CHANNEL_POLICIES: list[dict[str, Any]] = [
         "match_value": "im",
         "default_tier": "local_only",
         "priority": 100,
-        "description": "所有 IM 聊天渠道（飞书/Telegram/Slack 等）默认仅本机可见，按白名单群组放行",
+        "description": "所有 IM 聊天渠道默认仅本机可见，按白名单群组放行",
     },
     {
         "id": "default-email",

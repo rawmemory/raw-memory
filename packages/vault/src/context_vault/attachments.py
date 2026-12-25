@@ -856,15 +856,20 @@ def apply_text_watermark(
     image_bytes: bytes,
     mime_type: str,
     text: str | None = None,
+    *,
+    strict: bool = False,
 ) -> tuple[bytes, str, bool]:
     """Apply a subtle diagonal text watermark to a delivered copy ONLY (never mutates stored `.enc`).
 
     Returns `(output_bytes, output_mime, watermarked)`.
-    PDFs and unrenderable stubs return `(image_bytes, mime_type, False)` explicitly.
+    When `strict=True`, raises `ValueError` instead of silently returning unwatermarked bytes
+    (e.g. for PDFs, unsupported PNG variants, missing Pillow, or `sips` failure).
     """
     mime = (mime_type or "application/octet-stream").split(";", 1)[0].strip().lower()
     wm_text = (text or "").strip()[:120] or "Raw Memory Vault · 仅供本次核验"
     if mime == "application/pdf":
+        if strict:
+            raise ValueError("Watermarking is not supported for application/pdf; refusing unwatermarked delivery")
         return image_bytes, mime, False
 
     w_hdr, h_hdr = parse_image_dimensions(image_bytes, mime)
@@ -917,6 +922,8 @@ def apply_text_watermark(
         wm_png = _watermark_png_stdlib(image_bytes, wm_text)
         if wm_png is not None:
             return wm_png, "image/png", True
+        if strict:
+            raise ValueError("Unable to apply watermark to PNG image; refusing unwatermarked delivery")
         return image_bytes, mime, False
 
     if mime in {"image/jpeg", "image/webp", "image/heic", "image/heif"}:
@@ -931,6 +938,8 @@ def apply_text_watermark(
                         return wm_jpg, "image/jpeg", True
                 return wm_png, "image/png", True
 
+    if strict:
+        raise ValueError(f"Unable to apply watermark for MIME type {mime!r}; refusing unwatermarked delivery")
     return image_bytes, mime, False
 
 

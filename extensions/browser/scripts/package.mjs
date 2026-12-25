@@ -5,7 +5,7 @@ import {
   utimesSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
-import { files, releaseManifest, validateReader } from './release_manifest.mjs';
+import { files, releaseManifest, validateManifest, validateReader } from './release_manifest.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const store = process.argv.includes('--store');
@@ -32,6 +32,8 @@ try {
   if (visible) {
     const { addManualSaving } = await import('./visible-chat.mjs');
     members.push(...await addManualSaving(root, stage));
+    const stagedManifest = JSON.parse(readFileSync(resolve(stage, 'manifest.json'), 'utf8'));
+    validateManifest(stagedManifest, members);
   }
   for (const file of members) {
     const target = resolve(stage, file);

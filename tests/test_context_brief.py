@@ -659,8 +659,8 @@ def test_brief_stdio_uses_readonly_store_without_any_registration(tmp_path, monk
     assert seen == ["stdio"]
     assert before == (tmp_path / "hub.sqlite3").read_bytes()
     absent = tmp_path / "missing"
-    with pytest.raises(FileNotFoundError):
-        mcp_server.run_stdio_mcp(absent, profile="brief")
+    mcp_server.run_stdio_mcp(absent, profile="brief")
+    assert seen == ["stdio", "stdio"]
     assert not absent.exists()
 
 

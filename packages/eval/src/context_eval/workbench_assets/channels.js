@@ -449,20 +449,20 @@ function setSessionFilter(f) {
 }
 
 function buildConnectorFeedListHtml(pluginCh) {
-  const wxFeeds = STATE.wxFeeds || { counts: {}, articles: [], items: [] };
-  const surf = STATE.wxSurface || "chat";
+  const connectorFeeds = STATE.connectorFeeds || { counts: {}, articles: [], items: [] };
+  const surf = STATE.connectorSurface || "chat";
   const lbls = (pluginCh && pluginCh.surface_labels) || {};
   const q = (STATE.sessionQuery || "").trim().toLowerCase();
   const rawFeedList = surf === "articles"
-    ? (wxFeeds.articles || [])
-    : (wxFeeds.items || []).filter(it => surf === "moments" ? it.surface === "moments" : it.surface !== "moments");
+    ? (connectorFeeds.articles || [])
+    : (connectorFeeds.items || []).filter(it => surf === "moments" ? it.surface === "moments" : it.surface !== "moments");
   const filteredFeeds = rawFeedList.filter(it => {
     if (STATE.sessionFilter === "shareable" && it.privacy_tier === "local_only") return false;
     if (STATE.sessionFilter === "local_only" && it.privacy_tier !== "local_only") return false;
     if (!q) return true;
     return `${it.title || ""} ${it.author || ""} ${it.account_name || ""} ${it.text || ""}`.toLowerCase().includes(q);
   });
-  const selFeed = filteredFeeds.find(x => x.id === STATE.wxSelectedFeedId) || filteredFeeds[0] || null;
+  const selFeed = filteredFeeds.find(x => x.id === STATE.connectorSelectedFeedId) || filteredFeeds[0] || null;
   const surfLabel = surf === "moments" ? (lbls.moments || "动态流") : (surf === "articles" ? (lbls.articles || "文章阅读") : (lbls.other || "收藏与其他"));
   if (!filteredFeeds.length) {
     return `<div class="empty"><strong>暂无${esc(surfLabel)}记录</strong>由已安装的社区连接器推送至本地总线后，将自动归档在此分区。</div>`;
@@ -489,10 +489,10 @@ function buildConnectorFeedListHtml(pluginCh) {
 
 function setSessionQuery(q) {
   STATE.sessionQuery = String(q || "");
-  const listEl = document.getElementById("wxMidList");
+  const listEl = document.getElementById("imMidList");
   const activeCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
   if (listEl && STATE.channels) {
-    listEl.innerHTML = (STATE.wxSurface || "chat") === "chat"
+    listEl.innerHTML = (STATE.connectorSurface || "chat") === "chat"
       ? buildConnectorMidListHtml(STATE.channels, activeCh ? activeCh.source : null)
       : buildConnectorFeedListHtml(activeCh);
   } else {
@@ -1210,7 +1210,7 @@ function _bindChannelsEvents(host) {
     } else if (act === "open-im-session") {
       openPluginSession(btn.dataset.sessionId || "");
     } else if (act === "select-im-feed") {
-      STATE.wxSelectedFeedId = btn.dataset.feedId || null;
+      STATE.connectorSelectedFeedId = btn.dataset.feedId || null;
       STATE.showChatConfig = false;
       STATE.showChatPaste = false;
       STATE.showImDetailMore = false;
@@ -1446,13 +1446,13 @@ function renderChannels() {
             <div class="list">
               <div class="list-pad">
                 <div class="grid-2" style="margin-bottom:10px;">
-                  <input id="wxPasteName" type="text" placeholder="会话或群名称（选填）" />
-                  <input id="wxPasteProj" type="text" placeholder="归属项目（选填，如 raw-memory）" />
+                  <input id="imPasteName" type="text" placeholder="会话或群名称（选填）" />
+                  <input id="imPasteProj" type="text" placeholder="归属项目（选填，如 raw-memory）" />
                 </div>
-                <textarea id="wxPasteText" rows="9" style="width:100%;" placeholder="粘贴多条带时间行的对话文本…"></textarea>
+                <textarea id="imPasteText" rows="9" style="width:100%;" placeholder="粘贴多条带时间行的对话文本…"></textarea>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap;">
                   <label class="md-switch-wrap" style="font-size:12px;color:var(--muted);">
-                    <button id="wxPasteAllow" type="button" class="md-switch" role="switch" aria-checked="false" aria-label="导入后立即放行给 Agent" data-ch-action="toggle-plugin-bool"></button>
+                    <button id="imPasteAllow" type="button" class="md-switch" role="switch" aria-checked="false" aria-label="导入后立即放行给 Agent" data-ch-action="toggle-plugin-bool"></button>
                     <span>导入后立即放行给 Agent</span>
                   </label>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="submit-im-paste">解析并导入</button>
@@ -1559,27 +1559,27 @@ function renderChannels() {
       rightHtml = `<div class="detail-scroll"><div class="empty"><strong>${esc(activeCh.product_name)} 已就绪</strong>点左上角齿轮图标打开连接器设置，或点「⋯」导入历史记录。</div></div>`;
     }
 
-    const wxFeeds = STATE.wxFeeds || { counts: {}, articles: [], items: [] };
-    const wfCnt = wxFeeds.counts || {};
+    const connectorFeeds = STATE.connectorFeeds || { counts: {}, articles: [], items: [] };
+    const wfCnt = connectorFeeds.counts || {};
     const otherCnt = (wfCnt.favorites || 0) + (wfCnt.channels || 0) + (wfCnt.miniprogram || 0);
     const hasMultiSurface = views.includes("social_feed") || views.includes("article_reader") || views.includes("other_feeds");
-    const surf = hasMultiSurface ? (STATE.wxSurface || "chat") : "chat";
+    const surf = hasMultiSurface ? (STATE.connectorSurface || "chat") : "chat";
     let midListHtml = buildConnectorMidListHtml(data, activeCh.source);
 
     if (surf !== "chat") {
       midListHtml = buildConnectorFeedListHtml(activeCh);
       const q = (STATE.sessionQuery || "").trim().toLowerCase();
       const rawFeedList = surf === "articles"
-        ? (wxFeeds.articles || [])
-        : (wxFeeds.items || []).filter(it => surf === "moments" ? it.surface === "moments" : it.surface !== "moments");
+        ? (connectorFeeds.articles || [])
+        : (connectorFeeds.items || []).filter(it => surf === "moments" ? it.surface === "moments" : it.surface !== "moments");
       const filteredFeeds = rawFeedList.filter(it => {
         if (STATE.sessionFilter === "shareable" && it.privacy_tier === "local_only") return false;
         if (STATE.sessionFilter === "local_only" && it.privacy_tier !== "local_only") return false;
         if (!q) return true;
         return `${it.title || ""} ${it.author || ""} ${it.account_name || ""} ${it.text || ""}`.toLowerCase().includes(q);
       });
-      const selFeed = filteredFeeds.find(x => x.id === STATE.wxSelectedFeedId) || filteredFeeds[0] || null;
-      if (selFeed && STATE.wxSelectedFeedId !== selFeed.id) STATE.wxSelectedFeedId = selFeed.id;
+      const selFeed = filteredFeeds.find(x => x.id === STATE.connectorSelectedFeedId) || filteredFeeds[0] || null;
+      if (selFeed && STATE.connectorSelectedFeedId !== selFeed.id) STATE.connectorSelectedFeedId = selFeed.id;
 
       if (!STATE.showChatConfig && !STATE.showChatPaste && !STATE.showChatDistill) {
         if (selFeed) {
@@ -1688,7 +1688,7 @@ function renderChannels() {
                 </div>`;
             })() : ""}
           </div>
-          <div class="mid-scroll" id="wxMidList">${midListHtml}</div>
+          <div class="mid-scroll" id="imMidList">${midListHtml}</div>
         </div>
         <div class="detail-col">${rightHtml}</div>
       </div>
@@ -2024,10 +2024,10 @@ async function uploadChatExport(input) {
 }
 
 async function submitConnectorPaste() {
-  const text = document.getElementById("wxPasteText")?.value || "";
-  const session_name = document.getElementById("wxPasteName")?.value?.trim() || null;
-  const project = document.getElementById("wxPasteProj")?.value?.trim() || null;
-  const allowEl = document.getElementById("wxPasteAllow");
+  const text = document.getElementById("imPasteText")?.value || "";
+  const session_name = document.getElementById("imPasteName")?.value?.trim() || null;
+  const project = document.getElementById("imPasteProj")?.value?.trim() || null;
+  const allowEl = document.getElementById("imPasteAllow");
   const allow_immediately = allowEl
     ? (allowEl.tagName === "INPUT" ? Boolean(allowEl.checked) : (allowEl.getAttribute("aria-checked") === "true" || allowEl.classList.contains("on")))
     : false;
@@ -5876,11 +5876,11 @@ function renderRawStreamPluginWorkspace(ch) {
     } else if (isCodeClip) {
       bodySurfaceHtml = `<pre class="code-pre" style="max-height:560px;font-size:12px;">${esc(displayBody || "（空代码片段）")}</pre>`;
     } else if (isImageClip && (!displayBody || displayBody.length < 180)) {
-      bodySurfaceHtml = `<div class="wx-article-body"><div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px;">剪贴板图片记录（已开启本地无损归档元信息）</div><div>${esc(displayBody || cur.title)}</div></div>`;
+      bodySurfaceHtml = `<div class="connector-article-body"><div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px;">剪贴板图片记录（已开启本地无损归档元信息）</div><div>${esc(displayBody || cur.title)}</div></div>`;
     } else if (useMarkdown) {
       bodySurfaceHtml = `<div class="md-prose carded">${renderSafeMarkdown(displayBody)}</div>`;
     } else {
-      bodySurfaceHtml = `<div class="wx-article-body">${esc(displayBody || "（暂无正文内容）")}</div>`;
+      bodySurfaceHtml = `<div class="connector-article-body">${esc(displayBody || "（暂无正文内容）")}</div>`;
     }
 
     const detailDerivedHtml = _renderDerivedMemoryBadge(cur);

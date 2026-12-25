@@ -46,7 +46,7 @@ from .http_proxy import (
     validate_http_templates,
     validate_proxy_target,
 )
-from .store import VaultStore
+from .store import VaultStore, validate_exec_env_var_name
 
 
 class RequestMode(StrEnum):
@@ -61,6 +61,9 @@ class RequestMode(StrEnum):
 VALID_REQUEST_MODES: frozenset[str] = frozenset(m.value for m in RequestMode)
 BLIND_NON_PLAINTEXT_MODES: frozenset[str] = frozenset(
     {"blind_exec", "blind_grant", "blind_copy", "blind_http"}
+)
+_DELEGATED_BLIND_DECIDERS: frozenset[str] = frozenset(
+    {"auto_blind_record", "auto_blind_trusted_host", "natural_language_intent", "chat_confirmed_blind"}
 )
 
 DEFAULT_REQUEST_TTL_SEC = 300
@@ -463,6 +466,17 @@ class VaultApprovalBroker:
                     f"Attachments {blind_atts} are classified as `blind_only` and cannot be delivered via `scoped_file`. "
                     "Use `blind_copy` or `blind_http` instead."
                 )
+            if watermark:
+                pdf_atts = [
+                    m["attachment_id"]
+                    for m in resolved_metas
+                    if str(m.get("mime_type") or "").lower() == "application/pdf"
+                ]
+                if pdf_atts:
+                    raise ValueError(
+                        f"Watermarking is not supported for PDF attachments ({pdf_atts}); "
+                        "refusing unwatermarked delivery (fail-closed)"
+                    )
             eff_file_ttl = max(
                 0.05,
                 min(
@@ -514,6 +528,8 @@ class VaultApprovalBroker:
         elif mode == "blind_exec":
             if not clean_env or not clean_cmd:
                 raise ValueError("blind_exec requires non-empty `env_bindings` and `command`")
+            for env_name in clean_env:
+                validate_exec_env_var_name(env_name)
             recs_by_id = {r["id"]: r for r in self.vault.list_records()}
             for spec in clean_env.values():
                 rid = spec.split(":", 1)[0]
@@ -698,12 +714,9 @@ class VaultApprovalBroker:
                 or (mode == "blind_copy")  # local macOS concealed TTL clipboard (never leaves machine / never enters AI)
             )
 
-            record_auto_allowed = is_record_auto_blind
-            if record_auto_allowed and (
-                (mode == "blind_grant" and self.vault.any_record_has_bound_hosts(matched_record_ids))
-                or (mode == "blind_exec" and self.vault.any_record_has_allowed_commands(matched_record_ids))
-            ):
-                record_auto_allowed = target_bound
+            # Strict fail-closed: `auto_blind` NEVER auto-approves `blind_exec` with empty `allowed_commands`
+            # and NEVER auto-approves `blind_grant` with empty `allowed_hosts`.
+            record_auto_allowed = bool(is_record_auto_blind and target_bound)
 
             if record_auto_allowed:
                 can_auto_blind = True
@@ -729,8 +742,9 @@ class VaultApprovalBroker:
                     can_auto_blind = True
                 elif is_always_confirm and target_bound:
                     use_chat_confirm = True
-            elif blind_mode == "chat_confirm":
+            elif blind_mode == "chat_confirm" and target_bound:
                 use_chat_confirm = True
+            # Unbound/new origin or unallowlisted CLI command in `chat_confirm` fails closed to `pending` (owner confirmation).
 
         initial_status = "awaiting_chat_confirmation" if use_chat_confirm else "pending"
         now = now_ms()
@@ -831,13 +845,18 @@ class VaultApprovalBroker:
                 "Owner's Vault blind mode is currently `touch_id` (requires native Touch ID / Workbench approval). "
                 "Ask the owner to approve in Raw Memory.app or switch blind mode to `natural_language` / `chat_confirm`."
             )
-        if cur_mode == "natural_language" and req["status"] == "pending":
+        if req["status"] == "pending":
             raise PermissionError(
-                "This request targets a new/unbound website or unallowlisted command and requires one-time owner "
-                "confirmation in Raw Memory.app (cannot be approved purely in chat)."
+                "This request targets a new/unbound website or unallowlisted command and requires explicit owner "
+                "confirmation in Raw Memory.app / Workbench (cannot be approved purely in chat)."
             )
-        if req["status"] not in {"awaiting_chat_confirmation", "pending"}:
+        if req["status"] != "awaiting_chat_confirmation":
             raise ValueError(f"Request {request_id} is already {req['status']}")
+        if trust_origin:
+            raise PermissionError(
+                "Promoting an origin to trusted/allowed_hosts requires explicit owner approval in Raw Memory.app / Workbench, "
+                "not chat confirmation."
+            )
         quote = (user_confirmation_quote or "").strip()
         if len(quote) < 2:
             raise ValueError("`user_confirmation_quote` (the user's verbatim confirmation from chat) is required")
@@ -853,7 +872,7 @@ class VaultApprovalBroker:
             passphrase=delegate_passphrase,
             note=f"chat_confirm: {quote[:200]}",
             decider="chat_confirmed_blind",
-            trust_origin=trust_origin,
+            trust_origin=False,
         )
         return self.consume_request_delivery(request_id)
 
@@ -944,6 +963,7 @@ class VaultApprovalBroker:
         mode = req["mode"]
         delivery_payload: dict[str, Any] = {}
         final_fields: list[str] = []
+        trust_scope_record_ids: list[str] = [str(req["record_id"])] if req.get("record_id") else []
         created_grant: _ActiveBlindGrant | None = None
         created_file_delivery: _EphemeralFileDelivery | None = None
         delivery_ram_ttl_sec: float = float(DEFAULT_DELIVERY_TTL_SEC)
@@ -1045,7 +1065,17 @@ class VaultApprovalBroker:
                     out_mime = str(att_meta["mime_type"])
                     did_wm = False
                     if wm_requested:
-                        out_bytes, out_mime, did_wm = apply_text_watermark(raw_bytes, out_mime, wm_text)
+                        out_bytes, out_mime, did_wm = apply_text_watermark(
+                            raw_bytes,
+                            out_mime,
+                            wm_text,
+                            strict=True,
+                        )
+                        if not did_wm:
+                            raise ValueError(
+                                f"Watermark was requested for attachment {aid} ({out_mime}) "
+                                "but could not be applied; refusing unwatermarked delivery (fail-closed)"
+                            )
 
                     safe_fname = validate_attachment_filename(str(att_meta["filename"]))
                     stem = Path(safe_fname).stem or f"doc_{idx + 1}"
@@ -1131,6 +1161,7 @@ class VaultApprovalBroker:
                 env_bindings=req["env_bindings"],
                 command=req["command"],
                 actor=f"{decider}->agent:{req['agent_name']}",
+                require_allowlist=(decider in _DELEGATED_BLIND_DECIDERS),
             )
             final_fields = sorted(req["env_bindings"].keys())
             delivery_payload = {
@@ -1166,6 +1197,9 @@ class VaultApprovalBroker:
             exp_ms = now + DEFAULT_GRANT_TTL_SEC * 1000
             grant_field_kinds: dict[str, str] = {}
             for rec_entry in extracted.get("by_record") or []:
+                rec_eid = str(rec_entry.get("record_id") or "").strip()
+                if rec_eid and rec_eid not in trust_scope_record_ids:
+                    trust_scope_record_ids.append(rec_eid)
                 rk = str(rec_entry.get("kind") or "").strip()
                 if not rk:
                     continue
@@ -1324,12 +1358,13 @@ class VaultApprovalBroker:
                     now,
                 )
 
-            if trust_origin and req["target_origin"]:
-                self.vault.add_trusted_host(
-                    req["target_origin"],
-                    record_id=req["record_id"],
-                    actor=decider,
-                )
+            if trust_origin and req["target_origin"] and decider not in _DELEGATED_BLIND_DECIDERS:
+                for target_rid in trust_scope_record_ids:
+                    self.vault.add_trusted_host(
+                        req["target_origin"],
+                        record_id=target_rid,
+                        actor=decider,
+                    )
 
             with self._pending_cond:
                 if self._lock_epoch != start_lock_epoch:

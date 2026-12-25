@@ -165,9 +165,9 @@ function _ensureVaultPoll() {
     }
     try {
       const [r, pairSt, apiKeyRes] = await Promise.all([
-        fetch("/api/vault/requests?status=pending&limit=20").then(x => x.json()),
-        fetch("/api/vault/extension/pair/status").then(x => x.json()).catch(() => null),
-        fetch("/api/vault/api-key/proposals").then(x => x.json()).catch(() => null),
+        fetch("/api/vault/requests?status=pending&limit=20", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(x => x.json()),
+        fetch("/api/vault/extension/pair/status", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(x => x.json()).catch(() => null),
+        fetch("/api/vault/api-key/proposals", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(x => x.json()).catch(() => null),
       ]);
       if (!STATE.vault) return;
       const prevIds = (STATE.vault.pending_requests || []).map(x => x.id).join(",");
@@ -196,7 +196,7 @@ function _ensureVaultPoll() {
 
 async function loadVault() {
   const [statusData] = await Promise.all([
-    fetch("/api/vault/status", { headers: _vaultOwnerAuthHeaders() }).then(r => r.json()),
+    fetch("/api/vault/status", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(r => r.json()),
     _refreshVaultNativeCaps(),
   ]);
   if (statusData && statusData.owner_session_valid === false) {
@@ -1690,7 +1690,7 @@ function _hydrateVaultThumbnails() {
     if (img.dataset.vThumbLoading === "1") continue;
     img.dataset.vThumbLoading = "1";
     const epoch = _vaultUrlEpoch;
-    fetch(url, { headers: _vaultOwnerAuthHeaders() })
+    fetch(url, { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" })
       .then(r => {
         if (!r || !r.ok || typeof r.blob !== "function") return null;
         return r.blob();
@@ -1827,6 +1827,7 @@ async function editVaultRec(recordId) {
   try {
     const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}`, {
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok || !j.record) {
@@ -2107,7 +2108,9 @@ async function saveVaultForm() {
   let r;
   try {
     r = await fetch("/api/vault/record", {
-      method: "POST", headers: _vaultOwnerHeaders(),
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
       body: JSON.stringify(reqBody),
     });
   } catch (err) {
@@ -2272,7 +2275,7 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
     }
     if (!cached && url && typeof fetch === "function") {
       const epoch = _vaultUrlEpoch;
-      fetch(url, { headers: _vaultOwnerAuthHeaders() })
+      fetch(url, { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" })
         .then(r => {
           if (!r || !r.ok || typeof r.blob !== "function") {
             const st = r ? r.status : 0;
@@ -2303,7 +2306,7 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
     body.innerHTML = `<div id="previewModalStatus" class="empty" style="padding:36px 20px;">正在解密加载文档预览…</div>`;
     if (url && typeof fetch === "function") {
       const epoch = _vaultUrlEpoch;
-      fetch(url, { headers: _vaultOwnerAuthHeaders() })
+      fetch(url, { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" })
         .then(r => {
           if (!r || !r.ok || typeof r.blob !== "function") {
             const st = r ? r.status : 0;
@@ -2411,6 +2414,7 @@ async function setVaultGlobalFieldTier(fieldKey, tier, label = "") {
   const r = await fetch("/api/vault/policy/field", {
     method: "POST",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify({ field_key: fieldKey, tier }),
   });
   if (!r.ok) {
@@ -2430,6 +2434,7 @@ async function setVaultRecordFieldTier(recordId, fieldKey, tier, label = "") {
   const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/tier`, {
     method: "POST",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify({ field_key: fieldKey, tier }),
   });
   if (!r.ok) {
@@ -2449,6 +2454,7 @@ async function toggleVaultRecordAutoBlind(recordId, enabled, label = "") {
   const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/auto-blind`, {
     method: "POST",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify({ enabled: Boolean(enabled) }),
   });
   if (!r.ok) {
@@ -2478,6 +2484,7 @@ async function removeVaultTrustedHost(originToRemove) {
   const r = await fetch("/api/vault/blind-settings", {
     method: "POST",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify({ trusted_hosts: nextHosts }),
   });
   if (!r.ok) {
@@ -2498,6 +2505,7 @@ async function setVaultBlindApprovalMode(mode) {
   const r = await fetch("/api/vault/blind-settings", {
     method: "POST",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify({ blind_approval_mode: mode }),
   });
   if (!r.ok) {
@@ -2522,7 +2530,12 @@ async function setVaultBlindApprovalMode(mode) {
 async function approveExtensionPairing(pairId, approve) {
   const pwInput = document.getElementById(`vpairPw_${pairId}`);
   const passphrase = pwInput ? pwInput.value : null;
-  if (approve && STATE.vault && STATE.vault.initialized && !STATE.vault.unlocked && !passphrase) {
+  if (
+    STATE.vault
+    && STATE.vault.initialized
+    && (!STATE.vault.unlocked || _needsVaultOwnerReauth(STATE.vault))
+    && !passphrase
+  ) {
     showToast("请先在上方输入主口令解锁资料库");
     const mainPw = document.getElementById("vaultPw");
     if (mainPw) {
@@ -2536,6 +2549,7 @@ async function approveExtensionPairing(pairId, approve) {
   const r = await fetch("/api/vault/extension/pair/approve", {
     method: "POST",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify(body),
   });
   if (!r.ok) {
@@ -2552,9 +2566,11 @@ async function revokeExtensionPairing() {
   const r = await fetch("/api/vault/extension/pair", {
     method: "DELETE",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
   });
   if (!r.ok) {
-    showToast("解除失败");
+    const j = await r.json().catch(() => ({}));
+    showToast("解除失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
     return;
   }
   await loadVault();
@@ -2565,7 +2581,7 @@ async function decideVaultRequest(reqId, approve) {
   if (!reqId || _VAULT_BUSY_REQ[reqId]) return;
   const pwInput = document.getElementById(`vreqPw_${reqId}`);
   const passphrase = pwInput ? pwInput.value : null;
-  if (approve && STATE.vault && !STATE.vault.unlocked && !passphrase) {
+  if (STATE.vault && (!STATE.vault.unlocked || _needsVaultOwnerReauth(STATE.vault)) && !passphrase) {
     showToast("请先在上方输入主口令解锁资料库");
     const mainPw = document.getElementById("vaultPw");
     if (mainPw) {
@@ -2596,6 +2612,7 @@ async function decideVaultRequest(reqId, approve) {
     const r = await fetch(`/api/vault/requests/${encodeURIComponent(reqId)}/decide`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
       body: JSON.stringify(body),
     });
     if (!r.ok) {
@@ -2627,7 +2644,10 @@ async function loadVaultAudit() {
   STATE.showVaultForm = false;
   _VAULT_EDITING_REC = null;
   _VAULT_AUDIT_SHOW_PREVIEW = false;
-  const r = await fetch("/api/vault/audit?limit=40").then(x => x.json());
+  const r = await fetch("/api/vault/audit?limit=40", {
+    headers: _vaultOwnerAuthHeaders(),
+    credentials: "same-origin",
+  }).then(x => x.json());
   _VAULT_AUDIT_ROWS = r.audit || [];
   renderVault();
   if (STATE.vault?.unlocked) await loadAutofillPreview();
@@ -2652,6 +2672,7 @@ async function toggleSubjectFieldAccess(fieldKey, allowDirect, label = "") {
       const r = await fetch(`/api/vault/record/${encodeURIComponent(m.record_id)}/tier`, {
         method: "POST",
         headers: _vaultOwnerHeaders(),
+        credentials: "same-origin",
         body: JSON.stringify({ field_key: fieldKey, tier }),
       });
       if (!r.ok) {
@@ -2687,7 +2708,12 @@ async function loadAutofillPreview() {
   const reqSeq = ++_vaultAutofillSeq;
   const subj = STATE.vaultSubject;
   const masked = Boolean(STATE.vaultMasked);
-  const res = await fetch(`/api/vault/autofill/${encodeURIComponent(subj)}?masked=${masked}`).then(r => r.json());
+  const resp = await fetch(`/api/vault/autofill/${encodeURIComponent(subj)}?masked=${masked}`, {
+    headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
+  });
+  if (resp && resp.ok === false) return;
+  const res = await resp.json();
   if (reqSeq !== _vaultAutofillSeq || !STATE.vault?.unlocked || STATE.vaultSubject !== subj || Boolean(STATE.vaultMasked) !== masked) {
     return;
   }
@@ -2850,7 +2876,9 @@ async function vaultAuth(mode) {
   const saveKeychain = Boolean(document.getElementById("vaultSaveKeychainCb")?.checked);
   const err = document.getElementById("vaultAuthErr");
   const r = await fetch(`/api/vault/${mode}`, {
-    method: "POST", headers: {"Content-Type": "application/json"},
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
     body: JSON.stringify({ passphrase: pw }),
   });
   const j = await r.json().catch(() => ({}));
@@ -2911,6 +2939,7 @@ async function runVaultDocDiscovery() {
     const r = await fetch("/api/vault/discover-docs", {
       method: "POST",
       headers: { "Content-Type": "application/json", ..._vaultOwnerAuthHeaders() },
+      credentials: "same-origin",
       body: JSON.stringify({
         query: (_VAULT_DISCOVERY_STATE.query || "").trim() || null,
         include_common_dirs: Boolean(_VAULT_DISCOVERY_STATE.includeCommonDirs),
@@ -2955,6 +2984,7 @@ async function importDiscoveredVaultDoc(candidateToken) {
     const r = await fetch("/api/vault/discover-docs/import", {
       method: "POST",
       headers: { "Content-Type": "application/json", ..._vaultOwnerAuthHeaders() },
+      credentials: "same-origin",
       body: JSON.stringify({
         candidate_token: candidateToken,
         create_record: true,
@@ -3008,7 +3038,8 @@ async function vaultLock(fullLock = false) {
   if (box) box.innerHTML = "";
   const r = await fetch("/api/vault/lock", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
     body: JSON.stringify({ full_lock: Boolean(fullLock) }),
   });
   if (!r.ok) { showToast("锁定请求失败，请重试"); return; }
@@ -3028,6 +3059,7 @@ async function _uploadSingleFileToRecord(recordId, file, opts = {}) {
       const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/attach`, {
         method: "POST",
         headers: _vaultOwnerAuthHeaders(),
+        credentials: "same-origin",
         body: fd,
       });
       if (!r.ok) {
@@ -3047,6 +3079,7 @@ async function _uploadSingleFileToRecord(recordId, file, opts = {}) {
     const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/attach`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
       body: JSON.stringify({
         filename: file.name,
         mime_type: file.type || "application/octet-stream",
@@ -3101,6 +3134,7 @@ async function saveVaultAttachmentMeta(attId) {
     const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
       method: "PATCH",
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
       body: JSON.stringify({ slot, label, access_tier }),
     });
     if (!r.ok) {
@@ -3121,7 +3155,7 @@ async function saveVaultAttachmentMeta(attId) {
 async function downloadVaultAttachment(url, filename = "attachment") {
   if (!url) return;
   try {
-    const r = await fetch(url, { headers: _vaultOwnerAuthHeaders() });
+    const r = await fetch(url, { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" });
     if (!r.ok || typeof r.blob !== "function") {
       const j = await r.json().catch(() => ({}));
       showToast("下载原件失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
@@ -3154,6 +3188,7 @@ async function deleteVaultAttachment(attId, displayName = "") {
   const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
     method: "DELETE",
     headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
   });
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
@@ -3184,6 +3219,7 @@ async function replaceVaultAttachment(recordId, oldAttId, slot, label, input, ac
     const delResp = await fetch(`/api/vault/attachment/${encodeURIComponent(oldAttId)}`, {
       method: "DELETE",
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
     });
     await loadVault();
     if (!delResp.ok) {
@@ -3198,7 +3234,11 @@ async function replaceVaultAttachment(recordId, oldAttId, slot, label, input, ac
 
 async function deleteVaultRec(recordId) {
   if (!confirm("确定删除该加密记录并擦除密文附件？")) return;
-  await fetch(`/api/vault/record/${encodeURIComponent(recordId)}`, { method: "DELETE", headers: _vaultOwnerHeaders() });
+  await fetch(`/api/vault/record/${encodeURIComponent(recordId)}`, {
+    method: "DELETE",
+    headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
+  });
   await loadVault();
   showToast("已删除加密记录");
 }
@@ -3223,6 +3263,7 @@ async function confirmVaultApiKeyProposal(proposalId, action = "create_new", tar
     const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/confirm`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
       body: JSON.stringify(body),
     });
     const j = await r.json().catch(() => ({}));
@@ -3263,11 +3304,15 @@ async function dismissVaultApiKeyProposal(proposalId) {
     const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
     });
+    const j = await r.json().catch(() => ({}));
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
     await loadVault().catch(() => renderVault());
     if (r.ok) {
       showToast("已忽略并从内存擦除候选 API Key");
+    } else if (r.status === 401 || r.status === 403) {
+      showToast("请先解锁资料库后再忽略候选 API Key：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
     } else {
       showToast("候选 API Key 已过期并清除");
     }
@@ -3284,6 +3329,10 @@ async function dismissVaultApiKeyProposal(proposalId) {
 }
 
 async function syncVaultReceipts() {
-  const res = await fetch("/api/vault/sync-receipts", { method: "POST", headers: _vaultOwnerHeaders() }).then(r => r.json());
+  const res = await fetch("/api/vault/sync-receipts", {
+    method: "POST",
+    headers: _vaultOwnerHeaders(),
+    credentials: "same-origin",
+  }).then(r => r.json());
   showToast(`已同步脱敏索引 · 新增 ${res.created || 0} 条，已有 ${res.existing || 0} 条`);
 }

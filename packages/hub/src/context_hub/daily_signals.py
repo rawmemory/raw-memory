@@ -9,7 +9,7 @@ from typing import Any
 
 from .curation_safety import citations
 from .dream_backfill import _TRIVIAL_ACK_RE, _is_im_chat_source, pack_episode_samples
-from .evidence_visibility import raw_scope_sql
+from .evidence_visibility import has_raw_blob_col, raw_scope_sql
 from .models import now_ms
 from .speaker_review import render_sample
 
@@ -140,6 +140,14 @@ def link_submitted_turns(
     if not clips:
         return set()
     now = now_ms()
+    has_blob = has_raw_blob_col(conn)
+    inline_only_sql = (
+        " AND c.body_blob_sha256 IS NULL AND r.body_blob_sha256 IS NULL"
+        " AND COALESCE(c.body_char_len, length(c.body_text)) BETWEEN 24 AND 600"
+        " AND COALESCE(r.body_char_len, length(r.body_text)) <= 600"
+        if has_blob
+        else ""
+    )
     rows = conn.execute(
         f"""SELECT c.id AS clip_id, r.id, r.t_start, r.source, r.actor, r.kind, r.body_text,
                    '' AS title, r.episode_id, length(c.body_text) AS copy_length
@@ -148,6 +156,7 @@ def link_submitted_turns(
               AND r.source='ai_chat' AND r.kind='chat_turn' AND r.deleted=0
               AND r.t_start BETWEEN c.t_start-60000 AND c.t_start+60000
               AND r.t_start BETWEEN ? AND ? AND {raw_scope_sql('r', at_ms=now)}
+              {inline_only_sql}
               AND length(c.body_text) BETWEEN 24 AND 600
               AND length(r.body_text) <= 600 AND substr(r.body_text,-length(c.body_text))=c.body_text
               AND (COALESCE(c.project,'')='' OR c.project=r.project)""",

@@ -97,7 +97,7 @@ model_policy:
   - 待整理情景数（`pending_episodes`）与现有 `project_profiles`
   - 疑似重复记忆（`duplicate_memory_candidates`）
   - 含相对时间词的记忆告警（`stale_relative_time_memories`）
-  - `MEMORY.md` 当前行数（硬上限 200 行）
+  - `memory/MEMORY.md` 当前行数（`plan-d-shallow` 硬上限 `<= 50` 行）
 
 ### Phase 2 · Gather Signal（提炼高信号情景）
 - 调用 `consolidate_memory(action="queue", limit=5)` 拉取待整理情景队列。
@@ -124,7 +124,7 @@ model_policy:
 以下规则仅适用于独立的 Wiki 目录整理任务。每日提取 JSON 不使用卡片模板。
 
 1. **台前零冗余（极简 5 类扁平卡片）**：
-   - 目录包含自动投影的 `MEMORY.md`（≤200 行 / ≤24 KB）以及按 `user` / `insight` / `feedback` / `project` / `reference` 五类命名的扁平语义 `.md` 卡片；
+   - 独立 Wiki 目录包含自动投影的 Wiki 索引 `MEMORY.md`（独立 Wiki 投影上限 ≤200 行 / ≤24 KB；主库 `plan-d-shallow` 热目录 `memory/MEMORY.md` 始终遵循 `<= 50` 行硬上限）以及按 `user` / `insight` / `feedback` / `project` / `reference` 五类命名的扁平语义 `.md` 卡片；
    - **正文禁止出现 `UP-/WF-/WM-/PD-` 流水号、禁止在句子中堆砌 26 位 `ev_...` 原始 ID、禁止方括号审计标签**；正文仅保留 1–3 段简洁人话与 `**Why:**` / `**How to apply:**`。
 2. **幕后全通道与 Vault 安全目录**：
    - 所有 L0 溯源锚点统一写在 YAML frontmatter `sources: [ev_...]` 中（覆盖全部 `shareable` 通道以及安全的 `source='vault' AND privacy_tier='redacted'` 目录回执，严禁触碰 `local_only` 或泄露明文 PII）；

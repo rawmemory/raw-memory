@@ -19,6 +19,7 @@ import os
 import stat
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -381,9 +382,14 @@ class _StagedInput:
     def ready(self, sink: HubSink, report: SyncReport, stats: dict[str, int]) -> bool:
         # The next file in this batch may take minutes to transcribe. Recheck
         # this one immediately before emission, including last-minute lockdowns.
+        file_name = str(self.manifest.get("fileName") or "").strip() or None
         if (_check_sidecar(self.path, self.previous, sink, report, self.transport)
                 and self.audio.current()
-                and self.assets == sibling_assets(self.path, inbox=self.transport == "cloudkit-inbox")):
+                and self.assets == sibling_assets(
+                    self.path,
+                    inbox=self.transport == "cloudkit-inbox",
+                    file_name=file_name,
+                )):
             return True
         _unverified_audio(self.manifest, sink, report, stats, self.recording_id, self.transport, protect=True)
         return False
@@ -578,7 +584,7 @@ class AudioCollector:
         self._download_requester = download_requester
         self._evict_requester = evict_requester
 
-        init_policy = self._effective_icloud_policy()
+        init_policy = self._effective_icloud_policy(backup_invalid=False)
         self.auto_download_icloud: bool | None = init_policy["auto_download_override"]
         self.icloud_auto_download_days: int | None = init_policy["recent_window_days"]
         self.max_icloud_downloads_per_sync: int = init_policy["max_downloads_per_sync"]
@@ -697,18 +703,18 @@ class AudioCollector:
             store_dir = getattr(getattr(sink, "store", None), "data_dir", None)
             if store_dir is not None:
                 cand = default_audio_icloud_config_path(Path(store_dir))
-                if cand.is_file():
+                if os.path.lexists(cand):
                     return cand
         if checkpoints is not None:
             cp_store_dir = getattr(getattr(checkpoints, "store", None), "data_dir", None)
             if cp_store_dir is not None:
                 cand = default_audio_icloud_config_path(Path(cp_store_dir))
-                if cand.is_file():
+                if os.path.lexists(cand):
                     return cand
             db_p = getattr(checkpoints, "db_path", None)
             if db_p is not None:
                 cand = default_audio_icloud_config_path(Path(db_p).parent)
-                if cand.is_file():
+                if os.path.lexists(cand):
                     return cand
         return None
 
@@ -716,8 +722,13 @@ class AudioCollector:
         self,
         sink: HubSink | None = None,
         checkpoints: CheckpointBackend | None = None,
+        *,
+        backup_invalid: bool = True,
     ) -> dict[str, Any]:
-        cfg = load_audio_icloud_config(self._resolve_config_path(sink, checkpoints))
+        cfg = load_audio_icloud_config(
+            self._resolve_config_path(sink, checkpoints),
+            backup_invalid=backup_invalid,
+        )
         auto_dl_override = self._resolve_auto_download_icloud(self._explicit_auto_download_icloud)
         if auto_dl_override is None and not cfg["auto_download_recent"]:
             auto_dl_override = False
@@ -826,7 +837,9 @@ class AudioCollector:
         all_custom_evicted = self._evict_requester is not None and evicted >= len(evict_items)
         for source_key, meta_path, st, cursor, audio_file in evict_items:
             if all_custom_evicted or local_file_stat(audio_file) is None:
-                updated_assets = sibling_assets(meta_path)
+                updated_assets = sibling_assets(
+                    meta_path, file_name=cursor.get("audio_file_name")
+                )
                 if all_custom_evicted:
                     updated_assets.pop(audio_file.suffix.lower(), None)
                 checkpoints.put(
@@ -910,12 +923,12 @@ class AudioCollector:
             if meta_is_local:
                 txt_path = canonical_meta.with_suffix(".txt")
                 txt_st = local_file_stat(txt_path)
-                if not self.upgrade_apple_transcripts and txt_st is not None and txt_st.st_size > 0:
-                    try:
-                        if txt_path.read_text(encoding="utf-8").strip():
-                            continue
-                    except (OSError, UnicodeError):
-                        pass
+                has_txt_text = False
+                if txt_st is not None and txt_st.st_size > 0:
+                    with suppress(OSError, UnicodeError):
+                        has_txt_text = bool(txt_path.read_text(encoding="utf-8").strip())
+                if not self.upgrade_apple_transcripts and has_txt_text:
+                    continue
                 try:
                     doc = json.loads(canonical_meta.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -925,7 +938,10 @@ class AudioCollector:
                     if type(raw_bc) is int and raw_bc > 0:
                         doc_byte_count = raw_bc
                     has_inline_text = bool(str(doc.get("transcript") or "").strip())
-                    if has_inline_text and not self.upgrade_apple_transcripts:
+                    human_verified = doc.get("humanVerified") is True
+                    if (has_inline_text or has_txt_text) and (
+                        human_verified or not self.upgrade_apple_transcripts
+                    ):
                         continue
                     try:
                         t_start = _parse_iso_or_ms(doc.get("startedAt"))
@@ -1092,7 +1108,7 @@ class AudioCollector:
             [p for p in inbox.glob("*.json") if p.is_file()] if inbox and inbox.is_dir() else []
         )
         icloud_info = []
-        policy = self._effective_icloud_policy()
+        policy = self._effective_icloud_policy(backup_invalid=False)
         win_days: int | None = policy["recent_window_days"]
         for ic_dir in self.paths.icloud_recordings_dirs:
             if ic_dir.is_dir():
@@ -1391,6 +1407,18 @@ class AudioCollector:
         )
         report.watermark = f"library_processed={len(processed)}/{len(rows)}"
 
+    @staticmethod
+    def _already_upgraded_asr(cursor: dict[str, Any], recording_id: str) -> bool:
+        """Return True if checkpoint already completed an offline ASR upgrade for `recording_id`."""
+        if not isinstance(cursor, dict):
+            return False
+        if cursor.get("recording_id") != recording_id or cursor.get("has_transcript") is not True:
+            return False
+        return bool(
+            cursor.get("asr_done") is True
+            or str(cursor.get("engine") or "").startswith("asr:")
+        )
+
     def _upgrade_due(self, cursor: dict[str, Any], transcriber: AudioTranscriber | None) -> bool:
         """A later opt-in or a newly available transcriber can upgrade a draft once."""
         assets = cursor.get("assets")
@@ -1479,17 +1507,32 @@ class AudioCollector:
             if upgrade and migrated >= self.max_segments_per_sync:
                 continue
             stem_key = meta_path.stem.lower() if case_insensitive_fs else meta_path.stem
-            if reusable and previous == audio_by_stem.get(stem_key, {}):
+            cp_fname = str(cursor.get("audio_file_name") or "").strip() or None
+            custom_stem = bool(
+                cp_fname
+                and (
+                    Path(cp_fname).stem.lower() != stem_key
+                    if case_insensitive_fs
+                    else Path(cp_fname).stem != stem_key
+                )
+            )
+            if reusable and not custom_stem and previous == audio_by_stem.get(stem_key, {}):
                 report.sources_unchanged += 1
                 continue
             # Confirm case and extension matching before doing any decoding.
-            assets = sibling_assets(meta_path, inbox=True)
+            assets = sibling_assets(meta_path, inbox=True, file_name=cp_fname)
             if reusable and previous == assets:
                 report.sources_unchanged += 1
                 continue
             try:
                 manifest = json.loads(meta_path.read_text(encoding="utf-8"))
                 rid = str(manifest.get("id") or meta_path.stem)
+                manifest_fname = str(manifest.get("fileName") or "").strip() or None
+                if manifest_fname and manifest_fname != cp_fname:
+                    assets = sibling_assets(meta_path, inbox=True, file_name=manifest_fname)
+                    if reusable and previous == assets:
+                        report.sources_unchanged += 1
+                        continue
                 t_start = _parse_iso_or_ms(manifest.get("startedAt"))
                 if not str(manifest.get("transcript") or "").strip():
                     _send_private_window(manifest, sink, report, rid, "record-for-agent/cloudkit-inbox")
@@ -1515,6 +1558,7 @@ class AudioCollector:
                     continue
                 original_apple = text or None
                 verified = bool(text) and manifest.get("humanVerified") is True
+                prior_upgraded = self._already_upgraded_asr(cursor, rid)
                 upgrade_draft = self.upgrade_apple_transcripts and transcriber is not None and not verified
                 # A completed legacy result can be reused only when the unchanged
                 # sidecar authenticates this very audio and recording identity.
@@ -1523,7 +1567,12 @@ class AudioCollector:
                     checkpoint = dict(
                         source_key=source_key, inode=st.st_ino, file_size=st.st_size,
                         mtime_ns=st.st_mtime_ns,
-                        cursor={**cursor, "assets": assets, "human_verified": verified},
+                        cursor={
+                            **cursor,
+                            "assets": assets,
+                            "human_verified": verified,
+                            **({"audio_file_name": manifest_fname} if manifest_fname else {}),
+                        },
                     )
                     staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "cloudkit-inbox")
                     pending.append((staged, None, checkpoint))
@@ -1534,16 +1583,24 @@ class AudioCollector:
                 speech_s: float | None = None
                 estimated_snr: float | None = None
                 ran_asr = False
+                audio_unchanged = bool(
+                    audio_file is not None
+                    and prior_upgraded
+                    and isinstance(previous, dict)
+                    and previous.get(audio_file.suffix.lower()) == assets.get(audio_file.suffix.lower())
+                )
 
                 needs_asr = bool(
-                    audio_file is not None and (not text or (
+                    audio_file is not None
+                    and not audio_unchanged
+                    and (not text or (
                         self.upgrade_apple_transcripts and manifest.get("humanVerified") is not True
                     ))
                 )
                 if needs_asr and transcriber is None:
-                    if not text:
-                        # No transcript and no transcriber available yet: leave un-checkpointed so
-                        # future runs automatically transcribe once ASR is ready.
+                    if not text or prior_upgraded:
+                        # No transcript (or an already-completed ASR upgrade that must not be
+                        # downgraded back to a draft) and no transcriber available yet.
                         stats["skipped_no_asr"] += 1
                         continue
                 elif needs_asr and transcriber is not None and audio_file is not None:
@@ -1570,9 +1627,28 @@ class AudioCollector:
                     except Exception as exc:  # noqa: BLE001
                         report.skipped_errors += 1
                         report.errors.append(f"inbox-asr: {type(exc).__name__}")
-                        if not text:
-                            # ASR failed without fallback transcript: skip checkpointing so next sync retries
+                        if not text or prior_upgraded:
+                            # ASR failed without fallback transcript (or would downgrade an existing ASR upgrade)
                             continue
+
+                # Never downgrade an already-completed SenseVoice/ASR upgrade back to an Apple draft
+                # when audio is removed/evicted, sidecar mtime shifts, or ASR is unavailable.
+                if prior_upgraded and not ran_asr and not verified:
+                    if _check_sidecar(meta_path, st, sink, report, "cloudkit-inbox"):
+                        checkpoints.put(
+                            self.name,
+                            source_key,
+                            inode=st.st_ino,
+                            file_size=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                            cursor={
+                                **cursor,
+                                "assets": assets,
+                                **({"audio_file_name": manifest_fname} if manifest_fname else {}),
+                            },
+                        )
+                    report.sources_unchanged += 1
+                    continue
 
                 if not text.strip() and not ran_asr:
                     # Neither metadata transcript nor completed ASR (e.g., sidecar landed before audio file)
@@ -1612,6 +1688,7 @@ class AudioCollector:
                         "asr_done": ran_asr,
                         "human_verified": verified,
                         "has_transcript": bool(text.strip()),
+                        **({"audio_file_name": manifest_fname} if manifest_fname else {}),
                     },
                 )
                 staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "cloudkit-inbox")
@@ -1747,15 +1824,17 @@ class AudioCollector:
             st = local_file_stat(meta_path)
             if st is None:
                 continue
-            assets = sibling_assets(meta_path)
+            prior_cursor = (cp or {}).get("cursor") or {}
+            cp_fname = str(prior_cursor.get("audio_file_name") or "").strip() or None
+            assets = sibling_assets(meta_path, file_name=cp_fname)
             if (
                 cp
-                and (cp.get("cursor") or {}).get("assets") == assets
-                and not self._upgrade_due(cp.get("cursor") or {}, transcriber)
+                and prior_cursor.get("assets") == assets
+                and not self._upgrade_due(prior_cursor, transcriber)
                 and not (
-                    ((cp.get("cursor") or {}).get("skipped") == "silence_vad"
-                     or (cp.get("cursor") or {}).get("has_transcript") is False)
-                    and not (cp.get("cursor") or {}).get("privacy_checked")
+                    (prior_cursor.get("skipped") == "silence_vad"
+                     or prior_cursor.get("has_transcript") is False)
+                    and not prior_cursor.get("privacy_checked")
                 )
                 and int(cp.get("inode") or 0) == st.st_ino
                 and int(cp.get("file_size") or 0) == st.st_size
@@ -1763,7 +1842,7 @@ class AudioCollector:
             ):
                 # Upgrade a formerly suppressed checkpoint once, without replaying
                 # ASR, touching the audio, or creating an extra observation.
-                cursor = cp.get("cursor") or {}
+                cursor = prior_cursor
                 if not cursor.get("coverage_checked") and (
                     cursor.get("dedup_superseded_by") or cursor.get("skipped") == "silence_vad"
                     or cursor.get("has_transcript") is False
@@ -1797,9 +1876,15 @@ class AudioCollector:
                     and not cursor.get("evicted_after_ingest")
                     and self._is_day_eligible_for_evict(meta_path.parent.name, keep_local_days)
                 ):
-                    for ext in (".m4a", ".caf"):
-                        cand_audio = meta_path.with_suffix(ext)
-                        if not cand_audio.is_symlink() and local_file_stat(cand_audio) is not None:
+                    evict_candidates = [meta_path.with_suffix(".m4a"), meta_path.with_suffix(".caf")]
+                    if cp_fname:
+                        evict_candidates.append(meta_path.parent / Path(cp_fname).name)
+                    for cand_audio in evict_candidates:
+                        if (
+                            cand_audio.suffix.lower() in (".m4a", ".caf")
+                            and not cand_audio.is_symlink()
+                            and local_file_stat(cand_audio) is not None
+                        ):
                             deferred_evict_items.append(
                                 (source_key, meta_path, st, dict(cursor), cand_audio)
                             )
@@ -1816,6 +1901,9 @@ class AudioCollector:
                 ):
                     raise ValueError("missing segment identity")
                 rid = manifest["id"].strip()
+                manifest_fname = str(manifest.get("fileName") or "").strip() or None
+                if manifest_fname and manifest_fname != cp_fname:
+                    assets = sibling_assets(meta_path, file_name=manifest_fname)
                 t_start = _parse_iso_or_ms(manifest.get("startedAt"))
                 t_end = _parse_iso_or_ms(manifest.get("endedAt")) or t_start
                 if t_start <= 0 or t_end < t_start:
@@ -1887,14 +1975,25 @@ class AudioCollector:
                 estimated_snr: float | None = None
                 ran_asr = False
                 original_apple = text or None
+                verified = bool(original_apple) and manifest.get("humanVerified") is True
+                prior_upgraded = self._already_upgraded_asr(prior_cursor, rid)
+                prev_assets = prior_cursor.get("assets")
+                audio_unchanged = bool(
+                    audio_file is not None
+                    and prior_upgraded
+                    and isinstance(prev_assets, dict)
+                    and prev_assets.get(audio_file.suffix.lower()) == assets.get(audio_file.suffix.lower())
+                )
 
                 needs_asr = bool(
-                    audio_file is not None and (not text or (
+                    audio_file is not None
+                    and not audio_unchanged
+                    and (not text or (
                         self.upgrade_apple_transcripts and manifest.get("humanVerified") is not True
                     ))
                 )
                 if needs_asr and transcriber is None:
-                    if not text:
+                    if not text or prior_upgraded:
                         stats["skipped_no_asr"] += 1
                         continue
                 elif needs_asr and transcriber is not None and audio_file is not None:
@@ -1921,8 +2020,28 @@ class AudioCollector:
                     except Exception as exc:  # noqa: BLE001
                         report.skipped_errors += 1
                         report.errors.append(f"icloud-asr: {type(exc).__name__}")
-                        if not text:
+                        if not text or prior_upgraded:
                             continue
+
+                # Never downgrade an already-completed SenseVoice/ASR upgrade back to an Apple draft
+                # when audio is evicted (Optimize Mac Storage / Remove Download / async brctl evict),
+                # sidecar mtime updates, or ASR is unavailable.
+                if prior_upgraded and not ran_asr and not verified:
+                    if _check_sidecar(meta_path, st, sink, report, "icloud-drive"):
+                        checkpoints.put(
+                            self.name,
+                            source_key,
+                            inode=st.st_ino,
+                            file_size=st.st_size,
+                            mtime_ns=st.st_mtime_ns,
+                            cursor={
+                                **prior_cursor,
+                                "assets": assets,
+                                **({"audio_file_name": manifest_fname} if manifest_fname else {}),
+                            },
+                        )
+                    report.sources_unchanged += 1
+                    continue
 
                 staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "icloud-drive")
                 if not text.strip() and not ran_asr:
@@ -2016,7 +2135,8 @@ class AudioCollector:
                         "assets": assets,
                         "engine": f"asr:{asr_res.engine}" if ran_asr else engine,
                         "asr_done": ran_asr,
-                        "human_verified": bool(original_apple) and manifest.get("humanVerified") is True,
+                        "human_verified": verified,
+                        "audio_file_name": manifest_fname,
                     }
                 )
             except Exception as exc:  # noqa: BLE001
@@ -2085,6 +2205,7 @@ class AudioCollector:
                 "has_transcript": True,
                 "audio_verified": bool(win.get("audio_verified")),
                 "l0_committed": bool(l0_committed),
+                **({"audio_file_name": win["audio_file_name"]} if win.get("audio_file_name") else {}),
             }
             checkpoints.put(
                 self.name,

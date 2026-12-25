@@ -32,6 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from context_hub.atomic_io import atomic_write_json
 from context_hub.models import now_ms
 from context_hub.store import HubStore
 from context_hub.tokenizer import fts_match_query
@@ -299,7 +300,6 @@ def create_workbench_app(
     app.state.plugin_mgr = plugin_mgr
     app.state.knowledge_store = knowledge_store
     app.add_middleware(WorkbenchDiagnosticsMiddleware, data_dir=root)
-    app.add_middleware(LocalhostSecurityMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -312,6 +312,9 @@ def create_workbench_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Register LocalhostSecurityMiddleware LAST so it runs OUTERMOST and rejects
+    # unauthorized Host/Origin preflights (OPTIONS) before CORSMiddleware responds.
+    app.add_middleware(LocalhostSecurityMiddleware)
     ch_vault_router = build_channels_and_vault_router(
         root,
         store,
@@ -514,7 +517,7 @@ def create_workbench_app(
                 content={"ok": False, "error": f"个人评测集格式有误：{exc}"},
             )
         data = report.model_dump()
-        p_res_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(p_res_path, data)
         diff = compute_benchmark_diff(data, prev)
         return {"report": data, "diff": diff}
 

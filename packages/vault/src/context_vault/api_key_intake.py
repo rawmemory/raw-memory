@@ -328,6 +328,10 @@ def clamp_proposal_ttl_seconds(raw_sec: int | None) -> int:
     return max(MIN_PROPOSAL_TTL_SEC, min(int(raw_sec), MAX_PROPOSAL_TTL_SEC))
 
 
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
 def _is_blocked_ip(host: str) -> bool:
     clean = (host or "").strip().strip("[]").split("%", 1)[0]
     if not clean:
@@ -336,9 +340,26 @@ def _is_blocked_ip(host: str) -> bool:
         addr = ipaddress.ip_address(clean)
     except ValueError:
         return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return not addr.ipv4_mapped.is_global
-    return not addr.is_global
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_blocked_ip(str(addr.ipv4_mapped))
+        if addr in _NAT64_WELL_KNOWN_NET or addr in _NAT64_LOCAL_NET:
+            return True
+        if addr.sixtofour is not None and _is_blocked_ip(str(addr.sixtofour)):
+            return True
+        if addr.teredo is not None:
+            server_ip, client_ip = addr.teredo
+            if _is_blocked_ip(str(server_ip)) or _is_blocked_ip(str(client_ip)):
+                return True
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+        or not addr.is_global
+    )
 
 
 def _is_web_password_manager_url(raw_url: str | None) -> bool:

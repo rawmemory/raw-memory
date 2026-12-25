@@ -164,6 +164,42 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   clipPrivacyTier: 'auto',
 };
 
+export const LOCAL_HUB = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+export function isLocalHubUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim().replace(/\/$/, '');
+  if (!LOCAL_HUB.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === 'http:' &&
+      parsed.pathname === '/' &&
+      !parsed.search &&
+      !parsed.hash &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeLocalHubPageUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return (
+      parsed.protocol === 'http:' &&
+      !parsed.username &&
+      !parsed.password &&
+      LOCAL_HUB.test(parsed.origin)
+    );
+  } catch {
+    return false;
+  }
+}
+
 // Missing keys are valid on an upgrade. A damaged opt-out or blocked list is
 // never an instruction to collect with permissive defaults.
 export function parseSettings(value: unknown): ExtensionSettings | null {
@@ -177,6 +213,9 @@ export function parseSettings(value: unknown): ExtensionSettings | null {
       ![next.ownerToken, next.browserLabel, next.hubUrl].every(v => typeof v === 'string') ||
       !['auto', 'local_only', 'shareable'].includes(next.clipPrivacyTier || '') ||
       !Number.isSafeInteger(next.minDwellMs) || next.minDwellMs < 0) return null;
+  next.hubUrl = isLocalHubUrl(next.hubUrl)
+    ? next.hubUrl.trim().replace(/\/$/, '')
+    : DEFAULT_SETTINGS.hubUrl;
   return next;
 }
 

@@ -181,7 +181,6 @@ final class EngineManager {
     private var workbenchProcess: Process?
     private var collectorProcess: Process?
     private var collectorIntervalSec: Int = 60
-    private let collectorsLock = NSLock()
     private var collectorsStartTask: Task<Void, Never>?
     private let processStateLock = NSLock()
     private let logQueue = DispatchQueue(label: "app.rawmemory.desktop.diagnostic-log", qos: .utility)
@@ -194,18 +193,30 @@ final class EngineManager {
     private let session: URLSession
     private let syncSession: URLSession
     private var isBootingEngine: Bool = false
-    private(set) var hostMode: String = "unknown"
+    private var _hostMode: String = "unknown"
+
+    var hostMode: String {
+        processStateLock.withLock { _hostMode }
+    }
+
+    private func setHostMode(_ mode: String) {
+        processStateLock.withLock { _hostMode = mode }
+    }
 
     var baseURL: URL {
         URL(string: "http://127.0.0.1:\(port)")!
     }
 
     var isAppOwned: Bool {
-        (workbenchProcess?.isRunning == true) || hostMode == "app-owned"
+        processStateLock.withLock {
+            (workbenchProcess?.isRunning == true) || _hostMode == "app-owned"
+        }
     }
 
     var isCollectorsRunning: Bool {
-        collectorProcess?.isRunning == true
+        processStateLock.withLock {
+            collectorProcess?.isRunning == true
+        }
     }
 
     init(dataDir: URL? = nil, port: Int = 8765) {
@@ -262,7 +273,7 @@ final class EngineManager {
             }
             let mode = (obj["engine_host_mode"] as? String) ?? "standalone"
             let pid = obj["pid"] as? Int
-            self.hostMode = mode
+            self.setHostMode(mode)
             return EngineHealth(ok: true, hostMode: mode, pid: pid, service: service)
         } catch {
             return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "")
@@ -276,19 +287,34 @@ final class EngineManager {
     /// Ensure Workbench (:8765) is running and preferably owned by RawMemoryApp so macOS TCC
     /// attributes all child process & plugin permissions to "Raw Memory" rather than "python3.12".
     func ensureRunning(preferAppOwned: Bool = true) async -> Bool {
-        if isAppShuttingDown() {
+        enum BootDecision {
+            case shuttingDown
+            case alreadyBooting
+            case acquired
+        }
+        let decision: BootDecision = processStateLock.withLock {
+            if isShuttingDown { return .shuttingDown }
+            if isBootingEngine { return .alreadyBooting }
+            isBootingEngine = true
+            return .acquired
+        }
+        switch decision {
+        case .shuttingDown:
             return false
-        }
-        if isBootingEngine {
+        case .alreadyBooting:
             return await waitForHealth()
+        case .acquired:
+            break
         }
-        isBootingEngine = true
-        defer { isBootingEngine = false }
+        defer {
+            processStateLock.withLock { isBootingEngine = false }
+        }
 
         let initial = await fetchHealth()
         if initial.ok {
-            if workbenchProcess?.isRunning == true || initial.hostMode == "app-owned" {
-                hostMode = "app-owned"
+            let ownedRunning = processStateLock.withLock { workbenchProcess?.isRunning == true }
+            if ownedRunning || initial.hostMode == "app-owned" {
+                setHostMode("app-owned")
                 await ensureCollectorsRunning()
                 return true
             }
@@ -301,11 +327,11 @@ final class EngineManager {
                 await bootoutLaunchAgent(Self.workbenchAgentLabel)
                 let released = await waitUntilPortReleased(maxAttempts: 24)
                 if !released {
-                    hostMode = initial.hostMode
+                    setHostMode(initial.hostMode)
                     return true
                 }
             } else {
-                hostMode = initial.hostMode
+                setHostMode(initial.hostMode)
                 return true
             }
         }
@@ -323,7 +349,7 @@ final class EngineManager {
         let spawned = processStateLock.withLock { workbenchProcess }
         let ok = await waitForHealth(ownedProcess: spawned)
         if ok {
-            hostMode = "app-owned"
+            setHostMode("app-owned")
             await ensureCollectorsRunning()
         }
         return ok
@@ -340,10 +366,10 @@ final class EngineManager {
     }
 
     private func acquireOrCreateCollectorsStartTask() -> Task<Void, Never>? {
-        if isAppShuttingDown() {
-            return nil
-        }
-        return collectorsLock.withLock {
+        return processStateLock.withLock {
+            if isShuttingDown {
+                return nil
+            }
             if let existing = collectorsStartTask {
                 return existing
             }
@@ -353,18 +379,20 @@ final class EngineManager {
             let task = Task { [weak self] in
                 guard let self else { return }
                 defer { self.clearCollectorsStartTask() }
-                guard !self.isAppShuttingDown(),
-                      self.collectorProcess?.isRunning != true,
+                guard !Task.isCancelled,
+                      !self.isAppShuttingDown(),
+                      !self.isCollectorsRunning,
                       let bin = self.runtimeBin("raw-collectors")
                 else { return }
                 if await self.isLaunchAgentLoaded(Self.collectorsAgentLabel) {
                     await self.bootoutLaunchAgent(Self.collectorsAgentLabel)
                     for _ in 0..<10 {
+                        if Task.isCancelled || self.isAppShuttingDown() { return }
                         if !(await self.isLaunchAgentLoaded(Self.collectorsAgentLabel)) { break }
                         try? await Task.sleep(nanoseconds: 150_000_000)
                     }
                 }
-                if !self.isAppShuttingDown(), self.collectorProcess?.isRunning != true {
+                if !Task.isCancelled, !self.isAppShuttingDown(), !self.isCollectorsRunning {
                     _ = self.spawnOwnedCollectors(bin: bin)
                 }
             }
@@ -374,7 +402,7 @@ final class EngineManager {
     }
 
     private func clearCollectorsStartTask() {
-        collectorsLock.withLock {
+        processStateLock.withLock {
             collectorsStartTask = nil
         }
     }
@@ -382,13 +410,21 @@ final class EngineManager {
     /// Re-apply collector polling interval when macOS Low Power Mode changes.
     func syncCollectorsPowerMode(lowPowerMode: Bool) async {
         let targetInterval = lowPowerMode ? 180 : 60
-        guard isAppOwned,
-              let proc = collectorProcess,
-              proc.isRunning,
-              collectorIntervalSec != targetInterval
-        else { return }
-        markIntentionalStop(proc)
-        terminateProcessGracefully(proc)
+        let existing: Process? = processStateLock.withLock {
+            let owned = (workbenchProcess?.isRunning == true) || _hostMode == "app-owned"
+            guard owned,
+                  !isShuttingDown,
+                  let proc = collectorProcess,
+                  proc.isRunning,
+                  collectorIntervalSec != targetInterval
+            else { return nil }
+            if proc.processIdentifier > 0 {
+                intentionalStopPids.insert(proc.processIdentifier)
+            }
+            return proc
+        }
+        guard let proc = existing else { return }
+        await terminateProcessGracefullyAsync(proc)
         processStateLock.withLock {
             if collectorProcess === proc {
                 collectorProcess = nil
@@ -428,7 +464,7 @@ final class EngineManager {
             return p
         }
         if let p = existing, p.isRunning {
-            terminateProcessGracefully(p)
+            await terminateProcessGracefullyAsync(p)
             _ = await waitUntilPortReleased(maxAttempts: 16)
         }
         return await ensureRunning(preferAppOwned: true)
@@ -758,13 +794,34 @@ final class EngineManager {
             self?.handleOwnedWorkbenchExit(terminated)
         }
 
+        let shouldAbortBeforeSpawn: Bool = processStateLock.withLock {
+            isShuttingDown || (workbenchProcess?.isRunning == true)
+        }
+        if shouldAbortBeforeSpawn {
+            proc.terminationHandler = nil
+            try? outFH?.close()
+            try? errFH?.close()
+            return false
+        }
+
         do {
             try proc.run()
-            processStateLock.withLock {
+            let abortedAfterSpawn: Bool = processStateLock.withLock {
+                if isShuttingDown {
+                    if proc.processIdentifier > 0 {
+                        intentionalStopPids.insert(proc.processIdentifier)
+                    }
+                    return true
+                }
                 self.workbenchProcess = proc
+                return false
             }
             try? outFH?.close()
             try? errFH?.close()
+            if abortedAfterSpawn {
+                terminateProcessGracefully(proc)
+                return false
+            }
             return true
         } catch {
             proc.terminationHandler = nil
@@ -796,14 +853,35 @@ final class EngineManager {
             self?.handleOwnedCollectorsExit(terminated)
         }
 
+        let shouldAbortBeforeSpawn: Bool = processStateLock.withLock {
+            isShuttingDown || (collectorProcess?.isRunning == true)
+        }
+        if shouldAbortBeforeSpawn {
+            proc.terminationHandler = nil
+            try? outFH?.close()
+            try? errFH?.close()
+            return false
+        }
+
         do {
             try proc.run()
-            processStateLock.withLock {
+            let abortedAfterSpawn: Bool = processStateLock.withLock {
+                if isShuttingDown {
+                    if proc.processIdentifier > 0 {
+                        intentionalStopPids.insert(proc.processIdentifier)
+                    }
+                    return true
+                }
                 self.collectorProcess = proc
                 self.collectorIntervalSec = intervalInt
+                return false
             }
             try? outFH?.close()
             try? errFH?.close()
+            if abortedAfterSpawn {
+                terminateProcessGracefully(proc)
+                return false
+            }
             return true
         } catch {
             proc.terminationHandler = nil
@@ -912,6 +990,22 @@ final class EngineManager {
         return false
     }
 
+    private func terminateProcessGracefullyAsync(_ proc: Process) async {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(1.5)
+        while proc.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+            let killDeadline = Date().addingTimeInterval(0.6)
+            while proc.isRunning && Date() < killDeadline {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+    }
+
     private func terminateProcessGracefully(_ proc: Process) {
         guard proc.isRunning else { return }
         proc.terminate()
@@ -931,6 +1025,8 @@ final class EngineManager {
     func stopOwnedProcesses() {
         let procs: (collector: Process?, workbench: Process?) = processStateLock.withLock {
             isShuttingDown = true
+            collectorsStartTask?.cancel()
+            collectorsStartTask = nil
             workbenchRespawnTask?.cancel()
             workbenchRespawnTask = nil
             collectorRespawnTask?.cancel()

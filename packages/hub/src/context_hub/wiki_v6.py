@@ -493,14 +493,17 @@ def lint_wiki_v6(
     errors: list[str] = []
     warnings: list[str] = []
 
-    if not wiki_dir.is_dir():
+    if wiki_dir.is_symlink() or not wiki_dir.is_dir():
         return {"ok": False, "errors": [f"MISSING_WIKI_DIR: {wiki_dir}"], "warnings": []}
-    if not db_path.is_file():
+    if db_path.is_symlink() or not db_path.is_file():
         return {"ok": False, "errors": [f"MISSING_DATABASE: {db_path}"], "warnings": []}
 
+    wiki_root = wiki_dir.resolve()
     md_files = sorted(wiki_dir.glob("*.md"))
     mem_path = wiki_dir / "MEMORY.md"
-    if not mem_path.is_file() or mem_path.stat().st_size == 0:
+    if mem_path.is_symlink():
+        errors.append("SYMLINK_FORBIDDEN: MEMORY.md")
+    elif not mem_path.is_file() or mem_path.stat().st_size == 0:
         errors.append("MISSING_MEMORY_MD")
 
     cards = [f for f in md_files if f.name not in ("MEMORY.md", "_dream_audit.md")]
@@ -512,6 +515,10 @@ def lint_wiki_v6(
     by_type: Counter[str] = Counter()
 
     for f in md_files:
+        if f.is_symlink():
+            if f.name != "MEMORY.md":
+                errors.append(f"SYMLINK_FORBIDDEN: {f.name}")
+            continue
         text = f.read_text(encoding="utf-8")
         fm, body = parse_card_frontmatter(text)
         sens_tags = detect_outbound_sensitive(text)
@@ -521,7 +528,22 @@ def lint_wiki_v6(
         for target in MD_LINK_RE.findall(body):
             if target.startswith(("http://", "https://", "mailto:", "file://")):
                 continue
-            if not (f.parent / target).resolve().exists():
+            clean_target = target.split("#", 1)[0].split("?", 1)[0]
+            if not clean_target:
+                continue
+            raw_target = f.parent / clean_target
+            try:
+                resolved_target = raw_target.resolve()
+            except OSError:
+                errors.append(f"BROKEN_LINK: {f.name} -> {target}")
+                continue
+            if not resolved_target.is_relative_to(wiki_root):
+                errors.append(f"LINK_ESCAPES_WIKI_DIR: {f.name} -> {target}")
+                continue
+            if raw_target.is_symlink():
+                errors.append(f"SYMLINK_LINK_FORBIDDEN: {f.name} -> {target}")
+                continue
+            if not resolved_target.exists():
                 errors.append(f"BROKEN_LINK: {f.name} -> {target}")
 
         if f.name in ("MEMORY.md", "_dream_audit.md"):
@@ -576,39 +598,53 @@ def lint_wiki_v6(
             if m_rel:
                 warnings.append(f"RELATIVE_DATE `{m_rel.group(0)}` in {f.name}:{idx}")
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    from contextlib import closing
+
+    from .blob_store import BlobStore
+    from .evidence_visibility import has_raw_blob_col, resolve_raw_body
+
+    blobs = BlobStore(db_path.resolve().parent / "blobs", create=False)
     verified_clean = 0
     sources_by_channel: Counter[str] = Counter()
-    for eid in sorted(all_evs):
-        row = conn.execute(
-            "SELECT source, privacy_tier, deleted, kind, body_text FROM raw_events WHERE id=?",
-            (eid,),
-        ).fetchone()
-        if row is None:
-            errors.append(f"PHANTOM_SOURCE: {eid}")
-        elif int(row[2] or 0) != 0:
-            errors.append(f"DELETED_SOURCE: {eid}")
-        else:
-            src, tier, _, kind, body_text = row
-            allowed_vault = src == "vault" and tier == "redacted" and kind == "vault_receipt"
-            if tier != "shareable" and not allowed_vault:
-                errors.append(f"DISALLOWED_PRIVACY_TIER: {eid} ({src}/{tier})")
-            elif detect_outbound_sensitive(body_text or ""):
-                errors.append(f"SENSITIVE_L0_SOURCE: {eid}")
-            else:
-                verified_clean += 1
-                sources_by_channel[src] += 1
-
     verified_decs = 0
-    for did in sorted(all_decs):
-        row = conn.execute("SELECT status FROM decisions WHERE id=?", (did,)).fetchone()
-        if row is None or row[0] != "active":
-            errors.append(f"INACTIVE_OR_MISSING_DECISION: {did}")
-        else:
-            verified_decs += 1
-    conn.close()
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        has_blob = has_raw_blob_col(conn)
+        blob_col = ", body_blob_sha256" if has_blob else ", NULL AS body_blob_sha256"
+        for eid in sorted(all_evs):
+            row = conn.execute(
+                f"SELECT source, privacy_tier, deleted, kind, body_text{blob_col}, event_json "
+                "FROM raw_events WHERE id=?",
+                (eid,),
+            ).fetchone()
+            if row is None:
+                errors.append(f"PHANTOM_SOURCE: {eid}")
+            elif int(row[2] or 0) != 0:
+                errors.append(f"DELETED_SOURCE: {eid}")
+            else:
+                src, tier, _, kind, body_text, blob_sha, ev_json = row
+                allowed_vault = src == "vault" and tier == "redacted" and kind == "vault_receipt"
+                if tier != "shareable" and not allowed_vault:
+                    errors.append(f"DISALLOWED_PRIVACY_TIER: {eid} ({src}/{tier})")
+                else:
+                    full_body = resolve_raw_body(
+                        body_text, blob_sha, blobs, event_json=ev_json, strict=True
+                    )
+                    if full_body is None:
+                        errors.append(f"MISSING_OR_CORRUPT_BLOB: {eid}")
+                    elif detect_outbound_sensitive(full_body):
+                        errors.append(f"SENSITIVE_L0_SOURCE: {eid}")
+                    else:
+                        verified_clean += 1
+                        sources_by_channel[src] += 1
 
-    mem_text = mem_path.read_text(encoding="utf-8") if mem_path.is_file() else ""
+        for did in sorted(all_decs):
+            row = conn.execute("SELECT status FROM decisions WHERE id=?", (did,)).fetchone()
+            if row is None or row[0] != "active":
+                errors.append(f"INACTIVE_OR_MISSING_DECISION: {did}")
+            else:
+                verified_decs += 1
+
+    mem_text = mem_path.read_text(encoding="utf-8") if (mem_path.is_file() and not mem_path.is_symlink()) else ""
     mem_lines = len(mem_text.splitlines())
     mem_bytes = len(mem_text.encode("utf-8"))
     if mem_lines > MEMORY_INDEX_MAX_LINES or mem_bytes > MEMORY_INDEX_MAX_BYTES:

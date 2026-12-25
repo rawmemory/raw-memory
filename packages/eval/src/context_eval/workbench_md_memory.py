@@ -23,6 +23,8 @@ from context_hub.evidence_visibility import has_private_evidence, ordinary_sourc
 from context_hub.md_memory import (
     ARCHIVE_DIR,
     MEMORY_TOC_MAX_LINES,
+    VALID_KINDS,
+    MarkdownCard,
     MarkdownConflictError,
     MarkdownMemoryStore,
 )
@@ -73,6 +75,132 @@ class MdCardDeleteIn(BaseModel):
 class MdRevealIn(BaseModel):
     rel_path: str | None = Field(default=None, max_length=240)
     mode: Literal["finder", "editor"] = "finder"
+
+
+def md_memory_dir_signature(root: Path) -> tuple[bool, int, int, int, int, int, int]:
+    """Lightweight stat signature over `<data_dir>/memory/` for read-cache invalidation."""
+    if not is_markdown_memory_active(root):
+        return (False, 0, 0, 0, 0, 0, 0)
+    mem_dir = memory_root_dir(root)
+    toc_m, toc_s = 0, 0
+    man_m, man_s = 0, 0
+    max_m, cnt = 0, 0
+    with contextlib.suppress(OSError):
+        st = (mem_dir / "MEMORY.md").lstat()
+        toc_m, toc_s = int(st.st_mtime_ns), int(st.st_size)
+    with contextlib.suppress(OSError):
+        st = (mem_dir / ".raw-memory-manifest.json").lstat()
+        man_m, man_s = int(st.st_mtime_ns), int(st.st_size)
+    for sub in ("user", "projects", "decisions"):
+        sub_dir = mem_dir / sub
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        with contextlib.suppress(OSError):
+            for p in sub_dir.rglob("*.md"):
+                if p.is_symlink():
+                    continue
+                st = p.lstat()
+                cnt += 1
+                m_ns = int(st.st_mtime_ns)
+                if m_ns > max_m:
+                    max_m = m_ns
+    return (True, toc_m, toc_s, man_m, man_s, max_m, cnt)
+
+
+def md_card_timestamp_ms(card: MarkdownCard, mem_root: Path | None = None) -> int:
+    """Resolve a Markdown card's update timestamp in epoch milliseconds."""
+    raw_upd = (card.updated_at or "").strip()
+    if raw_upd:
+        with contextlib.suppress(ValueError):
+            dt = datetime.datetime.fromisoformat(raw_upd.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.UTC)
+            return int(dt.timestamp() * 1000)
+    raw_asof = (card.as_of or "").strip()
+    if raw_asof:
+        with contextlib.suppress(ValueError):
+            d = datetime.date.fromisoformat(raw_asof[:10])
+            dt = datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.UTC)
+            return int(dt.timestamp() * 1000)
+    if mem_root is not None:
+        with contextlib.suppress(OSError):
+            st = (mem_root / card.rel_path).lstat()
+            return int(st.st_mtime * 1000)
+    return 0
+
+
+def mirror_to_markdown_store(
+    store: HubStore,
+    root: Path,
+    *,
+    title: str,
+    body: str,
+    kind: str,
+    card_id: str | None = None,
+    project: str | None = None,
+    privacy_tier: str = "shareable",
+    tags: list[str] | None = None,
+    evidence_ids: list[str] | None = None,
+    expires_at_ms: int | None = None,
+    author: str = "owner",
+) -> dict[str, Any] | None:
+    """Mirror a shareable/redacted owner-promoted memory or decision into MarkdownMemoryStore when active."""
+    if not is_markdown_memory_active(root):
+        return None
+    tier = (privacy_tier or "local_only").strip().lower()
+    if tier not in {"shareable", "redacted"}:
+        return None
+    clean_evs = [str(e).strip() for e in (evidence_ids or []) if str(e).strip()]
+    if clean_evs:
+        with store._tx(False) as conn:
+            if has_private_evidence(conn, clean_evs):
+                return None
+
+    kind_map = {
+        "procedure": "workflow",
+        "entity": "fact",
+        "episode_note": "fact",
+    }
+    raw_kind = (kind or "fact").strip().lower()
+    norm_kind = kind_map.get(raw_kind, raw_kind)
+    if norm_kind not in VALID_KINDS:
+        norm_kind = "manual"
+
+    norm_proj: str | None = None
+    raw_proj = (project or "").strip()
+    if raw_proj and raw_proj.lower() not in {"global", "none", "null", "unassigned"}:
+        resolved = store.project_resolver.resolve_scope(raw_proj)
+        norm_proj = (resolved or raw_proj).strip() or None
+
+    exp_iso: str | None = None
+    if expires_at_ms is not None and int(expires_at_ms) > 0:
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            exp_iso = (
+                datetime.datetime.fromtimestamp(int(expires_at_ms) / 1000.0, tz=datetime.UTC)
+                .date()
+                .isoformat()
+            )
+
+    try:
+        ms = MarkdownMemoryStore(memory_root_dir(root))
+        card = ms.upsert_card(
+            title=title,
+            body=body,
+            kind=norm_kind,
+            scope="project" if norm_proj else "global",
+            project=norm_proj,
+            status="active",
+            expires_at=exp_iso,
+            tags=list(tags or []),
+            author=author or "owner",
+            evidence_ids=clean_evs,
+            privacy_tier=tier,
+            card_id=card_id,
+            reindex=True,
+        )
+        return card.to_dict()
+    except (ValueError, OSError):
+        return None
 
 
 def _validate_iso_date_opt(value: str | None, *, allow_unset: bool = False) -> str | None:

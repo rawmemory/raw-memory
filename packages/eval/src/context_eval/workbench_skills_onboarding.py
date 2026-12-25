@@ -39,6 +39,8 @@ from context_hub.dream_runner import (
     load_dream_config,
     resolve_cli_model_for_stage,
 )
+from context_hub.md_memory import MarkdownMemoryStore
+from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from context_hub.models import now_ms
 from context_hub.store import HubStore
 
@@ -368,11 +370,26 @@ def build_skills_and_onboarding_router(
         ai_chat_events = 0
         total_events = 0
         active_sources = 0
+        md_active = is_markdown_memory_active(root)
+        active_memories = 0
+        active_decisions = 0
+        if md_active:
+            try:
+                md_cards = MarkdownMemoryStore(memory_root_dir(root)).list_cards(
+                    include_archived=False, include_expired=False
+                )
+                active_decisions = sum(1 for c in md_cards if c.kind == "decision")
+                active_memories = sum(1 for c in md_cards if c.kind != "decision")
+            except (ValueError, OSError):
+                active_memories = 0
+                active_decisions = 0
+
         with store._tx(write=False) as conn:
-            row_m = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()
-            active_memories = int(row_m[0]) if row_m else 0
-            row_d = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()
-            active_decisions = int(row_d[0]) if row_d else 0
+            if not md_active:
+                row_m = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()
+                active_memories = int(row_m[0]) if row_m else 0
+                row_d = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()
+                active_decisions = int(row_d[0]) if row_d else 0
             row_e = conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()
             total_events = int(row_e[0]) if row_e else 0
             row_ai = conn.execute("SELECT COUNT(*) FROM raw_events WHERE source = 'ai_chat'").fetchone()

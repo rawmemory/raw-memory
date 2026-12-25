@@ -13,7 +13,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import atomic_write_json, ensure_valid_tempdir
+from .agent_pause import paused as is_agent_paused
+from .atomic_io import atomic_write_json, ensure_valid_tempdir, read_json_dict_safe
 from .cloud_files import local_file_stat
 from .dream_runner import (
     DreamRunLock,
@@ -107,8 +108,8 @@ def _settings(data: Path) -> dict[str, Any] | None:
         return {"output_dir": explicit, "agent": "off", "max_days": 30} if explicit else None
     if not local_file_stat(path):
         raise ValueError("Invalid mobile settings file")
-    doc = json.loads(path.read_text("utf-8"))
-    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+    doc, is_corrupt = read_json_dict_safe(path)
+    if is_corrupt or not isinstance(doc, dict) or doc.get("schema_version") != 1:
         raise ValueError("Unknown mobile settings")
     if doc.get("enabled") is not True:
         return None
@@ -175,8 +176,12 @@ def _manifest_stat_for_freshness(path: Path) -> os.stat_result | None:
 
 def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str, Any] | None:
     """Service tasks every collector tick. Refresh snapshots on writes or at least every 5 min."""
-    lock = DreamRunLock(store.data_dir, run_key="mobile", max_stale_seconds=900)
-    lock.lock_path = store.data_dir / "mobile_sync.lock"
+    lock = DreamRunLock(
+        store.data_dir,
+        run_key="mobile",
+        max_stale_seconds=900,
+        filename="mobile_sync.lock",
+    )
     try:
         settings = _settings(store.data_dir)
         if not settings or store.in_memory or is_capture_privacy_paused(store.data_dir):
@@ -186,6 +191,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
         out = Path(settings["output_dir"]).expanduser()
         assert_no_symlink(out)
         bridge = settings.get("bridge_dir")
+        agent_paused = is_agent_paused(store.data_dir)
         report: dict[str, Any] = {"ok": True}
         if bridge:
             feedback = process_mobile_feedback_queues(store, bridge)
@@ -204,24 +210,26 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
 
             def still_enabled() -> bool:
                 try:
-                    return settings == _settings(store.data_dir) and not is_capture_privacy_paused(
-                        store.data_dir
+                    return (
+                        settings == _settings(store.data_dir)
+                        and not is_capture_privacy_paused(store.data_dir)
+                        and not is_agent_paused(store.data_dir)
                     )
                 except (OSError, ValueError, TypeError):
                     return False
 
             # Keep withdrawing replies from previous runs while the user still
-            # syncs this folder but has turned off new agent tasks.
+            # syncs this folder but has turned off new agent tasks or paused agents.
             is_cloud = settings["agent"] == "claude"
             # A restriction can be committed even when writing the receipt
             # failed. Retire prior answers and republish the filtered snapshot
-            # independently. Leave new requests untouched while feedback failed.
-            quota = {"off": 0, "local": 10, "claude": 1}[settings["agent"]]
+            # independently. Leave new requests untouched while feedback failed or agents are paused.
+            quota = 0 if agent_paused else {"off": 0, "local": 10, "claude": 1}[settings["agent"]]
             try:
                 response = process_mobile_agent_inbox(
                     store,
                     bridge,
-                    runner=_isolated_claude if is_cloud else None,
+                    runner=_isolated_claude if (is_cloud and not agent_paused) else None,
                     max_tasks=quota if feedback["ok"] else 0,
                     still_enabled=still_enabled,
                 )
@@ -231,9 +239,11 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
                 response = {"ok": False, "error": type(exc).__name__}
             report["tasks"] = response
             report["ok"] = feedback["ok"] and response["ok"]
-            if response.get("skipped"):
-                return {**report, "skipped": response["skipped"]}
             force_export |= bool(response.get("withdrawn") or response.get("completed"))
+            if response.get("skipped") and not force_export:
+                return {**report, "skipped": response["skipped"]}
+        if agent_paused and not force_export:
+            return {**report, "skipped": "agent_paused"}
         manifest = _manifest_stat_for_freshness(out / "snapshot_manifest.json")
         if force_export or not manifest or now_ms() - int(manifest.st_mtime * 1000) >= 300_000:
             snapshot = export_mobile_snapshot_with_retry(

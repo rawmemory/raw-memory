@@ -57,12 +57,34 @@ function jsonResp(data, status = 200, extraHeaders = {}) {
   });
 }
 
-function htmlResp(html, status = 200, extraHeaders = {}, cookies = []) {
+function validatedRedirectOrigin(redirectUri) {
+  if (!isValidRedirectUri(redirectUri)) return "";
+  try {
+    const parsed = new URL(redirectUri.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    const parsedOrigin = parsed.origin;
+    if (!parsedOrigin || parsedOrigin === "null" || /[\s;,'"\\]/.test(parsedOrigin)) return "";
+    return parsedOrigin;
+  } catch {
+    return "";
+  }
+}
+
+function getClientIp(request) {
+  const cf = (request.headers.get("cf-connecting-ip") || "").trim();
+  if (cf) return cf.slice(0, 128);
+  const xff = (request.headers.get("x-forwarded-for") || "").split(",")[0].trim();
+  return xff.slice(0, 128);
+}
+
+function htmlResp(html, status = 200, extraHeaders = {}, cookies = [], { formActionOrigin = "" } = {}) {
+  const safeFormOrigin = formActionOrigin ? validatedRedirectOrigin(formActionOrigin) : "";
+  const formAction = safeFormOrigin ? `'self' ${safeFormOrigin}` : "'self'";
   const headers = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "content-security-policy":
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
     "referrer-policy": "no-referrer",
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
@@ -469,6 +491,7 @@ export default {
         200,
         {},
         csrfCtx.setCookie ? [csrfCtx.setCookie] : [],
+        { formActionOrigin: consent.redirect_uri },
       );
     }
 
@@ -533,7 +556,7 @@ export default {
         const authResp = await authStub.fetch(`https://do.internal${endpoint}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ email, password }),
+          body: JSON.stringify({ email, password, client_ip: getClientIp(request) }),
         });
         const authData = await authResp.json();
         if (!authResp.ok) {
@@ -563,6 +586,7 @@ export default {
             authResp.status === 429 ? 429 : 401,
             {},
             nextCsrf.setCookie ? [nextCsrf.setCookie] : [],
+            { formActionOrigin: consent.redirect_uri },
           );
         }
         user = { user_id: authData.user_id, email: authData.email };
@@ -730,7 +754,7 @@ export default {
           {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ email, password }),
+            body: JSON.stringify({ email, password, client_ip: getClientIp(request) }),
           },
         );
         const data = await authResp.json();

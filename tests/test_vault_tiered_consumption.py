@@ -578,7 +578,38 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
         == 403
     )
 
-    # 5. In `chat_confirm` mode (with Vault UI still LOCKED!), T3 `blind_grant` enters 2-step chat confirmation
+    # 5. In `chat_confirm` mode (with Vault UI still LOCKED!):
+    #    - Unbound origin MUST fail closed to `pending` (owner approval required; confirm-chat rejected 403)
+    #    - Once owner binds `https://vercel.com` to `ids["card"]`, T3 `blind_grant` enters 2-step chat confirmation!
+    r_cc_unbound = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["card"],
+            "fields": ["cardholder_name", "card_number", "expiry_month", "expiry_year", "cvv"],
+            "purpose": "Vercel Pro checkout (first time)",
+            "target_origin": "https://vercel.com/billing",
+        },
+    )
+    assert r_cc_unbound.status_code == 200
+    assert r_cc_unbound.json()["request"]["status"] == "pending"
+    assert (
+        agent.post(
+            f"/api/vault/requests/{r_cc_unbound.json()['request']['id']}/confirm-chat",
+            json={"user_confirmation_quote": "确认", "trust_origin": True},
+        ).status_code
+        == 403
+    )
+    # Owner explicitly binds `https://vercel.com` to this card record
+    assert (
+        owner.post(
+            f"/api/vault/record/{ids['card']}/allowed-hosts",
+            json={"allowed_hosts": ["https://vercel.com"], "passphrase": pw},
+        ).status_code
+        == 200
+    )
+
     r_cc = agent.post(
         "/api/vault/requests",
         json={
@@ -607,9 +638,17 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert "731" not in cc_body_scrubbed
 
     cc_id = cc_body["request"]["id"]
+    # confirm-chat MUST NOT promote trust_origin without explicit owner approval (403)
+    assert (
+        agent.post(
+            f"/api/vault/requests/{cc_id}/confirm-chat",
+            json={"user_confirmation_quote": "确认", "trust_origin": True},
+        ).status_code
+        == 403
+    )
     r_cc_ok = agent.post(
         f"/api/vault/requests/{cc_id}/confirm-chat",
-        json={"user_confirmation_quote": "确认，用尾号 9876 盲填 Vercel 结账页", "trust_origin": True},
+        json={"user_confirmation_quote": "确认，用尾号 9876 盲填 Vercel 结账页"},
     )
     assert r_cc_ok.status_code == 200
     cc_del = r_cc_ok.json()["delivery"]
@@ -632,10 +671,8 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert r_red.status_code == 200
     assert r_red.json()["fields"]["card_number"] == "4242424242429876"
 
-    # Because `trust_origin=True` was passed, `https://vercel.com` is now in trusted_hosts!
-    assert "https://vercel.com" in owner.get("/api/vault/blind-settings").json()["trusted_hosts"]
-
-    # 6. T3 `blind_exec` in `chat_confirm` mode redacts space/dash-grouped card digits cleanly
+    # 6. T3 `blind_exec` in `chat_confirm` mode: unallowlisted command fails closed to `pending`,
+    #    and explicit owner approval executes & redacts space/dash-grouped card digits cleanly
     r_ex_cc = agent.post(
         "/api/vault/requests",
         json={
@@ -655,11 +692,16 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
         },
     )
     assert r_ex_cc.status_code == 200
-    assert r_ex_cc.json()["awaiting_chat_confirmation"] is True
-    r_ex_ok = agent.post(
-        f"/api/vault/requests/{r_ex_cc.json()['request']['id']}/confirm-chat",
-        json={"user_confirmation_quote": "同意盲执行脚本"},
+    assert r_ex_cc.json()["request"]["status"] == "pending"
+    ex_cc_id = r_ex_cc.json()["request"]["id"]
+    assert (
+        owner.post(
+            f"/api/vault/requests/{ex_cc_id}/decide",
+            json={"approve": True, "passphrase": pw},
+        ).status_code
+        == 200
     )
+    r_ex_ok = agent.get(f"/api/vault/requests/{ex_cc_id}")
     assert r_ex_ok.status_code == 200
     ex_stdout = r_ex_ok.json()["delivery"]["stdout"]
     assert "4242424242429876" not in ex_stdout
@@ -710,7 +752,7 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
     assert r_unk.json()["request"]["status"] == "pending"
     assert r_unk.json()["delivery"] is None
 
-    # Owner approves unknown merchant with `trust_origin=True`, adding it to allowlist
+    # Owner approves unknown merchant with `trust_origin=True`, scoping it to `ids["card"]` allowed_hosts (NOT global!)
     unk_id = r_unk.json()["request"]["id"]
     assert (
         owner.post(
@@ -719,7 +761,9 @@ def test_locked_blind_delegate_chat_confirm_and_auto_trusted_hosts(tmp_path: Pat
         ).status_code
         == 200
     )
-    assert "https://unknown-merchant.example.com" in owner.get("/api/vault/blind-settings").json()["trusted_hosts"]
+    assert vault.is_origin_bound_for_records("https://unknown-merchant.example.com", [ids["card"]]) is True
+    assert vault.is_origin_bound_for_records("https://unknown-merchant.example.com", [ids["cred"]]) is False
+    assert "https://unknown-merchant.example.com" not in owner.get("/api/vault/blind-settings").json()["trusted_hosts"]
 
     # Allowlisted `blind_exec` command auto-approves in `auto_trusted_hosts` mode; unallowlisted stays `pending`
     r_auto_ex = agent.post(
@@ -820,7 +864,7 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
     assert ids["card"] in r_on.json()["auto_blind_records"]
     assert r_on.json()["blind_delegate_armed"] is True
 
-    # 3. Even after Owner locks Vault UI (`full_lock=False`), that opted-in card works via non-plaintext blind_grant!
+    # 3. Even after Owner locks Vault UI (`full_lock=False`), that opted-in card works ONLY on bound origins (fail-closed when allowed_hosts is empty)!
     assert owner.post("/api/vault/lock", json={"full_lock": False}).status_code == 200
     assert owner.get("/api/vault/autofill/self").status_code == 403  # Plaintext UI strictly locked
 
@@ -838,7 +882,29 @@ def test_per_record_auto_blind_icon_toggle_preserves_zero_plaintext(tmp_path: Pa
         == 403
     )
 
-    # Non-plaintext `blind_grant` on the opted-in card auto-approves immediately with ZERO plaintext!
+    # Empty allowed_hosts fails closed to `pending` even when auto_blind=True!
+    r_bg_unbound = agent.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["card"],
+            "fields": ["card_number", "cvv"],
+            "purpose": "Checkout before binding host",
+            "target_origin": "https://checkout.example.com",
+        },
+    )
+    assert r_bg_unbound.status_code == 200
+    assert r_bg_unbound.json()["request"]["status"] == "pending"
+
+    # Once owner binds `https://checkout.example.com` to the card, `blind_grant` auto-approves immediately with ZERO plaintext!
+    assert (
+        owner.post(
+            f"/api/vault/record/{ids['card']}/allowed-hosts",
+            json={"allowed_hosts": ["https://checkout.example.com"], "passphrase": pw},
+        ).status_code
+        == 200
+    )
     r_bg = agent.post(
         "/api/vault/requests",
         json={
@@ -1051,7 +1117,8 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
     assert r_ask2.json()["awaiting_chat_confirmation"] is True
 
     # 6. Natural-language rule: `direct_on_bound` is REFUSED on unbound payment card (empty allowed_hosts -> 403),
-    #    but ALLOWED on bound credential (`allowed_hosts=['https://cloud.example.com']`), while STILL blocking phishing!
+    #    AND REFUSED while `always_confirm=True` is set without owner auth (403); once owner clears `always_confirm`,
+    #    `direct_on_bound` succeeds on bound credential (`allowed_hosts=['https://cloud.example.com']`) while STILL blocking phishing!
     r_pref_unbound = agent.post(
         "/api/vault/preferences/natural",
         json={
@@ -1062,6 +1129,24 @@ def test_natural_language_default_intent_chat_fallback_unbound_guard_and_prefere
     )
     assert r_pref_unbound.status_code == 403
 
+    r_pref_blocked_by_ac = agent.post(
+        "/api/vault/preferences/natural",
+        json={
+            "preference": "direct_on_bound",
+            "record_id": ids["cred"],
+            "user_intent_quote": "以后 Cloud Example 官网直接用，别每次问我",
+        },
+    )
+    assert r_pref_blocked_by_ac.status_code == 403
+
+    # Owner explicitly clears `always_confirm` with passphrase before allowing direct_on_bound
+    assert (
+        owner.post(
+            f"/api/vault/record/{ids['cred']}/always-confirm",
+            json={"enabled": False, "passphrase": pw},
+        ).status_code
+        == 200
+    )
     r_pref_bound = agent.post(
         "/api/vault/preferences/natural",
         json={
@@ -1195,8 +1280,17 @@ def test_vault_blind_delegate_disarmed_by_owner_flag_tracks_explicit_lock_vs_col
     assert r_rearm.status_code == 200
     assert r_rearm.json()["blind_delegate_disarmed_by_owner"] is False
 
+    # Unauthenticated /disarm MUST be rejected with 403; authenticated owner /disarm sets disarmed_by_owner=True
+    assert (
+        cold_client.post(
+            "/api/vault/blind-delegate/disarm",
+            headers={"Origin": "http://127.0.0.1:8765"},
+        ).status_code
+        == 403
+    )
     r_disarm = cold_client.post(
         "/api/vault/blind-delegate/disarm",
+        json={"passphrase": pw},
         headers={"Origin": "http://127.0.0.1:8765"},
     )
     assert r_disarm.status_code == 200

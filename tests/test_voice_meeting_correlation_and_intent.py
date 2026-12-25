@@ -168,7 +168,16 @@ def test_bidirectional_voice_meeting_calendar_correlation_and_rebuild(hub: HubSt
         extra_ctx={"status": "cancelled"},
     )
 
-    # 2. Voice recording during the meeting (with adjacent prev clip in same session)
+    # 2. Voice recording during the meeting (with both an eligible and an unreviewed adjacent prev clip)
+    v_prev_eligible = _add_voice(
+        hub,
+        sid="seg-prev-eligible",
+        extra_ctx={"capture_mode": "manual"},
+        t_start=base + 4 * 60_000,
+        t_end=base + 4 * 60_000 + 30_000,
+        text="先确认本次架构同步的兼容目标。",
+        spans=[{"text": "先确认本次架构同步的兼容目标。", "speaker_slot": 1, "start": 0.0, "end": 4.0}],
+    )
     v_prev = _add_voice(
         hub,
         sid="seg-prev",
@@ -259,7 +268,8 @@ def test_bidirectional_voice_meeting_calendar_correlation_and_rebuild(hub: HubSt
     assert len(mc["materials"]) == 2
     assert bundle["acoustic_factors"]["distinct_slots"] == 2
     assert bundle["acoustic_factors"]["slots_are_anonymous_per_recording"] is True
-    assert bundle["surrounding_context"]["prev"]["id"] == v_prev["id"]
+    # Unreviewed automatic `v_prev` is gated out; eligible `v_prev_eligible` is selected instead.
+    assert bundle["surrounding_context"]["prev"]["id"] == v_prev_eligible["id"]
 
     # Far-away voice recording has zero meeting context
     far_bundle = hub.get_voice_meeting_context(v_far["id"], agent=True)
@@ -665,6 +675,7 @@ def test_adjacent_voice_context_handles_dense_window_and_excludes_expired(hub: H
             t_end=t0 + 4_000,
             text=f"前置密集短句编号 {i}。",
             session_id="sess_dense",
+            extra_ctx={"capture_mode": "manual"},
         )
     target_t = base + 56 * 8_000
     target = _add_voice(
@@ -674,6 +685,7 @@ def test_adjacent_voice_context_handles_dense_window_and_excludes_expired(hub: H
         t_end=target_t + 5_000,
         text="目标讨论语句确认方案。",
         session_id="sess_dense",
+        extra_ctx={"capture_mode": "manual"},
     )
     # Expired next clip should be skipped; valid next clip after it should be selected
     hub.ingest_event(
@@ -685,7 +697,7 @@ def test_adjacent_voice_context_handles_dense_window_and_excludes_expired(hub: H
             t_end=target_t + 12_000,
             valid_until=now_ms() - 10_000,
             content={"title": "expired", "text": "这是一条已经过期的语音片段。"},
-            context={"session_id": "sess_dense"},
+            context={"session_id": "sess_dense", "capture_mode": "manual"},
             provenance=Provenance(connector="record-for-agent/icloud-drive", source_id="dense-expired"),
             privacy=Privacy(tier="shareable"),
         )
@@ -697,6 +709,7 @@ def test_adjacent_voice_context_handles_dense_window_and_excludes_expired(hub: H
         t_end=target_t + 20_000,
         text="后续有效跟进确认。",
         session_id="sess_dense",
+        extra_ctx={"capture_mode": "manual"},
     )
     bundle = hub.get_voice_meeting_context(target["id"], agent=True)
     assert bundle is not None

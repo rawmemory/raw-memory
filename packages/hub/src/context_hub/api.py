@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response
 
 from .agent_pause import paused, paused_result
+from .atomic_io import atomic_write_text
 from .browser_ingest import EXTENSION_ORIGINS, prepare_events
 from .context_http import check_query
 from .context_stream import RawContext, Scope
@@ -33,6 +38,7 @@ from .dream_runner import (
     run_daily_dream,
     save_dream_config,
 )
+from .evidence_visibility import has_private_evidence
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -46,6 +52,99 @@ from .privacy import redact_agent_payload
 from .store import HubStore, HubStoreError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "testclient"})
+_EXTENSION_ORIGIN_RE = re.compile(
+    r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.I
+)
+_EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/api/v2/health"),
+        ("POST", "/api/v2/events"),
+        ("POST", "/api/v2/events/batch"),
+        ("POST", "/api/v2/events/revoke"),
+    }
+)
+
+
+def _extract_host_only(raw_host: str) -> str:
+    h = raw_host.strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end != -1 else h
+    if ":" in h:
+        return h.rsplit(":", 1)[0]
+    return h
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+class LocalhostSecurityMiddleware(BaseHTTPMiddleware):
+    """Self-contained fail-closed Host & Origin guard for standalone Hub HTTP API (L5)."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:  # type: ignore[override]
+        raw_host = request.headers.get("host") or ""
+        if raw_host:
+            host = _extract_host_only(raw_host)
+            if host not in _ALLOWED_HOSTS:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden Host header (localhost DNS rebinding protection)"},
+                )
+
+        path = request.url.path
+        origin = request.headers.get("origin")
+        if path.startswith("/api/"):
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if origin is not None:
+                clean_origin = origin.strip()
+                if clean_origin.lower() == "null":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Forbidden Origin: null on localhost API"},
+                    )
+                if _is_loopback_origin(clean_origin):
+                    return await call_next(request)
+                if _EXTENSION_ORIGIN_RE.match(clean_origin):
+                    method = request.method.upper()
+                    if method == "OPTIONS":
+                        req_method = (
+                            (request.headers.get("access-control-request-method") or "")
+                            .strip()
+                            .upper()
+                        )
+                        if (req_method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
+                            return await call_next(request)
+                    elif (method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
+                        return await call_next(request)
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": "Browser extension origin is restricted to minimal capture/ingest endpoints"
+                        },
+                    )
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden cross-origin request to localhost API"},
+                )
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Forbidden cross-site request to localhost API"},
+                )
+
+        return await call_next(request)
 
 
 class PrivacyUpdateBody(BaseModel):
@@ -123,12 +222,10 @@ class RevokeSourceBody(BaseModel):
 
 def _load_or_create_token(data_dir: Path, name: str) -> str:
     path = data_dir / f"{name}.token"
-    if path.is_file():
+    if path.is_file() and not path.is_symlink():
         return path.read_text(encoding="ascii").strip()
-    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     token = secrets.token_urlsafe(32)
-    path.write_text(token, encoding="ascii")
-    path.chmod(0o600)
+    atomic_write_text(path, token, mode=0o600)
     return token
 
 
@@ -212,8 +309,8 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
             project="context-os",
             content={
                 "role": "user",
-                "title": "确认微信与 Context Vault 都留在主线",
-                "text": "确认：微信渠道和 Context Vault 都是 Context 补全计划的主线核心部分，另外整理模型改用 Agent-as-Curator 复用 Antigravity/Codex/WorkBuddy 算力。",
+                "title": "确认社区消息渠道与 Context Vault 都留在主线",
+                "text": "确认：社区消息连接器渠道和 Context Vault 都是 Context 补全计划的主线核心部分，另外整理模型改用 Agent-as-Curator 复用 Antigravity/Codex/WorkBuddy 算力。",
             },
             provenance={
                 "connector": "chat-history/antigravity",
@@ -223,8 +320,8 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
             privacy={"tier": "shareable"},
         ),
         RawEventIn(
-            id="ev_demo_wechat_01",
-            source="wechat",
+            id="ev_demo_team_msg_01",
+            source="chat.team",
             kind="message",
             t_start=base + 25 * 60 * 1000,
             t_end=base + 25 * 60 * 1000,
@@ -232,13 +329,13 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
             device_id="macbook-pro",
             project="context-os",
             content={
-                "title": "产品研发群 · 微信讨论",
+                "title": "产品研发群 · 团队消息讨论",
                 "text": "周五前把 SenseVoice-Small 本地中文转写接入 Hub 测一下“蓝鲸”那句样本，顺便看看 Vault 代理能不能回传脱敏正文。",
             },
             provenance={
-                "connector": "wechat-ax",
-                "source_id": "demo-wx-001",
-                "locator": "wechat://product-group#msg=001",
+                "connector": "team-chat-plugin",
+                "source_id": "demo-chat-001",
+                "locator": "chat://product-group#msg=001",
             },
             privacy={"tier": "shareable"},
         ),
@@ -283,7 +380,7 @@ def seed_demo_data(store: HubStore) -> dict[str, Any]:
                     {
                         "project": "context-os",
                         "topic": "主线模块范围",
-                        "statement": "微信渠道与 Context Vault v2 均为 Context 补全计划核心主线，统一纳入 Workbench 与主仓架构。",
+                        "statement": "社区消息渠道插件与 Context Vault v2 均为 Context 补全计划核心主线，统一纳入 Workbench 与主仓架构。",
                         "authority": "user_confirmed",
                         "valid_at": base + 18 * 60 * 1000,
                         "evidence_ids": ["ev_demo_chat_01"],
@@ -321,6 +418,9 @@ def create_app(
     app.state.owner_token = owner_token
     app.state.agent_token = agent_token
 
+    # Register CORSMiddleware first so LocalhostSecurityMiddleware wraps it outermost
+    # and blocks DNS rebinding, Origin: null, external origins, and unauthorized extension
+    # preflights BEFORE any CORS headers can be attached.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -330,9 +430,10 @@ def create_app(
             "http://localhost:5173",
         ],
         allow_origin_regex=r"^(chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$",
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
     )
+    app.add_middleware(LocalhostSecurityMiddleware)
 
     @app.exception_handler(HubStoreError)
     async def _store_error(_: Request, exc: HubStoreError) -> JSONResponse:
@@ -456,18 +557,25 @@ def create_app(
         offset: int = 0,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        items = store.list_raw(
-            q=q,
-            sources=source,
-            project=project,
-            episode_id=episode_id,
-            since_ms=since_ms,
-            until_ms=until_ms,
-            limit=limit,
-            offset=offset,
-            agent=(role == "agent"),
+        return context_read(
+            role,
+            lambda: view(
+                {
+                    "items": store.list_raw(
+                        q=q,
+                        sources=source,
+                        project=project,
+                        episode_id=episode_id,
+                        since_ms=since_ms,
+                        until_ms=until_ms,
+                        limit=limit,
+                        offset=offset,
+                        agent=(role == "agent"),
+                    )
+                },
+                role,
+            ),
         )
-        return view({"items": items}, role)
 
     @app.post("/api/v2/events", status_code=201)
     def create_event(
@@ -489,7 +597,7 @@ def create_app(
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
-        return view(store.get_raw(raw_id, agent=(role == "agent")), role)
+        return context_read(role, lambda: view(store.get_raw(raw_id, agent=(role == "agent")), role))
 
     @app.get("/api/v2/events/{raw_id}/content")
     def get_event_content(
@@ -498,7 +606,13 @@ def create_app(
         limit: int = 8000,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view(store.get_raw_content(raw_id, offset=offset, limit=limit, agent=(role == "agent")), role)
+        return context_read(
+            role,
+            lambda: view(
+                store.get_raw_content(raw_id, offset=offset, limit=limit, agent=(role == "agent")),
+                role,
+            ),
+        )
 
     @app.post("/api/v2/events/revoke")
     def revoke_event_by_source(
@@ -536,27 +650,33 @@ def create_app(
         offset: int = 0,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view({
-            "items": store.list_episodes(
-                project=project,
-                status=status,
-                source=source,
-                since_ms=since_ms,
-                until_ms=until_ms,
-                limit=limit,
-                offset=offset,
-                agent=(role == "agent"),
-            )
-        }, role)
+        return context_read(
+            role,
+            lambda: view(
+                {
+                    "items": store.list_episodes(
+                        project=project,
+                        status=status,
+                        source=source,
+                        since_ms=since_ms,
+                        until_ms=until_ms,
+                        limit=limit,
+                        offset=offset,
+                        agent=(role == "agent"),
+                    )
+                },
+                role,
+            ),
+        )
 
     @app.get("/api/v2/episodes/{episode_id}")
     def get_episode(episode_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
-        return view(store.get_episode(episode_id, agent=(role == "agent")), role)
+        return context_read(role, lambda: view(store.get_episode(episode_id, agent=(role == "agent")), role))
 
     # ---------------- Decisions & Projects ----------------
     @app.get("/api/v2/projects")
     def list_projects(role: str = Depends(resolve_role)) -> dict[str, Any]:
-        return view({"items": store.list_projects(agent=(role == "agent"))}, role)
+        return context_read(role, lambda: view({"items": store.list_projects(agent=(role == "agent"))}, role))
 
     @app.get("/api/v2/projects/{project}/state")
     def project_state(
@@ -564,9 +684,15 @@ def create_app(
         include_history: bool = True,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view(store.get_project_state(
-            project, include_history=include_history, agent=(role == "agent")
-        ), role)
+        return context_read(
+            role,
+            lambda: view(
+                store.get_project_state(
+                    project, include_history=include_history, agent=(role == "agent")
+                ),
+                role,
+            ),
+        )
 
     @app.get("/api/v2/decisions")
     def list_decisions(
@@ -575,11 +701,44 @@ def create_app(
         limit: int = 50,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view({
-            "items": store.list_decisions(
-                project=project, status=status, limit=limit, agent=(role == "agent")
+        def _read_decisions() -> dict[str, Any]:
+            from .md_memory import MarkdownMemoryStore, _is_expired_date
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            if is_markdown_memory_active(data_dir):
+                if status is not None and status.strip().lower() not in ("", "active"):
+                    return view({"items": [], "storage": "markdown-first"}, role)
+                ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+                resolved_proj = store.project_resolver.resolve_scope(project) if project else None
+                cards = ms.list_cards(project=resolved_proj, kind="decision")
+                items: list[dict[str, Any]] = []
+                with store._tx(False) as conn:
+                    for c in cards:
+                        if c.status != "active" or _is_expired_date(c.expires_at):
+                            continue
+                        if role == "agent" and (
+                            c.privacy_tier == "local_only"
+                            or (c.evidence_ids and has_private_evidence(conn, c.evidence_ids))
+                        ):
+                            continue
+                        d = c.to_dict()
+                        d["topic"] = c.title
+                        d["statement"] = c.body or c.summary
+                        d["storage"] = "markdown-first"
+                        d.setdefault("privacy_tier", "shareable")
+                        items.append(d)
+                return view({"items": items[: max(1, limit)], "storage": "markdown-first"}, role)
+
+            return view(
+                {
+                    "items": store.list_decisions(
+                        project=project, status=status, limit=limit, agent=(role == "agent")
+                    )
+                },
+                role,
             )
-        }, role)
+
+        return context_read(role, _read_decisions)
 
     @app.post("/api/v2/decisions/{decision_id}/correct")
     def correct_decision(
@@ -606,17 +765,72 @@ def create_app(
         offset: int = 0,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view({
-            "items": store.list_memories(
-                q=q, project=project, kind=kind, limit=limit, offset=offset, agent=(role == "agent")
+        def _read_memories() -> dict[str, Any]:
+            from .md_memory import MarkdownMemoryStore, _is_expired_date
+            from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+            if is_markdown_memory_active(data_dir):
+                ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+                resolved_proj = store.project_resolver.resolve_scope(project) if project else None
+                q_str = (q or "").strip()
+                if q_str:
+                    cards = [
+                        h.card
+                        for h in ms.search(
+                            q_str,
+                            project=resolved_proj,
+                            limit=max(1, min(offset + limit + 20, 200)),
+                            include_archived=False,
+                        )
+                    ]
+                else:
+                    cards = ms.list_cards(project=resolved_proj, kind=kind)
+                if kind:
+                    cards = [c for c in cards if c.kind == kind]
+                items: list[dict[str, Any]] = []
+                with store._tx(False) as conn:
+                    for c in cards:
+                        if c.status != "active" or _is_expired_date(c.expires_at):
+                            continue
+                        if role == "agent" and c.evidence_ids and has_private_evidence(conn, c.evidence_ids):
+                            continue
+                        d = c.to_dict()
+                        d["storage"] = "markdown-first"
+                        d.setdefault("privacy_tier", "shareable")
+                        items.append(d)
+                paged = items[max(0, offset) : max(0, offset) + max(1, limit)]
+                return view({"items": paged, "storage": "markdown-first"}, role)
+
+            return view(
+                {
+                    "items": store.list_memories(
+                        q=q, project=project, kind=kind, limit=limit, offset=offset, agent=(role == "agent")
+                    )
+                },
+                role,
             )
-        }, role)
+
+        return context_read(role, _read_memories)
 
     @app.post("/api/v2/memories", status_code=201)
     def create_memory(
         body: MemoryCurationIn,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
+        from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
+        if is_markdown_memory_active(data_dir):
+            saved = remember_to_markdown(
+                store,
+                title=body.title,
+                body=body.body,
+                kind=body.kind,
+                project=body.project,
+                tags=body.tags,
+                evidence_ids=body.evidence_ids,
+                author=role,
+            )
+            return view(saved, role)
         return view(store.save_manual_memory(body, author=role, allow_local_only=(role == "owner")), role)
 
     # ---------------- Unified Hybrid Search & Related ----------------
@@ -631,16 +845,22 @@ def create_app(
         max_tokens: int = 3000,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view(store.search_context(
-            q,
-            sources=source,
-            project=project,
-            since_ms=since_ms,
-            until_ms=until_ms,
-            limit=limit,
-            agent=(role == "agent"),
-            max_tokens=max_tokens,
-        ), role)
+        return context_read(
+            role,
+            lambda: view(
+                store.search_context(
+                    q,
+                    sources=source,
+                    project=project,
+                    since_ms=since_ms,
+                    until_ms=until_ms,
+                    limit=limit,
+                    agent=(role == "agent"),
+                    max_tokens=max_tokens,
+                ),
+                role,
+            ),
+        )
 
     @app.get("/api/v2/related")
     def get_related(
@@ -650,7 +870,13 @@ def create_app(
         limit: int = 15,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view(store.related(item_id=id, url=url, text=text, limit=limit, agent=(role == "agent")), role)
+        return context_read(
+            role,
+            lambda: view(
+                store.related(item_id=id, url=url, text=text, limit=limit, agent=(role == "agent")),
+                role,
+            ),
+        )
 
     @app.get("/api/v2/context-pack")
     def context_pack(
@@ -661,15 +887,46 @@ def create_app(
         max_tokens: int = 2500,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        base = str(request.base_url).rstrip("/")
-        return view(store.get_context_pack(
-            query=q,
-            project=project,
-            minutes=minutes,
-            max_tokens=max_tokens,
-            agent=(role == "agent"),
-            workbench_base_url=base,
-        ), role)
+        def _read_pack() -> dict[str, Any]:
+            from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
+
+            base = str(request.base_url).rstrip("/")
+            pack = store.get_context_pack(
+                query=q,
+                project=project,
+                minutes=minutes,
+                max_tokens=max_tokens,
+                agent=(role == "agent"),
+                workbench_base_url=base,
+            )
+            if is_markdown_memory_active(data_dir) and not pack.get("vault_catalog_only"):
+                resolved_proj = store.project_resolver.resolve_scope(project) if project else None
+                md_pack = recall_markdown_memory(
+                    data_dir,
+                    query=(q or "").strip() or None,
+                    project=resolved_proj,
+                    limit=8,
+                    max_tokens=max_tokens,
+                )
+                md_cards = list(md_pack.get("cards") or [])
+                if role == "agent" and md_cards:
+                    with store._tx(False) as conn:
+                        md_cards = [
+                            c
+                            for c in md_cards
+                            if not (c.get("evidence_ids") and has_private_evidence(conn, c["evidence_ids"]))
+                        ]
+                md_pack["cards"] = md_cards
+                pack["markdown_memory"] = md_pack
+                md_decisions = [c for c in md_cards if c.get("kind") == "decision"]
+                md_memories = [c for c in md_cards if c.get("kind") != "decision"]
+                pack["memories"] = md_memories
+                pack["active_decisions"] = md_decisions
+                for legacy_md_key in ("rendered_markdown", "stable_prefix_markdown", "dynamic_tail_markdown"):
+                    pack.pop(legacy_md_key, None)
+            return view(pack, role)
+
+        return context_read(role, _read_pack)
 
     # ---------------- Agent-as-Curator Endpoints ----------------
     @app.get("/api/v2/curation/rules")
@@ -693,9 +950,15 @@ def create_app(
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         allow_local = include_local_only and role == "owner"
-        return view(store.get_curation_queue(
-            limit=limit, project=project, source=source, include_local_only=allow_local
-        ), role)
+        return context_read(
+            role,
+            lambda: view(
+                store.get_curation_queue(
+                    limit=limit, project=project, source=source, include_local_only=allow_local
+                ),
+                role,
+            ),
+        )
 
     @app.post("/api/v2/curation/commit")
     def curation_commit(
@@ -707,10 +970,42 @@ def create_app(
     # ---------------- Markdown Artifacts ----------------
     @app.get("/api/v2/markdown")
     def list_markdown(_: str = Depends(require_owner)) -> dict[str, Any]:
+        from .md_memory import MarkdownMemoryStore
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        if is_markdown_memory_active(data_dir):
+            ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+            files: list[dict[str, Any]] = []
+            for p in sorted(ms.root.rglob("*.md")):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel = p.relative_to(ms.root).as_posix()
+                st = p.stat()
+                files.append({"path": rel, "size": st.st_size, "mtime_ms": int(st.st_mtime * 1000)})
+            return {"root": str(ms.root), "storage": "markdown-first", "items": files}
         return {"root": str(store.markdown.root), "items": store.markdown.list_files()}
 
     @app.get("/api/v2/markdown/file")
     def read_markdown(path: str, _: str = Depends(require_owner)) -> PlainTextResponse:
+        from .md_memory import MarkdownMemoryStore
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        if is_markdown_memory_active(data_dir):
+            ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+            rel = (path or "").strip().lstrip("/")
+            if not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
+                raise HTTPException(status_code=400, detail="Invalid markdown path")
+            root_resolved = ms.root.resolve()
+            target = (ms.root / rel)
+            if target.is_symlink() or not target.is_file():
+                raise HTTPException(status_code=404, detail=f"Markdown file not found: {rel}")
+            try:
+                target_resolved = target.resolve()
+                target_resolved.relative_to(root_resolved)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid markdown path") from None
+            content = target_resolved.read_text(encoding="utf-8")
+            return PlainTextResponse(content, media_type="text/markdown; charset=utf-8")
         try:
             content = store.markdown.read_file(path)
         except FileNotFoundError as exc:

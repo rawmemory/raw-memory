@@ -850,6 +850,21 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
         },
       },
     };
+    const capturedUndoClickListeners: Array<(ev: Event) => void> = [];
+    const origAddEventListener = HTMLButtonElement.prototype.addEventListener;
+    const addListenerSpy = vi
+      .spyOn(HTMLButtonElement.prototype, 'addEventListener')
+      .mockImplementation(function (
+        this: HTMLButtonElement,
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions,
+      ) {
+        if (type === 'click' && this.classList.contains('undo-btn') && typeof listener === 'function') {
+          capturedUndoClickListeners.push(listener as (ev: Event) => void);
+        }
+        return origAddEventListener.call(this, type, listener, options);
+      });
     try {
       document.title = 'Live Clip Doc';
       const first = await clipActiveSelection(
@@ -878,7 +893,16 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
       const undoBtn = shadow.querySelector('button.undo-btn') as HTMLButtonElement;
       expect(undoBtn).not.toBeNull();
 
+      // P2 #7: Untrusted page-script click MUST be ignored
       undoBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sentMessages.find((m) => m.type === 'REVOKE_EVENT')).toBeUndefined();
+      expect(undoBtn.disabled).toBe(false);
+
+      // Trusted user click revokes cleanly
+      expect(capturedUndoClickListeners).toHaveLength(1);
+      capturedUndoClickListeners[0]({ isTrusted: true } as Event);
       await Promise.resolve();
       await Promise.resolve();
 
@@ -910,6 +934,7 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
       expect(third.sourceId).toContain('-r2');
       host?.remove();
     } finally {
+      addListenerSpy.mockRestore();
       if (origChrome === undefined) {
         delete (globalThis as Record<string, unknown>).chrome;
       } else {
@@ -1585,11 +1610,25 @@ it('keeps undo available while an old dismissal timer fires and requires a delet
     if (type === 'REVOKE_EVENT') return slow;
     return Promise.resolve(type === 'GET_CONFIG' ? { settings: DEFAULT_SETTINGS } : { ok: true });
   } } });
+  const undoListeners: Array<(ev: Event) => void> = [];
+  const origAdd = HTMLButtonElement.prototype.addEventListener;
+  const addSpy = vi.spyOn(HTMLButtonElement.prototype, 'addEventListener').mockImplementation(function (
+    this: HTMLButtonElement,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    opts?: boolean | AddEventListenerOptions,
+  ) {
+    if (type === 'click' && this.classList.contains('undo-btn') && typeof listener === 'function') {
+      undoListeners.push(listener as (ev: Event) => void);
+    }
+    return origAdd.call(this, type, listener, opts);
+  });
   try {
     await clipActiveSelection('Durable selection undo fixture', undefined, 'https://docs.example.org/');
     const host = document.getElementById('context-hub-clip-toast-host')!;
     vi.advanceTimersByTime(7900);
-    host.shadowRoot!.querySelector('button')!.click();
+    expect(undoListeners).toHaveLength(1);
+    undoListeners[0]({ isTrusted: true } as Event);
     vi.advanceTimersByTime(1100);
     expect(host.isConnected).toBe(true);
     finish({ ok: true });
@@ -1598,6 +1637,7 @@ it('keeps undo available while an old dismissal timer fires and requires a delet
     vi.advanceTimersByTime(5000);
     expect(host.isConnected).toBe(false);
   } finally {
+    addSpy.mockRestore();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }

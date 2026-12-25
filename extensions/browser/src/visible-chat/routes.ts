@@ -90,7 +90,7 @@ export function fileRoute(raw: string, blocked: string[]): boolean {
   if (url.hash || containsInlineSecret(raw)) return false;
   for (const [key, value] of url.searchParams) {
     if (aiSite(raw) !== 'qwen' || !/^(?:session|conversation)_?id$/i.test(key)
-        || value !== session || isSensitiveQueryParam(key, value)) return false;
+        || value !== session || isSensitiveQueryParam('id', value)) return false;
   }
   return !blocked.some(rawRule => {
     const rule = rawRule.toLowerCase().trim().replace(/^\*\./, '').replace(/^\.|\.$/g, '');

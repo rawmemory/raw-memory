@@ -21,8 +21,13 @@ function save(target: Target, page: AiPage) {
   };
   const anchor = document.createElement('a');
   anchor.download = 'visible-chat.json';
-  anchor.href = URL.createObjectURL(new Blob([JSON.stringify(snapshot)], { type: 'application/json' }));
-  try { anchor.click(); } finally { URL.revokeObjectURL(anchor.href); }
+  const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot)], { type: 'application/json' }));
+  anchor.href = url;
+  try {
+    anchor.click();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
 }
 
 // No message text or IDs in the popup DOM. Keep only a digest between clicks,

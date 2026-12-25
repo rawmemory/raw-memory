@@ -161,7 +161,11 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
         in_window = start <= stamp <= end
         if in_window:
             assets = cur.get("assets")
-            if "assets" in cur and (not isinstance(assets, dict) or assets != sibling_assets(path, inbox=True)):
+            cp_fname = cur.get("audio_file_name") or meta.get("fileName")
+            if "assets" in cur and (
+                not isinstance(assets, dict)
+                or assets != sibling_assets(path, inbox=True, file_name=cp_fname)
+            ):
                 stats["pending_or_changed"] += 1
                 continue
         stats["compared"] += 1

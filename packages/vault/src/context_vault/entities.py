@@ -17,7 +17,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
@@ -450,17 +450,20 @@ _ORIGIN_HOST_RE = re.compile(r"^[a-z0-9._-]+$|^[0-9a-f:]+$")
 def canonicalize_origin(raw: str | None) -> str:
     """Normalize a URL or origin into strict `scheme://host[:port]` for origin-bound blind grants."""
     s = (raw or "").strip()
-    if not s or any(ch in s for ch in ("*", " ", "\t", "\r", "\n", "\\", "@")):
+    if not s or any(ch in s for ch in (" ", "\t", "\r", "\n", "\\")) or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
         return ""
     if "://" not in s:
         s = "https://" + s
     try:
-        parsed = urlparse(s)
+        parsed = urlsplit(s)
     except ValueError:
         return ""
     scheme = (parsed.scheme or "").lower()
+    netloc = parsed.netloc or ""
+    if "@" in netloc or "*" in netloc:
+        return ""
     host = (parsed.hostname or "").lower().rstrip(".")
-    if scheme not in {"http", "https"} or not host:
+    if scheme not in {"http", "https"} or not host or "@" in host or "*" in host:
         return ""
     if parsed.username is not None or parsed.password is not None:
         return ""

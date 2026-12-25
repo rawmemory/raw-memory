@@ -74,6 +74,7 @@ def load_audio_icloud_config(
     path: Path | None = None,
     *,
     data_dir: Path | None = None,
+    backup_invalid: bool = True,
 ) -> dict[str, Any]:
     """Load `<data_dir>/audio_icloud_config.json` with fail-closed corrupt JSON handling."""
     target = (
@@ -81,16 +82,18 @@ def load_audio_icloud_config(
         if path is not None
         else (default_audio_icloud_config_path(data_dir) if data_dir is not None else None)
     )
-    if target is None or not target.is_file():
+    if target is None:
         return dict(DEFAULT_AUDIO_ICLOUD_CONFIG)
-    raw, is_corrupt = read_json_dict_safe(target)
+    raw, is_corrupt = read_json_dict_safe(target, backup_invalid=backup_invalid)
     if is_corrupt:
-        # Fail closed on unreadable/corrupt config: never auto-download or auto-evict blindly.
+        # Fail closed on unreadable/corrupt/non-regular/symlinked config: never auto-download or auto-evict blindly.
         return {
             **DEFAULT_AUDIO_ICLOUD_CONFIG,
             "auto_download_recent": False,
             "auto_evict_after_ingest": False,
         }
+    if raw is None:
+        return dict(DEFAULT_AUDIO_ICLOUD_CONFIG)
     return normalize_audio_icloud_config(raw)
 
 
@@ -531,13 +534,25 @@ def inbox_outcome(cursor: dict[str, Any]) -> bool | None:
     return None
 
 
-def sibling_assets(meta: Path, *, inbox: bool = False) -> dict[str, list[int]]:
+def sibling_assets(
+    meta: Path, *, inbox: bool = False, file_name: str | None = None,
+) -> dict[str, list[int]]:
     """Sidecar-only checkpoints miss late downloads, transcript corrections and re-evictions."""
-    result = {}
+    result: dict[str, list[int]] = {}
+    allowed_audio = INBOX_AUDIO_SUFFIXES if inbox else (".m4a", ".caf")
     for ext in INBOX_AUDIO_SUFFIXES if inbox else (".txt", ".m4a", ".caf"):
         info = local_file_stat(meta.with_suffix(ext))
         if info is not None:
             result[ext] = [info.st_ino, info.st_size, info.st_mtime_ns]
+    if file_name:
+        base = Path(str(file_name)).name
+        ext = Path(base).suffix.lower()
+        if base and not base.startswith(".") and ext in allowed_audio:
+            cand = meta.parent / base
+            if cand != meta.with_suffix(ext):
+                info = local_file_stat(cand)
+                if info is not None:
+                    result[ext] = [info.st_ino, info.st_size, info.st_mtime_ns]
     return result
 
 

@@ -219,7 +219,7 @@ export class EventSpool {
   }
 
   // Withdrawal and starting a batch share the same serialization boundary.
-  // Wait outside the write lock, and only for a request carrying this clip.
+  // Wait outside the write lock, and only for requests carrying this clip.
   async withdraw(sourceId: string) {
     const { removed, uncertain, pending } = await this.update(async () => {
       const pending = this.sending?.ids.has(sourceId) ? this.sending.done : undefined;

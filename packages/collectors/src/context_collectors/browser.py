@@ -950,9 +950,10 @@ def summarize_browser_markdown_coverage(hub_db_path: Path | None) -> dict[str, A
     total_events = markdown_events = 0
     extractor_counts: dict[str, int] = {}
     try:
-        uri = hub_db_path.absolute().as_uri() + "?mode=ro"
+        uri = hub_db_path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
             conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 2000")
             rows = conn.execute(
                 """SELECT kind, event_json FROM raw_events
                    WHERE deleted = 0 AND source = 'browser'

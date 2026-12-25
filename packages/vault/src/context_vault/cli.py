@@ -715,7 +715,13 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(f"Invalid --secret binding '{item}', expected ENV=record_id")
                 k, v = item.split("=", 1)
                 bindings[k.strip()] = v.strip()
-            res = vault.run_with_injected_secrets(pw, env_bindings=bindings, command=cmd)
+            res = vault.run_with_injected_secrets(
+                pw,
+                env_bindings=bindings,
+                command=cmd,
+                actor="owner",
+                require_allowlist=False,
+            )
             if res["stdout"]:
                 sys.stdout.write(res["stdout"])
             if res["stderr"]:

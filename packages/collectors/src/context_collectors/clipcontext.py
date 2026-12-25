@@ -35,7 +35,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from context_hub.models import Provenance, RawEventIn, now_ms
-from context_hub.privacy import extract_high_confidence_api_keys, sanitize_origin_path_url
+from context_hub.privacy import (
+    extract_high_confidence_api_keys,
+    sanitize_http_url,
+    sanitize_origin_path_url,
+    scrub_inline_urls,
+)
 
 from .runtime import (
     CheckpointBackend,
@@ -763,12 +768,19 @@ def _item_to_event(
     text, url, source_url, has_image = _extract_preferred_text_and_url(item)
     if not text and not has_image:
         return None
+    if url:
+        url = sanitize_http_url(url) or None
+    if source_url:
+        source_url = sanitize_http_url(source_url) or None
+    if text:
+        text = scrub_inline_urls(text)
 
     t_first, t_last = _copy_times(item)
     clip_type = _classify_clipboard_content(text, url, has_image)
-    title = str(item.get("title") or "").strip() or (
+    raw_title = str(item.get("title") or "").strip() or (
         text.splitlines()[0][:100] if text else f"[Image copy] {item_id}"
     )
+    title = scrub_inline_urls(raw_title)
 
     content: dict[str, Any] = {
         "title": title[:200],
@@ -1236,7 +1248,23 @@ class ClipContextCollector:
         else:
             pinned_ids, boards_by_item, collections_sig = sidecar_res
             collections_changed = prev_collections_sig != collections_sig
-        if _matches_checkpoint(cp, st) and not collections_changed:
+        has_proposal_target = (
+            self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
+        )
+        prev_proposed_ids = {
+            str(x) for x in (prev_cursor.get("intercepted_ids") or []) if str(x).strip()
+        }
+        has_pending_proposals = bool(
+            self.intercept_api_keys
+            and has_proposal_target
+            and any(
+                str(iid) not in prev_proposed_ids
+                for ids_list in (prev_cursor.get("chunk_intercepted_ids") or {}).values()
+                if isinstance(ids_list, list)
+                for iid in ids_list
+            )
+        )
+        if _matches_checkpoint(cp, st) and not collections_changed and not has_pending_proposals:
             report.sources_unchanged += 1
             return
 
@@ -1308,7 +1336,30 @@ class ClipContextCollector:
         prior_unsupported = _unsupported_ids(prev_cursor) if same_stream else set()
         unsupported: set[str] = set()
         prev_counts = prev_cursor.get("chunk_counts") or {}
+        prev_filtered_counts: dict[str, int] = (
+            {
+                str(k): int(v)
+                for k, v in (prev_cursor.get("chunk_filtered_counts") or {}).items()
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            }
+            if same_stream
+            else {}
+        )
+        prev_chunk_intercepted: dict[str, list[str]] = (
+            {
+                str(k): [str(i) for i in v]
+                for k, v in (prev_cursor.get("chunk_intercepted_ids") or {}).items()
+                if isinstance(v, list)
+            }
+            if same_stream
+            else {}
+        )
+        same_intercept_policy = (
+            bool(prev_cursor.get("intercept_api_keys", True)) == bool(self.intercept_api_keys)
+        )
         counts: dict[str, int] = {}
+        new_filtered_counts: dict[str, int] = {}
+        new_chunk_intercepted: dict[str, list[str]] = {}
         changed: list[tuple[Path, str]] = []
         collection_rescan_chunks: list[tuple[Path, str | None]] = []
         all_ids: set[str] = set()
@@ -1332,32 +1383,66 @@ class ClipContextCollector:
             cst = chunk_path.stat()
             stats[chunk_path] = cst
             chunk_sig = f"{declared_sha}:{cst.st_ino}:{cst.st_size}:{cst.st_mtime_ns}"
-            if (
-                seen_chunks.get(chunk_path.name) == chunk_sig
+            prev_filtered = prev_filtered_counts.get(chunk_path.name)
+            prev_total = prev_counts.get(chunk_path.name)
+            prev_chunk_inter = prev_chunk_intercepted.get(chunk_path.name, [])
+            has_unproposed_intercepted = bool(
+                self.intercept_api_keys
+                and has_proposal_target
+                and any(iid not in prior_intercepted_raw for iid in prev_chunk_inter)
+            )
+            chunk_cache_hit = (
+                same_intercept_policy
+                and not has_unproposed_intercepted
+                and seen_chunks.get(chunk_path.name) == chunk_sig
                 and chunk_path.name in prev_chunk_item_ids
-                and chunk_path.name in prev_counts
-                and len(prev_chunk_item_ids[chunk_path.name]) == prev_counts[chunk_path.name]
-            ):
-                ids = retained = prev_chunk_item_ids[chunk_path.name]
-                unsupported.update(iid for iid in ids if iid in prior_unsupported)
+                and isinstance(prev_total, int)
+                and not isinstance(prev_total, bool)
+                and (
+                    len(prev_chunk_item_ids[chunk_path.name]) == prev_total
+                    or (
+                        prev_filtered is not None
+                        and len(prev_chunk_item_ids[chunk_path.name]) + prev_filtered == prev_total
+                    )
+                )
+            )
+            if chunk_cache_hit:
+                retained = prev_chunk_item_ids[chunk_path.name]
+                chunk_intercepted = prev_chunk_inter
+                ids_to_check = [*retained, *chunk_intercepted]
+                chunk_total = prev_total
+                filtered_count = chunk_total - len(retained)
+                current_intercepted_raw.update(set(chunk_intercepted) & prior_intercepted_raw)
+                unsupported.update(iid for iid in retained if iid in prior_unsupported)
                 if dirty_collection_keys:
                     collection_rescan_chunks.append((chunk_path, declared_sha or None))
             else:
                 items, digest = _verified_chunk(chunk_path, declared_sha or None)
-                ids = [item["id"].strip() for item in items]
-                _check_source_ids(device_id, ids)
-                retained = [
-                    item["id"].strip()
-                    for item in items
-                    if not _is_blocked_item(item) and not _item_contains_api_key(item)
-                ]
+                ids_to_check = [item["id"].strip() for item in items]
+                _check_source_ids(device_id, ids_to_check)
+                retained = []
+                chunk_intercepted = []
+                for item in items:
+                    iid = item["id"].strip()
+                    if _is_blocked_item(item):
+                        continue
+                    if _item_contains_api_key(item):
+                        if self.intercept_api_keys:
+                            chunk_intercepted.append(iid)
+                        continue
+                    retained.append(iid)
+                chunk_total = len(ids_to_check)
+                filtered_count = chunk_total - len(retained)
                 changed.append((chunk_path, digest))
                 del items
-            if len(ids) != len(set(ids)) or all_ids.intersection(ids):
+            if len(ids_to_check) != len(set(ids_to_check)) or all_ids.intersection(ids_to_check):
                 raise ValueError("Duplicate clipboard item")
-            all_ids.update(ids)
-            counts[chunk_path.name] = len(ids)
-            _check_count(spec, len(ids))
+            all_ids.update(ids_to_check)
+            counts[chunk_path.name] = chunk_total
+            new_filtered_counts[chunk_path.name] = filtered_count
+            if chunk_intercepted:
+                new_chunk_intercepted[chunk_path.name] = chunk_intercepted
+            _check_count(spec, chunk_total)
             new_seen_chunks[chunk_path.name] = chunk_sig
             new_chunk_item_ids[chunk_path.name] = retained
 
@@ -1368,9 +1453,13 @@ class ClipContextCollector:
 
         _check_count(manifest, sum(counts.values()))
         check_archive()
-        has_proposal_target = (
-            self.api_key_proposer is not None or self._resolve_proposal_endpoint(sink) is not None
-        )
+        # Reconcile withdrawals BEFORE emitting new/updated batches (matching `_sync_snapshot_json`)
+        # so an offline Hub never causes repeated duplicate spool appends before withdrawal fails.
+        if same_stream and prev_chunk_item_ids:
+            prior_all_ids = {iid for ids in prev_chunk_item_ids.values() for iid in ids}
+            current_all_ids = {iid for ids in new_chunk_item_ids.values() for iid in ids}
+            _withdraw(sink, device_id, prior_all_ids - current_all_ids, report)
+
         for chunk_path, digest in changed:
             parsed_items, _ = _verified_chunk(chunk_path, digest)
             chunk_events: list[RawEventIn] = []
@@ -1436,12 +1525,8 @@ class ClipContextCollector:
                     res = sink.emit_batch(self.name, updated_events)
                     report.record_batch(res, len(updated_events))
 
-        # A partially synchronized archive cannot authorize a withdrawal.
+        # Verify archive stayed unchanged across the streaming sync before advancing checkpoint.
         check_archive()
-        if same_stream and prev_chunk_item_ids:
-            prior_all_ids = {iid for ids in prev_chunk_item_ids.values() for iid in ids}
-            current_all_ids = {iid for ids in new_chunk_item_ids.values() for iid in ids}
-            _withdraw(sink, device_id, prior_all_ids - current_all_ids, report)
 
         checkpoints.put(
             self.name,
@@ -1458,6 +1543,9 @@ class ClipContextCollector:
                 "chunk_item_ids": new_chunk_item_ids,
                 "unsupported_ids": sorted(unsupported),
                 "chunk_counts": counts,
+                "chunk_filtered_counts": new_filtered_counts,
+                "chunk_intercepted_ids": new_chunk_intercepted,
+                "intercept_api_keys": bool(self.intercept_api_keys),
                 "intercepted_ids": sorted(current_intercepted_raw | (prior_intercepted_raw & all_ids)),
                 "collections_sig": collections_sig,
                 "collection_membership": cur_membership,

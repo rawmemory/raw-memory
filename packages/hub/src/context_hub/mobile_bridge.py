@@ -17,17 +17,22 @@ Security boundaries (fail-closed):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import atomic_write_json
-from .cloud_files import local_file_stat, safe_directory
+from .agent_pause import paused as is_agent_paused
+from .atomic_io import atomic_write_json, atomic_write_text
+from .blob_store import BlobStore
+from .cloud_files import is_placeholder, safe_directory
 from .evidence_visibility import has_private_evidence, ordinary_source, safe_text
 from .mobile_grounding import EVIDENCE_ID, item_stamps, verified_citations
 from .mobile_publish import assert_no_symlink
@@ -73,10 +78,68 @@ _FILES = {
 }
 
 
-def _load_grounded_pack(conn: sqlite3.Connection, refs: list[list[str]]) -> dict[str, Any]:
+def _md_card_revision(card: Any) -> int:
+    digest = hashlib.sha256(
+        f"{card.id}|{card.updated_at}|{card.title}|{card.body}".encode("utf-8", errors="ignore")
+    ).hexdigest()
+    return int(digest[:8], 16)
+
+
+def _load_grounded_pack(
+    conn: sqlite3.Connection,
+    refs: list[list[str]],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
     """Ignore all rendered text, URLs, Vault pointers and shortened citation lists in a search hit."""
+    from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore, _is_expired_date
+    from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+    md_active = data_dir is not None and is_markdown_memory_active(data_dir)
+    md_store = MarkdownMemoryStore(memory_root_dir(data_dir)) if md_active and data_dir is not None else None
+    blobs = BlobStore(data_dir / "blobs", create=False) if data_dir is not None else None
+
     pack: dict[str, Any] = {k: [] for k in _FILES}
     for bucket, key in refs:
+        if bucket not in _FILES:
+            continue
+        if md_store is not None and bucket in ("memories", "active_decisions"):
+            try:
+                card = md_store.get_card(key)
+            except ValueError:
+                card = None
+            if (
+                card is None
+                or card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                or card.status != "active"
+                or _is_expired_date(card.expires_at)
+                or not ordinary_source(card.project)
+            ):
+                continue
+            if bucket == "active_decisions" and card.kind != "decision":
+                continue
+            if bucket == "memories" and card.kind == "decision":
+                continue
+            evidence = [str(e).strip() for e in card.evidence_ids if str(e).strip()]
+            if (
+                not evidence
+                or has_private_evidence(conn, evidence)
+                or any(not EVIDENCE_ID.fullmatch(i) for i in evidence)
+            ):
+                continue
+            if bucket == "active_decisions":
+                entry = {"topic": safe_text(card.title)[:360], "statement": safe_text(card.body)[:360]}
+            else:
+                entry = {"title": safe_text(card.title)[:360], "body": safe_text(card.body)[:360]}
+            if any(_has_prompt_injection(text) for text in entry.values()):
+                continue
+            ids = evidence[:4]
+            fake_row: Any = {"id": card.id, "revision": _md_card_revision(card)}
+            pack[bucket].append(
+                {"id": card.id, **entry, "evidence_ids": ids, "_stamps": item_stamps(conn, fake_row, ids)}
+            )
+            continue
+
         table, links, field, columns = _FILES[bucket]
         row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (key,)).fetchone()
         if (
@@ -110,7 +173,16 @@ def _load_grounded_pack(conn: sqlite3.Connection, refs: list[list[str]]) -> dict
             not EVIDENCE_ID.fullmatch(i) for i in evidence
         ):
             continue
-        entry = {c: safe_text(row[c])[:360] for c in columns}
+        entry = {}
+        for c in columns:
+            val = row[c]
+            if table == "raw_events" and c == "body_text" and blobs is not None:
+                row_cols = set(row.keys())
+                sha = str(row["body_blob_sha256"] or "").strip() if "body_blob_sha256" in row_cols else ""
+                if sha:
+                    with contextlib.suppress(FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
+                        val = str(blobs.get_text(sha).get("text") or val or "")
+            entry[c] = safe_text(val)[:360]
         if any(_has_prompt_injection(text) for text in entry.values()):
             continue
         if table == "episodes":
@@ -145,7 +217,13 @@ def _fingerprint(pack: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(pack, sort_keys=True).encode()).hexdigest()
 
 
-def _withdraw_stale(conn: sqlite3.Connection, directory: Path, bridge: str) -> int:
+def _withdraw_stale(
+    conn: sqlite3.Connection,
+    directory: Path,
+    bridge: str,
+    *,
+    data_dir: Path | None = None,
+) -> int:
     withdrawn = 0
     for row in conn.execute(
         "SELECT * FROM mobile_response_receipts WHERE bridge=?", (bridge,)
@@ -154,15 +232,33 @@ def _withdraw_stale(conn: sqlite3.Connection, directory: Path, bridge: str) -> i
         if not _SAFE_TASK_ID_RE.fullmatch(key):
             continue
         path = directory / f"{key}.json"
-        if not local_file_stat(path):
+        stub = directory / f".{key}.json.icloud"
+        assert_no_symlink(path)
+        info: os.stat_result | None = None
+        is_evicted_placeholder = False
+        try:
+            info = path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            is_evicted_placeholder = is_placeholder(path, info)
+        except FileNotFoundError:
+            if stub.exists() and not stub.is_symlink():
+                is_evicted_placeholder = True
+            else:
+                continue
+        except OSError:
             continue
-        pack = _load_grounded_pack(conn, json.loads(row["sources_json"]))
+
+        pack = _load_grounded_pack(conn, json.loads(row["sources_json"]), data_dir=data_dir)
         if (
             _fingerprint(pack) == row["source_sha"]
             and now_ms() - row["created_at"] < 7 * 86_400_000
         ):
             continue
-        if hashlib.sha256(path.read_bytes()).hexdigest() != row["response_sha"]:
+        if (
+            not is_evicted_placeholder
+            and hashlib.sha256(path.read_bytes()).hexdigest() != row["response_sha"]
+        ):
             continue
         atomic_write_json(
             path,
@@ -210,10 +306,14 @@ def process_mobile_agent_inbox(
     bridge = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
     if safe_directory(outbox):
         with store._tx(True) as conn:
-            report["withdrawn"] = _withdraw_stale(conn, outbox, bridge)
+            report["withdrawn"] = _withdraw_stale(conn, outbox, bridge, data_dir=store.data_dir)
     if max_tasks <= 0:
         return report
+    if is_agent_paused(store.data_dir):
+        return {**report, "skipped": "agent_paused"}
     for path in queue_files(inbox)[: min(max_tasks, 100)]:
+        if is_agent_paused(store.data_dir):
+            return {**report, "skipped": "agent_paused"}
         if still_enabled and not still_enabled():
             return {**report, "skipped": "settings_changed"}
         try:
@@ -252,10 +352,28 @@ def process_mobile_agent_inbox(
                     agent=True,
                     record_usage=False,
                 )
+                from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
+
+                if is_markdown_memory_active(store.data_dir):
+                    resolved_proj = (
+                        store.project_resolver.resolve_scope(project) if project else None
+                    )
+                    md_pack = recall_markdown_memory(
+                        store.data_dir,
+                        query=prompt,
+                        project=resolved_proj,
+                        limit=6,
+                        max_tokens=1200,
+                    )
+                    md_cards = list(md_pack.get("cards") or [])
+                    hits["memories"] = [c for c in md_cards if c.get("kind") != "decision"]
+                    hits["active_decisions"] = [c for c in md_cards if c.get("kind") == "decision"]
                 with store._tx(False) as conn:
-                    pack = _load_grounded_pack(conn, _refs(hits))
+                    pack = _load_grounded_pack(conn, _refs(hits), data_dir=store.data_dir)
                 refs = _refs(pack)
                 expected = _fingerprint(pack)
+                if is_agent_paused(store.data_dir):
+                    return {**report, "skipped": "agent_paused"}
                 if still_enabled and not still_enabled():
                     return {**report, "skipped": "settings_changed"}
                 answer, used, fallback = _draft(prompt, pack, runner)
@@ -278,34 +396,51 @@ def process_mobile_agent_inbox(
                 if fallback:
                     doc["reason"] = "local_fallback"
             doc["completed_at_ms"] = now_ms()
-            with store._tx(True) as conn:
-                if allowed and _fingerprint(_load_grounded_pack(conn, refs)) != expected:
-                    # An owner changed visibility or source text during synthesis.
-                    # Leave the request pending and retry from fresh sources.
-                    report["ok"] = False
-                    report["errors"].append("evidence_changed")
-                    continue
-                if still_enabled and not still_enabled():
-                    return {**report, "skipped": "settings_changed"}
-                assert_no_symlink(dest)
-                if dest.exists():
-                    continue
-                atomic_write_json(dest, doc)
-                if allowed and refs:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO mobile_response_receipts VALUES (?,?,?,?,?,?)",
-                        (
-                            bridge,
-                            key,
-                            hashlib.sha256(dest.read_bytes()).hexdigest(),
-                            json.dumps(refs),
-                            expected,
-                            doc["completed_at_ms"],
-                        ),
-                    )
+            payload_text = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+            response_sha = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
+            wrote_dest = False
+            try:
+                with store._tx(True) as conn:
+                    if (
+                        allowed
+                        and _fingerprint(_load_grounded_pack(conn, refs, data_dir=store.data_dir))
+                        != expected
+                    ):
+                        # An owner changed visibility or source text during synthesis.
+                        # Leave the request pending and retry from fresh sources.
+                        report["ok"] = False
+                        report["errors"].append("evidence_changed")
+                        continue
+                    if is_agent_paused(store.data_dir):
+                        return {**report, "skipped": "agent_paused"}
+                    if still_enabled and not still_enabled():
+                        return {**report, "skipped": "settings_changed"}
+                    assert_no_symlink(dest)
+                    if dest.exists():
+                        continue
+                    # Record receipt BEFORE writing the outbox file so a DB failure never leaves an
+                    # untracked, unwithdrawable response in iCloud Drive.
+                    if allowed and refs:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO mobile_response_receipts VALUES (?,?,?,?,?,?)",
+                            (
+                                bridge,
+                                key,
+                                response_sha,
+                                json.dumps(refs),
+                                expected,
+                                doc["completed_at_ms"],
+                            ),
+                        )
+                    atomic_write_text(dest, payload_text, mode=0o600)
+                    wrote_dest = True
+            except BaseException:
+                if wrote_dest:
+                    dest.unlink(missing_ok=True)
+                raise
             archive_request(path)
             report["completed" if allowed else "awaiting_confirmation"] += 1
-        except (OSError, HubStoreError, RuntimeError) as exc:
+        except (OSError, HubStoreError, sqlite3.Error, RuntimeError) as exc:
             report["ok"] = False
             report["errors"].append(type(exc).__name__)
         except (ValueError, TypeError, RecursionError, OverflowError):

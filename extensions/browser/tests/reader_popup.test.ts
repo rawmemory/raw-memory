@@ -217,6 +217,16 @@ it('preserves explicit clip withdrawal across a site pause', async () => {
   expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
 });
 
+it('keeps #block hidden on a supported feed site when feed tracking is disabled', async () => {
+  vi.stubGlobal('__BROWSER_FEED_PROFILES__', [{
+    schema: 1, name: 'fixture-feed', hosts: ['reading.example'],
+    routes: ['/article'], exclude: [], root: 'main', card: 'article',
+    text: 'p', author: 'h2', permalink: '/article', controls: {},
+  }]);
+  await mount({ enabled: true });
+  expect(el('block').hidden).toBe(true);
+});
+
 it('does not claim a new save or replace the last withdrawal target without a clip receipt', async () => {
   const { send, runtime } = await mount({ enabled: true });
   el('clip').click();
@@ -230,6 +240,16 @@ it('does not claim a new save or replace the last withdrawal target without a cl
   el('undo').click();
   await tick();
   expect(runtime).toHaveBeenCalledWith(expect.objectContaining({ type: 'REVOKE_EVENT', sourceId: 'fixture-clip' }));
+});
+
+it('keeps #block hidden on a supported feed site when feed tracking is disabled', async () => {
+  vi.stubGlobal('__BROWSER_FEED_PROFILES__', [{
+    schema: 1, name: 'fixture-feed', hosts: ['reading.example'],
+    routes: ['/article'], exclude: [], root: 'main', card: 'article',
+    text: 'p', author: 'h2', permalink: '/article', controls: {},
+  }]);
+  await mount({ enabled: true });
+  expect(el('block').hidden).toBe(true);
 });
 
 it('distinguishes saved pages from pins, and paused deliveries from retryable ones', async () => {

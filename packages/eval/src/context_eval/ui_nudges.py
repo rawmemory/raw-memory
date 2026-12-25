@@ -38,6 +38,8 @@ from context_hub.atomic_io import (
     read_json_dict_safe,
 )
 from context_hub.diagnostics_log import read_mcp_daily_counters
+from context_hub.md_memory import MarkdownMemoryStore
+from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from context_hub.models import now_ms
 from context_hub.store import HubStore
 
@@ -407,26 +409,36 @@ def _collect_local_value_signals(
     root = Path(data_dir).expanduser()
     cur_ms = now_ms() if now_ms_val is None else int(now_ms_val)
 
+    md_active = is_markdown_memory_active(root)
     active_memories = 0
     active_decisions = 0
     memory_recall_hits = 0
     succeeded_dream_runs = 0
     curation_runs_count = 0
 
+    if md_active:
+        with contextlib.suppress(ValueError, OSError):
+            md_cards = MarkdownMemoryStore(memory_root_dir(root)).list_cards(
+                include_archived=False, include_expired=False
+            )
+            active_decisions = sum(1 for c in md_cards if c.kind == "decision")
+            active_memories = sum(1 for c in md_cards if c.kind != "decision")
+
     with store._tx(write=False) as conn:
         m_cols = store._memory_columns(conn)
-        mem_where = ["deleted = 0", "needs_review = 0"]
-        mem_params: list[Any] = []
-        if "decayed" in m_cols:
-            mem_where.append("COALESCE(decayed, 0) = 0")
-        if "expires_at" in m_cols:
-            mem_where.append("(expires_at IS NULL OR expires_at > ?)")
-            mem_params.append(cur_ms)
-        row_m = conn.execute(
-            f"SELECT COUNT(*) FROM memories WHERE {' AND '.join(mem_where)}",
-            mem_params,
-        ).fetchone()
-        active_memories = int(row_m[0]) if row_m else 0
+        if not md_active:
+            mem_where = ["deleted = 0", "needs_review = 0"]
+            mem_params: list[Any] = []
+            if "decayed" in m_cols:
+                mem_where.append("COALESCE(decayed, 0) = 0")
+            if "expires_at" in m_cols:
+                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                mem_params.append(cur_ms)
+            row_m = conn.execute(
+                f"SELECT COUNT(*) FROM memories WHERE {' AND '.join(mem_where)}",
+                mem_params,
+            ).fetchone()
+            active_memories = int(row_m[0]) if row_m else 0
 
         if "usage_count" in m_cols:
             row_u = conn.execute(
@@ -434,11 +446,12 @@ def _collect_local_value_signals(
             ).fetchone()
             memory_recall_hits = int(row_u[0] or 0) if row_u else 0
 
-        with contextlib.suppress(sqlite3.Error):
-            row_d = conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE status = 'active'"
-            ).fetchone()
-            active_decisions = int(row_d[0]) if row_d else 0
+        if not md_active:
+            with contextlib.suppress(sqlite3.Error):
+                row_d = conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE status = 'active'"
+                ).fetchone()
+                active_decisions = int(row_d[0]) if row_d else 0
 
         with contextlib.suppress(sqlite3.Error):
             row_dr = conn.execute(

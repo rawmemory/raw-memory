@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from typing import Any, Literal
@@ -225,13 +226,13 @@ class RawEventIn(BaseModel):
     @field_validator("source")
     @classmethod
     def _validate_source(cls, v: str) -> str:
-        builtin = {"voice", "clipboard", "browser", "ai_chat", "window", "wechat", "location", "vault"}
+        builtin = {"voice", "clipboard", "browser", "ai_chat", "window", "location", "vault"}
         if v in builtin:
             return v
         parts = v.split(".")
-        if len(parts) >= 2 and all(part and part[0].islower() for part in parts):
+        if len(parts) >= 1 and all(re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", part) for part in parts):
             return v
-        raise ValueError(f"Invalid source '{v}': expected built-in source or namespaced 'a.b'")
+        raise ValueError(f"Invalid source '{v}': expected lowercase identifier or namespaced 'a.b'")
 
 
 class PrivacyRuleIn(BaseModel):

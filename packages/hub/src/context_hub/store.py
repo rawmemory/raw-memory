@@ -172,6 +172,15 @@ _SECRET_PII_TAGS: tuple[str, ...] = (
     "aws_key",
     "private_key",
     "bearer_jwt",
+    "stripe_key",
+    "google_api_key",
+    "linear_api_key",
+    "supabase_key",
+    "groq_key",
+    "huggingface_token",
+    "perplexity_key",
+    "xai_key",
+    "slack_token",
 )
 _SECRET_PII_TAGS_SQL = " OR ".join(
     f"INSTR(LOWER(COALESCE(json_extract(event_json, '$.privacy.pii_tags'), '')), '{tag}') > 0"
@@ -686,7 +695,15 @@ def _is_external_untrusted_source(source: str, actor: str | None) -> bool:
     act = (actor or "").casefold()
     if src in {"browser", "email", "email.local", "agent.memory"} or act == "external_agent":
         return True
-    return bool((src == "wechat" or src.startswith("im.")) and act not in {"self", "owner", "me"})
+    is_builtin_local = src in {
+        "ai_chat",
+        "voice",
+        "clipboard",
+        "window",
+        "location",
+        "vault",
+    } or src.startswith(("notes.", "calendar.", "dev.", "meetings."))
+    return bool(src and not is_builtin_local and act not in {"self", "owner", "me"})
 
 EPISODE_GAP_MS = 30 * 60 * 1000  # 30 minutes
 CLIPBOARD_WINDOW_BEFORE_MS = 30 * 60 * 1000
@@ -797,8 +814,10 @@ def _extract_title_and_body(event: dict[str, Any]) -> tuple[str, str]:
     return title[:240], body
 
 
-def _register_read_functions(conn: sqlite3.Connection) -> None:
-    register_evidence_policy(conn)
+def _register_read_functions(
+    conn: sqlite3.Connection, *, blobs: BlobStore | None = None
+) -> None:
+    register_evidence_policy(conn, blobs=blobs)
     conn.create_function("rm_browser_signal", 1, browser_discovery.page_signal, deterministic=True)
     conn.create_function("rm_delivery_label", 2, live_state.delivery_label, deterministic=True)
 
@@ -878,7 +897,7 @@ class HubStore:
         if in_memory:
             mem = sqlite3.connect(":memory:", timeout=20, isolation_level=None)
             mem.row_factory = sqlite3.Row
-            _register_read_functions(mem)
+            _register_read_functions(mem, blobs=self.blobs)
             mem.execute("PRAGMA foreign_keys=ON")
             mem.executescript(_SCHEMA_SQL)
             self._migration_dropped_indexes = self._migrate_schema(mem)
@@ -957,7 +976,7 @@ class HubStore:
             conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
-            _register_read_functions(conn)
+            _register_read_functions(conn, blobs=self.blobs)
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA foreign_keys=ON")
@@ -1113,6 +1132,13 @@ class HubStore:
             f"ON raw_events(source) WHERE {_RAW_EMPTY_CONTENT_PRED_SQL}"
         )
         with suppress(sqlite3.Error):
+            existing_sec_idx = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_raw_active_secret_leaks'"
+            ).fetchone()
+            if existing_sec_idx and any(
+                f"'{tag}'" not in str(existing_sec_idx[0] or "") for tag in _SECRET_PII_TAGS
+            ):
+                conn.execute("DROP INDEX IF EXISTS idx_raw_active_secret_leaks")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_raw_active_secret_leaks "
                 f"ON raw_events(id) WHERE {_RAW_SECRET_LEAK_PRED_SQL}"
@@ -1262,7 +1288,7 @@ class HubStore:
                 isolation_level=None,
             )
             conn.row_factory = sqlite3.Row
-            _register_read_functions(conn)
+            _register_read_functions(conn, blobs=self.blobs)
             try:
                 conn.execute("PRAGMA busy_timeout=30000")
                 conn.execute("PRAGMA query_only=ON")
@@ -1278,7 +1304,7 @@ class HubStore:
             return
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        _register_read_functions(conn)
+        _register_read_functions(conn, blobs=self.blobs)
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             if batch:
@@ -2558,14 +2584,26 @@ class HubStore:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 raw_rows,
             )
-            conn.executemany(
-                "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
-                raw_fts_rows,
-            )
+            bulk_tracked: list[tuple[str, str, int]] = []
+            for fts_row in raw_fts_rows:
+                cur = conn.execute(
+                    "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
+                    fts_row,
+                )
+                if cur.lastrowid is not None:
+                    bulk_tracked.append((fts_row[0], "raw_fts", int(cur.lastrowid)))
             if raw_chunk_fts_rows:
+                for crow in raw_chunk_fts_rows:
+                    cur = conn.execute(
+                        "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
+                        crow,
+                    )
+                    if cur.lastrowid is not None:
+                        bulk_tracked.append((crow[0], "raw_chunks_fts", int(cur.lastrowid)))
+            if bulk_tracked:
                 conn.executemany(
-                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                    raw_chunk_fts_rows,
+                    "INSERT OR IGNORE INTO raw_fts_rowids(raw_id, tbl, fts_rowid) VALUES (?, ?, ?)",
+                    bulk_tracked,
                 )
             conn.executemany(
                 "INSERT OR IGNORE INTO episode_events(episode_id, raw_id) VALUES (?, ?)",
@@ -2725,7 +2763,12 @@ class HubStore:
                     full_body=self._resolve_full_body(r),
                 )
         if null_rows:
-            refresh_headers(conn, (r["id"] for r in null_rows), chunks=self._has_raw_chunks_fts(conn))
+            refresh_headers(
+                conn,
+                (r["id"] for r in null_rows),
+                chunks=self._has_raw_chunks_fts(conn),
+                blobs=self.blobs,
+            )
 
     def _assign_episode(
         self,
@@ -3497,6 +3540,7 @@ class HubStore:
                 exclude_id=ev_id,
                 allow_local_only=True,
                 limit=4,
+                include_historical_calendar=True,
             ):
                 created += self._insert_link(
                     conn,
@@ -3540,6 +3584,7 @@ class HubStore:
                 calendar_event_id=str(ev_ctx.get("calendar_event_id") or ""),
                 allow_local_only=True,
                 limit=5,
+                include_historical_calendar=True,
             ):
                 created += self._insert_link(
                     conn,
@@ -3830,11 +3875,19 @@ class HubStore:
                     (raw_id, tbl),
                 ).fetchall()
             ]
+            deleted_via_tracked = 0
             if tracked_ids:
-                conn.executemany(f"DELETE FROM {tbl} WHERE rowid=?", [(rid,) for rid in tracked_ids])
+                for rid in tracked_ids:
+                    cur = conn.execute(
+                        f"DELETE FROM {tbl} WHERE rowid=? AND raw_id=?",
+                        (rid, raw_id),
+                    )
+                    deleted_via_tracked += max(0, int(cur.rowcount or 0))
                 conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=?", (raw_id, tbl))
-                continue
-            # Legacy row without tracked rowids: narrow inverted-index MATCH avoids 250k-row FTS5 full scan
+                if deleted_via_tracked == len(tracked_ids):
+                    continue
+            # Untracked legacy row OR stale/reused tracked rowid: try narrow MATCH first, then
+            # guarantee zero stranded rows (especially local_only chunks) with exact raw_id sweep.
             if probe_queries is None:
                 probe_queries = self._fts_probe_queries(old_title, old_body, old_project)
             matched_rowids: set[int] = set()
@@ -3846,7 +3899,14 @@ class HubStore:
                     ).fetchall():
                         matched_rowids.add(int(r[0]))
             if matched_rowids:
-                conn.executemany(f"DELETE FROM {tbl} WHERE rowid=?", [(rid,) for rid in matched_rowids])
+                conn.executemany(
+                    f"DELETE FROM {tbl} WHERE rowid=? AND raw_id=?",
+                    [(rid, raw_id) for rid in matched_rowids],
+                )
+            if (tracked_ids and deleted_via_tracked < len(tracked_ids)) or (
+                tbl == "raw_chunks_fts"
+            ) or not matched_rowids:
+                conn.execute(f"DELETE FROM {tbl} WHERE raw_id=?", (raw_id,))
 
     @staticmethod
     def _build_raw_chunk_fts_rows(
@@ -3900,6 +3960,8 @@ class HubStore:
         offset: int = 0,
         agent: bool = False,
         inspect_raw: bool = False,
+        active_at_ms: int | None = None,
+        filter_voice: bool = False,
     ) -> tuple[list[dict[str, Any]], set[str], dict[str, tuple[int, int]]]:
         """Search raw_events across `raw_fts` + `raw_chunks_fts` with low-signal demotion."""
         limit = max(1, min(limit, 200))
@@ -3907,8 +3969,15 @@ class HubStore:
         where = ["r.deleted = 0"]
         params: list[Any] = []
         clean = agent and not inspect_raw and (not sources or "browser" in sources)
+        voice_clause = (
+            "(r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
+            if (agent and filter_voice)
+            else ""
+        )
         if agent:
-            where.append(raw_scope_sql("r"))
+            where.append(raw_scope_sql("r", at_ms=active_at_ms))
+            if voice_clause:
+                where.append(voice_clause)
         if clean:
             where.append(browser_discovery.raw_filter(include_titles=bool(q.strip())))
         if sources:
@@ -3948,7 +4017,13 @@ class HubStore:
             and until_ms is None
         )
         sub_cap = max(160, fetch_cap * 3)
-        sub_priv = "r.deleted = 0 AND " + raw_scope_sql("r") if agent else "r.deleted = 0"
+        sub_priv = (
+            "r.deleted = 0 AND " + raw_scope_sql("r", at_ms=active_at_ms)
+            if agent
+            else "r.deleted = 0"
+        )
+        if voice_clause:
+            sub_priv += " AND " + voice_clause
         if clean:
             sub_priv += " AND " + browser_discovery.raw_filter(include_titles=bool(q.strip()))
         fts_sub_sql = (
@@ -4168,6 +4243,7 @@ class HubStore:
             if force:
                 cleaned_events = conn.execute("SELECT COUNT(DISTINCT raw_id) FROM raw_chunks_fts").fetchone()[0]
                 conn.execute("DELETE FROM raw_chunks_fts")
+                conn.execute("DELETE FROM raw_fts_rowids WHERE tbl='raw_chunks_fts'")
                 existing_chunked: set[str] = set()
             else:
                 stale_ids = [
@@ -4181,6 +4257,10 @@ class HubStore:
                 ]
                 for sid in stale_ids:
                     conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id=?", (sid,))
+                    conn.execute(
+                        "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts'",
+                        (sid,),
+                    )
                 cleaned_events = len(stale_ids)
                 existing_chunked = {
                     str(r[0])
@@ -4196,7 +4276,6 @@ class HubStore:
                 (INLINE_BODY_LIMIT,),
             ).fetchall()
 
-            to_insert: list[tuple[str, str, str, str]] = []
             for r in long_rows:
                 rid = str(r["id"])
                 if rid in existing_chunked:
@@ -4211,15 +4290,13 @@ class HubStore:
                     has_blob=bool(r["body_blob_sha256"]),
                 )
                 if rows:
-                    to_insert.extend(rows)
+                    conn.execute(
+                        "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_chunks_fts'",
+                        (rid,),
+                    )
+                    self._insert_raw_fts_rows(conn, rid, [], rows)
                     indexed_events += 1
                     chunks_written += len(rows)
-
-            if to_insert:
-                conn.executemany(
-                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                    to_insert,
-                )
 
         return {
             "indexed_events": indexed_events,
@@ -4964,12 +5041,20 @@ class HubStore:
                     chunk = fts_orphan_ids[start : start + 400]
                     ph = ",".join("?" for _ in chunk)
                     conn.execute(f"DELETE FROM raw_fts WHERE raw_id IN ({ph})", chunk)
+                    conn.execute(
+                        f"DELETE FROM raw_fts_rowids WHERE tbl='raw_fts' AND raw_id IN ({ph})",
+                        chunk,
+                    )
                     fts_orphans_purged += len(chunk)
                 if has_chunks_fts:
                     for start in range(0, len(chunks_orphan_ids), 400):
                         chunk = chunks_orphan_ids[start : start + 400]
                         ph = ",".join("?" for _ in chunk)
                         conn.execute(f"DELETE FROM raw_chunks_fts WHERE raw_id IN ({ph})", chunk)
+                        conn.execute(
+                            f"DELETE FROM raw_fts_rowids WHERE tbl='raw_chunks_fts' AND raw_id IN ({ph})",
+                            chunk,
+                        )
                         chunks_orphans_purged += len(chunk)
                 for start in range(0, len(entity_edge_orphan_ids), 400):
                     chunk = entity_edge_orphan_ids[start : start + 400]
@@ -5125,7 +5210,8 @@ class HubStore:
                     for idx, ch in enumerate(body_chunks)
                 ]
                 conn.execute("DELETE FROM raw_fts WHERE raw_id = ?", (rid,))
-                conn.executemany("INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)", fts_rows)
+                conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id = ?", (rid,))
+                chunk_fts_rows: list[tuple[str, str, str, str]] = []
                 if has_chunks_fts:
                     conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id = ?", (rid,))
                     chunk_fts_rows = self._build_raw_chunk_fts_rows(
@@ -5136,11 +5222,7 @@ class HubStore:
                         privacy_tier=str(row["privacy_tier"] or "shareable"),
                         has_blob=(new_blob_sha is not None),
                     )
-                    if chunk_fts_rows:
-                        conn.executemany(
-                            "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, ?, ?, ?)",
-                            chunk_fts_rows,
-                        )
+                self._insert_raw_fts_rows(conn, rid, fts_rows, chunk_fts_rows)
                 leaked_envelopes_repaired += 1
 
             empty_envelopes_removed = 0
@@ -5215,14 +5297,21 @@ class HubStore:
                 (ep_tier, now, ep_id),
             )
             if ep_tier == "local_only":
+                ep_esc = ep_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (ep_id,))
+                conn.execute(
+                    "DELETE FROM entity_edges WHERE item_kind='episode' AND item_id=?",
+                    (ep_id,),
+                )
                 conn.execute(
                     "DELETE FROM semantic_vectors WHERE item_kind='episode' AND item_id=?",
                     (ep_id,),
                 )
                 conn.execute(
-                    "DELETE FROM semantic_vectors WHERE item_kind='episode_chunk' AND item_id LIKE ?",
-                    (f"{ep_id}::%",),
+                    "DELETE FROM semantic_vectors WHERE item_kind='episode_chunk' AND item_id LIKE ? ESCAPE '\\'",
+                    (f"{ep_esc}::%",),
                 )
+                self._invalidate_entity_df_cache()
                 self._invalidate_semantic_cache()
 
         # Recompute Decisions
@@ -5242,11 +5331,23 @@ class HubStore:
                     (dec_id,),
                 ).fetchall()
             ]
+            dec_tier = strictest_tier(tiers)
             conn.execute(
                 "UPDATE decisions SET privacy_tier=?, updated_at=?, revision=revision+1 WHERE id=? "
                 "AND (status='active' OR privacy_tier!='local_only')",
-                (strictest_tier(tiers), now, dec_id),
+                (dec_tier, now, dec_id),
             )
+            if dec_tier == "local_only":
+                conn.execute(
+                    "DELETE FROM entity_edges WHERE item_kind='decision' AND item_id=?",
+                    (dec_id,),
+                )
+                conn.execute(
+                    "DELETE FROM semantic_vectors WHERE item_kind='decision' AND item_id=?",
+                    (dec_id,),
+                )
+                self._invalidate_entity_df_cache()
+                self._invalidate_semantic_cache()
 
         # Recompute Memories
         mem_ids = [
@@ -5554,9 +5655,6 @@ class HubStore:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
             where.append(evidence_sql("memory", "m", for_index=for_index))
-        if (agent or for_index) and not include_expired:
-            where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
-            params.append(now_ms())
         if project:
             where.append("m.project = ?")
             params.append(project)
@@ -5566,6 +5664,9 @@ class HubStore:
         fts_q = fts_match_query(q)
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
+            if (agent or for_index) and not include_expired and "expires_at" in m_cols:
+                where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+                params.append(now_ms())
             if (agent or for_index) and not include_decayed and "decayed" in m_cols:
                 where.append("COALESCE(m.decayed, 0) = 0")
             proc_order = "COALESCE(m.procedural, 0) DESC, " if "procedural" in m_cols else ""
@@ -5745,6 +5846,7 @@ class HubStore:
         rows = conn.execute(
             f"""SELECT id, privacy_tier,source,
                        CASE WHEN source='voice' THEN body_text END AS body_text,
+                       CASE WHEN source='voice' THEN body_blob_sha256 END AS body_blob_sha256,
                        CASE WHEN source='voice' THEN event_json END AS event_json
                 FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND (valid_until IS NULL OR valid_until>?)""",
             [*unique_ids, now_ms()],
@@ -5768,10 +5870,10 @@ class HubStore:
         for row in rows:
             if row["source"] != "voice" or row["privacy_tier"] == "local_only":
                 continue
-            if eligible_voice(row) is not None:
+            if eligible_voice(row, blobs=self.blobs) is not None:
                 continue
             if allow_dialogue_fact:
-                ctx = eligible_voice(row, purpose="moment")
+                ctx = eligible_voice(row, purpose="moment", blobs=self.blobs)
                 if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
                     continue
             raise HubStoreError("Voice evidence is low-signal or lacks grounded attribution", 403)
@@ -5783,14 +5885,14 @@ class HubStore:
         """Classify trust provenance of evidence and detect prompt-injection taint."""
         ph = ",".join("?" for _ in evidence_ids)
         rows = conn.execute(
-            f"SELECT source, actor, body_text FROM raw_events WHERE id IN ({ph}) AND deleted = 0",
+            f"SELECT source, actor, body_text, body_blob_sha256 FROM raw_events WHERE id IN ({ph}) AND deleted = 0",
             evidence_ids,
         ).fetchall()
         if not rows:
             return "untrusted_external", _has_prompt_injection(statement_text)
         all_external = all(_is_external_untrusted_source(r["source"], r["actor"]) for r in rows)
         injected = _has_prompt_injection(statement_text) or any(
-            _has_prompt_injection(r["body_text"] or "") for r in rows
+            _has_prompt_injection(self._resolve_full_body(r)) for r in rows
         )
         trust = "untrusted_external" if all_external else "user_direct"
         return trust, injected
@@ -6316,8 +6418,6 @@ class HubStore:
             where.append("m.privacy_tier != 'local_only'")
             where.append("m.needs_review = 0")
             where.append(evidence_sql("memory", "m"))
-            where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
-            params.append(now_ms())
         if exclude_id:
             where.append("m.id != ?")
             params.append(exclude_id)
@@ -6327,6 +6427,9 @@ class HubStore:
             params.append(norm_proj)
         with self._tx(False) as conn:
             m_cols = self._memory_columns(conn)
+            if agent and "expires_at" in m_cols:
+                where.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+                params.append(now_ms())
             if agent and "decayed" in m_cols:
                 where.append("COALESCE(m.decayed, 0) = 0")
             try:
@@ -6585,6 +6688,10 @@ class HubStore:
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
             withdrawal.plan_decision_updates(self, conn, decision_id, now)
+        from .md_memory_bridge import is_markdown_memory_active
+
+        if is_markdown_memory_active(self.data_dir):
+            self._after_commit(self.sync_markdown_memory_layer)
         return {"id": decision_id, "status": "retracted", "reason": reason}
 
     def delete_memory(self, memory_id: str, *, sync_md: bool = True) -> dict[str, Any]:
@@ -6608,6 +6715,11 @@ class HubStore:
             self._invalidate_semantic_cache()
             if sync_md:
                 withdrawal.plan_memory_updates(self, conn, {project}, now)
+        if sync_md:
+            from .md_memory_bridge import is_markdown_memory_active
+
+            if is_markdown_memory_active(self.data_dir):
+                self._after_commit(self.sync_markdown_memory_layer)
         return {"id": memory_id, "deleted": True}
 
     def _sync_curated_change(self, project: str | None) -> None:
@@ -7692,7 +7804,7 @@ class HubStore:
                 raise HubStoreError("Raw event not found", 404)
 
             def _compact(r: sqlite3.Row, role: str) -> dict[str, Any]:
-                body = str(r["body_text"] or "").strip()
+                body = self._resolve_full_body(r).strip()
                 title = str(r["title"] or "")
                 if agent:
                     if r["source"] == "ai_chat" and r["actor"] in {"self", "owner", "user", "me"}:
@@ -7920,20 +8032,20 @@ class HubStore:
         """Reindex `memory/MEMORY.md` in Markdown-First mode, or fall back to legacy `markdown/` views."""
         if self.read_only or self.in_memory:
             return []
-        from .md_memory import MarkdownMemoryStore
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+        from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
+            from .md_memory_bridge import sync_sqlite_to_markdown_memory
+
             try:
-                MarkdownMemoryStore(memory_root_dir(self.data_dir)).reindex_toc()
+                return sync_sqlite_to_markdown_memory(self)
             except (ValueError, OSError) as exc:
                 import logging
 
                 logging.getLogger(__name__).warning(
-                    "Skipping Markdown memory TOC reindex due to fail-closed error: %s", exc
+                    "Skipping Markdown memory mirror/TOC reindex due to fail-closed error: %s", exc
                 )
                 return []
-            return ["MEMORY.md"]
 
         from .markdown_sync import _slug as _md_slug
 
@@ -8029,8 +8141,11 @@ class HubStore:
         target_path = Path(out_dir).expanduser()
         resolved_target = target_path.resolve()
         if not self.in_memory:
+            from .md_memory_bridge import memory_root_dir
+
             data_resolved = self.data_dir.resolve()
             md_resolved = self.markdown.root.resolve()
+            mem_resolved = memory_root_dir(self.data_dir).resolve()
             if data_resolved.is_relative_to(resolved_target):
                 raise HubStoreError(
                     "Refusing to export static memory bundle over HubStore data_dir or its ancestor",
@@ -8039,6 +8154,11 @@ class HubStore:
             if md_resolved.is_relative_to(resolved_target) or resolved_target.is_relative_to(md_resolved):
                 raise HubStoreError(
                     "Refusing to export static memory bundle over live markdown directory or its ancestor",
+                    400,
+                )
+            if mem_resolved.is_relative_to(resolved_target) or resolved_target.is_relative_to(mem_resolved):
+                raise HubStoreError(
+                    "Refusing to export static memory bundle over live memory directory or its ancestor",
                     400,
                 )
 
@@ -8056,8 +8176,9 @@ class HubStore:
             if ep.get("summary") or ep.get("overview"):
                 return ep
             rows = conn.execute(
-                f"""SELECT r.source, r.actor, r.title, r.body_text,
-                          CASE WHEN r.source='ai_chat' AND r.body_text GLOB '[QA]: *' THEN r.event_json END AS event_json
+                f"""SELECT r.source, r.actor, r.title, r.body_text, r.body_blob_sha256,
+                          CASE WHEN r.source='ai_chat' AND (r.body_text GLOB '[QA]: *' OR r.body_blob_sha256 IS NOT NULL)
+                               THEN r.event_json END AS event_json
                    FROM episode_events ee
                    JOIN raw_events r ON r.id = ee.raw_id
                    WHERE ee.episode_id = ? AND r.deleted = 0
@@ -8068,7 +8189,7 @@ class HubStore:
             ).fetchall()
             highlights: list[str] = []
             for r in rows:
-                snippet = str(r["body_text"] or r["title"] or "").strip()
+                snippet = (self._resolve_full_body(r) or str(r["title"] or "")).strip()
                 if r["source"] == "ai_chat" and r["actor"] in {"self", "owner", "user", "me"}:
                     reply = project_reply(snippet, r["event_json"])
                     if reply is not None:
@@ -8088,52 +8209,198 @@ class HubStore:
                 return ep
             return {**ep, "highlights": highlights}
 
+        from .md_memory import MarkdownMemoryStore, _is_expired_date
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        md_first_active = not self.in_memory and is_markdown_memory_active(self.data_dir)
+
         with self._tx(False) as conn:
-            m_cols = self._memory_columns(conn)
-            mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'", evidence_sql("memory")]
-            mem_params: list[Any] = []
-            if "decayed" in m_cols:
-                mem_where.append("COALESCE(decayed, 0) = 0")
-            if "expires_at" in m_cols:
-                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
-                mem_params.append(now)
-            proc_order = "COALESCE(procedural, 0) DESC, " if "procedural" in m_cols else ""
-            memories = [
-                self._memory_dict(conn, r)
-                for r in conn.execute(
-                    f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY {proc_order}updated_at DESC LIMIT 500",
-                    mem_params,
-                ).fetchall()
-            ]
-            for m in memories:
-                mp = str(m.get("project") or "").strip()
-                if mp and mp not in {"unassigned", "vault"} and mp not in shareable_proj_names:
-                    shareable_proj_names.add(mp)
-                    projects.append(
+            if md_first_active:
+                from .evidence_visibility import _visible_evidence_ids
+
+                ms = MarkdownMemoryStore(memory_root_dir(self.data_dir))
+                md_cards_all = [
+                    c
+                    for c in ms.list_cards(include_archived=False)
+                    if c.status == "active" and not _is_expired_date(c.expires_at)
+                ]
+                cited_all = {eid for c in md_cards_all for eid in (c.evidence_ids or ()) if eid}
+                visible_evs = _visible_evidence_ids(conn, cited_all) if cited_all else set()
+                md_cards = [
+                    c
+                    for c in md_cards_all
+                    if not c.evidence_ids or set(c.evidence_ids).issubset(visible_evs)
+                ]
+                memories = []
+                all_decisions = []
+                md_proj_profiles: list[dict[str, Any]] = []
+                md_user_prof_card = None
+                no_preload_ids: set[str] = set()
+                for c in md_cards:
+                    if not c.preload_in_toc:
+                        no_preload_ids.add(c.id)
+                    if c.kind == "user_profile":
+                        md_user_prof_card = c
+                        continue
+                    if c.kind == "project":
+                        pslug = str(c.project or "").strip()
+                        if pslug and pslug not in {"unassigned", "vault"}:
+                            md_proj_profiles.append(
+                                {
+                                    "project": pslug,
+                                    "display_name": c.title or pslug,
+                                    "summary": c.summary or c.body[:240],
+                                    "repos": [],
+                                    "domains": [],
+                                    "status_pointers": [],
+                                    "tech_notes": [],
+                                    "evidence_ids": list(c.evidence_ids),
+                                    "updated_by": c.author,
+                                    "updated_at": now,
+                                }
+                            )
+                            if pslug not in shareable_proj_names:
+                                shareable_proj_names.add(pslug)
+                                projects.append(
+                                    {
+                                        "project": pslug,
+                                        "event_count": 0,
+                                        "episode_count": 0,
+                                        "pending_curation": 0,
+                                        "active_decisions": 0,
+                                        "last_activity_ms": now,
+                                    }
+                                )
+                        continue
+                    if c.kind == "decision":
+                        dp = str(c.project or "").strip()
+                        if dp and dp not in {"unassigned", "vault"} and dp not in shareable_proj_names:
+                            shareable_proj_names.add(dp)
+                            projects.append(
+                                {
+                                    "project": dp,
+                                    "event_count": 0,
+                                    "episode_count": 0,
+                                    "pending_curation": 0,
+                                    "active_decisions": 1,
+                                    "last_activity_ms": now,
+                                }
+                            )
+                        all_decisions.append(
+                            {
+                                "id": c.id,
+                                "project": dp or "global",
+                                "topic": c.title,
+                                "statement": c.body,
+                                "status": "active",
+                                "authority": "user_confirmed",
+                                "confidence": 1.0,
+                                "valid_at": now,
+                                "invalid_at": None,
+                                "superseded_by": None,
+                                "privacy_tier": c.privacy_tier,
+                                "curated_by": c.author,
+                                "evidence_ids": list(c.evidence_ids),
+                            }
+                        )
+                        continue
+                    mp = str(c.project or "").strip()
+                    if mp and mp not in {"unassigned", "vault"} and mp not in shareable_proj_names:
+                        shareable_proj_names.add(mp)
+                        projects.append(
+                            {
+                                "project": mp,
+                                "event_count": 0,
+                                "episode_count": 0,
+                                "pending_curation": 0,
+                                "active_decisions": 0,
+                                "last_activity_ms": now,
+                            }
+                        )
+                    memories.append(
                         {
-                            "project": mp,
-                            "event_count": 0,
-                            "episode_count": 0,
-                            "pending_curation": 0,
-                            "active_decisions": 0,
-                            "last_activity_ms": int(m.get("updated_at") or 0),
+                            "id": c.id,
+                            "title": c.title,
+                            "body": c.body,
+                            "kind": c.kind,
+                            "project": mp or None,
+                            "scope": c.scope,
+                            "tags": list(c.tags),
+                            "privacy_tier": c.privacy_tier,
+                            "needs_review": False,
+                            "curated_by": c.author,
+                            "updated_at": now,
+                            "evidence_ids": list(c.evidence_ids),
                         }
                     )
+                active_decisions = list(all_decisions)
+                lookup_only = lookup_only_ids(conn, memories + active_decisions) | no_preload_ids
+                decisions_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for d in all_decisions:
+                    dp = str(d.get("project") or "").strip()
+                    if dp in shareable_proj_names:
+                        decisions_by_project[dp].append(d)
+                raw_project_profiles = md_proj_profiles
+                raw_user_profile = (
+                    {
+                        "profile_key": "self",
+                        "static_traits": [
+                            ln.lstrip("-* ").strip()
+                            for ln in (md_user_prof_card.body or "").splitlines()
+                            if ln.strip() and not ln.strip().startswith("#")
+                        ][:20],
+                        "dynamic_focus": [],
+                        "evidence_ids": list(md_user_prof_card.evidence_ids),
+                    }
+                    if md_user_prof_card is not None
+                    else None
+                )
+            else:
+                m_cols = self._memory_columns(conn)
+                mem_where = ["deleted=0", "needs_review=0", "privacy_tier != 'local_only'", evidence_sql("memory")]
+                mem_params: list[Any] = []
+                if "decayed" in m_cols:
+                    mem_where.append("COALESCE(decayed, 0) = 0")
+                if "expires_at" in m_cols:
+                    mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                    mem_params.append(now)
+                proc_order = "COALESCE(procedural, 0) DESC, " if "procedural" in m_cols else ""
+                memories = [
+                    self._memory_dict(conn, r)
+                    for r in conn.execute(
+                        f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY {proc_order}updated_at DESC LIMIT 500",
+                        mem_params,
+                    ).fetchall()
+                ]
+                for m in memories:
+                    mp = str(m.get("project") or "").strip()
+                    if mp and mp not in {"unassigned", "vault"} and mp not in shareable_proj_names:
+                        shareable_proj_names.add(mp)
+                        projects.append(
+                            {
+                                "project": mp,
+                                "event_count": 0,
+                                "episode_count": 0,
+                                "pending_curation": 0,
+                                "active_decisions": 0,
+                                "last_activity_ms": int(m.get("updated_at") or 0),
+                            }
+                        )
 
-            all_decisions = [
-                self._decision_dict(conn, r)
-                for r in conn.execute(
-                    f"SELECT * FROM decisions WHERE privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at DESC LIMIT 300"
-                ).fetchall()
-            ]
-            hide_withheld_successors(conn, all_decisions)
-            active_decisions = [d for d in all_decisions if d.get("status") == "active"]
-            lookup_only = lookup_only_ids(conn, memories + active_decisions)
-            decisions_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for d in all_decisions:
-                dp = str(d.get("project") or "").strip()
-                if dp in shareable_proj_names:
-                    decisions_by_project[dp].append(d)
+                all_decisions = [
+                    self._decision_dict(conn, r)
+                    for r in conn.execute(
+                        f"SELECT * FROM decisions WHERE privacy_tier != 'local_only' AND {evidence_sql('decision')} ORDER BY valid_at DESC LIMIT 300"
+                    ).fetchall()
+                ]
+                hide_withheld_successors(conn, all_decisions)
+                active_decisions = [d for d in all_decisions if d.get("status") == "active"]
+                lookup_only = lookup_only_ids(conn, memories + active_decisions)
+                decisions_by_project = defaultdict(list)
+                for d in all_decisions:
+                    dp = str(d.get("project") or "").strip()
+                    if dp in shareable_proj_names:
+                        decisions_by_project[dp].append(d)
 
             local_only_raw_counts: dict[str, int] = {
                 str(r[0]): int(r[1] or 0)
@@ -8378,8 +8645,14 @@ class HubStore:
                     if len(dup_candidates) >= 15:
                         break
 
-        # 3. Inspect MEMORY.md line/byte footprint
-        mem_md_path = self.markdown.managed_path(Path("MEMORY.md"))
+        # 3. Inspect MEMORY.md line/byte footprint (prefer Markdown-First `memory/MEMORY.md` when active)
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        if not self.in_memory and is_markdown_memory_active(self.data_dir):
+            cand_toc = memory_root_dir(self.data_dir) / "MEMORY.md"
+            mem_md_path = cand_toc if (cand_toc.is_file() and not cand_toc.is_symlink()) else None
+        else:
+            mem_md_path = self.markdown.managed_path(Path("MEMORY.md"))
         if mem_md_path and mem_md_path.is_file():
             md_text = mem_md_path.read_text(encoding="utf-8", errors="ignore")
             md_lines = len(md_text.splitlines())
@@ -8522,11 +8795,25 @@ class HubStore:
         row = conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
         if row is None:
             return
+        tags = json.loads(row["tags_json"] or "[]")
+        conn.execute("DELETE FROM memories_fts WHERE memory_id=?", (memory_id,))
+        if int(row["deleted"] or 0) == 0:
+            conn.execute(
+                "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
+                (
+                    memory_id,
+                    index_tokens(
+                        f"{row['title'] or ''}\n{row['body'] or ''}\n{row['project'] or ''}\n{' '.join(str(t) for t in tags)}"
+                    ),
+                ),
+            )
         self._sync_entity_edges_for_memory(
             conn, memory_id, title=row["title"], body=row["body"],
-            tags=json.loads(row["tags_json"] or "[]"), privacy_tier=row["privacy_tier"],
+            tags=[str(t) for t in tags], privacy_tier=row["privacy_tier"],
             needs_review=row["needs_review"], deleted=row["deleted"],
         )
+        conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (memory_id,))
+        self._invalidate_semantic_cache()
         withdrawal.plan_memory_updates(self, conn, {row["project"]}, now)
 
     def expire_ttl_memories(
@@ -9952,13 +10239,13 @@ class HubStore:
                             """UPDATE memories
                                SET decayed = 0, decay_reason = '', decayed_at = NULL,
                                    expires_at = CASE WHEN expires_at IS NOT NULL AND expires_at <= ? THEN NULL ELSE expires_at END,
-                                   manual_edited = 1, last_used_at = ?, updated_at = ?
+                                   manual_edited = 1, revision = revision + 1, last_used_at = ?, updated_at = ?
                                WHERE id = ?""",
                             (ts, ts, ts, target_id),
                         )
                     else:
                         conn.execute(
-                            "UPDATE memories SET decayed = 0, manual_edited = 1, last_used_at = ?, updated_at = ? WHERE id = ?",
+                            "UPDATE memories SET decayed = 0, manual_edited = 1, revision = revision + 1, last_used_at = ?, updated_at = ? WHERE id = ?",
                             (ts, ts, target_id),
                         )
                     self.refresh_memory_access(conn, target_id, ts)
@@ -9972,7 +10259,7 @@ class HubStore:
                                SET decayed = 0, decay_reason = '', decayed_at = NULL,
                                    expires_at = NULL,
                                    scope = CASE WHEN scope = 'ephemeral' THEN CASE WHEN project IS NOT NULL AND project != '' THEN 'project' ELSE 'global' END ELSE scope END,
-                                   manual_edited = 1, last_used_at = ?, updated_at = ?
+                                   manual_edited = 1, revision = revision + 1, last_used_at = ?, updated_at = ?
                                WHERE id = ?""",
                             (ts, ts, target_id),
                         )
@@ -9980,7 +10267,7 @@ class HubStore:
                         conn.execute(
                             """UPDATE memories
                                SET decayed = 0, expires_at = NULL, manual_edited = 1,
-                                   last_used_at = ?, updated_at = ?
+                                   revision = revision + 1, last_used_at = ?, updated_at = ?
                                WHERE id = ?""",
                             (ts, ts, target_id),
                         )
@@ -10001,6 +10288,7 @@ class HubStore:
                         "UPDATE memories SET body = ?, manual_edited = 1, revision = revision + 1, updated_at = ? WHERE id = ?",
                         (before_snap, ts, target_id),
                     )
+                    self.refresh_memory_access(conn, target_id, ts)
                 action_taken = "restored_previous_memory_body"
         elif target_kind == "decision" and change_type == "added":
             try:
@@ -10438,7 +10726,9 @@ class HubStore:
             for ep in ep_rows:
                 evs = conn.execute(
                     """SELECT r.source, r.kind, r.body_char_len, LENGTH(r.body_text) AS blen,
-                              r.privacy_tier, CASE WHEN r.source='voice' THEN r.body_text END AS body_text,
+                              r.privacy_tier,
+                              CASE WHEN r.source='voice' THEN r.body_text END AS body_text,
+                              CASE WHEN r.source='voice' THEN r.body_blob_sha256 END AS body_blob_sha256,
                               CASE WHEN r.source='voice' THEN r.event_json END AS event_json
                        FROM episode_events ee
                        CROSS JOIN raw_events r ON r.id = ee.raw_id
@@ -10450,7 +10740,12 @@ class HubStore:
                     continue
                 sources = {str(e["source"] or "") for e in evs}
                 if sources == {"voice"}:
-                    if all(e["privacy_tier"] == "shareable" and eligible_voice(e,purpose="review") is None for e in evs):
+                    if all(
+                        e["privacy_tier"] == "shareable"
+                        and eligible_voice(e, purpose="review", blobs=self.blobs) is None
+                        and eligible_voice(e, purpose="moment", blobs=self.blobs) is None
+                        for e in evs
+                    ):
                         triaged_ids.append(str(ep["id"]))
                     continue
                 if not sources.issubset({"window", "browser"}):
@@ -10916,7 +11211,7 @@ class HubStore:
             stable_decisions_src = list(active_decisions[:12])
             stable_memories_src = list(memories[:12])
 
-        budget = max(400, min(max_tokens, 16_000))
+        budget = max(64, min(max_tokens, 16_000))
         user_profile, project_profiles_out, profile_lines = fit_profiles(
             user_profile, project_profiles_out, normalized_project, self.project_resolver, budget,
         )
@@ -11706,8 +12001,14 @@ class HubStore:
         # 4. Raw events (always searchable for verbatim evidence; uses hybrid raw_fts + raw_chunks_fts + low-signal demotion)
         extra_scope = ""
         if agent:
-            extra_scope = " AND " + raw_scope_sql() + " AND " + browser_discovery.raw_filter(
-                "raw_events", include_titles=bool(query.strip()),
+            extra_scope = (
+                " AND "
+                + raw_scope_sql(at_ms=now_ts)
+                + " AND (source != 'voice' OR rm_voice_allowed(event_json, body_text, privacy_tier) >= 1)"
+                + " AND "
+                + browser_discovery.raw_filter(
+                    "raw_events", include_titles=bool(query.strip()),
+                )
             )
         with self._tx(False) as conn:
             raw_hits, and_raw_ids, best_chunk_by_raw = self._query_raw_fts_with_chunks(
@@ -11719,6 +12020,8 @@ class HubStore:
                 until_ms=until_ms,
                 limit=limit,
                 agent=agent,
+                active_at_ms=now_ts if agent else None,
+                filter_voice=agent,
             )
         if has_sem and sem_raw_ids:
             from .semantic import rrf_fuse_lists
@@ -12011,15 +12314,23 @@ class HubStore:
                     conn, query, project=project,
                     since_ms=temp_window.start_ms if temp_window else since_ms,
                     until_ms=temp_window.end_ms if temp_window else until_ms,
+                    blobs=self.blobs,
                 )
                 if matches:
                     ph = ",".join("?" for _ in matches)
+                    voice_fetch_sql = (
+                        f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0 "
+                        "AND source='voice' AND privacy_tier IN ('shareable','redacted') "
+                        "AND (valid_until IS NULL OR valid_until > ?)"
+                        + (
+                            " AND rm_voice_allowed(event_json, body_text, privacy_tier) >= 1"
+                            if agent
+                            else ""
+                        )
+                    )
                     by_id = {
                         r["id"]: self._hydrate_raw(conn, r, agent=agent)
-                        for r in conn.execute(
-                            f"SELECT * FROM raw_events WHERE id IN ({ph}) AND deleted=0 "
-                            "AND source='voice' AND privacy_tier='shareable'", matches
-                        )
+                        for r in conn.execute(voice_fetch_sql, [*matches, now_ts])
                     }
                     voice_window_ids = set(by_id)
                     raw_hits = (
@@ -13048,7 +13359,12 @@ class HubStore:
                         )
                     raw_changed.append(ev_id)
 
-            refresh_headers(conn,raw_changed,chunks=self._has_raw_chunks_fts(conn))
+            refresh_headers(
+                conn,
+                raw_changed,
+                chunks=self._has_raw_chunks_fts(conn),
+                blobs=self.blobs,
+            )
 
             # 2. Reconcile episodes.project from canonical alias or majority of member events
             ep_members: dict[str, list[str]] = defaultdict(list)
@@ -13240,11 +13556,31 @@ class HubStore:
                         replayed_observed_at.get(model.id, 0), ev_obs
                     )
                 if conn.execute("SELECT 1 FROM rebuild_existing WHERE id=?", (model.id,)).fetchone():
-                    digest = model.content.get("body_blob_sha256")
-                    if digest and not self.blobs.has_blob(digest):
+                    existing_blob_row = conn.execute(
+                        "SELECT body_blob_sha256 FROM raw_events WHERE id=?",
+                        (model.id,),
+                    ).fetchone()
+                    needed_digests = {
+                        str(d).strip()
+                        for d in (
+                            model.content.get("body_blob_sha256"),
+                            existing_blob_row[0] if existing_blob_row else None,
+                        )
+                        if d
+                    }
+                    missing_digests = [
+                        d for d in needed_digests if self.blobs.verify_blob_text(d) is None
+                    ]
+                    if missing_digests:
                         body = _extract_title_and_body(ev)[1]
-                        if hashlib.sha256(body.encode("utf-8")).hexdigest() == digest:
-                            self.blobs.put_text(body)
+                        candidates_body = [body]
+                        redacted_body, _ = redact_sensitive_text(body)
+                        if redacted_body != body:
+                            candidates_body.append(redacted_body)
+                        for cand in candidates_body:
+                            cand_sha = hashlib.sha256(cand.encode("utf-8")).hexdigest()
+                            if cand_sha in missing_digests:
+                                self.blobs.put_text(cand)
                     continue
                 # All deterministic links are rebuilt in this transaction
                 # after the last revision, tombstone and policy override.
@@ -14037,7 +14373,7 @@ class HubStore:
                                              OR INSTR(event_json, 'private_key') > 0
                                              OR INSTR(event_json, 'bearer_jwt') > 0
                                              OR event_json LIKE '%_key%'
-                                             OR event_json LIKE '%github_token%'
+                                             OR event_json LIKE '%_token%'
                                              OR event_json LIKE '%github_pat%'
                                              OR event_json LIKE '%bearer_jwt%'
                                          )
@@ -14109,8 +14445,17 @@ class HubStore:
                     or 0
                 )
 
+        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+        mem_dir_for_health = (
+            memory_root_dir(self.data_dir)
+            if (not self.in_memory and is_markdown_memory_active(self.data_dir))
+            else None
+        )
         mem_md_lines, markdown_private_leaks = check_generated_index(
-            self.markdown, memory.protected | decision.protected
+            self.markdown,
+            memory.protected | decision.protected,
+            memory_dir=mem_dir_for_health,
         )
 
         all_sources = sorted(set(raw_stats.keys()) | set(ep_stats.keys()) | set(plugin_by_src.keys()))

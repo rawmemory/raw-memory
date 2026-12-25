@@ -305,15 +305,15 @@ async function run() {
   const filterMenuOpen = Boolean(chTab.querySelector('.ch-filter-pop'));
   const filterItemRole = chTab.querySelector('.ch-filter-pop [data-filter="shareable"]')?.getAttribute('role') || '';
   chTab.querySelector('[data-ch-action="set-im-filter"][data-filter="shareable"]').click();
-  const shareableSessionCount = chTab.querySelectorAll('#wxMidList .mid-item').length;
+  const shareableSessionCount = chTab.querySelectorAll('#imMidList .mid-item').length;
   chTab.querySelector('[data-ch-action="toggle-im-filter-menu"]').click();
   chTab.querySelector('[data-ch-action="set-im-filter"][data-filter="all"]').click();
 
   // Toggle batch mode from header icon button (button[role=checkbox], zero nested <input>)
   chTab.querySelector('[data-ch-action="toggle-batch-mode"]').click();
   const batchBarOpen = Boolean(chTab.querySelector('.ch-batch-bar'));
-  const batchUsesCheckboxButton = Boolean(chTab.querySelector('#wxMidList button.mid-item[role="checkbox"]'));
-  const batchHasNestedInput = Boolean(chTab.querySelector('#wxMidList .mid-item input'));
+  const batchUsesCheckboxButton = Boolean(chTab.querySelector('#imMidList button.mid-item[role="checkbox"]'));
+  const batchHasNestedInput = Boolean(chTab.querySelector('#imMidList .mid-item input'));
   chTab.querySelector('[data-ch-action="toggle-batch-mode"]').click();
 
   // 2. Right detail: single-row .ch-dhead, editorial .ch-im-stream (no legacy .msg-item), no footer <input>
@@ -356,7 +356,7 @@ async function run() {
   const mergeBarVisible = Boolean(chTab.querySelector('.ch-inline-bar'));
 
   // Open redacted session (sess_2): clearing project sends clear_project=true & preserves tier='redacted'; promote sends redacted
-  chTab.querySelector('#wxMidList [data-session-id="sess_2"]').click();
+  chTab.querySelector('#imMidList [data-session-id="sess_2"]').click();
   await new Promise((r) => setTimeout(r, 120));
   chTab.querySelector('.ch-proj-pill[data-ch-action="start-im-proj-edit"]').click();
   const projInp2 = doc.getElementById('imProjInlineInput');

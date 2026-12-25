@@ -11,6 +11,7 @@
 
 import {
   canonicalizeUrl,
+  containsInlineSecret,
   extractDomain,
   redactInlineSecrets,
   sanitizeActiveTabPayload,
@@ -19,6 +20,8 @@ import {
 import { chromeLocalStorageAdapter, EventSpool } from './spool';
 import {
   DEFAULT_SETTINGS,
+  isLocalHubUrl,
+  isSafeLocalHubPageUrl,
   parseSettings,
   type ActiveTabReport,
   type BatchPostResult,
@@ -167,6 +170,9 @@ async function loadSettings(): Promise<ExtensionSettings> {
 }
 
 async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
+  if (patch.hubUrl !== undefined && !isLocalHubUrl(patch.hubUrl)) {
+    throw new Error('Invalid local hub URL');
+  }
   const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY];
   const current = parseSettings(stored);
   if (__READER_STORE__ && !readerSettings(stored, await hasReaderAccess()).enabled) {
@@ -192,8 +198,10 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
 }
 
 async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch): Promise<boolean | null> {
+  const clean = baseUrl.trim().replace(/\/$/, '');
+  if (!isLocalHubUrl(clean)) return false;
   try {
-    const resp = await fetchFn(`${baseUrl.replace(/\/$/, '')}/api/v2/health`, {
+    const resp = await fetchFn(`${clean}/api/v2/health`, {
       method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(2500),
     });
     return resp.ok;
@@ -238,6 +246,7 @@ export async function reportActiveTabToHub(
       ? () => AbortSignal.timeout(ACTIVE_TAB_FETCH_TIMEOUT_MS)
       : () => undefined;
   for (const base of endpoints) {
+    if (!isLocalHubUrl(base)) continue;
     try {
       const signal = timeoutSignal();
       const resp = await fetchFn(`${base}/api/v2/browser/active-tab`, {
@@ -365,11 +374,10 @@ function allowed(settings: ExtensionSettings, ev: BrowserRawEvent) {
   return settings.enabled === true && mayDeliver(ev, settings);
 }
 
-
 // Reuse the alarm. Signal recent contact even when no page qualifies for capture.
 // No identifiers, tab data, or pairing credentials. Never follow a redirect.
 export async function reportPresence(settings: ExtensionSettings, fetchFn: typeof fetch = fetch) {
-  const base = settings.hubUrl.replace(/\/$/, '');
+  const base = settings.hubUrl.trim().replace(/\/$/, '');
   if (settings.enabled && isLocalHub(base)) {
     await fetchFn(base + '/api/v2/health?client=browser-mv3', {
       method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error',
@@ -393,6 +401,7 @@ export async function postBatchToHub(
   const reversible = delivery && events.some(event =>
     ['excerpt', 'content_note', 'page_pin'].includes(event.kind));
   for (const base of endpoints) {
+    if (!isLocalHubUrl(base)) continue;
     if (reversible && (await checkEndpointHealth(base, fetchFn)) === null) continue;
     if (delivery && delivery !== 'retry') {
       for (const event of events) await delivery.markPending(event.provenance.source_id);
@@ -476,6 +485,7 @@ export async function revokeEventFromHub(params: {
   };
   let hubReachable = false;
   for (const base of endpoints) {
+    if (!isLocalHubUrl(base) || (__READER_STORE__ && !['http://127.0.0.1:8765', 'http://127.0.0.1:8741'].includes(base))) continue;
     try {
       const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
         method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8000),
@@ -673,6 +683,7 @@ async function registerContextMenus() {
         id: CONTEXT_MENU_CLIP_ID,
         title: '剪藏选中内容到 Raw Memory',
         contexts: ['selection'],
+        documentUrlPatterns: ['http://*/*', 'https://*/*'],
       },
       () => {
         void chrome.runtime.lastError;
@@ -693,17 +704,21 @@ async function flashClipBadge(tabId: number | undefined, ok: boolean | 'queued')
   }, 2500);
 }
 
-async function handleActiveSelectionClipCommand(
+export async function handleActiveSelectionClipCommand(
   tab: chrome.tabs.Tab | undefined,
   selectionTextOverride?: string,
 ): Promise<void> {
   if (!tab || tab.incognito || tab.id === undefined) return;
   const contentRes = await chrome.tabs
-    .sendMessage(tab.id, {
-      type: 'CLIP_SELECTION',
-      selectionText: selectionTextOverride,
-      pageUrl: tab.url,
-    })
+    .sendMessage(
+      tab.id,
+      {
+        type: 'CLIP_SELECTION',
+        selectionText: selectionTextOverride,
+        pageUrl: tab.url,
+      },
+      { frameId: 0 },
+    )
     .catch(() => null);
   if (contentRes) {
     // A failed response can follow a committed write. Never repeat the same
@@ -711,9 +726,18 @@ async function handleActiveSelectionClipCommand(
     if (contentRes.ok !== true) await flashClipBadge(tab.id, false);
     return;
   }
+  // Store builds require an authorized content script bound to the active consent session.
+  if (__READER_STORE__) {
+    await flashClipBadge(tab.id, false);
+    return;
+  }
   // Graceful fallback when content script is not loaded on the tab
   const fallbackText = (selectionTextOverride || '').trim();
-  if (!fallbackText || !tab.url) return;
+  if (!fallbackText || !tab.url || !extractHttpOrigin(tab.url)) return;
+  if (containsInlineSecret(fallbackText)) {
+    await flashClipBadge(tab.id, false);
+    return;
+  }
   const settings = await loadSettings();
   if (!admissible(tab.url, settings) || feedSite(tab.url)) return;
   const ev = buildFallbackActiveClipEvent({
@@ -740,13 +764,18 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
     return { items: [], hubOnline: true };
   }
   const activeUrl = await resolveActiveHubUrl(settings);
-  if (!activeUrl) {
+  if (!activeUrl || !isLocalHubUrl(activeUrl)) {
     return { items: [], hubOnline: false };
   }
   try {
     const norm = canonicalizeUrl(url);
     const endpoint = `${activeUrl}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
-    const resp = await fetch(endpoint, { headers: authHeaders(settings), redirect: 'error', credentials: 'omit' });
+    const resp = await fetch(endpoint, {
+      method: 'GET',
+      redirect: 'error',
+      credentials: 'omit',
+      headers: authHeaders(settings),
+    });
     if (!resp.ok) {
       return { items: [], hubOnline: false };
     }
@@ -868,25 +897,51 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
   });
 }
 
-async function broadcastCurrentSignals() {
-  // A newly started worker knows only the half provided by the wake event.
-  // A query overtaken by another event cannot overwrite its newer signals.
-  if (!signalsHydrated) await queryLiveSignalState();
+export async function handleWindowFocusChanged(windowId: number): Promise<void> {
+  const revision = ++signalRevision;
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    windowFocused = false;
+    lastFocusedWindowId = null;
+    const idleState = await chrome.idle?.queryState?.(60).catch(() => null);
+    if (revision !== signalRevision) return;
+    if (idleState !== null && idleState !== undefined) {
+      userActive = idleState === 'active';
+      signalsHydrated = true;
+    }
+    await broadcastSignalState();
+    return;
+  }
+  const winPromise = typeof chrome.windows?.get === 'function'
+    ? chrome.windows.get(windowId).catch(() => null)
+    : chrome.windows?.getLastFocused?.().catch(() => null);
+  const [win, idleState] = await Promise.all([
+    winPromise ?? Promise.resolve(null),
+    chrome.idle?.queryState?.(60).catch(() => null) ?? Promise.resolve(null),
+  ]);
+  if (revision !== signalRevision) return;
+  const eligibleWindow = Boolean(
+    win &&
+    !win.incognito &&
+    (typeof win.id !== 'number' || win.id === windowId || typeof chrome.windows?.get !== 'function'),
+  );
+  windowFocused = eligibleWindow;
+  lastFocusedWindowId = eligibleWindow ? windowId : null;
+  if (idleState !== null && idleState !== undefined) {
+    userActive = idleState === 'active';
+    signalsHydrated = true;
+  }
   await broadcastSignalState();
+  if (!__READER_STORE__ && eligibleWindow && lastFocusedWindowId !== null) {
+    await chrome.tabs
+      .query({ active: true, windowId: lastFocusedWindowId })
+      .then(([tab]) => reportChromeTabIfEligible(tab, { force: true }))
+      .catch(() => {});
+  }
 }
 
 if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
-    signalRevision++;
-    windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
-    lastFocusedWindowId = windowFocused ? windowId : null;
-    void broadcastCurrentSignals();
-    if (!__READER_STORE__ && windowFocused) {
-      void chrome.tabs
-        .query({ active: true, windowId })
-        .then(([tab]) => reportChromeTabIfEligible(tab, { force: true }))
-        .catch(() => {});
-    }
+    void handleWindowFocusChanged(windowId);
   });
 }
 
@@ -925,11 +980,20 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
   });
 }
 
+export async function handleIdleStateChanged(state: chrome.idle.IdleState): Promise<void> {
+  const revision = ++signalRevision;
+  userActive = state === 'active';
+  const win = await chrome.windows?.getLastFocused?.().catch(() => null);
+  if (revision !== signalRevision) return;
+  lastFocusedWindowId = win?.focused && !win.incognito && typeof win.id === 'number' ? win.id : null;
+  windowFocused = lastFocusedWindowId !== null;
+  signalsHydrated = true;
+  await broadcastSignalState();
+}
+
 if (typeof chrome !== 'undefined' && chrome.idle?.onStateChanged) {
   chrome.idle.onStateChanged.addListener((state) => {
-    signalRevision++;
-    userActive = state === 'active';
-    void broadcastCurrentSignals();
+    void handleIdleStateChanged(state);
   });
 }
 
@@ -949,16 +1013,41 @@ function extractHttpOrigin(rawUrl?: string): string {
 async function sendBoundFill(
   tabId: number, url: string, boundOrigin: string | undefined,
   fields: Record<string, unknown>, selectorMap: Record<string, string>,
-) {
-  if (!boundOrigin || boundOrigin !== extractHttpOrigin(url)) return null;
+): Promise<
+  | { ok: true; filledFields?: string[]; skippedFields?: string[] }
+  | { ok: false; error: string }
+> {
+  if (typeof boundOrigin !== 'string' || !boundOrigin || boundOrigin !== extractHttpOrigin(url)) {
+    return { ok: false, error: 'Grant bound_origin mismatch' };
+  }
   const current = await chrome.tabs.get(tabId).catch(() => null);
-  if (!current?.active || current.incognito || current.pendingUrl || current.url !== url) return null;
-  return chrome.tabs.sendMessage(tabId, {
-    type: 'APPLY_BLIND_FILL', boundOrigin, fields, selectorMap,
+  if (!current?.active || current.incognito || current.pendingUrl || current.url !== url) {
+    return { ok: false, error: 'Target tab navigated cross-origin or changed before blind fill' };
+  }
+  const fillRes = await chrome.tabs.sendMessage(tabId, {
+    type: 'APPLY_BLIND_FILL',
+    boundOrigin,
+    expectedOrigin: boundOrigin,
+    fields,
+    selectorMap,
   }, { frameId: 0 }).catch(() => null);
+  if (!fillRes) {
+    return { ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' };
+  }
+  if (fillRes.ok === false) {
+    return {
+      ok: false,
+      error: typeof fillRes.error === 'string' ? fillRes.error : 'Blind fill rejected by page origin check',
+    };
+  }
+  return {
+    ok: true,
+    filledFields: Array.isArray(fillRes.filledFields) ? (fillRes.filledFields as string[]) : [],
+    skippedFields: Array.isArray(fillRes.skippedFields) ? (fillRes.skippedFields as string[]) : [],
+  };
 }
 
-async function pollAndApplyPendingBlindFill(
+export async function pollAndApplyPendingBlindFill(
   tabId: number,
   tabUrl: string,
   selectorMap: Record<string, string> = {},
@@ -989,6 +1078,10 @@ async function pollAndApplyPendingBlindFill(
       error: '请先在插件弹窗点击「授权自动填表」完成一次绑定',
     };
   }
+  const preTab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!preTab?.url || !preTab.active || preTab.pendingUrl || preTab.incognito || extractHttpOrigin(preTab.url) !== currentOrigin) {
+    return { ok: false, error: 'Target tab navigated or became unavailable before blind fill' };
+  }
   const endpoints = hubEndpoints(settings.hubUrl);
   let activeBase = '';
   interface PulledBlindGrantResponse {
@@ -1001,6 +1094,7 @@ async function pollAndApplyPendingBlindFill(
   }
   let pulled: PulledBlindGrantResponse | null = null;
   for (const base of endpoints) {
+    if (!isLocalHubUrl(base)) continue;
     try {
       const resp = await fetch(`${base}/api/vault/grants/pull`, {
         method: 'POST', redirect: 'error', credentials: 'omit',
@@ -1031,18 +1125,18 @@ async function pollAndApplyPendingBlindFill(
     return { ok: true, hasPending: false, boundOrigin: currentOrigin };
   }
   const fillRes = await sendBoundFill(tabId, tabUrl, pulled.bound_origin, pulled.fields, selectorMap);
-  if (!fillRes) {
-    return { ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' };
+  if (!fillRes.ok) {
+    return { ok: false, error: fillRes.error };
   }
-  const filledFields = Array.isArray(fillRes.filledFields) ? (fillRes.filledFields as string[]) : [];
-  const skippedFields = Array.isArray(fillRes.skippedFields) ? (fillRes.skippedFields as string[]) : [];
-  if (pulled.grant_id && activeBase) {
+  const filledFields = fillRes.filledFields || [];
+  const skippedFields = fillRes.skippedFields || [];
+  if (pulled.grant_id && activeBase && isLocalHubUrl(activeBase)) {
     void fetch(`${activeBase}/api/vault/grants/receipt`, {
       method: 'POST', redirect: 'error', credentials: 'omit',
       headers: vaultExtensionHeaders(settings),
       body: JSON.stringify({
         grant_id: pulled.grant_id,
-        bound_origin: pulled.bound_origin || currentOrigin,
+        bound_origin: pulled.bound_origin,
         filled_fields: filledFields,
         skipped_fields: skippedFields,
         actor: 'mv3_blind_fill',
@@ -1052,7 +1146,7 @@ async function pollAndApplyPendingBlindFill(
   return {
     ok: true,
     hasPending: true,
-    boundOrigin: pulled.bound_origin || currentOrigin,
+    boundOrigin: pulled.bound_origin,
     filledFields,
     skippedFields,
   };
@@ -1086,6 +1180,14 @@ if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated
       });
     }
   });
+}
+
+function isPrivilegedDesktopSender(sender: chrome.runtime.MessageSender): boolean {
+  if (sender.tab || sender.frameId) return false;
+  if (typeof chrome !== 'undefined' && chrome.runtime?.id && sender.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  return true;
 }
 
 let ensuredAlarm = false;
@@ -1139,6 +1241,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         sendResponse({ ok: false, reason: 'disabled' });
         return;
       }
+    } else if (!isPrivilegedDesktopSender(sender) && ['SAVE_CONFIG', 'BLOCK_DOMAIN', 'FLUSH_SPOOL'].includes(msg?.type)) {
+      sendResponse({ ok: false, error: 'forbidden' });
+      return;
     }
 
     switch (msg?.type) {
@@ -1274,13 +1379,16 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           resolveActiveHubUrl(settings),
           spool.list(),
         ]);
+        const safeSettings = !__READER_STORE__ && sender.tab
+          ? { ...settings, ownerToken: '', vaultExtensionToken: '' }
+          : settings;
         sendResponse({
           online: activeHubUrl !== null,
           activeHubUrl: activeHubUrl || settings.hubUrl,
           queuedCount: queued.length,
           heldCount: queued.filter(event => !allowed(settings, event)).length,
           lostCount: await spool.lost(),
-          settings,
+          settings: safeSettings,
         });
         return;
       }
@@ -1324,6 +1432,10 @@ export async function desktopMessage(
       return;
     }
     case 'VAULT_PAIR_STATUS': {
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
       await tryClaimPendingPair();
       const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
       const endpoints = hubEndpoints(settings.hubUrl);
@@ -1335,6 +1447,7 @@ export async function desktopMessage(
       }
       let pairInfo: PairStatusResp | null = null;
       for (const base of endpoints) {
+        if (!isLocalHubUrl(base)) continue;
         try {
           const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
             method: 'POST', redirect: 'error', credentials: 'omit',
@@ -1357,6 +1470,10 @@ export async function desktopMessage(
       return;
     }
     case 'VAULT_PAIR_START': {
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
       const existingPending = await pairingStore.load();
       if (existingPending) {
         const claimed = await tryClaimPendingPair();
@@ -1365,20 +1482,25 @@ export async function desktopMessage(
           return;
         }
         if (claimed.status === 'pending') {
-          await schedulePairClaimPoll();
-          await chrome.tabs.create({ url: existingPending.approveUrl }).catch(() => {});
-          sendResponse({
-            ok: true,
-            pairId: existingPending.pairId,
-            approveUrl: existingPending.approveUrl,
-          });
-          return;
+          if (!isSafeLocalHubPageUrl(existingPending.approveUrl)) {
+            await pairingStore.clear();
+          } else {
+            await schedulePairClaimPoll();
+            await chrome.tabs.create({ url: existingPending.approveUrl }).catch(() => {});
+            sendResponse({
+              ok: true,
+              pairId: existingPending.pairId,
+              approveUrl: existingPending.approveUrl,
+            });
+            return;
+          }
         }
       }
       const settings = await loadSettings();
       const endpoints = hubEndpoints(settings.hubUrl);
       let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
       for (const base of endpoints) {
+        if (!isLocalHubUrl(base)) continue;
         try {
           const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
             method: 'POST', redirect: 'error', credentials: 'omit',
@@ -1396,8 +1518,12 @@ export async function desktopMessage(
           // try next endpoint
         }
       }
-      if (!started?.pair_id || !started.baseUrl) {
+      if (!started?.pair_id || !started.baseUrl || !isLocalHubUrl(started.baseUrl)) {
         sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
+        return;
+      }
+      if (started.approve_url && !isSafeLocalHubPageUrl(started.approve_url)) {
+        sendResponse({ ok: false, error: 'Invalid approve_url from local Workbench' });
         return;
       }
       const approveUrl = `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
@@ -1413,7 +1539,11 @@ export async function desktopMessage(
       return;
     }
     case 'VAULT_POLL_PENDING_FILL': {
-      const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
+      const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : undefined;
       if (targetTabId === undefined) {
         sendResponse({ ok: false, error: 'No active tab to blind-fill' });
         return;
@@ -1430,12 +1560,16 @@ export async function desktopMessage(
       return;
     }
     case 'VAULT_BLIND_FILL': {
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
       const token = String(msg.grantToken || '').trim();
       if (!token) {
         sendResponse({ ok: false, error: 'grantToken is required' });
         return;
       }
-      const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : sender.tab?.id;
+      const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : undefined;
       if (targetTabId === undefined) {
         sendResponse({ ok: false, error: 'No active tab to blind-fill' });
         return;
@@ -1445,15 +1579,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'Target tab is unavailable or incognito' });
         return;
       }
-      let currentOrigin = '';
-      try {
-        const parsed = new URL(tab.url);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-          currentOrigin = parsed.origin;
-        }
-      } catch {
-        currentOrigin = '';
-      }
+      const currentOrigin = extractHttpOrigin(tab.url);
       if (!currentOrigin) {
         sendResponse({ ok: false, error: 'Blind fill only supports http/https pages' });
         return;
@@ -1462,6 +1588,7 @@ export async function desktopMessage(
       const endpoints = hubEndpoints(settings.hubUrl);
       let redeemed: { ok?: boolean; fields?: Record<string, unknown>; bound_origin?: string; detail?: string } | null = null;
       for (const base of endpoints) {
+        if (!isLocalHubUrl(base)) continue;
         try {
           const resp = await fetch(`${base}/api/vault/grants/redeem`, {
             method: 'POST', redirect: 'error', credentials: 'omit',
@@ -1497,13 +1624,13 @@ export async function desktopMessage(
       const selectorMap = msg.selectorMap && typeof msg.selectorMap === 'object'
         ? msg.selectorMap as Record<string, string> : {};
       const fillRes = await sendBoundFill(targetTabId, tab.url, redeemed.bound_origin, redeemed.fields, selectorMap);
-      if (!fillRes) {
-        sendResponse({ ok: false, error: '页面已变更或暂时不可用，请回到授权页面重试' });
+      if (!fillRes.ok) {
+        sendResponse({ ok: false, error: fillRes.error });
         return;
       }
       sendResponse({
         ok: true,
-        boundOrigin: redeemed.bound_origin || currentOrigin,
+        boundOrigin: redeemed.bound_origin,
         filledFields: fillRes.filledFields || [],
         skippedFields: fillRes.skippedFields || [],
       });

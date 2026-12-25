@@ -97,9 +97,14 @@ class LocalhostSecurityMiddleware(BaseHTTPMiddleware):
                 return await call_next(request)
             if _EXTENSION_ORIGIN_RE.match(clean_origin):
                 method = request.method.upper()
-                if (method == "OPTIONS" and path in _EXTENSION_ALLOWED_PATHS) or (
-                    (method, path) in _EXTENSION_ALLOWED_ENDPOINTS
-                ):
+                if method == "OPTIONS":
+                    req_method = (request.headers.get("access-control-request-method") or "").strip().upper()
+                    if req_method:
+                        if (req_method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
+                            return await call_next(request)
+                    elif path in _EXTENSION_ALLOWED_PATHS:
+                        return await call_next(request)
+                elif (method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
                     return await call_next(request)
                 return JSONResponse(
                     status_code=403,

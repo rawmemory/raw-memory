@@ -34,10 +34,13 @@ def _remember(store: HubStore, path: Path, data: dict[str, Any], digest: str) ->
         "person",
     ):
         raise ValueError("Unsupported mobile note")
+    from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
+
     marker = f"mobile_req:{key}"
     # For remember, the subject already is the request ID. Store the digest
     # as the deduplication key. Old receipts lack proof of the bytes received.
     binding = f"sha256:{digest}"
+    md_active = is_markdown_memory_active(store.data_dir)
     with store.batch_write(), store._tx(True) as conn:
         prior = conn.execute(
             "SELECT request_id FROM mobile_receipts WHERE operation='remember' AND subject=?",
@@ -52,16 +55,28 @@ def _remember(store: HubStore, path: Path, data: dict[str, Any], digest: str) ->
             ).fetchone()
             if old is not None:
                 return "remember_conflicts"
-            store.remember_from_agent(
-                title=title,
-                body=body,
-                source_quote=quote,
-                kind=data.get("kind", "manual"),
-                project=data.get("project") or None,
-                tags=["mobile", marker],
-                author="mobile-companion",
-                allow_local_only=False,
-            )
+            if md_active:
+                remember_to_markdown(
+                    store,
+                    title=title,
+                    body=body,
+                    source_quote=quote,
+                    kind=data.get("kind", "manual"),
+                    project=data.get("project") or None,
+                    tags=["mobile", marker],
+                    author="mobile-companion",
+                )
+            else:
+                store.remember_from_agent(
+                    title=title,
+                    body=body,
+                    source_quote=quote,
+                    kind=data.get("kind", "manual"),
+                    project=data.get("project") or None,
+                    tags=["mobile", marker],
+                    author="mobile-companion",
+                    allow_local_only=False,
+                )
             conn.execute(
                 "INSERT INTO mobile_receipts VALUES ('remember',?,?,?)", (key, now_ms(), binding)
             )
@@ -97,7 +112,65 @@ def _ack(store: HubStore, path: Path, data: dict[str, Any]) -> str:
     version = data["target_version"]
     if not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version) or not sent:
         raise ValueError("Invalid commitment version")
+    from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore, _is_expired_date
+    from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+    md_active = is_markdown_memory_active(store.data_dir)
     with store._tx(True) as conn:
+        if md_active:
+            ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
+            try:
+                card = ms.get_card(mid)
+            except ValueError:
+                card = None
+            if (
+                card is not None
+                and not card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                and card.status == "active"
+                and card.kind == "commitment"
+                and not _is_expired_date(card.expires_at)
+                and card.evidence_ids
+            ):
+                rev_int = int(
+                    hashlib.sha256(
+                        f"{card.id}|{card.updated_at}|{card.title}|{card.body}".encode(
+                            "utf-8", errors="ignore"
+                        )
+                    ).hexdigest()[:8],
+                    16,
+                )
+                card_dict = {
+                    "id": card.id,
+                    "title": card.title,
+                    "body": card.body or card.summary,
+                    "kind": card.kind,
+                    "project": card.project,
+                    "tags": list(card.tags),
+                    "evidence_ids": list(card.evidence_ids),
+                    "revision": rev_int,
+                }
+                current = commitment_versions(conn, [card_dict])[card.id]
+                if version != current.target_version or (sent, key) <= (
+                    current.applied_at_ms,
+                    current.applied_ack_id,
+                ):
+                    return "commitments_ignored"
+                if not conn.execute(
+                    "INSERT OR IGNORE INTO mobile_receipts VALUES ('ack_id',?,?,?)", (key, sent, mid)
+                ).rowcount:
+                    return "commitments_ignored"
+                new_tags = [t for t in card.tags if str(t).lower() != "completed"]
+                if completed:
+                    new_tags.append("completed")
+                ms.update_card(card.rel_path, tags=new_tags, reindex=True)
+                conn.execute(
+                    "INSERT OR REPLACE INTO mobile_receipts VALUES ('ack',?,?,?)", (mid, sent, key)
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO mobile_commitment_heads VALUES (?,?,?,?)",
+                    (mid, current.base_revision, rev_int, version),
+                )
+                return "commitments_acked"
         active = store._active_memory_sql(conn)
         row = conn.execute(
             f"SELECT * FROM memories WHERE id=? AND kind='commitment' AND {active}", (mid,)

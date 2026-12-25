@@ -8,8 +8,12 @@ import hmac
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -43,7 +47,11 @@ from .clipboard import (
     schedule_clipboard_clear,
 )
 from .crypto import (
+    DEFAULT_KDF_PARAMS,
     NONCE_LEN,
+    SCRYPT_N,
+    SCRYPT_P,
+    SCRYPT_R,
     VaultAuthError,
     compute_secret_fingerprint,
     decrypt_payload,
@@ -52,6 +60,7 @@ from .crypto import (
     generate_salt,
     make_verifier,
     normalize_secret_value,
+    parse_kdf_params,
     verify_key,
 )
 from .entities import (
@@ -77,6 +86,241 @@ DEFAULT_BLIND_APPROVAL_MODE: str = "natural_language"
 VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset(
     {"natural_language", "touch_id", "chat_confirm", "auto_trusted_hosts"}
 )
+DEFAULT_EXEC_TIMEOUT_SEC: float = 30.0
+MIN_EXEC_TIMEOUT_SEC: float = 1.0
+MAX_EXEC_TIMEOUT_SEC: float = 120.0
+
+_EXEC_ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
+_BLOCKED_EXEC_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "CDPATH",
+        "GLOBIGNORE",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USER",
+        "SHELL",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PERLLIB",
+        "PERL_HASH_SEED",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "SSLKEYLOGFILE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "CLASSPATH",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "RES_OPTIONS",
+        "ZDOTDIR",
+        "FPATH",
+        "PROMPT_COMMAND",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+        "CURL_HOME",
+        "NETRC",
+    }
+)
+_BLOCKED_EXEC_ENV_PREFIXES: tuple[str, ...] = (
+    "DYLD_",
+    "LD_",
+    "PYTHON",
+    "BASH_FUNC_",
+    "GIT_CONFIG_",
+)
+_TRUSTED_SYSTEM_BIN_DIRS: tuple[str, ...] = (
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+)
+
+
+def validate_exec_env_var_name(name: str) -> str:
+    """Strictly validate an environment variable name for `blind_exec` (fail-closed)."""
+    raw = str(name)
+    if not _EXEC_ENV_VAR_RE.match(raw):
+        raise ValueError(
+            f"Invalid environment variable name {name!r}; expected uppercase identifier matching ^[A-Z_][A-Z0-9_]*$"
+        )
+    if raw in _BLOCKED_EXEC_ENV_NAMES or any(raw.startswith(pfx) for pfx in _BLOCKED_EXEC_ENV_PREFIXES):
+        raise PermissionError(
+            f"Environment variable {raw!r} is blocked from `blind_exec` secret injection (fail-closed)"
+        )
+    return raw
+
+
+def _is_world_writable_or_temp_dir(dir_path: Path) -> bool:
+    """Return True if `dir_path` is world-writable or inside a temporary directory."""
+    try:
+        resolved = Path(os.path.realpath(str(dir_path)))
+    except OSError:
+        return True
+    temp_roots = {
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/var/tmp"),
+        Path("/private/var/tmp"),
+    }
+    with suppress(OSError):
+        temp_roots.add(Path(os.path.realpath(tempfile.gettempdir())))
+    for candidate in (dir_path, resolved):
+        for troot in temp_roots:
+            if candidate == troot or troot in candidate.parents:
+                return True
+        try:
+            st = os.stat(str(candidate))
+        except OSError:
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return True
+        if bool(st.st_mode & stat.S_IWOTH):
+            return True
+    return False
+
+
+def _trusted_system_bin_path() -> str:
+    dirs: list[str] = []
+    for raw_dir in _TRUSTED_SYSTEM_BIN_DIRS:
+        p = Path(raw_dir)
+        if p.is_dir() and not _is_world_writable_or_temp_dir(p):
+            dirs.append(raw_dir)
+    return os.pathsep.join(dirs)
+
+
+def _is_executable_regular_file(path_str: str) -> bool:
+    if not path_str:
+        return False
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(path_str, os.X_OK)
+
+
+def resolve_allowlisted_command(command0: str, allowed_cmds: Sequence[str]) -> str | None:
+    """Verify `command0` strictly satisfies `allowed_cmds` without basename spoofing.
+
+    - Bare allowlist names (e.g. `"curl"`) resolve ONLY via trusted non-world-writable system
+      binary directories (or the exact current `sys.executable` interpreter when its name is
+      explicitly allowlisted) — never `/tmp` or arbitrary user-writable directories.
+    - Absolute path allowlist entries require an exact `os.path.realpath` match.
+    """
+    raw_cmd = str(command0 or "").strip()
+    if not raw_cmd or "\x00" in raw_cmd or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_cmd):
+        return None
+    if not allowed_cmds:
+        return None
+
+    has_sep = ("/" in raw_cmd) or ("\\" in raw_cmd)
+    trusted_path = _trusted_system_bin_path()
+    cur_py_real = os.path.realpath(sys.executable) if sys.executable else ""
+    cur_py_names = {
+        n
+        for n in (
+            Path(sys.executable).name if sys.executable else "",
+            Path(cur_py_real).name if cur_py_real else "",
+        )
+        if n
+    }
+    cur_py_trusted = bool(
+        cur_py_real
+        and _is_executable_regular_file(cur_py_real)
+        and not _is_world_writable_or_temp_dir(Path(cur_py_real).parent)
+    )
+
+    for raw_entry in allowed_cmds:
+        entry = str(raw_entry or "").strip()
+        if not entry or "\x00" in entry:
+            continue
+        if os.path.isabs(entry):
+            entry_real = os.path.realpath(entry)
+            if not _is_executable_regular_file(entry_real):
+                continue
+            if has_sep:
+                cand_real = os.path.realpath(raw_cmd)
+                if cand_real == entry_real and _is_executable_regular_file(cand_real):
+                    return cand_real
+            else:
+                if trusted_path:
+                    resolved = shutil.which(raw_cmd, path=trusted_path)
+                    if resolved and os.path.realpath(resolved) == entry_real:
+                        return entry_real
+            continue
+
+        # Reject relative paths in allowlist (fail-closed)
+        if "/" in entry or "\\" in entry or entry in {".", ".."}:
+            continue
+
+        sys_bin = shutil.which(entry, path=trusted_path) if trusted_path else None
+        sys_bin_real = os.path.realpath(sys_bin) if sys_bin else ""
+        if sys_bin_real and (
+            not _is_executable_regular_file(sys_bin_real)
+            or _is_world_writable_or_temp_dir(Path(sys_bin_real).parent)
+        ):
+            sys_bin_real = ""
+
+        py_match_real = cur_py_real if (cur_py_trusted and entry in cur_py_names) else ""
+
+        if has_sep:
+            if _is_world_writable_or_temp_dir(Path(raw_cmd).parent):
+                continue
+            cand_real = os.path.realpath(raw_cmd)
+            if not _is_executable_regular_file(cand_real):
+                continue
+            if _is_world_writable_or_temp_dir(Path(cand_real).parent):
+                continue
+            if sys_bin_real and cand_real == sys_bin_real:
+                return cand_real
+            if py_match_real and cand_real == py_match_real:
+                return cand_real
+        else:
+            if raw_cmd != entry:
+                continue
+            if sys_bin_real:
+                return sys_bin_real
+            if py_match_real:
+                return py_match_real
+
+    return None
 
 VaultRecordKind = Literal[
     "person_profile",
@@ -423,7 +667,7 @@ class VaultStore:
         if self.is_initialized():
             raise ValueError("Vault is already initialized")
         salt = generate_salt()
-        key = derive_master_key(passphrase, salt)
+        key = derive_master_key(passphrase, salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P)
         verifier = make_verifier(key)
         now = now_ms()
         with self._tx(True) as conn:
@@ -434,6 +678,10 @@ class VaultStore:
             conn.execute(
                 "INSERT INTO vault_meta(key, value) VALUES ('verifier_b64', ?)",
                 (verifier,),
+            )
+            conn.execute(
+                "INSERT INTO vault_meta(key, value) VALUES ('kdf_params_json', ?)",
+                (json.dumps(DEFAULT_KDF_PARAMS, separators=(",", ":")),),
             )
             conn.execute(
                 "INSERT INTO vault_meta(key, value) VALUES ('created_at', ?)",
@@ -448,10 +696,14 @@ class VaultStore:
             ver_row = conn.execute(
                 "SELECT value FROM vault_meta WHERE key='verifier_b64'"
             ).fetchone()
+            kdf_row = conn.execute(
+                "SELECT value FROM vault_meta WHERE key='kdf_params_json'"
+            ).fetchone()
         if salt_row is None or ver_row is None:
             raise VaultAuthError("Vault is not initialized. Run `raw-vault init` first.")
         salt = base64.b64decode(salt_row["value"].encode("ascii"))
-        key = derive_master_key(passphrase, salt)
+        n, r, p = parse_kdf_params(str(kdf_row["value"]) if kdf_row is not None else None)
+        key = derive_master_key(passphrase, salt, n=n, r=r, p=p)
         verify_key(key, ver_row["value"])
         return key
 
@@ -544,57 +796,67 @@ class VaultStore:
         record_id: str | None = None,
         actor: str = "owner",
     ) -> dict[str, Any]:
-        """Add a canonical origin to global blind trusted hosts (and optionally a record's allowed_hosts)."""
+        """Bind a canonical origin to `record_id`'s `allowed_hosts` (scoped) or global `trusted_hosts` when unscoped."""
         norm = canonicalize_origin(origin)
         if not norm:
             raise ValueError("A valid http/https origin is required")
-        cur = self.get_blind_settings()
-        hosts = sorted({*cur["trusted_hosts"], norm})
-        self.update_blind_settings(trusted_hosts=hosts, actor=actor)
-        if record_id:
+        rid = (record_id or "").strip()
+        if rid:
             now = now_ms()
             with self._tx(True) as conn:
                 row = conn.execute(
                     "SELECT allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
-                    (record_id,),
+                    (rid,),
                 ).fetchone()
-                if row is not None:
-                    existing = json.loads(row["allowed_hosts_json"] or "[]")
-                    merged = sorted({o for o in (canonicalize_origin(str(x)) for x in [*existing, norm]) if o})
-                    conn.execute(
-                        "UPDATE vault_records SET allowed_hosts_json=?, updated_at=? WHERE id=?",
-                        (json.dumps(merged, ensure_ascii=False), now, record_id),
-                    )
-        return self.get_blind_settings()
+                if row is None:
+                    raise KeyError(f"Vault record not found: {rid}")
+                existing = json.loads(row["allowed_hosts_json"] or "[]")
+                merged = sorted({o for o in (canonicalize_origin(str(x)) for x in [*existing, norm]) if o})
+                conn.execute(
+                    "UPDATE vault_records SET allowed_hosts_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(merged, ensure_ascii=False), now, rid),
+                )
+                self._audit(
+                    conn,
+                    rid,
+                    "record_trusted_host",
+                    actor,
+                    f"Bound trusted origin {norm} to record {rid} (allowed_hosts={merged})",
+                    now,
+                )
+            return {**self.get_blind_settings(), "record_id": rid, "allowed_hosts": merged}
+        cur = self.get_blind_settings()
+        hosts = sorted({*cur["trusted_hosts"], norm})
+        return self.update_blind_settings(trusted_hosts=hosts, actor=actor)
 
     def is_origin_trusted(self, origin: str, *, record_id: str | None = None) -> bool:
-        """Return True if `origin` is explicitly allowlisted globally or on `record_id`."""
+        """Return True if `origin` is explicitly allowlisted on `record_id` (or globally when `record_id` is None)."""
         norm = canonicalize_origin(origin)
         if not norm:
             return False
-        settings = self.get_blind_settings()
-        if norm in settings["trusted_hosts"]:
-            return True
-        if record_id:
+        rid = (record_id or "").strip()
+        if rid:
             with self._tx(False) as conn:
                 row = conn.execute(
                     "SELECT allowed_hosts_json FROM vault_records WHERE id=? AND deleted=0",
-                    (record_id,),
+                    (rid,),
                 ).fetchone()
-                if row is not None:
-                    hosts = {o for o in (canonicalize_origin(str(x)) for x in json.loads(row["allowed_hosts_json"] or "[]")) if o}
-                    if norm in hosts:
-                        return True
-        return False
+                if row is None:
+                    return False
+                hosts = {
+                    o
+                    for o in (canonicalize_origin(str(x)) for x in json.loads(row["allowed_hosts_json"] or "[]"))
+                    if o
+                }
+                return norm in hosts
+        settings = self.get_blind_settings()
+        return norm in settings["trusted_hosts"]
 
     def is_origin_bound_for_records(self, origin: str, record_ids: Sequence[str]) -> bool:
-        """Return True if `origin` is globally trusted OR bound on every record in `record_ids`."""
+        """Return True iff `origin` is explicitly bound in `allowed_hosts` on EVERY record in `record_ids`."""
         norm = canonicalize_origin(origin)
         if not norm:
             return False
-        settings = self.get_blind_settings()
-        if norm in settings["trusted_hosts"]:
-            return True
         clean_ids = [str(r).strip() for r in record_ids if str(r).strip()]
         if not clean_ids:
             return False
@@ -611,7 +873,7 @@ class VaultStore:
                     for o in (canonicalize_origin(str(x)) for x in json.loads(row["allowed_hosts_json"] or "[]"))
                     if o
                 }
-                if norm not in hosts:
+                if not hosts or norm not in hosts:
                     return False
         return True
 
@@ -646,10 +908,14 @@ class VaultStore:
         return False
 
     def is_command_allowlisted_for_bindings(self, env_bindings: dict[str, str], command: Sequence[str]) -> bool:
-        """Return True iff every referenced record explicitly allowlists `command[0]`."""
+        """Return True iff every referenced record explicitly allowlists `command[0]` (realpath/trusted binary) and env names are safe."""
         if not env_bindings or not command:
             return False
-        cmd_bin = Path(command[0]).name
+        for env_name in env_bindings:
+            try:
+                validate_exec_env_var_name(env_name)
+            except (ValueError, PermissionError):
+                return False
         with self._tx(False) as conn:
             for spec in env_bindings.values():
                 rid = spec.split(":", 1)[0]
@@ -660,7 +926,7 @@ class VaultStore:
                 if row is None:
                     return False
                 allowed = json.loads(row["allowed_commands_json"] or "[]")
-                if not allowed or (cmd_bin not in allowed and command[0] not in allowed):
+                if not allowed or resolve_allowlisted_command(command[0], allowed) is None:
                     return False
         return True
 
@@ -829,7 +1095,11 @@ class VaultStore:
                 "This record has no bound website (`allowed_hosts`) or allowlisted command yet. "
                 "Approve its first target website once in Raw Memory.app (or toggle in Vault UI) before enabling direct use."
             )
-        self.set_record_always_confirm(rid, False, passphrase=delegate_passphrase, actor=actor, note=quote)
+        if self.any_record_always_confirm([rid]):
+            raise PermissionError(
+                "This record has `always_confirm` enabled; clearing `always_confirm` requires explicit owner "
+                "passphrase/Touch ID confirmation in Raw Memory.app / Workbench, not natural-language agent delegation."
+            )
         rec = self.set_record_auto_blind(rid, True, passphrase=delegate_passphrase, actor=actor)
         self.record_audit(
             rid,
@@ -1572,12 +1842,47 @@ class VaultStore:
                 (fk, tier, now),
             )
             if tier != "agent_readable":
-                # Fail-closed immediate purge of T1 plaintext even while Vault is locked!
-                conn.execute("DELETE FROM vault_agent_readable WHERE field_key=?", (fk,))
-                conn.execute(
-                    "UPDATE vault_field_catalog SET tier=?, updated_at=? WHERE field_key=? AND hard_blind=0",
-                    (tier, now, fk),
-                )
+                # Fail-closed immediate purge of T1 plaintext even while Vault is locked,
+                # while strictly preserving record-specific `blind_only` overrides in `vault_field_catalog`.
+                global_tiers = self._load_global_tier_overrides(conn)
+                cat_rows = conn.execute(
+                    """SELECT c.record_id, c.tier AS cur_tier, r.kind, r.default_tier, r.field_tiers_json
+                       FROM vault_field_catalog c
+                       JOIN vault_records r ON r.id = c.record_id
+                       WHERE c.field_key=? AND c.hard_blind=0 AND r.deleted=0""",
+                    (fk,),
+                ).fetchall()
+                seen_rids: set[str] = set()
+                for cr in cat_rows:
+                    rid = str(cr["record_id"])
+                    seen_rids.add(rid)
+                    rec_ft = json.loads(cr["field_tiers_json"] or "{}")
+                    resolved = resolve_field_tier(
+                        str(cr["kind"]),
+                        fk,
+                        record_default_tier=cr["default_tier"],
+                        record_field_tiers=rec_ft,
+                        global_field_tiers=global_tiers,
+                    )
+                    if str(cr["cur_tier"]) == "blind_only" and resolved != "blind_only":
+                        resolved = "blind_only"
+                    if resolved != "agent_readable":
+                        conn.execute(
+                            "DELETE FROM vault_agent_readable WHERE record_id=? AND field_key=?",
+                            (rid, fk),
+                        )
+                    conn.execute(
+                        "UPDATE vault_field_catalog SET tier=?, updated_at=? WHERE record_id=? AND field_key=?",
+                        (resolved, now, rid, fk),
+                    )
+                if seen_rids:
+                    placeholders = ",".join("?" for _ in seen_rids)
+                    conn.execute(
+                        f"DELETE FROM vault_agent_readable WHERE field_key=? AND record_id NOT IN ({placeholders})",
+                        (fk, *sorted(seen_rids)),
+                    )
+                else:
+                    conn.execute("DELETE FROM vault_agent_readable WHERE field_key=?", (fk,))
             self._audit(conn, None, "tier_policy", "owner", f"Set global field `{fk}` -> {tier}", now)
 
         synced = self.sync_tier_projections(passphrase) if passphrase else None
@@ -2483,7 +2788,17 @@ class VaultStore:
         img_bytes, out_mime = transcode_image_for_clipboard(raw, mime)
         did_watermark = False
         if watermark:
-            img_bytes, out_mime, did_watermark = apply_text_watermark(img_bytes, out_mime, watermark_text)
+            img_bytes, out_mime, did_watermark = apply_text_watermark(
+                img_bytes,
+                out_mime,
+                watermark_text,
+                strict=True,
+            )
+            if not did_watermark:
+                raise ValueError(
+                    f"Watermark was requested for attachment {meta['attachment_id']} ({out_mime}) "
+                    "but could not be applied; refusing unwatermarked clipboard copy (fail-closed)"
+                )
             img_bytes, out_mime = transcode_image_for_clipboard(img_bytes, out_mime)
 
         cb = clipboard or default_clipboard_backend()
@@ -2598,18 +2913,27 @@ class VaultStore:
         env_bindings: dict[str, str],
         command: Sequence[str],
         actor: str = "agent",
+        require_allowlist: bool = True,
+        timeout_seconds: float = DEFAULT_EXEC_TIMEOUT_SEC,
     ) -> dict[str, Any]:
         """Inject decrypted vault secrets into a subprocess env and redact any echo from output."""
         if not command:
             raise ValueError("Command must not be empty")
+        if not env_bindings:
+            raise ValueError("env_bindings must not be empty")
+        validated_bindings: list[tuple[str, str]] = [
+            (validate_exec_env_var_name(env_name), spec) for env_name, spec in env_bindings.items()
+        ]
         cmd_bin = Path(command[0]).name
+        eff_timeout = max(MIN_EXEC_TIMEOUT_SEC, min(float(timeout_seconds), MAX_EXEC_TIMEOUT_SEC))
         key = self.unlock_key(passphrase)
         now = now_ms()
         injected: dict[str, str] = {}
         secret_values: list[str] = []
+        resolved_executable: str | None = None
 
         with self._tx(True) as conn:
-            for env_name, spec in env_bindings.items():
+            for env_name, spec in validated_bindings:
                 rid, field = (spec.split(":", 1) if ":" in spec else (spec, "value"))
                 row = conn.execute(
                     "SELECT * FROM vault_records WHERE id=? AND deleted=0", (rid,)
@@ -2617,18 +2941,37 @@ class VaultStore:
                 if row is None:
                     raise KeyError(f"Vault record not found: {rid}")
                 allowed_cmds = json.loads(row["allowed_commands_json"] or "[]")
-                if allowed_cmds and cmd_bin not in allowed_cmds and command[0] not in allowed_cmds:
+                if require_allowlist and not allowed_cmds:
                     self._audit(
                         conn,
                         rid,
                         "run_denied",
                         actor,
-                        f"Denied command `{cmd_bin}` (allowed={allowed_cmds})",
+                        f"Denied command `{cmd_bin}` (empty allowed_commands; fail-closed)",
                         now,
                     )
                     raise PermissionError(
-                        f"Command '{cmd_bin}' is not allowlisted for vault record {rid} ({allowed_cmds})"
+                        f"Vault record {rid} has no allowlisted commands (`allowed_commands` is empty; fail-closed)"
                     )
+                if allowed_cmds:
+                    matched_exe = resolve_allowlisted_command(command[0], allowed_cmds)
+                    if matched_exe is None:
+                        self._audit(
+                            conn,
+                            rid,
+                            "run_denied",
+                            actor,
+                            f"Denied command `{command[0]}` (allowed={allowed_cmds})",
+                            now,
+                        )
+                        raise PermissionError(
+                            f"Command '{command[0]}' is not allowlisted for vault record {rid} ({allowed_cmds})"
+                        )
+                    if resolved_executable is not None and resolved_executable != matched_exe:
+                        raise PermissionError(
+                            f"Ambiguous executable resolution across bound records for '{command[0]}'"
+                        )
+                    resolved_executable = matched_exe
                 aad = f"{row['id']}:{row['kind']}:v{row['version']}"
                 payload = decrypt_payload(
                     key,
@@ -2650,14 +2993,21 @@ class VaultStore:
                     now,
                 )
 
+        exec_argv = [resolved_executable or command[0], *command[1:]]
         child_env = {**os.environ, **injected}
-        proc = subprocess.run(
-            list(command),
-            env=child_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                exec_argv,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=eff_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(
+                f"Vault blind_exec command `{cmd_bin}` timed out after {eff_timeout:.0f}s"
+            ) from None
         return {
             "returncode": proc.returncode,
             "stdout": redact_secrets(proc.stdout, secret_values),

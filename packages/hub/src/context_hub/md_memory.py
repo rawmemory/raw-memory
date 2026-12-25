@@ -605,12 +605,18 @@ class MarkdownMemoryStore:
         entries = data.get("entries")
         if not isinstance(entries, dict):
             raise ValueError("Malformed memory manifest: 'entries' must be an object")
-        return {
+        out: dict[str, Any] = {
             "schema_version": int(data.get("schema_version") or MANIFEST_SCHEMA_VERSION),
             "layout": str(data.get("layout") or LAYOUT_VERSION),
             "updated_at": str(data.get("updated_at") or ""),
             "entries": dict(entries),
         }
+        raw_deleted = data.get("deleted_ids")
+        if isinstance(raw_deleted, list):
+            cleaned_del = [str(x).strip() for x in raw_deleted if isinstance(x, str) and str(x).strip()]
+            if cleaned_del:
+                out["deleted_ids"] = list(dict.fromkeys(cleaned_del))[-5000:]
+        return out
 
     def _save_manifest(self, manifest: dict[str, Any]) -> None:
         if self.manifest_path.is_symlink():
@@ -1074,7 +1080,17 @@ class MarkdownMemoryStore:
                 eff_tags = list(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))[:12]
 
             if expires_at == _UNSET_STR:
-                eff_expires = existing.expires_at if existing else None
+                old_target_for_exp: MarkdownCard | None = None
+                if existing is None and supersedes:
+                    for c in self._scan_all_cards(include_archived=True, manifest=manifest):
+                        if c.id == supersedes or c.rel_path == supersedes:
+                            old_target_for_exp = c
+                            break
+                eff_expires = (
+                    existing.expires_at
+                    if existing is not None
+                    else (old_target_for_exp.expires_at if old_target_for_exp is not None else None)
+                )
             else:
                 eff_expires = expires_at[:10] if expires_at else None
 
@@ -1282,6 +1298,11 @@ class MarkdownMemoryStore:
             if target.is_file() and not target.is_symlink():
                 target.unlink()
             manifest["entries"].pop(card.rel_path, None)
+            if card.id:
+                del_ids = list(manifest.get("deleted_ids") or [])
+                if card.id not in del_ids:
+                    del_ids.append(card.id)
+                manifest["deleted_ids"] = del_ids[-5000:]
             self._save_manifest(manifest)
             self._reindex_toc_locked(manifest)
             return True
@@ -1465,7 +1486,7 @@ class MarkdownMemoryStore:
             raw_text = path.read_text(encoding="utf-8", errors="replace")
             parsed = _parse_markdown_document(raw_text, rel_path=rel, manifest_entry=entries.get(rel))
             prev = entries.get(rel) if isinstance(entries.get(rel), dict) else {}
-            entries[rel] = {
+            new_entry: dict[str, Any] = {
                 "id": parsed.id,
                 "kind": parsed.kind,
                 "status": parsed.status,
@@ -1479,6 +1500,10 @@ class MarkdownMemoryStore:
                 "superseded_by": parsed.superseded_by,
                 "updated_at": parsed.updated_at or str(prev.get("updated_at") or _now_iso()),
             }
+            for mirror_key in ("sqlite_mirror", "sqlite_revision", "sqlite_mirror_sha256"):
+                if mirror_key in prev:
+                    new_entry[mirror_key] = prev[mirror_key]
+            entries[rel] = new_entry
         for stale in list(entries.keys()):
             if stale not in present_rels:
                 entries.pop(stale, None)

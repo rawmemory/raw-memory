@@ -19,6 +19,9 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CSRF_TTL_MS = 30 * 60 * 1000;
 const SIGNIN_WINDOW_MS = 15 * 60 * 1000;
 const SIGNIN_MAX_FAILURES = 10;
+const SIGNIN_MAX_IP_FAILURES = 30;
+const OAUTH_CLIENT_STALE_MS = 90 * 24 * 60 * 60 * 1000;
+const MAX_OAUTH_CLIENTS = 5000;
 const MAX_REDIRECT_URIS = 10;
 
 function json(data, status = 200) {
@@ -100,12 +103,18 @@ export class McpAuthStore {
       CREATE TABLE IF NOT EXISTS login_failures (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         email TEXT NOT NULL,
+        client_ip TEXT NOT NULL DEFAULT '',
         attempted_at INTEGER NOT NULL
       );
     `);
     // Handle upgrades of existing DO storage tables safely
     try {
       this.sql.exec("ALTER TABLE csrf_tokens ADD COLUMN cookie_hash TEXT NOT NULL DEFAULT ''");
+    } catch {
+      // column already exists
+    }
+    try {
+      this.sql.exec("ALTER TABLE login_failures ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''");
     } catch {
       // column already exists
     }
@@ -123,6 +132,15 @@ export class McpAuthStore {
     this.sql.exec("DELETE FROM sessions WHERE expires_at < ?", now);
     this.sql.exec("DELETE FROM tokens WHERE expires_at < ?", now);
     this.sql.exec("DELETE FROM login_failures WHERE attempted_at < ?", now - SIGNIN_WINDOW_MS);
+    const clientCutoffSec = Math.floor((now - OAUTH_CLIENT_STALE_MS) / 1000);
+    this.sql.exec(
+      `DELETE FROM oauth_clients
+       WHERE created_at < ?
+         AND client_id NOT IN (SELECT DISTINCT client_id FROM tokens)
+         AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_codes)
+         AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_requests)`,
+      clientCutoffSec,
+    );
   }
 
   async fetch(request) {
@@ -276,31 +294,44 @@ export class McpAuthStore {
     if (url.pathname === "/users/signin" && request.method === "POST") {
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
+      const clientIp = String(body.client_ip || "").trim().slice(0, 128);
       const now = Date.now();
       this.sql.exec("DELETE FROM login_failures WHERE attempted_at < ?", now - SIGNIN_WINDOW_MS);
       const failRow = this._one(
-        "SELECT COUNT(*) AS cnt FROM login_failures WHERE email = ? AND attempted_at >= ?",
+        "SELECT COUNT(*) AS cnt FROM login_failures WHERE email = ? AND client_ip = ? AND attempted_at >= ?",
         email,
+        clientIp,
         now - SIGNIN_WINDOW_MS,
       );
       if (Number(failRow?.cnt || 0) >= SIGNIN_MAX_FAILURES) {
         return json({ error: "Too many failed sign-in attempts. Please wait 15 minutes and try again." }, 429);
+      }
+      if (clientIp) {
+        const ipFailRow = this._one(
+          "SELECT COUNT(*) AS cnt FROM login_failures WHERE client_ip = ? AND attempted_at >= ?",
+          clientIp,
+          now - SIGNIN_WINDOW_MS,
+        );
+        if (Number(ipFailRow?.cnt || 0) >= SIGNIN_MAX_IP_FAILURES) {
+          return json({ error: "Too many failed sign-in attempts. Please wait 15 minutes and try again." }, 429);
+        }
       }
       const row = this._one(
         "SELECT id, email, password_hash FROM users WHERE email = ?",
         email,
       );
       if (!row || !(await verifyPassword(password, String(row.password_hash)))) {
-        if (email) {
+        if (email || clientIp) {
           this.sql.exec(
-            "INSERT INTO login_failures (email, attempted_at) VALUES (?, ?)",
+            "INSERT INTO login_failures (email, client_ip, attempted_at) VALUES (?, ?, ?)",
             email,
+            clientIp,
             now,
           );
         }
         return json({ error: "Invalid email or password." }, 401);
       }
-      this.sql.exec("DELETE FROM login_failures WHERE email = ?", email);
+      this.sql.exec("DELETE FROM login_failures WHERE email = ? AND client_ip = ?", email, clientIp);
       return json({ user_id: String(row.id), email: String(row.email) });
     }
 
@@ -393,9 +424,31 @@ export class McpAuthStore {
       )
         ? body.token_endpoint_auth_method
         : "none";
+      const nowMs = Date.now();
+      this._pruneExpired(nowMs);
+      const countRow = this._one("SELECT COUNT(*) AS cnt FROM oauth_clients");
+      if (Number(countRow?.cnt || 0) >= MAX_OAUTH_CLIENTS) {
+        const overflow = Number(countRow.cnt) - MAX_OAUTH_CLIENTS + 1;
+        this.sql.exec(
+          `DELETE FROM oauth_clients
+           WHERE client_id IN (
+             SELECT client_id FROM oauth_clients
+             WHERE client_id NOT IN (SELECT DISTINCT client_id FROM tokens)
+               AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_codes)
+               AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_requests)
+             ORDER BY created_at ASC
+             LIMIT ?
+           )`,
+          overflow,
+        );
+        const afterRow = this._one("SELECT COUNT(*) AS cnt FROM oauth_clients");
+        if (Number(afterRow?.cnt || 0) >= MAX_OAUTH_CLIENTS) {
+          return json({ error: "too_many_clients" }, 429);
+        }
+      }
       const clientId = randomId("rmc");
       const clientName = String(body.client_name || "MCP Client").slice(0, 120);
-      const now = Math.floor(Date.now() / 1000);
+      const now = Math.floor(nowMs / 1000);
       let clientSecret = null;
       let clientSecretHash = null;
       if (authMethod !== "none") {

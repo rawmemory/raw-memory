@@ -1,13 +1,13 @@
 {
   "name": "raw-memory",
   "version": "0.5.0-beta.9",
-  "description": "Raw Memory — Local-first personal raw data & evidence-gated Memory engine plugin rooted inside your AI Agent (5-tool compact JIT MCP, SessionStart <=200-line MEMORY.md index, Agent-as-Curator & AutoDream).",
+  "description": "Raw Memory — Local-first personal raw data & evidence-gated Memory engine plugin rooted inside your AI Agent (7-tool compact JIT MCP, SessionStart <=50-line memory/MEMORY.md index, Agent-as-Curator & AutoDream).",
   "entry_experience": "agent-plugin-with-web-deeplinks",
   "workbench_base_url": "http://127.0.0.1:8765",
   "mcp_servers": {
     "raw-memory": {
-      "command": "uv",
-      "args": ["run", "raw-memory", "mcp", "--profile", "compact"]
+      "command": "raw-memory",
+      "args": ["mcp", "--profile", "compact"]
     }
   },
   "skills": [
@@ -15,13 +15,15 @@
     "../../skills/context-curator/SKILL.md"
   ],
   "deeplinks": {
-    "timeline": "/#/timeline",
-    "episode": "/#/episodes/{episode_id}",
-    "project": "/#/projects/{project}",
-    "memory_index": "/#/artifacts/MEMORY.md",
-    "artifact": "/#/artifacts/{path}",
-    "curator": "/#/curator",
+    "today": "/#/today",
+    "todos": "/#/todos",
+    "memory": "/#/memory",
+    "knowledge": "/#/knowledge",
     "channels": "/#/channels",
-    "vault": "/#/vault"
+    "agents": "/#/agents",
+    "plugins": "/#/plugins",
+    "vault": "/#/vault",
+    "profiles": "/#/profiles",
+    "debug": "/#/debug"
   }
 }

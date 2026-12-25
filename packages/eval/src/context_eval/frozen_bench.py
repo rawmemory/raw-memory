@@ -22,6 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from context_hub.atomic_io import ensure_valid_tempdir
 from context_hub.conversation_signals import OCRWindow, project_reply
 from context_hub.mcp_server import execute_expand
 from context_hub.models import (
@@ -958,6 +959,7 @@ def _run_case(case: dict[str, Any]) -> FrozenCaseResult:
 
         from context_vault.store import VaultStore
 
+        ensure_valid_tempdir()
         with tempfile.TemporaryDirectory(prefix="rawmemory-vault-fixture-") as tmp_root:
             store = HubStore(Path(tmp_root), in_memory=True)
             try:

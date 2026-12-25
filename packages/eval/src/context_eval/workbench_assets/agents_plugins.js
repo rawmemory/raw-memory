@@ -3778,7 +3778,7 @@ function renderPlugins() {
 async function loadConnectorFeeds(sourceFilter) {
   try {
     const qs = sourceFilter ? `&source=${encodeURIComponent(sourceFilter)}` : "";
-    STATE.wxFeeds = await fetch("/api/channels/chat/feeds?surface=all&limit=100" + qs).then(r => r.json());
+    STATE.connectorFeeds = await fetch("/api/channels/chat/feeds?surface=all&limit=100" + qs).then(r => r.json());
     if (STATE.tab === "channels" || (STATE.tab === "debug" && STATE.debugSub === "raw")) {
       renderChannels();
     }
@@ -3788,10 +3788,10 @@ async function loadConnectorFeeds(sourceFilter) {
 }
 
 function setConnectorSurface(surf) {
-  STATE.wxSurface = surf;
+  STATE.connectorSurface = surf;
   STATE.showChatConfig = false;
   STATE.showChatPaste = false;
-  STATE.wxSelectedFeedId = null;
+  STATE.connectorSelectedFeedId = null;
   if (surf !== "chat") {
     loadConnectorFeeds(STATE.selectedChannel);
   }
@@ -3817,7 +3817,7 @@ async function deleteConnectorFeed(targetId) {
   try {
     const res = await fetch("/api/channels/chat/feed/" + encodeURIComponent(targetId), { method: "DELETE" });
     if (!res.ok) throw new Error("删除失败");
-    STATE.wxSelectedFeedId = null;
+    STATE.connectorSelectedFeedId = null;
     showToast("已删除该条内容记录");
     await loadConnectorFeeds(STATE.selectedChannel);
   } catch (err) {
@@ -3849,7 +3849,7 @@ async function promoteConnectorFeedToMemory(title, body, targetType, privacyTier
 }
 
 function promoteSelectedConnectorFeed(targetId, surface) {
-  const feeds = STATE.wxFeeds || {};
+  const feeds = STATE.connectorFeeds || {};
   const list = surface === "articles" ? (feeds.articles || []) : (feeds.items || []);
   const obj = list.find(x => x.id === targetId);
   if (!obj) { showToast("未找到该条记录"); return; }

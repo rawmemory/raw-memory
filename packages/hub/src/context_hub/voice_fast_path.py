@@ -74,7 +74,7 @@ from .dream_runner import (
     load_dream_config,
     resolve_cli_model_for_stage,
 )
-from .evidence_visibility import eligible_voice
+from .evidence_visibility import eligible_voice, has_raw_blob_col, resolve_row_body
 from .meeting_context import attach_voice_speaker_context
 from .mobile_sync import sync_if_enabled
 from .models import now_ms
@@ -254,8 +254,10 @@ def _find_pending_voice_candidates(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_review_retries'"
             ).fetchone()
         )
+        has_blob = has_raw_blob_col(conn)
+        blob_col = ", r.body_blob_sha256" if has_blob else ""
         rows = conn.execute(
-            """SELECT r.rowid AS _rowid, r.id, r.source, r.kind, r.actor, r.title, r.body_text,
+            f"""SELECT r.rowid AS _rowid, r.id, r.source, r.kind, r.actor, r.title, r.body_text{blob_col},
                       r.t_start, r.t_end, r.created_at, r.privacy_tier, r.revision,
                       COALESCE(
                           NULLIF(r.episode_id, ''),
@@ -305,17 +307,24 @@ def _find_pending_voice_candidates(
             ctx = payload.get("context") if isinstance(payload, dict) else None
             if not isinstance(ctx, dict) or not automatic(ctx) or ctx.get("speaker_assessment"):
                 continue
-            if eligible_voice(row, purpose="review") is None:
+            if eligible_voice(row, purpose="review", blobs=store.blobs) is None:
                 continue
             raw_id = str(row["id"])
             if attempts_map.get(raw_id, 0) >= MAX_VOICE_REVIEW_RETRIES:
                 exhausted_count += 1
                 continue
+            row_hydrated: Any = row
+            if has_blob and row["body_blob_sha256"]:
+                full_body = resolve_row_body(row, store.blobs)
+                if full_body is not None and full_body != row["body_text"]:
+                    row_dict = dict(row)
+                    row_dict["body_text"] = full_body
+                    row_hydrated = row_dict
             t_start = int(row["t_start"] or row["created_at"] or 0)
             t_end = int(row["t_end"] or t_start or row["created_at"] or 0)
             candidates.append(
                 {
-                    "row": row,
+                    "row": row_hydrated,
                     "id": raw_id,
                     "episode_id": str(row["resolved_episode_id"] or ""),
                     "t_start": t_start,
@@ -568,10 +577,17 @@ def _prepare_voice_fast_path_brief(
     if not valid_ids:
         return {"has_work": False, "valid_evidence_ids": [], "episodes_packed": []}
 
+    attached_meeting_ids: set[str] = set()
     with store._tx(False) as conn:
-        revs = evidence_revisions(conn, set(valid_ids))
         for ep in episodes_packed:
             attach_voice_speaker_context(conn, ep["samples"], allow_local_only=False)
+            for sp in ep["samples"]:
+                mc = sp.get("meeting_context")
+                if isinstance(mc, dict):
+                    for mid in mc.get("meeting_event_ids") or ():
+                        if isinstance(mid, str) and mid.strip():
+                            attached_meeting_ids.add(mid.strip())
+        revs = evidence_revisions(conn, set(valid_ids) | attached_meeting_ids)
 
     skill = get_skill_entry("audio-narrative", store.data_dir) or {}
     skill_md = str(skill.get("body_markdown") or "").strip()[:5000]
@@ -654,6 +670,7 @@ def _prepare_voice_fast_path_brief(
         "date": today_str,
         "clips_selected": len(valid_ids),
         "valid_evidence_ids": sorted(valid_ids),
+        "meeting_event_ids": sorted(attached_meeting_ids),
         "evidence_revisions": revs,
         "episodes_packed": episodes_packed,
         "audio_review_deferred": audio_deferred,
@@ -672,19 +689,31 @@ def _validate_voice_inputs(store: HubStore, brief: dict[str, Any], *, force: boo
         if cfg_dig and digest(load_dream_config(store.data_dir)) != cfg_dig:
             raise StaleCurationError("Automatic curation settings changed during voice curation.")
     expected = brief["evidence_revisions"]
+    voice_ids = set(brief.get("valid_evidence_ids") or ())
+    meeting_ids = set(brief.get("meeting_event_ids") or ())
+    now = now_ms()
     with store._tx(False) as conn:
         if evidence_revisions(conn, set(expected)) != expected:
-            raise StaleCurationError("Selected voice clip revision changed during inference.")
+            raise StaleCurationError("Selected voice or meeting context revision changed during inference.")
         rows = conn.execute(
-            """SELECT r.id, r.source, r.privacy_tier FROM json_each(?) refs
+            """SELECT r.id, r.source, r.privacy_tier, r.deleted, r.valid_until FROM json_each(?) refs
                CROSS JOIN raw_events r ON r.id = refs.value""",
             (json.dumps(sorted(expected)),),
         ).fetchall()
-        if len(rows) != len(expected) or any(
-            r["source"] != "voice" or r["privacy_tier"] not in ("shareable", "redacted")
-            for r in rows
-        ):
-            raise StaleCurationError("Selected voice clip privacy tier changed during inference.")
+        if len(rows) != len(expected):
+            raise StaleCurationError("Selected voice or meeting context was deleted during inference.")
+        for r in rows:
+            rid = str(r["id"])
+            if (
+                int(r["deleted"] or 0) != 0
+                or r["privacy_tier"] not in ("shareable", "redacted")
+                or (r["valid_until"] is not None and int(r["valid_until"]) <= now)
+            ):
+                raise StaleCurationError("Selected voice or meeting context privacy/validity changed during inference.")
+            if rid in voice_ids and r["source"] != "voice":
+                raise StaleCurationError("Selected voice clip source changed during inference.")
+            if rid not in voice_ids and rid not in meeting_ids and r["source"] != "voice":
+                raise StaleCurationError("Unexpected non-voice evidence revision in voice fast-path batch.")
 
 
 def _commit_voice_fast_path(

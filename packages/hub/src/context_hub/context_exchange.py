@@ -321,7 +321,11 @@ def around(
                 if r["t_start"] == cutoff and not ordered(cutoff):
                     return items, "budget"
                 if tied:
-                    if any(blocked(row) for row in tied):
+                    if any(
+                        blocked(row)
+                        or (reached and replay_guards.crosses(gaps, last, turn, row["t_start"], row["ord"]))
+                        for row in tied
+                    ):
                         return items, "boundary"
                     # Preserve an immediate foreign-thread boundary outside
                     # an ambiguous anchor without selecting a neighbor by ID.

@@ -29,8 +29,12 @@ from context_hub.dream_runner import (
     save_dream_config,
 )
 from context_hub.mcp_server import default_data_dir
+from context_hub.md_memory import MarkdownMemoryStore
+from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from context_hub.remote_mcp import audit_file_path, read_remote_audit
 from context_hub.store import HubStore, HubStoreError
+
+from .workbench_md_memory import md_card_timestamp_ms, md_memory_dir_signature
 
 
 class DreamOpenAICompatIn(BaseModel):
@@ -208,7 +212,150 @@ def compute_today_pulse(
     feed_dec_rows: list[sqlite3.Row] = []
     recalled_mem_rows: list[sqlite3.Row] = []
 
-    if "memories" in tables:
+    md_active = data_dir is not None and is_markdown_memory_active(data_dir)
+    md_echoes: list[dict[str, Any]] = []
+    md_recent_memories: list[dict[str, Any]] = []
+    md_recent_feed: list[dict[str, Any]] = []
+
+    if md_active and data_dir is not None:
+        ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+        md_cards = ms.list_cards(include_archived=False, include_expired=False)
+        card_entries = sorted(
+            ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards),
+            key=lambda pair: (pair[1], pair[0].id),
+            reverse=True,
+        )
+        all_ev_ids = sorted({eid for c, _ in card_entries for eid in c.evidence_ids})
+        ev_source_by_id: dict[str, str] = {}
+        if all_ev_ids and "raw_events" in tables:
+            for idx in range(0, len(all_ev_ids), 400):
+                chunk = all_ev_ids[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                for er in conn.execute(
+                    f"SELECT id, source FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    if er["source"]:
+                        ev_source_by_id[str(er["id"])] = str(er["source"]).strip()
+
+        def _md_card_ev_info(card_ev_ids: list[str]) -> tuple[int, str | None, bool]:
+            cnt = len(card_ev_ids)
+            if cnt == 0:
+                return 0, None, False
+            srcs = [ev_source_by_id[eid] for eid in card_ev_ids if eid in ev_source_by_id]
+            non_manual = [s for s in srcs if s and s != "notes.manual"]
+            primary = non_manual[0] if non_manual else (srcs[0] if srcs else None)
+            is_manual_only = bool(srcs) and len(non_manual) == 0
+            return cnt, primary, is_manual_only
+
+        mem_entries = [(c, ts) for c, ts in card_entries if c.kind != "decision"]
+        dec_entries = [(c, ts) for c, ts in card_entries if c.kind == "decision"]
+        memories_count = len(mem_entries)
+        decisions_count = len(dec_entries)
+        new_this_week = sum(1 for _, ts in mem_entries if ts >= week_ago_ms)
+
+        if "memories" in tables:
+            m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+            if "usage_count" in m_cols:
+                u_row = conn.execute(
+                    "SELECT COALESCE(SUM(usage_count), 0) AS total_recalls FROM memories WHERE deleted = 0"
+                ).fetchone()
+                if u_row is not None:
+                    total_recalls = int(u_row["total_recalls"] or 0)
+            if "last_used_at" in m_cols:
+                w_row = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND last_used_at IS NOT NULL AND last_used_at >= ?",
+                    (week_ago_ms,),
+                ).fetchone()
+                if w_row is not None:
+                    used_this_week = int(w_row[0] or 0)
+
+        if mem_entries:
+            top_c, top_ts = mem_entries[0]
+            top_memory = {
+                "id": top_c.id,
+                "rel_path": top_c.rel_path,
+                "title": top_c.title,
+                "body": (top_c.body or top_c.summary)[:240],
+                "kind": top_c.kind,
+                "usage_count": 0,
+                "last_used_at": None,
+                "updated_at": top_ts,
+            }
+
+        for c, ts in mem_entries:
+            if not (c.title.strip() or c.body.strip()):
+                continue
+            ev_cnt, _, is_man = _md_card_ev_info(c.evidence_ids)
+            md_echoes.append(
+                {
+                    "id": c.id,
+                    "rel_path": c.rel_path,
+                    "title": c.title,
+                    "body": c.body or c.summary,
+                    "kind": c.kind,
+                    "usage_count": 0,
+                    "last_used_at": None,
+                    "created_at": ts,
+                    "project": c.project,
+                    "evidence_count": ev_cnt,
+                    "is_manual_only": is_man,
+                }
+            )
+            if len(md_echoes) >= 8:
+                break
+
+        for c, ts in mem_entries[:5]:
+            ev_cnt, primary_src, is_man = _md_card_ev_info(c.evidence_ids)
+            md_recent_memories.append(
+                {
+                    "id": c.id,
+                    "rel_path": c.rel_path,
+                    "target_type": "memory",
+                    "title": c.title,
+                    "body": c.body or c.summary,
+                    "kind": c.kind,
+                    "procedural": c.kind == "workflow",
+                    "privacy": "shareable",
+                    "verified": c.author == "owner",
+                    "primary_source": primary_src,
+                    "usage_count": 0,
+                    "last_used_at": None,
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "revision": 1,
+                    "project": c.project,
+                    "evidence_count": ev_cnt,
+                    "is_manual_only": is_man,
+                }
+            )
+
+        for c, ts in card_entries[:30]:
+            ev_cnt, primary_src, is_man = _md_card_ev_info(c.evidence_ids)
+            is_dec = c.kind == "decision"
+            md_recent_feed.append(
+                {
+                    "id": c.id,
+                    "rel_path": c.rel_path,
+                    "target_type": "decision" if is_dec else "memory",
+                    "kind": "decision" if is_dec else c.kind,
+                    "procedural": c.kind == "workflow",
+                    "title": c.title,
+                    "body": (c.body or c.summary)[:360],
+                    "privacy": "shareable",
+                    "verified": c.author == "owner",
+                    "project": c.project,
+                    "primary_source": primary_src,
+                    "usage_count": 0,
+                    "last_used_at": None,
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "revision": 1,
+                    "evidence_count": ev_cnt,
+                    "is_manual_only": False if is_dec else is_man,
+                }
+            )
+    elif "memories" in tables:
         m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
         where_parts: list[str] = []
         where_params: list[Any] = []
@@ -361,7 +508,7 @@ def compute_today_pulse(
                 where_params,
             ).fetchall()
 
-    if "decisions" in tables:
+    if not md_active and "decisions" in tables:
         d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
         d_where_sql = "status = 'active'" if "status" in d_cols else "1=1"
         decisions_count = int(
@@ -458,104 +605,109 @@ def compute_today_pulse(
             ).fetchall():
                 dec_ev_counts[str(er["decision_id"])] = int(er["cnt"] or 0)
 
-    echoes = [
-        {
-            "id": str(r["id"]),
-            "title": str(r["title"] or ""),
-            "body": str(r["body"] or ""),
-            "kind": str(r["kind"] or "fact"),
-            "usage_count": int(r["usage_count"] or 0),
-            "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
-            "created_at": int(r["created_at"] or 0),
-            "project": str(r["project"]) if r["project"] is not None else None,
-            "evidence_count": ev_counts.get(str(r["id"]), 0),
-            "is_manual_only": bool(
-                ev_counts.get(str(r["id"]), 0) > 0 and ev_non_manual_counts.get(str(r["id"]), 0) == 0
-            ),
-        }
-        for r in echo_rows
-    ]
-
-    recent_memories = [
-        {
-            "id": str(r["id"]),
-            "target_type": "memory",
-            "title": str(r["title"] or ""),
-            "body": str(r["body"] or ""),
-            "kind": str(r["kind"] or "fact"),
-            "procedural": bool(int(r["procedural"] or 0)),
-            "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
-            "verified": bool(str(r["trust_level"] or "") == "user_direct" or int(r["manual_edited"] or 0) == 1),
-            "primary_source": mem_primary_sources.get(str(r["id"])),
-            "usage_count": int(r["usage_count"] or 0),
-            "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
-            "created_at": int(r["created_at"] or 0),
-            "updated_at": int(r["updated_at"] or 0),
-            "revision": int(r["revision"] or 1),
-            "project": str(r["project"]) if r["project"] is not None else None,
-            "evidence_count": ev_counts.get(str(r["id"]), 0),
-            "is_manual_only": bool(
-                ev_counts.get(str(r["id"]), 0) > 0 and ev_non_manual_counts.get(str(r["id"]), 0) == 0
-            ),
-        }
-        for r in recent_rows
-    ]
-
-    merged_feed: list[dict[str, Any]] = []
-    for r in feed_mem_rows:
-        mid = str(r["id"])
-        is_proc = bool(int(r["procedural"] or 0))
-        merged_feed.append(
+    if md_active:
+        echoes = md_echoes
+        recent_memories = md_recent_memories
+        recent_feed = md_recent_feed
+    else:
+        echoes = [
             {
-                "id": mid,
-                "target_type": "memory",
-                "kind": str(r["kind"] or "fact"),
-                "procedural": is_proc,
+                "id": str(r["id"]),
                 "title": str(r["title"] or ""),
                 "body": str(r["body"] or ""),
+                "kind": str(r["kind"] or "fact"),
+                "usage_count": int(r["usage_count"] or 0),
+                "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
+                "created_at": int(r["created_at"] or 0),
+                "project": str(r["project"]) if r["project"] is not None else None,
+                "evidence_count": ev_counts.get(str(r["id"]), 0),
+                "is_manual_only": bool(
+                    ev_counts.get(str(r["id"]), 0) > 0 and ev_non_manual_counts.get(str(r["id"]), 0) == 0
+                ),
+            }
+            for r in echo_rows
+        ]
+
+        recent_memories = [
+            {
+                "id": str(r["id"]),
+                "target_type": "memory",
+                "title": str(r["title"] or ""),
+                "body": str(r["body"] or ""),
+                "kind": str(r["kind"] or "fact"),
+                "procedural": bool(int(r["procedural"] or 0)),
                 "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
                 "verified": bool(str(r["trust_level"] or "") == "user_direct" or int(r["manual_edited"] or 0) == 1),
-                "project": str(r["project"]) if r["project"] else None,
-                "primary_source": mem_primary_sources.get(mid),
+                "primary_source": mem_primary_sources.get(str(r["id"])),
                 "usage_count": int(r["usage_count"] or 0),
                 "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
                 "created_at": int(r["created_at"] or 0),
                 "updated_at": int(r["updated_at"] or 0),
                 "revision": int(r["revision"] or 1),
-                "evidence_count": ev_counts.get(mid, 0),
-                "is_manual_only": bool(ev_counts.get(mid, 0) > 0 and ev_non_manual_counts.get(mid, 0) == 0),
-            }
-        )
-    for r in feed_dec_rows:
-        did = str(r["id"])
-        merged_feed.append(
-            {
-                "id": did,
-                "target_type": "decision",
-                "kind": "decision",
-                "procedural": False,
-                "title": str(r["title"] or ""),
-                "body": str(r["body"] or ""),
-                "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
-                "verified": bool(
-                    str(r["authority"] or "") == "user_confirmed" or str(r["trust_level"] or "") == "user_direct"
+                "project": str(r["project"]) if r["project"] is not None else None,
+                "evidence_count": ev_counts.get(str(r["id"]), 0),
+                "is_manual_only": bool(
+                    ev_counts.get(str(r["id"]), 0) > 0 and ev_non_manual_counts.get(str(r["id"]), 0) == 0
                 ),
-                "project": str(r["project"]) if r["project"] else None,
-                "primary_source": dec_primary_sources.get(did),
-                "usage_count": 0,
-                "last_used_at": None,
-                "created_at": int(r["created_at"] or 0),
-                "updated_at": int(r["updated_at"] or 0),
-                "revision": int(r["revision"] or 1),
-                "evidence_count": dec_ev_counts.get(did, 0),
-                "is_manual_only": False,
             }
+            for r in recent_rows
+        ]
+
+        merged_feed: list[dict[str, Any]] = []
+        for r in feed_mem_rows:
+            mid = str(r["id"])
+            is_proc = bool(int(r["procedural"] or 0))
+            merged_feed.append(
+                {
+                    "id": mid,
+                    "target_type": "memory",
+                    "kind": str(r["kind"] or "fact"),
+                    "procedural": is_proc,
+                    "title": str(r["title"] or ""),
+                    "body": str(r["body"] or ""),
+                    "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
+                    "verified": bool(str(r["trust_level"] or "") == "user_direct" or int(r["manual_edited"] or 0) == 1),
+                    "project": str(r["project"]) if r["project"] else None,
+                    "primary_source": mem_primary_sources.get(mid),
+                    "usage_count": int(r["usage_count"] or 0),
+                    "last_used_at": int(r["last_used_at"]) if r["last_used_at"] is not None else None,
+                    "created_at": int(r["created_at"] or 0),
+                    "updated_at": int(r["updated_at"] or 0),
+                    "revision": int(r["revision"] or 1),
+                    "evidence_count": ev_counts.get(mid, 0),
+                    "is_manual_only": bool(ev_counts.get(mid, 0) > 0 and ev_non_manual_counts.get(mid, 0) == 0),
+                }
+            )
+        for r in feed_dec_rows:
+            did = str(r["id"])
+            merged_feed.append(
+                {
+                    "id": did,
+                    "target_type": "decision",
+                    "kind": "decision",
+                    "procedural": False,
+                    "title": str(r["title"] or ""),
+                    "body": str(r["body"] or ""),
+                    "privacy": "local_only" if str(r["privacy_tier"] or "") == "local_only" else "shareable",
+                    "verified": bool(
+                        str(r["authority"] or "") == "user_confirmed" or str(r["trust_level"] or "") == "user_direct"
+                    ),
+                    "project": str(r["project"]) if r["project"] else None,
+                    "primary_source": dec_primary_sources.get(did),
+                    "usage_count": 0,
+                    "last_used_at": None,
+                    "created_at": int(r["created_at"] or 0),
+                    "updated_at": int(r["updated_at"] or 0),
+                    "revision": int(r["revision"] or 1),
+                    "evidence_count": dec_ev_counts.get(did, 0),
+                    "is_manual_only": False,
+                }
+            )
+        merged_feed.sort(
+            key=lambda it: (int(it["updated_at"] or it["created_at"] or 0), int(it["created_at"] or 0), str(it["id"])),
+            reverse=True,
         )
-    merged_feed.sort(
-        key=lambda it: (int(it["updated_at"] or it["created_at"] or 0), int(it["created_at"] or 0), str(it["id"])),
-        reverse=True,
-    )
-    recent_feed = merged_feed[:30]
+        recent_feed = merged_feed[:30]
 
     recent_recalls: list[dict[str, Any]] = []
     for r in recalled_mem_rows:
@@ -784,11 +936,12 @@ def build_dream_router(store: HubStore) -> APIRouter:
     def get_today_pulse() -> dict[str, Any]:
         if getattr(store, "in_memory", False):
             with store._tx(False) as conn:
-                return compute_today_pulse(conn)
+                return compute_today_pulse(conn, data_dir=store.data_dir)
 
         db_path = store.data_dir / "hub.sqlite3"
         audit_path = audit_file_path(store.data_dir)
         now_local = datetime.datetime.now().astimezone()
+        md_sig = md_memory_dir_signature(store.data_dir)
         with pulse_ro["lock"]:
             try:
                 st = db_path.stat()
@@ -823,7 +976,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     dv_row = conn.execute("PRAGMA data_version").fetchone()
                     dv = int(dv_row[0]) if dv_row is not None else 0
                     day_key = now_local.date().isoformat()
-                    cache_key = (inode, dv, day_key, now_local.hour, audit_sig)
+                    cache_key = (inode, dv, day_key, now_local.hour, audit_sig, md_sig)
                     if pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
                         return pulse_ro["cache_data"]
 
@@ -838,13 +991,13 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         data = compute_today_pulse(
                             conn,
                             now_dt=now_local,
-                            data_dir=store.data_dir if audit_sig != (0, 0) else None,
+                            data_dir=store.data_dir,
                         )
                     finally:
                         if in_tx:
                             with contextlib.suppress(sqlite3.Error):
                                 conn.execute("COMMIT")
-                    pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour, audit_sig)
+                    pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour, audit_sig, md_sig)
                     pulse_ro["cache_data"] = data
                     return data
                 except sqlite3.Error:

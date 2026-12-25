@@ -6,8 +6,8 @@ Context Hub is designed around two primary user experiences:
 
 ## What's Inside
 
-- `plugin.json` — Plugin manifest declaring MCP server, skills, and Workbench deep-link routes.
-- `mcp.json` — Drop-in stdio MCP configuration (`context-hub mcp`).
+- `plugin.json` — Plugin manifest declaring the 7-tool compact JIT MCP server, skills, and valid Workbench hash routes (`http://127.0.0.1:8765/#/<tab>`).
+- `mcp.json` — Drop-in stdio MCP configuration (`raw-memory mcp --profile compact`, 7-tool compact JIT profile). If `raw-memory` is not on `PATH`, copy the resolved binary path from Workbench `#/agents` or run via `uv --directory /path/to/repo run raw-memory mcp --profile compact`.
 - `skills/context-recall/SKILL.md` — Progressive-disclosure retrieval & in-chat deep-link behavior.
 - `../../skills/context-curator/SKILL.md` — Agent-as-Curator synthesis rules & evidence-gating invariants.
 
@@ -19,9 +19,9 @@ Context Hub is designed around two primary user experiences:
    uv run context-collectors doctor
    uv run context-collectors sync
    ```
-2. Optional: start the local Web Workbench server so in-chat deep links open instantaneously:
+2. Optional: start the local Web Workbench server (`:8765`) so in-chat deep links open instantaneously (or launch `Raw Memory.app`):
    ```bash
-   uv run context-hub serve --port 8741
+   uv run raw-memory-eval workbench --port 8765
    ```
 3. Mount `mcp.json` into your Agent host (Antigravity, Codex `.codex/config.toml`, Claude Code `.mcp.json`, or WorkBuddy MCP settings) and load `skills/context-recall/SKILL.md` + `skills/context-curator/SKILL.md`.
 

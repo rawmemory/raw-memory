@@ -687,7 +687,7 @@ def test_cli_allow_host_http_and_autofill_origin_dispatch(
     out_allow = json.loads(capsys.readouterr().out)
     assert "https://partner.example.com" in out_allow["allowed_hosts"]
 
-    # 2. `raw-vault http` runs controlled HTTPS proxy with mock transport (zero plaintext in stdout)
+    # 2. `raw-vault http` runs controlled HTTPS proxy with pinned-IP connection (zero plaintext in stdout)
     monkeypatch.setattr(
         "context_vault.http_proxy._verify_public_hostname",
         lambda host, port: ["93.184.216.34"],
@@ -695,21 +695,31 @@ def test_cli_allow_host_http_and_autofill_origin_dispatch(
 
     class _FakeResp:
         status = 200
-        headers = {
-            "Content-Type": "application/json",
-            "X-Echo": "Bearer sk-demo-PROXY_SECRET_987654321",
-        }
+
+        def getheaders(self):
+            return [
+                ("Content-Type", "application/json"),
+                ("X-Echo", "Bearer sk-demo-PROXY_SECRET_987654321"),
+            ]
 
         def read(self, _n: int = -1) -> bytes:
             return json.dumps({"echo": "sk-demo-PROXY_SECRET_987654321", "ok": True}).encode("utf-8")
 
-        def __enter__(self):
-            return self
+    class _FakePinnedConn:
+        def __init__(self, host, port, *, pinned_ip, timeout, context=None):
+            assert host == "api.example.com"
+            assert pinned_ip == "93.184.216.34"
 
-        def __exit__(self, *_args):
-            return None
+        def request(self, method, url, body=None, headers=None):
+            pass
 
-    monkeypatch.setattr("urllib.request.OpenerDirector.open", lambda self, req, timeout=20.0: _FakeResp())
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("context_vault.http_proxy._PinnedHTTPSConnection", _FakePinnedConn)
     rc_http = vault_cli.main(
         [
             "--vault-dir",

@@ -1,12 +1,8 @@
 {
   "mcpServers": {
     "raw-memory": {
-      "command": "uv",
+      "command": "raw-memory",
       "args": [
-        "--directory",
-        "<PATH_TO_CONTEXT_INSTRUMENTALITY_REPO>",
-        "run",
-        "raw-memory",
         "mcp",
         "--profile",
         "compact"

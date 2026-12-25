@@ -14,7 +14,7 @@ description: Recall personal cross-channel context (decisions, episodes, durable
 ## 1. Just-in-Time 渐进式召回协议（保护注意力与 Prompt Cache）
 
 1. **先读热目录，再按需轻量召回**：
-   - 若会话启动 Hook 已注入 `Raw Memory · Personal Memory Index`（≤200 行目录），先直接对照其中的项目名、生效决策与记忆 ID。
+   - 若会话启动 Hook 已注入 `Raw Memory · Personal Memory Index`（`plan-d-shallow` `memory/MEMORY.md` ≤50 行目录），先直接对照其中的项目名、生效决策与记忆路径。
    - 需要检索具体话题或近期上下文时，调用 `recall_memory(query=..., project=..., max_tokens=1000)`（兼容 Full 模式下的 `get_context_pack` / `what_was_i_doing` / `search_context`）。
    - 单次默认预算控制在 `~1000 tokens`，避免把整段原始日志灌入上下文造成 Context Rot。
 2. **仅在需要逐字核对时下钻原文**：
@@ -54,10 +54,12 @@ description: Recall personal cross-channel context (decisions, episodes, durable
 ## 3. 对话内 Workbench 深链接
 
 回答源自 Raw Memory 或完成一次整理后，可附上返回的 `workbench_urls`（默认 `http://127.0.0.1:8765`）：
-- Workbench 首页 / 今日时间流：`http://127.0.0.1:8765/`
+- Workbench 首页 / 今日脉搏：`http://127.0.0.1:8765/#/today`
+- 记忆库与热目录（`memory/MEMORY.md`）：`http://127.0.0.1:8765/#/memory`
+- 待办与未闭环承诺：`http://127.0.0.1:8765/#/todos`
+- 知识卡片与演进图谱：`http://127.0.0.1:8765/#/knowledge`
+- 数据源与连接器通道：`http://127.0.0.1:8765/#/channels`
 - 本地加密资料库与分级审批：`http://127.0.0.1:8765/#/vault`
-- 项目决策与档案：`http://127.0.0.1:8765/#/projects/<project>`
-- 情景详情与原始证据：`http://127.0.0.1:8765/#/episodes/<episode_id>`
-- 热记忆目录（`MEMORY.md`）：`http://127.0.0.1:8765/#/artifacts/MEMORY.md`
+- Agent 连接与插件管理：`http://127.0.0.1:8765/#/agents`、`http://127.0.0.1:8765/#/plugins`
 
 即使本地 Workbench HTTP 服务未启动，MCP stdio 工具也直接读取本地 SQLite，随时可用；需要打开可视化工作台时，可运行 `uv run raw-memory-eval workbench --port 8765` 或打开 `Raw Memory.app`。

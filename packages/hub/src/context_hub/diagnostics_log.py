@@ -277,8 +277,17 @@ def scrub_diagnostic_value(val: Any, *, max_str: int = 300, max_items: int = 20,
         for idx, (k, v) in enumerate(val.items()):
             if idx >= max_items:
                 break
+            raw_k = str(k or "")
             clean_k = scrub_diagnostic_text(k, max_len=64)
-            out[clean_k] = scrub_diagnostic_value(v, max_str=max_str, max_items=max_items, _depth=_depth + 1)
+            if _SECRET_KEY_RE.search(clean_k) or _SECRET_KEY_RE.search(raw_k):
+                if isinstance(v, str) and _TOKEN_RE.fullmatch(v.strip()):
+                    out[clean_k] = "<REDACTED_TOKEN>"
+                else:
+                    out[clean_k] = "<REDACTED>"
+            else:
+                out[clean_k] = scrub_diagnostic_value(
+                    v, max_str=max_str, max_items=max_items, _depth=_depth + 1
+                )
         return out
     return scrub_diagnostic_text(val, max_len=max_str)
 
@@ -809,6 +818,12 @@ def _scrub_event_for_export(ev: dict[str, Any]) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for k, v in ev.items():
         if k in {"raw_path", "q_params", "mode"}:
+            continue
+        if _SECRET_KEY_RE.search(str(k or "")):
+            if isinstance(v, str) and _TOKEN_RE.fullmatch(v.strip()):
+                cleaned[k] = "<REDACTED_TOKEN>"
+            else:
+                cleaned[k] = "<REDACTED>"
             continue
         if k == "stack" and isinstance(v, str):
             s_clean = scrub_stack_text(v, max_len=3200, max_lines=24, secrets_only=False)

@@ -126,7 +126,6 @@ _SYSTEM_NOTIFICATION_NOISE_RE = re.compile(
     r"|login\s+items\s*&\s*extensions"
     r"|notifications\s+may\s+include\s+alerts"
     r"|^\s*(?:apple|vercel|github|google|stripe)\s*昨晚通知"
-    r"|^\s*(?:服务号|公众号|订阅号消息|文件传输助手|折叠置顶聊天|常看的号|图片和视频)$"
     r"|\(窗口\)\s*$"
     r"|^\s*[\u2022•·\-]\s*"
     r")",
@@ -1312,10 +1311,19 @@ def _snapshot_l3_state(store: HubStore) -> dict[str, Any]:
             {field: p[field] for field in ("project", "display_name", "summary")} for p in permitted
         ]
         uprof = store.get_user_profile("self", agent=True)
-    mem_md = store.data_dir / "markdown" / "MEMORY.md"
-    if not mem_md.is_file():
-        mem_md = store.data_dir / "before_markdown" / "MEMORY.md"
-    mem_md_lines = len(mem_md.read_text(encoding="utf-8").splitlines()) if mem_md.is_file() else 0
+    from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+
+    if not store.in_memory and is_markdown_memory_active(store.data_dir):
+        mem_md = memory_root_dir(store.data_dir) / "MEMORY.md"
+    else:
+        mem_md = store.data_dir / "markdown" / "MEMORY.md"
+        if not mem_md.is_file():
+            mem_md = store.data_dir / "before_markdown" / "MEMORY.md"
+    mem_md_lines = (
+        len(mem_md.read_text(encoding="utf-8").splitlines())
+        if (mem_md.is_file() and not mem_md.is_symlink())
+        else 0
+    )
     return {
         "episodes_by_status": ep_counts,
         "active_memories_count": len(mem_rows),
@@ -2213,9 +2221,13 @@ def triage_chat_conversations(
                 "conversations": [],
             }
 
+        from .evidence_visibility import has_raw_blob_col, resolve_row_body
+
+        has_blob = has_raw_blob_col(conn)
+        blob_col = ", r.body_blob_sha256" if has_blob else ""
         ph = ",".join("?" for _ in target_sources)
         rows = conn.execute(
-            f"""SELECT r.id, r.source, r.connector, r.kind, r.actor, r.title, r.body_text,
+            f"""SELECT r.id, r.source, r.connector, r.kind, r.actor, r.title, r.body_text{blob_col},
                        r.t_start, r.privacy_tier, r.event_json, e.title AS ep_title
                 FROM raw_events r
                 LEFT JOIN episodes e ON e.id = r.episode_id
@@ -2302,7 +2314,7 @@ def triage_chat_conversations(
             buckets[key] = b
         b["total_messages"] += 1
         actor = str(r["actor"] or "").strip().lower()
-        body = str(r["body_text"] or "").strip()
+        body = str(resolve_row_body(r, store.blobs) or "").strip()
         ts = int(r["t_start"] or 0)
         if ts > b["last_t"]:
             b["last_t"] = ts
@@ -2468,9 +2480,33 @@ def run_historical_dream_backfill(
     if since_ms is not None and until_ms is not None and since_ms > until_ms:
         raise ValueError("--since must not be later than --until")
 
+    from .dream_runner import VOICE_FAST_PATH_LOCK_FILENAME, is_lock_file_active
+
+    if not dry_run and is_lock_file_active(
+        store.data_dir / VOICE_FAST_PATH_LOCK_FILENAME,
+        max_stale_seconds=600,
+    ):
+        return {
+            "ok": False,
+            "status": "locked",
+            "run_key": run_key,
+            "message": "Voice Fast-Path 正在运行中，请稍后重试",
+        }
+
     lock = DreamRunLock(store.data_dir, run_key=run_key, max_stale_seconds=3600)
     if not dry_run and not lock.acquire():
         return {"ok": False, "status": "locked", "run_key": run_key, "message": "另一个 AutoDream 整理任务正在运行中"}
+    if not dry_run and is_lock_file_active(
+        store.data_dir / VOICE_FAST_PATH_LOCK_FILENAME,
+        max_stale_seconds=600,
+    ):
+        lock.release()
+        return {
+            "ok": False,
+            "status": "locked",
+            "run_key": run_key,
+            "message": "Voice Fast-Path 正在运行中，请稍后重试",
+        }
 
     run_id: str | None = None
     applied = False
@@ -2509,11 +2545,24 @@ def run_historical_dream_backfill(
             for q in ((prescreen.get("project_membership_gate") or {}).get("qualified_projects") or [])
             if q.get("project")
         }
+        from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
+
         existing_profile_slugs = {
             str(pp["project"]).strip().lower()
             for pp in store.list_project_profiles(agent=True)
             if pp.get("project")
         }
+        if not store.in_memory and is_markdown_memory_active(store.data_dir):
+            with store._tx(False) as _pconn:
+                md_proj_cards = load_active_markdown_cards(
+                    store.data_dir,
+                    kind="project",
+                    allow_local_only=allow_local_only,
+                    conn=_pconn,
+                )
+            existing_profile_slugs = {
+                str(c.project).strip().lower() for c in md_proj_cards if c.project
+            }
 
         # Stage 1: Load eligible shareable episodes (with event-level safety for legacy mixed episodes)
         status_clause = (
@@ -2712,6 +2761,84 @@ def run_historical_dream_backfill(
                 }
                 for pr in profile_rows if json.loads(pr["evidence_ids_json"])
             ]
+            if not store.in_memory and is_markdown_memory_active(store.data_dir):
+                md_cards = load_active_markdown_cards(
+                    store.data_dir,
+                    allow_local_only=allow_local_only,
+                    conn=conn,
+                )
+                # Always validate Markdown card evidence_ids against live non-deleted, non-vault raw_events
+                # (including under allow_local_only=True) so stale/vault/nonexistent IDs never enter all_valid_ev_ids.
+                raw_md_ev_candidates = sorted(
+                    {
+                        str(e).strip()
+                        for card in md_cards
+                        for e in (card.evidence_ids or ())
+                        if str(e).strip()
+                    }
+                )
+                valid_md_ev_ids: set[str] = set()
+                if raw_md_ev_candidates:
+                    priv_filter = "" if allow_local_only else "AND r.privacy_tier IN ('shareable', 'redacted')"
+                    valid_md_ev_ids = {
+                        str(r[0])
+                        for r in conn.execute(
+                            f"""SELECT r.id FROM json_each(?) x CROSS JOIN raw_events r
+                                WHERE r.id = x.value AND r.deleted = 0
+                                  AND r.source != 'vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
+                                  AND (r.valid_until IS NULL OR r.valid_until > ?)
+                                  {priv_filter}""",
+                            (json.dumps(raw_md_ev_candidates), now_ms()),
+                        ).fetchall()
+                    }
+                sql_mem_map = {m["id"]: m for m in prior_mems}
+                md_prior_mems: list[dict[str, Any]] = []
+                md_prior_decs: list[dict[str, Any]] = []
+                md_prior_profiles: list[dict[str, Any]] = []
+                for card in md_cards:
+                    card_evs = [
+                        e
+                        for e in (str(x).strip() for x in card.evidence_ids)
+                        if e and e in valid_md_ev_ids
+                    ]
+                    if card_evs:
+                        all_valid_ev_ids.update(card_evs)
+                    if card.kind == "decision":
+                        md_prior_decs.append(
+                            {
+                                "date": card.as_of or today_str,
+                                "project": str(card.project or "global"),
+                                "topic": card.title,
+                                "statement": _clean_excerpt(card.body or card.summary, 400),
+                                "evidence_ids": card_evs,
+                            }
+                        )
+                    elif card.kind == "project" and card.project:
+                        md_prior_profiles.append(
+                            {
+                                "project": card.project,
+                                "display_name": card.title or card.project,
+                                "summary": _clean_excerpt(card.summary or card.body, 300),
+                            }
+                        )
+                    elif card.kind != "user_profile" and card.rel_path != "user/profile.md":
+                        sql_m = sql_mem_map.get(card.id)
+                        md_prior_mems.append(
+                            {
+                                "id": card.id,
+                                "revision": sql_m["revision"] if sql_m else None,
+                                "date": card.as_of or today_str,
+                                "kind": card.kind,
+                                "scope": card.scope,
+                                "project": card.project,
+                                "title": _clean_excerpt(card.title, 140),
+                                "body": _clean_excerpt(card.body or card.summary, 400),
+                                "evidence_ids": card_evs,
+                            }
+                        )
+                prior_mems = md_prior_mems[:60]
+                prior_decs = md_prior_decs[:40]
+                prior_profiles = md_prior_profiles
             guard_refs = {e for pr in profile_rows for e in json.loads(pr["evidence_ids_json"])}
             for m in preserved_manual_list:
                 guard_refs.update(row[0] for row in conn.execute(
@@ -2860,6 +2987,7 @@ def run_historical_dream_backfill(
             return found
 
         shard_errors: list[dict[str, Any]] = []
+        shard_errors_lock = threading.Lock()
         llm_calls = 0
 
         def _add_usage(u: dict[str, int]) -> None:
@@ -2913,7 +3041,8 @@ def run_historical_dream_backfill(
                     ep_meta=ep_meta,
                 )
             except Exception as exc:  # noqa: BLE001
-                shard_errors.append({"stage": "cluster_map", "cluster": c_slug, "shard": idx_1, "error": str(exc)[:300]})
+                with shard_errors_lock:
+                    shard_errors.append({"stage": "cluster_map", "cluster": c_slug, "shard": idx_1, "error": str(exc)[:300]})
                 validated = _validate_cluster_shard_output(
                     {},
                     cluster_slug=c_slug,
@@ -2958,9 +3087,11 @@ def run_historical_dream_backfill(
                 shard_by_cluster[c_slug][idx_1] = rec
                 done_jobs += 1
                 if done_jobs == len(map_jobs) or done_jobs % 10 == 0:
+                    with shard_errors_lock:
+                        err_cnt = len(shard_errors)
                     sys.stderr.write(
                         f"[backfill-v3] Cluster Map progress: {done_jobs}/{len(map_jobs)} shards "
-                        f"(calls={llm_calls}, errs={len(shard_errors)}, elapsed={round(time.monotonic() - started_wall, 1)}s)\n"
+                        f"(calls={llm_calls}, errs={err_cnt}, elapsed={round(time.monotonic() - started_wall, 1)}s)\n"
                     )
                     sys.stderr.flush()
 
@@ -2992,6 +3123,7 @@ def run_historical_dream_backfill(
             c_dir = clusters_dir / f"{_safe_filename_slug(c_slug, 40)}-{digest(c_slug)[:12]}"
             ckpt = c_dir / "playbook.json"
             ordered_shards = [shard_by_cluster[c_slug][i] for i in sorted(shard_by_cluster[c_slug])]
+            cluster_failed = False
 
             signature = digest([route, c_slug, ordered_shards,
                                 _PERSONAL_CHANNEL_REDUCE_SYSTEM_PROMPT, _CLUSTER_REDUCE_SYSTEM_PROMPT])
@@ -3034,6 +3166,7 @@ def run_historical_dream_backfill(
                     if (prior_epoch := _cached(ep_ckpt, epoch_signature)) is not None:
                         epoch_outs.append(prior_epoch)
                         continue
+                    epoch_failed = False
                     try:
                         ep_parsed, ep_u = caller(reduce_sys_prompt, json.dumps(ep_payload, ensure_ascii=False), 24576)
                         _add_usage(ep_u)
@@ -3044,7 +3177,10 @@ def run_historical_dream_backfill(
                             **ep_parsed,
                         }
                     except Exception as exc:  # noqa: BLE001
-                        shard_errors.append({"stage": "cluster_epoch", "cluster": c_slug, "epoch": b_idx, "error": str(exc)[:300]})
+                        epoch_failed = True
+                        cluster_failed = True
+                        with shard_errors_lock:
+                            shard_errors.append({"stage": "cluster_epoch", "cluster": c_slug, "epoch": b_idx, "error": str(exc)[:300]})
                         ep_rec = {
                             "epoch_index": b_idx,
                             "date_start": b_shards[0]["date_start"],
@@ -3058,7 +3194,8 @@ def run_historical_dream_backfill(
                             "global_spillover": [g for s in b_shards for g in (s.get("global_spillover") or [])][:12],
                             "user_focus_hints": [f for s in b_shards for f in (s.get("user_focus_hints") or [])][-6:],
                         }
-                    write_checkpoint(ep_ckpt, epoch_signature, ep_rec)
+                    if not epoch_failed:
+                        write_checkpoint(ep_ckpt, epoch_signature, ep_rec)
                     epoch_outs.append(ep_rec)
 
                 payload = {
@@ -3097,7 +3234,9 @@ def run_historical_dream_backfill(
                 _add_usage(u)
                 out = {"cluster": c_slug, **parsed}
             except Exception as exc:  # noqa: BLE001
-                shard_errors.append({"stage": "cluster_reduce", "cluster": c_slug, "error": str(exc)[:300]})
+                cluster_failed = True
+                with shard_errors_lock:
+                    shard_errors.append({"stage": "cluster_reduce", "cluster": c_slug, "error": str(exc)[:300]})
                 out = {
                     "cluster": c_slug,
                     "display_name": c_slug,
@@ -3113,7 +3252,7 @@ def run_historical_dream_backfill(
                     "user_focus_hints": [f for s in ordered_shards for f in (s.get("user_focus_hints") or [])][-8:],
                     "fallback": True,
                 }
-            if not shard_errors:
+            if not cluster_failed:
                 write_checkpoint(ckpt, signature, out)
             return c_slug, out
 
@@ -3396,7 +3535,7 @@ def run_historical_dream_backfill(
         if not final_memories_in and not final_decisions_in:
             raise RuntimeError("Global Reduce produced zero evidence-verified memories or decisions; aborting before mutating DB")
 
-        reviewed = {r["id"]: r["revision"] for r in prior_mems}
+        reviewed = {r["id"]: r["revision"] for r in prior_mems if r.get("revision") is not None}
         keep_memory_ids = {k for k in final_raw.get("keep_memory_ids") or []
                            if isinstance(k, str) and k in reviewed}
         keep_profiles = {r["project"] for r in prior_profiles}.intersection(
@@ -3628,16 +3767,24 @@ def run_historical_dream_backfill(
         )
         store.sync_markdown_memory_layer(refresh_projects=True)
 
-        # Materialize minimalist Wiki-v6 flat card bundle under `markdown/wiki/` + run `lint_wiki_v6()`
-        wiki_bundle_stats = {"skipped": "partial_scope", "cards_count": 0} if limited else _materialize_wiki_v6_bundle(
-            wiki_dir=store.data_dir / "markdown" / "wiki",
-            as_of_date=today_str,
-            cards=final_raw.get("wiki_cards") or [],
-            skills=[] if partial_synthesis or notes else all_skills,
-            valid_ev_ids=promotable,
-            db_path=None if store.in_memory else store.db_path,
-            expected_revisions=revisions,
-        )
+        from .md_memory_bridge import is_markdown_memory_active
+
+        # Materialize minimalist Wiki-v6 flat card bundle under `markdown/wiki/` ONLY in legacy mode;
+        # never recreate deprecated `markdown/` when Markdown-First (`memory/`) is active.
+        if not store.in_memory and is_markdown_memory_active(store.data_dir):
+            wiki_bundle_stats: dict[str, Any] = {"skipped": "markdown_first_active", "cards_count": 0}
+        elif limited:
+            wiki_bundle_stats = {"skipped": "partial_scope", "cards_count": 0}
+        else:
+            wiki_bundle_stats = _materialize_wiki_v6_bundle(
+                wiki_dir=store.data_dir / "markdown" / "wiki",
+                as_of_date=today_str,
+                cards=final_raw.get("wiki_cards") or [],
+                skills=[] if partial_synthesis or notes else all_skills,
+                valid_ev_ids=promotable,
+                db_path=None if store.in_memory else store.db_path,
+                expected_revisions=revisions,
+            )
 
         pending_review = len(res_l3["committed"].get("pending_review", ()))
         active_insertions = len(res_l3["committed"]["memories"]) - pending_review
