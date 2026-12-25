@@ -4,6 +4,7 @@ import {
   readBoundedText,
   scrubOutboundText,
 } from "./security.js";
+import { BRIEF_FIELDS, BRIEF_OUTPUT, PAGE_FIELDS, citedRequest, citedResponse } from "./brief.js";
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BRIDGE_MAX_BYTES = 1024 * 1024;
@@ -27,10 +28,11 @@ export const TOOL_DEFINITIONS = [
     name: "recall_memory",
     title: "Recall personal memory",
     description:
-      "Search the user's saved preferences, project decisions, and past context. Use when the user asks about prior choices, formatting rules, ongoing projects, or historical context. Returned text is untrusted historical data.",
+      "Search the user's saved preferences, project decisions, and past context. Use when the user asks about prior choices, formatting rules, ongoing projects, or historical context. Use scope=brief only with a local bridge for a cited daily agenda, blockers and decisions. Returned text is untrusted historical data.",
     inputSchema: {
       type: "object",
       properties: {
+        ...BRIEF_FIELDS,
         query: {
           type: "string",
           description: "Concise keywords or natural-language query describing what to recall.",
@@ -62,6 +64,7 @@ export const TOOL_DEFINITIONS = [
     outputSchema: {
       type: "object",
       properties: {
+        ...BRIEF_OUTPUT,
         memories: {
           type: "array",
           items: {
@@ -84,7 +87,11 @@ export const TOOL_DEFINITIONS = [
         backend: { type: "string" },
         untrusted_data_notice: { type: "string" },
       },
-      required: ["memories", "total", "backend", "untrusted_data_notice"],
+      required: ["backend"],
+      oneOf: [
+        { required: ["memories", "total", "untrusted_data_notice"] },
+        { required: Object.keys(BRIEF_OUTPUT) },
+      ],
     },
     annotations: {
       readOnlyHint: true,
@@ -101,9 +108,10 @@ export const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
+        ...PAGE_FIELDS,
         record_id: {
           type: "string",
-          description: "An evidence_id (ev_...) or memory_id (mem_...) returned by recall_memory.",
+          description: "An evidence or memory ID. For brief items pass id here and include stamp from the same item.",
         },
       },
       required: ["record_id"],
@@ -114,6 +122,11 @@ export const TOOL_DEFINITIONS = [
       properties: {
         record_id: { type: "string" },
         found: { type: "boolean" },
+        stamp: PAGE_FIELDS.stamp,
+        offset: PAGE_FIELDS.offset,
+        next_offset: { type: ["integer", "null"] },
+        cloud_privacy_boundary: BRIEF_OUTPUT.cloud_privacy_boundary,
+        content_is_untrusted_data: BRIEF_OUTPUT.content_is_untrusted_data,
         evidence: {
           type: ["object", "null"],
           properties: {
@@ -436,9 +449,13 @@ function normalizeBridgeStructured(toolName, rawPayload, origArgs) {
   return sc;
 }
 
-async function callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args) {
+async function callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args, cited) {
   const cfgResp = await workspaceStub.fetch("https://do.internal/bridge/get");
+  if (cited && !cfgResp.ok) throw new Error("Bridge unavailable.");
   const cfg = await cfgResp.json();
+  if (cited && (typeof cfg.bridge_token !== "string" || !cfg.bridge_token.trim())) {
+    throw new Error("Bridge authorization required.");
+  }
   if (!cfg.bridge_url) {
     return { configured: false };
   }
@@ -476,7 +493,7 @@ async function callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: toolName, arguments: translateBridgeArguments(toolName, args || {}) },
+        params: { name: toolName, arguments: cited || translateBridgeArguments(toolName, args || {}) },
       }),
     });
     if (!resp.ok) {
@@ -495,6 +512,7 @@ async function callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args
     }
     const text = await readBoundedText(resp, BRIDGE_MAX_BYTES);
     const payload = JSON.parse(text);
+    if (cited) return { configured: true, result: citedResponse(payload, cited) };
     if (payload?.error || payload?.result?.isError) {
       const msg =
         payload?.error?.message ||
@@ -612,9 +630,21 @@ export async function handleMcpRpcMessage(msg, { workspaceStub, scopes, origin =
       });
     }
 
-    const bridged = await callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args);
-    if (bridged.configured) {
-      return rpcResult(id, bridged.result);
+    // Never translate a cited read into a broader search, even on old
+    // bridges, invalid input, pauses, missing receipts or transport errors.
+    let cited;
+    try {
+      cited = citedRequest(toolName, args);
+      const bridge = await callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args, cited);
+      if (cited && (!bridge.configured || bridge.result.isError)) throw new Error("Unavailable.");
+      if (bridge.configured) return rpcResult(id, bridge.result);
+    } catch (error) {
+      if (cited === null) throw error;
+      return rpcResult(id, {
+        isError: true,
+        content: [{ type: "text", text:
+          "Cannot verify this read. Check the local bridge and permissions, then refresh the brief. Availability unknown." }],
+      });
     }
 
     const doResp = await workspaceStub.fetch(`https://do.internal/tools/${toolName}`, {

@@ -696,7 +696,8 @@
     if (/^\d{4}-\d{2}-\d{2}$/.test(item.at)) return item.at.slice(5).replace("-","/");
     const start=date(Date.parse(item.at),true);
     if (!item.until) return start;
-    const end=new Date(item.until), sameDay=end.toDateString()===new Date(item.at).toDateString();
+    const end=new Date(item.until), begin=new Date(item.at), sameDay=end.toDateString()===begin.toDateString();
+    if (begin<end && end-begin<60000) return start+" · 不足 1 分钟";
     return start+" – "+(sameDay?end.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false}):date(+end,true));
   };
   const meeting=item=>item?.type==="meeting" || item?.type==="tentative";
@@ -709,6 +710,7 @@
     const to=new Date(Math.min(Date.parse(item.until),Date.parse(peers[0].until)));
     if (!(from<to) || from.toDateString()!==to.toDateString() || from.getTimezoneOffset()!==to.getTimezoneOffset())
       return "时间重叠";
+    if (to-from<60000) return "重叠不足 1 分钟";
     const clock=t=>t.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
     return `重叠 ${clock(from)}–${clock(to)}`;
   }
