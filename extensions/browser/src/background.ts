@@ -56,6 +56,7 @@ const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
 const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
 
 let signalRevision = 0;
+let signalsHydrated = false;
 let windowFocused = false;
 let lastFocusedWindowId: number | null = null;
 let userActive = false;
@@ -148,11 +149,12 @@ async function queryLiveSignalState(tab?: chrome.tabs.Tab) {
       lastFocusedWindowId = win?.focused && !win.incognito && typeof win.id === 'number' ? win.id : null;
       windowFocused = lastFocusedWindowId !== null;
       userActive = idleState === 'active';
+      signalsHydrated = true;
     }
   } catch {
     if (revision === signalRevision) {
       lastFocusedWindowId = null;
-      userActive = windowFocused = false;
+      userActive = windowFocused = signalsHydrated = false;
     }
   }
   return { windowFocused: focusedTab(tab, lastFocusedWindowId), userActive };
@@ -765,10 +767,12 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
 // negative signal too. After a worker restart, refresh that window once.
 const activeByWindow = new Map<number, number>();
 let broadcastGeneration = 0;
+let globalBroadcast = 0;
 const windowBroadcasts = new Map<number, number>();
 export async function broadcastSignalState(changedWindow?: number): Promise<void> {
   const generation = ++broadcastGeneration;
-  if (changedWindow !== undefined) windowBroadcasts.set(changedWindow, generation);
+  if (changedWindow === undefined) globalBroadcast = generation;
+  else windowBroadcasts.set(changedWindow, generation);
   const previous = changedWindow === undefined ? undefined : activeByWindow.get(changedWindow);
   const tabs = await chrome.tabs.query(changedWindow === undefined
     ? { active: true } : { windowId: changedWindow, ...(previous === undefined ? {} : { active: true }) });
@@ -778,9 +782,11 @@ export async function broadcastSignalState(changedWindow?: number): Promise<void
   }
   // A slower activation may finish after a newer one in the same window.
   // Activations in unrelated windows must still deliver their negative signal.
-  if (changedWindow === undefined ? generation !== broadcastGeneration
+  if (changedWindow === undefined ? generation !== globalBroadcast
     : generation !== windowBroadcasts.get(changedWindow)) return;
   for (const tab of tabs) {
+    // An activation in another window cannot cancel a pending blur here.
+    if ((windowBroadcasts.get(tab.windowId) ?? 0) > generation) continue;
     if (tab.id !== undefined && !tab.incognito) {
       if (tab.active) activeByWindow.set(tab.windowId, tab.id);
       chrome.tabs
@@ -859,12 +865,19 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
   });
 }
 
+async function broadcastCurrentSignals() {
+  // A newly started worker knows only the half provided by the wake event.
+  // A query overtaken by another event cannot overwrite its newer signals.
+  if (!signalsHydrated) await queryLiveSignalState();
+  await broadcastSignalState();
+}
+
 if (typeof chrome !== 'undefined' && chrome.windows?.onFocusChanged) {
   chrome.windows.onFocusChanged.addListener((windowId) => {
     signalRevision++;
     windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
     lastFocusedWindowId = windowFocused ? windowId : null;
-    void broadcastSignalState();
+    void broadcastCurrentSignals();
     if (!__READER_STORE__ && windowFocused) {
       void chrome.tabs
         .query({ active: true, windowId })
@@ -913,7 +926,7 @@ if (typeof chrome !== 'undefined' && chrome.idle?.onStateChanged) {
   chrome.idle.onStateChanged.addListener((state) => {
     signalRevision++;
     userActive = state === 'active';
-    void broadcastSignalState();
+    void broadcastCurrentSignals();
   });
 }
 

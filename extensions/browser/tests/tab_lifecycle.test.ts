@@ -69,3 +69,40 @@ it('checks the actual top document before accepting a bound fill', async () => {
   listener(request, { id: 'test-companion' }, reply);
   expect(reply).toHaveBeenCalledWith({ filledFields: [], skippedFields: [] });
 });
+
+it('keeps pending global signals for windows unaffected by a newer tab activation', async () => {
+  let release!: () => void;
+  const a = { id: 4, windowId: 10, active: true };
+  const b = { id: 5, windowId: 20, active: true };
+  const query = vi.fn().mockImplementationOnce(() => new Promise(resolve => {
+    release = () => resolve([a, b]);
+  })).mockResolvedValue([{ ...b, id: 6 }]);
+  const sendMessage = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('chrome', { tabs: { query, sendMessage } });
+  const global = broadcastSignalState();
+  await broadcastSignalState(20);
+  release();
+  await global;
+  expect(sendMessage.mock.calls.map(call => call[0])).toEqual([6, 4]);
+});
+
+it.each(['focus', 'idle'])('recovers the missing signal after a cold %s event', async (first) => {
+  vi.resetModules();
+  const listener = vi.fn();
+  const sendMessage = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('chrome', {
+    windows: {
+      onFocusChanged: { addListener: first === 'focus' ? listener : vi.fn() },
+      getLastFocused: async () => ({ id: 47, focused: true }),
+      WINDOW_ID_NONE: -1,
+    },
+    tabs: { query: async () => [{ id: 23, windowId: 47, active: true }], sendMessage },
+    idle: { onStateChanged: { addListener: first === 'idle' ? listener : vi.fn() }, queryState: async () => 'active' },
+  });
+  await import('../src/background');
+  listener.mock.calls[0][0](first === 'focus' ? 47 : 'active');
+  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalled(), { timeout: 500 });
+  expect(sendMessage).toHaveBeenCalledWith(23, {
+    type: 'SIGNAL_STATE', windowFocused: true, userActive: true,
+  });
+});
