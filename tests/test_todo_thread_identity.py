@@ -183,3 +183,52 @@ def test_finished_uncertain_attempt_releases_runner_pid(previews):
     handoffs._finish(p.task_id, Receipt(p.dispatch, "linked", "unknown", True))
     (attempt,) = handoffs.todos.file.read().tasks[p.task_id].attempts
     assert attempt.status == "unknown" and attempt.pid == 0
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_new_thread_receipt_stays_bound_to_original_workspace(previews, tmp_path, moved):
+    from pathlib import Path
+
+    from context_eval.codex_resume import CodexResume
+
+    handoffs, original = previews
+    marker = tmp_path / "fixture"
+    marker.write_text("Never executed")
+    marker.chmod(0o700)
+    host = CodexResume(
+        home=tmp_path / "home", workspaces=tmp_path / "original",
+        device="local", executable=str(marker),
+    )
+    handoffs.host = host
+    preview = handoffs.preview(original.task_id, original.version, "@new")
+    p = handoffs.pending[preview["token"]]
+    sid = "10000000-1000-4000-8000-000000000001"
+    with handoffs.todos.file.change() as board:
+        task = board.tasks[p.task_id]
+        task.attempts.append(Attempt(
+            dispatch=p.dispatch, pid=0, version=p.version, created=now_ms(),
+            target_id=p.handle, target_stamp=p.stamp, host=host.provider,
+            fresh=True, thread=sid, prompt_hash=p.prompt_hash, target_fingerprint=p.fingerprint,
+            cursor=p.cursor, status="unknown", accepted=True, premises=task.pins(),
+        ))
+    # Simulate a migrated session, including its recorded cwd. No process runs.
+    if moved:
+        host.workspaces = tmp_path / "moved"
+    folder = Path(host.new_anchor(PROJECT).workspace)
+    folder.mkdir(parents=True)
+    trace = host.home / "sessions" / "2026" / "06" / "04" / f"rollout-sample-{sid}.jsonl"
+    trace.parent.mkdir(parents=True)
+    rows = [
+        ("session_meta", dict(id=sid, source="exec", thread_source="user", cwd=str(folder))),
+        ("event_msg", dict(type="task_started", turn_id="t1")),
+        ("event_msg", dict(type="item_completed", turn_id="t1", thread_id=sid,
+                           item={"type": "UserMessage", "content": [{"text": preview["material"]}]})),
+        ("event_msg", dict(type="task_complete", turn_id="t1", last_agent_message="Do reeds glow?")),
+    ]
+    trace.write_text("".join(json.dumps({"type": kind, "payload": body}) + "\n" for kind, body in rows))
+    if moved:
+        with pytest.raises(Unavailable, match="target_unavailable"):
+            handoffs.reconcile(p.task_id, p.dispatch, p.version)
+    else:
+        result = handoffs.reconcile(p.task_id, p.dispatch, p.version)
+        assert result["attempts"][0]["artifact"] == "Do reeds glow?"

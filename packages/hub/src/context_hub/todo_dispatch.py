@@ -380,6 +380,11 @@ class Handoffs:
             if stamp != a.target_stamp or a.host != self.host.provider:
                 raise Unavailable("target_unavailable")
             if a.fresh:
+                # Verify the original isolated workspace before binding the
+                # returned thread. Resumed logs change as new turns are added.
+                target = self.host.prepare(anchor, fresh=True)
+                if not target.fresh or target.anchor != anchor or target.fingerprint != a.target_fingerprint:
+                    raise Unavailable("target_unavailable")
                 anchor = replace(anchor, session=a.thread, origin="automation")
         receipt = self.host.reconcile(anchor, dispatch, a.prompt_hash)
         if receipt.dispatch != dispatch or receipt.thread != a.thread:
