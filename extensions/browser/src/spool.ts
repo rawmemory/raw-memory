@@ -14,7 +14,8 @@ export interface KeyValueStorage {
 export const SPOOL_STORAGE_KEY = 'context_hub_event_spool_v1';
 export const MAX_SPOOL_EVENTS = 500;
 // Leave room in chrome.storage.local for settings and other extension data.
-// A count alone cannot bound the queue if an outage includes long articles.
+// This cap is for event payloads. The local receipt bit adds at most 21
+// serialized bytes per entry (10,500 bytes at the default item limit).
 export const MAX_SPOOL_BYTES = 6 * 1024 * 1024;
 const REJECTION_BUDGET = 12;
 const RETRY_OFFSET = SPOOL_STORAGE_KEY + '_retry_offset';
@@ -29,7 +30,8 @@ function eventOnly(entry: Entry): BrowserRawEvent {
 
 function priority(item: BrowserRawEvent) {
   if (item.kind === 'content_note' || item.kind === 'page_pin' || item.context.curation_tier === 'pinned') return 3;
-  if (item.kind === 'object_view' || item.kind === 'media_progress' || item.kind === 'feed_view' || item.kind === 'reading_progress') return 0;
+  if (item.kind === 'object_view' || item.kind === 'media_progress' || item.kind === 'feed_view' ||
+      item.kind === 'reading_progress' || item.kind === 'page_activity') return 0;
   if (item.kind === 'link_follow' || item.kind === 'object_action' || item.kind === 'feed_reaction') return 1;
   return 2;
 }
@@ -86,7 +88,7 @@ function trimOverflow(items: BrowserRawEvent[], sizes: number[], maxItems: numbe
 
 // An explicit item rejection must not block unrelated visits. A transport
 // failure stops this run. Tombstones leave the queue without a success count.
-type Delivery = boolean | 'rejected' | 'deleted' | 'unconfirmed';
+type Delivery = boolean | 'rejected' | 'deleted' | 'unconfirmed' | 'not_sent';
 type BatchSender = (batch: BrowserRawEvent[]) => Promise<Delivery>;
 
 export class EventSpool {
@@ -117,6 +119,9 @@ export class EventSpool {
   private writes: Promise<unknown> = Promise.resolve();
   private flushing?: Promise<{ sent: number; remaining: number }>;
   private sending?: { ids: Set<string>; done: Promise<Delivery> };
+  // Newly marked entries can be restored to local-only after an explicit
+  // rejection. Share one cleanup across recursive splits of a rejected batch.
+  private readonly provisional = new Set<string>();
 
   // Chrome storage has no compare-and-swap. All writers live in one worker.
   private update<T>(write: () => Promise<T>): Promise<T> {
@@ -132,6 +137,7 @@ export class EventSpool {
   clear(): Promise<void> {
     return this.update(async () => {
       this.deferred.clear();
+      this.provisional.clear();
       await this.storage.set(SPOOL_STORAGE_KEY, []);
       await this.storage.set(RETRY_OFFSET, 0);
       await this.storage.set(SPOOL_STORAGE_KEY + '_lost', 0);
@@ -150,13 +156,26 @@ export class EventSpool {
     return this.update(() => this.put(events, uncertain));
   }
 
+  // A direct POST may commit a newer revision of an already queued source.
+  // Keep the queued copy intact and avoid a write for new or marked sources.
+  markPending(sourceId: string): Promise<void> {
+    return this.update(async () => {
+      this.provisional.delete(sourceId);
+      const entries = await this.entries();
+      const entry = entries.find(it => it.provenance.source_id === sourceId);
+      if (!entry || entry._needsReceipt) return;
+      entry._needsReceipt = true;
+      await this.storage.set(SPOOL_STORAGE_KEY, entries);
+    });
+  }
+
   private async put(events: BrowserRawEvent[], uncertain: boolean) {
     const items = await this.entries();
     const incoming = new Set<Entry>();
     const encoder = new TextEncoder();
     const sizes = new Map<BrowserRawEvent, number>();
-    const sizeOf = (event: BrowserRawEvent) => {
-      const size = sizes.get(event) ?? encoder.encode(JSON.stringify(event)).length + 1;
+    const sizeOf = (event: Entry) => {
+      const size = sizes.get(event) ?? encoder.encode(JSON.stringify(event._needsReceipt ? eventOnly(event) : event)).length + 1;
       sizes.set(event, size);
       return size;
     };
@@ -165,9 +184,15 @@ export class EventSpool {
     for (const event of events) {
       const id = event.provenance.source_id;
       const before = byId.get(id);
+      // Even an unusable snapshot can be evidence of a previous remote write.
+      if (uncertain) {
+        this.provisional.delete(id);
+        if (before && !before._needsReceipt) byId.set(id, { ...before, _needsReceipt: true });
+      }
       if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) continue;
       // An oversize upgrade must not evict the last deliverable revision.
-      const entry: Entry = uncertain || before?._needsReceipt ? { ...event, _needsReceipt: true } : event;
+      const needsReceipt = uncertain || before?._needsReceipt || this.sending?.ids.has(id);
+      const entry: Entry = needsReceipt ? { ...event, _needsReceipt: true } : event;
       if (sizeOf(entry) + 2 > this.maxBytes) {
         lost++;
         continue;
@@ -218,7 +243,7 @@ export class EventSpool {
   ): Promise<{ sent: number; remaining: number }> {
     if (!this.flushing) {
       this.flushing = this.drain(sender, Math.max(1, batchSize), eligible)
-        .finally(() => { this.flushing = undefined; });
+        .finally(() => { this.provisional.clear(); this.flushing = undefined; });
     }
     return this.flushing;
   }
@@ -248,12 +273,29 @@ export class EventSpool {
       }
       const wanted = new Set(batch.map(item => item.provenance.source_id));
       const request = await this.update(async () => {
-        const current = new Set((await this.list())
-          .filter(item => wanted.has(item.provenance.source_id)).map(item => JSON.stringify(item)));
-        const chunk = batch.filter(item => eligible(item) && current.has(JSON.stringify(item)));
+        const entries = await this.entries();
+        const current = new Map(entries.filter(item => wanted.has(item.provenance.source_id))
+          .map(item => [JSON.stringify(eventOnly(item)), item]));
+        let changed = false;
+        const acknowledged = new Set<string>();
+        const chunk = batch.filter(item => {
+          if (!eligible(item)) return false;
+          const snapshot = JSON.stringify(item);
+          const entry = current.get(snapshot);
+          if (!entry) return false;
+          acknowledged.add(snapshot);
+          if (!entry._needsReceipt) {
+            entry._needsReceipt = true;
+            this.provisional.add(item.provenance.source_id);
+            changed = true;
+          }
+          return true;
+        });
         if (!chunk.length) return;
-        const acknowledged = new Set(chunk.map(item => JSON.stringify(item)));
-        const done = Promise.resolve().then(() => sender(chunk));
+        // Persist before starting transport. A worker can stop before any
+        // acknowledgement, and a newer revision must inherit this obligation.
+        if (changed) await this.storage.set(SPOOL_STORAGE_KEY, entries);
+        const done = Promise.resolve().then<Delivery>(() => chunk.every(eligible) ? sender(chunk) : 'not_sent');
         this.sending = { ids: new Set(chunk.map(item => item.provenance.source_id)), done };
         return { chunk, acknowledged, done };
       });
@@ -261,17 +303,13 @@ export class EventSpool {
       const { chunk, acknowledged, done } = request;
       try {
         const result = await done;
-        if (result === false) return false;
-        if (result === 'unconfirmed') {
-          await this.update(async () => {
-            const entries = await this.entries();
-            for (const entry of entries) {
-              if (wanted.has(entry.provenance.source_id) && acknowledged.has(JSON.stringify(eventOnly(entry)))) {
-                entry._needsReceipt = true;
-              }
-            }
-            await this.storage.set(SPOOL_STORAGE_KEY, entries);
-          });
+        // Only an explicit rejection or a policy stop proves this request
+        // did not commit. A mixed tombstone reply may include accepted peers.
+        if (result !== 'not_sent' && result !== 'rejected') {
+          for (const entry of chunk) this.provisional.delete(entry.provenance.source_id);
+        }
+        if (result === false || result === 'unconfirmed' || result === 'not_sent') {
+          resumeAt = chunk[0].provenance.source_id;
           return false;
         }
         if (result === 'rejected' || result === 'deleted') {
@@ -303,12 +341,22 @@ export class EventSpool {
     for (let i = 0; i < items.length; i += batchSize) {
       if (!await deliver(items.slice(i, i + batchSize))) break;
     }
-    const rest = await this.list();
-    if (resumeAt || index) {
-      const offset = resumeAt ? rest.findIndex(it => it.provenance.source_id === resumeAt) : 0;
-      await this.storage.set(RETRY_OFFSET, Math.max(0, offset));
-    }
-    return { sent, remaining: rest.length };
+    return this.update(async () => {
+      const rest = await this.entries();
+      if (this.provisional.size) {
+        let changed = false;
+        for (const entry of rest) {
+          if (entry._needsReceipt && this.provisional.has(entry.provenance.source_id)) {
+            delete entry._needsReceipt;
+            changed = true;
+          }
+        }
+        if (changed) await this.storage.set(SPOOL_STORAGE_KEY, rest);
+      }
+      const offset = resumeAt ? Math.max(0, rest.findIndex(it => it.provenance.source_id === resumeAt)) : 0;
+      if (offset !== (index || 0)) await this.storage.set(RETRY_OFFSET, offset);
+      return { sent, remaining: rest.length };
+    });
   }
 }
 
