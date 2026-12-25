@@ -111,6 +111,14 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       get('#brBlocked').dispatchEvent(new w.Event('input',{bubbles:true}));
       w.renderChannels();
       assert.equal(get('#brBlocked').value,'draft.example');
+      let confirmations = 0;
+      w.confirm=()=>{confirmations++;return false};
+      get('[data-ch-action=close-config]').click();
+      get('#brBlocked').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      w.switchTab('channels','window');
+      assert.equal(confirmations,3);
+      assert.equal(w.eval('STATE.selectedChannel'),'browser');
+      assert.equal(get('#brBlocked').value,'draft.example');
       click('save');
       click('save');
       click('check');
@@ -120,6 +128,8 @@ def test_browser_objects_lazy_queries_state_history_paging_and_withdrawal():
       await turn();
       assert.match(get('#brResult').textContent,/已保存/);
       get('[data-ch-action=close-config]').click();
+      assert.equal(confirmations,3);
+      assert.equal(w.document.activeElement,get('[data-ch-action=open-config]'));
       assert.ok(get('.browser-object'));
       assert.equal(rawJobs().length,0);
       w.reloadAll(true);

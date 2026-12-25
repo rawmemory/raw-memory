@@ -2464,6 +2464,10 @@ window.addEventListener("hashchange", () => {
 });
 
 function switchTab(name, channelSource) {
+  if (name !== "feedback" && typeof _leaveBrowserSettings === "function" && !_leaveBrowserSettings(name, channelSource)) {
+    _syncRouteHash();
+    return;
+  }
   if ((STATE.browserObjects || STATE.browserRawMode) && name !== "feedback"
       && (name !== "channels" || (channelSource && channelSource !== "browser"))) {
     closeBrowserObjects();

@@ -865,10 +865,14 @@ function _bindChannelsEvents(host) {
       _closeAllChannelPopovers();
       STATE.showChatConfig = true;
       renderChannels();
+      if (host.querySelector("#brBrowser")) host.querySelector('[data-ch-action="close-config"]')?.focus();
     } else if (act === "close-config") {
+      const browser = host.querySelector("#brBrowser");
+      if (!_canLeaveBrowserPolicy(browser)) return;
       _closeAllChannelPopovers();
       STATE.showChatConfig = false;
       renderChannels();
+      if (browser) host.querySelector('[data-ch-action="open-config"]')?.focus();
     } else if (["ai-sources", "ai-import", "ai-compare"].includes(act)) {
       _aiSourceAction(act);
     } else if (act === "ai-list-page") {
@@ -1213,6 +1217,12 @@ function _bindChannelsEvents(host) {
   host.addEventListener("keydown", (ev) => {
     const t = ev.target;
     if (!(t instanceof Element) || !host.contains(t)) return;
+    if (ev.key === "Escape" && !ev.isComposing && host.querySelector("#brBrowser") &&
+        !document.querySelector('.modal-bg:not(.hidden)')) {
+      ev.preventDefault();
+      host.querySelector('[data-ch-action="close-config"]')?.click();
+      return;
+    }
     if (t.id === "imProjInlineInput") {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") {
@@ -1749,6 +1759,7 @@ function browserRules(prefix) {
 
 function _browserPanelAction(btn, act) {
   const panel = btn.closest(".wh-browser");
+  if (act === "browser-reload" && !_canLeaveBrowserPolicy(panel)) return;
   if (act === "browser-check" || act === "browser-reload") return _checkBrowserConnection(panel, act === "browser-reload");
   if (act === "browser-save") return saveBrowserConfig(panel);
   if (act === "browser-copy-page" || act === "browser-copy-path") return copyTextVal(btn.dataset.value || "chrome://extensions", "已复制");
@@ -1762,6 +1773,28 @@ function _validBrowserPolicy(data) {
     typeof cfg.sync_bookmarks === "boolean" && typeof cfg.sync_search_queries === "boolean" &&
     Number.isInteger(cfg.min_dwell_ms) && cfg.min_dwell_ms >= 0 && cfg.min_dwell_ms <= 600000;
 }
+
+function _canLeaveBrowserPolicy(panel) {
+  if (!panel?.dataset.dirty) return true;
+  if (panel.dataset.saving) return confirm("浏览器隐私规则正在保存，离开后仍可能生效。确定离开吗？");
+  return confirm("浏览器隐私规则尚未保存。确定放弃本次修改吗？");
+}
+
+function _leaveBrowserSettings(tab, channel) {
+  if (STATE.warehouseConfigSource === "browser" && tab !== "warehouse" && !closeWarehouseConfig()) return false;
+  const panel = document.getElementById("brBrowser");
+  if (!panel || (tab === STATE.tab && !channel)) return true;
+  if (!_canLeaveBrowserPolicy(panel)) return false;
+  STATE.showChatConfig = false;
+  panel.remove();
+  return true;
+}
+
+window.addEventListener("beforeunload", ev => {
+  if (!document.querySelector(".wh-browser[data-dirty]")) return;
+  ev.preventDefault();
+  ev.returnValue = true;
+});
 
 function _updateBrowserSync(panel) {
   const sync = panel.closest("#whConfigModalBody")?.querySelector('[data-wh-cfg-action="sync-one"]');
@@ -1804,7 +1837,7 @@ async function saveBrowserConfig(panel) {
     return;
   }
   body.revision = panel.dataset.revision;
-  panel.dataset.dirty = "1";
+  panel.dataset.saving = "1";
   _browserBusy(panel, true);
   result.textContent = "正在保存…";
   try {
@@ -1830,6 +1863,7 @@ async function saveBrowserConfig(panel) {
     panel.dataset.blocked = "invalid";
     result.textContent = "无法确认保存结果。请检查本机服务后重新检测。";
   } finally {
+    delete panel.dataset.saving;
     _browserBusy(panel, false);
   }
 }
@@ -6998,6 +7032,22 @@ function _bindWarehouseConfigEvents() {
   const modal = document.getElementById("whConfigModal");
   if (!modal || modal.dataset.whCfgBound === "1") return;
   modal.dataset.whCfgBound = "1";
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Tab" || ev.defaultPrevented || ev.altKey || ev.metaKey || ev.ctrlKey ||
+        modal.classList.contains("hidden")) return;
+    // Saving can replace the focused field. Re-enter the dialog on the next
+    // Tab, without taking keyboard control from a permission dialog above it.
+    if (!modal.contains(document.activeElement) && (document.activeElement !== document.body ||
+        document.querySelector(".modal-bg:not(.hidden):not(#whConfigModal)"))) return;
+    const controls = Array.from(modal.querySelectorAll('button, input, textarea, select, summary, a[href], [tabindex]'))
+      .filter(node => node.tabIndex >= 0 && !node.matches(':disabled, [hidden], [hidden] *, .hidden, .hidden *, input[type="hidden"]')
+        && (!node.closest("details:not([open])") || node.matches("details:not([open]) > summary")));
+    const first = controls[0], last = controls.at(-1);
+    if (document.activeElement === document.body || (ev.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first)?.focus();
+    }
+  });
   let whImComposing = false;
   modal.addEventListener("compositionstart", (ev) => {
     if (ev.target instanceof Element && ev.target.id === "whImSearchInput") whImComposing = true;
@@ -7446,9 +7496,12 @@ function _applyBrowserPolicy(panel, data) {
   if (STATE.channels) STATE.channels.browser_config = data.config;
   policy.innerHTML = _browserPolicyFields(prefix, data.config);
   policy.querySelector("fieldset").addEventListener("input", () => {
-    panel.dataset.dirty = "1";
+    const dirty = Array.from(policy.querySelectorAll("input")).some(input =>
+      input.type === "checkbox" ? input.checked !== input.defaultChecked : input.value !== input.defaultValue);
+    if (dirty) panel.dataset.dirty = "1";
+    else delete panel.dataset.dirty;
     _updateBrowserSync(panel);
-    policy.querySelector(".wh-br-result").textContent = "尚未保存";
+    policy.querySelector(".wh-br-result").textContent = dirty ? "尚未保存" : "";
   });
 }
 
@@ -7497,26 +7550,41 @@ async function _checkBrowserConnection(panel = document.getElementById("whBrowse
   }
 }
 
+let _warehouseConfigOpener = null;
+
 function openWarehouseConfig(source) {
+  const modal = document.getElementById("whConfigModal");
+  if (!modal) return;
+  if (STATE.warehouseConfigSource !== source && !_canLeaveBrowserPolicy(modal.querySelector("#whBrowser"))) return;
+  if (modal.classList.contains("hidden")) _warehouseConfigOpener = document.activeElement;
   _bindWarehouseConfigEvents();
   _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = source;
   STATE.warehouseImSearch = "";
-  const modal = document.getElementById("whConfigModal");
-  if (!modal) return;
   _renderWarehouseConfigModal();
   modal.classList.remove("hidden");
+  if (!modal.contains(document.activeElement)) modal.querySelector('[data-wh-cfg-action="close"]')?.focus();
   if (source === "voice") {
     _refreshVoiceICloudModalData();
   }
 }
 
 function closeWarehouseConfig() {
+  const browser = document.getElementById("whBrowser");
+  if (!_canLeaveBrowserPolicy(browser)) return false;
+  const source = STATE.warehouseConfigSource;
   _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = null;
-  document.getElementById("whBrowser")?.remove();
+  browser?.remove();
   const modal = document.getElementById("whConfigModal");
   if (modal) modal.classList.add("hidden");
+  // A periodic refresh may have replaced the row that opened this dialog.
+  const opener = _warehouseConfigOpener;
+  _warehouseConfigOpener = null;
+  if (opener?.isConnected && opener !== document.body) opener.focus();
+  else Array.from(document.querySelectorAll('#tab-warehouse [data-sid][role="button"]'))
+    .find(row => row.dataset.sid === source)?.focus();
+  return true;
 }
 
 function _renderWarehouseConfigModal() {
@@ -7795,6 +7863,7 @@ function _renderWarehouseConfigModal() {
 // ==================== Debug Mode Only: L0 Raw Ingestion Inspector ====================
 function _selectDebugRawSource(source) {
   if (!source) return;
+  if (!_canLeaveBrowserPolicy(document.getElementById("brBrowser"))) return;
   STATE.debugRawSource = source;
   STATE.selectedChannel = source;
   STATE.showChatConfig = false;
