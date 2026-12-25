@@ -252,6 +252,17 @@ const next=()=>new Promise(resolve=>setImmediate(resolve));
     counts:{matched:0,eligible:0,unmatched:0,time_only:0,deleted:0},sources:{compared:1,pending_bodies:12}});
   await next();assert.match(prompt(),/没有可比对话/);
   assert.match(prompt(),/正文待确认 12/);assert.doesNotMatch(prompt(),/已匹配|未匹配|100%|0\s*\/\s*0/);
+  find('dialog [data-td="coverage"]').click();await next();select('voice');await next();
+  const receipts={checked:8,matched:4,eligible:5,unmatched:1,no_transcript:3};
+  request[6].send({status:'no_comparable_source',sources:{missing_inbox:1},cloud_receipts:receipts});
+  await next();assert.match(prompt(),/未找到.*收件箱/);
+  assert.match(prompt(),/云盘.*历史回执/);assert.match(prompt(),/4\s*\/\s*5/);
+  assert.match(prompt(),/不能相加/);assert.doesNotMatch(prompt(),/100%|0\s*\/\s*0/);
+  find('dialog [data-td="coverage"]').click();await next();select('voice');await next();
+  request[7].send({status:'partial',counts:{matched:2,eligible:3,unmatched:1,time_only:0,deleted:0},
+    through_ms:1700000000000,sources:{compared:6},cloud_receipts:receipts});
+  await next();assert.match(prompt(),/2\s*\/\s*3/);assert.match(prompt(),/4\s*\/\s*5/);
+  assert.doesNotMatch(prompt(),/6\s*\/\s*8/);
   click('close'); f.coverage.capture_windows={};await next();click('coverage');await next();
   assert(!find('[data-td="compare"]'));
   w.close();
@@ -395,3 +406,31 @@ def test_one_selected_provider_with_a_closed_aggregate_projection(personal, monk
     bogus["sources"][field] = 1
     bogus["provider"] = "cursor"
     assert client.post(ENDPOINT, json=request).json() == {"status": "comparison_failed"}
+
+
+@pytest.mark.parametrize("status", ["no_comparable_source", "partial"])
+def test_local_voice_history_has_its_own_closed_projection(personal, monkeypatch, status):
+    client, _ = personal
+    obj = example("voice")
+    obj["status"] = status
+    if status == "no_comparable_source":
+        obj["sources"] = {"missing_inbox": 1, "compared": 0}
+        del obj["counts"]
+    cloud = dict(
+        checked=6, duplicate=1, invalid=0, conflicts=0, unknown=0, superseded=0,
+        silence=1, no_transcript=1, eligible=3, matched=1, deleted=1, unmatched=1, truncated=0,
+    )
+    obj["cloud_receipts"] = {**cloud, "path": "untrusted"}
+    monkeypatch.setattr(capture_audit, "compare_capture", lambda *a, **kw: obj)
+    request = {"collector": "voice"}
+    result = client.post(ENDPOINT, json=request)
+    assert result.json()["cloud_receipts"] == cloud and "untrusted" not in result.text
+    if status == "no_comparable_source":
+        assert result.json()["sources"]["missing_inbox"] == 1
+    for k, v in (("duplicate", -1), ("eligible", 4), ("truncated", 2),
+                 ("matched", 2), ("invalid", "untrusted"), ("checked", True), ("unknown", 100)):
+        obj["cloud_receipts"] = {**cloud, k: v}
+        assert client.post(ENDPOINT, json=request).json() == {"status": "comparison_failed"}
+    obj["cloud_receipts"] = cloud
+    obj["status"] = "disabled_or_paused"
+    assert client.post(ENDPOINT, json=request).json() == {"status": "disabled_or_paused"}

@@ -196,3 +196,189 @@ def test_clipboard_pause_drops_results_and_large_chunks_are_not_read(hub, tmp_pa
         assert result["status"] == "no_comparable_source" and result["sources"]["truncated"] == 1
     result = compare_capture(hub.data_dir, "clipboard")
     assert result["status"] == "disabled_or_paused" and "counts" not in result
+
+
+def _cloud(hub, number, rid, **fields):
+    hub.set_collector_checkpoint(
+        "audio", f"icloud:/never-open/secret-{number}.json",
+        cursor={"recording_id": rid, **fields},
+    )
+
+
+def test_cloud_history_is_separate_without_inbox_or_cloud_io(hub, tmp_path, monkeypatch, capsys):
+    (tmp_path / "inbox").rmdir()
+    kept = _seed(hub, "any-route", "voice")
+    hub.delete_raw(_seed(hub, "withdrawn-id", "voice"))
+    _cloud(hub, 1, "cloud-alias", has_transcript=True)
+    _cloud(hub, 2, "CLOUD-alias", has_transcript=True)
+    _cloud(hub, 3, "withdrawn-id", has_transcript=True)
+    _cloud(hub, 4, "unmatched-id", has_transcript=True)
+    _cloud(hub, 5, "empty-id", has_transcript=False)
+    _cloud(hub, 6, "pending-id")
+    _cloud(hub, 7, "silent-id", skipped="silence_vad")
+    _cloud(hub, 8, "other-route", dedup_superseded_by="any-route")
+    _cloud(hub, 9, "conflicting", has_transcript=False)
+    _cloud(hub, 10, "CONFLICTING", has_transcript=True)
+    with hub._tx(True) as db:
+        db.execute("INSERT INTO voice_capture_aliases VALUES ('CLOUD-ALIAS',?)", (kept,))
+        db.execute("INSERT INTO voice_capture_aliases VALUES ('withdrawn-id',?)", (kept,))
+    monkeypatch.setattr(capture_receipts, "_read", _block)
+    monkeypatch.setattr(capture_receipts, "sibling_assets", _block)
+    monkeypatch.setattr(capture_receipts, "local_file_stat", _block)
+    monkeypatch.setattr(cli, "_build_sink_and_checkpoints", _block)
+    before = hub.list_collector_checkpoints()
+    # The dated inbox still has no comparable source. A separate receipt
+    # summary must not turn this into a successful inbox check.
+    assert cli.main(["--data-dir", str(hub.data_dir), "audit", "--collector", "voice", "--days", "1"]) == 1
+    raw = capsys.readouterr().out
+    for hidden in ("never-open", "any-route", "secret-", "pending-id", "cloud-alias", "Synthetic", kept):
+        assert hidden not in raw
+    report = json.loads(raw)
+    assert report["status"] == "no_comparable_source"
+    assert report["sources"]["missing_inbox"] == 1 and not report["sources"].get("read_errors")
+    assert not report["counts"]["eligible"]
+    assert report["cloud_receipts"] == dict(
+        checked=10, duplicate=2, invalid=0, conflicts=1, unknown=1, superseded=1,
+        silence=1, no_transcript=1, eligible=3, matched=1, deleted=1, unmatched=1, truncated=0,
+    )
+    assert hub.list_collector_checkpoints() == before
+
+
+def test_cloud_history_never_uses_receipt_time_as_recording_date(hub, tmp_path):
+    f = tmp_path / "inbox" / "also.json"
+    now = int(time.time() * 1000)
+    f.write_text(json.dumps({"id": "same", "startedAt": now - 8 * 86_400_000}))
+    _pin(hub, "audio", "inbox:also.json", f, {"recording_id": "same", "has_transcript": True})
+    _cloud(hub, 1, "same", has_transcript=True)
+    _seed(hub, "same", "voice")
+    with hub._tx(True) as db:
+        db.execute("UPDATE collector_checkpoints SET updated_at=1 WHERE source_key GLOB 'icloud:*'")
+    old = compare_capture(hub.data_dir, "voice", days=7)
+    new = compare_capture(hub.data_dir, "voice", days=9)
+    assert old["counts"]["eligible"] == 0 and new["counts"]["eligible"] == 1
+    assert old["cloud_receipts"] == new["cloud_receipts"]
+    assert old["cloud_receipts"]["matched"] == 1
+
+
+def test_unusable_cloud_cursors_are_unknown_and_bounded(hub, monkeypatch):
+    _cloud(hub, 1, None, has_transcript=True)
+    _cloud(hub, 2, "other", has_transcript=1)
+    _cloud(hub, 3, "valid", has_transcript=True, skipped="silence_vad")
+    _cloud(hub, 4, "different", has_transcript="false")
+    _cloud(hub, 5, "oversized", has_transcript=True, unexpected="x" * 100000)
+    _cloud(hub, 6, "bad")
+    with hub._tx(True) as db:
+        db.execute("UPDATE collector_checkpoints SET cursor_json='broken' WHERE source_key LIKE '%-6.json'")
+    result = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert result["checked"] == 6 and result["eligible"] == 0
+    assert result["invalid"] == 6 and not result["truncated"]
+    monkeypatch.setattr(capture_receipts, "_MAX_FILES", 2)
+    limited = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert limited["truncated"] == 1 and limited["checked"] == 2
+
+
+def test_cloud_results_obey_pause_and_never_follow_a_link(hub, tmp_path, monkeypatch):
+    _cloud(hub, 1, "sample", has_transcript=True)
+    path = tmp_path / "inbox"
+    path.rmdir()
+    path.symlink_to(tmp_path / "unrelated", target_is_directory=True)
+    assert compare_capture(hub.data_dir, "voice")["sources"]["read_errors"] == 1
+    with monkeypatch.context() as mp:
+        original = capture_receipts._transcripts
+
+        def pause(db):
+            (hub.data_dir / "privacy_pause.json").write_text('{"paused":true}')
+            return original(db)
+
+        mp.setattr(capture_receipts, "_transcripts", pause)
+        report = compare_capture(hub.data_dir, "voice")
+        assert report["status"] == "disabled_or_paused" and "cloud_receipts" not in report
+    (hub.data_dir / "privacy_pause.json").unlink()
+    set_builtin_module_config(hub.data_dir, "voice", enabled=False)
+    report = compare_capture(hub.data_dir, "voice")
+    assert report["status"] == "disabled_or_paused" and "cloud_receipts" not in report
+
+
+def test_cloud_history_rejects_non_json_numbers_and_ambiguous_identifiers(hub):
+    _cloud(hub, 1, "A\u0000B", has_transcript=True)
+    _cloud(hub, 2, "Twin", dedup_superseded_by=" Twin ")
+    _cloud(hub, 3, "Sample", has_transcript=True)
+    _cloud(hub, 4, "Sample", has_transcript=True)
+    _cloud(hub, 5, "Sample", has_transcript=True)
+    with hub._tx(True) as db:
+        for ix, bad in enumerate([
+            '{"recording_id":"x","has_transcript":true,"other":NaN}',
+            '{"recording_id":"x","has_transcript":true,"has_transcript":false}',
+            '{"recording_id":"x","has_transcript":true,"bad":{"x":1,"x":2}}',
+        ], 3):
+            db.execute("UPDATE collector_checkpoints SET cursor_json=? WHERE source_key LIKE ?",
+                       (bad, f"%-{ix}.json"))
+    result = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert result["checked"] == result["invalid"] == 5
+    assert result["eligible"] == result["superseded"] == 0
+
+
+def test_cloud_history_conflict_persists_and_byte_limit_is_reported(hub, monkeypatch):
+    _cloud(hub, 1, "a", has_transcript=True)
+    _cloud(hub, 2, "A", has_transcript=False)
+    _cloud(hub, 3, "a", has_transcript=True)
+    result = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert result["duplicate"] == 2 and result["conflicts"] == 1 and not result["eligible"]
+    monkeypatch.setattr(capture_receipts.capture_voice_history, "_MAX_BYTES", 1)
+    limited = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert limited["truncated"] == 1 and limited["checked"] == limited["matched"] == 0
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_inbox_conflicting_copies_never_certify_a_recording(hub, tmp_path, monkeypatch, reverse):
+    inbox = tmp_path / "inbox"
+    stamp = int(time.time() * 1000) - 3_600_000
+    paths = []
+    for name, text in (("one", True), ("two", False), ("three", True)):
+        key = "reused"
+        path = inbox / f"{name}.json"
+        paths.append(path)
+        path.write_text(json.dumps({"id": key, "startedAt": stamp}))
+        _pin(hub, "audio", f"inbox:{path.name}", path, {
+            "recording_id": key, "has_transcript": text, "asr_done": True, "assets": {},
+        })
+    _seed(hub, "reused", "voice")
+    iterate = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda d: iter(paths[::-1] if reverse else paths) if d == inbox else iterate(d))
+    result = compare_capture(hub.data_dir, "voice")
+    assert result["sources"]["duplicate"] == 2
+    assert result["sources"]["identity_conflicts"] == 1
+    assert result["counts"]["eligible"] == result["sources"]["no_transcript"] == 0
+
+
+def test_voice_rejects_duplicate_metadata_keys_and_oversized_cursors(hub, tmp_path):
+    stamp = int(time.time() * 1000) - 3_600_000
+    for key in ("ambiguous", "oversize"):
+        path = tmp_path / "inbox" / f"{key}.json"
+        duplicate = '"id":"another",' if key == "ambiguous" else ""
+        path.write_text('{' + duplicate + f'"id":"{key}","startedAt":{stamp}' + '}')
+        _pin(hub, "audio", f"inbox:{path.name}", path, {
+            "recording_id": key, "has_transcript": True, "assets": {},
+            "filler": "a" * (100000 if key == "oversize" else 0),
+        })
+    result = compare_capture(hub.data_dir, "voice")
+    assert result["sources"]["read_errors"] == 2
+    assert not result["counts"]["eligible"]
+
+
+def test_cloud_bad_outcome_cannot_confirm_another_observation(hub):
+    _cloud(hub, 1, "same", has_transcript="false")
+    _cloud(hub, 2, "same", has_transcript=True)
+    _cloud(hub, 3, "other", has_transcript=True)
+    _cloud(hub, 4, "other", has_transcript=False, skipped="unknown")
+    counts = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert counts["checked"] == 4 and counts["invalid"] == 2 and counts["conflicts"] == 2
+    assert counts["eligible"] == 0
+
+
+def test_voice_exact_identifiers_follow_sqlite_nocase(hub):
+    _seed(hub, "café", "voice")
+    _cloud(hub, 1, "CAFÉ", has_transcript=True)
+    _cloud(hub, 2, "café", has_transcript=True)
+    counts = compare_capture(hub.data_dir, "voice")["cloud_receipts"]
+    assert counts["eligible"] == 2 and counts["matched"] == counts["unmatched"] == 1

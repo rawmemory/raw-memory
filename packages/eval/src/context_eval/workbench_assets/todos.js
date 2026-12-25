@@ -779,14 +779,36 @@
       </div>`:"";
     if (!actions&&!chat) return "";
     return `<section class="td-section"><h3>采集核对</h3>
-      <p>每次核对一个已开启且有采集进度的来源，跳过最近 10 分钟。</p>
+      <p>每次核对一个已开启且有采集进度的来源，跳过最近 10 分钟。录音另列本机保存的全部云盘同步回执。</p>
       <div class="td-compare-actions">${actions}</div>${chat}
       <p class="td-meta">只返回汇总数，不会上传、补采或恢复记录。较大的来源可能需要几分钟。</p></section>`;
   }
   function captureResult(id,days,a) {
+    const sample=captureSample(id,days,a), r=a.cloud_receipts;
+    if (id!=="voice"||!r||!["compared","partial","no_comparable_source"].includes(a.status)) return sample;
+    const result=r.eligible?`${fmt(r.matched)} / ${fmt(r.eligible)}`:"无可比样本";
+    const names={unmatched:"未匹配",deleted:"已撤回",no_transcript:"标记无转写",silence:"静音跳过",
+      superseded:"已由另一段替代",unknown:"状态未知",conflicts:"同编号状态冲突",duplicate:"重复编号",invalid:"格式异常"};
+    const details=Object.entries(names).filter(([key])=>r[key]>0)
+      .map(([key,label])=>label+" "+fmt(r[key])).join(" · ");
+    return sample+`<section class="td-section"><h3>云盘同步 · 本机历史回执</h3>
+      <dl class="td-facts"><dt>已核对回执</dt><dd>${fmt(r.checked)}</dd>
+      <dt>有转写的录音中已匹配</dt><dd>${e(result)}</dd></dl>
+      ${details?`<p class="td-meta">${e(details)}</p>`:""}
+      ${r.truncated?'<p class="td-warning">达到核对上限，只显示已检查的部分。</p>':""}
+      <p class="td-meta">按录音编号去重，涵盖本机保留的所有日期。可能与收件箱重复，两组数字不能相加。未访问云盘，无法据此判断同步是否完整。</p></section>`;
+  }
+  function captureSample(id,days,a) {
     const s=a.sources||{}, c=a.counts;
     const warning={archive_unavailable:"无法读取本机索引。",disabled_or_paused:"采集已关闭、暂停或配置不可读。",
       comparison_failed:"本次核对未完成，结果未知。",no_comparable_source:"当前没有可核对的来源。"};
+    if (id==="voice" && a.status==="no_comparable_source") {
+      if (s.missing_inbox) return loading("未找到本机录音收件箱，无法核对这段时间的收件记录。");
+      if (s.read_errors||s.incomplete_read||s.changed_during_read) {
+        return loading("本次无法读完收件箱。请检查访问权限或稍后重试。");
+      }
+      if (!s.pending_or_changed) return loading("本机录音收件箱暂无可核对的记录。");
+    }
     if (a.status==="no_comparable_source" && (s.read_errors||s.incomplete_read||s.changed_during_read)) {
       return loading("这次未能读完来源，无法核对。请检查访问权限或稍后重试。");
     }
@@ -801,7 +823,8 @@
     const row=(name,value)=>`<dt>${e(name)}</dt><dd>${e(value)}</dd>`;
     const labels={browser:"访问和搜索证据",ai_chat:"消息编号",voice:"已明确产出文本的收件记录",clipboard:"归档保留的条目"};
     const status=c.eligible?`${fmt(c.matched)} / ${fmt(c.eligible)}`:"没有符合条件的样本";
-    const facts=[["未匹配",c.unmatched],["仅时间相近",c.time_only],["已撤回",c.deleted]]
+    const weak=["browser","ai_chat"].includes(id)?[["仅时间相近",c.time_only]]:[];
+    const facts=[["未匹配",c.unmatched],...weak,["已撤回",c.deleted]]
       .map(([k,n])=>`<div><dt>${k}</dt><dd>${fmt(n)}</dd></div>`).join("");
     let detail="",hint="";
     if (id==="browser") {
@@ -828,7 +851,7 @@
     } else if (id==="voice") {
       detail=row("明确无转写",fmt(s.no_transcript))+row("旧版结果未知",fmt(s.legacy))+
         row("其中缺少文本记录",fmt(s.legacy_without_text))+row("缺少文件指纹",fmt(s.missing_asset_signature));
-      hint="仅核对收件箱元数据，不播放或转写。缺少文件指纹与旧版结果未知可能重叠。";
+      hint="本组核对收件箱元数据，不播放或转写。缺少文件指纹与旧版结果未知可能重叠。";
     } else if (id==="clipboard") {
       const age=s.manifest_age_minutes;
       detail=row("已核对分片",fmt(s.compared)+" / "+fmt(s.chunks))+row("已过滤",fmt(s.filtered))+
@@ -841,7 +864,7 @@
       pending_bodies:"正文待确认",reused_steps:"重复步骤号已区分"};
     const cautions=Object.entries(flags).filter(([key])=>s[key]>0)
       .map(([key,k])=>k+" "+fmt(s[key])).join(" · ");
-    return `<div role="status"><p class="td-meta">近 ${fmt(days)} 天 · 截至 ${e(date(a.through_ms,true))}${a.status==="partial"?" · 部分可核对":""}</p>
+    return `<div role="status"><p class="td-meta">${id==="voice"?"收件箱 · ":""}近 ${fmt(days)} 天 · 截至 ${e(date(a.through_ms,true))}${a.status==="partial"?" · 部分可核对":""}</p>
       <p class="td-compare-summary"><strong>${status}</strong>${c.eligible?`<span>${labels[id]} · 已匹配</span>`:""}</p>
       ${c.eligible?`<meter class="td-compare-meter" aria-label="样本匹配" value="${Number(c.matched)}" max="${Number(c.eligible)}"></meter>`:""}</div>
       ${c.eligible?`<dl class="td-compare-reasons">${facts}</dl>`:""}<div class="td-section">
