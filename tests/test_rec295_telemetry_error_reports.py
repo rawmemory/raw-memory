@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -456,7 +457,7 @@ def test_batch_cap_daily_cap_payload_16k_cap_and_silent_backoff(tmp_path: Path) 
         assert len(failing_srv.errors) == 1
 
 
-def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path) -> None:
+def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path, monkeypatch) -> None:
     hub_dir = tmp_path / "hub_adversarial"
     hub_dir.mkdir()
     # Explicitly turn ON local_verbose=True! Outbound error telemetry MUST STILL scrub 100%!
@@ -518,6 +519,12 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path) 
         },
     )
 
+    # Both complete JSON documents are scanned for a three-digit secret.
+    # Keep that assertion meaningful even when an unrelated UUID or epoch
+    # millisecond value would contain the same digits. Patch this module only.
+    install_id = uuid.UUID("11111111-1111-4111-8111-111111111111")
+    monkeypatch.setattr(tel_mod, "uuid", SimpleNamespace(UUID=uuid.UUID, uuid4=lambda: install_id))
+    monkeypatch.setattr(tel_mod, "time", SimpleNamespace(time=lambda: 1_800_000_000.0, monotonic=time.monotonic))
     update_telemetry_config(hub_dir, enabled=True)
     with _MockTelemetryEdgeServer() as srv:
         assert maybe_send_error_telemetry(hub_dir, non_blocking=False, endpoint_url=srv.errors_url) is True
