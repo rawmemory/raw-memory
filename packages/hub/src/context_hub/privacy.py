@@ -522,9 +522,9 @@ _AGENT_SECRET_FIELDS = frozenset({
 
 def is_outbound_identifier(key: str, value: str) -> bool:
     """Exempt typed internal references only. Connector-provided IDs can contain PII."""
-    if key in {"sha256", "content_hash", "source_hash", "body_blob_sha256"}:
+    if key in {"sha256", "content_hash", "source_hash", "body_blob_sha256", "content_sha256", "stamp"}:
         return _AGENT_SHA256.fullmatch(value) is not None
-    if key in {"id", "raw_id", "episode_id", "decision_id", "memory_id", "evidence_ids",
+    if key in {"id", "raw_id", "evidence_id", "episode_id", "decision_id", "memory_id", "evidence_ids",
                "raw_ids", "episode_ids", "decision_ids", "memory_ids", "src_id", "dst_id"}:
         return _AGENT_ID.fullmatch(value) is not None
     return False
