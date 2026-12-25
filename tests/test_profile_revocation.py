@@ -271,3 +271,40 @@ def test_project_preview_uses_one_profile_check_and_no_implicit_usage(tmp_path, 
         assert count() == initial + 2
     finally:
         store.close()
+
+
+def test_expired_project_citations_cannot_keep_focus_or_parent_visible(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from context_hub import evidence_visibility
+
+    with closing(HubStore(tmp_path)) as store:
+        ref = _raw(store, "ev_last")
+        expiry = now_ms() + 60_000
+        with store._tx(True) as conn:
+            conn.execute("UPDATE raw_events SET valid_until=? WHERE id=?", (expiry, ref))
+            assert conn.execute("SELECT 1 FROM episodes WHERE project=?", (PROJECT,)).fetchone()
+        evidence = {"project": PROJECT, "evidence_ids": [ref]}
+        store.commit_curation_batch({
+            "curator_agent": "owner",
+            "decisions": [dict(evidence, topic="Paper", statement="Use linen")],
+            "memories": [dict(evidence, title="Print", body="Print a sample")],
+        }, sync_md=False)
+        store.upsert_project_profile({"project": "open-lab", "parent_project": PROJECT, "summary": "Public"})
+        store.upsert_user_profile({"dynamic_focus": [
+            {"project": PROJECT, "text": SECRET}, {"project": "manual-lab", "text": "Manual"},
+        ]})
+
+        def focus():
+            return [item["project"] for item in store.get_user_profile(agent=True)["dynamic_focus"]]
+
+        def parent():
+            return store.get_project_profile("open-lab", agent=True)["parent_project"]
+
+        monkeypatch.setattr(evidence_visibility, "now_ms", lambda: expiry - 1)
+        assert focus() == [PROJECT, "manual-lab"] and parent() == PROJECT
+        monkeypatch.setattr(evidence_visibility, "now_ms", lambda: expiry)
+        assert focus() == ["manual-lab"] and not parent()
+        assert SECRET in str(store.get_user_profile())
+        _raw(store, "ev_fresh")
+        assert focus() == [PROJECT, "manual-lab"] and parent() == PROJECT

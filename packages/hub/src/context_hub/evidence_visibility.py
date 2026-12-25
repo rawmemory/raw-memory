@@ -310,13 +310,15 @@ def withheld_project_refs(
         hidden = {r["project"] for r in profiles} - {
             r["project"] for r in visible_profiles(conn, profiles)
         }
-    # Prefer a visible raw event. Expired or deleted material cannot establish visibility.
+    # A derivative may outlive its citations. Check their current visibility
+    # at the same instant as direct evidence, only for the requested projects.
+    now = now_ms()
     clauses = {
         "raw_events": "deleted=0 AND source!='vault' AND source NOT LIKE 'vault.%' "
         "AND (valid_until IS NULL OR valid_until>:now)",
-        "episodes": "1",
-        "decisions": "status='active'",
-        "memories": "deleted=0 AND needs_review=0",
+        "episodes": episode_scope_sql(at_ms=now),
+        "decisions": "status='active' AND " + evidence_sql("decision", at_ms=now),
+        "memories": "needs_review=0 AND " + evidence_sql("memory", at_ms=now),
     }
     any_seen = " OR ".join(
         f"EXISTS(SELECT 1 FROM {table} WHERE project=p.name)" for table in clauses
@@ -331,7 +333,7 @@ def withheld_project_refs(
         for r in conn.execute(
             "WITH p(name) AS (SELECT value FROM json_each(:slugs)) "
             f"SELECT name FROM p WHERE NOT ({visible}) AND ({any_seen})",
-            {"slugs": names, "now": now_ms()},
+            {"slugs": names, "now": now},
         )
     )
     return hidden
