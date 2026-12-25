@@ -42,6 +42,7 @@ from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
 from .ai_chat.web_capture import WEB_HOSTS
+from .browser_settle import LateVisits
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 from .web_reader import fetch_public_article
 
@@ -1315,6 +1316,7 @@ class BrowserHistoryCollector:
         )
         blocked_domains = list(policy.get("blocked_domains") or [])
         local_only_domains = list(policy.get("local_only_domains") or [])
+        late: LateVisits | None = (meta or {}).get("late_visits")
 
         def _query(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], dict[int, str], bool]:
             visit_cols = {
@@ -1345,7 +1347,7 @@ class BrowserHistoryCollector:
                 search_expr = "'' AS ann_search_terms"
                 ann_join = ""
 
-            sql = f"""
+            select = f"""
                 SELECT v.id AS visit_id,
                        u.id AS url_id,
                        u.url AS url,
@@ -1359,6 +1361,8 @@ class BrowserHistoryCollector:
                 FROM visits v
                 JOIN urls u ON u.id = v.url
                 {ann_join}
+            """
+            sql = select + """
                 WHERE v.visit_time > ? AND v.id > ?
                 ORDER BY v.id ASC
                 LIMIT ?
@@ -1369,7 +1373,6 @@ class BrowserHistoryCollector:
             has_more_rows = len(rows) > fetch_limit - 1
             if has_more_rows:
                 rows = rows[:-1]
-
             kw_map: dict[int, str] = {}
             if self.include_searches and "keyword_search_terms" in tables and rows:
                 url_ids = list({int(r["url_id"]) for r in rows})
@@ -1387,6 +1390,15 @@ class BrowserHistoryCollector:
                             uid = int(kr["url_id"])
                             if kw_map.setdefault(uid, term) != term:
                                 kw_map[uid] = ""
+            # Only a direct visit annotation can settle later. A new URL-level
+            # keyword might belong to a different visit.
+            if late and meta:
+                if meta.get("reset"):
+                    late.pending.clear()
+                    late.retries.clear()
+                    late.policy = None
+                else:
+                    rows.extend(late.lookup(conn, select, meta["last_visit_id"]))
             return rows, kw_map, has_more_rows
 
         rows, kw_map, has_more_rows = _snapshot_sqlite_run(src.db_path, _query, meta=meta)
@@ -1404,7 +1416,17 @@ class BrowserHistoryCollector:
                 truncated = True
                 break
             prev, previous = previous, None
-            if not _record_visit(meta, r, src.engine):
+            key = str(r["visit_id"])
+            retry = late is not None and key in late.retries
+            if retry and late and meta:
+                prev = None  # Never coalesce a delayed row with a later navigation.
+                meta["retried"] = True
+                expected = late.pending.pop(key, None)
+                if not expected or not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
+                    continue
+                if late.proof(r, _chromium_us_to_unix_ms(r["visit_time"])) != expected:
+                    continue
+            elif not _record_visit(meta, r, src.engine):
                 continue
             raw_us = int(r["visit_time"])
             t_start = _chromium_us_to_unix_ms(raw_us)
@@ -1427,10 +1449,12 @@ class BrowserHistoryCollector:
                 history["synced_visit"] = bool(r["synced_visit"])
             visit_count = int(r["visit_count"] or 1)
 
+            search = None
             if self.include_searches:
                 search = _search_event(
                     src, url, history, t_start, local_only_domains=local_only_domains,
-                    device_id=device_id, dwell_ms=dwell_ms, keyword=kw_map.get(int(r["url_id"]), ""),
+                    device_id=device_id, dwell_ms=dwell_ms,
+                    keyword="" if retry else kw_map.get(int(r["url_id"]), ""),
                     annotation=str(r["ann_search_terms"] or "").strip(),
                 )
                 if search:
@@ -1438,10 +1462,14 @@ class BrowserHistoryCollector:
             elif extract_search_query(url):
                 continue
 
+            short = 0 < dwell_ms < self.min_dwell_ms and visit_count < 3
+            if (late and not search and (not title or short)
+                    and _privacy_for_url(url, local_only_domains=local_only_domains)["tier"] == "shareable"):
+                late.remember(r, t_start)
             if _is_noise_url(url, title, blocked_domains=blocked_domains):
                 continue
             # Filter sub-threshold bounce hops unless revisited repeatedly
-            if dwell_ms > 0 and dwell_ms < self.min_dwell_ms and visit_count < 3:
+            if short:
                 if meta is not None:
                     meta["filtered_short"] = meta.get("filtered_short", 0) + 1
                 continue
@@ -2035,6 +2063,14 @@ class BrowserHistoryCollector:
             cur_since = since_ms
             cur_raw = orig_raw
             profile_failed = False
+            late = None
+            if (src.engine == "chromium" and sig and not profile.get("database_replaced")
+                    and not policy.get("enrich_public_bodies")):
+                late = LateVisits.local(
+                    sink, checkpoints, self._config_path, cursor.get("pending_visits"),
+                    src.profile_ref, sig["inode"], namespace, generation, policy,
+                    self.include_searches, self.min_dwell_ms, self.since_days,
+                )
 
             while has_more and pages_run < 4:
                 pages_run += 1
@@ -2043,6 +2079,7 @@ class BrowserHistoryCollector:
                     "anchor_raw": anchor_raw,
                     "positions": positions,
                     "last_visit_raw": cur_raw,
+                    "late_visits": late,
                 }
                 ctx_tok = _SYNC_READ_CTX.set((floor_raw, page_meta))
                 try:
@@ -2110,7 +2147,10 @@ class BrowserHistoryCollector:
                         report.errors.append("Browser policy changed during sync. Retry required.")
                         break
                     _scope_events(events, namespace + generation)
-                    res = sink.emit_batch(self.name, events)
+                    if late and late.retries:
+                        res = late.emit(sink, self.name, events)
+                    else:
+                        res = sink.emit_batch(self.name, events)
                     if not report.complete(res, len(events)):
                         report.status = "degraded"
                         profile["status"] = "incomplete_receipt"
@@ -2145,7 +2185,7 @@ class BrowserHistoryCollector:
                     and (cur_raw is None or new_raw > cur_raw)
                 )
                 next_id = int(page_meta["last_visit_id"])
-                if next_id <= after_id and max_ms <= cur_since and not raw_advanced:
+                if next_id <= after_id and max_ms <= cur_since and not raw_advanced and not page_meta.get("retried"):
                     has_more = False
                 after_id = next_id
                 cur_since = max(cur_since, max_ms)
@@ -2170,6 +2210,8 @@ class BrowserHistoryCollector:
                 }
                 if has_more:
                     cursor_payload.update(floor_ms=floor_ms, floor_raw=floor_raw)
+                if late and late.pending:
+                    cursor_payload["pending_visits"] = late.pending
                 if cur_raw is not None:
                     cursor_payload["last_visit_raw"] = cur_raw
                 if sig is not None or cursor_payload != cursor:
