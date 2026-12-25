@@ -1214,3 +1214,10 @@ def test_inline_ticket_still_links_to_the_owner_correction(board):
     put(board, 2, "KITE-42 取消。", session="other")
     (task,) = sync(board)
     assert task["status"] == "cancelled"
+
+
+def test_explicit_case_variant_reschedule_updates_its_own_ticket(board):
+    put(board, 1, "FERN-32 帮我安排布展。")
+    put(board, 2, "fern-32 改成周五交付。", session="other")
+    (task,) = sync(board)
+    assert task["status"] not in ("done", "cancelled")

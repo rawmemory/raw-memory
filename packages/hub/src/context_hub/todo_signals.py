@@ -41,7 +41,7 @@ _QUESTION = re.compile(
     re.I,
 )
 _PERSONAL = re.compile(
-    r"(?:我(?:来|会|负责|承诺|答应|一定|亲自)|交给我(?:来做)?|我这边(?:来|负责|会)|我(?:周[一二三四五六日]|明天|后天|今天|今晚).{0,12}(?:发|交|整理|提交|去|做|联系|安排|开会)|\bI(?:'ll| will| promise to| am responsible for)\b)",
+    r"(?:我(?:来|会|负责|承诺|答应|一定|亲自)|交给我(?:来做)?|我这边(?:来|负责|会)|我(?:(?:下下|下|这|本)?(?:周|星期)[一二三四五六日天]|明天|后天|今天|今晚).{0,12}(?:发|交|整理|提交|去|做|联系|安排|开会)|\bI(?:'ll| will| promise to| am responsible for)\b)",
     re.I,
 )
 _REQUEST = re.compile(
@@ -57,6 +57,7 @@ _WAIT = re.compile(
     re.I,
 )
 _CANCEL = re.compile(
+    r"(?:取消|撤销)我(?:之前|原来)?(?:承诺|负责|答应|安排)|"
     r"取消[。.！! ]*$|算了[。！! ]*$|(?:不用|不要|先别|先不要|别)(?:再)?(?:发|做|继续|交付|执行|发布|提交|处理|启动)|"
     r"取消(?:了|这个|该|原|计划|发布|安排|交付|需求|任务|会议|约定|本次|此次|\s|$)|作废|不用再|不再(?:做|发|继续)|先别(?:做|发|执行)|不要再(?:做|发|继续)|停止(?:执行|开发|发布)|撤销(?:这个|该|任务|计划|发布)|放弃(?:这个|该|计划|发布)|\b(?:cancel(?:led|ed)?|do not proceed|stop work)\b",
     re.I,
@@ -178,10 +179,13 @@ _INTRO = re.compile(
     r"(?:例句|示例|举例|原话|以下引文|引用|转述|翻译(?:如下|以下(?:内容)?)?|"
     r"\b(?:example|quote|sample|forwarded message))\s*[:：]\s*$", re.I,
 )
-_SPEAKER = re.compile(r"^\s*(?:他|她|对方|同事|别人|助手|助理)说过?(?=[:：，,\s“「『‘\x22])\s*[:：，,]?\s*")
+_SPEAKER = re.compile(
+    r"^\s*(?:(?:他|她|对方|同事|别人|助手|助理)说过?(?=[:：，,\s“「『‘\x22])|"
+    r"(?!我)[\w·]{1,16}(?:说|表示|留言|回复|写道)(?=\s*[:：]))\s*[:：，,]?\s*"
+)
 
 
-def _owner_prose(body: str) -> str:
+def owner_prose(body: str) -> str:
     """Screen complete quotes before splitting sentences or attaching a shared ticket."""
     if not re.search(r"""["'“”‘’「」『』`>│|~:：]""", body):
         return body
@@ -203,6 +207,9 @@ def _owner_prose(body: str) -> str:
             if not line[speaker.end():].startswith(("“", "「", "『", '"', "‘")):
                 continue
             visible = " " * speaker.end() + visible[speaker.end():]
+            # Punctuation joining an attribution to the owner's next sentence
+            # does not belong to the evidence span.
+            visible = re.sub(r"^(\s*)[，,]", r"\1 ", visible)
         result[start:start + len(visible)] = visible
     return "".join(result)
 
@@ -233,11 +240,11 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
     helper = role == "agent"
     if item["source"] == "calendar.local":
         state = state.strip()
-        if state in ("cancelled", "canceled", "deleted"):
+        if state in ("cancelled", "canceled", "deleted", "declined", "decline", "removed"):
             return "change", "cancel", "unknown", not own
-        if item["kind"] == "reminder" and item.get("completed"):
+        if state in ("completed", "done") or (item["kind"] == "reminder" and item.get("completed")):
             return "change", "confirmed", "self" if own else "unknown", not own
-        if state in ("tentative", "unconfirmed", "declined") or (
+        if state in ("tentative", "unconfirmed") or (
             item["kind"] == "calendar_event" and state in ("needsaction", "pending")
         ):
             return "commitment", "schedule", "unknown", True
@@ -341,14 +348,18 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
     if not calendar and (len(body) > 2400 or body.count("\n") > 24 or "\x60\x60\x60" in body):
         return [], "needs_long_review"
     result = []
-    prose = body if calendar else _owner_prose(body)
+    prose = body if calendar else owner_prose(body)
     shared = _clue(prose)
     segments = [(0, len(body[:640]), body[:640])] if calendar else list(_segments(prose, body))
     for start, end, text in segments:
-        # A differently cased ticket must not turn an explicit refusal
-        # into a fresh assignment. Never broaden positive grouping here.
-        if item["role"] == "self" and not calendar and declined_help(_FOLDED_TICKET.sub("", text)):
-            text = _FOLDED_TICKET.sub(lambda match: match.group().upper(), text)
+        # Retain the anchor on explicit refusals and single-ticket
+        # reschedules. Never broaden grouping of positive requests.
+        if item["role"] == "self" and not calendar:
+            statement, count = _FOLDED_TICKET.subn("", text)
+            if declined_help(statement) or (
+                count == 1 and re.match(r"^\s*(?:改成|改为|改到|改期)", statement) and mentions_date(statement)
+            ):
+                text = _FOLDED_TICKET.sub(lambda match: match.group().upper(), text)
         clue = _clue(text) or shared
         classified = _classify(item, text, clue)
         if not classified:
@@ -518,7 +529,7 @@ def with_response(
         return signals
     outcome, pointer = reply_reason(text)
     if not signals and outcome in {"decision", "blocked"} and len(authored) >= 4:
-        prose = _owner_prose(authored)
+        prose = owner_prose(authored)
         if len(prose.strip()) < 4:
             return signals
         start = len(prose) - len(prose.lstrip())

@@ -25,7 +25,6 @@ TextPins = tuple[tuple[str, str], ...]
 _DAY = 86_400_000
 _CI = ("workflow_run", "ci_run")
 _DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "release", "milestone", "task", *_CI)
-_DECLINED = {"declined", "decline", "cancelled", "canceled", "removed", "deleted", "completed", "done"}
 
 
 def compact_json(data: Any) -> str:
@@ -90,10 +89,8 @@ def _matches_local_day(at: int, day: date, zone: Any) -> bool:
 
 def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
     """A validity lease is not the appointment time, and creation is not a due date."""
-    if any(str(ctx.get(k) or "").strip().lower() in _DECLINED
-           for k in ("state", "status", "rsvp_status", "self_rsvp_status")):
-        return None
-    if ctx.get("completed") or ctx.get("cancelled") or ctx.get("deleted") or ctx.get("start_inferred"):
+    disposition = live_state.invitation_state(ctx)
+    if disposition in ("cancelled", "completed") or ctx.get("start_inferred"):
         return None
     start, end = row["t_start"], row["t_end"]
     if row["kind"] in ("reminder", "task"):
@@ -153,12 +150,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
         str(ctx.get(key) or "").casefold() in ("holiday", "birthday") for key in ("calendar_type", "calendar_kind")
     ):
         return None
-    tentative = any(
-        str(ctx.get(k) or "").strip().lower() in (
-            "tentative", "unconfirmed", "needsaction", "needs-action", "needs_action", "pending",
-        )
-        for k in ("state", "status", "rsvp_status", "self_rsvp_status")
-    )
+    tentative = disposition == "tentative"
     info = {"type": "tentative" if tentative else "meeting", "at": _iso(start, precise=True)}
     if ctx.get("all_day") is True:
         # A date-only invitation is anchored in its calendar's zone, never midnight on the host.
@@ -369,7 +361,7 @@ def _signals(
         if item["role"] != "self" or item.get("gap") or item["next_offset"] is not None:
             continue
         # The language rules are only needed for a readable, recent owner turn.
-        from .todo_signals import content, extract
+        from .todo_signals import content, extract, owner_prose
 
         signals, _ = extract(item)
         if len(signals) != 1 or signals[0].tentative or signals[0].event not in ("promise", "wait", "request", "amend"):
@@ -379,7 +371,7 @@ def _signals(
         if signals[0].event == "wait" and signals[0].kind == "change":
             continue
         authored = content(item)
-        if _superseded_ticket(conn, r, authored, now):
+        if _superseded_ticket(conn, r, owner_prose(authored), now):
             continue
         left, right = signals[0].quote
         if not _matches(query, authored[left:right], r["project"] if cloud and project else None):

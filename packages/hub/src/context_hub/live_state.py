@@ -79,6 +79,23 @@ def _is_task_source(src: str) -> bool:
     return str(src or "").startswith("tasks.")
 
 
+def invitation_state(ctx: dict[str, Any]) -> str:
+    """A calendar's confirmed event never overrides the owner's own RSVP."""
+    values = {
+        str(ctx.get(k) or "").strip().casefold()
+        for k in ("state", "status", "rsvp_status", "self_rsvp_status")
+    }
+    if values.intersection((*_DECLINED, "cancelled", "canceled", "deleted")) or any(
+        ctx.get(k) for k in ("cancelled", "canceled", "deleted")
+    ):
+        return "cancelled"
+    if ctx.get("completed") or values.intersection(("completed", "done")):
+        return "completed"
+    if values.intersection(("tentative", "unconfirmed", "needsaction", "needs-action", "needs_action", "pending")):
+        return "tentative"
+    return ""
+
+
 def _state(ctx: dict[str, Any]) -> str:
     state_val = str(ctx.get("state") or "").strip().lower()
     if state_val in _FINISHED:

@@ -18,7 +18,7 @@ def board(tmp_path):
         yield TodoBoard(hub)
 
 
-def invite(board, status):
+def invite(board, status, **context):
     at = now_ms() + HOUR
     board.hub.ingest_event({
         "id": "ev_invite",
@@ -30,7 +30,7 @@ def invite(board, status):
         "t_end": at + HOUR,
         "valid_until": at + 2 * HOUR,
         "privacy": {"tier": "shareable"},
-        "context": {"status": status},
+        "context": {"status": status, **context},
         "content": {"title": "Fixture", "text": "Fixture"},
         "provenance": {"connector": "fixture", "source_id": "invitation"},
     })
@@ -55,6 +55,27 @@ def test_cancelled_invitation_stays_out_of_current_tasks_and_brief(board):
     assert not board.listing()["items"]
     (past,) = board.listing(history=True)["items"]
     assert past["status"] == "cancelled" and past["due_ms"] is None
+
+
+@pytest.mark.parametrize("fields", [
+    {"state": " Declined "}, {"self_rsvp_status": "decline", "rsvp_status": "accepted"},
+    {"rsvp_status": "removed"}, {"canceled": True}, {"deleted": True},
+])
+def test_calendar_refusal_wins_over_confirmed_label(board, fields):
+    invite(board, "confirmed", **fields)
+    assert not build_brief(board.hub)["items"]
+    assert not board.listing()["items"]
+    (past,) = board.listing(history=True)["items"]
+    assert past["status"] == "cancelled" and past["due_ms"] is None
+
+
+@pytest.mark.parametrize("key", ["self_rsvp_status", "rsvp_status", "state"])
+def test_unanswered_invite_is_tentative_in_both_surfaces(board, key):
+    at = invite(board, "confirmed", **{key: "needs_action"})
+    (item,) = board.listing()["items"]
+    assert item["status"] == "verify" and item["due_ms"] is None and item["proposed_ms"] == at
+    (entry,) = build_brief(board.hub)["items"]
+    assert entry["type"] == "tentative"
 
 
 def waiting(board):
