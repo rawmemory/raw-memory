@@ -115,6 +115,13 @@ Verify with `uv run pytest tests/test_codex_resume.py tests/test_ai_chat*.py`.
 
 `context_hub/context_exchange.py` pairs a request and the last visible reply
 of that turn, subject to session, workspace, project and privacy boundaries.
+Keep explicitly tagged tool activity in the raw timeline. Never treat a
+tool result or mixed user/tool record as an authored promise, reported
+delivery or standalone reply. Check privacy, identity and ordering before
+skipping operations in paired and nearby reads. Count at most 64 actual
+replies per request. The last operational update or an unorderable exchange
+requires review. A tool-view revision expires operational pins and cursors
+that can include chat, including the inventory handoff watermark.
 Use full MCP `raw_context(action="exchange", raw_id=..., stamp=...)` or
 `GET /api/v2/context/exchange/{raw_id}?stamp=...`. A missing answer is unknown.
 

@@ -312,7 +312,9 @@ def scan_batch(
                 and item["session_ref"]
                 and (
                     item["role"] == "self"
-                    or (page["phase"] != "initial" and item["wire_role"] == "assistant")
+                    or (page["phase"] != "initial" and (
+                        item["wire_role"] == "assistant" or item.get("tool_activity")
+                    ))
                 )
             ):
                 conversation[item["id"]] = item["stamp"]

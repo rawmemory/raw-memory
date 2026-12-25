@@ -82,6 +82,7 @@ class Review:
             item = records.get(lead.id)
             if (
                 not item
+                or item.get("tool_activity")
                 or item["ref"] != lead.ref
                 or item["stamp"] != lead.stamp
                 or item["t_start"] != lead.at
@@ -93,6 +94,7 @@ class Review:
                 reply = records.get(p.id)
                 if (
                     not reply
+                    or reply.get("tool_activity")
                     or reply["ref"] != p.ref
                     or reply["stamp"] != p.stamp
                     or reply["project"] != item["project"]

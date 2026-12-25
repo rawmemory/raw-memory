@@ -22,6 +22,22 @@ from .models import now_ms
 from .privacy import is_outbound_identifier, redact_sensitive_text
 from .store import HubStore, HubStoreError
 
+# Changing this contract invalidates activity pins and chat cursors, including
+# the inventory watermark. Ordinary conversational evidence stays addressable.
+TOOL_VIEW = "chat-tools-v1"
+TOOL_FIELDS = ("has_tool_calls", "has_tool_results", "tool_call_id", "tool_name", "tool_names")
+_TOOL_KINDS = {"tool_call", "tool_result", "tool_use", "function_call", "function_result"}
+
+
+def tool_activity(kind: str, context: dict[str, Any]) -> bool:
+    """An operational or mixed turn is evidence, never a standalone assertion."""
+    return bool(
+        kind in _TOOL_KINDS
+        or context.get("role") == "tool"
+        or context.get("origin") == "tool"
+        or any(context.get(k) for k in TOOL_FIELDS)
+    )
+
 
 def _eligible(at: int, alias: str = "r") -> str:
     return (
@@ -95,6 +111,8 @@ def event_stamp(row: sqlite3.Row) -> str:
         payload.get("tz"),
         payload.get("tz_source"),
     )
+    if row["source"] == "ai_chat" and tool_activity(row["kind"], ctx):
+        stamp = digest(TOOL_VIEW, stamp)
     if row["source"] == "ai_chat" and row["kind"] == "chat_turn":
         # A citation offset is only valid against its original projection.
         return digest(CHAT_VIEW, stamp)
@@ -112,7 +130,7 @@ class Scope:
 
     def signature(self) -> str:
         if self.source in (None, "ai_chat"):
-            return digest(CHAT_VIEW, asdict(self))
+            return digest(CHAT_VIEW, TOOL_VIEW, asdict(self))
         return digest(asdict(self))
 
     def predicate(self, old: bool = False) -> tuple[str, list[Any]]:
@@ -160,11 +178,14 @@ def role(row: sqlite3.Row, context: dict[str, Any], text: str | None) -> str:
         wire_role = str(context.get("role") or "").strip().lower()
         if (
             wire_role in ("assistant", "tool", "system", "developer")
-            or row["kind"] in ("tool_call", "tool_result", "tool_use", "function_call", "function_result", "system_event")
+            or row["kind"] in _TOOL_KINDS
+            or row["kind"] == "system_event"
             or context.get("tool_call_id")
             or context.get("tool_name")
         ):
             return "agent"
+        if tool_activity(row["kind"], context):
+            return "unknown"
         if wire_role == "user" and row["actor"] == "self":
             if text is None:
                 return "unknown"
@@ -196,6 +217,7 @@ def _metadata(row: sqlite3.Row, text: str | None) -> dict[str, Any]:
         "project": _safe(row["project"]),
         "project_inferred": bool(ctx.get("project_inferred")),
         "role": role(row, ctx, text),
+        **({"tool_activity": True} if row["source"] == "ai_chat" and tool_activity(row["kind"], ctx) else {}),
         "session_id": _safe(ctx.get("session_id")),
         "session_ref": digest(row["device_id"], row["connector"], ctx.get("cwd"), ctx["session_id"])
         if ctx.get("session_id")
