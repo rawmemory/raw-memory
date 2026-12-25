@@ -57,6 +57,9 @@ Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py
   Expose only `get_brief` and `expand_evidence`, with no Vault, resources or diagnostic writes.
   Never accept a pin absent from this client's latest brief. Recheck its visibility, edition,
   current membership and pause on every page. The Workbench shares this read contract.
+  In cloud briefs and pinned pages, retain server-generated edition and reference
+  digests as typed values. Restrict overlap links to the same visible timed items.
+  Never exempt arbitrary fields named stamp or overlaps from outbound redaction.
   In the 24-hour brief, bound each of work, deadlines, all-day, informational and occupied
   entries to 48 candidates. Prioritize the nearest occupied slot, the first overlapping pair
   and the earliest due item only after project, visibility and query filtering. A collision

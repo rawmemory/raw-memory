@@ -55,7 +55,7 @@ from .atomic_io import atomic_write_json, read_json_dict_safe
 from .knowledge_vault import KnowledgeVaultManager
 from .mcp_server import _redact_expanded_payload
 from .models import new_ulid, now_ms
-from .privacy import detect_secrets, redact_sensitive_text
+from .privacy import detect_secrets, is_outbound_identifier, redact_sensitive_text
 from .store import HubStore, HubStoreError, _approx_tokens
 
 DEFAULT_REMOTE_MCP_PORT = 8766
@@ -257,6 +257,51 @@ def _sanitize_cloud_value(obj: Any, tags_out: set[str] | None = None) -> Any:
     if isinstance(obj, str):
         return _scrub_cloud_text(obj, tags_out)
     return obj
+
+
+def _cloud_citation(record: dict[str, Any]) -> dict[str, Any]:
+    """Only for rows built by build_brief or a version-checked RawContext.expand.
+
+    A generated edition can contain a digit run that looks like a phone.
+    Preserve only typed references at the row root. Text, nested fields and
+    arbitrary connector output still use the ordinary cloud scrubber.
+    """
+    stamp = record.get("stamp")
+    if (
+        _is_private_record(record)
+        or not isinstance(stamp, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", stamp)
+    ):
+        raise HubStoreError("Unavailable citation", 409)
+    safe = _sanitize_cloud_value(record)
+    safe["stamp"] = stamp
+    for key in ("ref", "actor_ref", "session_ref", "workspace_ref"):
+        value = record.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
+            safe[key] = value
+    decision = record.get("decision_id")
+    if isinstance(decision, str) and (
+        is_outbound_identifier("decision_id", decision) or re.fullmatch(r"opaque\.[a-f0-9]{64}", decision)
+    ):
+        safe["decision_id"] = decision
+    return safe
+
+
+def _cloud_brief(payload: dict[str, Any]) -> dict[str, Any]:
+    safe = _sanitize_cloud_value({k: v for k, v in payload.items() if k != "items"})
+    rows = [item for item in payload["items"] if not _is_private_record(item)]
+    items = [_cloud_citation(row) for row in rows]
+    # Reuse the same public handles as the visible timed items, never text
+    # from an arbitrary list or a link to a withheld event.
+    visible = {row["id"]: item["id"] for row, item in zip(rows, items, strict=True) if item.get("until")}
+    for row, item in zip(rows, items, strict=True):
+        item.pop("overlaps", None)
+        if item["id"] in visible and item.get("until"):
+            peers = [visible[k] for k in row.get("overlaps", ()) if k in visible and k != row["id"]]
+            if peers:
+                item["overlaps"] = peers
+    safe["items"] = items
+    return safe
 
 
 def _verify_pkce_s256(code_verifier: str, expected_challenge: str) -> bool:
@@ -1051,9 +1096,9 @@ def _execute_cloud_tool(
                         store, project=p_str if "project" in arguments else None, minutes=minutes,
                         max_tokens=max_tokens, query=q_str, cloud=True, transport=True,
                     )
+                    payload = _cloud_brief(raw_payload)
                 except HubStoreError as exc:
                     return {"ok": False, "error": str(exc)}, True, "bad_request", 0
-                payload = _sanitize_cloud_value(raw_payload)
                 return payload, False, "ok", len(payload["items"])
             if sc == "project" and p_str:
                 raw_payload = store.get_project_state(p_str, include_history=False, agent=True)
@@ -1130,10 +1175,11 @@ def _execute_cloud_tool(
                     event = RawContext(store).expand(
                         item_id, stamp=str(arguments["stamp"]), offset=offset, limit=limit, shareable_only=True,
                     )
+                    event = _cloud_citation(event)
                 except HubStoreError as exc:
                     return {"ok": False, "error": str(exc)}, True, "not_found", 0
                 event["cloud_privacy_boundary"] = "shareable_only"
-                return _sanitize_cloud_value(event), False, "ok", 1
+                return event, False, "ok", 1
 
             block_reason = _inspect_record_privacy_block(store, item_id, kind)
             if block_reason:
