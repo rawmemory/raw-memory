@@ -71,8 +71,9 @@
   const reason = key => reasons[key] || "当前无法操作，请重新核对。";
   const taskPath = id => "/"+encodeURIComponent(id);
   const fmt = v => Number(v || 0).toLocaleString("zh-CN");
-  async function api(path="",body) {
+  async function api(path="",body,signal) {
     const opts={method:body?"POST":"GET",cache:"no-store",headers:{"X-Raw-Memory-Workbench":"todos"}};
+    if (signal) opts.signal=signal;
     if (root.dataset.trial) opts.headers["X-Local-Trial"]=location.hash.slice(1);
     if (body) { opts.headers["Content-Type"]="application/json"; opts.body=JSON.stringify(body); }
     let response;
@@ -384,10 +385,16 @@
       wait:"改为等待",ignore:"忽略",reject:"退回",flagged:"从查漏中选入",unresolved_change:"有待核实的变更"})[op] || "更新";
   }
 
-  let modalTask=null;
+  let modalTask=null, comparison=null;
+  function stopComparison() {
+    comparison?.abort();
+    comparison=null;
+  }
+  window.addEventListener("pagehide",()=>{ if (comparison) dismiss(); });
   function modal(label,body,footer="") {
     const box=$("dialog");
     if (!box) return;
+    stopComparison();
     ++dialogRun;
     modalTask=current;
     box.innerHTML=`<div class="td-between td-dhead"><h2 id="td-dialog-title">${e(label)}</h2>
@@ -402,6 +409,7 @@
     return dialogRun;
   }
   function dismiss() {
+    stopComparison();
     ++dialogRun;
     const box=$("dialog"), pr=preview;
     reviewRows=[];
@@ -930,7 +938,6 @@
   }
   async function compareSource(id,days) {
     if (!Object.hasOwn(captureNames,id)) return;
-    const back=button("coverage","返回来源覆盖","outlined",'data-from="all"');
     const body={collector:id};
     if (id==="ai_chat") {
       const provider=$("#td-compare-provider")?.value;
@@ -939,12 +946,20 @@
       if (provider!=="codex") body.provider=provider;
     }
     const label=id==="ai_chat"?chatProviders[selectedChat]:captureNames[id];
-    const key=modal("采集核对 · "+label,loading("正在本机核对，较大的来源可能需要几分钟。关闭此页后，本次核对仍会完成。"),back);
+    const key=modal("采集核对 · "+label,loading("正在本机核对，较大的来源可能需要几分钟。离开后会在下一个检查点停止。"),
+      button("coverage","停止核对并返回","outlined",'data-from="all"'));
+    const controller=new AbortController();
+    comparison=controller;
     try {
-      const result=await api("/sources/compare",body);
+      const result=await api("/sources/compare",body,controller.signal);
       if (key===dialogRun) $(".td-dbody").innerHTML=captureResult(id,days,result);
     } catch (err) {
       if (key===dialogRun) $(".td-dbody").innerHTML=loading(err.message);
+    } finally {
+      if (comparison===controller) {
+        comparison=null;
+        $('dialog .td-dfoot [data-td="coverage"]').textContent="返回来源覆盖";
+      }
     }
   }
   async function coverage(scope) {
