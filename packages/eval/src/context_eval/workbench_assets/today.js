@@ -3583,6 +3583,8 @@ const CONNECT_HUB_STATE = {
   mintingPresetId: "",
   revokingGrantId: "",
   lastMintedToken: null,
+  testProfile: "",
+  testRequest: null,
   briefTarget: "instinct",
   briefPreset: "compact",
   briefProject: "",

@@ -32,7 +32,8 @@ from typing import Any
 
 import yaml
 
-from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.agent_pause import read_pause_snapshot
+from context_hub.atomic_io import atomic_write_json, backup_corrupt_file
 from context_hub.cli import PAUSE_SNAPSHOT_FILENAME, _render_hook_context_output
 from context_hub.curation_rules import (
     build_always_on_rule_markdown,
@@ -57,7 +58,7 @@ RULE_START_MARK = "<!-- >>> raw-memory rule >>> -->"
 RULE_END_MARK = "<!-- <<< raw-memory rule <<< -->"
 AGY_HOOK_KEY = "raw-memory-session-index"
 CLAUDE_HOOK_MARKER = "hook-context --format claude"
-VALID_MCP_PROFILES = ("lite", "compact", "full", "curator")
+VALID_MCP_PROFILES = ("brief", "lite", "compact", "full", "curator")
 DEFAULT_MCP_PROFILE = "lite"
 DEFAULT_CHANNEL_MODE = "auto"
 DEFAULT_SCOPE_SUMMARY = "记忆 + 知识库 + Vault T1"
@@ -246,6 +247,17 @@ DEFAULT_AGENT_CLIENTS: tuple[AgentClientSpec, ...] = (
         detect_app_paths=("/Applications/Zed.app",),
     ),
 )
+
+MCP_TOOL_CATALOG_BRIEF: list[dict[str, str]] = [
+    {
+        "name": "get_brief", "group": "read", "label": "查看今日简报",
+        "desc": "读取接下来 24 小时的日程、阻塞和决定，附可核对的依据。",
+    },
+    {
+        "name": "expand_evidence", "group": "read", "label": "核对简报依据",
+        "desc": "仅按本次简报的引用和版本读取原文。失效后重新获取简报。",
+    },
+]
 
 MCP_TOOL_CATALOG_LITE: list[dict[str, str]] = [
     {
@@ -1373,10 +1385,12 @@ def _detect_client_installed(
 
 def _detect_profile_from_args(args_list: list[Any]) -> str:
     str_args = [str(a) for a in args_list]
-    for flag in ("--profile", "--mode"):
-        if flag in str_args:
-            idx = str_args.index(flag)
-            if idx + 1 < len(str_args):
+    # argparse honors the final occurrence, and the CLI gives --mode precedence.
+    for flag in ("--mode", "--profile"):
+        for idx in range(len(str_args) - 1, -1, -1):
+            if str_args[idx].startswith(flag + "="):
+                return str_args[idx].partition("=")[2]
+            if str_args[idx] == flag and idx + 1 < len(str_args):
                 return str_args[idx + 1]
     return "legacy"
 
@@ -1390,34 +1404,67 @@ def _pause_snapshot_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / PAUSE_SNAPSHOT_FILENAME
 
 
+def _restorable_snapshot(data: dict[str, Any]) -> bool:
+    """Validate every saved layer before restoring any one client."""
+    clients = data.get("clients")
+    if type(data.get("version")) is not int or data["version"] != 1 or not isinstance(clients, dict):
+        return False
+    known = {spec.id for spec in DEFAULT_AGENT_CLIENTS}
+    for name, entry in clients.items():
+        if name not in known or not isinstance(entry, dict):
+            return False
+        skills = entry.get("installed_skills")
+        if (
+            entry.get("mcp_profile", "") not in (None, *VALID_MCP_PROFILES, "legacy")
+            or type(entry.get("rule")) is not bool or type(entry.get("hook")) is not bool
+            or entry.get("skills_mode") not in ("none", "single", "all", "mixed", "partial")
+            or not isinstance(skills, list)
+            or not all(s in (SINGLE_CLI_SKILL_NAME, *SKILL_NAMES) for s in skills)
+        ):
+            return False
+        names = set(skills)
+        if len(names) != len(skills):
+            return False
+        cli = SINGLE_CLI_SKILL_NAME in names
+        legacy = names - {SINGLE_CLI_SKILL_NAME}
+        mode = "single" if cli else "none"
+        if legacy:
+            mode = "mixed" if cli else ("all" if len(legacy) == len(SKILL_NAMES) else "partial")
+        if mode != entry["skills_mode"]:
+            return False
+    return True
+
+
 def get_agent_pause_state(data_dir: Path) -> dict[str, Any]:
-    """Read Clean-Room Pause state fail-closed from `<data_dir>/agent_pause_snapshot.json`."""
-    snap_path = _pause_snapshot_path(data_dir)
-    if not snap_path.is_file():
-        return {
-            "paused": False,
-            "paused_at_ms": None,
-            "paused_client_count": 0,
-            "clients": {},
-            "snapshot_path": str(snap_path),
-        }
-    data, corrupt = read_json_dict_safe(snap_path)
-    if corrupt or not isinstance(data, dict) or not data.get("paused"):
-        return {
-            "paused": False,
-            "paused_at_ms": None,
-            "paused_client_count": 0,
-            "clients": {},
-            "snapshot_path": str(snap_path),
-        }
-    clients_map = data.get("clients") if isinstance(data.get("clients"), dict) else {}
+    """Block injection and preserve the user's restore point on damaged state."""
+    path = _pause_snapshot_path(data_dir)
+    data = read_pause_snapshot(data_dir)
+    stopped = data is None or data["paused"]
+    damaged = data is None or (stopped and not _restorable_snapshot(data))
+    if damaged:
+        backup_corrupt_file(path)
+    saved = data if stopped and not damaged else {}
+    clients = saved.get("clients", {})
     return {
-        "paused": True,
-        "paused_at_ms": data.get("paused_at_ms"),
-        "paused_client_count": len(clients_map),
-        "clients": clients_map,
-        "snapshot_path": str(snap_path),
+        "paused": stopped,
+        "recovery_required": damaged,
+        "paused_at_ms": saved.get("paused_at_ms"),
+        "paused_client_count": len(clients),
+        "clients": clients,
+        "snapshot_path": str(path),
     }
+
+
+def _require_recoverable(state: dict[str, Any]) -> None:
+    if state["recovery_required"]:
+        raise ValueError("Agent pause snapshot invalid. Restore a verified backup before changing client settings.")
+
+
+def _require_editable(data_dir: Path) -> None:
+    state = get_agent_pause_state(data_dir)
+    _require_recoverable(state)
+    if state["paused"]:
+        raise ValueError("Agent access is paused. Resume before changing injection settings.")
 
 
 def _measure_hook_startup_tokens(data_dir: Path, *, is_scoped: bool, paused: bool) -> int:
@@ -1599,6 +1646,7 @@ def _inspect_client_config(
     detected = _detect_client_installed(spec, home_dir=home_dir, allow_host_probe=allow_host_probe)
     mcp_connected = False
     mcp_up_to_date = False
+    mcp_disabled = False
     existing_command = ""
     existing_profile = ""
     parse_error = ""
@@ -1718,6 +1766,10 @@ def _inspect_client_config(
                         and env_tbl.get("CONTEXT_HUB_WORKBENCH_URL")
                         == exp["env"]["CONTEXT_HUB_WORKBENCH_URL"]
                     )
+            if isinstance(entry, dict) and (entry.get("enabled") is False or entry.get("disabled") is True):
+                mcp_disabled = True
+                mcp_connected = False
+                mcp_up_to_date = False
         except Exception as exc:
             parse_error = str(exc)
 
@@ -1756,6 +1808,7 @@ def _inspect_client_config(
     mcp_info = {
         "supported": spec.format != "skill",
         "connected": mcp_connected,
+        "disabled": mcp_disabled,
         "up_to_date": mcp_up_to_date,
         "profile": existing_profile,
         "path": str(cfg_path),
@@ -1793,7 +1846,9 @@ def _inspect_client_config(
     elif rule_info["installed"] or hook_info["installed"] or len(legacy_skills) > 0:
         channel_mode = "legacy_4layer"
     elif mcp_connected:
-        if existing_profile == "lite":
+        if existing_profile == "brief":
+            channel_mode = "brief_mcp"
+        elif existing_profile == "lite":
             channel_mode = "lite_mcp"
         elif existing_profile == "compact":
             channel_mode = "compact_mcp"
@@ -1841,12 +1896,19 @@ def _inspect_client_config(
     if hook_info["installed"]:
         active_layers.append("hook")
 
+    scope_summary = spec.scope_summary
+    if mcp_connected and existing_profile == "brief":
+        scope_summary = "今日简报 + 关联依据" if len(active_layers) == 1 else "MCP 只读简报 + 其他接入已启用"
+    elif active_layers == ["mcp:lite"]:
+        scope_summary = "记忆读写 + 展开依据"
+
     return {
         "id": spec.id,
         "name": spec.name,
         "vendor": spec.vendor,
         "format": spec.format,
         "config_path": str(cfg_path),
+        "config_display_path": f"~/{spec.rel_config_path}",
         "installed": detected,
         "detected": detected,
         "file_exists": file_exists,
@@ -1859,7 +1921,7 @@ def _inspect_client_config(
         "token_bill": token_bill,
         "active_layers": active_layers,
         "modified_files": modified_files,
-        "scope_summary": spec.scope_summary,
+        "scope_summary": scope_summary,
         "existing_command": existing_command,
         "existing_profile": existing_profile,
         "restart_hint": spec.restart_hint,
@@ -2065,6 +2127,7 @@ def install_agent_mcp(
       - Non-skill MCP clients (`claude_desktop`, `zed`) -> `lite` (3-tool MCP <=500 tok, 0 rule, 0 hook).
     Explicit `mode="compact"` / `profile="compact"` or explicit layer flags preserve full opt-in compatibility.
     """
+    _require_editable(data_dir)
     spec = _find_client_spec(client_id)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
@@ -2078,6 +2141,19 @@ def install_agent_mcp(
     elif raw_prof == "cli":
         raw_mode = "cli"
         raw_prof = ""
+
+    # Auto repair may refresh a launcher. It must never turn an existing
+    # two-tool brief into a writable MCP server or install another channel.
+    if raw_mode == "auto" and not raw_prof and spec.format != "skill":
+        existing = _inspect_client_config(
+            spec, home_dir=home, data_dir=data_dir, workbench_url=workbench_url,
+            expected_entry=build_mcp_server_entry(data_dir, workbench_url),
+            allow_host_probe=allow_host_probe,
+        )
+        if existing["layers"]["mcp"].get("profile") == "brief":
+            raw_prof = "brief"
+            if skills_mode is None:
+                install_skills = False
 
     # Determine effective mode and per-layer choices
     if raw_prof in VALID_MCP_PROFILES:
@@ -2241,6 +2317,7 @@ def set_agent_client_layers(
     hook: bool | None = None,
 ) -> dict[str, Any]:
     """Finely toggle individual Raw Memory layers (MCP, Rule, Skills, Hook) for one client."""
+    _require_editable(data_dir)
     spec = _find_client_spec(client_id)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
@@ -2324,6 +2401,7 @@ def slim_down_agent_client(
     force_strip_shared_rule: bool = False,
 ) -> dict[str, Any]:
     """1-click slim-down of a legacy 4-layer client to lightweight default (`cli` or `lite` MCP)."""
+    _require_editable(data_dir)
     spec = _find_client_spec(client_id)
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
@@ -2341,6 +2419,10 @@ def slim_down_agent_client(
     before_tokens = int(before["token_bill"]["startup_tokens"])
 
     target_mode = default_channel_mode_for_spec(spec)
+    if before["layers"]["mcp"].get("disabled"):
+        raise ValueError("MCP was disabled in this client. Check its settings before changing layers.")
+    if before["layers"]["mcp"].get("profile") == "brief":
+        target_mode = "brief"
     preserved_peers: list[str] = []
     if not force_strip_shared_rule:
         preserved_peers = _shared_rule_peers_needing_rule(
@@ -2356,7 +2438,7 @@ def slim_down_agent_client(
             home_dir=home,
             data_dir=data_dir,
             workbench_url=workbench_url,
-            profile="lite",
+            profile=target_mode,
         )
         _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
 
@@ -2404,6 +2486,7 @@ def slim_down_all_agents(
         c["id"]
         for c in (st_before.get("clients") or [])
         if (c.get("token_bill") or {}).get("is_legacy_4layer")
+        and not ((c.get("layers") or {}).get("mcp") or {}).get("disabled")
     ]
     results: list[dict[str, Any]] = []
     for cid in targets:
@@ -2445,6 +2528,7 @@ def pause_all_agent_injections(
     or AutoDream. Idempotent: calling while already paused preserves the original pre-pause snapshot.
     """
     existing_pause = get_agent_pause_state(data_dir)
+    _require_recoverable(existing_pause)
     if existing_pause["paused"]:
         return {
             "ok": True,
@@ -2502,14 +2586,23 @@ def pause_all_agent_injections(
         "freed_tokens": freed_tokens,
         "clients": snapshot_clients,
     }
+    if not _restorable_snapshot(payload):
+        raise ValueError("Cannot safely snapshot these Agent settings. No changes made.")
     atomic_write_json(snap_path, payload)
 
-    # Strip all managed Raw Memory injections across all clients cleanly
+    # Only remove layers we can restore. A disabled entry is still a user setting.
     for spec in DEFAULT_AGENT_CLIENTS:
-        _uninstall_mcp_config(spec, home_dir=home)
-        _uninstall_rule(spec, home_dir=home, force_strip=True)
-        _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
-        _uninstall_hook(spec, home_dir=home)
+        saved = snapshot_clients.get(spec.id)
+        if not saved:
+            continue
+        if saved["mcp_profile"]:
+            _uninstall_mcp_config(spec, home_dir=home)
+        if saved["rule"]:
+            _uninstall_rule(spec, home_dir=home, force_strip=True)
+        if saved["installed_skills"]:
+            _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
+        if saved["hook"]:
+            _uninstall_hook(spec, home_dir=home)
 
     return {
         "ok": True,
@@ -2530,6 +2623,7 @@ def resume_all_agent_injections(
     """Restore exact pre-pause Raw Memory layers from `<data_dir>/agent_pause_snapshot.json`."""
     p_state = get_agent_pause_state(data_dir)
     snap_path = _pause_snapshot_path(data_dir)
+    _require_recoverable(p_state)
     if not p_state["paused"]:
         return {
             "ok": True,
@@ -2583,8 +2677,13 @@ def resume_all_agent_injections(
             _install_hook(spec, home_dir=home, data_dir=data_dir)
         restored_ids.append(spec.id)
 
-    with contextlib.suppress(OSError):
-        snap_path.unlink(missing_ok=True)
+    current = get_agent_pause_state(data_dir)
+    if current != p_state:
+        raise ValueError("Agent pause snapshot changed. Check the current settings before resuming.")
+    try:
+        snap_path.unlink()
+    except OSError as exc:
+        raise ValueError("Could not clear Agent pause snapshot. Check permissions before retrying.") from exc
 
     st_after = get_agents_connect_status(data_dir, workbench_url=workbench_url, home_dir=home)
     return {
@@ -2655,7 +2754,17 @@ def get_client_injection_preview(
                         re.escape(TOML_START_MARK) + r"[\s\S]*?" + re.escape(TOML_END_MARK),
                         raw,
                     )
-                    snippet = m.group(0) if m else raw
+                    # A manually added entry has no marker. Never fall back to the
+                    # whole config or show unrelated env values in this preview.
+                    managed = build_codex_toml_block(data_dir, workbench_url, profile=eff_prof).strip()
+                    if m and m.group(0).strip() == managed:
+                        snippet = m.group(0)
+                    else:
+                        entry = tomllib.loads(raw).get("mcp_servers", {}).get(MCP_SERVER_NAME, {})
+                        snippet = json.dumps(
+                            {MCP_SERVER_NAME: {"command": entry.get("command"), "profile": mcp_prof}},
+                            ensure_ascii=False, indent=2,
+                        )
                 else:
                     allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
                     obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
@@ -2750,6 +2859,8 @@ def audit_all_agents(
     """Full transparent audit report across all 9 local AI clients."""
     st = get_agents_connect_status(data_dir, workbench_url=workbench_url, home_dir=home_dir)
     warnings: list[str] = []
+    if st.get("pause_recovery_required"):
+        warnings.append("Agent pause snapshot needs recovery. Restore a verified backup before resuming.")
     for c in st["clients"]:
         tb = c.get("token_bill") or {}
         if tb.get("is_legacy_4layer"):
@@ -2762,6 +2873,7 @@ def audit_all_agents(
         "paused": bool(st["paused"]),
         "paused_at_ms": st["paused_at_ms"],
         "paused_client_count": st["paused_client_count"],
+        "pause_recovery_required": st["pause_recovery_required"],
         "connected_count": st["connected_count"],
         "detected_count": st["detected_count"],
         "total_count": st["total_count"],
@@ -2811,7 +2923,8 @@ def install_all_detected_agents(
         cid = str(client.get("id") or "")
         if not cid or not client.get("detected"):
             continue
-        if client.get("connected") and not client.get("needs_upgrade"):
+        mcp = (client.get("layers") or {}).get("mcp") or {}
+        if mcp.get("disabled") or (client.get("connected") and not client.get("needs_upgrade")):
             skipped_ids.append(cid)
             continue
         try:
@@ -2948,7 +3061,9 @@ def get_agents_connect_status(
         finally:
             tmp_store.close()
 
-    if prof == "lite":
+    if prof == "brief":
+        tools_catalog = MCP_TOOL_CATALOG_BRIEF
+    elif prof == "lite":
         tools_catalog = MCP_TOOL_CATALOG_LITE
     elif prof == "compact":
         tools_catalog = MCP_TOOL_CATALOG_COMPACT
@@ -2966,6 +3081,7 @@ def get_agents_connect_status(
         "paused": bool(pause_state["paused"]),
         "paused_at_ms": pause_state["paused_at_ms"],
         "paused_client_count": int(pause_state["paused_client_count"]),
+        "pause_recovery_required": pause_state["recovery_required"],
         "total_startup_tokens": total_startup_tokens,
         "legacy_4layer_count": legacy_4layer_count,
         "connected_count": connected_count,
@@ -2974,6 +3090,8 @@ def get_agents_connect_status(
         "total_count": len(clients),
         "connected_names": connected_names,
         "clients": clients,
+        "brief_json": build_universal_json_snippet(data_dir, workbench_url, profile="brief"),
+        "brief_toml": build_codex_toml_block(data_dir, workbench_url, profile="brief"),
         "universal_json": build_universal_json_snippet(data_dir, workbench_url, profile=prof),
         "codex_toml": build_codex_toml_block(data_dir, workbench_url, profile=prof),
         "always_on_rule": build_always_on_rule_markdown(),
@@ -2982,6 +3100,7 @@ def get_agents_connect_status(
         "dream_prompt": build_dream_prompt(curator_agent="my-agent", limit=5),
         "dream_status": dream_status,
         "tools": tools_catalog,
+        "tools_brief": MCP_TOOL_CATALOG_BRIEF,
         "tools_lite": MCP_TOOL_CATALOG_LITE,
         "tools_compact": MCP_TOOL_CATALOG_COMPACT,
         "tools_full": MCP_TOOL_CATALOG_FULL,
@@ -3085,6 +3204,20 @@ def test_mcp_stdio_handshake(
     tools_list = ((responses.get(2) or {}).get("result") or {}).get("tools") or []
     res_list = ((responses.get(3) or {}).get("result") or {}).get("resources") or []
     ok = bool(init_res and tools_list)
+    if prof == "brief":
+        # Older installations may accept the option yet serve a broader tool set.
+        catalog = (responses.get(2) or {}).get("result") or {}
+        resources = (responses.get(3) or {}).get("result") or {}
+        ok = bool(
+            ok and not catalog.get("nextCursor") and not resources.get("nextCursor")
+            and resources.get("resources") == []
+            and len(tools_list) == len(MCP_TOOL_CATALOG_BRIEF)
+            and all(
+                isinstance(t, dict) and isinstance(t.get("annotations"), dict)
+                and t["annotations"].get("readOnlyHint") is True for t in tools_list
+            )
+            and {t.get("name") for t in tools_list} == {t["name"] for t in MCP_TOOL_CATALOG_BRIEF}
+        )
     tools_json = json.dumps(tools_list, ensure_ascii=False, separators=(",", ":"))
     instr_txt = str(init_res.get("instructions") or "")
     tools_schema_tokens = estimate_text_tokens(tools_json)
@@ -3105,7 +3238,10 @@ def test_mcp_stdio_handshake(
         "total_schema_tokens": tools_schema_tokens + instructions_tokens,
         "resource_count": len(res_list),
         "resource_uris": [str(r.get("uri") or "") for r in res_list if isinstance(r, dict)],
-        "error": "" if ok else (stderr_out[:400] or "handshake incomplete"),
+        "error": "" if ok else (
+            "Expected only get_brief and expand_evidence (read-only), with no resources."
+            if prof == "brief" else stderr_out[:400] or "handshake incomplete"
+        ),
     }
 
 

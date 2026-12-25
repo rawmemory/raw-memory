@@ -1097,6 +1097,8 @@ def _execute_cloud_tool(
                         max_tokens=max_tokens, query=q_str, cloud=True, transport=True,
                     )
                     payload = _cloud_brief(raw_payload)
+                    if paused(Path(data_dir)):
+                        return {"paused": True, "items": []}, False, "paused", 0
                 except HubStoreError as exc:
                     return {"ok": False, "error": str(exc)}, True, "bad_request", 0
                 return payload, False, "ok", len(payload["items"])
@@ -1176,6 +1178,8 @@ def _execute_cloud_tool(
                         item_id, stamp=str(arguments["stamp"]), offset=offset, limit=limit, shareable_only=True,
                     )
                     event = _cloud_citation(event)
+                    if paused(Path(data_dir)):
+                        return {"paused": True, "items": []}, False, "paused", 0
                 except HubStoreError as exc:
                     return {"ok": False, "error": str(exc)}, True, "not_found", 0
                 event["cloud_privacy_boundary"] = "shareable_only"

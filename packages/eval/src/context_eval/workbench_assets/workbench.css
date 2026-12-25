@@ -11374,6 +11374,102 @@
     background: var(--md-sys-color-surface-container);
     min-width: 0;
   }
+  #tab-agents .agent-card {
+    min-height: 0;
+    min-width: 0;
+  }
+  .chub-test-note {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+  .chub-test-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .chub-test-row input {
+    flex: 1 1 220px;
+  }
+  .chub-test-row input, .chub-test-row select {
+    min-width: 0;
+    max-width: 100%;
+    padding: 0 10px;
+    min-height: 34px;
+    color: var(--fg);
+    background: var(--md-sys-color-surface-container);
+    border-radius: var(--md-sys-shape-corner-sm);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    font: inherit;
+    font-size: 12px;
+  }
+  #tab-agents .ag-client-head,
+  #tab-agents .ag-client-title {
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+  #tab-agents .chub-layer-row:not(.chub-brief-choice):first-child:nth-last-child(2) {
+    grid-column: 1 / -1;
+  }
+  #tab-agents .ap-card .md-seg {
+    height: auto;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  #tab-agents .chub-scope-pill,
+  #tab-agents .chub-layer-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: auto;
+    min-height: 18px;
+  }
+  @media (max-width: 780px) {
+    #tab-agents .agent-grid,
+    #tab-agents .chub-layer-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  @media (max-width: 480px) {
+    #tab-agents .chub-tab-bar > .md-seg {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      width: 100%;
+      height: auto;
+    }
+    #tab-agents .chub-tab-bar > .md-seg .md-seg-btn {
+      min-height: 32px;
+      justify-content: center;
+      padding: 0 4px;
+    }
+    #tab-agents .ag-client-foot-meta {
+      flex-basis: 100%;
+      justify-content: space-between;
+    }
+    #tab-agents .ag-client-foot > div:last-child {
+      margin-left: auto;
+    }
+    #tab-agents .ap-card .md-seg {
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    #tab-agents .ap-card .md-seg-btn {
+      justify-content: center;
+      padding: 0;
+    }
+  }
+  .chub-brief-choice {
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+  }
+  .chub-brief-choice .chub-layer-meta {
+    flex: 1 1 206px;
+  }
+  .chub-paused-banner > span {
+    overflow-wrap: anywhere;
+  }
   .chub-layer-meta {
     display: flex;
     flex-direction: column;

@@ -164,7 +164,7 @@ class LocalSlimDownIn(BaseModel):
 
 class LocalLayersIn(BaseModel):
     client_id: str = Field(..., min_length=1, max_length=64)
-    mcp_profile: Literal["lite", "compact", "full", "curator"] | None = None
+    mcp_profile: Literal["brief", "lite", "compact", "full", "curator"] | None = None
     rule: bool | None = None
     skills_mode: Literal["none", "single", "all"] | None = None
     hook: bool | None = None
@@ -344,7 +344,8 @@ def _fallback_install_all_detected(
         if not detected:
             skipped_ids.append(cid)
             continue
-        if connected and not needs_upgrade:
+        mcp = (client.get("layers") or {}).get("mcp") or {}
+        if mcp.get("disabled") or (connected and not needs_upgrade):
             skipped_ids.append(cid)
             continue
         try:
@@ -443,6 +444,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                 "total_count": len(normalized_clients),
                 "connected_names": connected_names,
                 "paused": bool(local_raw.get("paused")),
+                "pause_recovery_required": bool(local_raw.get("pause_recovery_required")),
                 "paused_at_ms": local_raw.get("paused_at_ms"),
                 "paused_client_count": int(local_raw.get("paused_client_count") or 0),
                 "total_startup_tokens": total_startup_tokens,

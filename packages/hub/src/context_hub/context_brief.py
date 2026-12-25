@@ -6,12 +6,12 @@ import json
 import re
 import sqlite3
 from datetime import UTC, date, datetime
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import live_state
 from .agent_catalog import is_vault_lookup
+from .agent_pause import paused as paused
 from .context_stream import RawContext, _eligible, event_stamp, public_id
 from .evidence_visibility import ordinary_source, raw_scope_sql
 from .markdown_sync import estimate_text_tokens
@@ -26,20 +26,6 @@ _DAY = 86_400_000
 _CI = ("workflow_run", "ci_run")
 _DELIVERY = ("issue", "pull_request", "pr", "work_item", "deployment", "release", "milestone", "task", *_CI)
 _DECLINED = {"declined", "decline", "cancelled", "canceled", "removed", "deleted", "completed", "done"}
-
-
-def paused(root: Path) -> bool:
-    """No file means normal operation. A damaged or unreadable pause must never enable sharing."""
-    path = root / "agent_pause_snapshot.json"
-    try:
-        if path.is_symlink():
-            return True
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError, RecursionError):
-        return True
-    return not isinstance(data, dict) or data.get("paused") is not False
 
 
 def compact_json(data: Any) -> str:

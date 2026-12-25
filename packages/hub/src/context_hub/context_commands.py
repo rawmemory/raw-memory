@@ -6,6 +6,7 @@ import argparse
 import sqlite3
 from pathlib import Path
 
+from .agent_pause import paused_result
 from .context_brief import build_brief, compact_json, paused
 from .context_stream import RawContext, Scope
 from .store import HubStore, HubStoreError
@@ -99,8 +100,9 @@ def _read(store: HubStore, args: argparse.Namespace) -> dict:
 
 def run(args: argparse.Namespace) -> int:
     root = args.data_dir.expanduser()
+    action = getattr(args, "action", None)
     if paused(root):
-        print(compact_json({"paused": True, "items": []}))
+        print(compact_json(paused_result(action)))
         return 0
     if not (root / "hub.sqlite3").is_file():
         print(compact_json({"error": "No local Hub database found", "status": 404}))
@@ -108,7 +110,8 @@ def run(args: argparse.Namespace) -> int:
     try:
         store = HubStore(root, read_only=True)
         try:
-            print(compact_json(_read(store, args)))
+            rendered = compact_json(_read(store, args))
+            print(compact_json(paused_result(action)) if paused(root) else rendered)
         finally:
             store.close()
     except HubStoreError as exc:
