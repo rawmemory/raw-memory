@@ -1724,8 +1724,11 @@ class HubStore:
                 event["privacy"]["locked"] = True
 
             prov = event["provenance"]
-            if write_l0 and event["source"] == "browser" and event["kind"] == "search_query":
-                browser_ingest.inherit_daily_search_policy(conn, event)
+            # A full rebuild defers this check until all daily records, withdrawals
+            # and owner overrides have arrived, before rebuilding generated links.
+            if (event["source"] == "browser" and event["kind"] == "search_query"
+                    and (write_l0 or not _defer_generated_links)):
+                browser_ingest.inherit_daily_search_policy(conn, event, reuse_source_id=write_l0)
                 tier = event["privacy"]["tier"]
             if is_low_signal_browser_record(event):
                 if context.get("curation_tier") not in ("curated", "manual"):
@@ -13167,6 +13170,37 @@ class HubStore:
             "memories_updated": memories_updated,
         }
 
+    def _restore_daily_search_controls(self, conn: sqlite3.Connection) -> int:
+        """Enforce daily restrictions on both restored and previously indexed history visits."""
+        revoked: list[str] = []
+        restricted: list[tuple[str, PrivacyTier]] = []
+        for rid, tier, payload in conn.execute(
+            """SELECT id,privacy_tier,event_json FROM raw_events WHERE source='browser'
+               AND kind='search_query' AND deleted=0 AND source_id GLOB '*:v*'"""
+        ):
+            visit = json.loads(payload)
+            visit["id"] = rid
+            visit["privacy"] = {**(visit.get("privacy") or {}), "tier": tier}
+            before = visit["privacy"].copy()
+            try:
+                browser_ingest.inherit_daily_search_policy(conn, visit, reuse_source_id=False)
+            except HubStoreError as exc:
+                if exc.status != 410:
+                    raise
+                revoked.append(rid)
+                continue
+            if visit["privacy"] != before:
+                restricted.append((rid, visit["privacy"]["tier"]))
+        # Keep both L0 ledgers immutable. The same daily record will enforce
+        # its policy on the next recovery, regardless of archive order.
+        for rid, tier in restricted:
+            self._update_raw_privacy_tx(conn, rid, tier, now_ms(), lock=True, record_override=False)
+        self._soft_delete_raw_ids_in_tx(conn, revoked, record_tombstones=False)
+        return sum(
+            conn.execute("SELECT 1 FROM rebuild_existing WHERE id=?", (rid,)).fetchone() is None
+            for rid in revoked
+        )
+
     def rebuild_from_l0(self) -> dict[str, Any]:
         """Replay missing evidence, tombstones, and L0 privacy overrides in one validated transaction."""
         replayed = restored = replayed_privacy_overrides = 0
@@ -13280,6 +13314,7 @@ class HubStore:
                     self._update_raw_privacy_tx(
                         conn, rid, "local_only", now_ms(), lock=True, record_override=False,
                     )
+            restored -= self._restore_daily_search_controls(conn)
             conn.execute("DROP TABLE temp.rebuild_existing")
             indexed = self._rebuild_raw_indexes(conn)
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
