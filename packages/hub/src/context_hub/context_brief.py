@@ -42,13 +42,12 @@ def brief_text(result: dict[str, Any], *, text_pins: TextPins = ()) -> str:
     for index, item in enumerate(result["items"]):
         flag = " [overlapping times]" if item.get("overlaps") else ""
         end = f" to {item['until']}" if item.get("until") else ""
+        project = f" project={compact_json(item['project'])}" if item.get("project") else ""
+        prefix, title = "", item["title"]
         if text_pins:
             ref, version = text_pins[index]
-            rows.append(
-                f"id={ref} stamp={version} {item['type']} {item['at']}{end}{flag} {compact_json(item['title'])}"
-            )
-        else:
-            rows.append(f"{item['type']} {item['at']}{end}{flag} {item['title']}")
+            prefix, title = f"id={ref} stamp={version} ", compact_json(title)
+        rows.append(f"{prefix}{item['type']} {item['at']}{end}{flag}{project} {title}")
     return "\n".join(rows) if len(rows) > 1 else "No qualifying evidence in the selected window. Availability unknown."
 
 
@@ -58,11 +57,10 @@ def _clean(value: Any, size: int = 112) -> str:
     return text if len(text) <= size else text[:size - 1].rstrip() + "…"
 
 
-def _iso(at: int, *, meeting: bool = False) -> str:
-    # Intersection tests use half-open millisecond intervals. Truncating a
-    # short meeting can invalidate its interval or erase a real overlap.
+def _iso(at: int, *, precise: bool = False) -> str:
+    # Minute truncation can erase a real overlap or make a deadline look overdue.
     precision = "minutes"
-    if meeting and at % 60_000:
+    if precise and at % 60_000:
         precision = "milliseconds" if at % 1000 else "seconds"
     return datetime.fromtimestamp(at / 1000, UTC).astimezone().isoformat(timespec=precision)
 
@@ -78,6 +76,16 @@ def _day_rank(local_day, due, due_date, deadline, timezone) -> int | None:
         return int(start.timestamp() * 1000)
     except (ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
         return None
+
+
+def _matches_local_day(at: int, day: date, zone: Any) -> bool:
+    if zone:
+        return datetime.fromtimestamp(at / 1000, ZoneInfo(str(zone))).date() == day
+    # Floating events can use any civil offset. Reject impossible dates
+    # without assuming the source is in the host timezone.
+    earliest = datetime.fromtimestamp(at / 1000 - 12 * 3600, UTC).date()
+    latest = datetime.fromtimestamp(at / 1000 + 14 * 3600, UTC).date()
+    return earliest <= day <= latest
 
 
 def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
@@ -117,7 +125,14 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
                 local = timed.astimezone(ZoneInfo(str(key))) if key else timed
                 if local.date() != date.fromisoformat(day):
                     return None
-            if (day and not timed) or ctx.get("due_all_day") is True:
+            date_only = bool(day) and not timed
+            if date_only and ctx.get("due_all_day") is False:
+                # The source explicitly supplied a time in its event fields.
+                # A local date is a consistency check, not an all-day override.
+                if not _matches_local_day(due, date.fromisoformat(day), key):
+                    return None
+                date_only = False
+            if date_only or ctx.get("due_all_day") is True:
                 if not day and not key:
                     return None
                 zone = ZoneInfo(str(key)) if key else None
@@ -129,7 +144,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
                 return row["brief_due"], {"type": "due", "at": date_due.isoformat()}
             if not now <= due < now + _DAY:
                 return None
-            return due, {"type": "due", "at": _iso(due)}
+            return due, {"type": "due", "at": _iso(due, precise=True)}
         except (ZoneInfoNotFoundError, ValueError, OverflowError, OSError):
             return None
     if row["kind"] != "calendar_event" or start >= now + _DAY:
@@ -139,25 +154,20 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
     ):
         return None
     tentative = any(
-        str(ctx.get(k) or "").strip().lower() in ("tentative", "unconfirmed", "needsaction", "pending")
+        str(ctx.get(k) or "").strip().lower() in (
+            "tentative", "unconfirmed", "needsaction", "needs-action", "needs_action", "pending",
+        )
         for k in ("state", "status", "rsvp_status", "self_rsvp_status")
     )
-    info = {"type": "tentative" if tentative else "meeting", "at": _iso(start, meeting=True)}
+    info = {"type": "tentative" if tentative else "meeting", "at": _iso(start, precise=True)}
     if ctx.get("all_day") is True:
         # A date-only invitation is anchored in its calendar's zone, never midnight on the host.
         zone = ctx.get("timezone")
         try:
             if ctx.get("start_local_date"):
                 day = date.fromisoformat(str(ctx["start_local_date"]).strip())
-                if zone and datetime.fromtimestamp(start / 1000, ZoneInfo(str(zone))).date() != day:
+                if not _matches_local_day(start, day, zone):
                     return None
-                if not zone:
-                    # A floating event can use any civil offset from UTC-12
-                    # to UTC+14. Reject impossible dates without guessing a zone.
-                    earliest = datetime.fromtimestamp(start / 1000 - 12 * 3600, UTC).date()
-                    latest = datetime.fromtimestamp(start / 1000 + 14 * 3600, UTC).date()
-                    if not earliest <= day <= latest:
-                        return None
                 info["at"] = day.isoformat()
             elif isinstance(zone, str) and zone:
                 info["at"] = datetime.fromtimestamp(start / 1000, ZoneInfo(zone)).date().isoformat()
@@ -167,7 +177,7 @@ def _agenda(row: sqlite3.Row, ctx: dict, now: int) -> tuple[int, dict] | None:
             return None
         info["type"] = "tentative_day" if tentative else "all_day"
     elif end and end > start:
-        info["until"] = _iso(end, meeting=True)
+        info["until"] = _iso(end, precise=True)
     return start, info
 
 

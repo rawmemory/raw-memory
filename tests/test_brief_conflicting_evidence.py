@@ -138,3 +138,34 @@ def test_floating_day_must_be_possible_in_the_source_timezone(store):
     assert {(row["title"], row["at"]) for row in brief["items"]} == {
         ("west", "2026-06-05"), ("east", "2026-06-06"),
     }
+
+
+def test_deadline_seconds_are_not_rounded_into_the_past(store, monkeypatch):
+    monkeypatch.setattr(context_brief, "now_ms", lambda: NOW + 20_000)
+    due = NOW + 30_250
+    add(store, "soon", due, due="2026-06-04T15:00:30.250Z")
+    brief = context_brief.build_brief(store, transport=True)
+    (task,) = brief["items"]
+    assert datetime.fromisoformat(task["at"]).timestamp() * 1000 == due
+    assert task["at"] in context_brief.brief_text(brief)
+
+
+def test_timed_reminder_with_date_hint_still_observes_exact_window(store):
+    fields = {"has_due_date": True, "kind": "reminder", "due_all_day": False}
+    for key, hours, day in [
+        ("expired", -5, "2026-06-04"), ("soon", 2, "2026-06-04"),
+        ("outside", 24, "2026-06-05"), ("mismatch", 1, "2026-06-05"),
+    ]:
+        add(store, key, NOW + hours * HOUR, due_local_date=day, **fields)
+    (item,) = context_brief.build_brief(store)["items"]
+    assert item["id"] == "ev_soon"
+    assert datetime.fromisoformat(item["at"]).timestamp() * 1000 == NOW + 2 * HOUR
+
+
+@pytest.mark.parametrize("rsvp", ["needs-action", "NEEDS_ACTION", "needsAction"])
+def test_invites_awaiting_a_reply_are_tentative(store, rsvp):
+    add(store, "pending", NOW + HOUR, kind="calendar_event", self_rsvp_status=rsvp, end=NOW + 2 * HOUR)
+    add(store, "day", NOW + HOUR, kind="calendar_event", all_day=True, rsvp_status=rsvp)
+    add(store, "removed", NOW + HOUR, kind="reminder", has_due_date=True, canceled=True)
+    rows = context_brief.build_brief(store)["items"]
+    assert {row["id"]: row["type"] for row in rows} == {"ev_pending": "tentative", "ev_day": "tentative_day"}
