@@ -65,3 +65,24 @@ def test_tied_requests_cannot_steal_an_answer_and_ordered_turns_recover(chat):
     for pin in (a, b):
         assert exchange(stream, *pin)["reply_status"] == "unordered"
     assert [row["id"] for row in exchange(stream, *c)["items"]] == [c[0], d[0]]
+
+
+@pytest.mark.parametrize("order", [("alpha", "beta"), ("beta", "alpha")])
+def test_ambiguous_reply_and_barrier_cannot_validate_an_earlier_draft(chat, order):
+    stream, turn = chat
+    start = turn("start", 1, "user")
+    turn("draft", 2, "assistant")
+    turn(order[0], 3, "system")
+    turn(order[1], 3, "assistant")
+    view = exchange(stream, *start)
+    assert view["reply_status"] == "unordered" and not view["paired"]
+    assert [row["id"] for row in view["items"]] == [start[0]]
+
+
+def test_later_tied_questions_cannot_erase_an_earlier_answer(chat):
+    stream, turn = chat
+    start = turn("start", 1, "user")
+    reply = turn("done", 2, "assistant")
+    turn("alpha", 3, "user")
+    turn("beta", 3, "user")
+    assert [row["id"] for row in exchange(stream, *start)["items"]] == [start[0], reply[0]]

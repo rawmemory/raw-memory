@@ -51,8 +51,13 @@ def _turns(cursor):
             any(type(row["ord"]) is not int for row in rows)
             or len({row["ord"] for row in rows}) != len(rows)
         )
+        # Multiple later questions cannot invalidate an earlier answer.
+        # A competing reply or tool at the boundary can, in either ID order.
+        uncertain_tail = ambiguous and any(
+            row["role"] in ("assistant", "tool") and not _barrier(row) for row in rows
+        )
         for row in rows:
-            yield row, ambiguous
+            yield row, ambiguous, uncertain_tail
 
 
 def exchanges(
@@ -139,19 +144,19 @@ def exchanges(
                             needed[key] = public_id(key)
                 count, tail, ask, selected = 0, "", None, False
 
-            for r, unordered in _turns(cursor):
+            for r, unordered, uncertain_tail in _turns(cursor):
                 if ask and replay_guards.crosses(
                     gaps, ask["t_start"], ask["ord"], r["t_start"], r["ord"]
                 ):
                     finish(selected)
                     visit_next = False
                 if _barrier(r):
-                    finish(selected or (revisit_neighbors and r["id"] in chosen))
+                    finish(selected or (revisit_neighbors and r["id"] in chosen), unordered=uncertain_tail)
                     visit_next = False
                     continue
                 if r["role"] == "user":
                     changed = r["id"] in chosen
-                    finish(selected or (revisit_neighbors and changed), unordered=unordered)
+                    finish(selected or (revisit_neighbors and changed), unordered=uncertain_tail)
                     ask, selected = r, changed or visit_next
                     visit_next = revisit_neighbors and changed
                     if unordered:
@@ -160,7 +165,7 @@ def exchanges(
                 if ask is None:
                     continue
                 if any(r[k] != ask[k] for k in ("cwd", "project")):
-                    finish(selected or (revisit_neighbors and r["id"] in chosen))
+                    finish(selected or (revisit_neighbors and r["id"] in chosen), unordered=uncertain_tail)
                     visit_next = False
                     continue
                 selected = selected or r["id"] in chosen
