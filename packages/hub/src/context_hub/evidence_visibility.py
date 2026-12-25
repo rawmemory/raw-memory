@@ -326,8 +326,9 @@ def withheld_project_refs(
     # at the same instant as direct evidence, only for the requested projects.
     now = now_ms()
     clauses = {
-        "raw_events": "deleted=0 AND source!='vault' AND source NOT LIKE 'vault.%' "
-        "AND (valid_until IS NULL OR valid_until>:now)",
+        "raw_events": "deleted=0 AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
+        "AND (valid_until IS NULL OR valid_until>:now) "
+        "AND (source!='voice' OR rm_voice_allowed(event_json,body_text,privacy_tier)>=2)",
         "episodes": episode_scope_sql(at_ms=now),
         "decisions": "status='active' AND " + evidence_sql("decision", at_ms=now),
         "memories": "needs_review=0 AND " + evidence_sql("memory", at_ms=now),

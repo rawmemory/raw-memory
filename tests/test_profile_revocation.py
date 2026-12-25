@@ -273,13 +273,27 @@ def test_project_preview_uses_one_profile_check_and_no_implicit_usage(tmp_path, 
         store.close()
 
 
-def test_expired_project_citations_cannot_keep_focus_or_parent_visible(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extra", [None, "voice", "Vault"])
+def test_expired_project_citations_cannot_keep_focus_or_parent_visible(tmp_path, monkeypatch, extra):
     from contextlib import closing
 
     from context_hub import evidence_visibility
 
     with closing(HubStore(tmp_path)) as store:
         ref = _raw(store, "ev_last")
+        if extra == "Vault":
+            # Modern intake rejects this casing. A legacy index can still contain it.
+            _raw(store, "ev_extra", tier="redacted")
+            with store._tx(True) as conn:
+                conn.execute("UPDATE raw_events SET source='Vault' WHERE id='ev_extra'")
+        elif extra == "voice":
+            store.ingest_event({
+                "id": "ev_extra", "source": extra, "project": PROJECT, "t_start": now_ms(),
+                "kind": "transcript_segment", "context": {"capture_mode": "scheduled"},
+                "privacy": {"tier": "shareable"},
+                "content": {"text": "Synthetic sample"},
+                "provenance": {"connector": "fixture", "source_id": "extra"},
+            })
         expiry = now_ms() + 60_000
         with store._tx(True) as conn:
             conn.execute("UPDATE raw_events SET valid_until=? WHERE id=?", (expiry, ref))
@@ -305,6 +319,7 @@ def test_expired_project_citations_cannot_keep_focus_or_parent_visible(tmp_path,
         assert focus() == [PROJECT, "manual-lab"] and parent() == PROJECT
         monkeypatch.setattr(evidence_visibility, "now_ms", lambda: expiry)
         assert focus() == ["manual-lab"] and not parent()
+        assert SECRET not in str(store.get_user_profile(agent=True))
         assert SECRET in str(store.get_user_profile())
         _raw(store, "ev_fresh")
         assert focus() == [PROJECT, "manual-lab"] and parent() == PROJECT
