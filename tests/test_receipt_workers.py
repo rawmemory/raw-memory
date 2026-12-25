@@ -171,7 +171,10 @@ def test_worker_enrollment_and_no_path_arguments(archive, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["startup", "framing", "oversize", "timeout"])
-def test_worker_transport_fallback_preserves_exactly_once(archive, monkeypatch, failure):
+@pytest.mark.parametrize("owner", [False, True], ids=["cli", "owner"])
+def test_worker_transport_failure_retries_only_for_cli(archive, monkeypatch, failure, owner):
+    from threading import Event
+
     from context_collectors import capture_rollouts as workers
 
     data, _ = archive
@@ -206,9 +209,37 @@ def test_worker_transport_fallback_preserves_exactly_once(archive, monkeypatch, 
 
         monkeypatch.setattr(capture_audit, "_record", accepted)
         monkeypatch.setattr(workers, "_validate", invalid)
+    if owner:
+        def unexpected(*args):
+            pytest.fail("A cancellable comparison retried in the parent")
+
+        monkeypatch.setattr(workers, "_inspect_file", unexpected)
+        with capture_audit.stop_comparison_on(Event()):
+            res = capture_audit.compare_capture(data, "ai_chat", days=30)
+        assert res["status"] == "comparison_failed"
+        assert "counts" not in res and "sources" not in res
+        return
     res = capture_audit.compare_capture(data, "ai_chat", days=30)
     for field in ("status", "sources", "counts"):
         assert res[field] == expected[field]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX readers use process groups")
+def test_disconnect_during_single_reader_timeout_takes_precedence(tmp_path, monkeypatch):
+    from threading import Event
+
+    from context_collectors import capture_rollouts as workers
+
+    cancel = Event()
+    jobs = [(0, 1, 8, tmp_path / "rollout-1.jsonl.zst")]
+
+    def timeout(*args):
+        cancel.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(workers, "_readers", timeout)
+    with capture_audit.stop_comparison_on(cancel), pytest.raises(capture_audit._Blocked):
+        list(capture_audit._receipts(tmp_path, jobs, 0, 1))
 
 
 def test_does_not_launch_for_small_archives_or_limited_cpu(tmp_path, monkeypatch):

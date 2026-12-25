@@ -3,7 +3,7 @@
 Only the parent owns a SQLite connection. A pipe carries one enrolled file at a
 time; replies contain digests and role flags, never text, labels or raw IDs.
 Use the installed module in isolated mode, not fork or an import of the
-caller's main script. Unsupported installations use the serial reader.
+caller's main script. The CLI can fall back to the serial reader.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from threading import Thread
 
-from .capture_audit import _Blocked, _check, _inspect_file
+from .capture_audit import _Blocked, _check, _inspect_file, _stop
 
 _WORKERS = 3
 _MAX_REPLY = 8 * 1024 * 1024
@@ -175,7 +175,7 @@ def _readers(root: Path, jobs: list, start: int, end: int, single: bool) -> Iter
 
 
 def ordered(root: Path, jobs: list, start: int, end: int, *, single: bool = False) -> Iterator:
-    """Commit in input order. If transport fails, resume at the first unreported file."""
+    """Commit in input order. Only the CLI retries unreported files locally."""
     done = 0
     try:
         for result in _readers(root, jobs, start, end, single):
@@ -183,8 +183,10 @@ def ordered(root: Path, jobs: list, start: int, end: int, *, single: bool = Fals
             done += 1
         return
     except (OSError, ValueError):
-        # Release pending buffers and children before re-reading locally.
-        pass
+        # A stalled decoder in the parent cannot be stopped on disconnect.
+        if _stop.get() is not None:
+            _check(root, "ai_chat")
+            raise
     for item in jobs[done:]:
         _check(root, "ai_chat")
         yield _inspect_file(item, start, end)
