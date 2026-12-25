@@ -168,9 +168,19 @@ def build_todo_router(
         return read_citation(todos.hub, body.id, body.stamp, offset=body.offset, project=body.project)
 
     @api.get("/coverage")
-    def coverage() -> dict[str, Any]:
+    def coverage(request: Request) -> dict[str, Any]:
+        if request.query_params:
+            raise HTTPException(422, "Use POST for project coverage")
         result = todos.stream.coverage(owner=True)
         return {**result, "capture_windows": capture.capture_windows(todos.hub, source_checks)}
+
+    @api.post("/coverage")
+    def project_coverage(body: BriefScope, request: Request) -> dict[str, Any]:
+        # Only the evidence visible in this project. No device-wide
+        # collector activity, exclusions, batch metadata or audit controls.
+        if request.query_params:
+            raise HTTPException(422, "Pass only a project in the request body")
+        return todos.stream.coverage(project=body.project)
 
     @api.get("/batches")
     def batches(offset: int = 0, limit: int = 30) -> dict[str, Any]:

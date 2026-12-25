@@ -506,29 +506,44 @@ class RawContext:
                 "as_of_ms": state.get("end", state["at"]),
             }
 
-    def coverage(self, *, days: int = 30, owner: bool = False) -> dict[str, Any]:
+    def coverage(
+        self, *, days: int = 30, owner: bool = False, project: str | None = None,
+        source: str | None = None, session_id: str | None = None, compact: bool = False,
+    ) -> dict[str, Any]:
         """Observed coverage, not a claim of completeness. Day numbers are UTC.
 
-        The owner gets collector health and withheld counts. Agent responses do
-        not even enumerate a source with no currently accessible evidence.
+        Only an unfiltered owner inventory includes device-wide health.
+        Project counts require explicit attribution. An Agent never sees a
+        source with no available evidence in the selected scope. A compact
+        response groups visible evidence by source, without any daily lists.
         """
         if not 1 <= days <= 90:
             raise HubStoreError("Expected 1 to 90 days")
+        for value in (project, source, session_id):
+            if value is not None and (not value.strip() or len(value) > 1000):
+                raise HubStoreError("Invalid coverage filter")
         now = now_ms()
-        start = now - days * 86_400_000
-        with self.store.read_snapshot() as conn:
-            where = (
-                "r.t_start>=? AND r.t_start<=? AND r.deleted=0 AND "
-                "r.source!='vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'"
+        start = max(0, now - days * 86_400_000)
+        scope = self._checked_scope(Scope(start, now + 1, project, source, session_id), 1, 0)
+        where, args = scope.predicate()
+        where += " AND r.deleted=0 AND r.source!='vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'"
+        if project is not None:
+            where += (
+                " AND CASE WHEN json_valid(r.event_json) THEN "
+                "COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0 ELSE 0 END"
             )
+        inventory = owner and not compact and all(value is None for value in (project, source, session_id))
+        group = "''" if compact else "connector"
+        aggregate = "COUNT" if compact else "GROUP_CONCAT"
+        with self.store.read_snapshot() as conn:
             rows = conn.execute(
                 f"""
                 WITH inventory AS MATERIALIZED (
-                    SELECT source, connector, t_start, t_observed,
+                    SELECT source, {group} AS connector, t_start, t_observed,
                            ({raw_scope_sql("r", at_ms=now)}) AS visible
                     FROM raw_events r WHERE {where} AND r.source!='voice'
                     UNION ALL
-                    SELECT source, connector, t_start, t_observed, ({_eligible(now)}) AS visible
+                    SELECT source, {group}, t_start, t_observed, ({_eligible(now)}) AS visible
                     FROM raw_events r WHERE {where} AND r.source='voice'
                 )
                 SELECT source, connector, COUNT(*) AS observed,
@@ -536,36 +551,40 @@ class RawContext:
                        MIN(t_start) FILTER (WHERE visible) AS first_ms,
                        MAX(t_start) FILTER (WHERE visible) AS latest_ms,
                        MAX(t_observed) FILTER (WHERE visible) AS latest_observed_ms,
-                       GROUP_CONCAT(DISTINCT t_start/86400000) FILTER (WHERE visible) AS days
+                       {aggregate}(DISTINCT t_start/86400000) FILTER (WHERE visible) AS days
                 FROM inventory WHERE visible OR ?
                 GROUP BY source, connector ORDER BY source, connector
                 """,
-                (start, now, start, now, owner),
+                (*args, *args, inventory),
             ).fetchall()
             channels = []
             for row in rows:
                 if not ordinary_source(row["source"]):
                     continue
-                observed = sorted(int(x) for x in (row["days"] or "").split(",") if x)
-                channels.append(
-                    {
-                        "source": _safe(row["source"]),
-                        "connector": _safe(row["connector"]),
-                        "available": row["available"],
-                        "withheld": row["observed"] - row["available"],
-                        "first_ms": row["first_ms"],
-                        "latest_ms": row["latest_ms"],
-                        "latest_observed_ms": row["latest_observed_ms"],
-                        "days_utc": observed,
-                        "unobserved_days_utc": [
+                channel = {
+                    "source": _safe(row["source"]),
+                    "available": row["available"],
+                    "latest_ms": row["latest_ms"],
+                    "latest_observed_ms": row["latest_observed_ms"],
+                }
+                if compact:
+                    channel["active_days_utc"] = row["days"]
+                else:
+                    observed = sorted(int(x) for x in (row["days"] or "").split(",") if x)
+                    channel.update(
+                        connector=_safe(row["connector"]),
+                        withheld=row["observed"] - row["available"],
+                        first_ms=row["first_ms"],
+                        days_utc=observed,
+                        unobserved_days_utc=[
                             day
                             for day in range(start // 86400000, now // 86400000 + 1)
                             if day not in observed
                         ],
-                    }
-                )
+                    )
+                channels.append(channel)
             collectors = []
-            if owner:
+            if inventory:
                 for row in conn.execute(
                     """WITH checkpoints AS (
                          SELECT collector, MAX(updated_at) AS checkpoint_ms

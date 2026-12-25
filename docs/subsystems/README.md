@@ -50,6 +50,13 @@ privacy and voice exclusions, including the legacy session layout.
 Exercise the actual query plan with `tests/test_sqlite_lock_and_session_index.py`.
 
 - Authenticated Hub reads use `GET /api/v2/context/{coverage,timeline,evidence/{raw_id}}`.
+  The coverage endpoint accepts a single optional `days` parameter. For
+  scoped counts, use `context coverage` or the full MCP profile. Intersect
+  project (explicit assignments), source and session before aggregation.
+  Compact reads count distinct UTC days across connectors for each source.
+  Only the unfiltered owner inventory includes collector health. Workbench
+  posts the selected project in the body and fetches the device inventory
+  only on an explicit switch. See `tests/test_context_coverage_scope.py`.
   The full MCP profile exposes `raw_context` with `coverage`, `timeline`, `expand`,
   `exchange` and `around`. Use `GET /api/v2/context/around/{raw_id}?stamp=...`
   to read nearby turns, observing the returned before and after boundaries.
