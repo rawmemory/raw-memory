@@ -509,7 +509,8 @@ def test_personal_golden_set_readonly_error_layers_and_orthogonal_audits(tmp_pat
     assert report.expand_outbound_audit["outbound_leak_count"] == 0
     assert report.expand_outbound_audit["local_only_expand_leak_count"] == 0
     assert report.contamination_audit["local_only_leak_count"] == 0
-    assert report.channel_coverage["expected_channel_count"] == 9
+    assert report.channel_coverage["expected_channel_count"] == 10
+    assert "calendar.local" in report.channel_coverage["expected_channels"]
     md = render_personal_markdown(report)
     assert "Error-Layer Stratification" in md
     assert "L1_snippet_head_truncation" in md

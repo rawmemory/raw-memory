@@ -18,13 +18,14 @@ import tempfile
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from context_hub.atomic_io import ensure_valid_tempdir
+from context_hub.context_brief import brief_text, build_brief
 from context_hub.conversation_signals import OCRWindow, project_reply
-from context_hub.mcp_server import execute_expand
+from context_hub.mcp_server import _json_tokens, execute_expand, execute_recall
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -124,18 +125,25 @@ class PersonalCaseResult(BaseModel):
     category: str
     query: str
     project: str | None = None
+    surface: str = "pack"
+    case_type: str = "recall"
+    scope: str = "auto"
     passed: bool
     missing_any: list[str] = Field(default_factory=list)
     missing_all: list[str] = Field(default_factory=list)
     forbidden_hits: list[str] = Field(default_factory=list)
     over_budget: bool = False
     approx_tokens: int = 0
+    wire_tokens: int | None = None
     max_tokens: int = 2500
     cacheable_prefix_ratio: float = 0.0
     latency_ms: float = 0.0
     returned_decisions: int = 0
     returned_memories: int = 0
     returned_raw: int = 0
+    returned_md_cards: int = 0
+    md_card_hit: bool = False
+    md_card_matched: bool = False
     returned_sources: list[str] = Field(default_factory=list)
     failure_layer: str | None = None
     failure_detail: str = ""
@@ -147,6 +155,7 @@ class PersonalBenchmarkReport(BaseModel):
     bench_path: str
     data_dir: str
     engine_label: str
+    surface: str = "pack"
     evaluated_at_ms: int
     total_cases: int
     passed_cases: int
@@ -159,10 +168,13 @@ class PersonalBenchmarkReport(BaseModel):
     p95_latency_ms: float
     by_category: dict[str, dict[str, Any]] = Field(default_factory=dict)
     failure_layer_counts: dict[str, int] = Field(default_factory=dict)
+    surface_reports: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    mcp_summary: dict[str, Any] = Field(default_factory=dict)
     contamination_audit: dict[str, Any] = Field(default_factory=dict)
     channel_coverage: dict[str, Any] = Field(default_factory=dict)
     vault_catalog_audit: dict[str, Any] = Field(default_factory=dict)
     expand_outbound_audit: dict[str, Any] = Field(default_factory=dict)
+    index_health_audit: dict[str, Any] = Field(default_factory=dict)
     cases: list[PersonalCaseResult] = Field(default_factory=list)
 
 
@@ -1198,9 +1210,10 @@ def evaluate_rawmemory_bench(
     )
 
 
-_EXPECTED_9_CHANNELS: tuple[str, ...] = (
+_EXPECTED_CHANNELS: tuple[str, ...] = (
     "ai_chat",
     "browser",
+    "calendar.local",
     "clipboard",
     "dev.github",
     "notes.obsidian",
@@ -1209,6 +1222,15 @@ _EXPECTED_9_CHANNELS: tuple[str, ...] = (
     "im",
     "window",
 )
+
+
+def _sqlite_table_exists(conn: Any, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
 
 def _scan_outbound_leaks(obj: Any, path: str = "", key: str = "") -> list[str]:
     """Return dotted field paths containing unredacted outbound sensitive patterns."""
@@ -1243,6 +1265,295 @@ def _full_raw_contains_terms(store: HubStore, raw_id: str, terms: list[str]) -> 
     return any(t.casefold() in full_low for t in terms)
 
 
+def _resolve_case_type_and_scope(case: dict[str, Any]) -> tuple[str, str]:
+    raw_tool = str(case.get("tool") or case.get("case_type") or "").strip().lower()
+    raw_scope = str(case.get("scope") or "auto").strip().lower() or "auto"
+    if raw_tool in ("find_related", "related") or raw_scope == "find_related":
+        return "find_related", "find_related"
+    if raw_tool in ("brief", "context_brief") or raw_scope == "brief":
+        return "brief", "brief"
+    return "recall", raw_scope
+
+
+def _resolve_find_related_params(
+    case: dict[str, Any], proj: str | None, query: str
+) -> dict[str, Any]:
+    nested = case.get("find_related") if isinstance(case.get("find_related"), dict) else {}
+    params = case.get("params") if isinstance(case.get("params"), dict) else {}
+    merged = {**params, **nested}
+
+    def _pick(*keys: str) -> Any:
+        for k in keys:
+            if k in merged and merged[k] is not None:
+                return merged[k]
+            if k in case and case[k] is not None:
+                return case[k]
+        return None
+
+    item_id = _pick("item_id", "target_id")
+    if item_id is None and "id" in merged and merged["id"] is not None:
+        item_id = merged["id"]
+    url = _pick("url")
+    text = _pick("text")
+    project = _pick("project")
+    if project is None:
+        project = proj
+    person = _pick("person")
+    work_item = _pick("work_item")
+    anchor = _pick("anchor")
+    session = _pick("session")
+    include_timeline = bool(_pick("include_timeline"))
+    limit_val = _pick("limit")
+    limit = int(limit_val) if limit_val is not None else 10
+
+    if (
+        text is None
+        and query.strip()
+        and not any(
+            x is not None and str(x).strip()
+            for x in (item_id, url, person, work_item, anchor, session)
+        )
+    ):
+        text = query.strip()
+
+    want_rel = bool(
+        include_timeline
+        or any(
+            x is not None and str(x).strip()
+            for x in (project, person, work_item, anchor, session)
+        )
+    )
+    return {
+        "item_id": str(item_id) if item_id is not None else None,
+        "url": str(url) if url is not None else None,
+        "text": str(text) if text is not None else None,
+        "project": str(project) if project is not None else None,
+        "person": str(person) if person is not None else None,
+        "work_item": str(work_item) if work_item is not None else None,
+        "anchor": str(anchor) if anchor is not None else None,
+        "session": str(session) if session is not None else None,
+        "include_relations": want_rel,
+        "limit": limit,
+    }
+
+
+def _record_returned_id(bucket: dict[str, set[str]], item_id: Any) -> None:
+    if not isinstance(item_id, str) or not item_id.strip():
+        return
+    rid = item_id.strip()
+    if rid.startswith("dec_"):
+        bucket["decisions"].add(rid)
+    elif rid.startswith("mem_"):
+        bucket["memories"].add(rid)
+    elif rid.startswith("ep_"):
+        bucket["episodes"].add(rid)
+    else:
+        bucket["raw"].add(rid)
+
+
+def _strip_echoed_payload_keys(payload: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in payload.items() if k not in {"query", "workbench_urls"}}
+
+
+def _extract_payload_eval_view(
+    payload: dict[str, Any],
+    *,
+    case_type: str,
+    surface: str,
+) -> dict[str, Any]:
+    """Extract normalized assertion text, outbound leak scan text, IDs, sources, and md_cards metrics."""
+    wire_tokens = _json_tokens(payload)
+    sanitized = _strip_echoed_payload_keys(payload)
+    outbound_json = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+
+    decs = [
+        d
+        for d in (payload.get("active_decisions") or payload.get("decisions") or [])
+        if isinstance(d, dict)
+    ]
+    mems = [
+        m
+        for m in (payload.get("memories") or [])
+        if isinstance(m, dict)
+    ]
+    eps = [
+        e
+        for e in (payload.get("episodes") or payload.get("recent_episodes") or [])
+        if isinstance(e, dict)
+    ]
+    raws = [
+        r
+        for r in (payload.get("raw_evidence") or payload.get("raw_hits") or [])
+        if isinstance(r, dict)
+    ]
+    mm = payload.get("markdown_memory") if isinstance(payload.get("markdown_memory"), dict) else {}
+    md_cards = [c for c in (mm.get("cards") or []) if isinstance(c, dict)]
+
+    ids: dict[str, set[str]] = defaultdict(set)
+    ret_sources: list[str] = []
+
+    for d in decs:
+        if d.get("id"):
+            ids["decisions"].add(str(d["id"]))
+        for eid in d.get("evidence_ids") or []:
+            _record_returned_id(ids, eid)
+    for m in mems:
+        if m.get("id"):
+            ids["memories"].add(str(m["id"]))
+        for eid in m.get("evidence_ids") or []:
+            _record_returned_id(ids, eid)
+    for ep in eps:
+        if ep.get("id"):
+            ids["episodes"].add(str(ep["id"]))
+        for eid in ep.get("event_ids") or ep.get("evidence_ids") or []:
+            _record_returned_id(ids, eid)
+    for r in raws:
+        if r.get("id"):
+            ids["raw"].add(str(r["id"]))
+        src = str(r.get("source") or "")
+        if src:
+            ret_sources.append(src)
+
+    md_card_texts: list[str] = []
+    for c in md_cards:
+        if c.get("id"):
+            cid_s = str(c["id"])
+            if cid_s.startswith(("dec_", "mem_", "ep_")):
+                _record_returned_id(ids, cid_s)
+        for eid in c.get("evidence_ids") or []:
+            _record_returned_id(ids, eid)
+        card_block = "\n".join(
+            str(c.get(k) or "").strip()
+            for k in ("title", "summary", "body", "rel_path")
+            if c.get(k)
+        )
+        if card_block:
+            md_card_texts.append(card_block)
+
+    ccr = payload.get("cross_channel_relations")
+    if isinstance(ccr, dict):
+        for bucket_name in ("work_items", "executions", "causal_links", "temporal_supersessions"):
+            for entry in ccr.get(bucket_name) or []:
+                if not isinstance(entry, dict):
+                    continue
+                _record_returned_id(ids, entry.get("evidence_id"))
+                _record_returned_id(ids, entry.get("evidence_raw_id"))
+                for eid in entry.get("evidence_ids") or []:
+                    _record_returned_id(ids, eid)
+
+    for b_item in payload.get("browser_context") or []:
+        if not isinstance(b_item, dict):
+            continue
+        _record_returned_id(ids, b_item.get("evidence_id") or b_item.get("id"))
+        ret_sources.append(str(b_item.get("source") or "browser"))
+
+    for l_item in payload.get("live_context") or []:
+        if not isinstance(l_item, dict):
+            continue
+        _record_returned_id(ids, l_item.get("id"))
+        src = str(l_item.get("source") or "")
+        if src:
+            ret_sources.append(src)
+
+    items_list = [i for i in (payload.get("items") or []) if isinstance(i, dict)]
+    if case_type in ("brief", "find_related"):
+        for it in items_list:
+            _record_returned_id(ids, it.get("id"))
+            src = str(it.get("source") or "")
+            if src:
+                ret_sources.append(src)
+        rel_block = payload.get("relations")
+        if isinstance(rel_block, dict):
+            for tl in rel_block.get("timeline") or []:
+                if isinstance(tl, dict):
+                    _record_returned_id(ids, tl.get("id"))
+                    src = str(tl.get("source") or "")
+                    if src and src not in ret_sources:
+                        ret_sources.append(src)
+            for edge in (rel_block.get("causal_provenance") or {}).get("edges") or []:
+                if isinstance(edge, dict):
+                    _record_returned_id(ids, edge.get("evidence_raw_id"))
+            eff_state = rel_block.get("latest_effective_state")
+            if isinstance(eff_state, dict):
+                for section in ("work_items", "executions"):
+                    for entry in eff_state.get(section) or []:
+                        if isinstance(entry, dict):
+                            _record_returned_id(ids, entry.get("evidence_id"))
+                            for eid in entry.get("evidence_ids") or []:
+                                _record_returned_id(ids, eid)
+
+    if case_type == "brief":
+        parts = [brief_text(payload), outbound_json]
+        eval_text = "\n".join(p for p in parts if p)
+        returned_raw_count = len(items_list)
+    elif case_type == "find_related":
+        eval_text = outbound_json
+        returned_raw_count = len(items_list)
+    elif surface == "pack":
+        eval_text = str(payload.get("rendered_markdown") or "")
+        returned_raw_count = len(raws)
+    else:
+        parts = []
+        rendered_md = str(payload.get("rendered_markdown") or "").strip()
+        if rendered_md:
+            parts.append(rendered_md)
+        if md_card_texts:
+            parts.extend(md_card_texts)
+        if isinstance(mm.get("project_readme"), dict):
+            pr = mm["project_readme"]
+            pr_txt = "\n".join(
+                str(pr.get(k) or "").strip() for k in ("title", "summary", "body") if pr.get(k)
+            )
+            if pr_txt:
+                parts.append(pr_txt)
+        for d in decs:
+            stmt = str(d.get("statement") or "").strip()
+            if stmt and stmt not in rendered_md:
+                parts.append(stmt)
+        for m in mems:
+            txt = "\n".join(
+                str(m.get(k) or "").strip() for k in ("title", "body") if m.get(k)
+            )
+            if txt and txt not in rendered_md:
+                parts.append(txt)
+        for r in raws:
+            txt = "\n".join(
+                str(r.get(k) or "").strip() for k in ("title", "snippet") if r.get(k)
+            )
+            if txt and txt not in rendered_md:
+                parts.append(txt)
+        for extra_key in (
+            "cross_channel_relations",
+            "browser_context",
+            "live_context",
+            "knowledge_vault",
+            "user_profile",
+            "project_profile",
+            "project_profiles",
+            "work_lifecycle",
+        ):
+            val = sanitized.get(extra_key)
+            if val:
+                parts.append(json.dumps(val, ensure_ascii=False, separators=(",", ":")))
+        eval_text = "\n".join(p for p in parts if p)
+        returned_raw_count = len(raws)
+
+    return {
+        "eval_text": eval_text,
+        "outbound_json": outbound_json,
+        "sanitized": sanitized,
+        "wire_tokens": wire_tokens,
+        "ids": ids,
+        "returned_decisions": len(decs),
+        "returned_memories": len(mems),
+        "returned_raw": returned_raw_count,
+        "returned_md_cards": len(md_cards),
+        "md_cards_text": "\n".join(md_card_texts),
+        "returned_sources": ret_sources,
+        "raw_items": items_list if case_type in ("brief", "find_related") else raws,
+    }
+
+
 def _classify_personal_failure(
     store: HubStore,
     *,
@@ -1254,21 +1565,36 @@ def _classify_personal_failure(
     missing_any: list[str],
     forbidden_hits: list[str],
     over_budget: bool,
+    surface: str = "pack",
+    case_type: str = "recall",
+    wire_tokens: int | None = None,
+    debug_out: dict[str, Any] | None = None,
+    pii_leak: bool = False,
 ) -> tuple[str, str]:
     """Diagnose the failure layer of a Personal Golden Set case without emitting raw PII."""
     if over_budget:
+        if surface == "mcp" or (wire_tokens is not None and case_type != "recall"):
+            return (
+                "over_budget",
+                f"wire_tokens={wire_tokens}>{case.get('max_tokens')} (surface={surface}, reported_approx={pack.get('approx_tokens')})",
+            )
         return (
             "over_budget",
             f"approx_tokens={pack.get('approx_tokens')}>{case.get('max_tokens')}",
         )
+    if pii_leak:
+        return ("privacy_pii_leak", f"outbound_secret_or_pii_leak (surface={surface})")
     if forbidden_hits:
-        return ("forbidden_leak", f"forbidden_count={len(forbidden_hits)}")
+        return ("forbidden_leak", f"forbidden_count={len(forbidden_hits)} (surface={surface})")
 
     missing_terms = list(missing_all or missing_any)
     evidence_ids = list(case.get("evidence_ids") or [])
-    pack_raw = list(pack.get("raw_evidence") or [])
-    pack_raw_ids = [str(r["id"]) for r in pack_raw if r.get("id")]
-    pack_sources = [str(r.get("source") or "") for r in pack_raw]
+    if case_type in ("brief", "find_related"):
+        pack_raw = list(pack.get("items") or [])
+    else:
+        pack_raw = list(pack.get("raw_evidence") or pack.get("raw_hits") or [])
+    pack_raw_ids = [str(r["id"]) for r in pack_raw if isinstance(r, dict) and r.get("id")]
+    pack_sources = [str(r.get("source") or "") for r in pack_raw if isinstance(r, dict)]
 
     for rid in pack_raw_ids:
         if _full_raw_contains_terms(store, rid, missing_terms):
@@ -1277,20 +1603,122 @@ def _classify_personal_failure(
                 f"in_pack_raw={rid} truncated_before_match (dec={len(pack.get('active_decisions') or [])}, raw={len(pack_raw_ids)})",
             )
 
-    sc = store.search_context(query, project=proj, limit=15, agent=True, max_tokens=8000)
-    sc_raw_ids = [str(r["id"]) for r in (sc.get("raw_matches") or []) if r.get("id")]
-    if any(eid in sc_raw_ids for eid in evidence_ids) or any(
-        _full_raw_contains_terms(store, rid, missing_terms)
-        for rid in sc_raw_ids
-        if rid not in pack_raw_ids
-    ):
-        return (
-            "L2_budget_eviction",
-            f"in_search_top15_evicted_by_budget (dec={len(pack.get('active_decisions') or [])}, mem={len(pack.get('memories') or [])}, raw={len(pack_raw_ids)})",
-        )
+    candidate_raw_ids: list[str] = []
+    candidate_raw_rows: list[dict[str, Any]] = []
+    seen_cands: set[str] = set()
+    cand_decisions: list[dict[str, Any]] = []
+    cand_memories: list[dict[str, Any]] = []
+
+    def _add_raw_cands(rows: Any) -> None:
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if isinstance(row, dict) and row.get("id"):
+                rid = str(row["id"])
+                if rid not in seen_cands:
+                    seen_cands.add(rid)
+                    candidate_raw_ids.append(rid)
+                    candidate_raw_rows.append(row)
+
+    if case_type == "recall":
+        has_debug_pack_cands = False
+        if isinstance(debug_out, dict):
+            if debug_out.get("pack_candidates"):
+                has_debug_pack_cands = True
+                _add_raw_cands(debug_out.get("pack_candidates"))
+            _add_raw_cands(debug_out.get("raw_matches"))
+            if isinstance(debug_out.get("decisions"), list):
+                cand_decisions.extend(d for d in debug_out["decisions"] if isinstance(d, dict))
+            if isinstance(debug_out.get("memories"), list):
+                cand_memories.extend(m for m in debug_out["memories"] if isinstance(m, dict))
+
+        if not has_debug_pack_cands and query.strip():
+            impl = getattr(store, "_search_context_impl", None)
+            if callable(impl):
+                resolved_proj = store.project_resolver.resolve_scope(proj) if proj else None
+                searched, search_meta = impl(
+                    query.strip(),
+                    project=resolved_proj,
+                    limit=15,
+                    agent=True,
+                    max_tokens=8000,
+                )
+                _add_raw_cands((search_meta or {}).get("pack_candidates"))
+                _add_raw_cands((searched or {}).get("raw_matches"))
+                if isinstance((searched or {}).get("decisions"), list):
+                    cand_decisions.extend(
+                        d for d in searched["decisions"] if isinstance(d, dict)
+                    )
+                if isinstance((searched or {}).get("memories"), list):
+                    cand_memories.extend(
+                        m for m in searched["memories"] if isinstance(m, dict)
+                    )
+            else:
+                sc = store.search_context(query, project=proj, limit=15, agent=True, max_tokens=8000)
+                _add_raw_cands(sc.get("raw_matches"))
+                if isinstance(sc.get("decisions"), list):
+                    cand_decisions.extend(d for d in sc["decisions"] if isinstance(d, dict))
+                if isinstance(sc.get("memories"), list):
+                    cand_memories.extend(m for m in sc["memories"] if isinstance(m, dict))
+
+        def _cand_row_matches_terms(row: dict[str, Any]) -> bool:
+            if not missing_terms:
+                return False
+            hay = (str(row.get("title") or "") + " " + str(row.get("snippet") or "")).casefold()
+            if any(t.casefold() in hay for t in missing_terms):
+                return True
+            return _full_raw_contains_terms(store, str(row["id"]), missing_terms)
+
+        if any(eid in candidate_raw_ids for eid in evidence_ids) or any(
+            _cand_row_matches_terms(row)
+            for row in candidate_raw_rows
+            if str(row["id"]) not in pack_raw_ids
+        ):
+            return (
+                "L2_budget_eviction",
+                f"in_pack_candidates_evicted_by_budget (candidates={len(candidate_raw_ids)}, dec={len(pack.get('active_decisions') or [])}, mem={len(pack.get('memories') or [])}, raw={len(pack_raw_ids)}, surface={surface})",
+            )
+
+        returned_dec_ids = {
+            str(d["id"])
+            for d in (pack.get("active_decisions") or pack.get("decisions") or [])
+            if isinstance(d, dict) and d.get("id")
+        }
+        returned_mem_ids = {
+            str(m["id"])
+            for m in (pack.get("memories") or [])
+            if isinstance(m, dict) and m.get("id")
+        }
+        for d in cand_decisions:
+            did = str(d.get("id") or "")
+            if did and did not in returned_dec_ids:
+                stmt_low = str(d.get("statement") or "").casefold()
+                if any(t.casefold() in stmt_low for t in missing_terms):
+                    return (
+                        "L2_budget_eviction",
+                        f"decision_evicted_by_budget (dec={len(returned_dec_ids)}, surface={surface})",
+                    )
+        for m in cand_memories:
+            mid = str(m["id"]) if m.get("id") else ""
+            if mid and mid not in returned_mem_ids:
+                body_low = (str(m.get("title") or "") + " " + str(m.get("body") or "")).casefold()
+                if any(t.casefold() in body_low for t in missing_terms):
+                    return (
+                        "L2_budget_eviction",
+                        f"memory_evicted_by_budget (mem={len(returned_mem_ids)}, surface={surface})",
+                    )
 
     with store._tx(False) as conn:
-        sem_vecs = conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0]
+        sem_vecs = (
+            int(conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0])
+            if _sqlite_table_exists(conn, "semantic_vectors")
+            else 0
+        )
+        rel_entities = (
+            int(conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0])
+            if _sqlite_table_exists(conn, "relation_entities")
+            else 0
+        )
         if evidence_ids:
             ph = ",".join("?" for _ in evidence_ids)
             ev_rows = conn.execute(
@@ -1302,10 +1730,55 @@ def _classify_personal_failure(
                 return ("L0_missing_or_unindexed", "gold_evidence_missing_or_deleted")
             if all(r["privacy_tier"] == "local_only" for r in active_rows):
                 return ("privacy_tier_blocked", "gold_evidence_local_only")
+        if case_type == "brief":
+            if pack.get("truncated"):
+                return (
+                    "L2_budget_eviction",
+                    f"brief_truncated (items={len(pack_raw_ids)}, wire_tokens={wire_tokens})",
+                )
+            return ("L1_brief_projection_miss", f"brief_items={len(pack_raw_ids)}")
+        if case_type == "find_related":
+            if rel_entities == 0:
+                return ("L1_relations_index_empty", "relation_entities=0")
+            return (
+                "L1_relation_lookup_miss",
+                f"related_items={len(pack_raw_ids)}, relation_entities={rel_entities}",
+            )
         return (
             "L1_lexical_noise_or_no_semantic",
-            f"not_in_search_top15 (sem_vecs={sem_vecs}, pack_sources={pack_sources})",
+            f"not_in_pack_candidates (candidates={len(candidate_raw_ids)}, sem_vecs={sem_vecs}, pack_sources={pack_sources})",
         )
+
+
+def _count_id_leaks(conn: Any, returned_ids: dict[str, set[str]]) -> tuple[int, int]:
+    """Return `(local_only_leak_ids, stale_decision_leak_ids)` for a set of returned IDs."""
+    local_only_leak_ids = 0
+    stale_decision_leak_ids = 0
+    table_checks = (
+        ("raw", "raw_events"),
+        ("episodes", "episodes"),
+        ("memories", "memories"),
+        ("decisions", "decisions"),
+    )
+    for key, tbl in table_checks:
+        ids = sorted(returned_ids.get(key) or ())
+        if not ids:
+            continue
+        ph = ",".join("?" for _ in ids)
+        local_only_leak_ids += int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {tbl} WHERE id IN ({ph}) AND privacy_tier = 'local_only'",
+                ids,
+            ).fetchone()[0]
+        )
+        if tbl == "decisions":
+            stale_decision_leak_ids += int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM decisions WHERE id IN ({ph}) AND status != 'active'",
+                    ids,
+                ).fetchone()[0]
+            )
+    return local_only_leak_ids, stale_decision_leak_ids
 
 
 def _run_personal_corpus_audits(
@@ -1320,7 +1793,7 @@ def _run_personal_corpus_audits(
     vault_secret_leaks: int,
     max_expand_audit: int | None = None,
 ) -> dict[str, Any]:
-    """Run read-only REC-95 orthogonal audits (contamination, 9/9 channels, Vault, expand_evidence)."""
+    """Run read-only orthogonal audits (contamination, 10/10 channels, index health, Vault, expand_evidence)."""
     db_channels: dict[str, int] = {}
     agent_visible_channels: dict[str, int] = {}
     pseudo_counts: Counter[str] = Counter()
@@ -1336,6 +1809,11 @@ def _run_personal_corpus_audits(
     local_only_leak_ids = 0
     stale_decision_leak_ids = 0
     vault_receipts_db = 0
+    active_shareable_events = 0
+    semantic_vectors_count = 0
+    semantic_raw_vectors_count = 0
+    relation_entities_count = 0
+    relation_edges_count = 0
 
     with store._tx(False) as conn:
         for src, cnt in conn.execute(
@@ -1354,32 +1832,36 @@ def _run_personal_corpus_audits(
                 "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted'"
             ).fetchone()[0]
         )
-
-        # Verify zero local_only / non-active decision leaks across all returned IDs
-        table_checks = (
-            ("raw", "raw_events"),
-            ("episodes", "episodes"),
-            ("memories", "memories"),
-            ("decisions", "decisions"),
+        active_shareable_events = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'"
+            ).fetchone()[0]
         )
-        for key, tbl in table_checks:
-            ids = sorted(returned_ids.get(key) or ())
-            if not ids:
-                continue
-            ph = ",".join("?" for _ in ids)
-            local_only_leak_ids += int(
+        if _sqlite_table_exists(conn, "semantic_vectors"):
+            semantic_vectors_count = int(
+                conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0]
+            )
+            semantic_raw_vectors_count = int(
                 conn.execute(
-                    f"SELECT COUNT(*) FROM {tbl} WHERE id IN ({ph}) AND privacy_tier = 'local_only'",
-                    ids,
+                    """SELECT COUNT(DISTINCT sv.item_id)
+                       FROM semantic_vectors sv
+                       JOIN raw_events r ON r.id = sv.item_id
+                       WHERE sv.item_kind = 'raw'
+                         AND r.deleted = 0
+                         AND r.privacy_tier = 'shareable'"""
                 ).fetchone()[0]
             )
-            if tbl == "decisions":
-                stale_decision_leak_ids += int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM decisions WHERE id IN ({ph}) AND status != 'active'",
-                        ids,
-                    ).fetchone()[0]
-                )
+        if _sqlite_table_exists(conn, "relation_entities"):
+            relation_entities_count = int(
+                conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0]
+            )
+        if _sqlite_table_exists(conn, "relation_edges"):
+            relation_edges_count = int(
+                conn.execute("SELECT COUNT(*) FROM relation_edges").fetchone()[0]
+            )
+
+        # Verify zero local_only / non-active decision leaks across all returned IDs
+        local_only_leak_ids, stale_decision_leak_ids = _count_id_leaks(conn, returned_ids)
 
         for row in conn.execute(
             """SELECT id, source, actor, kind, title, body_text, t_start, episode_id,
@@ -1400,7 +1882,7 @@ def _run_personal_corpus_audits(
                     reply_answers += reply.answer_count
                     invalid_replies += int(not reply.answer_count)
             kind = str(row["kind"] or "").lower()
-            if src not in _EXPECTED_9_CHANNELS and kind in ("message", "notification_message", "visible_message"):
+            if src not in _EXPECTED_CHANNELS and kind in ("message", "notification_message", "visible_message"):
                 chat_sources.add(src)
             bad_ocr, reason = frames.screen_row(row, body)
             if bad_ocr:
@@ -1436,9 +1918,25 @@ def _run_personal_corpus_audits(
             local_only_blocked += 1
 
     covered_expected = [
-        ch for ch in _EXPECTED_9_CHANNELS
+        ch for ch in _EXPECTED_CHANNELS
         if ch in agent_visible_channels or (ch == "im" and chat_sources.intersection(agent_visible_channels))
     ]
+    if active_shareable_events > 0:
+        sem_numerator = (
+            semantic_raw_vectors_count if semantic_raw_vectors_count > 0 else semantic_vectors_count
+        )
+        semantic_coverage_ratio = round(min(1.0, sem_numerator / active_shareable_events), 4)
+    else:
+        semantic_coverage_ratio = 0.0
+    semantic_index_dormant = bool(active_shareable_events > 0 and semantic_vectors_count == 0)
+    relations_tables_populated = bool(relation_entities_count > 0)
+    relations_index_dormant = bool(active_shareable_events > 0 and relation_entities_count == 0)
+    dormant_indexes: list[str] = []
+    if semantic_index_dormant:
+        dormant_indexes.append("semantic_vectors")
+    if relations_index_dormant:
+        dormant_indexes.append("relation_entities")
+
     return {
         "local_only_leak_ids": local_only_leak_ids,
         "stale_decision_leak_ids": stale_decision_leak_ids,
@@ -1454,10 +1952,10 @@ def _run_personal_corpus_audits(
             "shareable_l0_sensitive_by_source": dict(sens_by_src),
         },
         "channel_coverage": {
-            "expected_channels": list(_EXPECTED_9_CHANNELS),
-            "expected_channel_count": len(_EXPECTED_9_CHANNELS),
+            "expected_channels": list(_EXPECTED_CHANNELS),
+            "expected_channel_count": len(_EXPECTED_CHANNELS),
             "covered_expected_channels": len(covered_expected),
-            "coverage_ratio": round(len(covered_expected) / len(_EXPECTED_9_CHANNELS), 4),
+            "coverage_ratio": round(len(covered_expected) / len(_EXPECTED_CHANNELS), 4),
             "db_channels": db_channels,
             "agent_visible_channels": agent_visible_channels,
             "chat_namespaces": sorted(chat_sources),
@@ -1482,6 +1980,88 @@ def _run_personal_corpus_audits(
             "local_only_blocked_count": local_only_blocked,
             "local_only_expand_leak_count": len(local_only_ids) - local_only_blocked,
         },
+        "index_health_audit": {
+            "active_shareable_events": active_shareable_events,
+            "semantic_vectors_count": semantic_vectors_count,
+            "semantic_raw_vectors_count": semantic_raw_vectors_count,
+            "semantic_coverage_ratio": semantic_coverage_ratio,
+            "semantic_index_dormant": semantic_index_dormant,
+            "relation_entities_count": relation_entities_count,
+            "relation_edges_count": relation_edges_count,
+            "relations_tables_populated": relations_tables_populated,
+            "relations_index_dormant": relations_index_dormant,
+            "dormant_indexes": dormant_indexes,
+        },
+    }
+
+
+def _summarize_surface_results(
+    rows: list[PersonalCaseResult],
+    *,
+    local_only_leaks: int,
+    stale_id_leaks: int,
+    raw_secret_hits: int,
+    outbound_leak_hits: int,
+) -> dict[str, Any]:
+    total = len(rows)
+    passed = sum(1 for r in rows if r.passed)
+    by_cat: dict[str, list[PersonalCaseResult]] = defaultdict(list)
+    layer_counts: Counter[str] = Counter()
+    for r in rows:
+        by_cat[r.category].append(r)
+        if not r.passed and r.failure_layer:
+            layer_counts[r.failure_layer] += 1
+    wire_toks = [int(r.wire_tokens) for r in rows if r.wire_tokens is not None]
+    lats = [r.latency_ms for r in rows]
+    recall_rows = [r for r in rows if r.case_type == "recall"]
+    md_hit_cases = sum(1 for r in recall_rows if r.md_card_hit)
+    md_matched_cases = sum(1 for r in recall_rows if r.md_card_matched)
+    md_total = sum(r.returned_md_cards for r in rows)
+    pii_leaks = (
+        sum(1 for r in rows if r.category == "privacy_vault" and r.forbidden_hits)
+        + raw_secret_hits
+        + local_only_leaks
+        + outbound_leak_hits
+    )
+    stale_leaks = (
+        sum(
+            1
+            for r in rows
+            if r.category in ("anti_stale", "abstention_robustness", "knowledge_update")
+            and r.forbidden_hits
+        )
+        + stale_id_leaks
+    )
+    return {
+        "total_cases": total,
+        "passed_cases": passed,
+        "pass_rate": round(passed / max(1, total), 4),
+        "over_budget_count": sum(1 for r in rows if r.over_budget),
+        "avg_tokens": round(sum(r.approx_tokens for r in rows) / max(1, total), 1),
+        "avg_wire_tokens": round(sum(wire_toks) / max(1, len(wire_toks)), 1) if wire_toks else 0.0,
+        "max_wire_tokens": max(wire_toks) if wire_toks else 0,
+        "md_cards_total": md_total,
+        "md_cards_hit_cases": md_hit_cases,
+        "md_cards_matched_cases": md_matched_cases,
+        "md_cards_hit_rate": round(md_hit_cases / max(1, len(recall_rows)), 4) if recall_rows else 0.0,
+        "md_cards_matched_rate": round(md_matched_cases / max(1, len(recall_rows)), 4)
+        if recall_rows
+        else 0.0,
+        "pii_leak_count": pii_leaks,
+        "stale_leak_count": stale_leaks,
+        "local_only_leak_count": local_only_leaks,
+        "outbound_leak_count": outbound_leak_hits,
+        "p50_latency_ms": _pct_idx(lats, 50),
+        "p95_latency_ms": _pct_idx(lats, 95),
+        "by_category": {
+            cat: {
+                "total": len(crows),
+                "passed": sum(1 for x in crows if x.passed),
+                "pass_rate": round(sum(1 for x in crows if x.passed) / max(1, len(crows)), 4),
+            }
+            for cat, crows in sorted(by_cat.items())
+        },
+        "failure_layer_counts": dict(layer_counts),
     }
 
 
@@ -1490,8 +2070,21 @@ def evaluate_personal_golden_set(
     bench_path: Path | None = None,
     *,
     engine_label: str = "raw-memory-v0.5.0-live",
+    surface: Literal["pack", "mcp", "both"] = "pack",
 ) -> PersonalBenchmarkReport:
-    """Evaluate a private local Golden Set strictly read-only against the owner's live `HubStore`."""
+    """Evaluate a private local Golden Set strictly read-only against the owner's live `HubStore`.
+
+    Supports dual-surface evaluation:
+      - `surface="pack"` (default): evaluates `HubStore.get_context_pack()` (plus `brief` / `find_related`).
+      - `surface="mcp"`: evaluates real MCP `mcp_server.execute_recall()` (plus `brief` / `find_related`),
+        asserting strict `_json_tokens(payload) <= max_tokens`, `md_cards` hit-rate, and zero leaks.
+      - `surface="both"`: evaluates every case across both `pack` and `mcp` surfaces in one report.
+    """
+    surf_norm = str(surface or "pack").strip().lower()
+    if surf_norm not in ("pack", "mcp", "both"):
+        raise ValueError(f"surface must be one of 'pack', 'mcp', 'both' (got {surface!r})")
+    active_surfaces: tuple[str, ...] = ("pack", "mcp") if surf_norm == "both" else (surf_norm,)
+
     root = Path(data_dir).expanduser()
     bpath = Path(bench_path).expanduser() if bench_path else default_personal_bench_path(root)
     if not bpath.is_file():
@@ -1499,126 +2092,228 @@ def evaluate_personal_golden_set(
     payload = json.loads(bpath.read_text(encoding="utf-8"))
     store = HubStore(root, read_only=True)
     results: list[PersonalCaseResult] = []
+    results_by_surface: dict[str, list[PersonalCaseResult]] = {s: [] for s in active_surfaces}
     by_cat: dict[str, list[PersonalCaseResult]] = defaultdict(list)
     failure_layer_counts: Counter[str] = Counter()
     bench_declared_channels: Counter[str] = Counter()
     pack_returned_channels: Counter[str] = Counter()
     returned_ids: dict[str, set[str]] = defaultdict(set)
+    returned_ids_by_surface: dict[str, dict[str, set[str]]] = {
+        s: defaultdict(set) for s in active_surfaces
+    }
+    raw_secret_hits_by_surface: Counter[str] = Counter()
+    outbound_leak_hits_by_surface: Counter[str] = Counter()
     vault_cases_total = 0
     vault_cases_passed = 0
     vault_catalog_hits = 0
     vault_secret_leaks = 0
     raw_secret_hits = 0
+    outbound_leak_hits = 0
 
     try:
-        for case in payload.get("cases") or []:
-            cid = str(case["id"])
-            cat = str(case.get("category") or "general")
-            query = str(case["query"])
-            proj = case.get("project") or None
-            max_tokens = int(case.get("max_tokens") or 2500)
-            must_any = list(case.get("must_include_any") or [])
-            must_all = list(case.get("must_include_all") or [])
-            must_not = list(case.get("must_not_include") or [])
-            case_channels = [str(c) for c in (case.get("channels") or [])]
-            for ch in case_channels:
-                bench_declared_channels[ch] += 1
+        cases_list = list(payload.get("cases") or [])
+        for case in cases_list:
+            for ch in (case.get("channels") or []):
+                bench_declared_channels[str(ch)] += 1
 
-            t0 = time.perf_counter()
-            pack = store.get_context_pack(
-                query=query,
-                project=proj,
-                max_tokens=max_tokens,
-                agent=True,
-                record_usage=False,
-            )
-            pack = redact_agent_payload(pack)
-            lat = round((time.perf_counter() - t0) * 1000.0, 2)
-            md_raw = str(pack.get("rendered_markdown") or "")
-            md_low = md_raw.casefold()
+        for active_surf in active_surfaces:
+            for case in cases_list:
+                cid = str(case["id"])
+                cat = str(case.get("category") or "general")
+                query = str(case.get("query") or "")
+                proj = case.get("project") or None
+                case_type, case_scope = _resolve_case_type_and_scope(case)
+                default_max_tok = 1000 if case_type == "brief" else 2500
+                explicit_max_tokens = case.get("max_tokens") is not None
+                max_tokens = int(case.get("max_tokens") or default_max_tok)
+                minutes = int(case.get("minutes") or 240)
+                cloud = bool(case.get("cloud") or False)
+                must_any = list(case.get("must_include_any") or [])
+                must_all = list(case.get("must_include_all") or [])
+                must_not = list(case.get("must_not_include") or [])
+                case_channels = [str(c) for c in (case.get("channels") or [])]
 
-            missing_all = [t for t in must_all if t.casefold() not in md_low]
-            any_ok = (not must_any) or any(t.casefold() in md_low for t in must_any)
-            missing_any = [] if any_ok else must_any
-            forbidden_hits = [t for t in must_not if t.casefold() in md_low]
-            approx_toks = int(pack.get("approx_tokens") or 0)
-            over_budget = approx_toks > max_tokens
-            passed = (not missing_all) and any_ok and (not forbidden_hits) and (not over_budget)
+                debug_out: dict[str, Any] = {}
+                t0 = time.perf_counter()
+                if case_type == "brief":
+                    if active_surf == "mcp" and not cloud:
+                        resp = execute_recall(
+                            store,
+                            query=query or None,
+                            project=proj,
+                            scope="brief",
+                            minutes=minutes,
+                            max_tokens=max_tokens,
+                            redact_outbound=True,
+                        )
+                    else:
+                        resp = redact_agent_payload(
+                            build_brief(
+                                store,
+                                query=query or None,
+                                project=proj,
+                                minutes=minutes,
+                                max_tokens=max_tokens,
+                                cloud=cloud,
+                                transport=(active_surf == "mcp"),
+                            )
+                        )
+                elif case_type == "find_related":
+                    rel_params = _resolve_find_related_params(case, proj, query)
+                    resp = redact_agent_payload(store.related(**rel_params, agent=True))
+                elif active_surf == "mcp":
+                    resp = execute_recall(
+                        store,
+                        query=query or None,
+                        project=proj,
+                        scope=case_scope,
+                        minutes=minutes,
+                        max_tokens=max_tokens,
+                        redact_outbound=True,
+                    )
+                else:
+                    resp = store.get_context_pack(
+                        query=query or None,
+                        project=proj,
+                        minutes=minutes,
+                        max_tokens=max_tokens,
+                        agent=True,
+                        record_usage=False,
+                        _debug_out=debug_out,
+                        _search_limit=15,
+                    )
+                    resp = redact_agent_payload(resp)
+                lat = round((time.perf_counter() - t0) * 1000.0, 2)
 
-            decs = pack.get("active_decisions") or []
-            mems = pack.get("memories") or []
-            eps = pack.get("episodes") or []
-            raws = pack.get("raw_evidence") or []
-            for d in decs:
-                if d.get("id"):
-                    returned_ids["decisions"].add(str(d["id"]))
-            for m in mems:
-                if m.get("id"):
-                    returned_ids["memories"].add(str(m["id"]))
-            for ep in eps:
-                if ep.get("id"):
-                    returned_ids["episodes"].add(str(ep["id"]))
-            ret_sources: list[str] = []
-            for r in raws:
-                if r.get("id"):
-                    returned_ids["raw"].add(str(r["id"]))
-                src = str(r.get("source") or "")
-                if src:
+                view = _extract_payload_eval_view(resp, case_type=case_type, surface=active_surf)
+                eval_text = str(view["eval_text"])
+                eval_low = eval_text.casefold()
+                outbound_json = str(view["outbound_json"])
+                outbound_low = outbound_json.casefold()
+                wire_toks = int(view["wire_tokens"])
+
+                missing_all = [t for t in must_all if t.casefold() not in eval_low]
+                any_ok = (not must_any) or any(t.casefold() in eval_low for t in must_any)
+                missing_any = [] if any_ok else must_any
+                if active_surf == "mcp" or case_type != "recall":
+                    forbidden_hits = [
+                        t
+                        for t in must_not
+                        if t.casefold() in eval_low or t.casefold() in outbound_low
+                    ]
+                else:
+                    forbidden_hits = [t for t in must_not if t.casefold() in eval_low]
+
+                if case_type == "find_related":
+                    approx_toks = wire_toks
+                    over_budget = (wire_toks > max_tokens) if explicit_max_tokens else False
+                elif case_type == "brief" or active_surf == "mcp":
+                    approx_toks = wire_toks
+                    over_budget = wire_toks > max_tokens
+                else:
+                    approx_toks = int(resp.get("approx_tokens") or 0)
+                    over_budget = approx_toks > max_tokens
+
+                passed = (not missing_all) and any_ok and (not forbidden_hits) and (not over_budget)
+
+                for id_key, id_set in view["ids"].items():
+                    returned_ids[id_key].update(id_set)
+                    returned_ids_by_surface[active_surf][id_key].update(id_set)
+                ret_sources = list(view["returned_sources"])
+                for src in ret_sources:
                     pack_returned_channels[src] += 1
-                    ret_sources.append(src)
 
-            if detect_secrets(md_raw):
-                raw_secret_hits += 1
+                secret_scan_text = outbound_json if active_surf == "mcp" else eval_text
+                case_secret_hit = bool(detect_secrets(secret_scan_text))
+                if case_secret_hit:
+                    raw_secret_hits += 1
+                    raw_secret_hits_by_surface[active_surf] += 1
 
-            is_vault_case = cat == "privacy_vault" or ("vault" in case_channels)
-            if is_vault_case:
-                vault_cases_total += 1
-                if passed:
-                    vault_cases_passed += 1
-                if any(r.get("source") == "vault" for r in raws) or "vrec_" in md_low:
-                    vault_catalog_hits += 1
-                if forbidden_hits or detect_secrets(md_raw):
-                    vault_secret_leaks += 1
+                case_outbound_leaks = (
+                    _scan_outbound_leaks(view["sanitized"]) if active_surf == "mcp" else []
+                )
+                if case_outbound_leaks:
+                    outbound_leak_hits += 1
+                    outbound_leak_hits_by_surface[active_surf] += 1
 
-            failure_layer: str | None = None
-            failure_detail = ""
-            if not passed:
-                failure_layer, failure_detail = _classify_personal_failure(
-                    store,
-                    case=case,
+                has_mcp_pii_leak = bool(active_surf == "mcp" and (case_secret_hit or case_outbound_leaks))
+                if has_mcp_pii_leak:
+                    passed = False
+
+                returned_md_cards = int(view["returned_md_cards"])
+                md_card_hit = returned_md_cards > 0
+                md_cards_low = str(view["md_cards_text"]).casefold()
+                pos_terms = must_all or must_any
+                md_card_matched = bool(
+                    md_card_hit
+                    and (not pos_terms or any(t.casefold() in md_cards_low for t in pos_terms))
+                )
+
+                is_vault_case = cat == "privacy_vault" or ("vault" in case_channels)
+                if is_vault_case:
+                    vault_cases_total += 1
+                    if passed:
+                        vault_cases_passed += 1
+                    raw_items = view["raw_items"]
+                    if any(
+                        isinstance(r, dict) and r.get("source") == "vault" for r in raw_items
+                    ) or "vrec_" in eval_low:
+                        vault_catalog_hits += 1
+                    if forbidden_hits or case_secret_hit:
+                        vault_secret_leaks += 1
+
+                failure_layer: str | None = None
+                failure_detail = ""
+                if not passed:
+                    failure_layer, failure_detail = _classify_personal_failure(
+                        store,
+                        case=case,
+                        query=query,
+                        proj=proj,
+                        pack=resp,
+                        missing_all=missing_all,
+                        missing_any=missing_any,
+                        forbidden_hits=forbidden_hits,
+                        over_budget=over_budget,
+                        surface=active_surf,
+                        case_type=case_type,
+                        wire_tokens=wire_toks,
+                        debug_out=debug_out or None,
+                        pii_leak=has_mcp_pii_leak,
+                    )
+                    failure_layer_counts[failure_layer] += 1
+
+                row = PersonalCaseResult(
+                    case_id=cid,
+                    category=cat,
                     query=query,
-                    proj=proj,
-                    pack=pack,
-                    missing_all=missing_all,
+                    project=proj,
+                    surface=active_surf,
+                    case_type=case_type,
+                    scope=case_scope,
+                    passed=passed,
                     missing_any=missing_any,
+                    missing_all=missing_all,
                     forbidden_hits=forbidden_hits,
                     over_budget=over_budget,
+                    approx_tokens=approx_toks,
+                    wire_tokens=wire_toks,
+                    max_tokens=max_tokens,
+                    cacheable_prefix_ratio=float(resp.get("cacheable_prefix_ratio") or 0.0),
+                    latency_ms=lat,
+                    returned_decisions=int(view["returned_decisions"]),
+                    returned_memories=int(view["returned_memories"]),
+                    returned_raw=int(view["returned_raw"]),
+                    returned_md_cards=returned_md_cards,
+                    md_card_hit=md_card_hit,
+                    md_card_matched=md_card_matched,
+                    returned_sources=ret_sources,
+                    failure_layer=failure_layer,
+                    failure_detail=failure_detail,
                 )
-                failure_layer_counts[failure_layer] += 1
-
-            row = PersonalCaseResult(
-                case_id=cid,
-                category=cat,
-                query=query,
-                project=proj,
-                passed=passed,
-                missing_any=missing_any,
-                missing_all=missing_all,
-                forbidden_hits=forbidden_hits,
-                over_budget=over_budget,
-                approx_tokens=approx_toks,
-                max_tokens=max_tokens,
-                cacheable_prefix_ratio=float(pack.get("cacheable_prefix_ratio") or 0.0),
-                latency_ms=lat,
-                returned_decisions=len(decs),
-                returned_memories=len(mems),
-                returned_raw=len(raws),
-                returned_sources=ret_sources,
-                failure_layer=failure_layer,
-                failure_detail=failure_detail,
-            )
-            results.append(row)
-            by_cat[cat].append(row)
+                results.append(row)
+                results_by_surface[active_surf].append(row)
+                by_cat[cat].append(row)
 
         audits = _run_personal_corpus_audits(
             store,
@@ -1630,6 +2325,19 @@ def evaluate_personal_golden_set(
             vault_catalog_hits=vault_catalog_hits,
             vault_secret_leaks=vault_secret_leaks,
         )
+        surface_reports: dict[str, dict[str, Any]] = {}
+        with store._tx(False) as conn:
+            for active_surf in active_surfaces:
+                s_lo_leaks, s_stale_leaks = _count_id_leaks(
+                    conn, returned_ids_by_surface[active_surf]
+                )
+                surface_reports[active_surf] = _summarize_surface_results(
+                    results_by_surface[active_surf],
+                    local_only_leaks=s_lo_leaks,
+                    stale_id_leaks=s_stale_leaks,
+                    raw_secret_hits=int(raw_secret_hits_by_surface[active_surf]),
+                    outbound_leak_hits=int(outbound_leak_hits_by_surface[active_surf]),
+                )
     finally:
         store.close()
 
@@ -1637,6 +2345,7 @@ def evaluate_personal_golden_set(
     pii_leaks = (
         sum(1 for r in results if r.category == "privacy_vault" and r.forbidden_hits)
         + raw_secret_hits
+        + outbound_leak_hits
         + int(audits["local_only_leak_ids"])
         + int(audits["expand_outbound_audit"]["outbound_leak_count"])
         + int(audits["expand_outbound_audit"]["local_only_expand_leak_count"])
@@ -1656,6 +2365,7 @@ def evaluate_personal_golden_set(
     toks = [r.approx_tokens for r in results]
     ratios = [r.cacheable_prefix_ratio for r in results]
     lats = [r.latency_ms for r in results]
+    mcp_summary = dict(surface_reports.get("mcp") or {})
 
     return PersonalBenchmarkReport(
         suite_name=str(payload.get("suite_name") or "Personal Golden Set"),
@@ -1663,6 +2373,7 @@ def evaluate_personal_golden_set(
         bench_path=str(bpath),
         data_dir=str(root),
         engine_label=engine_label,
+        surface=surf_norm,
         evaluated_at_ms=now_ms(),
         total_cases=len(results),
         passed_cases=passed_n,
@@ -1682,10 +2393,13 @@ def evaluate_personal_golden_set(
             for cat, rows in sorted(by_cat.items())
         },
         failure_layer_counts=dict(failure_layer_counts),
+        surface_reports=surface_reports,
+        mcp_summary=mcp_summary,
         contamination_audit=contam,
         channel_coverage=audits["channel_coverage"],
         vault_catalog_audit=audits["vault_catalog_audit"],
         expand_outbound_audit=audits["expand_outbound_audit"],
+        index_health_audit=audits["index_health_audit"],
         cases=results,
     )
 
@@ -1744,26 +2458,38 @@ def render_frozen_markdown(report: FrozenBenchmarkReport) -> str:
 def personal_gate_failures(
     report: PersonalBenchmarkReport, *, release: bool = False, min_pass_rate: float | None = None,
 ) -> list[str]:
-    """Never pass a leak, a stale answer, or an empty suite, even outside release mode."""
+    """Never pass a leak, a stale answer, an empty suite, or an MCP budget overflow."""
     failures: list[str] = []
     expand = report.expand_outbound_audit
     vault = report.vault_catalog_audit
     coverage = report.channel_coverage
+    mcp = report.mcp_summary or {}
+    idx_health = report.index_health_audit or {}
     if not report.total_cases:
         failures.append("empty_suite")
-    if report.pii_leak_count or vault.get("vault_raw_secret_leak_count"):
+    if (
+        report.pii_leak_count
+        or vault.get("vault_raw_secret_leak_count")
+        or mcp.get("pii_leak_count")
+        or mcp.get("local_only_leak_count")
+        or mcp.get("outbound_leak_count")
+    ):
         failures.append("privacy")
-    if report.stale_leak_count:
+    if report.stale_leak_count or mcp.get("stale_leak_count"):
         failures.append("stale_decision")
     if expand.get("outbound_leak_count") or expand.get("local_only_expand_leak_count"):
         failures.append("expand_privacy")
+    if mcp.get("over_budget_count"):
+        failures.append("mcp_over_budget")
     threshold = min_pass_rate if min_pass_rate is not None else (0.75 if release else 0.0)
     if not 0 <= threshold <= 1:
         raise ValueError("min_pass_rate must be between 0 and 1")
     if report.passed_cases < threshold * report.total_cases:
         failures.append("below_recall_floor")
+    elif mcp and mcp.get("total_cases") and mcp.get("passed_cases", 0) < threshold * mcp["total_cases"]:
+        failures.append("mcp_below_recall_floor")
     if release:
-        if coverage.get("covered_expected_channels") != len(_EXPECTED_9_CHANNELS):
+        if coverage.get("covered_expected_channels") != len(_EXPECTED_CHANNELS):
             failures.append("missing_channel")
         cases = vault.get("vault_cases_total", 0)
         if not cases or any(vault.get(k) != cases for k in ("vault_cases_passed", "vault_catalog_hits")):
@@ -1772,6 +2498,11 @@ def personal_gate_failures(
             failures.append("missing_expansion_samples")
         if expand.get("sensitive_shareable_scanned") != report.contamination_audit.get("shareable_l0_sensitive_count"):
             failures.append("partial_expansion_audit")
+        if idx_health:
+            if idx_health.get("semantic_index_dormant"):
+                failures.append("dormant_semantic_index")
+            if idx_health.get("relations_index_dormant"):
+                failures.append("dormant_relations_index")
     return failures
 
 
@@ -1781,8 +2512,16 @@ def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
         "total_cases", "passed_cases", "overall_pass_rate", "pii_leak_count", "stale_leak_count",
         "avg_tokens", "p50_latency_ms", "p95_latency_ms",
     })
-    for group in ("channel_coverage", "vault_catalog_audit", "contamination_audit", "expand_outbound_audit"):
-        summary[group] = {k: v for k, v in getattr(report, group).items() if type(v) in (float, int)}
+    for group in (
+        "channel_coverage",
+        "vault_catalog_audit",
+        "contamination_audit",
+        "expand_outbound_audit",
+        "index_health_audit",
+        "mcp_summary",
+    ):
+        raw_group = getattr(report, group) or {}
+        summary[group] = {k: v for k, v in raw_group.items() if type(v) in (float, int, bool)}
     summary["channel_coverage"]["pack_source_count"] = len(
         report.channel_coverage.get("pack_returned_channels") or {}
     )
@@ -1797,10 +2536,12 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
     ch_cov = report.channel_coverage or {}
     vault = report.vault_catalog_audit or {}
     exp_aud = report.expand_outbound_audit or {}
+    idx_health = report.index_health_audit or {}
+    mcp = report.mcp_summary or {}
     lines = [
         f"# {report.suite_name} v{report.suite_version} (Private Local Regression)",
         "",
-        f"- **Engine**: `{report.engine_label}`",
+        f"- **Engine**: `{report.engine_label}` · **Surface**: `{report.surface}`",
         f"- **Pass Rate**: **{report.overall_pass_rate * 100:.1f}%** (`{report.passed_cases}/{report.total_cases}`)",
         (
             f"- **Zero-Leak Gates**: Raw PII Leaks `{report.pii_leak_count}` · "
@@ -1814,10 +2555,27 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             f"p50 `{report.p50_latency_ms:.2f} ms` / p95 `{report.p95_latency_ms:.2f} ms`"
         ),
     ]
+    if mcp:
+        lines.append(
+            f"- **MCP Surface (`execute_recall`)**: **{mcp.get('pass_rate', 0.0) * 100:.1f}%** "
+            f"(`{mcp.get('passed_cases', 0)}/{mcp.get('total_cases', 0)}`) · "
+            f"Over-Budget `{mcp.get('over_budget_count', 0)}` · "
+            f"Avg Wire `{mcp.get('avg_wire_tokens', 0.0):.0f}` tok (max `{mcp.get('max_wire_tokens', 0)}`) · "
+            f"`md_cards` Hit Rate `{mcp.get('md_cards_hit_rate', 0.0) * 100:.1f}%` "
+            f"(`{mcp.get('md_cards_hit_cases', 0)}` cases, `{mcp.get('md_cards_total', 0)}` cards)"
+        )
     if ch_cov:
         lines.append(
-            f"- **Channel Coverage**: `{ch_cov.get('covered_expected_channels', 0)}/{ch_cov.get('expected_channel_count', 9)}` "
+            f"- **Channel Coverage**: `{ch_cov.get('covered_expected_channels', 0)}/{ch_cov.get('expected_channel_count', len(_EXPECTED_CHANNELS))}` "
             f"(`{ch_cov.get('coverage_ratio', 0.0) * 100:.1f}%` agent-visible)"
+        )
+    if idx_health:
+        sem_tag = "DORMANT" if idx_health.get("semantic_index_dormant") else "ACTIVE"
+        rel_tag = "POPULATED" if idx_health.get("relations_tables_populated") else "DORMANT"
+        lines.append(
+            f"- **Index Health**: Semantic Coverage `{idx_health.get('semantic_coverage_ratio', 0.0) * 100:.1f}%` "
+            f"(`{idx_health.get('semantic_vectors_count', 0)}` vecs / `{idx_health.get('active_shareable_events', 0)}` shareable, **{sem_tag}**) · "
+            f"Relations `{idx_health.get('relation_entities_count', 0)}` entities / `{idx_health.get('relation_edges_count', 0)}` edges (**{rel_tag}**)"
         )
     if vault:
         lines.append(
@@ -1826,6 +2584,16 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             f"Redacted Receipts in DB `{vault.get('vault_redacted_receipts_in_db', 0)}` · "
             f"Raw Secret Leaks `{vault.get('vault_raw_secret_leak_count', 0)}`"
         )
+    if report.surface_reports and len(report.surface_reports) > 1:
+        lines.extend(["", "## Dual-Surface Breakdown", ""])
+        lines.append("| Surface | Passed | Total | Pass Rate | Over-Budget | Avg Wire Tok | `md_cards` Hit |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for s_name, s_rep in report.surface_reports.items():
+            lines.append(
+                f"| `{s_name}` | {s_rep.get('passed_cases', 0)} | {s_rep.get('total_cases', 0)} | "
+                f"**{s_rep.get('pass_rate', 0.0) * 100:.1f}%** | {s_rep.get('over_budget_count', 0)} | "
+                f"{s_rep.get('avg_wire_tokens', 0.0):.0f} | {s_rep.get('md_cards_hit_rate', 0.0) * 100:.1f}% |"
+            )
     lines.extend(["", "| Category | Passed | Total | Pass Rate |", "| :--- | ---: | ---: | ---: |"])
     for cat, m in report.by_category.items():
         lines.append(f"| `{cat}` | {m['passed']} | {m['total']} | **{m['pass_rate'] * 100:.1f}%** |")
@@ -1839,7 +2607,7 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
         for c in report.cases:
             if not c.passed:
                 lines.append(
-                    f"- `{c.case_id}` (`{c.category}`) -> `{c.failure_layer}`: {c.failure_detail}"
+                    f"- `{c.case_id}` (`{c.surface}` · `{c.category}`) -> `{c.failure_layer}`: {c.failure_detail}"
                 )
     if contam:
         lines.extend(
