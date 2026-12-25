@@ -7,6 +7,7 @@
  * the extension reliably claims its `extension_token` across alarms, popup opens, or blind-fill polls.
  */
 
+import { isLocalHub } from './local_hub';
 import type { KeyValueStorage } from './spool';
 
 export const PENDING_PAIR_STORAGE_KEY = 'context_hub_vault_pending_pair_v1';
@@ -39,9 +40,8 @@ export class VaultPairingStore {
     const rec = raw as Record<string, unknown>;
     const pairId = typeof rec.pairId === 'string' ? rec.pairId.trim() : '';
     const baseUrl = typeof rec.baseUrl === 'string' ? rec.baseUrl.trim() : '';
-    const approveUrl = typeof rec.approveUrl === 'string' ? rec.approveUrl.trim() : '';
     const expiresAt = typeof rec.expiresAt === 'number' ? rec.expiresAt : 0;
-    if (!pairId || !baseUrl || !Number.isFinite(expiresAt)) {
+    if (!pairId || !isLocalHub(baseUrl) || !Number.isFinite(expiresAt)) {
       await this.clear();
       return null;
     }
@@ -52,7 +52,7 @@ export class VaultPairingStore {
     return {
       pairId,
       baseUrl,
-      approveUrl: approveUrl || `${baseUrl}/#/vault?pair=${encodeURIComponent(pairId)}`,
+      approveUrl: `${baseUrl}/#/vault?pair=${encodeURIComponent(pairId)}`,
       expiresAt,
     };
   }
@@ -89,7 +89,7 @@ export class VaultPairingStore {
     const doFetch = opts.fetchFn ?? fetch;
     try {
       const resp = await doFetch(`${state.baseUrl}/api/vault/extension/pair/claim`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pair_id: state.pairId }),
       });

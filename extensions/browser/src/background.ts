@@ -12,7 +12,6 @@
 import {
   canonicalizeUrl,
   extractDomain,
-  isDomainBlocked,
   redactInlineSecrets,
   sanitizeActiveTabPayload,
   stableShortHash,
@@ -29,6 +28,7 @@ import {
   type RelatedResponse,
 } from './types';
 import { attributeTab, captureContext, newVisitId, pageRef } from './page_evidence';
+import { hubEndpoints, isLocalHub } from './local_hub';
 import { VaultPairingStore } from './vault_pairing';
 import { changeReader, hasReaderAccess, readerController } from './store/controller';
 import { activeReader, damaged, readerPopup, readerSettings, readerVisibility, WEB_ORIGINS } from './store/policy';
@@ -40,7 +40,6 @@ const FLUSH_ALARM = 'context_hub_spool_flush';
 const PAIR_CLAIM_ALARM = 'context_hub_vault_pair_claim';
 const CONTEXT_MENU_CLIP_ID = 'raw-memory-clip-selection';
 const CONTEXT_MENU_NOTE_ID = 'raw-memory-note';
-const FALLBACK_URLS = ['http://127.0.0.1:8765', 'http://127.0.0.1:8741'];
 const storageAdapter = chromeLocalStorageAdapter();
 const spool = new EventSpool(storageAdapter);
 let pairingStore: VaultPairingStore;
@@ -55,7 +54,6 @@ if (__READER_STORE__) {
 
 const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
 const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
-const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:8765';
 
 let signalRevision = 0;
 let windowFocused = false;
@@ -81,13 +79,6 @@ function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, stri
     headers['X-RawMemory-Extension-Token'] = extTok;
   }
   return headers;
-}
-
-async function resolveVaultWorkbenchUrls(settings: ExtensionSettings): Promise<string[]> {
-  const configured = (settings.hubUrl || '').trim().replace(/\/$/, '');
-  return Array.from(
-    new Set([configured, ...FALLBACK_URLS].filter(Boolean)),
-  );
 }
 
 async function clearPairClaimPoll(): Promise<void> {
@@ -210,27 +201,10 @@ async function checkEndpointHealth(baseUrl: string): Promise<boolean> {
 }
 
 async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string | null> {
-  const primary = settings.hubUrl.replace(/\/$/, '');
-  if (await checkEndpointHealth(primary)) {
-    return primary;
-  }
-  for (const fallback of FALLBACK_URLS) {
-    if (fallback !== primary && (await checkEndpointHealth(fallback))) {
-      return fallback;
-    }
+  for (const endpoint of hubEndpoints(settings.hubUrl)) {
+    if (await checkEndpointHealth(endpoint)) return endpoint;
   }
   return null;
-}
-
-function resolveActiveTabWorkbenchUrls(settings: ExtensionSettings): string[] {
-  const configured = (settings.hubUrl || '').trim().replace(/\/$/, '');
-  const urls: string[] = [];
-  // Never fall back to standalone Hub (:8741) for active-tab telemetry; Vault Workbench owns this endpoint.
-  if (configured && !/:8741(?:\/|$)/.test(configured)) {
-    urls.push(configured);
-  }
-  urls.push(WORKBENCH_DEFAULT_URL);
-  return Array.from(new Set(urls));
 }
 
 export async function reportActiveTabToHub(
@@ -256,7 +230,7 @@ export async function reportActiveTabToHub(
   if (!payload) {
     return { ok: false, skipped: true, reason: 'blocked_or_invalid' };
   }
-  const endpoints = resolveActiveTabWorkbenchUrls(settings);
+  const endpoints = hubEndpoints(settings.hubUrl, true);
   const timeoutSignal =
     typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
       ? () => AbortSignal.timeout(ACTIVE_TAB_FETCH_TIMEOUT_MS)
@@ -265,7 +239,7 @@ export async function reportActiveTabToHub(
     try {
       const signal = timeoutSignal();
       const resp = await fetchFn(`${base}/api/v2/browser/active-tab`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', credentials: 'omit',
         headers: vaultExtensionHeaders(settings),
         body: JSON.stringify(payload),
         ...(signal ? { signal } : {}),
@@ -389,13 +363,12 @@ function allowed(settings: ExtensionSettings, ev: BrowserRawEvent) {
   return settings.enabled === true && mayDeliver(ev, settings);
 }
 
-const LOCAL_HUB = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 
 // Reuse the alarm. Signal recent contact even when no page qualifies for capture.
 // No identifiers, tab data, or pairing credentials. Never follow a redirect.
 export async function reportPresence(settings: ExtensionSettings, fetchFn: typeof fetch = fetch) {
   const base = settings.hubUrl.replace(/\/$/, '');
-  if (settings.enabled && LOCAL_HUB.test(base)) {
+  if (settings.enabled && isLocalHub(base)) {
     await fetchFn(base + '/api/v2/health?client=browser-mv3', {
       method: 'GET', cache: 'no-store', credentials: 'omit', redirect: 'error',
       headers: { 'X-RawMemory-Client': 'browser-mv3' },
@@ -409,11 +382,8 @@ export async function postBatchToHub(
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
 ): Promise<BatchPostResult> {
-  const primary = settings.hubUrl.replace(/\/$/, '');
-  if (!LOCAL_HUB.test(primary)) {
-    return { ok: false, rejected: true, status: 'invalid_endpoint' };
-  }
-  const endpoints = FALLBACK_URLS.includes(primary) ? new Set([primary, ...FALLBACK_URLS]) : [primary];
+  const endpoints = hubEndpoints(settings.hubUrl);
+  if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
   for (const base of endpoints) {
     if (__READER_STORE__) {
       const current = await loadSettings();
@@ -426,7 +396,7 @@ export async function postBatchToHub(
     let resp: Response;
     try {
       resp = await fetchFn(base + '/api/v2/events/batch', {
-        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
+        method: 'POST', redirect: 'manual', credentials: 'omit', signal: AbortSignal.timeout(8000),
         headers: authHeaders(settings), body: JSON.stringify({ events }),
       });
     } catch (error) {
@@ -482,15 +452,9 @@ export async function revokeEventFromHub(params: {
   }
   const { removed: removedFromSpool, needsReceipt } = await params.spool.withdraw(sourceId);
   const fetchFn = params.fetchFn || fetch;
-  const endpoints = Array.from(
-    new Set(
-      [
-        (params.activeHubUrl || '').trim().replace(/\/$/, ''),
-        (params.settings.hubUrl || '').trim().replace(/\/$/, ''),
-        ...FALLBACK_URLS,
-      ].filter(Boolean),
-    ),
-  );
+  const endpoints = hubEndpoints(params.settings.hubUrl);
+  const active = (params.activeHubUrl || '').trim().replace(/\/$/, '');
+  if (endpoints.includes(active) && endpoints[0] !== active) endpoints.reverse();
   const payload = {
     source: params.source || 'browser',
     connector: params.connector || 'browser-mv3',
@@ -498,7 +462,6 @@ export async function revokeEventFromHub(params: {
   };
   let hubReachable = false;
   for (const base of endpoints) {
-    if (!LOCAL_HUB.test(base) || (__READER_STORE__ && !FALLBACK_URLS.includes(base))) continue;
     try {
       const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
         method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8000),
@@ -735,13 +698,14 @@ async function handleActiveSelectionClipCommand(
   const fallbackText = (selectionTextOverride || '').trim();
   if (!fallbackText || !tab.url) return;
   const settings = await loadSettings();
-  if (!settings.enabled || isDomainBlocked(tab.url, settings.blockedDomains) || feedSite(tab.url)) return;
+  if (!admissible(tab.url, settings) || feedSite(tab.url)) return;
   const ev = buildFallbackActiveClipEvent({
     url: tab.url,
     title: tab.title,
     selectionText: fallbackText,
     privacyTier: settings.clipPrivacyTier || 'auto',
   });
+  if (!allowed(settings, ev)) return;
   await attributeTab(ev, tab, undefined, settings.browserLabel);
   const postRes = await postBatchToHub(settings, [ev]);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
@@ -765,7 +729,7 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
   try {
     const norm = canonicalizeUrl(url);
     const endpoint = `${activeUrl}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
-    const resp = await fetch(endpoint, { headers: authHeaders(settings) });
+    const resp = await fetch(endpoint, { headers: authHeaders(settings), redirect: 'error', credentials: 'omit' });
     if (!resp.ok) {
       return { items: [], hubOnline: false };
     }
@@ -977,7 +941,7 @@ async function pollAndApplyPendingBlindFill(
       error: '请先在插件弹窗点击「授权自动填表」完成一次绑定',
     };
   }
-  const endpoints = await resolveVaultWorkbenchUrls(settings);
+  const endpoints = hubEndpoints(settings.hubUrl);
   let activeBase = '';
   interface PulledBlindGrantResponse {
     ok?: boolean;
@@ -991,7 +955,7 @@ async function pollAndApplyPendingBlindFill(
   for (const base of endpoints) {
     try {
       const resp = await fetch(`${base}/api/vault/grants/pull`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', credentials: 'omit',
         headers: vaultExtensionHeaders(settings),
         body: JSON.stringify({ current_origin: currentOrigin, actor: 'mv3_blind_fill' }),
       });
@@ -1032,7 +996,7 @@ async function pollAndApplyPendingBlindFill(
   const skippedFields = Array.isArray(fillRes.skippedFields) ? (fillRes.skippedFields as string[]) : [];
   if (pulled.grant_id && activeBase) {
     void fetch(`${activeBase}/api/vault/grants/receipt`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error', credentials: 'omit',
       headers: vaultExtensionHeaders(settings),
       body: JSON.stringify({
         grant_id: pulled.grant_id,
@@ -1320,7 +1284,7 @@ async function desktopMessage(
     case 'VAULT_PAIR_STATUS': {
       await tryClaimPendingPair();
       const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
-      const endpoints = await resolveVaultWorkbenchUrls(settings);
+      const endpoints = hubEndpoints(settings.hubUrl);
       interface PairStatusResp {
         paired?: boolean;
         matched_origin?: boolean;
@@ -1331,7 +1295,7 @@ async function desktopMessage(
       for (const base of endpoints) {
         try {
           const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error', credentials: 'omit',
             headers: vaultExtensionHeaders(settings),
             body: '{}',
           });
@@ -1370,12 +1334,12 @@ async function desktopMessage(
         }
       }
       const settings = await loadSettings();
-      const endpoints = await resolveVaultWorkbenchUrls(settings);
+      const endpoints = hubEndpoints(settings.hubUrl);
       let started: { pair_id?: string; approve_url?: string; baseUrl?: string } | null = null;
       for (const base of endpoints) {
         try {
           const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error', credentials: 'omit',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ label: 'Read for Agent' }),
           });
@@ -1394,7 +1358,7 @@ async function desktopMessage(
         sendResponse({ ok: false, error: '无法连接本地 Raw Memory Workbench (:8765)，请先打开 Raw Memory.app' });
         return;
       }
-      const approveUrl = started.approve_url || `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
+      const approveUrl = `${started.baseUrl}/#/vault?pair=${encodeURIComponent(started.pair_id)}`;
       await pairingStore.save({
         pairId: started.pair_id,
         baseUrl: started.baseUrl,
@@ -1453,14 +1417,12 @@ async function desktopMessage(
         return;
       }
       const settings = await loadSettings();
-      const endpoints = Array.from(
-        new Set(['http://127.0.0.1:8765', settings.hubUrl.replace(/\/$/, ''), ...FALLBACK_URLS]),
-      );
+      const endpoints = hubEndpoints(settings.hubUrl);
       let redeemed: { ok?: boolean; fields?: Record<string, unknown>; bound_origin?: string; detail?: string } | null = null;
       for (const base of endpoints) {
         try {
           const resp = await fetch(`${base}/api/vault/grants/redeem`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error', credentials: 'omit',
             headers: vaultExtensionHeaders(settings),
             body: JSON.stringify({
               grant_token: token,

@@ -1602,3 +1602,37 @@ it('keeps undo available while an old dismissal timer fires and requires a delet
     vi.unstubAllGlobals();
   }
 });
+
+describe('configured Hub boundaries', () => {
+  it.each([
+    ['https://remote.example', []],
+    ['http://127.0.0.1:9876/', ['http://127.0.0.1:9876']],
+  ] as const)('keeps reports and withdrawals scoped to %s', async (hubUrl, expected) => {
+    const settings = { ...DEFAULT_SETTINGS, hubUrl, vaultExtensionToken: 'fixture' };
+    const calls: string[] = [];
+    const options: Array<RequestInit | undefined> = [];
+    const fetchFn: typeof fetch = async (url, init) => {
+      calls.push(String(url));
+      options.push(init);
+      throw new Error('offline');
+    };
+    resetActiveTabStateForTest();
+    await reportActiveTabToHub(settings, { url: 'https://docs.example/topic' }, fetchFn);
+    expect(calls.splice(0)).toEqual(expected.map(base => base + '/api/v2/browser/active-tab'));
+    await revokeEventFromHub({
+      settings, spool: new EventSpool(memoryStorage()), sourceId: 'fixture',
+      activeHubUrl: 'http://127.0.0.1:9877', fetchFn,
+    });
+    expect(calls).toEqual(expected.map(base => base + '/api/v2/events/revoke'));
+    for (const init of options) expect(init).toMatchObject({ credentials: 'omit', redirect: 'error' });
+  });
+
+  it('discards an invalid saved pairing target before attempting a claim', async () => {
+    const store = new VaultPairingStore(memoryStorage());
+    const fetchFn = vi.fn(async () => new Response('{}'));
+    await store.save({ pairId: 'test', baseUrl: 'https://remote.example', approveUrl: '', expiresAt: 1000 });
+    await store.claim({ onPaired: vi.fn(), now: 10, fetchFn });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(await store.load(10)).toBeNull();
+  });
+});
