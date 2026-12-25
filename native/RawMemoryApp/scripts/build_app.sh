@@ -115,17 +115,30 @@ cat > "${CONTENTS}/Info.plist" <<EOF
 </plist>
 EOF
 
+# Hardened-Runtime TCC entitlements (required so macOS tccd allows EventKit / AppleEvents)
+ENTITLEMENTS_PATH="${APP_SRC_DIR}/RawMemoryApp.entitlements"
+if [[ ! -f "${ENTITLEMENTS_PATH}" ]]; then
+  echo "[RawMemoryApp] ERROR: Missing entitlements plist at ${ENTITLEMENTS_PATH}" >&2
+  exit 1
+fi
+plutil -lint "${ENTITLEMENTS_PATH}" >/dev/null
+
 # Code signing: default to ad-hoc "-" unless SIGN_IDENTITY is explicitly set by release tooling
 IDENTITY="${SIGN_IDENTITY:--}"
 if [[ -n "${IDENTITY}" && "${IDENTITY}" != "-" ]]; then
   echo "[RawMemoryApp] Signing with identity: ${IDENTITY}"
-  codesign --force --deep --options runtime --sign "${IDENTITY}" "${APP_BUNDLE}"
+  codesign --force --deep --options runtime --entitlements "${ENTITLEMENTS_PATH}" --sign "${IDENTITY}" "${APP_BUNDLE}"
 else
   echo "[RawMemoryApp] Signing ad-hoc (-)"
-  codesign --force --deep --sign - "${APP_BUNDLE}"
+  codesign --force --deep --entitlements "${ENTITLEMENTS_PATH}" --sign - "${APP_BUNDLE}"
 fi
 
 codesign --verify --deep --strict "${APP_BUNDLE}"
+EMBEDDED_ENTITLEMENTS="$(codesign -d --entitlements - --xml "${APP_BUNDLE}" 2>/dev/null || codesign -d --entitlements :- "${APP_BUNDLE}" 2>/dev/null || true)"
+if [[ "${EMBEDDED_ENTITLEMENTS}" != *"com.apple.security.personal-information.calendars"* ]]; then
+  echo "[RawMemoryApp] ERROR: Signed bundle missing required calendar entitlement" >&2
+  exit 1
+fi
 echo "[RawMemoryApp] Built & verified: ${APP_BUNDLE}"
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
