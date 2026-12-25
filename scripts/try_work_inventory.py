@@ -260,7 +260,7 @@ def create_trial(
         notice = (
             "本机回放 · 来源只读，已关闭派发。退出服务后清除试用修改。"
             if source
-            else "本机演练 · 虚构资料，模拟派发。先打开 POND-87，试试交回原会话。"
+            else "本机演练 · 虚构资料，模拟派发。打开 POND-87 后点「预览交接」。"
         )
     if not key:
         raise ValueError("Missing local trial key")

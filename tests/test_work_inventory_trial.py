@@ -360,7 +360,12 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   await click("[data-td=tools]");
   await click("[data-td=coverage]");
   await click("dialog [data-td=close]");
+  // Closing a pending read must release its UI, even if the server never replies.
+  await click("[data-td=brief]");
+  assert.match(find("dialog").textContent,/Scoped meeting/);
   finish(); await tick();
+  assert.match(find("dialog").textContent,/Scoped meeting/);
+  await click("dialog [data-td=close]");
   assert(!find("dialog[open]"));
   assert.equal(scopedCalls,4);
   assert.equal(globalCalls+batches,2);
@@ -489,6 +494,25 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   assert.deepEqual(changes,["middle","last","first"]);
   await click('[data-mode=all]');
   assert.ok(find("#td-work [data-td=reopen]"));
+  const previous=find("#td-work .td-detail");
+  const field=find("#td-search");
+  field.value=chosen();
+  field.dispatchEvent(new w.Event("input",{bubbles:true}));
+  await tick();
+  assert.equal(find("#td-work .td-detail"),previous,"stable selection must preserve detail");
+  const fetch=w.fetch;
+  w.fetch=async (path,opts)=>path.includes("/leads")?{ok:false,status:403,json:async()=>({})}:fetch(path,opts);
+  await click("[data-td=tools]");
+  await click("[data-td=leads]");
+  assert.match(find("dialog").textContent,/无权访问/);
+  assert.doesNotMatch(find("dialog").textContent,/正在核对/);
+  await click("dialog [data-td=close]");
+  w.fetch=async (path,opts)=>path.endsWith("?history=true")?{ok:false,status:403,json:async()=>({})}:fetch(path,opts);
+  w.closeWorkInventory(); w.openWorkInventory(); await tick();
+  await click("[data-td=tools]");
+  await click("[data-td=leads]");
+  assert.match(find("dialog").textContent,/请先读取事项清单/);
+  assert.ok(find("dialog [data-td=reload]"));
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>w.close());
 """
     subprocess.run(

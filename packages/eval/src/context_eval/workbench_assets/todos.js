@@ -159,7 +159,7 @@
       (a.due_ms||Infinity)-(b.due_ms||Infinity) || b.last_ms-a.last_ms);
     return items;
   }
-  function paintList({pick=true,reset=false}={}) {
+  function paintList({pick=true,reset=false,preserveDetail=false}={}) {
     if (!data || !$("#td-list")) return;
     const all=shown(), items=visibleCards(all);
     const tabs=[["open","待处理"],["verify","待核实"],["all","全部"]];
@@ -192,7 +192,7 @@
       list.innerHTML=loading(empty);
     }
     list.scrollTop=pos;
-    if (pick) showDetail(selected);
+    if (pick && !(preserveDetail && current && current.id===selected)) showDetail(selected);
   }
   function stamp() {
     const d=data;
@@ -213,6 +213,7 @@
       ++focus;
       data=null; current=null; selected=null;
       root.classList.remove("td-picked");
+      dismiss();
       layout();
       $("#td-list").innerHTML=loading("没能读取清单。")+button("reload","重试","tonal");
       $("#td-work").innerHTML=loading(err.message);
@@ -353,11 +354,12 @@
         <p class="td-quote">${e(q.quote)}</p>
         ${reply(q)}
         <div class="td-links"><span>${e(q.provider||source(q.source))}${q.session_id?" · "+e(q.session_id.slice(-8)):""}${q.mode==="proposal"?" · Agent 建议":""}${q.inferred?" · 项目待核":""}</span>
-          ${button("evidence","原文","text md-btn--compact",`data-i="${i}"`)}
+          <details class="td-originals"><summary>原文与上下文</summary>
+          <div class="td-actions">${button("evidence","查看原文","tonal",`data-i="${i}"`)}
           ${q.session_ref&&q.source==="ai_chat"?button("exchange","前后文","text md-btn--compact",`data-i="${i}"`):""}
           ${root.dataset.trial?"":`<button class="md-btn md-btn--text md-btn--compact" data-action="jump-source" data-source="${e(q.source)}" data-event-id="${e(q.id)}" data-session-id="${e(q.session_id)}" type="button">${q.session_id?"原会话":"来源"}</button>`}
-          ${q.related.map((r,j)=>button("related",r.contradicts?"反驳证据":q.response&&j===0?"答复全文":"相关原文","text md-btn--compact",`data-i="${i}" data-j="${j}"`)).join("")}
-        </div></li>`).join("")}</ol></section>`;
+          ${q.related.map((r,j)=>button("related",(r.contradicts?"反驳证据":q.response&&j===0?"答复全文":"相关原文")+(q.related.length>1?" "+(j+1):""),"text md-btn--compact",`data-i="${i}" data-j="${j}"`)).join("")}
+        </div></details></div></li>`).join("")}</ol></section>`;
   }
   function originalCheck(c,incomplete) {
     if (c.status!=="agent" || c.unavailable || incomplete) return "";
@@ -417,7 +419,8 @@
     if (!box) return;
     stopComparison();
     ++dialogRun;
-    modalTask=current;
+    // Keep the version the user actually saw, even while a running task polls.
+    if (!box.open) modalTask=current;
     box.innerHTML=`<div class="td-between td-dhead"><h2 id="td-dialog-title">${e(label)}</h2>
       ${button("close","关闭","text")}</div><div class="td-dbody">${body}</div>
       <div role="alert" id="td-problem" hidden></div>
@@ -544,6 +547,10 @@
   const leadTypes = {independent:"模型线索",long:"较长记录",question:"单次追问",report:"单独的交付说法",hold:"尚未匹配事项的暂停要求"};
   let leads=null;
   async function reviewLeads(group="",offset=0,scope=leads?.scope||{query,project,kind}) {
+    if (!data) {
+      modal("查漏",loading("请先读取事项清单。"),button("reload","重试","tonal"));
+      return;
+    }
     const key=modal("查漏",loading("正在核对记录版本和可见范围…"));
     const filtered=scope.query||scope.project||scope.kind;
     const result=filtered?await api("/leads/search",{group,offset,...scope})
@@ -592,7 +599,9 @@
   }
   async function flagLead(i) {
     const quote=$("#td-quote").value.trim();
+    const run=epoch;
     const result=await api("/leads/"+leads.items[i].key+"/flag",{quote});
+    if (run!==epoch || STATE.tab!=="todos") return;
     dismiss(); selected=result.id; mode="verify"; project=filter=kind=query="";
     root.classList.add("td-picked");
     await reload({keep:true});
@@ -679,7 +688,7 @@
       return;
     }
     if (key!==dialogRun || c.id!==selected) {
-      await api(taskPath(c.id)+"/discard",{token:result.token});
+      await api(taskPath(c.id)+"/discard",{token:result.token}).catch(()=>{});
       return;
     }
     const packet=JSON.parse(result.material.slice(result.material.indexOf("\n{")+1));
@@ -712,13 +721,16 @@
     } catch(err) {
       if (key===dialogRun) modal("请核对派发状态",`<p class="td-warning">${e(err.message)}</p>
         <p>请先查看执行记录。系统不会重发或切换会话。</p>`,button("reload","刷新清单","tonal"));
+      else if (STATE.tab==="todos") notice("派发状态未确认。请先核对执行记录，避免重复发送。",true);
       return;
     }
     if (key===dialogRun) dismiss();
     if (STATE.tab==="todos") await reload({keep:true});
   }
   async function reconcile(c,dispatch,checked_by_owner) {
+    const run=epoch;
     await api(taskPath(c.id)+"/reconcile",{version:c.version,dispatch,checked_by_owner});
+    if (run!==epoch || STATE.tab!=="todos") return;
     dismiss(); await reload({keep:true});
   }
   const briefLabels={
@@ -759,8 +771,9 @@
     const key=modal("先看近期答复",loading("正在核对双方原文和后续变化…"));
     let page;
     try { page=await api("/reviews",scope?{project:scope}:{}); }
-    catch(err) { if (key===dialogRun && scope===project) reviewStatus(err.message); return; }
-    if (key!==dialogRun || scope!==project) return;
+    catch(err) { if (key===dialogRun) reviewStatus(err.message); return; }
+    if (key!==dialogRun) return;
+    if (scope!==project) return reviewStatus("当前项目已变化，请重新核对。");
     if (page.state==="paused") return reviewStatus("已暂停读取，恢复后请重新核对。");
     if (page.state==="needs_scan")
       return reviewStatus("清单尚未整理完或有新记录。请返回事项，整理或更新清单后再看。");
@@ -786,8 +799,9 @@
     const key=modal("核对近期答复",loading("正在检查是否有更新…"));
     let page;
     try { page=await api("/reviews",scope?{project:scope}:{}); }
-    catch(err) { if (key===dialogRun && scope===project) reviewStatus(err.message); return; }
-    if (key!==dialogRun || scope!==project) return;
+    catch(err) { if (key===dialogRun) reviewStatus(err.message); return; }
+    if (key!==dialogRun) return;
+    if (scope!==project) return reviewStatus("当前项目已变化，请重新核对。");
     const matches=page.state==="ready" && page.items.some(x=>
       x.task_id===row.task_id && x.version===row.version && x.project===row.project &&
       ["request","reply"].every(k=>x[k].id===row[k].id && x[k].stamp===row[k].stamp));
@@ -1157,7 +1171,11 @@
       case "close": dismiss(); break;
       case "reload": dismiss(); await reload({keep:true}); break;
       case "sync": await scan(); break;
-      case "restart": dismiss(); await scan(true); break;
+      case "restart":
+        modal("重新核对清单","<p>将从头整理近 30 天的记录，保留手动纠正。核对可能需要几分钟。</p>",
+          footer("confirm-restart","开始核对"));
+        break;
+      case "confirm-restart": dismiss(); await scan(true); break;
       case "brief": void showBrief(d.from==="brief"?briefProject:project,briefItems[d.return]).catch(alertError); break;
       case "reviews": await showReviews(); break;
       case "review-pick": await openReview(Number(d.i)); break;
@@ -1181,7 +1199,9 @@
       case "lookup-pick": pickSource(Number(d.i)); break;
       case "lookup-flag": {
         const pin=lookup.items[Number(d.i)].pin, quote=$("#td-quote").value.trim();
+        const run=epoch;
         const result=await api("/sources/flag",{pin,quote});
+        if (run!==epoch || STATE.tab!=="todos") return;
         await showSourceTask(result.id,"verify"); break;
       }
       case "leads": await reviewLeads(d.group||"",Number(d.offset||0)); break;
@@ -1238,12 +1258,33 @@
       case "checked": await reconcile(c,d.run,true); break;
     }
   }
+  // These reads open a dialog before their first await and check its generation
+  // before rendering. A dismissed read must never lock the next interaction.
+  const dialogReads=new Set([
+    "coverage","coverage-all","leads","lead-clear","lead-search","audit","lookup",
+    "lookup-run","lookup-back","lookup-next","lookup-prev","lookup-leads","lookup-read",
+    "lookup-around","lead-raw","lead-reply","evidence","exchange","related","reviews",
+    "resume","review-pick","more-targets"
+  ]);
   root.addEventListener("click",async ev=>{
     const btn=ev.target.closest("[data-td]");
     if (btn?.dataset.td!=="tools" && $("#td-tools-panel")?.hidden===false) toggleTools(false);
     if (!btn || btn.disabled || btn.dataset.td==="more-raw") return;
     if (btn.dataset.td==="close") { dismiss(); return; }
     if (busy || scanning) return;
+    if (dialogReads.has(btn.dataset.td)) {
+      const more=btn.dataset.td==="more-targets";
+      if (more) btn.disabled=true;
+      const request=act(btn,ev), key=dialogRun;
+      try { await request; }
+      catch(err) {
+        if (key===dialogRun && STATE.tab==="todos") {
+          if (!more) $(".td-dbody")?.replaceChildren();
+          alertError(err);
+        }
+      } finally { if (more) btn.disabled=false; }
+      return;
+    }
     busy=true;
     try { await act(btn,ev); }
     catch(err) { if (STATE.tab==="todos") alertError(err); }
@@ -1264,7 +1305,7 @@
   });
   root.addEventListener("input",ev=>{
     if (ev.target.id!=="td-search") return;
-    query=ev.target.value.trim(); paintList({reset:true});
+    query=ev.target.value.trim(); paintList({reset:true,preserveDetail:true});
   });
   root.addEventListener("change",ev=>{
     const key=ev.target.dataset.filter, value=ev.target.value;
@@ -1276,7 +1317,7 @@
   });
   window.openWorkInventory=()=>{
     if (!$(".td-bar")) layout();
-    if (!scanning && !busy && !$("dialog")?.open) reload({keep:!!data}).catch(alertError);
+    if (!scanning && (!busy || !data) && !$("dialog")?.open) reload({keep:!!data}).catch(alertError);
   };
   window.closeWorkInventory=()=>{
     ++epoch; ++focus;

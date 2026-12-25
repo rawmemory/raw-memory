@@ -16040,7 +16040,15 @@
 #tab-todos .td-selects select { height: 33px; font-size: 13px; }
 #tab-todos .td-task-actions { gap: 10px; margin-top: 16px; }
 #tab-todos .td-links { gap: 4px; }
-#tab-todos .td-links button { min-height: 32px; }
+#tab-todos .td-links button { min-height: 36px; }
+#tab-todos .td-originals { max-width: 100%; }
+#tab-todos .td-originals[open] { flex-basis: 100%; }
+#tab-todos .td-originals summary {
+  cursor: pointer; color: var(--md-sys-color-primary); padding: 10px 6px;
+  font-size: 13px; font-weight: 500; border-radius: 6px;
+}
+#tab-todos .td-originals summary:hover { text-decoration: underline; }
+#tab-todos .td-originals summary:focus-visible { outline: 2px solid currentColor; }
 #tab-todos .td-option {
   display: flex; align-items: center; width: 100%; gap: 12px; padding: 13px 4px;
   min-height: 48px; text-align: left; border-top: 1px solid var(--line-2);
