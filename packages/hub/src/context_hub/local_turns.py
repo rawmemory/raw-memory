@@ -10,6 +10,14 @@ from typing import Any
 from . import replay_guards
 
 
+def unbound_cli(event: dict[str, Any]) -> bool:
+    """Standalone input logs lack proof of human authorship or an active workspace."""
+    return (
+        event.get("source") == "ai_chat"
+        and (event.get("provenance") or {}).get("connector") == "chat-history/antigravity-cli"
+    )
+
+
 def occurrence_id(key: str, stamp: int) -> str:
     return f"{key}:at-{stamp}"
 

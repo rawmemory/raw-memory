@@ -817,7 +817,7 @@
       prev+paging+button("brief","返回简报"));
   }
   const captureNames={browser:"浏览器",ai_chat:"本机对话",voice:"录音",clipboard:"剪贴板"};
-  const chatProviders={codex:"Codex",antigravity:"Antigravity",claude:"Claude Code",cursor:"Cursor",
+  const chatProviders={codex:"Codex",antigravity:"Antigravity",antigravity_cli:"Antigravity CLI",claude:"Claude Code",cursor:"Cursor",
     opencode:"OpenCode",gemini_cli:"Gemini CLI",workbuddy:"WorkBuddy",qclaw:"QClaw",deepseek:"DeepSeek Harness"};
   let selectedChat="codex";
   function sourceChecks(windows={}) {

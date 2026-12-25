@@ -17,6 +17,7 @@ from context_hub.models import RawEventIn
 
 from ..runtime import (
     CheckpointBackend,
+    HttpHubSink,
     HubSink,
     SyncReport,
     read_incremental_jsonl,
@@ -32,6 +33,7 @@ from .parsers import (
     parse_opencode_db,
     parse_workbuddy_or_qclaw_records,
     sqlite_chat_progress,
+    standalone_brain,
 )
 
 _CODEX_SESSION_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
@@ -123,7 +125,7 @@ def _resume_jsonl(cp: dict[str, Any] | None, path: Path, inode: int, size: int) 
 
 def _can_resume_turns(provider: str, state: Any) -> bool:
     """A legacy offset can land between a private request and its answer."""
-    if provider not in {"antigravity", "codex", "claude"}:
+    if provider not in {"antigravity", "antigravity_cli", "codex", "claude"}:
         return True
     if not isinstance(state, dict):
         return False
@@ -161,6 +163,7 @@ class AIChatPaths:
     enabled_providers: set[str] = field(
         default_factory=lambda: {
             "antigravity",
+            "antigravity_cli",
             "codex",
             "claude",
             "cursor",
@@ -178,6 +181,7 @@ class AIChatPaths:
     grok_bot_dir: Path | None = None
     zcode_db: Path | None = None
     qwen_work_db: Path | None = None
+    antigravity_cli_brain: Path | None = None
 
 
 def discover_default_paths(home: Path | None = None) -> AIChatPaths:
@@ -239,8 +243,21 @@ def discover_default_paths(home: Path | None = None) -> AIChatPaths:
     else:
         gemini_cli_default = h / ".gemini" / "tmp"
 
+    # An existing explicit directory scope must not acquire a sibling archive.
+    cli_brain: Path | None = h / ".gemini" / "antigravity-cli" / "brain"
+    scoped = any(k in os.environ for k in (
+        "CONTEXT_ANTIGRAVITY_BRAIN_DIR", "CONTEXT_ANTIGRAVITY_EXTRA_BRAIN_DIRS",
+        "CONTEXT_ANTIGRAVITY_SESSION_ROOTS",
+    ))
+    if scoped:
+        # Explicitly selecting the standalone archive must not relabel its
+        # contents as desktop user input. Only use a path chosen by the owner.
+        cli_brain = next((
+            p for p in (antigravity_brain, *antigravity_extra_brains) if standalone_brain(p)
+        ), None)
     return AIChatPaths(
         antigravity_brain=antigravity_brain,
+        antigravity_cli_brain=cli_brain,
         antigravity_extra_brains=antigravity_extra_brains,
         antigravity_session_roots=antigravity_session_roots,
         codex_sessions=codex_sessions,
@@ -386,10 +403,22 @@ class AIChatCollector:
 
         roots: list[Path] = []
         seen_dirs: set[tuple[int, int]] = set()
+        # Desktop readers can trust human attribution. A shared directory or
+        # a top-level alias must not bypass the standalone archive's policy.
+        cli = self.paths.antigravity_cli_brain
+        if cli is not None:
+            try:
+                if cli.resolve(strict=True) == cli:
+                    st_cli = cli.stat(follow_symlinks=False)
+                    seen_dirs.add((st_cli.st_dev, st_cli.st_ino))
+            except (OSError, RuntimeError):
+                pass
         for root, follow_root_link in candidates:
             try:
+                if standalone_brain(root) or standalone_brain(root.resolve(strict=True)):
+                    continue
                 st_r = os.stat(root, follow_symlinks=follow_root_link)
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
             if not stat.S_ISDIR(st_r.st_mode):
                 continue
@@ -400,8 +429,21 @@ class AIChatCollector:
             roots.append(root)
         return roots
 
-    def _scan_antigravity_entries(self) -> tuple[list[tuple[int, int, int, str, Path]], int]:
-        roots = self._iter_antigravity_brain_roots()
+    def _scan_antigravity_entries(
+        self, *, cli: bool = False,
+    ) -> tuple[list[tuple[int, int, int, str, Path]], int]:
+        if cli:
+            target_root = self.paths.antigravity_cli_brain
+            if target_root is None or "antigravity_cli" not in self.paths.enabled_providers:
+                return [], 0
+            try:
+                if not target_root.is_dir() or target_root.resolve(strict=True) != target_root:
+                    return [], 0
+            except (OSError, RuntimeError):
+                return [], 0
+            roots = [target_root]
+        else:
+            roots = self._iter_antigravity_brain_roots()
         if not roots:
             return [], 0
         entries: list[tuple[int, int, int, str, Path]] = []
@@ -425,7 +467,7 @@ class AIChatCollector:
                     st = os.stat(target, follow_symlinks=False)
                 except OSError:
                     continue
-                if not stat.S_ISREG(st.st_mode):
+                if not stat.S_ISREG(st.st_mode) or (cli and st.st_nlink != 1):
                     continue
                 fkey = (st.st_dev, st.st_ino)
                 if fkey in seen_files:
@@ -661,6 +703,12 @@ class AIChatCollector:
         if extra_ag_roots:
             ag_check["extra_paths"] = extra_ag_roots
         checks["antigravity"] = ag_check
+        if p.antigravity_cli_brain is not None and "antigravity_cli" in p.enabled_providers:
+            cli, cli_total = self._scan_antigravity_entries(cli=True)
+            checks["antigravity_cli"] = {
+                "available": cli_total > 0, "files": len(cli),
+                "total_files": cli_total, "local_only": True,
+            }
         codex_entries, codex_total, codex_archived_total = self._scan_codex_entries()
         checks["codex"] = {
             "path": str(p.codex_sessions) if p.codex_sessions else None,
@@ -883,15 +931,23 @@ class AIChatCollector:
         )
 
         # 1. Antigravity (true incremental JSONL tailing)
-        if "antigravity" in enabled:
-            ag_entries, _ = self._scan_antigravity_entries()
+        for provider in ("antigravity", "antigravity_cli"):
+            if provider not in enabled:
+                continue
+            cli = provider == "antigravity_cli"
+            ag_entries, _ = self._scan_antigravity_entries(cli=cli)
+            if cli and ag_entries and isinstance(sink, HttpHubSink):
+                # Do not put locked history in a queue that could later be
+                # drained by another process against a different Hub.
+                report.gap(provider, "local_store_required", len(ag_entries))
+                continue
             for mtime_ns, st_ino, st_size, conv_id, path in ag_entries:
                 self._sync_incremental_jsonl(
-                    provider="antigravity",
+                    provider=provider,
                     path=path,
-                    source_key=f"antigravity:{path}",
-                    parse_fn=lambda recs, st, cid=conv_id, p=path: parse_antigravity_records(
-                        recs, conversation_id=cid, path=p, state=st
+                    source_key=f"{provider}:{path}",
+                    parse_fn=lambda recs, st, cid=conv_id, p=path, standalone=cli: parse_antigravity_records(
+                        recs, conversation_id=cid, path=p, state=st, cli=standalone,
                     ),
                     sink=sink,
                     checkpoints=checkpoints,

@@ -549,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             "claude",
             "deepseek",
             "antigravity",
+            "antigravity_cli",
             "atif",
             "opencode",
             "acp",
@@ -762,6 +763,11 @@ def main(argv: list[str] | None = None) -> int:
                 diagnostics: dict[str, int] = {}
                 events = parse_export_file(path, args.source, project=args.project, diagnostics=diagnostics)
                 warnings.update(diagnostics)
+                if (
+                    not isinstance(sink, DirectHubSink)
+                    and any(e.context.get("provider") == "antigravity-cli" for e in events)
+                ):
+                    raise ValueError("Standalone CLI transcripts require the local data store. Omit --hub-url.")
                 archive = bool(events) and events[0].context.get("capture_method") == "archive"
                 if archive:
                     if not isinstance(sink, DirectHubSink):

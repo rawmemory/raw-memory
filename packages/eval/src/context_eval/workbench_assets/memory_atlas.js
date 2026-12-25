@@ -135,6 +135,7 @@ function _maSourceLabel(src) {
 
 const _MA_PROVIDER_LABELS = {
   antigravity: "Antigravity",
+  "antigravity-cli": "Antigravity CLI",
   codex: "Codex",
   claude: "Claude",
   claude_code: "Claude",
@@ -2691,6 +2692,7 @@ const _MA_EXT_AGENT_LABELS = {
   claude_code: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
+  "antigravity-cli": "Antigravity CLI",
   cursor: "Cursor",
   windsurf: "Windsurf",
   gemini_cli: "Gemini CLI",
