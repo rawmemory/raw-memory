@@ -15968,3 +15968,11 @@
     .td-dbody, .td-dhead, .td-dfoot { padding: 12px 14px; }
     .td-coverage span { display: block; float: none; margin-top: 4px; }
   }
+
+.ch-cli-attribution {
+  margin: 10px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}

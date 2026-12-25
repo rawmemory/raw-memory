@@ -1154,6 +1154,10 @@ def _infer_project_from_antigravity_step(obj: dict[str, Any]) -> tuple[str | Non
     return None, None
 
 
+def standalone_brain(root: Path) -> bool:
+    return root.name.casefold() == "brain" and root.parent.name.casefold() == "antigravity-cli"
+
+
 def parse_antigravity_records(
     records: list[tuple[int, dict[str, Any]]],
     *,
@@ -1161,12 +1165,19 @@ def parse_antigravity_records(
     path: Path,
     state: dict[str, Any] | None = None,
     project: str | None = None,
+    cli: bool = False,
 ) -> tuple[list[RawEventIn], dict[str, Any]]:
     """Parse incremental Antigravity `transcript.jsonl` lines into clean user/assistant turns."""
     meta = dict(state or {})
     raw_known = project if project is not None else meta.get("project")
     known_project = normalize_project_slug(raw_known) if isinstance(raw_known, str) else None
     known_cwd = meta.get("cwd")
+    if cli:
+        # A standalone --print invocation and a human prompt have the same
+        # input label. Quoted paths are not evidence of project membership.
+        known_project = known_cwd = None
+    provider = "antigravity-cli" if cli else "antigravity"
+    session_id = f"{provider}:{conversation_id}" if cli else conversation_id
     seen_user_input = bool(meta.get("seen_user_input"))
     handoff_turn = bool(meta.get("handoff_turn"))
     is_subagent = bool(meta.get("is_subagent"))
@@ -1184,7 +1195,8 @@ def parse_antigravity_records(
                 is_subagent = True
                 m_sender = _ANTIGRAVITY_SENDER_RE.search(raw_sys)
                 if m_sender and not parent_session_id:
-                    parent_session_id = safe_id(m_sender.group(1))
+                    parent = safe_id(m_sender.group(1))
+                    parent_session_id = f"{provider}:{parent}" if cli and parent else parent
             continue
 
         if step_type not in ("USER_INPUT", "PLANNER_RESPONSE"):
@@ -1204,7 +1216,7 @@ def parse_antigravity_records(
             handoff_turn = False
         if handoff_turn:
             continue
-        if not known_project:
+        if not cli and not known_project:
             inferred_proj, inferred_cwd = _infer_project_from_antigravity_step(obj)
             if inferred_proj:
                 known_project = inferred_proj
@@ -1219,8 +1231,10 @@ def parse_antigravity_records(
             origin = "subagent"
         else:
             origin = "user" if source_tag in ("USER_EXPLICIT", "MODEL", "") else "automation"
+            if cli and origin == "user":
+                origin = "unknown"
         step_meta: dict[str, Any] | None = None
-        if role == "assistant" and not obj.get("error"):
+        if not cli and role == "assistant" and not obj.get("error"):
             written: list[str] = []
             for tc in obj.get("tool_calls") or []:
                 if isinstance(tc, dict) and tc.get("name") in ("write_file", "edit_file"):
@@ -1233,8 +1247,8 @@ def parse_antigravity_records(
                 step_meta = {"written_files": written}
         events.append(
             make_chat_event(
-                provider="antigravity",
-                session_id=conversation_id,
+                provider=provider,
+                session_id=session_id,
                 message_id=msg_id,
                 role=role,
                 text=cleaned,
@@ -1246,11 +1260,19 @@ def parse_antigravity_records(
                 is_subagent=is_subagent,
                 reflexive_filtered=reflexive_filtered,
                 step_meta=step_meta,
-                locator=f"antigravity://{conversation_id}#{msg_id}",
+                signal_hints=[] if cli else None,
+                locator=f"{provider}://{conversation_id}#{msg_id}",
                 order=step_idx if isinstance(step_idx, int) else line_no,
                 turn_index=turn_index,
             )
         )
+        if cli:
+            event = events[-1]
+            event.privacy.tier = "local_only"
+            event.privacy.locked = True
+            event.context["native_session_id"] = conversation_id
+            if role == "user" and origin == "unknown":
+                event.actor = "unknown"
         turn_index += 1
 
     if known_project:
@@ -3464,6 +3486,12 @@ def parse_export_file(
             diagnostics.update(result.warnings)
         return result.events
 
+    # Auto-detection and an explicit desktop import of the same live file
+    # must not bypass ownership checks or assign a different native key.
+    if path.name.casefold() == "transcript.jsonl" and any(
+        standalone_brain(p) for p in (*path.parents, *path.resolve().parents)
+    ):
+        source = "antigravity_cli"
     if source in WEB_PROVIDERS or (source == "auto" and path.suffix.lower() == ".zip"):
         if path.suffix.lower() in (".jsonl", ".zst", ".zstd"):
             return archive_rows(parse_archive_data(load_cli_document(path), source=source, project=project))
@@ -3487,7 +3515,12 @@ def parse_export_file(
                     records.append((i, json.loads(line)))
         events, _ = parse_deepseek_records(records, path=path, project=project)
         return events
-    if source == "antigravity":
+    if source in ("antigravity", "antigravity_cli"):
+        cli = source == "antigravity_cli"
+        if cli and (
+            path.resolve() != path.absolute() or not path.is_file() or path.stat().st_nlink != 1
+        ):
+            raise ValueError("Select a regular local transcript without links.")
         records = []
         with open_maybe_zstd(path) as fh:
             for i, line in enumerate(fh, 1):
@@ -3495,7 +3528,7 @@ def parse_export_file(
                     records.append((i, json.loads(line)))
         conv_id = path.parent.parent.parent.name if path.name == "transcript.jsonl" else path.stem
         events, _ = parse_antigravity_records(
-            records, conversation_id=conv_id, path=path, project=project
+            records, conversation_id=conv_id, path=path, project=project, cli=cli
         )
         return events
 

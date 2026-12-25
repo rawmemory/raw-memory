@@ -1048,6 +1048,7 @@ function _humanizeDreamRunnerLabel(raw) {
   if (lower === "cursor") return "Cursor";
   if (lower === "opencode") return "OpenCode";
   if (lower === "ollama") return "Ollama";
+  if (lower === "antigravity-cli") return "Antigravity CLI";
   if (lower === "agy" || lower === "antigravity") return "Antigravity";
   if (lower === "local-runner" || lower === "local_runner" || lower === "local-ai") {
     return "本地 AI 工具";
@@ -1906,6 +1907,7 @@ function _homeProvSourceLabel(rawSource, serverLabel) {
 
 const _HOME_PROVIDER_LABELS = {
   antigravity: "Antigravity",
+  "antigravity-cli": "Antigravity CLI",
   codex: "Codex",
   claude: "Claude",
   claude_code: "Claude",

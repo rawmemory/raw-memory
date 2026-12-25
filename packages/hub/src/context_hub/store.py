@@ -1614,7 +1614,9 @@ class HubStore:
         # Repeated timeline URLs and foreground checkpoints are not topic
         # evidence. Keep their raw text searchable by the owner, without
         # generating an episode, project guess or links to neighbouring posts.
-        observation = browser_ingest.observation_only(model.source, model.kind)
+        # Unbound CLI requests can be scripted. Do not assign their quoted
+        # issue IDs, paths or neighbouring foreground activity to a project.
+        observation = browser_ingest.observation_only(model.source, model.kind) or local_turns.unbound_cli(event)
         if observation:
             event.pop("episode_id", None)
             context.pop("project", None)
@@ -1730,7 +1732,7 @@ class HubStore:
             valid_until = _extract_valid_until(event)
             if (
                 write_l0 and event["source"] == "ai_chat"
-                and prov["connector"] == "chat-history/antigravity"
+                and prov["connector"] in ("chat-history/antigravity", "chat-history/antigravity-cli")
             ):
                 existing, valid_until = local_turns.resolve_step(conn, event, existing, valid_until)
                 tier = event["privacy"]["tier"]
@@ -3357,6 +3359,8 @@ class HubStore:
         *,
         fresh_fts: bool = False,
     ) -> int:
+        if local_turns.unbound_cli(event):
+            return 0
         created = 0
         ev_id = event["id"]
         t_start = int(event["t_start"])
@@ -12974,7 +12978,7 @@ class HubStore:
                             and _is_calendar_name_project(h[len("project:") :], cal_name, list_name)
                         )
                     ]
-                new_proj = self.project_resolver.resolve(
+                new_proj = None if local_turns.unbound_cli(ev_obj) else self.project_resolver.resolve(
                     ev_obj, hints, prefer_path=True, resolve_path=path_lookup
                 )
                 if cal_polluted and new_proj is None:

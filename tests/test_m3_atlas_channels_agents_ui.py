@@ -1293,6 +1293,19 @@ async function run() {
   const aiTitleText = chTab.querySelector('.detail-head')?.textContent || '';
   const aiTitleClean = aiTitleText.includes('修复 workbench.css 和 debug.js 换行') && !aiTitleText.includes('`');
 
+  const cliInput = {id:'standalone', role:'user', actor:'unknown', provider:'antigravity-cli',
+    privacy_tier:'local_only', body_text:'A draft', t_start:Date.now()};
+  w.eval("STATE.aiSessionsData.sessions[0].provider = 'antigravity-cli'; STATE.aiSelectedSessionId = 's1'");
+  w.eval("STATE.aiSessionTurns = [" + JSON.stringify(cliInput) + "]");
+  const cliView = doc.createElement('div');
+  cliView.innerHTML = w.renderAIChatWorkspace({counts:{total:1}});
+  const inputLabel = cliView.querySelector('.ai-turn-who')?.firstElementChild?.textContent || '';
+  let cliCopy = '';
+  w.copyTextVal = value => { cliCopy = value; };
+  w.copyAIChatThreadForAgent('Sample');
+  const cliUnknown = inputLabel === '命令行输入' && cliView.textContent.includes('可能来自脚本')
+    && cliCopy.includes('### 命令行输入') && !cliCopy.includes('### 我');
+
   // 5. Plugins market: community card has direct 设置 button, local_only cleaned, manual drawer structured
   w.switchTab('plugins');
   await new Promise((r) => setTimeout(r, 160));
@@ -1340,6 +1353,7 @@ async function run() {
     mv3HasRawLocalOnly,
     aiCompactHead,
     aiTitleClean,
+    cliUnknown,
     plDescCleaned,
     plCommunitySettingsBtn,
     plHasManualSecs,
@@ -1372,6 +1386,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["mv3HasRawLocalOnly"] is False
     assert out["aiCompactHead"] is True
     assert out["aiTitleClean"] is True
+    assert out["cliUnknown"] is True
     assert out["plDescCleaned"] is True
     assert out["plCommunitySettingsBtn"] is True
     assert out["plHasManualSecs"] is True

@@ -1908,7 +1908,15 @@ def _merge_ai_chat_row(
     ptier = str(r["privacy_tier"] or "local_only")
     t_start = int(r["t_start"] or 0)
     supplied_title = str(ctx.get("session_title") or "").strip()[:96]
-    title_rank = (-1, -t_start, -rid) if supplied_title else (0 if is_user else 1, t_start, rid)
+    # A mixed session is marked as readable in some aggregate views. Keep
+    # both the title and the preview on its released side. Skip tool rows.
+    private = ptier == "local_only"
+    participant = is_user or role in {"assistant", "model"}
+    title_rank = (private, -1, -t_start, -rid) if supplied_title else (
+        private, 0 if is_user else 1 if participant else 2, t_start, rid,
+    )
+    body = str(r["body_head"] or "").strip()
+    preview_rank = (not private, participant and bool(body), t_start, rid)
 
     rowid_to_sid[rid] = sid
     existing = sessions_by_id.get(sid)
@@ -1916,7 +1924,7 @@ def _merge_ai_chat_row(
         raw_txt = str(r["body_head"] or r["title"] or "").strip()
         first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
         clean_title = supplied_title or re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
-        preview = re.sub(r"\s+", " ", raw_txt)[:140]
+        preview = re.sub(r"\s+", " ", body)[:140] if participant else ""
         sessions_by_id[sid] = {
             "session_id": sid,
             "provider": prov,
@@ -1931,6 +1939,7 @@ def _merge_ai_chat_row(
             "last_time_status": str(ctx.get("timestamp_status") or ""),
             "title_rank": title_rank,
             "title": clean_title,
+            "preview_rank": preview_rank,
             "preview": preview,
             "rowids": [rid],
         }
@@ -1957,8 +1966,10 @@ def _merge_ai_chat_row(
         raw_txt = str(r["body_head"] or r["title"] or "").strip()
         first_line = next((ln.strip() for ln in raw_txt.splitlines() if ln.strip()), "")
         existing["title"] = supplied_title or re.sub(r"^#+\s*", "", first_line)[:96] or "AI 对话会话"
-        existing["preview"] = re.sub(r"\s+", " ", raw_txt)[:140]
         existing["title_rank"] = title_rank
+    if preview_rank > existing["preview_rank"]:
+        existing["preview_rank"] = preview_rank
+        existing["preview"] = re.sub(r"\s+", " ", body)[:140] if participant else ""
     existing["rowids"].append(rid)
 
 
@@ -10999,7 +11010,7 @@ def build_channels_and_vault_router(
                     "provider": s["provider"],
                     "project": s["project"],
                     "title": s["title"],
-                    "preview": s["preview"],
+                    "preview": s["preview"] if s["preview"] != s["title"] else "",
                     "turn_count": int(s["turn_count"]),
                     "user_turns": int(s["user_turns"]),
                     "shareable_count": sh_cnt,

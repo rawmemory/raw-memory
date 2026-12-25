@@ -467,6 +467,8 @@ def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_
     assert by_sid["ai_sess_1"]["privacy_state"] == "local_only"
     assert by_sid["ai_sess_1"]["turn_count"] == 2
     assert by_sid["ai_sess_1"]["user_turns"] == 1
+    assert by_sid["ai_sess_1"]["preview"] == "Use covering index probe plus rowid delta"
+    assert by_sid["ai_sess_2"]["preview"] != by_sid["ai_sess_2"]["title"]
 
     # 2. Append-only delta merges new turn into ai_sess_1 (becoming mixed) & adds ai_sess_3
     _add_turn("ai_sess_1", 2, "assistant", "UniqueTokenDeltaXYZ verified cleanly", dt=8000, tier="shareable")
@@ -478,6 +480,8 @@ def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_
     assert by_sid1["ai_sess_1"]["turn_count"] == 3
     assert by_sid1["ai_sess_1"]["privacy_state"] == "mixed"
     assert by_sid1["ai_sess_1"]["last_t_start"] == base_t + 8000
+    assert by_sid1["ai_sess_1"]["title"] == "UniqueTokenDeltaXYZ verified cleanly"
+    assert not by_sid1["ai_sess_1"]["preview"]
     assert "ai_sess_3" in by_sid1
 
     # 3. FTS5 search & mid-word substring fallback preserve full session stats
@@ -508,11 +512,23 @@ def test_ai_chat_sessions_incremental_cache_turns_search_privacy_and_delete(tmp_
     assert r_priv.json()["updated"] == 3
     by_sid2 = {s["session_id"]: s for s in client.get("/api/channels/ai_chat/sessions").json()["sessions"]}
     assert by_sid2["ai_sess_1"]["privacy_state"] == "shareable"
+    assert by_sid2["ai_sess_1"]["title"] == "Build a fast incremental session index"
+    assert by_sid2["ai_sess_1"]["preview"] == "UniqueTokenDeltaXYZ verified cleanly"
 
     # 6. External soft-delete is detected automatically by covering-index probe
     store.delete_raw(ev_s1_0)
     by_sid3 = {s["session_id"]: s for s in client.get("/api/channels/ai_chat/sessions").json()["sessions"]}
     assert by_sid3["ai_sess_1"]["turn_count"] == 2
+
+    # 7. Late backfill, private material and tool output do not displace the visible latest reply.
+    _add_turn("ai_sess_1", 3, "assistant", "Earlier backfill", dt=5100, tier="shareable")
+    _add_turn("ai_sess_1", 4, "tool", "Internal tool log", dt=11000, tier="shareable")
+    _add_turn("ai_sess_1", 5, "user", "Owner-only draft", dt=12000, tier="local_only")
+    rows = client.get("/api/channels/ai_chat/sessions").json()["sessions"]
+    assert rows[0]["privacy_state"] == "mixed" and rows[0]["title"] == "Use covering index probe plus rowid delta"
+    assert rows[0]["preview"] == "UniqueTokenDeltaXYZ verified cleanly"
+    _invalidate_ai_chat_cache(hub_dir / "hub.sqlite3")
+    assert rows == client.get("/api/channels/ai_chat/sessions").json()["sessions"]
 
 
 def test_command_palette_and_ai_chat_fts_survive_multichunk_rowid_drift_and_route_nav(tmp_path: Path) -> None:

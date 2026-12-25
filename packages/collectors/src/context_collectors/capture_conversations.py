@@ -25,12 +25,12 @@ from .ai_chat import AIChatCollector, parsers
 from .runtime import read_incremental_jsonl
 
 ChatProvider = Literal[
-    "codex", "antigravity", "claude", "cursor", "opencode", "gemini_cli",
+    "codex", "antigravity", "antigravity_cli", "claude", "cursor", "opencode", "gemini_cli",
     "workbuddy", "qclaw", "deepseek",
 ]
 PROVIDERS = get_args(ChatProvider)
 _DATABASES = ("cursor", "opencode")
-_ALIASES = {"gemini_cli": "gemini", "deepseek": "deepseek-harness"}
+_ALIASES = {"gemini_cli": "gemini", "deepseek": "deepseek-harness", "antigravity_cli": "antigravity-cli"}
 _METRICS = ("fully_matched", "body_matched", "role_matched", "time_matched",
             "order_compared", "order_matched")
 Job = tuple[int, int, int, Path]
@@ -87,8 +87,9 @@ def _files(collector: AIChatCollector, provider: str, stats: Counter) -> list[Jo
     paths = collector.paths
     if provider == "codex":
         return collector._scan_codex_entries()[0]
-    if provider == "antigravity":
-        return [(m, i, n, f) for m, i, n, _, f in collector._scan_antigravity_entries()[0]]
+    if provider in ("antigravity", "antigravity_cli"):
+        entries, _ = collector._scan_antigravity_entries(cli=provider == "antigravity_cli")
+        return [(m, i, n, f) for m, i, n, _, f in entries]
     if provider == "gemini_cli":
         return collector._scan_gemini_cli_entries()[0]
     if provider in _DATABASES:
@@ -166,9 +167,10 @@ def _transcript(root: Path, name: str, path: Path, size: int):
         if batch.file_size != size:
             raise FileNotFoundError
         rows = batch.records
-        if name == "antigravity":
+        if name in ("antigravity", "antigravity_cli"):
             turns, state = parsers.parse_antigravity_records(
                 rows, conversation_id=path.parents[2].name, path=path, state=state,
+                cli=name == "antigravity_cli",
             )
         elif name == "claude":
             turns, state = parsers.parse_claude_code_records(rows, path=path, state=state)
@@ -232,7 +234,8 @@ def _others(
                     elif start <= turn.t_start <= end:
                         entry = fact(turn)
                         if (
-                            provider == "antigravity" and turn.context.get("role") == "user"
+                            provider in ("antigravity", "antigravity_cli")
+                            and turn.context.get("role") == "user"
                             and turn.provenance.source_id.rpartition(":")[2].startswith("step-")
                         ):
                             entry.append(_digest(occurrence_id(turn.provenance.source_id, turn.t_start)))
