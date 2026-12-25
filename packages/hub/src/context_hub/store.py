@@ -4132,43 +4132,52 @@ class HubStore:
         *,
         window: int = 4,
         max_per_source: int = 2,
-        min_salience_ratio: float = 0.65,
+        min_salience_ratio: float = 0.80,
+        protected_prefix: int = 2,
     ) -> list[tuple[int, float, float, int, str]]:
-        """Apply mild per-source diversity to the top-`window` unfiltered OR-backfill slots.
+        """Apply conservative per-source diversity to slots `#2+` of unfiltered OR-backfill.
 
-        Prevents a single high-volume source (e.g., `ai_chat`) from crowding out competitive
-        hits from other channels (`notes.obsidian`, `voice`, `calendar.local`, `wechat`) while
-        never promoting low-signal browser noise or weak salience distractors.
+        Never allows a secondary source to displace a strictly higher-salience rank `#0` or `#1`
+        hit. For slots `#2..window-1`, caps any single source to `max_per_source` only when a
+        non-low-signal secondary source reaches `matched_sc >= min_salience_ratio * displaced_sc`
+        (default `0.80`), preventing lower-salience secondary docs from crowding out winning
+        `ai_chat` turns while preserving strong cross-channel recall.
         """
         pool = list(scored_or)
         selected: list[tuple[int, float, float, int, str]] = []
         src_counts: Counter[str] = Counter()
+        protect_n = max(2, int(protected_prefix))
         while pool and len(selected) < window:
             head = pool[0]
             head_low, head_neg_sal = head[0], head[1]
             head_src = str(row_by_id[head[4]]["source"] or "").casefold()
-            if head_low == 0 and src_counts[head_src] >= max_per_source:
+            if (
+                len(selected) >= protect_n
+                and head_low == 0
+                and src_counts[head_src] >= max_per_source
+            ):
                 ref_sal = -head_neg_sal
-                min_sal = ref_sal * min_salience_ratio if ref_sal > 0.0 else 0.0
-                chosen_idx: int | None = None
-                for idx in range(1, len(pool)):
-                    cand = pool[idx]
-                    if cand[0] != 0:
+                if ref_sal > 0.0:
+                    min_sal = max(ref_sal * min_salience_ratio, 0.5)
+                    chosen_idx: int | None = None
+                    for idx in range(1, len(pool)):
+                        cand = pool[idx]
+                        if cand[0] != 0:
+                            continue
+                        cand_src = str(row_by_id[cand[4]]["source"] or "").casefold()
+                        if src_counts[cand_src] >= max_per_source:
+                            continue
+                        cand_sal = -cand[1]
+                        if cand_sal + 1e-9 < min_sal:
+                            continue
+                        chosen_idx = idx
+                        break
+                    if chosen_idx is not None:
+                        picked = pool.pop(chosen_idx)
+                        picked_src = str(row_by_id[picked[4]]["source"] or "").casefold()
+                        selected.append(picked)
+                        src_counts[picked_src] += 1
                         continue
-                    cand_src = str(row_by_id[cand[4]]["source"] or "").casefold()
-                    if src_counts[cand_src] >= max_per_source:
-                        continue
-                    cand_sal = -cand[1]
-                    if ref_sal > 0.0 and cand_sal < max(min_sal, 0.5):
-                        continue
-                    chosen_idx = idx
-                    break
-                if chosen_idx is not None:
-                    picked = pool.pop(chosen_idx)
-                    picked_src = str(row_by_id[picked[4]]["source"] or "").casefold()
-                    selected.append(picked)
-                    src_counts[picked_src] += 1
-                    continue
             picked = pool.pop(0)
             selected.append(picked)
             src_counts[head_src] += 1
@@ -4464,12 +4473,13 @@ class HubStore:
                     top_or_items = ranked_or_bm[:salience_cap]
                 scored_or: list[tuple[int, float, float, int, str]] = []
                 max_sal_chars = MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE
+                local_sal_window = 3200
                 for rid, bm_score in top_or_items:
                     row = row_by_id[rid]
                     low_sig = 1 if is_low_signal_browser_record(row) else 0
                     if q_units:
                         full_txt = self._resolve_full_body(row)
-                        if rid in best_chunk_by_raw and len(full_txt) > max_sal_chars:
+                        if rid in best_chunk_by_raw and len(full_txt) > local_sal_window:
                             c_off, c_len = best_chunk_by_raw[rid]
                             win_start = max(0, c_off - 400)
                             win_end = c_off + max(c_len, 1600) + 400
@@ -4479,8 +4489,19 @@ class HubStore:
                                 if win_start > 0
                                 else chunk_slice
                             )
+                        elif len(full_txt) > local_sal_window:
+                            centered, c_off = extract_query_centered_snippet(
+                                full_txt[:max_sal_chars],
+                                q,
+                                max_chars=2400,
+                            )
+                            body_for_salience = (
+                                f"{full_txt[: min(800, c_off)]}\n{centered}"
+                                if c_off > 0
+                                else centered
+                            )
                         else:
-                            body_for_salience = full_txt[:max_sal_chars]
+                            body_for_salience = full_txt
                         matched_sc, _, _, _ = score_query_salience(
                             q_units,
                             title=str(row["title"] or ""),
@@ -4591,6 +4612,254 @@ class HubStore:
             "indexed_events": indexed_events,
             "chunks_written": chunks_written,
             "cleaned_events": cleaned_events,
+        }
+
+    def dedup_legacy_raw_fts_incremental(
+        self,
+        limit: int = 200,
+        time_budget_s: float = 5.0,
+        *,
+        batch_size: int = 25,
+    ) -> dict[str, Any]:
+        """Incrementally collapse legacy multi-row `raw_fts` entries to 1 canonical row per `raw_id`.
+
+        Pre-Wave-3C databases stored up to 48 `raw_fts` rows per long document (burning FTS
+        `sub_cap` slots). This method safely migrates them in bounded micro-batches:
+        - Runs a read-only discovery scan first; once `multi_row_raw_ids == 0`, returns
+          immediately as a 0-write no-op (never opens a write transaction).
+        - Resolves full body (including L0.5 blobs) and builds the 1 canonical row via
+          `_build_canonical_raw_fts_rows` outside SQLite write locks.
+        - Deletes old duplicate rows by exact FTS5 `rowid` (O(1) per row) and syncs
+          `raw_fts_rowids` (`tbl='raw_fts'`) in micro-batches.
+        - Leaves `raw_chunks_fts` and `raw_events.privacy_tier` strictly untouched.
+        - Stops cleanly when `limit` or `time_budget_s` is exhausted.
+        """
+        start_mono = time.monotonic()
+        eff_limit = max(0, int(limit))
+        eff_batch = max(1, min(int(batch_size or 25), 100))
+        deadline = (
+            start_mono + max(0.0, float(time_budget_s))
+            if time_budget_s is not None
+            else None
+        )
+
+        with self._tx(False) as conn:
+            multi_rows = conn.execute(
+                """SELECT raw_id, COUNT(*) AS cnt, group_concat(rowid) AS rowids
+                   FROM raw_fts
+                   GROUP BY raw_id
+                   HAVING COUNT(*) > 1
+                   ORDER BY cnt DESC, raw_id ASC"""
+            ).fetchall()
+
+        multi_before = len(multi_rows)
+        if multi_before == 0:
+            return {
+                "status": "noop",
+                "multi_row_raw_ids_before": 0,
+                "multi_row_raw_ids_after": 0,
+                "multi_row_raw_ids": 0,
+                "collapsed_events": 0,
+                "orphan_events_cleaned": 0,
+                "rows_before": 0,
+                "rows_removed": 0,
+                "skipped_concurrent_edits": 0,
+                "writes_performed": 0,
+                "has_more": False,
+                "budget_exhausted": False,
+                "elapsed_ms": int((time.monotonic() - start_mono) * 1000),
+            }
+
+        if self.read_only:
+            raise HubStoreError("HubStore is open in read-only mode", status=403)
+        if self._read_snapshot.conn is not None:
+            raise HubStoreError(
+                "Cannot dedup legacy raw_fts inside an active read_snapshot()",
+                status=409,
+            )
+
+        if eff_limit == 0:
+            return {
+                "status": "partial",
+                "multi_row_raw_ids_before": multi_before,
+                "multi_row_raw_ids_after": multi_before,
+                "multi_row_raw_ids": multi_before,
+                "collapsed_events": 0,
+                "orphan_events_cleaned": 0,
+                "rows_before": 0,
+                "rows_removed": 0,
+                "skipped_concurrent_edits": 0,
+                "writes_performed": 0,
+                "has_more": True,
+                "budget_exhausted": False,
+                "elapsed_ms": int((time.monotonic() - start_mono) * 1000),
+            }
+
+        target_rows = multi_rows[:eff_limit]
+        collapsed_events = 0
+        orphan_events_cleaned = 0
+        rows_before_total = 0
+        rows_removed = 0
+        skipped_concurrent_edits = 0
+        writes_performed = 0
+        budget_exhausted = False
+
+        idx = 0
+        while idx < len(target_rows):
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exhausted = True
+                break
+
+            batch_slice = target_rows[idx : idx + eff_batch]
+            idx += len(batch_slice)
+
+            batch_ids = [str(r["raw_id"]) for r in batch_slice]
+            rowids_by_id: dict[str, list[int]] = {}
+            for r in batch_slice:
+                rid = str(r["raw_id"])
+                raw_csv = str(r["rowids"] or "")
+                rowids_by_id[rid] = [int(tok) for tok in raw_csv.split(",") if tok.strip()]
+
+            with self._tx(False) as conn:
+                ph = ",".join("?" for _ in batch_ids)
+                ev_by_id = {
+                    str(row["id"]): row
+                    for row in conn.execute(
+                        f"""SELECT id, revision, title, project, body_text,
+                                   body_blob_sha256, privacy_tier, deleted
+                            FROM raw_events
+                            WHERE id IN ({ph})""",
+                        batch_ids,
+                    ).fetchall()
+                }
+                anchors_by_id: dict[str, list[str]] = defaultdict(list)
+                for arow in conn.execute(
+                    f"SELECT event_id, anchor FROM event_anchors WHERE event_id IN ({ph})",
+                    batch_ids,
+                ).fetchall():
+                    anchors_by_id[str(arow["event_id"])].append(str(arow["anchor"]))
+
+            prepared: list[dict[str, Any]] = []
+            for rid in batch_ids:
+                if deadline is not None and prepared and time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    break
+                old_rowids = rowids_by_id.get(rid, [])
+                if not old_rowids:
+                    continue
+                ev_row = ev_by_id.get(rid)
+                if ev_row is None or int(ev_row["deleted"] or 0) != 0:
+                    prepared.append(
+                        {
+                            "raw_id": rid,
+                            "orphan": True,
+                            "old_rowids": old_rowids,
+                        }
+                    )
+                    continue
+                full_body = self._resolve_full_body(ev_row)
+                anchors = anchors_by_id.get(rid) or []
+                header = f"{str(ev_row['title'] or '')}\n{ev_row['project'] or ''}\n{' '.join(anchors)}"
+                canonical_rows = self._build_canonical_raw_fts_rows(rid, full_body, header=header)
+                prepared.append(
+                    {
+                        "raw_id": rid,
+                        "orphan": False,
+                        "revision": int(ev_row["revision"] or 0),
+                        "privacy_tier": str(ev_row["privacy_tier"] or "local_only"),
+                        "old_rowids": old_rowids,
+                        "canonical_rows": canonical_rows,
+                    }
+                )
+
+            if not prepared:
+                if budget_exhausted:
+                    break
+                continue
+
+            with self._tx(True) as conn:
+                batch_wrote = False
+                for item in prepared:
+                    rid = item["raw_id"]
+                    old_set = set(item["old_rowids"])
+                    for tr in conn.execute(
+                        "SELECT fts_rowid FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_fts'",
+                        (rid,),
+                    ).fetchall():
+                        old_set.add(int(tr[0]))
+
+                    live = conn.execute(
+                        "SELECT deleted, revision, privacy_tier FROM raw_events WHERE id=?",
+                        (rid,),
+                    ).fetchone()
+                    if item["orphan"]:
+                        if live is not None and int(live["deleted"] or 0) == 0:
+                            skipped_concurrent_edits += 1
+                            continue
+                        deleted_cnt = 0
+                        for fts_rid in sorted(old_set):
+                            cur = conn.execute(
+                                "DELETE FROM raw_fts WHERE rowid=? AND raw_id=?",
+                                (fts_rid, rid),
+                            )
+                            deleted_cnt += max(0, int(cur.rowcount or 0))
+                        conn.execute(
+                            "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_fts'",
+                            (rid,),
+                        )
+                        if deleted_cnt > 0:
+                            orphan_events_cleaned += 1
+                            rows_before_total += deleted_cnt
+                            rows_removed += deleted_cnt
+                            batch_wrote = True
+                        continue
+
+                    if (
+                        live is None
+                        or int(live["deleted"] or 0) != 0
+                        or int(live["revision"] or 0) != item["revision"]
+                        or str(live["privacy_tier"] or "") != item["privacy_tier"]
+                    ):
+                        skipped_concurrent_edits += 1
+                        continue
+
+                    deleted_cnt = 0
+                    for fts_rid in sorted(old_set):
+                        cur = conn.execute(
+                            "DELETE FROM raw_fts WHERE rowid=? AND raw_id=?",
+                            (fts_rid, rid),
+                        )
+                        deleted_cnt += max(0, int(cur.rowcount or 0))
+                    conn.execute(
+                        "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_fts'",
+                        (rid,),
+                    )
+                    self._insert_raw_fts_rows(conn, rid, item["canonical_rows"], [])
+                    collapsed_events += 1
+                    rows_before_total += deleted_cnt
+                    rows_removed += max(0, deleted_cnt - len(item["canonical_rows"]))
+                    batch_wrote = True
+                if batch_wrote:
+                    writes_performed += 1
+
+            if budget_exhausted:
+                break
+
+        remaining = max(0, multi_before - collapsed_events - orphan_events_cleaned)
+        return {
+            "status": "ok" if remaining == 0 else "partial",
+            "multi_row_raw_ids_before": multi_before,
+            "multi_row_raw_ids_after": remaining,
+            "multi_row_raw_ids": remaining,
+            "collapsed_events": collapsed_events,
+            "orphan_events_cleaned": orphan_events_cleaned,
+            "rows_before": rows_before_total,
+            "rows_removed": rows_removed,
+            "skipped_concurrent_edits": skipped_concurrent_edits,
+            "writes_performed": writes_performed,
+            "has_more": remaining > 0,
+            "budget_exhausted": budget_exhausted,
+            "elapsed_ms": int((time.monotonic() - start_mono) * 1000),
         }
 
     def _list_raw_with_meta(
@@ -11962,15 +12231,18 @@ class HubStore:
         low_signal_raw_ids: set[str],
         window: int = 4,
         max_per_source: int = 2,
-        min_salience_ratio: float = 0.65,
+        min_salience_ratio: float = 0.80,
+        protected_prefix: int = 2,
     ) -> list[dict[str, Any]]:
-        """Apply mild per-source diversity to the top-`window` raw slots of `get_context_pack`.
+        """Apply conservative per-source diversity to slots `#2+` of `get_context_pack`.
 
-        Caps any single source to `max_per_source` entries inside top-`window` when another
-        non-low-signal source has competitive salience, without moving OR-only items ahead of
-        conjunctive AND hits or displacing voice-window anchors.
+        Never displaces rank `#0` or `#1` (or voice-window anchors) with a lower-salience
+        secondary source. For slots `#2..window-1`, caps any single source to `max_per_source`
+        only when another non-low-signal source has `matched_sc >= min_salience_ratio * displaced_sc`
+        (default `0.80`), without moving OR-only items ahead of conjunctive AND hits.
         """
-        if len(rows) <= max_per_source:
+        protect_n = max(2, int(protected_prefix))
+        if len(rows) <= max(max_per_source, protect_n):
             return rows
         pool = list(rows)
         selected: list[dict[str, Any]] = []
@@ -11983,12 +12255,14 @@ class HubStore:
             head_in_and = bool(head_meta[4]) if head_meta else False
             head_low = (head_id in low_signal_raw_ids) or is_low_signal_browser_record(head)
             if (
-                not head_low
+                len(selected) >= protect_n
+                and not head_low
                 and head_id not in voice_window_ids
                 and src_counts[head_src] >= max_per_source
             ):
                 ref_matched = float(head_meta[1]) if head_meta else 0.0
                 ref_cov = float(head_meta[2]) if head_meta else 0.0
+                ref_sem = float(head_meta[3]) if head_meta else 0.0
                 chosen_idx: int | None = None
                 for idx in range(1, len(pool)):
                     cand = pool[idx]
@@ -12005,11 +12279,23 @@ class HubStore:
                     cand_matched = float(cand_meta[1]) if cand_meta else 0.0
                     cand_cov = float(cand_meta[2]) if cand_meta else 0.0
                     cand_sem = float(cand_meta[3]) if cand_meta else 0.0
+                    salience_ok = (
+                        ref_matched > 0.0
+                        and cand_matched + 1e-9 >= ref_matched * min_salience_ratio
+                    ) or (
+                        ref_matched <= 0.0
+                        and ref_cov > 0.0
+                        and cand_cov + 1e-9 >= ref_cov * min_salience_ratio
+                    )
+                    sem_ok = (
+                        cand_sem >= 0.42
+                        and cand_sem + 1e-9 >= ref_sem * min_salience_ratio
+                        and (ref_matched <= 0.0 or cand_sem >= 0.55)
+                    )
                     competitive = (
-                        cand_in_and
-                        or cand_sem >= 0.42
-                        or (ref_matched > 0.0 and cand_matched >= ref_matched * min_salience_ratio)
-                        or (ref_cov > 0.0 and cand_cov >= ref_cov * min_salience_ratio)
+                        (cand_in_and and not head_in_and)
+                        or salience_ok
+                        or sem_ok
                     )
                     if competitive:
                         chosen_idx = idx
@@ -12060,6 +12346,15 @@ class HubStore:
             body = full_map.get(rid)
             if body is None:
                 body = str(r.get("body_text") or r.get("snippet") or "")
+            elif len(body) > 3200:
+                snip_off = int(r.get("offset") or 0)
+                win_start = max(0, snip_off - 800)
+                win_end = snip_off + 2000
+                body = (
+                    f"{body[: min(600, win_start)]}\n{body[win_start:win_end]}"
+                    if win_start > 0
+                    else body[:win_end]
+                )
             matched_score, total_weight, coverage, exact_hits = score_query_salience(
                 units, title=title, body=body
             )
@@ -12443,7 +12738,17 @@ class HubStore:
                 episodes = (matched_eps + unmatched_eps[:unmatched_ep_cap])[:8]
         else:
             stable_decisions_src = list(active_decisions[:12])
-            stable_memories_src = list(memories[:12])
+            if has_query_raw and budget <= 1600:
+                proc_mems = [m for m in memories if m.get("procedural")]
+                matched_mems = [
+                    m for m in memories if not m.get("procedural") and m["id"] in searched_mem_ids
+                ]
+                unmatched_mems = [
+                    m for m in memories if not m.get("procedural") and m["id"] not in searched_mem_ids
+                ]
+                stable_memories_src = (proc_mems + matched_mems + unmatched_mems[:2])[:12]
+            else:
+                stable_memories_src = list(memories[:12])
 
         user_profile, project_profiles_out, profile_lines = fit_profiles(
             user_profile, project_profiles_out, normalized_project, self.project_resolver, budget,
@@ -12452,22 +12757,42 @@ class HubStore:
         used = sections.used
         pack_decisions, pack_memories, pack_episodes, pack_raw = [], [], [], []
 
+        def _raw_snippet_density(r_obj: dict[str, Any]) -> float:
+            txt = str(r_obj.get("snippet") or r_obj.get("body_text") or "")[:320]
+            return _approx_tokens(txt) / max(1, len(txt)) if txt else 0.0
+
+        cjk_raw_dense = bool(
+            has_query_raw and any(_raw_snippet_density(r) >= 0.60 for r in raw_snippets[:2])
+        )
+
         # Carve tier reserves proportionally from remaining budget *after* static profiles so
         # compact (1000-1200 token) calls with populated profiles never starve L3 Memories or
-        # high-salience Raw Evidence (including project-scoped assistant drill-down queries).
+        # high-salience Raw Evidence (including dense CJK excerpts & project-scoped drill-downs).
         remaining = max(0, budget - used)
         if normalized_project:
             if has_query_raw:
                 if asks_assistant:
                     raw_reserve = (
-                        min(int(remaining * 0.65), max(360, int(remaining * 0.55)))
+                        min(
+                            int(remaining * 0.65),
+                            max(420 if cjk_raw_dense else 360, int(remaining * (0.58 if cjk_raw_dense else 0.55))),
+                        )
                         if len(raw_snippets) >= 2
-                        else min(int(remaining * 0.45), max(220, int(remaining * 0.35)))
+                        else min(
+                            int(remaining * (0.52 if cjk_raw_dense else 0.45)),
+                            max(300 if cjk_raw_dense else 220, int(remaining * (0.42 if cjk_raw_dense else 0.35))),
+                        )
                     )
                 elif len(raw_snippets) >= 2 and remaining >= 400:
-                    raw_reserve = min(int(remaining * 0.55), max(280, int(remaining * 0.45)))
+                    raw_reserve = min(
+                        int(remaining * (0.60 if cjk_raw_dense else 0.55)),
+                        max(340 if cjk_raw_dense else 280, int(remaining * (0.52 if cjk_raw_dense else 0.45))),
+                    )
                 else:
-                    raw_reserve = min(int(remaining * 0.40), max(180, int(remaining * 0.30)))
+                    raw_reserve = min(
+                        int(remaining * (0.48 if cjk_raw_dense else 0.40)),
+                        max(240 if cjk_raw_dense else 180, int(remaining * (0.38 if cjk_raw_dense else 0.30))),
+                    )
             else:
                 raw_reserve = 0
             tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
@@ -12478,13 +12803,22 @@ class HubStore:
                 else zone1_budget
             )
         else:
-            raw_reserve = (
-                min(int(remaining * 0.50), max(240, int(remaining * 0.42)))
-                if (has_query_raw and len(raw_snippets) >= 3 and remaining >= 600)
-                else min(300, max(150, int(remaining * 0.28)))
-                if (has_query_raw and remaining >= 220)
-                else (min(150, int(remaining * 0.35)) if has_query_raw else 0)
-            )
+            if not has_query_raw:
+                raw_reserve = 0
+            elif len(raw_snippets) >= 2 and remaining >= 420:
+                raw_reserve = (
+                    min(int(remaining * 0.60), max(380, int(remaining * 0.52)))
+                    if cjk_raw_dense
+                    else min(int(remaining * 0.50), max(240, int(remaining * 0.42)))
+                )
+            elif remaining >= 220:
+                raw_reserve = (
+                    min(int(remaining * 0.52), max(280, int(remaining * 0.44)))
+                    if cjk_raw_dense
+                    else min(300, max(150, int(remaining * 0.28)))
+                )
+            else:
+                raw_reserve = min(150, int(remaining * 0.35))
             tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
             avail_tier = max(0, tier_budget - used)
             ep_reserve = (
@@ -12544,7 +12878,17 @@ class HubStore:
                 # Preserve relevance order: avoid letting a shorter lower-ranked memory leapfrog Rank #1.
                 break
 
+        uncurated_ep_cap = (
+            1
+            if (has_query_raw and cjk_raw_dense and budget <= 1600)
+            else (2 if (has_query_raw and budget <= 1600) else 8)
+        )
+        uncurated_ep_added = 0
         for ep in episodes[:8]:
+            raw_summary = (ep.get("summary") or "").strip()
+            is_uncurated_stub = not raw_summary
+            if is_uncurated_stub and uncurated_ep_added >= uncurated_ep_cap:
+                continue
             item = {
                 "id": ep["id"],
                 "title": ep["title"],
@@ -12553,7 +12897,7 @@ class HubStore:
                 "primary_source": ep.get("primary_source") or "mixed",
                 "t_start": ep.get("t_start", 0),
                 "t_end": ep.get("t_end", 0),
-                "summary": (ep.get("summary") or "")[:360],
+                "summary": raw_summary[:360],
                 "evidence_count": (
                     int(ep["evidence_count"])
                     if ep.get("evidence_count") is not None
@@ -12568,41 +12912,53 @@ class HubStore:
             )
             if sections.add(sections.EPISODES, line, tier_budget):
                 pack_episodes.append(item)
+                if is_uncurated_stub:
+                    uncurated_ep_added += 1
 
         raw_cap = budget
         avail_raw_start = max(0, raw_cap - sections.used)
-        target_raw_slots = 0
-        if len(raw_snippets) >= 2:
-            if len(raw_snippets) >= 4 and (asks_assistant or avail_raw_start >= 340):
-                target_raw_slots = 4
-            elif len(raw_snippets) >= 3 and avail_raw_start >= 220:
-                target_raw_slots = 3
-            else:
-                target_raw_slots = 2
+        full_text_by_id_meta = (
+            search_meta.get("full_text_by_id") if has_q and raw_snippets else {}
+        ) or {}
+        unclip_medium_max_chars = 440
+
         def _fit_raw_line_to_budget(
             item_obj: dict[str, Any],
             *,
             voice_tag_s: str,
             sig_tag_s: str,
             target_tok: int,
+            max_snippet_chars: int = 320,
         ) -> str:
             cur_title = str(item_obj["title"])
             cur_snippet = str(item_obj["snippet"])
             cur_offset = int(item_obj["offset"])
-            cur_off_tag = f" · offset={cur_offset}" if cur_offset else ""
-            cur_line = (
-                f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{cur_off_tag}): "
-                f"{cur_title} — {cur_snippet}"
-            )
-            extra_txt = (
-                f"\n{cur_line}"
-                if sections.EVIDENCE in sections.sections
-                else f"\n\n{sections.EVIDENCE}\n{cur_line}"
-            )
+
+            def _render_line(t: str, s: str, o: int) -> tuple[str, str]:
+                ot = f" · offset={o}" if o else ""
+                ln = (
+                    f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{ot}): "
+                    f"{t} — {s}"
+                )
+                ex = (
+                    f"\n{ln}"
+                    if sections.EVIDENCE in sections.sections
+                    else f"\n\n{sections.EVIDENCE}\n{ln}"
+                )
+                return ln, ex
+
+            cur_line, extra_txt = _render_line(cur_title, cur_snippet, cur_offset)
             if _approx_tokens(extra_txt) <= target_tok:
                 return cur_line
             if len(cur_title) > 72:
                 cur_title = cur_title[:71] + "…"
+                cur_line, extra_txt = _render_line(cur_title, cur_snippet, cur_offset)
+                if _approx_tokens(extra_txt) <= target_tok:
+                    item_obj["title"] = cur_title
+                    return cur_line
+
+            full = full_text_by_id_meta.get(item_obj["id"])
+            cur_off_tag = f" · offset={cur_offset}" if cur_offset else ""
             prefix_no_snip = (
                 f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{cur_off_tag}): "
                 f"{cur_title} — "
@@ -12612,37 +12968,63 @@ class HubStore:
                 if sections.EVIDENCE in sections.sections
                 else f"\n\n{sections.EVIDENCE}\n{prefix_no_snip}"
             )
-            snip_tok_budget = target_tok - _approx_tokens(hdr_extra) - 4
+            off_reserve = 5 if (cur_offset == 0 and full and len(full) > max_snippet_chars) else 2
+            snip_tok_budget = target_tok - _approx_tokens(hdr_extra) - off_reserve
             if snip_tok_budget >= 24 and cur_snippet:
-                tok_per_char = max(0.34, _approx_tokens(cur_snippet) / max(1, len(cur_snippet)))
-                chars = min(320, max(64, int(snip_tok_budget / tok_per_char)))
-                if len(cur_snippet) > chars:
-                    full = search_meta["full_text_by_id"].get(item_obj["id"])
+                orig_offset = cur_offset
+                orig_snip_len = len(cur_snippet)
+                for _attempt in range(3):
+                    tok_per_char = max(0.30, _approx_tokens(cur_snippet) / max(1, len(cur_snippet)))
+                    chars = min(max_snippet_chars, max(64, int(snip_tok_budget / tok_per_char)))
+                    if len(cur_snippet) <= chars:
+                        break
                     if full:
+                        # Pass chunk hint only when anchored at a deep offset (> 0); at offset 0,
+                        # let `extract_query_centered_snippet` center globally on the best clause.
+                        hint_off = orig_offset if orig_offset > 0 else None
+                        hint_len = orig_snip_len if orig_offset > 0 else None
                         cur_snippet, cur_offset = extract_query_centered_snippet(
                             full,
                             query or "",
-                            chunk_offset=cur_offset,
-                            chunk_len=len(cur_snippet),
+                            chunk_offset=hint_off,
+                            chunk_len=hint_len,
                             max_chars=chars,
                         )
                     else:
                         cur_snippet = cur_snippet[:chars]
-                    cur_off_tag = f" · offset={cur_offset}" if cur_offset else ""
+                    cur_line, extra_txt = _render_line(cur_title, cur_snippet, cur_offset)
+                    cur_tok = _approx_tokens(extra_txt)
+                    if cur_tok <= target_tok:
+                        break
+                    overshoot = cur_tok - target_tok
+                    snip_tok_budget = max(24, snip_tok_budget - overshoot - 2)
+                    if len(cur_snippet) <= 64:
+                        break
             item_obj["title"] = cur_title
             item_obj["snippet"] = cur_snippet
             item_obj["offset"] = cur_offset
-            return (
-                f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{cur_off_tag}): "
-                f"{cur_title} — {cur_snippet}"
-            )
+            cur_line, _ = _render_line(cur_title, cur_snippet, cur_offset)
+            return cur_line
 
+        prepared_raw: list[dict[str, Any]] = []
         for rank, r in enumerate(raw_snippets[:6]):
-            # Share the remaining space across the leading matches. A large title
-            # should not evict a more relevant excerpt in favor of a short OR tail.
             title = r["title"]
             snippet = (r.get("snippet") or r.get("body_text") or "")[:320]
             offset = int(r.get("offset") or 0)
+            full_txt = full_text_by_id_meta.get(r["id"])
+            is_unclipped_medium = False
+            if (
+                (rank < 2 or (rank < 3 and r.get("source") == "voice"))
+                and full_txt
+                and r.get("content_quality") != "title_only"
+                and len(snippet) < len(full_txt) <= unclip_medium_max_chars
+            ):
+                # Allow short/medium turns (e.g., 373-char CJK voice turns) that were clipped
+                # only by `_search_context_impl`'s 320-char JSON cap to enter untruncated when
+                # budget allows.
+                snippet = full_txt
+                offset = 0
+                is_unclipped_medium = True
             item = {
                 "id": r["id"],
                 "source": r["source"],
@@ -12689,22 +13071,130 @@ class HubStore:
                     voice_tag = f" · ASR 机器转写: {engine}"
             sig_tag = format_evidence_signal_tags(item)
             line = f"- `{item['id']}` ({item['source']}{voice_tag}{sig_tag}{off_tag}): {title} — {snippet}"
+            extra_full = f"\n\n{sections.EVIDENCE}\n{line}" if rank == 0 else f"\n{line}"
+            full_tok = _approx_tokens(extra_full)
+            trim_title = title[:71] + "…" if len(title) > 72 else title
+            hdr_prefix = f"- `{item['id']}` ({item['source']}{voice_tag}{sig_tag}{off_tag}): {trim_title} — "
+            hdr_tok = _approx_tokens(
+                f"\n\n{sections.EVIDENCE}\n{hdr_prefix}" if rank == 0 else f"\n{hdr_prefix}"
+            )
+            snip_tok = _approx_tokens(snippet)
+            tok_per_char = max(0.30, snip_tok / max(1, len(snippet))) if snippet else 0.30
+            is_dense_cjk = tok_per_char >= 0.60
+            # Readable snippet floor: keep >= 220-240 chars for top-2 dense CJK hits rather than
+            # squeezing 4 hits down to ~100-char stubs under honest 1x CJK token counting.
+            min_readable_chars = (
+                min(len(snippet), 240 if is_dense_cjk else 200)
+                if rank < 2
+                else min(len(snippet), 200 if is_dense_cjk else 160)
+            )
+            floor_tok = min(full_tok, hdr_tok + int(min_readable_chars * tok_per_char) + 4)
+            prepared_raw.append(
+                {
+                    "item": item,
+                    "voice_tag": voice_tag,
+                    "sig_tag": sig_tag,
+                    "line": line,
+                    "full_tok": full_tok,
+                    "hdr_tok": hdr_tok,
+                    "floor_tok": floor_tok,
+                    "is_dense_cjk": is_dense_cjk,
+                    "is_unclipped_medium": is_unclipped_medium,
+                    "max_snippet_chars": max(320, len(snippet)),
+                }
+            )
+
+        # Plan `target_raw_slots` from actual token density so dense CJK hits emit 2-3 readable
+        # excerpts instead of 4 over-clipped 100-char stubs, while short/EN hits still fill 4.
+        target_raw_slots = 0
+        if prepared_raw:
+            max_plan = min(4, len(prepared_raw))
+            for k in range(max_plan, 0, -1):
+                if sum(prepared_raw[j]["floor_tok"] for j in range(k)) <= avail_raw_start:
+                    target_raw_slots = k
+                    break
+            if target_raw_slots == 0:
+                target_raw_slots = 2 if (len(prepared_raw) >= 2 and avail_raw_start >= 240) else 1
+            elif target_raw_slots == 1 and len(prepared_raw) >= 2 and avail_raw_start >= 280:
+                # Preserve rank #1 alongside rank #0 whenever both still have meaningful width
+                # unless rank #0 is an unclipped short/medium voice turn needing the whole budget.
+                first_wants_whole_voice = (
+                    prepared_raw[0]["is_unclipped_medium"]
+                    and prepared_raw[0]["item"]["source"] == "voice"
+                    and prepared_raw[0]["full_tok"] > avail_raw_start - 140
+                )
+                if not first_wants_whole_voice:
+                    target_raw_slots = 2
+
+        for rank, entry in enumerate(prepared_raw):
+            item = entry["item"]
+            voice_tag = entry["voice_tag"]
+            sig_tag = entry["sig_tag"]
+            line = entry["line"]
             rem_raw = raw_cap - sections.used
             if rank < target_raw_slots and rem_raw >= 60:
-                share = rem_raw // max(1, target_raw_slots - rank)
+                equal_share = rem_raw // max(1, target_raw_slots - rank)
+                future_floor = sum(
+                    prepared_raw[j]["floor_tok"] for j in range(rank + 1, target_raw_slots)
+                )
+                spare_for_this = max(0, rem_raw - future_floor)
+                # If a planned top-2 sibling is an unclipped short/medium voice turn (e.g. 373 chars)
+                # that can survive untruncated while keeping this slot >= its readable floor, reserve
+                # space for that sibling so neither hit is needlessly severed.
+                future_voice_reserve = sum(
+                    (
+                        prepared_raw[j]["full_tok"]
+                        if (
+                            j < 2
+                            and prepared_raw[j]["is_unclipped_medium"]
+                            and prepared_raw[j]["item"]["source"] == "voice"
+                        )
+                        else prepared_raw[j]["floor_tok"]
+                    )
+                    for j in range(rank + 1, target_raw_slots)
+                )
+                voice_unclip_cap = max(
+                    spare_for_this,
+                    rem_raw - 140 * (target_raw_slots - rank - 1),
+                )
+                if entry["is_unclipped_medium"] and (
+                    entry["full_tok"] <= spare_for_this
+                    or (entry["item"]["source"] == "voice" and entry["full_tok"] <= voice_unclip_cap)
+                ):
+                    share = entry["full_tok"]
+                elif (
+                    not entry["is_unclipped_medium"]
+                    and future_voice_reserve > future_floor
+                    and rem_raw - future_voice_reserve >= entry["floor_tok"]
+                ):
+                    share = min(equal_share, rem_raw - future_voice_reserve)
+                else:
+                    share = max(equal_share, min(entry["floor_tok"], spare_for_this))
                 if share >= 60:
                     line = _fit_raw_line_to_budget(
-                        item, voice_tag_s=voice_tag, sig_tag_s=sig_tag, target_tok=share
+                        item,
+                        voice_tag_s=voice_tag,
+                        sig_tag_s=sig_tag,
+                        target_tok=share,
+                        max_snippet_chars=entry["max_snippet_chars"],
                     )
             added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
-            if not added_raw and (raw_cap - sections.used) >= 64:
-                line = _fit_raw_line_to_budget(
-                    item,
-                    voice_tag_s=voice_tag,
-                    sig_tag_s=sig_tag,
-                    target_tok=raw_cap - sections.used,
+            if not added_raw:
+                rem_after = raw_cap - sections.used
+                min_tail_tok = (
+                    64
+                    if rank < target_raw_slots
+                    else entry["hdr_tok"] + (120 if entry["is_dense_cjk"] else 48) + 4
                 )
-                added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
+                if rem_after >= min_tail_tok:
+                    line = _fit_raw_line_to_budget(
+                        item,
+                        voice_tag_s=voice_tag,
+                        sig_tag_s=sig_tag,
+                        target_tok=rem_after,
+                        max_snippet_chars=entry["max_snippet_chars"],
+                    )
+                    added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
             if added_raw:
                 pack_raw.append(item)
 
