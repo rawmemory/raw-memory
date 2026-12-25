@@ -1475,6 +1475,7 @@ const assert = require("node:assert/strict");
 const {JSDOM} = require("jsdom");
 const html = require("node:fs").readFileSync(process.argv[2], "utf8");
 let posts = [], recent = false, fail = false, corrupt = false;
+let revision = "v1", mode = "", reads = 0, release;
 const config = {
   blocked_domains: ["a.example"], local_only_domains: ["b.example"], sync_bookmarks: true,
   sync_search_queries: false, disabled_browsers: ["demo"], min_dwell_ms: 0
@@ -1494,9 +1495,15 @@ const dom = new JSDOM(html, {
         if (opts.method === "POST") {
           posts.push(JSON.parse(opts.body));
           if (fail) return {ok:false, json:async()=>({detail:"配置冲突"})};
+          if (mode === "conflict") return {ok:false,status:409,json:async()=>({})};
+        } else {
+          reads++;
+          if (mode === "wait") await new Promise(resolve=>{release=resolve});
         }
-        data = {config: {...config, config_error:corrupt}, revision:"v1", breakdown:{mv3_seen:true},
+        if (mode === "html") return {ok:true,json:async()=>{throw new SyntaxError("PRIVATE_MARKER")}};
+        data = {config: {...config, config_error:corrupt}, revision, breakdown:{mv3_seen:true},
           recent_contact:recent, last_contact_ms:recent ? Date.now() : 0, ext_dist_path:'/demo/<img src=x>'};
+        if (mode === "malformed") data.config.blocked_domains = "not an array";
       }
       return {ok:true, json:async()=>data, text:async()=>""};
     };
@@ -1514,6 +1521,8 @@ const click = name => doc.querySelector('[data-wh-cfg-action="browser-' + name +
   assert.match(el("Status").textContent, /近 3 分钟未联络，曾检测到扩展/);
   const body = doc.getElementById("whBrowser");
   assert.match(body.textContent, /1 \/ 2 可读/);
+  assert.equal(body.querySelector(".wh-br-profiles").open,false);
+  assert.equal(body.querySelector(".wh-br-reload").hidden,true);
   assert(body.querySelector('[data-perm="fullDiskAccess"]'));
   assert(body.querySelector('[data-target="browser_ext"]'));
   assert.equal(body.querySelector("img"), null);
@@ -1530,6 +1539,8 @@ const click = name => doc.querySelector('[data-wh-cfg-action="browser-' + name +
   await wait();
   assert.match(el("Status").textContent, /已连入/);
   assert.equal(el("Blocked").value, "a.example，c.example");
+  const sync = () => doc.querySelector('#whConfigModalBody [data-wh-cfg-action="sync-one"]');
+  assert(sync().disabled);
   el("MinDwell").value = "-1";
   click("save");
   assert.equal(posts.length,0);
@@ -1548,12 +1559,78 @@ const click = name => doc.querySelector('[data-wh-cfg-action="browser-' + name +
     min_dwell_ms:100,sync_bookmarks:false,sync_search_queries:true
   });
   assert.match(el("Result").textContent,/已保存/);
+  assert(!sync().disabled);
+  mode = "wait";
+  click("check");
+  const count = reads;
+  click("check");
+  click("save");
+  assert.equal(reads,count);
+  assert.equal(posts.length,2);
+  mode = "";
+  revision = "v2";
+  config.blocked_domains = ["updated.example"];
+  release();
+  await wait();
+  assert.equal(el("Blocked").value,"updated.example");
+  el("Blocked").value = "draft.example";
+  el("Blocked").dispatchEvent(new w.Event("input",{bubbles:true}));
+  assert.match(el("Result").textContent,/尚未保存/);
+  mode = "conflict";
+  click("save");
+  click("check");
+  assert.equal(reads,count);
+  await wait();
+  assert.equal(posts.at(-1).revision,"v2");
+  assert.match(el("Result").textContent,/冲突/);
+  assert(el("Blocked").readOnly && !el("Blocked").matches(":disabled"));
+  assert.equal(body.querySelector(".wh-br-reload").hidden,false);
+  revision = "v3";
+  config.blocked_domains = ["other.example"];
+  click("check");
+  await wait();
+  assert.equal(el("Blocked").value,"draft.example");
+  click("save");
+  assert.equal(posts.length,3);
+  mode = "html";
+  click("reload");
+  await wait();
+  assert.match(el("Status").textContent,/检测失败/);
+  assert.equal(el("Blocked").value,"draft.example");
+  assert.doesNotMatch(body.textContent,/PRIVATE_MARKER/);
+  mode = "";
+  click("reload");
+  await wait();
+  assert.equal(el("Blocked").value,"other.example");
+  assert.equal(body.querySelector(".wh-br-reload").hidden,true);
+  el("Blocked").value = "EXAMPLE.test，example.test";
+  el("Blocked").dispatchEvent(new w.Event("input",{bubbles:true}));
+  mode = "html";
+  click("save");
+  await wait();
+  assert.deepEqual(posts.at(-1).blocked_domains,["example.test"]);
+  assert.equal(posts.at(-1).revision,"v3");
+  assert.match(el("Result").textContent,/重新检测/);
+  assert.doesNotMatch(body.textContent,/PRIVATE_MARKER/);
+  mode = "malformed";
+  click("check");
+  await wait();
+  assert.match(el("Result").textContent,/完整隐私配置/);
+  assert.equal(el("Blocked").value,"EXAMPLE.test，example.test");
+  mode = "";
+  corrupt = true;
+  click("check");
+  await wait();
+  assert.match(el("Result").textContent,/暂停/);
+  click("save");
+  assert.equal(posts.length,4);
   w.closeWarehouseConfig();
   corrupt = true;
   w.openWarehouseConfig("browser");
   await wait();
   assert.match(el("Policy").textContent,/暂停/);
   assert(!el("Blocked"));
+  assert(sync().disabled);
   w.close();
   process.exit(0);
 })().catch(e=>{console.error(e);process.exit(1);});
