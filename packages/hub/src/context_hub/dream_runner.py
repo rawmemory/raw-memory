@@ -4325,6 +4325,59 @@ def _execute_vertex_ai_runner(
         return False, code, _clean_excerpt(msg, 240), str(log_path)
 
 
+DEFAULT_POST_DREAM_SEMANTIC_LIMIT = 128
+DEFAULT_POST_DREAM_SEMANTIC_TIME_BUDGET_S = 8.0
+
+
+def _run_post_dream_semantic_index(
+    store: HubStore,
+    *,
+    limit: int = DEFAULT_POST_DREAM_SEMANTIC_LIMIT,
+    time_budget_s: float = DEFAULT_POST_DREAM_SEMANTIC_TIME_BUDGET_S,
+) -> dict[str, Any]:
+    """Run bounded, fail-open incremental semantic indexing after AutoDream commits.
+
+    Strictly enforces `agent=True` (shareable-only, non-expired, voice-approved), skips
+    cleanly during privacy pause, and caps both item count and wall-clock time so SQLite
+    never experiences lock storms and AutoDream never fails when embeddings are unavailable.
+    """
+    if is_capture_privacy_paused(store.data_dir):
+        return {
+            "status": "skipped_paused",
+            "indexed": {"memory": 0, "episode": 0, "raw": 0},
+            "total_indexed": 0,
+            "has_more": False,
+            "budget_exhausted": False,
+        }
+    try:
+        return store.index_semantic_incremental(
+            kinds=("memory", "episode", "raw"),
+            limit=limit,
+            time_budget_s=time_budget_s,
+            agent=True,
+        )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            from .diagnostics_log import DiagnosticsLogger, make_signature
+
+            DiagnosticsLogger(Path(store.data_dir), component="autodream").emit(
+                "autodream_semantic_index_error",
+                severity="warning",
+                signature=make_signature("autodream", "semantic_index", type(exc).__name__),
+                detail=f"{type(exc).__name__}: {exc}",
+                force_strict_scrub=True,
+                extra={"path": "autodream/semantic_index", "exc": type(exc).__name__},
+            )
+        return {
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "indexed": {"memory": 0, "episode": 0, "raw": 0},
+            "total_indexed": 0,
+            "has_more": False,
+            "budget_exhausted": False,
+        }
+
+
 def run_daily_dream(
     store: HubStore,
     *,
@@ -4534,7 +4587,15 @@ def run_daily_dream(
                 brief_path=brief["brief_path"],
                 summary=f"窗口内无新增高信号待沉淀片段（已自动收纳 {brief['triaged_noise_count']} 条低信号噪音）{lc_note}",
             )
-            return {"ok": True, "status": "skipped_empty", "run": done, "lifecycle": lifecycle}
+            run_id = None
+            semantic_index_info = _run_post_dream_semantic_index(store)
+            return {
+                "ok": True,
+                "status": "skipped_empty",
+                "run": done,
+                "lifecycle": lifecycle,
+                "semantic_index": semantic_index_info,
+            }
 
         if not candidate_kinds:
             reason = (runner_info or {}).get("reason") or "本机未检测到可用的自动整理 Runner（可安装 claude/codex/gemini/agy 或配置本机 Ollama）"
@@ -5219,10 +5280,17 @@ def run_daily_dream(
             thinking_tokens=winning_usage["thinking_tokens"],
         )
         run_id = None  # A failed export cannot change the completed curation ledger.
+        semantic_index_info = _run_post_dream_semantic_index(store)
         from .mobile_sync import sync_if_enabled
 
         mobile_export_info = sync_if_enabled(store, force_export=True)
-        out_payload: dict[str, Any] = {"ok": True, "status": "succeeded", "run": done, "lifecycle": lifecycle}
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "status": "succeeded",
+            "run": done,
+            "lifecycle": lifecycle,
+            "semantic_index": semantic_index_info,
+        }
         if delta["episodes_deferred"]:
             out_payload["episodes_deferred"] = delta["episodes_deferred"]
         if brief.get("pending_review"):
