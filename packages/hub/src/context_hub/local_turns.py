@@ -18,14 +18,19 @@ def unbound_input(event: dict[str, Any]) -> bool:
     )
 
 
-def manual_retry_key(session: str, role: str, digest: str, *, missing_id: bool) -> str:
+def manual_retry_key(
+    session: str, role: str, digest: str, *, missing_id: bool, manual_origin: bool = False
+) -> str:
     """Withdrawal guard for a later snapshot with the opposite kind of identity.
 
     A partial render can lose an ID, or acquire one as the page finishes
     loading. Never use this guard to equate two different stable IDs.
     """
     kind = "missing" if missing_id else "identified"
-    return f"{session}:manual~{kind}~{role}~{digest}"
+    # The original key protects manual imports from every prior withdrawal.
+    # Other channels check only withdrawals that originated in a manual file.
+    scope = "manual-origin" if manual_origin else "manual"
+    return f"{session}:{scope}~{kind}~{role}~{digest}"
 
 
 def occurrence_id(key: str, stamp: int) -> str:

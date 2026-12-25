@@ -631,19 +631,19 @@ def _remember(
     with store._tx(False) as db:
         withdrawn = set()
         hashes = [_fingerprint(connector, key) for key in alternate.values()]
-        manual = events[0].context.get("manual_snapshot")
+        manual = bool(events[0].context.get("manual_snapshot"))
         manual_guards = {}
-        if manual:
-            for event in events:
-                guard = manual_retry_key(
-                    sid, event.context["role"], event.content["source_hash"],
-                    missing_id=event.context["identity_source"] == "content_occurrence",
-                )
-                manual_guards[event.provenance.source_id] = _fingerprint(connector, guard)
-            hashes.extend(manual_guards.values())
-            # After a rebuild only the withdrawal ledger may remain. Keep
-            # each query below the older SQLite bound on host parameters.
-            hashes.extend(_fingerprint(connector, e.provenance.source_id) for e in events)
+        for event in events:
+            guard = manual_retry_key(
+                sid, event.context["role"], event.content["source_hash"],
+                missing_id=event.context["identity_source"] == "content_occurrence",
+                manual_origin=not manual,
+            )
+            manual_guards[event.provenance.source_id] = _fingerprint(connector, guard)
+        hashes.extend(manual_guards.values())
+        # After a rebuild only the withdrawal ledger may remain. Keep
+        # each query below the older SQLite bound on host parameters.
+        hashes.extend(_fingerprint(connector, e.provenance.source_id) for e in events)
         for start in range(0, len(hashes), 500):
             group = hashes[start:start + 500]
             marks = ",".join("?" for _ in group)
@@ -675,13 +675,17 @@ def _remember(
         for row in rows:
             ctx = json.loads(row["ctx"] or "{}")
             key = row["source_id"]
-            expired = manual and row["valid_until"] is not None and row["valid_until"] <= now
+            expired = (manual or ctx.get("manual_snapshot")) and (
+                row["valid_until"] is not None and row["valid_until"] <= now
+            )
             known[key] = (ctx, row["fingerprint"], row["deleted"] or expired)
             if ctx.get("message_id"):
                 aliases[_fingerprint(connector, f"{sid}:{ctx['message_id']}")] = key
+            if ctx.get("manual_snapshot") and ctx.get("web_message_id"):
+                aliases[_fingerprint(connector, f"{sid}:{ctx['web_message_id']}")] = key
             pair = (ctx.get("role"), row["fingerprint"])
             same[pair].append(key)
-            if alternate:
+            if alternate or manual or ctx.get("manual_snapshot"):
                 by_position[pair, ctx.get("turn_index")].append(key)
     _position_window(events, known)
     incoming = Counter((ev.context["role"], ev.content["source_hash"]) for ev in events)
@@ -689,10 +693,7 @@ def _remember(
         ctx = ev.context
         key = ev.provenance.source_id
         alias_hash = _fingerprint(connector, key)
-        if manual and (
-            alias_hash in withdrawn
-            or (key not in known and alias_hash not in aliases and manual_guards[key] in withdrawn)
-        ):
+        if alias_hash in withdrawn:
             counts["deleted_skipped"] += 1
             continue
         if key not in known and alias_hash in aliases:
@@ -704,6 +705,24 @@ def _remember(
         # Exact content can align one synthetic turn to a native archive
         # message only when the role and position also agree.
         candidates = same[pair]
+        matches = by_position.get((pair, ctx["turn_index"]), ())
+        if key not in known:
+            # Repeated prompts can still have a unique counterpart in each
+            # slot. Never bind two stable IDs or overwrite a surviving copy
+            # when a different occurrence of this text has been withdrawn.
+            guarded = manual_guards[key] in withdrawn
+            if len(matches) == 1:
+                prior, _, deleted = known[matches[0]]
+                weak = ctx["identity_source"] == "content_occurrence"
+                prior_weak = prior.get("identity_source") == "content_occurrence" and not prior.get("web_message_id")
+                if (manual or prior.get("manual_snapshot")) and weak != prior_weak:
+                    if manual or guarded or deleted:
+                        counts["deleted_skipped" if deleted else "existing"] += 1
+                        continue
+                    key = matches[0]
+            if guarded:
+                counts["deleted_skipped"] += 1
+                continue
         if key not in known and key in alternate:
             other = alternate[key]
             if (other in known and known[other][2]) or _fingerprint(connector, other) in withdrawn:
@@ -711,7 +730,6 @@ def _remember(
                 continue
             # An identical message at another position is a separate turn,
             # including when both positions arrive in the same window.
-            matches = by_position[pair, ctx["turn_index"]]
             if len(matches) == 1:
                 prior = known[matches[0]][0].get("identity_source")
                 if prior == "content_occurrence" and ctx["identity_source"] in _RENDERED:
@@ -730,13 +748,13 @@ def _remember(
             and not known[legacy][0].get("capture_method")
         ):
             key = legacy
-        elif key not in known and len(candidates) == incoming[pair] == 1:
+        elif not manual and key not in known and len(candidates) == incoming[pair] == 1:
             prior = known[candidates[0]][0]
             if (
-                prior.get("turn_index") == ctx.get("turn_index")
+                not prior.get("manual_snapshot")
+                and prior.get("turn_index") == ctx.get("turn_index")
                 and (
                     prior.get("capture_method") != ctx.get("capture_method")
-                    or manual or prior.get("manual_snapshot")
                     or (
                         prior.get("identity_source") == "content_occurrence"
                         and ctx.get("identity_source") in ("native", "rendered_pair")

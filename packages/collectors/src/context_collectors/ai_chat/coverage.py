@@ -172,9 +172,15 @@ def check_file(data_dir: Path, path: Path) -> dict:
     if not (data_dir / "hub.sqlite3").is_file():
         return stats
     with closing(HubStore(data_dir, read_only=True)) as store, store.read_snapshot() as db:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"raw_events", "ai_turn_aliases", "ai_withdrawn_keys"} <= tables:
-            return stats
+        required = {
+            "raw_events": {"id", "source", "connector", "source_id", "deleted", "valid_until", "event_json"},
+            "ai_turn_aliases": {"alias_hash", "raw_id"},
+            "ai_withdrawn_keys": {"source_hash"},
+        }
+        for table, columns in required.items():
+            present = {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+            if not columns <= present:
+                return stats
         stats.update(status="compared", comparison=archive_coverage(store, result))
     return stats
 

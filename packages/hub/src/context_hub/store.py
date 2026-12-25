@@ -754,10 +754,15 @@ def _cloud_turn_keys(event: dict[str, Any], *, withdrawing: bool = False) -> set
     if withdrawing and context.get("native_session_id") and context.get("role"):
         digest = (event.get("content") or {}).get("source_hash")
         if digest and context.get("identity_source"):
-            keys.add(local_turns.manual_retry_key(
-                context["native_session_id"], context["role"], digest,
-                missing_id=context["identity_source"] != "content_occurrence",
-            ))
+            # A browser may already have provided a native ID for the
+            # original ID-less file. That ID is withdrawn explicitly above.
+            identified = context["identity_source"] != "content_occurrence" or bool(context.get("web_message_id"))
+            origins = (False, True) if context.get("manual_snapshot") else (False,)
+            for manual_origin in origins:
+                keys.add(local_turns.manual_retry_key(
+                    context["native_session_id"], context["role"], digest,
+                    missing_id=identified, manual_origin=manual_origin,
+                ))
     # ID-less retries cannot identify a withdrawn row after a window shift.
     # The additional tombstone is only consulted for those legacy requests.
     if withdrawing and context.get("identity_source") == "rendered_key":

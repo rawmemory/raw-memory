@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from contextlib import closing
 
 import pytest
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from context_collectors.ai_chat.archive import ArchiveError, parse_archive_data, parse_web_archive
 from context_collectors.ai_chat.coverage import archive_coverage
-from context_collectors.ai_chat.web_capture import WEB_HOSTS, save_turns
+from context_collectors.ai_chat.web_capture import WEB_HOSTS, WebObservation, save_turns, web_events
 from context_collectors.cli import main
 from context_eval.workbench import create_workbench_app
 from context_hub.context_stream import RawContext
@@ -327,6 +328,69 @@ def test_distinct_stable_ids_and_repeated_equal_messages_remain_distinct(tmp_pat
         assert len(hub.list_raw()) == 3
 
 
+def browser_turn(turn):
+    web = visible(incomplete=True, turns=[dict(turn, index=0)])
+    del web["schema"]
+    return web_events(WebObservation.model_validate(web))
+
+
+@pytest.mark.parametrize("delivery", ["archive", "web_native", "web_idless"])
+def test_withdrawn_manual_snapshot_cannot_return_through_other_channels(tmp_path, delivery):
+    original = visible()["turns"][0]
+    plain = {k: v for k, v in original.items() if k != "id"}
+    identified = delivery == "web_idless"
+    first = parse_archive_data(visible(turns=[original if identified else plain]))
+    if delivery == "archive":
+        retry = official().events
+    else:
+        retry = browser_turn(plain if identified else original)
+    with closing(HubStore(tmp_path / "first")) as hub:
+        save_turns(hub, first.events)
+        hub.delete_raw(hub.list_raw()[0]["id"])
+        shutil.copytree(tmp_path / "first" / "raw", tmp_path / "cold" / "raw")
+        assert save_turns(hub, retry)["deleted_skipped"] == 1
+        assert all(row["context"]["role"] == "assistant" for row in hub.list_raw())
+    with closing(HubStore(tmp_path / "cold")) as hub:
+        hub.rebuild_from_l0()
+        assert save_turns(hub, retry)["deleted_skipped"] == 1
+        assert len(hub.list_raw()) == int(delivery == "archive")
+        assert not hub.list_raw(agent=True)
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_native_id_after_manual_snapshot_never_claims_a_second_id(tmp_path, withdraw):
+    plain = {"role": "user", "text": "Next section"}
+    first = browser_turn(dict(plain, id="s1"))
+    second = browser_turn(dict(plain, id="s2"))
+    with closing(HubStore(tmp_path)) as hub:
+        save_turns(hub, parse_archive_data(visible(turns=[plain])).events)
+        assert save_turns(hub, first)["aligned"] == 1
+        if withdraw:
+            hub.delete_raw(hub.list_raw()[0]["id"])
+            assert save_turns(hub, first) == {"deleted_skipped": 1}
+        assert save_turns(hub, second) == {"created": 1}
+        assert len(hub.list_raw()) == 2 - int(withdraw)
+
+
+@pytest.mark.parametrize("first_id", [False, True])
+def test_repeated_manual_turns_align_by_slot_and_preserve_surviving_copy(tmp_path, first_id):
+    plain = {"role": "user", "text": "Next section"}
+    one = {"role": "assistant", "id": "anchor", "text": "First section"}
+    two = {"role": "assistant", "id": "end", "text": "Last section"}
+    weak = parse_archive_data(visible(turns=[plain, one, plain, two]))
+    strong = parse_archive_data(visible(turns=[dict(plain, id="s1"), one, dict(plain, id="s2"), two]))
+    first, retry = (strong, weak) if first_id else (weak, strong)
+    with closing(HubStore(tmp_path)) as hub:
+        assert save_turns(hub, first.events) == {"created": 4}
+        assert archive_coverage(hub, retry)["manual_file"]["existing"] == 4
+        assert save_turns(hub, retry.events) == {"existing": 4}
+        hub.delete_raw(next(row["id"] for row in hub.list_raw() if row["context"]["turn_index"] == 0))
+        expected = {"existing": 3, "deleted_skipped": 1}
+        assert archive_coverage(hub, retry)["manual_file"] == dict(expected, new=0, conflicts=0)
+        assert save_turns(hub, retry.events) == expected
+        assert len(hub.list_raw()) == 3
+
+
 def test_expired_older_row_does_not_count_as_a_usable_match(tmp_path):
     common = {"provider": "kimi", "host": "kimi.com"}
     turn = {"text": "Check the wetland map", "role": "user"}
@@ -373,6 +437,12 @@ def test_file_check_counts_only_without_creating_or_migrating_a_store(tmp_path, 
     assert check()["status"] == "file_only"
     assert db.read_bytes() == initial
     assert list(root.iterdir()) == [db]
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE ai_turn_aliases(alias_hash TEXT PRIMARY KEY, raw_id TEXT)")
+        conn.execute("CREATE TABLE ai_withdrawn_keys(source_hash TEXT PRIMARY KEY)")
+    initial = db.read_bytes()
+    assert check()["status"] == "file_only"
+    assert db.read_bytes() == initial
     db.unlink()
     with closing(HubStore(root)) as store:
         save_turns(store, parse_archive_data(visible()).events)
