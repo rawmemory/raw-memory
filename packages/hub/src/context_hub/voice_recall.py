@@ -17,11 +17,31 @@ from .evidence_visibility import (
 from .models import now_ms
 from .tokenizer import extract_salient_query_units, normalize_text
 
-_AUDIO = r"(?:语音|录音|音频|转写|原声)"
+_AUDIO = r"(?:语音(?:备忘录?)?|录音(?:笔|转写|内容)?|音频(?:记录|转写)?|转写|原声|口述|语记|闪念胶囊)"
+_ZH_GAP_WIDE = r"[^，。？！?!,.;；\n]{0,16}"
+_ZH_GAP_TIGHT = r"[^，。？！?!,.;；\n]{0,4}"
+_ZH_GAP_POST = r"[^，。？！?!,.;；\n]{0,8}"
+_EN_AUDIO = (
+    r"(?:(?:voice|audio)\s+(?:memo|note|recording|transcript)s?"
+    r"|recorded\s+(?:call|meeting|note|memo|session)s?"
+    r"|recordings?|transcripts?)"
+)
 _RECALL = re.compile(
-    rf"(?:之前|以前|上次|当时|我的|那段|那天|那次|最近|查|找|从|一段|那条|回忆|听).{{0,3}}{_AUDIO}"
-    rf"|{_AUDIO}.{{0,4}}(?:中|里|提到|谈到|说过|讲过|聊过)"
-    r"|\b(?:my|last|previous|recent|that|in the)\s+(?:voice (?:memo|note)s?|recordings?|transcripts?)\b",
+    rf"(?:之前|以前|上次|当时|昨天|前天|上周|上个月|刚才|刚刚|曾经|我的|那段|那天|那次|最近|一段|那条|回忆|回顾){_ZH_GAP_WIDE}{_AUDIO}"
+    rf"|(?:查|找|从|听){_ZH_GAP_TIGHT}{_AUDIO}"
+    rf"|{_AUDIO}{_ZH_GAP_POST}(?:中|里|提到|谈到|说过|讲过|聊过|说了|讲了|聊了|讨论过|说到|讲到|聊到|记录|要点|内容)"
+    rf"|\b(?:my|our|the|that|this|last|previous|earlier|recent)\s+(?:[a-z]+\s+){{0,2}}{_EN_AUDIO}\b"
+    rf"|\b(?:in|from)\s+(?:a|an|the|my|our|that|this)\s+(?:[a-z]+\s+){{0,2}}{_EN_AUDIO}\b",
+    re.IGNORECASE,
+)
+_NON_RECALL_AUDIO_TOOL = re.compile(
+    r"(?:录音软件|语音软件|录音工具|转写工具|转写软件|语音识别|音频格式|降噪工具|怎么录|如何录|怎么转写|如何转写)"
+    r"|\b(?:how\s+to\s+(?:record|transcribe)|best\s+(?:recording|transcription)\s+(?:app|tool|software))\b",
+    re.IGNORECASE,
+)
+_PERSONAL_PAST_ANCHOR = re.compile(
+    r"(?:之前|以前|上次|当时|昨天|前天|上周|上个月|刚才|刚刚|曾经|我的|那段|那天|那次|回忆|回顾)"
+    r"|\b(?:my|our|that|last|previous|earlier)\b",
     re.IGNORECASE,
 )
 _CHANNEL_TERMS = frozenset(
@@ -31,26 +51,63 @@ _CHANNEL_TERMS = frozenset(
         "音频",
         "转写",
         "原声",
+        "口述",
+        "语记",
+        "闪念",
+        "胶囊",
+        "备忘",
+        "忘录",
+        "备忘录",
         "之前",
+        "以前",
         "最近",
+        "昨天",
+        "前天",
+        "上周",
+        "刚才",
+        "刚刚",
+        "曾经",
         "查找",
         "里面",
         "上次",
+        "当时",
         "记录",
+        "内容",
+        "回顾",
+        "回忆",
+        "提到",
+        "谈到",
+        "说过",
+        "讲过",
+        "聊过",
+        "说了",
+        "讲了",
+        "聊了",
+        "关于",
         "voice",
+        "audio",
         "memo",
         "memos",
         "note",
         "notes",
         "recording",
         "recordings",
+        "recorded",
         "transcript",
         "transcripts",
         "recent",
         "previous",
+        "earlier",
         "last",
     ]
 )
+
+
+def is_voice_recall_query(query: str) -> bool:
+    """Return True when `query` explicitly asks to recall content from past recordings."""
+    if not query or not _RECALL.search(query):
+        return False
+    return not (_NON_RECALL_AUDIO_TOOL.search(query) and not _PERSONAL_PAST_ANCHOR.search(query))
 
 
 def rank_voice_windows(
@@ -68,7 +125,7 @@ def rank_voice_windows(
     recording titles are deliberately excluded. This supplements full-history FTS,
     which still covers older recordings outside the bounded window.
     """
-    if not _RECALL.search(query):
+    if not is_voice_recall_query(query):
         return []
     units = extract_salient_query_units(query, project=project)
     terms = list(

@@ -170,7 +170,7 @@ def test_private_cli_fails_closed_and_omits_private_fields(tmp_path, capsys, mon
         avg_cacheable_prefix_ratio=0.1,
         p50_latency_ms=15,
         p95_latency_ms=30,
-        channel_coverage={"covered_expected_channels": 9, "pack_returned_channels": {EMAIL: 3}},
+        channel_coverage={"covered_expected_channels": 10, "pack_returned_channels": {EMAIL: 3}},
         contamination_audit={"shareable_l0_sensitive_count": 99},
         expand_outbound_audit={"local_only_sample_tested": 10, "sensitive_shareable_scanned": 99},
         vault_catalog_audit={

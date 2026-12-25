@@ -132,7 +132,24 @@ def _trim_browser_context_to_budget(
         if _json_tokens(cand) > token_budget:
             break
         kept = cand
-    return kept
+    if kept or token_budget < 64:
+        return kept
+    # Single high-signal browser item (especially dense CJK) slightly over budget:
+    # clip its `snippet` to fit rather than evicting the only matching browser hit.
+    first = dict(items[0])
+    snip = str(first.get("snippet") or "")
+    if snip:
+        excess = _json_tokens([first]) - token_budget
+        cur_tok = estimate_text_tokens(snip)
+        target_tok = max(0, cur_tok - excess - 2)
+        first["snippet"] = _clip_str_to_tokens(snip, target_tok)
+        while _json_tokens([first]) > token_budget and first["snippet"]:
+            cur_t = estimate_text_tokens(first["snippet"])
+            nxt_t = max(0, cur_t - max(4, _json_tokens([first]) - token_budget))
+            if nxt_t >= cur_t:
+                break
+            first["snippet"] = _clip_str_to_tokens(first["snippet"], nxt_t)
+    return [first] if _json_tokens([first]) <= token_budget else []
 
 
 def _maybe_backfill_historical_relations(store: HubStore) -> None:
@@ -191,8 +208,98 @@ def _trim_knowledge_vault_to_budget(
     return trimmed if _json_tokens(trimmed) <= token_budget else None
 
 
+def _compact_md_card_for_wire(card: Any) -> Any:
+    """Strip noisy default/duplicate metadata keys from a Markdown card for compact MCP wire output."""
+    if not isinstance(card, dict):
+        return card
+    body = str(card.get("body") or "")
+    summary = str(card.get("summary") or "").strip()
+    out: dict[str, Any] = {}
+    for k in ("id", "rel_path", "title", "kind"):
+        if card.get(k) is not None:
+            out[k] = card[k]
+    if card.get("project"):
+        out["project"] = card["project"]
+    if summary and summary not in body:
+        out["summary"] = summary
+    out["body"] = body
+    if card.get("body_truncated"):
+        out["body_truncated"] = True
+    if card.get("as_of"):
+        out["as_of"] = card["as_of"]
+    if card.get("evidence_ids"):
+        out["evidence_ids"] = list(card["evidence_ids"])
+    if card.get("score") is not None:
+        out["score"] = card["score"]
+    return out
+
+
+def _compact_markdown_memory_for_wire(
+    md_pack: dict[str, Any] | None,
+    *,
+    drop_projects: bool = False,
+    drop_user_profile: bool = False,
+) -> dict[str, Any] | None:
+    """Compact `markdown_memory` payload for MCP wire transfer while preserving all core card fields."""
+    if not md_pack or not isinstance(md_pack, dict):
+        return None
+    out: dict[str, Any] = {}
+    for k in ("layout", "root", "memory_index_path"):
+        if md_pack.get(k) is not None:
+            out[k] = md_pack[k]
+    cards = [_compact_md_card_for_wire(c) for c in (md_pack.get("cards") or [])]
+    out["cards"] = cards
+    if not drop_projects and md_pack.get("projects"):
+        out["projects"] = list(md_pack["projects"])
+    if not drop_user_profile and md_pack.get("user_profile") is not None:
+        out["user_profile"] = _compact_md_card_for_wire(md_pack["user_profile"])
+    if md_pack.get("project_readme") is not None:
+        out["project_readme"] = _compact_md_card_for_wire(md_pack["project_readme"])
+    if (
+        not out.get("cards")
+        and not out.get("projects")
+        and out.get("user_profile") is None
+        and out.get("project_readme") is None
+    ):
+        return None
+    return out
+
+
+def _shrink_md_card_body_to_fit(
+    container: dict[str, Any],
+    card: dict[str, Any],
+    token_budget: int,
+    *,
+    min_body_tokens: int = 24,
+) -> None:
+    """Trim optional fields and token-clip `card['body']` in place until `_json_tokens(container) <= token_budget`."""
+    if _json_tokens(container) <= token_budget:
+        return
+    for opt_key in ("summary", "tags", "author", "storage", "updated_at", "status", "scope", "as_of", "score", "evidence_ids"):
+        if opt_key in card:
+            card.pop(opt_key, None)
+            if _json_tokens(container) <= token_budget:
+                return
+    body = str(card.get("body") or "")
+    if not body:
+        return
+    excess = _json_tokens(container) - token_budget
+    cur_tok = estimate_text_tokens(body)
+    target_tok = max(min_body_tokens, cur_tok - excess - 2)
+    if target_tok < cur_tok:
+        card["body"] = _clip_str_to_tokens(body, target_tok)
+        card["body_truncated"] = True
+    while _json_tokens(container) > token_budget and target_tok > min_body_tokens:
+        target_tok = max(min_body_tokens, target_tok - max(8, (_json_tokens(container) - token_budget)))
+        card["body"] = _clip_str_to_tokens(body, target_tok)
+        card["body_truncated"] = True
+
+
 def _trim_markdown_memory_to_budget(
-    md_pack: dict[str, Any] | None, token_budget: int
+    md_pack: dict[str, Any] | None,
+    token_budget: int,
+    *,
+    preserve_top_card: bool = True,
 ) -> dict[str, Any] | None:
     if not md_pack or token_budget <= 0:
         return None
@@ -211,24 +318,32 @@ def _trim_markdown_memory_to_budget(
 
     while _over() and isinstance(mm.get("projects"), list) and mm["projects"]:
         mm["projects"].pop()
+    if _over() and not mm.get("projects"):
+        mm.pop("projects", None)
     if _over() and mm.get("user_profile") is not None:
-        mm["user_profile"] = None
+        mm.pop("user_profile", None)
     while _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) > 1:
         mm["cards"].pop()
     if _over() and isinstance(mm.get("project_readme"), dict):
-        pr = mm["project_readme"]
-        if len(str(pr.get("body") or "")) > 80:
-            pr["body"] = str(pr["body"])[:80].rstrip() + "…"
-            pr["body_truncated"] = True
+        _shrink_md_card_body_to_fit(mm, mm["project_readme"], token_budget, min_body_tokens=24)
     if _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) == 1:
         c0 = mm["cards"][0]
-        if isinstance(c0, dict) and len(str(c0.get("body") or "")) > 60:
-            c0["body"] = str(c0["body"])[:60].rstrip() + "…"
-            c0["body_truncated"] = True
+        if isinstance(c0, dict):
+            _shrink_md_card_body_to_fit(mm, c0, token_budget, min_body_tokens=20)
+    if _over() and mm.get("project_readme") is not None and (mm.get("cards") or not preserve_top_card):
+        mm.pop("project_readme", None)
+    # Before dropping the final matching card, drop verbose local filesystem paths if needed.
+    if _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) == 1:
+        for meta_key in ("memory_index_path", "root"):
+            if _over() and meta_key in mm:
+                mm.pop(meta_key, None)
+        c0 = mm["cards"][0]
+        if _over() and isinstance(c0, dict):
+            _shrink_md_card_body_to_fit(mm, c0, token_budget, min_body_tokens=12)
         if _over():
             mm["cards"].pop()
     if _over() and mm.get("project_readme") is not None:
-        mm["project_readme"] = None
+        mm.pop("project_readme", None)
     if _over() or (
         not mm.get("cards")
         and not mm.get("projects")
@@ -254,15 +369,355 @@ def _clip_str_to_tokens(text: str, max_tok: int) -> str:
     return (text[:lo].rstrip() + "…") if lo > 0 else ""
 
 
-def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -> None:
-    """Guarantee total serialized recall output stays within `total_budget` (single unified cap)."""
-    if total_budget <= 0:
+def _trim_rendered_markdown_to_budget(
+    rendered_md: str,
+    target_tok: int,
+    *,
+    protect_evidence: bool = True,
+) -> str:
+    """Section-aware trimmer for `rendered_markdown` that protects direct evidence on targeted queries."""
+    if target_tok <= 0 or not rendered_md:
+        return ""
+    if estimate_text_tokens(rendered_md) <= target_tok:
+        return rendered_md
+
+    header_lines: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    cur_heading: str | None = None
+    cur_lines: list[str] = []
+    for raw_line in rendered_md.splitlines():
+        if raw_line.startswith("## "):
+            if cur_heading is not None:
+                sections.append((cur_heading, cur_lines))
+            cur_heading = raw_line
+            cur_lines = []
+        elif cur_heading is None:
+            header_lines.append(raw_line)
+        else:
+            if raw_line.strip() or cur_lines:
+                cur_lines.append(raw_line)
+    if cur_heading is not None:
+        sections.append((cur_heading, cur_lines))
+
+    # Strip trailing blank lines from header and each section
+    while header_lines and not header_lines[-1].strip():
+        header_lines.pop()
+    cleaned_sections: list[tuple[str, list[str]]] = []
+    for h, lines in sections:
+        trimmed_lines = list(lines)
+        while trimmed_lines and not trimmed_lines[-1].strip():
+            trimmed_lines.pop()
+        if trimmed_lines:
+            cleaned_sections.append((h, trimmed_lines))
+
+    def _reassemble() -> str:
+        blocks: list[str] = []
+        hdr = "\n".join(header_lines).strip()
+        if hdr:
+            blocks.append(hdr)
+        for h, lines in cleaned_sections:
+            if lines:
+                blocks.append("\n".join([h, *lines]))
+        return "\n\n".join(blocks)
+
+    def _matches(heading: str, prefix: str) -> bool:
+        return heading.startswith(prefix)
+
+    # First pass: trim tail lines of lower-priority sections (keeping first line of key sections).
+    if protect_evidence:
+        trim_passes: tuple[tuple[str, int], ...] = (
+            ("## Relevant / Recent Episodes", 0),
+            ("## Project Profile", 1),
+            ("## User Profile", 2),
+            ("## Durable Memories", 1),
+            ("## Active Decisions", 1),
+            ("## Procedural Rules", 1),
+            ("## User Profile", 0),
+            ("## Project Profile", 0),
+            ("## Durable Memories", 0),
+            ("## Active Decisions", 0),
+            ("## Procedural Rules", 0),
+            ("## Direct Evidence Matches", 1),
+        )
+    else:
+        trim_passes = (
+            ("## Relevant / Recent Episodes", 0),
+            ("## Direct Evidence Matches", 0),
+            ("## Project Profile", 1),
+            ("## User Profile", 2),
+            ("## Durable Memories", 1),
+            ("## Active Decisions", 1),
+            ("## Procedural Rules", 1),
+            ("## User Profile", 0),
+            ("## Project Profile", 0),
+            ("## Durable Memories", 0),
+            ("## Active Decisions", 0),
+            ("## Procedural Rules", 0),
+        )
+
+    for prefix, min_keep in trim_passes:
+        if estimate_text_tokens(_reassemble()) <= target_tok:
+            break
+        for idx, (h, lines) in enumerate(cleaned_sections):
+            if not _matches(h, prefix):
+                continue
+            while len(lines) > min_keep and estimate_text_tokens(_reassemble()) > target_tok:
+                lines.pop()
+            if not lines:
+                cleaned_sections[idx] = (h, [])
+
+    out = _reassemble()
+    if estimate_text_tokens(out) <= target_tok:
+        return out
+
+    # If a single protected evidence line still exceeds target_tok, clip that line rather than dropping everything.
+    for idx, (h, lines) in enumerate(cleaned_sections):
+        if lines and _matches(h, "## Direct Evidence Matches"):
+            other_tok = estimate_text_tokens(
+                "\n\n".join(
+                    b
+                    for b in (
+                        "\n".join(header_lines).strip(),
+                        *(
+                            "\n".join([oh, *ol])
+                            for j, (oh, ol) in enumerate(cleaned_sections)
+                            if j != idx and ol
+                        ),
+                        h,
+                    )
+                    if b
+                )
+            )
+            avail_line = max(0, target_tok - other_tok - 2)
+            if avail_line >= 16:
+                lines[0] = _clip_str_to_tokens(lines[0], avail_line)
+                out = _reassemble()
+                if estimate_text_tokens(out) <= target_tok:
+                    return out
+    return _clip_str_to_tokens(out, target_tok)
+
+
+def _compact_pack_for_mcp_wire(pack: dict[str, Any]) -> None:
+    """Eliminate pure duplicate markdown copies and noisy metadata keys from `execute_recall(scope='auto')`."""
+    # `stable_prefix_markdown` + `dynamic_tail_markdown` are a literal 100% duplicate of `rendered_markdown`.
+    pack.pop("stable_prefix_markdown", None)
+    pack.pop("dynamic_tail_markdown", None)
+    # `procedural_memories` is a literal subset duplicate of `memories` (which keeps `procedural=True`).
+    pack.pop("procedural_memories", None)
+
+    if isinstance(pack.get("active_decisions"), list):
+        compact_decs: list[dict[str, Any]] = []
+        for d in pack["active_decisions"]:
+            if not isinstance(d, dict):
+                continue
+            item: dict[str, Any] = {
+                "id": d.get("id"),
+                "project": d.get("project"),
+                "topic": d.get("topic"),
+                "statement": d.get("statement"),
+                "evidence_ids": list(d.get("evidence_ids") or []),
+            }
+            if d.get("valid_at") is not None:
+                item["valid_at"] = d["valid_at"]
+            compact_decs.append(item)
+        pack["active_decisions"] = compact_decs
+
+    if isinstance(pack.get("memories"), list):
+        compact_mems: list[dict[str, Any]] = []
+        for m in pack["memories"]:
+            if not isinstance(m, dict):
+                continue
+            item = {
+                "id": m.get("id"),
+                "kind": m.get("kind"),
+                "title": m.get("title"),
+                "body": m.get("body"),
+                "evidence_ids": list(m.get("evidence_ids") or []),
+            }
+            if m.get("project"):
+                item["project"] = m["project"]
+            if m.get("procedural"):
+                item["procedural"] = True
+            compact_mems.append(item)
+        pack["memories"] = compact_mems
+
+    if isinstance(pack.get("episodes"), list):
+        compact_eps: list[dict[str, Any]] = []
+        for ep in pack["episodes"]:
+            if not isinstance(ep, dict):
+                continue
+            item = {
+                "id": ep.get("id"),
+                "title": ep.get("title"),
+                "primary_source": ep.get("primary_source"),
+                "summary": ep.get("summary") or "",
+            }
+            if ep.get("project"):
+                item["project"] = ep["project"]
+            if ep.get("t_start"):
+                item["t_start"] = ep["t_start"]
+            compact_eps.append(item)
+        pack["episodes"] = compact_eps
+
+    if isinstance(pack.get("raw_evidence"), list):
+        compact_raw: list[dict[str, Any]] = []
+        for r in pack["raw_evidence"]:
+            if not isinstance(r, dict):
+                continue
+            item = {
+                "id": r.get("id"),
+                "source": r.get("source"),
+                "title": r.get("title") or "",
+                "snippet": r.get("snippet") or "",
+            }
+            if r.get("project"):
+                item["project"] = r["project"]
+            if r.get("t_start"):
+                item["t_start"] = r["t_start"]
+            if r.get("offset"):
+                item["offset"] = r["offset"]
+            for opt_k in (
+                "projection",
+                "transcript_status",
+                "asr_engine",
+                "artifact_stage",
+                "signal_strength",
+            ):
+                if r.get(opt_k):
+                    item[opt_k] = r[opt_k]
+            compact_raw.append(item)
+        pack["raw_evidence"] = compact_raw
+
+    up = pack.get("user_profile")
+    if isinstance(up, dict):
+        traits = list(up.get("static_traits") or [])
+        focus = [
+            {
+                "text": df["text"],
+                **({"project": df["project"]} if df.get("project") else {}),
+            }
+            for df in (up.get("dynamic_focus") or [])
+            if isinstance(df, dict) and df.get("text")
+        ]
+        pack["user_profile"] = (
+            {"static_traits": traits, "dynamic_focus": focus} if (traits or focus) else None
+        )
+
+    if isinstance(pack.get("project_profiles"), list):
+        compact_profs: list[dict[str, Any]] = []
+        for prof in pack["project_profiles"]:
+            if not isinstance(prof, dict):
+                continue
+            p_item: dict[str, Any] = {
+                "project": prof.get("project"),
+                "display_name": prof.get("display_name") or "",
+                "summary": prof.get("summary") or "",
+                "tech_notes": list(prof.get("tech_notes") or []),
+            }
+            for opt_k in ("domains", "repos", "status_pointers"):
+                if prof.get(opt_k):
+                    p_item[opt_k] = list(prof[opt_k])
+            compact_profs.append(p_item)
+        pack["project_profiles"] = compact_profs
+        if "project_profile" in pack:
+            pack["project_profile"] = compact_profs[0] if compact_profs else None
+
+    urls = pack.get("workbench_urls")
+    if isinstance(urls, dict):
+        compact_urls: dict[str, Any] = {}
+        for k in ("project", "home", "memory_index"):
+            if urls.get(k):
+                compact_urls[k] = urls[k]
+        pack["workbench_urls"] = compact_urls
+
+
+def _deduplicate_pack_mirrors_against_rendered(payload: dict[str, Any], total_budget: int) -> None:
+    """Losslessly drop text duplicated across `rendered_markdown` and structured mirrors when over budget."""
+    rendered = str(payload.get("rendered_markdown") or "")
+    if not rendered or _json_tokens(payload) <= total_budget:
         return
 
     def _over() -> bool:
         return _json_tokens(payload) > total_budget
 
-    # 1. Trim optional supplemental sections first (knowledge_vault, live_context).
+    # 1. `user_profile` is already rendered verbatim under `## User Profile`.
+    if _over() and payload.get("user_profile") is not None and "## User Profile" in rendered:
+        payload["user_profile"] = None
+
+    # 2. Trim verbose `tech_notes` on `project_profiles` (keeping `project_profile` synced).
+    if _over() and isinstance(payload.get("project_profiles"), list):
+        profs = payload["project_profiles"]
+        for prof in profs:
+            if not isinstance(prof, dict):
+                continue
+            notes = prof.get("tech_notes")
+            if isinstance(notes, list):
+                while _over() and notes:
+                    notes.pop()
+                    if "project_profile" in payload and profs:
+                        payload["project_profile"] = profs[0]
+
+    # 3. Strip prose fields from structured items when the same content is already verbatim in `rendered_markdown`,
+    # preserving ALL IDs, citations (`evidence_ids`), sources, offsets, projections, and voice verification tags.
+    if _over() and isinstance(payload.get("episodes"), list):
+        for ep in payload["episodes"]:
+            if not _over():
+                break
+            if isinstance(ep, dict) and ep.get("summary") and str(ep["summary"]) in rendered:
+                ep.pop("summary", None)
+
+    if _over() and isinstance(payload.get("memories"), list):
+        for m in payload["memories"]:
+            if not _over():
+                break
+            if isinstance(m, dict) and m.get("body") and str(m["body"]) in rendered:
+                m.pop("body", None)
+
+    if _over() and isinstance(payload.get("active_decisions"), list):
+        for d in payload["active_decisions"]:
+            if not _over():
+                break
+            if isinstance(d, dict) and d.get("statement") and str(d["statement"]) in rendered:
+                d.pop("statement", None)
+
+    if _over() and isinstance(payload.get("raw_evidence"), list):
+        for r in payload["raw_evidence"]:
+            if not _over():
+                break
+            if isinstance(r, dict) and r.get("snippet") and str(r["snippet"]) in rendered:
+                r.pop("snippet", None)
+
+
+def _enforce_unified_recall_budget(
+    payload: dict[str, Any],
+    total_budget: int,
+    *,
+    protect_md_floor: bool = False,
+    protect_raw_floor: int = 0,
+    protect_evidence_md: bool = False,
+) -> None:
+    """Guarantee total serialized recall output stays strictly within `total_budget` (single unified cap)."""
+    if total_budget <= 0:
+        return
+
+    # Reserve full digit width for `max_tokens` and `approx_tokens` upfront so writing final numbers
+    # never causes an off-by-1 wire overflow.
+    if "max_tokens" in payload:
+        payload["max_tokens"] = total_budget
+    if "approx_tokens" in payload:
+        payload["approx_tokens"] = total_budget
+
+    def _over() -> bool:
+        return _json_tokens(payload) > total_budget
+
+    # 0. Lossless deduplication: remove duplicate markdown copies & duplicated mirror prose first.
+    if _over():
+        payload.pop("stable_prefix_markdown", None)
+        payload.pop("dynamic_tail_markdown", None)
+        payload.pop("procedural_memories", None)
+        _deduplicate_pack_mirrors_against_rendered(payload, total_budget)
+
+    # 1. Trim optional supplemental sections first (knowledge_vault, live_context, excess browser/relations).
     if _over() and isinstance(payload.get("knowledge_vault"), dict):
         kv = payload["knowledge_vault"]
         while _over() and isinstance(kv.get("hits"), list) and kv["hits"]:
@@ -276,19 +731,19 @@ def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -
         while _over() and payload["live_context"]:
             payload["live_context"].pop()
 
+    # Keep top-1 browser item while trimming excess tail items first.
+    min_br = 1 if (total_budget >= 800 and isinstance(payload.get("browser_context"), list) and payload["browser_context"]) else 0
     if _over() and isinstance(payload.get("browser_context"), list):
-        while _over() and payload["browser_context"]:
+        while _over() and len(payload["browser_context"]) > min_br:
             payload["browser_context"].pop()
-        if _over() or not payload["browser_context"]:
+        if not payload["browser_context"]:
             payload.pop("browser_context", None)
 
-    # 2. Trim verbose SQLite / project-state lists BEFORE cutting into `markdown_memory.cards`
-    # so `scope="project"` with many episodes does not starve canonical Markdown memory.
+    # 2. Trim verbose SQLite / project-state tails BEFORE cutting into protected `markdown_memory`
+    # or protected top-K `raw_evidence`.
     for key in (
         "superseded_decisions",
         "recent_episodes",
-        "raw_evidence",
-        "raw_hits",
         "episodes",
         "children_projects",
     ):
@@ -297,12 +752,21 @@ def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -
             while _over() and lst:
                 lst.pop()
 
+    raw_keep = max(0, int(protect_raw_floor))
+    for key in ("raw_evidence", "raw_hits"):
+        lst = payload.get(key)
+        if _over() and isinstance(lst, list):
+            while _over() and len(lst) > raw_keep:
+                lst.pop()
+
     if _over() and isinstance(payload.get("cross_channel_relations"), dict):
         ccr = payload["cross_channel_relations"]
-        for subkey in ("temporal_supersessions", "causal_links", "executions", "active_people", "work_items"):
+        min_wk = 1 if (total_budget >= 800 and isinstance(ccr.get("work_items"), list) and ccr["work_items"]) else 0
+        for subkey in ("active_people", "causal_links", "temporal_supersessions", "executions", "work_items"):
             sub = ccr.get(subkey)
+            floor = min_wk if subkey == "work_items" else 0
             if _over() and isinstance(sub, list):
-                while _over() and sub:
+                while _over() and len(sub) > floor:
                     sub.pop()
 
     if _over() and isinstance(payload.get("inherited_parent_context"), dict):
@@ -339,53 +803,70 @@ def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -
             if key == "project_profiles" and not lst and "project_profile" in payload:
                 payload["project_profile"] = None
 
-    # 3. Trim markdown_memory metadata/tail cards if still over budget.
+    # 3. Trim `markdown_memory` non-core metadata & tail cards while protecting top card (`cards[0]`).
     if _over() and isinstance(payload.get("markdown_memory"), dict):
         mm = payload["markdown_memory"]
         while _over() and isinstance(mm.get("projects"), list) and mm["projects"]:
             mm["projects"].pop()
+        if _over() and not mm.get("projects"):
+            mm.pop("projects", None)
         if _over() and mm.get("user_profile") is not None:
-            mm["user_profile"] = None
+            mm.pop("user_profile", None)
         while _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) > 1:
             mm["cards"].pop()
         if _over() and isinstance(mm.get("project_readme"), dict):
-            pr = mm["project_readme"]
-            if len(str(pr.get("body") or "")) > 80:
-                pr["body"] = str(pr["body"])[:80].rstrip() + "…"
-                pr["body_truncated"] = True
+            _shrink_md_card_body_to_fit(payload, mm["project_readme"], total_budget, min_body_tokens=24)
         if _over() and isinstance(mm.get("cards"), list) and len(mm["cards"]) == 1:
             c0 = mm["cards"][0]
-            if isinstance(c0, dict) and len(str(c0.get("body") or "")) > 60:
-                c0["body"] = str(c0["body"])[:60].rstrip() + "…"
-                c0["body_truncated"] = True
-            if _over():
-                mm["cards"].pop()
-        if _over() and mm.get("project_readme") is not None:
-            mm["project_readme"] = None
+            if isinstance(c0, dict):
+                _shrink_md_card_body_to_fit(payload, c0, total_budget, min_body_tokens=24)
 
-    # 4. Trim duplicated Markdown render fields & profiles if structured envelope still exceeds budget.
-    for md_key in ("dynamic_tail_markdown", "rendered_markdown", "stable_prefix_markdown"):
-        if _over() and isinstance(payload.get(md_key), str) and payload[md_key]:
-            excess = _json_tokens(payload) - total_budget
-            cur_tok = estimate_text_tokens(payload[md_key])
-            target_tok = max(0, cur_tok - excess - 2)
-            payload[md_key] = _clip_str_to_tokens(payload[md_key], target_tok)
+    # 4. Section-aware trimming of `rendered_markdown` BEFORE evicting protected top MD card or top raw hits.
+    if _over() and isinstance(payload.get("rendered_markdown"), str) and payload["rendered_markdown"]:
+        excess = _json_tokens(payload) - total_budget
+        cur_tok = estimate_text_tokens(payload["rendered_markdown"])
+        target_tok = max(0, cur_tok - excess - 2)
+        payload["rendered_markdown"] = _trim_rendered_markdown_to_budget(
+            payload["rendered_markdown"],
+            target_tok,
+            protect_evidence=protect_evidence_md,
+        )
+        # Re-trim tightly if JSON escaping overhead left a small residual excess.
+        while _over() and payload["rendered_markdown"]:
+            rem_ex = _json_tokens(payload) - total_budget
+            cur_t = estimate_text_tokens(payload["rendered_markdown"])
+            nxt_t = max(0, cur_t - max(2, rem_ex))
+            if nxt_t >= cur_t:
+                break
+            payload["rendered_markdown"] = _trim_rendered_markdown_to_budget(
+                payload["rendered_markdown"],
+                nxt_t,
+                protect_evidence=protect_evidence_md,
+            )
 
+    # 5. Final emergency fallback if still over budget on very tiny caps.
+    if _over() and isinstance(payload.get("browser_context"), list):
+        payload.pop("browser_context", None)
+    if _over() and isinstance(payload.get("cross_channel_relations"), dict):
+        ccr = payload["cross_channel_relations"]
+        for subkey in list(ccr):
+            sub = ccr.get(subkey)
+            if _over() and isinstance(sub, list):
+                while _over() and sub:
+                    sub.pop()
+        if _over() and not any(v for v in ccr.values()):
+            payload.pop("cross_channel_relations", None)
+    for key in ("raw_evidence", "raw_hits"):
+        lst = payload.get(key)
+        if _over() and isinstance(lst, list):
+            while _over() and lst:
+                lst.pop()
     if _over() and payload.get("user_profile") is not None:
         payload["user_profile"] = None
     if _over() and payload.get("project_profile") is not None:
         payload["project_profile"] = None
     if _over() and payload.get("profile") is not None:
         payload["profile"] = None
-    if _over() and isinstance(payload.get("markdown_memory"), dict):
-        mm = payload["markdown_memory"]
-        if (
-            not mm.get("cards")
-            and not mm.get("projects")
-            and mm.get("user_profile") is None
-            and mm.get("project_readme") is None
-        ):
-            payload.pop("markdown_memory", None)
     if _over() and isinstance(payload.get("workbench_urls"), dict):
         urls = dict(payload["workbench_urls"])
         for k in list(urls):
@@ -393,11 +874,32 @@ def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -
                 break
             urls.pop(k, None)
             payload["workbench_urls"] = urls
+    if _over() and isinstance(payload.get("markdown_memory"), dict):
+        mm = payload["markdown_memory"]
+        for meta_key in ("memory_index_path", "root"):
+            if _over() and meta_key in mm:
+                mm.pop(meta_key, None)
+        if _over() and mm.get("project_readme") is not None:
+            mm.pop("project_readme", None)
+        if _over() and isinstance(mm.get("cards"), list) and mm["cards"]:
+            c0 = mm["cards"][0]
+            if isinstance(c0, dict):
+                _shrink_md_card_body_to_fit(payload, c0, total_budget, min_body_tokens=10)
+            if _over() and (not protect_md_floor or _json_tokens(payload) > total_budget):
+                mm["cards"].pop()
+        if (
+            not mm.get("cards")
+            and not mm.get("projects")
+            and mm.get("user_profile") is None
+            and mm.get("project_readme") is None
+        ):
+            payload.pop("markdown_memory", None)
 
     if "max_tokens" in payload:
         payload["max_tokens"] = total_budget
     if "approx_tokens" in payload:
-        payload["approx_tokens"] = _json_tokens(payload)
+        for _ in range(2):
+            payload["approx_tokens"] = _json_tokens(payload)
 
 
 def execute_recall(
@@ -463,7 +965,7 @@ def execute_recall(
             return
         target["markdown_memory"] = md_pack
         urls = target.get("workbench_urls")
-        if isinstance(urls, dict):
+        if isinstance(urls, dict) and md_pack.get("memory_index_path") and total_budget >= 800:
             urls["memory_index_file"] = md_pack.get("memory_index_path")
 
     def _fetch_browser_context(q_val: str | None, p_val: str | None, limit: int = 4) -> list[dict[str, Any]]:
@@ -493,16 +995,45 @@ def execute_recall(
             )
         return {}
 
-    def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+    def _finish(
+        payload: dict[str, Any],
+        *,
+        enforce_budget: bool = False,
+        protect_md_floor: bool = False,
+        protect_raw_floor: int = 0,
+        protect_evidence_md: bool = False,
+    ) -> dict[str, Any]:
         if _agent_paused(store.data_dir):
             return _agent_paused_result()
-        return _redact_expanded_payload(payload) if redact_outbound else payload
+        out = _redact_expanded_payload(payload) if redact_outbound else payload
+        if enforce_budget:
+            _enforce_unified_recall_budget(
+                out,
+                total_budget,
+                protect_md_floor=protect_md_floor,
+                protect_raw_floor=protect_raw_floor,
+                protect_evidence_md=protect_evidence_md,
+            )
+        if _agent_paused(store.data_dir):
+            return _agent_paused_result()
+        return out
 
     if is_vault_lookup(q_str):
         res_vault = store.get_context_pack(
             query=q_str, project=p_str or None, max_tokens=total_budget, agent=True,
         )
-        return _agent_paused_result() if _agent_paused(store.data_dir) else redact_agent_payload(res_vault)
+        if _agent_paused(store.data_dir):
+            return _agent_paused_result()
+        redacted_vault = redact_agent_payload(res_vault)
+        if _json_tokens(redacted_vault) > total_budget:
+            _compact_pack_for_mcp_wire(redacted_vault)
+            _enforce_unified_recall_budget(
+                redacted_vault,
+                total_budget,
+                protect_raw_floor=len(redacted_vault.get("raw_evidence") or []),
+                protect_evidence_md=True,
+            )
+        return _agent_paused_result() if _agent_paused(store.data_dir) else redacted_vault
 
     _maybe_backfill_historical_relations(store)
 
@@ -511,7 +1042,20 @@ def execute_recall(
 
         # Budget markdown_memory upfront on scope="project" so large project histories never starve it.
         md_active = is_markdown_memory_active(store.data_dir)
-        md_pack = _fetch_markdown_memory(max(48, int(total_budget * 0.50))) if md_active else {}
+        md_proj_cap = max(48, int(total_budget * 0.50))
+        md_pack_raw = (
+            _fetch_markdown_memory(max(1600, total_budget))
+            if md_active
+            else {}
+        )
+        md_pack = (
+            _trim_markdown_memory_to_budget(
+                _compact_markdown_memory_for_wire(md_pack_raw, drop_projects=True),
+                md_proj_cap,
+            )
+            if md_pack_raw
+            else None
+        )
         res: dict[str, Any] = store.get_project_state(p_str, include_history=False, agent=True)
         rel_summary = store.query_relations(project=p_str, limit=25, agent=True)
         eff_state = rel_summary.get("latest_effective_state") or {}
@@ -538,29 +1082,45 @@ def execute_recall(
             "project": f"{wb_url}/#/projects/{res.get('project') or p_str}",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
-        _attach_markdown_pack(res, md_pack)
+        _attach_markdown_pack(res, md_pack or {})
         rem = max(0, total_budget - _json_tokens(res))
         proj_browser = _trim_browser_context_to_budget(_fetch_browser_context(q_str or None, p_str, limit=4), rem)
         if proj_browser:
             res["browser_context"] = proj_browser
             rem = max(0, total_budget - _json_tokens(res))
         _attach_knowledge_vault(res, rem)
-        _enforce_unified_recall_budget(res, total_budget)
-        return _finish(res)
+        return _finish(
+            res,
+            enforce_budget=True,
+            protect_md_floor=bool(md_pack and md_pack.get("cards")),
+        )
 
     if sc == "recent" and not q_str and not p_str:
         from .md_memory_bridge import is_markdown_memory_active
 
         md_active = is_markdown_memory_active(store.data_dir)
-        md_pack = _fetch_markdown_memory(max(48, int(total_budget * 0.30))) if md_active else {}
-        rem_for_recent = max(48, total_budget - _json_tokens(md_pack))
+        md_rec_cap = max(48, int(total_budget * 0.30))
+        md_pack_raw = (
+            _fetch_markdown_memory(max(1600, total_budget))
+            if md_active
+            else {}
+        )
+        md_pack = (
+            _trim_markdown_memory_to_budget(
+                _compact_markdown_memory_for_wire(md_pack_raw, drop_user_profile=True),
+                md_rec_cap,
+            )
+            if md_pack_raw
+            else None
+        )
+        rem_for_recent = max(48, total_budget - _json_tokens(md_pack or {}))
         recent = store.what_was_i_doing(minutes=minutes, agent=True, max_tokens=rem_for_recent)
         recent["user_profile"] = store.get_user_profile(agent=True)
         recent["workbench_urls"] = {
             "home": f"{wb_url}/",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
-        _attach_markdown_pack(recent, md_pack)
+        _attach_markdown_pack(recent, md_pack or {})
         rem_recent = max(0, total_budget - _json_tokens(recent))
         if rem_recent > 0:
             rec_rel = _trim_relations_to_budget(_fetch_compact_relations(None, None, limit=6), rem_recent)
@@ -571,49 +1131,71 @@ def execute_recall(
             rec_br = _trim_browser_context_to_budget(_fetch_browser_context(None, None, limit=3), rem_recent)
             if rec_br:
                 recent["browser_context"] = rec_br
-        _enforce_unified_recall_budget(recent, total_budget)
-        return _finish(recent)
+        return _finish(
+            recent,
+            enforce_budget=True,
+            protect_md_floor=bool(md_pack and md_pack.get("cards")),
+        )
 
     # Unified single-budget allocation across markdown_memory, SQLite context pack,
     # cross_channel_relations, browser_context, live_context, and knowledge_vault.
-    # HubStore.get_context_pack budgets its rendered content (`approx_tokens <= pack_budget`) while also returning
-    # structured mirrors (`raw_evidence`, `memories`, `project_profiles`); preserve that contract without double-spending
-    # by subtracting each section's actual consumed tokens from the shared `total_budget`.
+    # Both `context_pack.approx_tokens` and `mcp_server._json_tokens` now share the exact same
+    # CJK/EN estimator (`estimate_text_tokens`), and `_compact_pack_for_mcp_wire` +
+    # `_enforce_unified_recall_budget` guarantee the total serialized wire JSON stays strictly
+    # within `total_budget` while protecting `markdown_memory` and top-K `raw_evidence`.
     from .md_memory_bridge import is_markdown_memory_active
 
     rel_cand = _fetch_compact_relations(q_str or None, p_str or None, limit=10)
     browser_cand = _fetch_browser_context(q_str or None, p_str or None, limit=4)
 
+    envelope_reserve = min(64, max(32, int(total_budget * 0.06)))
+    usable_budget = max(64, total_budget - envelope_reserve)
+
     md_active = is_markdown_memory_active(store.data_dir)
-    md_cap = max(0, total_budget - 64)
-    md_budget = min(max(48, int(total_budget * 0.35)), md_cap) if (md_active and md_cap > 0) else 0
-    md_pack = (
-        _trim_markdown_memory_to_budget(_fetch_markdown_memory(md_budget), md_cap)
-        if md_budget > 0
-        else None
+    md_cap = (
+        min(max(130, int(usable_budget * 0.25)), max(0, usable_budget - 120))
+        if usable_budget >= 240
+        else max(0, min(int(usable_budget * 0.35), usable_budget - 64))
     )
+    md_pack: dict[str, Any] | None = None
+    if md_active and md_cap > 0:
+        # Fetch with a generous internal cap so `recall_markdown_memory` does not prematurely evict
+        # matching cards due to uncompacted metadata/project-list overhead before wire compaction.
+        raw_md = _fetch_markdown_memory(max(1600, total_budget))
+        compacted_md = _compact_markdown_memory_for_wire(
+            raw_md,
+            drop_projects=bool(q_str),
+            drop_user_profile=bool(q_str),
+        )
+        md_pack = _trim_markdown_memory_to_budget(
+            compacted_md,
+            md_cap,
+            preserve_top_card=True,
+        )
     md_tokens = _json_tokens(md_pack) if md_pack else 0
+    has_md_cards = bool(md_pack and (md_pack.get("cards") or md_pack.get("project_readme")))
 
     rel_cand_toks = _json_tokens(rel_cand) if rel_cand else 0
     br_cand_toks = _json_tokens(browser_cand) if browser_cand else 0
-    avail_after_md = max(0, total_budget - md_tokens)
-    min_pack_budget = min(avail_after_md, max(64, int(total_budget * 0.45)))
+    avail_after_md = max(0, usable_budget - md_tokens)
+    min_pack_ratio = 0.68 if (q_str and total_budget < 800) else 0.45
+    min_pack_budget = min(avail_after_md, max(64, int(usable_budget * min_pack_ratio)))
     max_supp_reserve = max(0, avail_after_md - min_pack_budget)
     rel_reserve = (
-        min(rel_cand_toks, max(48, int(total_budget * 0.18)))
-        if (rel_cand_toks > 0 and total_budget >= 250)
+        min(rel_cand_toks, max(48, int(usable_budget * 0.16)))
+        if (rel_cand_toks > 0 and total_budget >= 250 and max_supp_reserve > 0)
         else 0
     )
     br_reserve = (
-        min(br_cand_toks, max(48, int(total_budget * 0.16)))
-        if (br_cand_toks > 0 and total_budget >= 250)
+        min(br_cand_toks, max(48, int(usable_budget * 0.15)))
+        if (br_cand_toks > 0 and total_budget >= 250 and max_supp_reserve > 0)
         else 0
     )
     if rel_reserve + br_reserve > max_supp_reserve and (rel_reserve + br_reserve) > 0:
         scale = max_supp_reserve / (rel_reserve + br_reserve)
         rel_reserve = int(rel_reserve * scale)
         br_reserve = int(br_reserve * scale)
-    pack_budget = max(64, total_budget - md_tokens - rel_reserve - br_reserve)
+    pack_budget = max(64, usable_budget - md_tokens - rel_reserve - br_reserve)
 
     pack = store.get_context_pack(
         query=q_str or None,
@@ -627,15 +1209,25 @@ def execute_recall(
         profiles = pack.get("project_profiles") or []
         pack["project_profile"] = profiles[0] if profiles else None
 
+    _compact_pack_for_mcp_wire(pack)
+
+    if md_pack and not q_str and md_pack.get("user_profile") is not None and (
+        pack.get("user_profile") is not None or "## User Profile" in str(pack.get("rendered_markdown") or "")
+    ):
+        md_pack.pop("user_profile", None)
+        md_tokens = _json_tokens(md_pack) if md_pack else 0
+
     base_tokens = int(pack.get("approx_tokens") or 0)
     rendered_est = estimate_text_tokens(str(pack.get("rendered_markdown") or ""))
     consumed_base = max(base_tokens, rendered_est)
-    if md_pack and consumed_base + md_tokens > total_budget:
-        md_pack = _trim_markdown_memory_to_budget(md_pack, max(0, total_budget - consumed_base))
+    md_floor = min(md_tokens, max(96, int(usable_budget * 0.22))) if has_md_cards else 0
+    if md_pack and consumed_base + md_tokens > usable_budget:
+        md_target = max(md_floor, usable_budget - consumed_base)
+        md_pack = _trim_markdown_memory_to_budget(md_pack, md_target, preserve_top_card=True)
         md_tokens = _json_tokens(md_pack) if md_pack else 0
     _attach_markdown_pack(pack, md_pack or {})
 
-    remaining = max(0, total_budget - consumed_base - md_tokens)
+    remaining = max(0, usable_budget - consumed_base - md_tokens)
     live_tokens = 0
     rel_tokens = 0
     browser_tokens = 0
@@ -693,11 +1285,19 @@ def execute_recall(
         remaining = max(0, remaining - _admit_browser(remaining))
 
     _attach_knowledge_vault(pack, remaining)
-    kv_tokens = _json_tokens(pack["knowledge_vault"]) if pack.get("knowledge_vault") else 0
 
-    pack["max_tokens"] = total_budget
-    pack["approx_tokens"] = consumed_base + md_tokens + live_tokens + rel_tokens + browser_tokens + kv_tokens
-    return _finish(pack)
+    raw_floor = (
+        min(len(pack.get("raw_evidence") or []), 2 if total_budget >= 1000 else 1)
+        if (q_str and total_budget >= 400)
+        else 0
+    )
+    return _finish(
+        pack,
+        enforce_budget=True,
+        protect_md_floor=bool(md_pack and md_pack.get("cards")),
+        protect_raw_floor=raw_floor,
+        protect_evidence_md=bool(q_str),
+    )
 
 
 def execute_expand(

@@ -40,8 +40,10 @@ from .anchors import (
 from .atomic_io import atomic_write_json, read_json_dict_safe
 from .audio_narrative import classify_ambient_media_signal
 from .blob_store import (
+    FTS_CHUNK_SIZE,
     INLINE_BODY_LIMIT,
     MAX_BLOB_FTS_CHUNKS,
+    MAX_FTS_CHUNKS_PER_EVENT,
     BlobStore,
     chunk_text,
     chunk_text_with_offsets,
@@ -2309,14 +2311,9 @@ class HubStore:
                         include_chunks_fts=True,
                     )
                     header_meta = f"{title}\n{eff_project or ''}\n{' '.join(anchors)}"
-                    body_chunks = chunk_text(full_body) if full_body else [""]
-                    fts_rows = [
-                        (
-                            raw_id,
-                            index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
-                        )
-                        for idx, chunk in enumerate(body_chunks)
-                    ]
+                    fts_rows = self._build_canonical_raw_fts_rows(
+                        raw_id, full_body, header=header_meta
+                    )
                     chunk_fts_rows = self._build_raw_chunk_fts_rows(
                         raw_id,
                         full_body,
@@ -2514,10 +2511,7 @@ class HubStore:
         project = event.get("project")
         anchors = event["anchors"]
         header = f"{title}\n{project or ''}\n{' '.join(anchors)}"
-        fts_rows = [
-            (raw_id, index_tokens(f"{header}\n{chunk}" if idx == 0 else chunk))
-            for idx, chunk in enumerate(chunk_text(full_body) if full_body else [""])
-        ]
+        fts_rows = self._build_canonical_raw_fts_rows(raw_id, full_body, header=header)
         chunk_rows = self._build_raw_chunk_fts_rows(
             raw_id, full_body, title=title, project=project, privacy_tier=tier, has_blob=has_blob,
         )
@@ -2696,11 +2690,9 @@ class HubStore:
                     )
                     ep_ev_rows.append((ep_id, rid))
                     header = f"{turn_title}\n{actor}\n{project or ''}"
-                    chunks = chunk_text(body) if body else [""]
-                    for idx, ch in enumerate(chunks):
-                        raw_fts_rows.append(
-                            (rid, index_tokens(f"{header}\n{ch}" if idx == 0 else ch))
-                        )
+                    raw_fts_rows.extend(
+                        self._build_canonical_raw_fts_rows(rid, body, header=header)
+                    )
                     if len(body) > INLINE_BODY_LIMIT:
                         raw_chunk_fts_rows.extend(
                             self._build_raw_chunk_fts_rows(
@@ -2913,12 +2905,7 @@ class HubStore:
                     full_body=self._resolve_full_body(r),
                 )
         if null_rows:
-            refresh_headers(
-                conn,
-                (r["id"] for r in null_rows),
-                chunks=self._has_raw_chunks_fts(conn),
-                blobs=self.blobs,
-            )
+            self._refresh_raw_fts_headers(conn, (r["id"] for r in null_rows))
 
     def _assign_episode(
         self,
@@ -4063,6 +4050,132 @@ class HubStore:
                 conn.execute(f"DELETE FROM {tbl} WHERE raw_id=?", (raw_id,))
 
     @staticmethod
+    def _build_canonical_raw_fts_rows(
+        raw_id: str,
+        full_body: str,
+        *,
+        header: str = "",
+    ) -> list[tuple[str, str]]:
+        """Build 1 canonical document-level `raw_fts` row per `raw_id`.
+
+        Fine-grained chunk indexing for long documents lives in `raw_chunks_fts`; keeping a
+        single canonical row in `raw_fts` eliminates multi-row bloat and avoids burning FTS
+        `sub_cap` slots on duplicate `raw_id` rows while preserving full-document AND recall
+        and owner search of `local_only` long records.
+        """
+        body_slice = (full_body or "")[: MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE]
+        src = f"{header}\n{body_slice}" if header else body_slice
+        return [(raw_id, index_tokens(src))]
+
+    def _refresh_raw_fts_headers(
+        self,
+        conn: sqlite3.Connection,
+        changed: Iterable[str],
+    ) -> None:
+        """Update project/header tokens in `raw_fts` and `raw_chunks_fts` without losing deep body terms."""
+        keys = sorted(set(changed))
+        if not keys:
+            return
+        refresh_headers(
+            conn,
+            keys,
+            chunks=self._has_raw_chunks_fts(conn),
+            blobs=self.blobs,
+        )
+        # `refresh_headers` rewrites only chunk 0 on the first `raw_fts` row (right for legacy
+        # multi-row `raw_fts` entries whose tails live in rows 2..N). For canonical single-row
+        # `raw_fts` entries, preserve full-document body tokens beyond chunk 0.
+        key_counts = {
+            str(r[0]): (int(r[1]), int(r[2]))
+            for r in conn.execute(
+                """SELECT t.raw_id, COUNT(DISTINCT t.fts_rowid), MIN(t.fts_rowid)
+                   FROM json_each(?) x
+                   CROSS JOIN raw_fts_rowids t
+                   CROSS JOIN raw_fts f
+                   WHERE t.raw_id = x.value AND t.tbl = 'raw_fts'
+                     AND f.rowid = t.fts_rowid AND f.raw_id = t.raw_id
+                   GROUP BY t.raw_id""",
+                (json.dumps(keys),),
+            ).fetchall()
+        }
+        single_row_ids = [rid for rid, (cnt, _) in key_counts.items() if cnt == 1]
+        if not single_row_ids:
+            return
+        rows = conn.execute(
+            """SELECT r.id, r.title, r.body_text, r.body_blob_sha256, r.project,
+                      (SELECT json_group_array(anchor) FROM event_anchors WHERE event_id = r.id) AS anchors
+               FROM json_each(?) x
+               CROSS JOIN raw_events r ON r.id = x.value
+               WHERE r.deleted = 0""",
+            (json.dumps(single_row_ids),),
+        ).fetchall()
+        for row in rows:
+            rid = str(row["id"])
+            full_body = self._resolve_full_body(row)
+            if len(full_body) <= FTS_CHUNK_SIZE:
+                continue
+            anchors_list = json.loads(row["anchors"] or "[]")
+            header = "\n".join(
+                [str(row["title"] or ""), str(row["project"] or ""), " ".join(anchors_list)]
+            )
+            _, rowid = key_counts[rid]
+            canonical_tokens = self._build_canonical_raw_fts_rows(rid, full_body, header=header)[0][1]
+            conn.execute(
+                "UPDATE raw_fts SET tokens=? WHERE rowid=? AND raw_id=?",
+                (canonical_tokens, rowid, rid),
+            )
+
+    @staticmethod
+    def _diversify_scored_or(
+        scored_or: list[tuple[int, float, float, int, str]],
+        row_by_id: dict[str, sqlite3.Row],
+        *,
+        window: int = 4,
+        max_per_source: int = 2,
+        min_salience_ratio: float = 0.65,
+    ) -> list[tuple[int, float, float, int, str]]:
+        """Apply mild per-source diversity to the top-`window` unfiltered OR-backfill slots.
+
+        Prevents a single high-volume source (e.g., `ai_chat`) from crowding out competitive
+        hits from other channels (`notes.obsidian`, `voice`, `calendar.local`, `wechat`) while
+        never promoting low-signal browser noise or weak salience distractors.
+        """
+        pool = list(scored_or)
+        selected: list[tuple[int, float, float, int, str]] = []
+        src_counts: Counter[str] = Counter()
+        while pool and len(selected) < window:
+            head = pool[0]
+            head_low, head_neg_sal = head[0], head[1]
+            head_src = str(row_by_id[head[4]]["source"] or "").casefold()
+            if head_low == 0 and src_counts[head_src] >= max_per_source:
+                ref_sal = -head_neg_sal
+                min_sal = ref_sal * min_salience_ratio if ref_sal > 0.0 else 0.0
+                chosen_idx: int | None = None
+                for idx in range(1, len(pool)):
+                    cand = pool[idx]
+                    if cand[0] != 0:
+                        continue
+                    cand_src = str(row_by_id[cand[4]]["source"] or "").casefold()
+                    if src_counts[cand_src] >= max_per_source:
+                        continue
+                    cand_sal = -cand[1]
+                    if ref_sal > 0.0 and cand_sal < max(min_sal, 0.5):
+                        continue
+                    chosen_idx = idx
+                    break
+                if chosen_idx is not None:
+                    picked = pool.pop(chosen_idx)
+                    picked_src = str(row_by_id[picked[4]]["source"] or "").casefold()
+                    selected.append(picked)
+                    src_counts[picked_src] += 1
+                    continue
+            picked = pool.pop(0)
+            selected.append(picked)
+            src_counts[head_src] += 1
+        selected.extend(pool)
+        return selected
+
+    @staticmethod
     def _build_raw_chunk_fts_rows(
         raw_id: str,
         full_body: str,
@@ -4334,14 +4447,29 @@ class HubStore:
             if or_scores:
                 q_units = extract_salient_query_units(q, project=project)
                 salience_cap = max(64, (limit + offset) * 6)
-                top_or_items = sorted(or_scores.items(), key=lambda kv: kv[1])[:salience_cap]
+                ranked_or_bm = sorted(or_scores.items(), key=lambda kv: kv[1])
+                if unfiltered and len(ranked_or_bm) > salience_cap:
+                    top_or_items = list(ranked_or_bm[:salience_cap])
+                    per_src_extra: Counter[str] = Counter()
+                    extra_budget = 32
+                    for rid, bm_sc in ranked_or_bm[salience_cap:]:
+                        if extra_budget <= 0:
+                            break
+                        src = str(row_by_id[rid]["source"] or "").casefold()
+                        if per_src_extra[src] < 8:
+                            top_or_items.append((rid, bm_sc))
+                            per_src_extra[src] += 1
+                            extra_budget -= 1
+                else:
+                    top_or_items = ranked_or_bm[:salience_cap]
                 scored_or: list[tuple[int, float, float, int, str]] = []
+                max_sal_chars = MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE
                 for rid, bm_score in top_or_items:
                     row = row_by_id[rid]
                     low_sig = 1 if is_low_signal_browser_record(row) else 0
                     if q_units:
-                        if rid in best_chunk_by_raw:
-                            full_txt = self._resolve_full_body(row)
+                        full_txt = self._resolve_full_body(row)
+                        if rid in best_chunk_by_raw and len(full_txt) > max_sal_chars:
                             c_off, c_len = best_chunk_by_raw[rid]
                             win_start = max(0, c_off - 400)
                             win_end = c_off + max(c_len, 1600) + 400
@@ -4352,7 +4480,7 @@ class HubStore:
                                 else chunk_slice
                             )
                         else:
-                            body_for_salience = str(row["body_text"] or "")
+                            body_for_salience = full_txt[:max_sal_chars]
                         matched_sc, _, _, _ = score_query_salience(
                             q_units,
                             title=str(row["title"] or ""),
@@ -4370,6 +4498,13 @@ class HubStore:
                         )
                     )
                 scored_or.sort(key=lambda item: item[:4])
+                if unfiltered and len(scored_or) > 2:
+                    scored_or = self._diversify_scored_or(
+                        scored_or,
+                        row_by_id,
+                        window=4,
+                        max_per_source=2,
+                    )
                 ordered_ids.extend(item[4] for item in scored_or)
 
         if clean:
@@ -4815,7 +4950,6 @@ class HubStore:
 
             if text_changed:
                 header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
-                body_chunks = chunk_text(new_full_body) if new_full_body else [""]
                 self._delete_raw_fts_rows(
                     conn,
                     raw_id,
@@ -4825,13 +4959,9 @@ class HubStore:
                     include_raw_fts=True,
                     include_chunks_fts=self._has_raw_chunks_fts(conn),
                 )
-                fts_rows = [
-                    (
-                        raw_id,
-                        index_tokens(f"{header_meta}\n{chunk}" if idx == 0 else chunk),
-                    )
-                    for idx, chunk in enumerate(body_chunks)
-                ]
+                fts_rows = self._build_canonical_raw_fts_rows(
+                    raw_id, new_full_body, header=header_meta
+                )
                 chunk_rows = (
                     self._build_raw_chunk_fts_rows(
                         raw_id,
@@ -5358,14 +5488,9 @@ class HubStore:
                     ).fetchall()
                 ]
                 header_meta = f"{new_title}\n{row['project'] or ''}\n{' '.join(anchors)}"
-                body_chunks = chunk_text(cleaned_body) if cleaned_body else [""]
-                fts_rows = [
-                    (
-                        rid,
-                        index_tokens(f"{header_meta}\n{ch}" if idx == 0 else ch),
-                    )
-                    for idx, ch in enumerate(body_chunks)
-                ]
+                fts_rows = self._build_canonical_raw_fts_rows(
+                    rid, cleaned_body, header=header_meta
+                )
                 conn.execute("DELETE FROM raw_fts WHERE raw_id = ?", (rid,))
                 conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id = ?", (rid,))
                 self._purge_semantic_vectors_for_raw_ids(conn, [rid])
@@ -11828,6 +11953,79 @@ class HubStore:
             covered.update(spans[slot])
         return ranked
 
+    @staticmethod
+    def _diversify_pack_raw_by_source(
+        rows: list[dict[str, Any]],
+        *,
+        score_by_id: dict[str, tuple[dict[str, Any], float, float, float, bool]],
+        voice_window_ids: set[str],
+        low_signal_raw_ids: set[str],
+        window: int = 4,
+        max_per_source: int = 2,
+        min_salience_ratio: float = 0.65,
+    ) -> list[dict[str, Any]]:
+        """Apply mild per-source diversity to the top-`window` raw slots of `get_context_pack`.
+
+        Caps any single source to `max_per_source` entries inside top-`window` when another
+        non-low-signal source has competitive salience, without moving OR-only items ahead of
+        conjunctive AND hits or displacing voice-window anchors.
+        """
+        if len(rows) <= max_per_source:
+            return rows
+        pool = list(rows)
+        selected: list[dict[str, Any]] = []
+        src_counts: Counter[str] = Counter()
+        while pool and len(selected) < window:
+            head = pool[0]
+            head_id = str(head.get("id") or "")
+            head_src = str(head.get("source") or "").casefold()
+            head_meta = score_by_id.get(head_id)
+            head_in_and = bool(head_meta[4]) if head_meta else False
+            head_low = (head_id in low_signal_raw_ids) or is_low_signal_browser_record(head)
+            if (
+                not head_low
+                and head_id not in voice_window_ids
+                and src_counts[head_src] >= max_per_source
+            ):
+                ref_matched = float(head_meta[1]) if head_meta else 0.0
+                ref_cov = float(head_meta[2]) if head_meta else 0.0
+                chosen_idx: int | None = None
+                for idx in range(1, len(pool)):
+                    cand = pool[idx]
+                    cand_id = str(cand.get("id") or "")
+                    cand_src = str(cand.get("source") or "").casefold()
+                    if src_counts[cand_src] >= max_per_source:
+                        continue
+                    if (cand_id in low_signal_raw_ids) or is_low_signal_browser_record(cand):
+                        continue
+                    cand_meta = score_by_id.get(cand_id)
+                    cand_in_and = bool(cand_meta[4]) if cand_meta else False
+                    if head_in_and and not cand_in_and:
+                        continue
+                    cand_matched = float(cand_meta[1]) if cand_meta else 0.0
+                    cand_cov = float(cand_meta[2]) if cand_meta else 0.0
+                    cand_sem = float(cand_meta[3]) if cand_meta else 0.0
+                    competitive = (
+                        cand_in_and
+                        or cand_sem >= 0.42
+                        or (ref_matched > 0.0 and cand_matched >= ref_matched * min_salience_ratio)
+                        or (ref_cov > 0.0 and cand_cov >= ref_cov * min_salience_ratio)
+                    )
+                    if competitive:
+                        chosen_idx = idx
+                        break
+                if chosen_idx is not None:
+                    picked = pool.pop(chosen_idx)
+                    picked_src = str(picked.get("source") or "").casefold()
+                    selected.append(picked)
+                    src_counts[picked_src] += 1
+                    continue
+            picked = pool.pop(0)
+            selected.append(picked)
+            src_counts[head_src] += 1
+        selected.extend(pool)
+        return selected
+
     @classmethod
     def _filter_raw_evidence_for_pack(
         cls,
@@ -11928,8 +12126,41 @@ class HubStore:
                 or item[1] >= 2.5
                 or item[2] >= cov_floor
             ]
-        return cls._complementary_excerpts(
-            [item[0] for item in scored], units, {item[0]["id"] for item in scored if item[4]},
+        from .semantic import query_targets_assistant
+
+        voice_ids = voice_window_ids or set()
+        if query_targets_assistant(query):
+            asst_cov_floor = max(0.35, 0.65 * best_cov)
+            asst_match_floor = max(1.5, 0.70 * best_matched)
+            promoted_asst: list[tuple[dict[str, Any], float, float, float, bool]] = []
+            others: list[tuple[dict[str, Any], float, float, float, bool]] = []
+            for item in scored:
+                rec = item[0]
+                rid = str(rec.get("id") or "")
+                is_asst = str(rec.get("actor") or "").casefold() == "assistant"
+                if (
+                    is_asst
+                    and rid not in voice_ids
+                    and (item[4] or item[2] >= asst_cov_floor or item[1] >= asst_match_floor)
+                ):
+                    promoted_asst.append(item)
+                else:
+                    others.append(item)
+            if promoted_asst:
+                voice_front = [it for it in others if str(it[0].get("id") or "") in voice_ids]
+                rest_others = [it for it in others if str(it[0].get("id") or "") not in voice_ids]
+                scored = voice_front + promoted_asst + rest_others
+
+        score_by_id = {str(item[0].get("id") or ""): item for item in scored}
+        protected = {str(item[0].get("id") or "") for item in scored if item[4]}
+        ranked = cls._complementary_excerpts([item[0] for item in scored], units, protected)
+        return cls._diversify_pack_raw_by_source(
+            ranked,
+            score_by_id=score_by_id,
+            voice_window_ids=voice_ids,
+            low_signal_raw_ids=low_sig_ids,
+            window=4,
+            max_per_source=2,
         )
 
     # ------------------------------------------------------------------
@@ -11973,7 +12204,9 @@ class HubStore:
         episodes: list[dict[str, Any]] = []
         raw_snippets: list[dict[str, Any]] = []
 
+        searched_dec_ids: set[str] = set()
         searched_mem_ids: set[str] = set()
+        searched_ep_ids: set[str] = set()
         if query and query.strip():
             eff_limit = max(10, int(_search_limit or 10))
             searched, search_meta = self._search_context_impl(
@@ -11989,7 +12222,9 @@ class HubStore:
                     searched.get("raw_matches") or searched.get("raw") or []
                 )[: max(1, int(_search_limit or 10))]
             active_decisions = [d for d in searched["decisions"] if d.get("status") == "active"]
+            searched_dec_ids = {d["id"] for d in active_decisions}
             episodes = searched["episodes"]
+            searched_ep_ids = {e["id"] for e in episodes}
             memories = searched["memories"]
             searched_mem_ids = {m["id"] for m in memories}
             # search_context budgets a standalone JSON response. A context pack
@@ -12132,10 +12367,16 @@ class HubStore:
                 ) or (q_low in hay and len(q_low) >= 3):
                     project_profiles_out.append(prof)
 
-        # Deterministic ordering in the stable zone keeps the Prompt Cache prefix byte-identical
-        # across consecutive queries within the same project scope; for cross-project open
-        # queries (`normalized_project is None`), preserve search relevance rank first.
-        if normalized_project or not has_q:
+        from .semantic import query_targets_assistant
+
+        asks_assistant = bool(has_q and query_targets_assistant(query or ""))
+        has_query_raw = bool(has_q and raw_snippets)
+        budget = max(64, min(max_tokens, 16_000))
+
+        # Keep deterministic ordering when there is no query (or for unmatched items within a
+        # project scope) so Prompt-Cache prefixes remain stable, while prioritizing query-matched
+        # decisions/memories and capping unmatched project boilerplate when `has_q` is True.
+        if not has_q:
             stable_decisions_src = sorted(
                 active_decisions,
                 key=lambda d: (str(d.get("project") or ""), str(d.get("topic") or ""), str(d["id"])),
@@ -12150,11 +12391,60 @@ class HubStore:
                     str(m["id"]),
                 ),
             )[:12]
+        elif normalized_project:
+            matched_decs = [d for d in active_decisions if d["id"] in searched_dec_ids]
+            unmatched_decs = sorted(
+                [d for d in active_decisions if d["id"] not in searched_dec_ids],
+                key=lambda d: (str(d.get("project") or ""), str(d.get("topic") or ""), str(d["id"])),
+            )
+            if has_query_raw:
+                unmatched_dec_cap = (
+                    1 if (asks_assistant and budget <= 1600) else (2 if budget <= 1600 else 4)
+                )
+            else:
+                unmatched_dec_cap = 12
+            stable_decisions_src = (matched_decs + unmatched_decs[:unmatched_dec_cap])[:12]
+
+            proc_mems = sorted(
+                [m for m in memories if m.get("procedural")],
+                key=lambda m: (
+                    0 if m.get("project") == normalized_project else 1,
+                    str(m.get("project") or ""),
+                    str(m.get("kind") or ""),
+                    str(m["id"]),
+                ),
+            )
+            matched_mems = [
+                m for m in memories if not m.get("procedural") and m["id"] in searched_mem_ids
+            ]
+            unmatched_mems = sorted(
+                [m for m in memories if not m.get("procedural") and m["id"] not in searched_mem_ids],
+                key=lambda m: (
+                    0 if m.get("project") == normalized_project else 1,
+                    str(m.get("project") or ""),
+                    str(m.get("kind") or ""),
+                    str(m["id"]),
+                ),
+            )
+            if has_query_raw:
+                unmatched_mem_cap = (
+                    1 if (asks_assistant and budget <= 1600) else (2 if budget <= 1600 else 4)
+                )
+            else:
+                unmatched_mem_cap = 12
+            stable_memories_src = (proc_mems + matched_mems + unmatched_mems[:unmatched_mem_cap])[:12]
+
+            if has_query_raw:
+                matched_eps = [e for e in episodes if e["id"] in searched_ep_ids]
+                unmatched_eps = [e for e in episodes if e["id"] not in searched_ep_ids]
+                unmatched_ep_cap = (
+                    0 if (asks_assistant and budget <= 1600) else (1 if budget <= 1600 else 3)
+                )
+                episodes = (matched_eps + unmatched_eps[:unmatched_ep_cap])[:8]
         else:
             stable_decisions_src = list(active_decisions[:12])
             stable_memories_src = list(memories[:12])
 
-        budget = max(64, min(max_tokens, 16_000))
         user_profile, project_profiles_out, profile_lines = fit_profiles(
             user_profile, project_profiles_out, normalized_project, self.project_resolver, budget,
         )
@@ -12163,25 +12453,34 @@ class HubStore:
         pack_decisions, pack_memories, pack_episodes, pack_raw = [], [], [], []
 
         # Carve tier reserves proportionally from remaining budget *after* static profiles so
-        # compact (1000-token) calls with a populated User Profile never starve L3 Memories.
-        # Within a project scope (`normalized_project` set), keep Zone-1 budgets strictly
-        # independent of per-query raw matches so Prompt-Cache `stable_prefix_markdown` stays
-        # byte-identical across consecutive queries.
+        # compact (1000-1200 token) calls with populated profiles never starve L3 Memories or
+        # high-salience Raw Evidence (including project-scoped assistant drill-down queries).
         remaining = max(0, budget - used)
-        has_query_raw = bool(has_q and raw_snippets)
         if normalized_project:
-            raw_reserve = min(260, int(remaining * 0.28)) if has_q else 0
-            tier_budget = max(used, budget - raw_reserve)
+            if has_query_raw:
+                if asks_assistant:
+                    raw_reserve = (
+                        min(int(remaining * 0.65), max(360, int(remaining * 0.55)))
+                        if len(raw_snippets) >= 2
+                        else min(int(remaining * 0.45), max(220, int(remaining * 0.35)))
+                    )
+                elif len(raw_snippets) >= 2 and remaining >= 400:
+                    raw_reserve = min(int(remaining * 0.55), max(280, int(remaining * 0.45)))
+                else:
+                    raw_reserve = min(int(remaining * 0.40), max(180, int(remaining * 0.30)))
+            else:
+                raw_reserve = 0
+            tier_budget = max(used, budget - raw_reserve) if raw_reserve else budget
             zone1_budget = tier_budget
             dec_budget = (
-                max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.55)))
+                max(used, min(zone1_budget, used + int((zone1_budget - used) * 0.50)))
                 if memories
                 else zone1_budget
             )
         else:
             raw_reserve = (
-                min(480, max(150, int(remaining * 0.42)))
-                if (has_query_raw and len(raw_snippets) >= 3 and remaining >= 800)
+                min(int(remaining * 0.50), max(240, int(remaining * 0.42)))
+                if (has_query_raw and len(raw_snippets) >= 3 and remaining >= 600)
                 else min(300, max(150, int(remaining * 0.28)))
                 if (has_query_raw and remaining >= 220)
                 else (min(150, int(remaining * 0.35)) if has_query_raw else 0)
@@ -12238,7 +12537,7 @@ class HubStore:
             label = "procedural:" if item["procedural"] else ""
             line = f"- **[{label}{item['kind']} · {scope}] {item['title']}**: {item['body']} (`{item['id']}`)"
             section = sections.PROCEDURAL if item["procedural"] else sections.MEMORIES
-            first_hit = has_q and not normalized_project and m["id"] in searched_mem_ids and not pack_memories
+            first_hit = has_q and m["id"] in searched_mem_ids and not pack_memories
             if sections.add(section, line, tier_budget if first_hit else zone1_budget):
                 pack_memories.append(item)
             elif has_q and m["id"] in searched_mem_ids:
@@ -12270,30 +12569,80 @@ class HubStore:
             if sections.add(sections.EPISODES, line, tier_budget):
                 pack_episodes.append(item)
 
-        raw_cap = (
-            min(budget, sections.used + min(260, raw_reserve or 260))
-            if (normalized_project and (pack_decisions or pack_memories))
-            else budget
-        )
+        raw_cap = budget
+        avail_raw_start = max(0, raw_cap - sections.used)
+        target_raw_slots = 0
+        if len(raw_snippets) >= 2:
+            if len(raw_snippets) >= 4 and (asks_assistant or avail_raw_start >= 340):
+                target_raw_slots = 4
+            elif len(raw_snippets) >= 3 and avail_raw_start >= 220:
+                target_raw_slots = 3
+            else:
+                target_raw_slots = 2
+        def _fit_raw_line_to_budget(
+            item_obj: dict[str, Any],
+            *,
+            voice_tag_s: str,
+            sig_tag_s: str,
+            target_tok: int,
+        ) -> str:
+            cur_title = str(item_obj["title"])
+            cur_snippet = str(item_obj["snippet"])
+            cur_offset = int(item_obj["offset"])
+            cur_off_tag = f" · offset={cur_offset}" if cur_offset else ""
+            cur_line = (
+                f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{cur_off_tag}): "
+                f"{cur_title} — {cur_snippet}"
+            )
+            extra_txt = (
+                f"\n{cur_line}"
+                if sections.EVIDENCE in sections.sections
+                else f"\n\n{sections.EVIDENCE}\n{cur_line}"
+            )
+            if _approx_tokens(extra_txt) <= target_tok:
+                return cur_line
+            if len(cur_title) > 72:
+                cur_title = cur_title[:71] + "…"
+            prefix_no_snip = (
+                f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{cur_off_tag}): "
+                f"{cur_title} — "
+            )
+            hdr_extra = (
+                f"\n{prefix_no_snip}"
+                if sections.EVIDENCE in sections.sections
+                else f"\n\n{sections.EVIDENCE}\n{prefix_no_snip}"
+            )
+            snip_tok_budget = target_tok - _approx_tokens(hdr_extra) - 4
+            if snip_tok_budget >= 24 and cur_snippet:
+                tok_per_char = max(0.34, _approx_tokens(cur_snippet) / max(1, len(cur_snippet)))
+                chars = min(320, max(64, int(snip_tok_budget / tok_per_char)))
+                if len(cur_snippet) > chars:
+                    full = search_meta["full_text_by_id"].get(item_obj["id"])
+                    if full:
+                        cur_snippet, cur_offset = extract_query_centered_snippet(
+                            full,
+                            query or "",
+                            chunk_offset=cur_offset,
+                            chunk_len=len(cur_snippet),
+                            max_chars=chars,
+                        )
+                    else:
+                        cur_snippet = cur_snippet[:chars]
+                    cur_off_tag = f" · offset={cur_offset}" if cur_offset else ""
+            item_obj["title"] = cur_title
+            item_obj["snippet"] = cur_snippet
+            item_obj["offset"] = cur_offset
+            return (
+                f"- `{item_obj['id']}` ({item_obj['source']}{voice_tag_s}{sig_tag_s}{cur_off_tag}): "
+                f"{cur_title} — {cur_snippet}"
+            )
+
         for rank, r in enumerate(raw_snippets[:6]):
             # Share the remaining space across the leading matches. A large title
             # should not evict a more relevant excerpt in favor of a short OR tail.
             title = r["title"]
             snippet = (r.get("snippet") or r.get("body_text") or "")[:320]
             offset = int(r.get("offset") or 0)
-            if not normalized_project and rank < 3 and len(raw_snippets) >= 3:
-                share = (raw_cap - sections.used) // (3 - rank)
-                if 85 <= share < 180:
-                    if len(title) > 72:
-                        title = title[:71] + "…"
-                    header = f"{r['id']} ({r['source']}): {title} — "
-                    chars = min(320, max(96, share * 3 - len(header) - 6))
-                    if len(snippet) > chars:
-                        full = search_meta["full_text_by_id"].get(r["id"])
-                        if full:
-                            snippet, offset = extract_query_centered_snippet(
-                                full, query or "", chunk_offset=offset, chunk_len=len(snippet), max_chars=chars,
-                            )
             item = {
                 "id": r["id"],
                 "source": r["source"],
@@ -12340,7 +12689,23 @@ class HubStore:
                     voice_tag = f" · ASR 机器转写: {engine}"
             sig_tag = format_evidence_signal_tags(item)
             line = f"- `{item['id']}` ({item['source']}{voice_tag}{sig_tag}{off_tag}): {title} — {snippet}"
-            if sections.add(sections.EVIDENCE, line, raw_cap):
+            rem_raw = raw_cap - sections.used
+            if rank < target_raw_slots and rem_raw >= 60:
+                share = rem_raw // max(1, target_raw_slots - rank)
+                if share >= 60:
+                    line = _fit_raw_line_to_budget(
+                        item, voice_tag_s=voice_tag, sig_tag_s=sig_tag, target_tok=share
+                    )
+            added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
+            if not added_raw and (raw_cap - sections.used) >= 64:
+                line = _fit_raw_line_to_budget(
+                    item,
+                    voice_tag_s=voice_tag,
+                    sig_tag_s=sig_tag,
+                    target_tok=raw_cap - sections.used,
+                )
+                added_raw = sections.add(sections.EVIDENCE, line, raw_cap)
+            if added_raw:
                 pack_raw.append(item)
 
         pack_procedural = [m for m in pack_memories if m.get("procedural")]
@@ -13290,9 +13655,9 @@ class HubStore:
         # Apply token budget progressively: Decisions -> Memories -> Episodes (with raw reserve) -> Raw excerpts
         used = 100
         bounded_dec, bounded_ep, bounded_mem, bounded_raw = [], [], [], []
-        raw_reserve = min(480, max(240, max_tokens // 3)) if raw_hits else 0
+        raw_reserve = min(max_tokens, max(240, int(max_tokens * 0.35))) if raw_hits else 0
         ep_budget = max(0, max_tokens - raw_reserve) if raw_reserve else max_tokens
-        dec_cap = max(used, ep_budget // 2) if (episodes_out or memories_out) else max_tokens
+        dec_cap = max(used, ep_budget // 2) if (episodes_out or memories_out) else ep_budget
         for d in decisions_out:
             cost = _approx_tokens(d)
             if used + cost <= dec_cap or not bounded_dec:
@@ -14308,12 +14673,7 @@ class HubStore:
                         )
                     raw_changed.append(ev_id)
 
-            refresh_headers(
-                conn,
-                raw_changed,
-                chunks=self._has_raw_chunks_fts(conn),
-                blobs=self.blobs,
-            )
+            self._refresh_raw_fts_headers(conn, raw_changed)
 
             # 2. Reconcile episodes.project from canonical alias or majority of member events
             ep_members: dict[str, list[str]] = defaultdict(list)
