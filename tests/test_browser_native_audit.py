@@ -93,3 +93,63 @@ def test_untrusted_group_membership_never_proves_another_visit(native, malformed
     report = capture_audit.compare_capture(store.data_dir, "browser")
     assert report["counts"] == dict(eligible=2, matched=1, time_only=0, unmatched=1, deleted=0)
     assert report["sources"]["grouped_visits"] == 0
+
+
+@pytest.mark.parametrize(("source", "text"), [
+    ("metadata", "A publisher description that contains well over forty characters."),
+    ("empty", "A note added while saving an empty page."),
+    ("dom", "Loading..."),
+    ("dom", "# Heading"),
+    ("dom", ""),
+])
+def test_markdown_label_does_not_prove_a_body(native, source, text):
+    _, store, collector, at = native
+    store.ingest_event({
+        "source": "browser", "kind": "page_pin", "t_start": at, "t_end": at, "actor": "self",
+        "content": {"title": "Heading", "text": text, "summary": "A fallback", "format": "markdown"},
+        "context": {"content_source": source, "extractor": "dom_markdown"},
+        "provenance": {"connector": "browser-mv3", "source_id": "synthetic-pin"},
+    })
+    assert collector.doctor()["markdown_coverage"] == dict(
+        total_events=1, markdown_events=0, coverage_ratio=0.0, extractor_counts={},
+    )
+
+
+def test_markdown_coverage_counts_only_live_evidence_with_a_known_format(native):
+    src, store, collector, at = native
+    _insert(src, [_PAGE], at)
+    assert _sync(store, collector).created == 1
+    for i, context in enumerate([
+        {"content_source": "dom", "extractor": "defuddle", "format": "markdown"},
+        {"content_source": "dom", "extractor": "defuddle", "format": "markdown", "valid_until": at + 5000},
+        {"content_source": "dom", "extractor": "defuddle", "format": "plain_text"},
+        {},
+        {"body_enriched": True, "extractor": "plain_text"},
+        {"content_source": "metadata_only", "format": "markdown"},
+        {"extractor": "readability_gfm"},
+    ]):
+        store.ingest_event({
+            "source": "browser", "kind": "page_read", "t_start": at + i, "t_end": at + i, "actor": "self",
+            "content": {"title": "Heading", "text": "# Heading\n\nA synthetic body longer than forty characters."},
+            "context": context,
+            "provenance": {"connector": "browser-mv3", "source_id": f"synthetic-{i}"},
+        })
+    assert capture_audit.compare_capture(store.data_dir, "browser")["counts"]["matched"] == 1
+    assert collector.doctor()["markdown_coverage"] == dict(
+        total_events=7, markdown_events=2, coverage_ratio=0.2857, extractor_counts={"defuddle": 1, "readability_gfm": 1},
+    )
+
+
+def test_history_receipt_and_stored_coverage_agree_on_placeholder_body(native):
+    src, store, collector, at = native
+    _insert(src, [_PAGE, _PAGE + "/real"], at)
+    browser.save_browser_config(store.data_dir / "browser_config.json", {"enrich_public_bodies": True})
+
+    def offline(url, **kwargs):
+        return {"markdown": "Loading..." if url == _PAGE else "# A complete article\n\nIts body text."}
+
+    collector._article_fetcher = offline
+    report = _sync(store, collector)
+    assert report.total_events == report.created == 2
+    assert report.markdown_events == 1
+    assert report.to_dict()["markdown_coverage"] == collector.doctor()["markdown_coverage"]

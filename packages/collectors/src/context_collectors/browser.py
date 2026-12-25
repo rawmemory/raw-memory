@@ -26,7 +26,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import islice
@@ -38,6 +38,7 @@ from context_hub.anchors import canonicalize_url, is_low_signal_feed_url
 from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.browser_ingest import host_matches_rule as _host_matches_rule
 from context_hub.browser_ingest import load_domain_policy
+from context_hub.browser_quality import preview
 from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
@@ -140,6 +141,8 @@ _MARKDOWN_EXTRACTORS = frozenset(
         "native_markdown",
         "defuddle",
         "readability",
+        "readability_gfm",
+        "dom_gfm",
         "spa_container",
         "dom_markdown",
         "html_primary",
@@ -909,72 +912,63 @@ class BrowserSyncReport(SyncReport):
         return data
 
 
+def _markdown_body(kind: str, content: dict, context: dict) -> bool:
+    """A format label on a saved note, description or empty page is not body evidence."""
+    if not isinstance(content, dict) or not isinstance(context, dict) or not isinstance(content.get("text"), str):
+        return False
+    if context.get("content_source") not in (
+        None, "public_refetch", "dom", "native_document", "embedded_markdown", "alternate_markdown", "json_ld",
+    ):
+        return False
+    fmt = str(content.get("format") or context.get("format") or "").strip().lower()
+    extractor = context.get("extractor")
+    if (fmt and fmt != "markdown") or extractor in ("meta_description", "plain_text"):
+        return False
+    # Legacy producers did not always set a format. Length alone tells us
+    # nothing about the representation they saved.
+    if not fmt and not (isinstance(extractor, str) and extractor in _MARKDOWN_EXTRACTORS):
+        return False
+    return bool(preview(kind, context, content)[1])
+
+
 def summarize_browser_markdown_coverage(hub_db_path: Path | None) -> dict[str, Any]:
-    """Read-only summary of stored browser Markdown coverage and extractor counts from `hub.sqlite3`."""
-    empty: dict[str, Any] = {
-        "markdown_events": 0,
-        "total_events": 0,
-        "coverage_ratio": 0.0,
-        "extractor_counts": {},
-    }
+    """Inspect live page records only. A history receipt alone proves no body."""
+    empty = dict(markdown_events=0, total_events=0, coverage_ratio=0.0, extractor_counts={})
     if hub_db_path is None or not hub_db_path.is_file():
         return empty
-    conn: sqlite3.Connection | None = None
+    total_events = markdown_events = 0
+    extractor_counts: dict[str, int] = {}
     try:
-        conn = sqlite3.connect(f"file:{hub_db_path}?mode=ro", uri=True, timeout=2.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA busy_timeout = 2000")
-        rows = conn.execute(
-            """
-            SELECT kind,
-                   COALESCE(body_char_len, 0) AS body_len,
-                   json_extract(event_json, '$.content.format') AS content_format,
-                   json_extract(event_json, '$.context.format') AS context_format,
-                   json_extract(event_json, '$.context.extractor') AS extractor,
-                   json_extract(event_json, '$.context.body_enriched') AS body_enriched
-            FROM raw_events
-            WHERE deleted = 0
-              AND source = 'browser'
-              AND kind IN ('page_visit', 'page_read', 'page_pin')
-            """
-        ).fetchall()
+        uri = hub_db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                """SELECT kind, event_json FROM raw_events
+                   WHERE deleted = 0 AND source = 'browser'
+                   AND kind IN ('page_visit', 'page_read', 'page_pin')
+                   AND (valid_until IS NULL OR valid_until > ?)""",
+                (time.time_ns() // 1_000_000,),
+            )
+            for kind, raw in rows:
+                total_events += 1
+                try:
+                    event = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                context = event.get("context", {})
+                if _markdown_body(kind, event.get("content", {}), context):
+                    markdown_events += 1
+                    ext = str(context.get("extractor") or "").strip()
+                    if ext:
+                        extractor_counts[ext] = extractor_counts.get(ext, 0) + 1
     except sqlite3.Error:
         return empty
-    finally:
-        if conn is not None:
-            with suppress(sqlite3.Error):
-                conn.close()
-
-    total_events = 0
-    markdown_events = 0
-    extractor_counts: dict[str, int] = {}
-    for r in rows:
-        total_events += 1
-        kind = str(r["kind"] or "")
-        body_len = int(r["body_len"] or 0)
-        c_fmt = str(r["content_format"] or "").strip().lower()
-        x_fmt = str(r["context_format"] or "").strip().lower()
-        ext = str(r["extractor"] or "").strip()
-        enriched = bool(r["body_enriched"])
-        explicit_fmt = c_fmt or x_fmt
-        if explicit_fmt:
-            is_md = explicit_fmt == "markdown"
-        else:
-            is_md = (
-                enriched
-                or ext in _MARKDOWN_EXTRACTORS
-                or (kind in {"page_read", "page_pin"} and body_len >= 40)
-            )
-        if is_md:
-            markdown_events += 1
-            if ext:
-                extractor_counts[ext] = extractor_counts.get(ext, 0) + 1
-    ratio = round(markdown_events / total_events, 4) if total_events > 0 else 0.0
     return {
         "markdown_events": markdown_events,
         "total_events": total_events,
-        "coverage_ratio": ratio,
+        "coverage_ratio": round(markdown_events / total_events, 4) if total_events else 0.0,
         "extractor_counts": dict(sorted(extractor_counts.items())),
     }
 
@@ -2170,15 +2164,7 @@ class BrowserHistoryCollector:
                     for ev in events:
                         if ev.kind in {"page_visit", "page_read", "page_pin"}:
                             report.total_events += 1
-                            explicit_fmt = str(
-                                ev.content.get("format") or ev.context.get("format") or ""
-                            ).strip().lower()
-                            is_md = (
-                                explicit_fmt == "markdown"
-                                if explicit_fmt
-                                else bool(ev.context.get("body_enriched"))
-                            )
-                            if is_md:
+                            if _markdown_body(ev.kind, ev.content, ev.context):
                                 report.markdown_events += 1
                                 ext = str(ev.context.get("extractor") or "").strip()
                                 if ext:
