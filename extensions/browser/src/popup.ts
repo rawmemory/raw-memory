@@ -199,7 +199,7 @@ function showConnection(online: boolean) {
 async function refresh() {
   const version = ++refreshVersion;
   const status = el('status');
-  let queue: { pending: number; held: number } | undefined;
+  let queue: { pending: number; held: number; online: boolean } | undefined;
   const focused = [button('blockDomainBtn'), button('captureBtn')].find(btn => btn === document.activeElement);
   try {
     const [res, [tab]] = await Promise.all([
@@ -214,7 +214,7 @@ async function refresh() {
     status.dataset.state = res.online ? 'online' : 'offline';
     showConnection(!!res.online);
     const held = res.heldCount ?? 0;
-    queue = { pending: res.queuedCount - held, held };
+    queue = { pending: res.queuedCount - held, held, online: !!res.online };
     // Pausing, eviction and withdrawal can also empty the sendable queue.
     // None proves that a particular pin or clip reached the Hub.
     if (queue.pending === 0) {
@@ -535,7 +535,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const { pending, held } = queue;
     feedback([
       res.sent && '已补传 ' + res.sent + ' 条',
-      pending && '仍有 ' + pending + ' 条待补传' + (res.sent ? '' : '，请检查本机连接'),
+      pending && '仍有 ' + pending + ' 条待补传' + (queue.online ? '' : '，请检查本机连接'),
       held && held + ' 条已暂停',
     ].filter(Boolean).join(' · ') || '当前没有待补传记录');
   });

@@ -377,3 +377,17 @@ it('retains uncertainty if a sender throws and skips marker rewrites on retry', 
   expect(db.writes).toBe(count);
   expect((await spool.withdraw(item.provenance.source_id)).needsReceipt).toBe(true);
 });
+
+it('retains the next candidate across a fully paused alarm and a worker restart', async () => {
+  const db = backing();
+  const events = Array.from({ length: 16 }, (_, i) => view(i + 1));
+  const spool = new EventSpool(db);
+  await spool.enqueueMany(events);
+  await spool.flush(async () => 'rejected', 1);
+  const paused = vi.fn(async () => true);
+  await spool.flush(paused, 1, () => false);
+  expect(paused).not.toHaveBeenCalled();
+  const resumed = vi.fn(async (_batch: BrowserRawEvent[]) => false);
+  await new EventSpool(db).flush(resumed, 1);
+  expect(resumed.mock.calls[0][0]).toEqual([events[12]]);
+});

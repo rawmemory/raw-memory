@@ -263,7 +263,8 @@ export class EventSpool {
     const start = Number.isSafeInteger(index) && index > 0 && index < queue.length ? index : 0;
     const items = queue.slice(start).concat(queue.slice(0, start))
       .filter(ev => !this.deferred.has(revision(ev)) && eligible(ev));
-    let resumeAt: string | undefined;
+    // A fully paused or deferred alarm cannot advance the retry cursor.
+    let resumeAt = !items.length && start ? queue[start].provenance.source_id : undefined;
     let sent = 0, rejected = 0;
     const deliver = async (batch: BrowserRawEvent[]): Promise<boolean> => {
       // A policy failure or an older Hub must not cause a retry storm.

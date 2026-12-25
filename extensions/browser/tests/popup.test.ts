@@ -607,3 +607,12 @@ it('drops a pending Vault request when the section closes during the tab check',
   await settle();
   expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'VAULT_POLL_PENDING_FILL' }));
 });
+
+it.each([true, false])('only suggests reconnecting when offline is %s', async offline => {
+  await mount({ queued: 2, offline });
+  el('queueDetails').click();
+  el('flushBtn').click();
+  await settle();
+  expect(el('feedback').textContent).toContain('仍有 2 条待补传');
+  expect(el('feedback').textContent?.includes('请检查本机连接')).toBe(offline);
+});

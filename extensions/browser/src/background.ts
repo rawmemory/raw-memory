@@ -610,6 +610,9 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
     if (result.status === 'disabled' || result.status === 'invalid_endpoint') return 'not_sent';
+    // A held queue or a per-item rejection is not a transport outage.
+    if (result.ok) retryAfter = 0;
+    else if (!result.rejected) retryAfter = Date.now() + 15_000;
     if (needsDeletionReceipt(result)) return 'unconfirmed';
     if (result.status === 'deleted_skipped') return 'deleted';
     return result.rejected ? 'rejected' : result.ok;
@@ -635,7 +638,7 @@ async function queueBatch(events: BrowserRawEvent[], settings: ExtensionSettings
 }
 
 async function queueObservations(events: BrowserRawEvent[], settings: ExtensionSettings) {
-  if (!(await queueBatch(events, settings))?.queued) return;
+  if (!(await queueBatch(events, settings))?.retained) return;
   needDrain = true;
   if (drainingObservations || Date.now() < retryAfter) return;
   drainingObservations = true;
@@ -643,8 +646,7 @@ async function queueObservations(events: BrowserRawEvent[], settings: ExtensionS
     try {
       do {
         needDrain = false;
-        const result = await flushSpool();
-        if (result.remaining && !result.sent && !needDrain) retryAfter = Date.now() + 15_000;
+        await flushSpool();
       } while (needDrain && Date.now() >= retryAfter);
     } finally { drainingObservations = false; }
   })().catch(() => {});
