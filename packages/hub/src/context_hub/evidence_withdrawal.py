@@ -8,7 +8,6 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import wiki_projection
 from .markdown_sync import _slug
 from .models import new_ulid, strictest_tier
 from .tokenizer import index_tokens
@@ -134,6 +133,8 @@ def plan_updates(
             updates.update(("md_memory", str(r[0])) for r in restricted_rows)
 
     if root.is_dir() and not root.is_symlink() and any(root.iterdir()):
+        from . import wiki_projection
+
         raw_ids = json.dumps(ids)
         updates.add(("index", "memory"))
         if wiki_projection.has_projections(root):
@@ -331,6 +332,8 @@ def flush_updates(store: HubStore) -> None:
 
         if is_markdown_memory_active(store.data_dir):
             MarkdownMemoryStore(memory_root_dir(store.data_dir)).withdraw_evidence(md_withdraw_ids)
+
+    from . import wiki_projection
 
     with store._tx(True) as conn:
         # Serialize changes to system-generated cards and their backups with publication.

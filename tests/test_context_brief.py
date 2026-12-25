@@ -739,8 +739,11 @@ def test_busy_brief_keeps_an_overlap_deadline_and_blocker_before_backfill(hub, m
             assert "unknown" in context_brief.brief_text(result).lower()
 
 
-def test_schedule_priority_is_scoped_and_does_not_reveal_hidden_conflicts(hub, monkeypatch):
-    now = now_ms()
+@pytest.mark.parametrize("millisecond", [999, 1000, 1001])
+def test_schedule_priority_is_scoped_and_does_not_reveal_hidden_conflicts(hub, monkeypatch, millisecond):
+    # The meeting starts 1 ms after now. Exercise instants on either side
+    # of second precision without tying a privacy invariant to wire length.
+    now = now_ms() // 60_000 * 60_000 + millisecond
     monkeypatch.setattr(context_brief, "now_ms", lambda: now)
     for i in range(16):
         put(hub, f"slot{i}", now + i * 120000 + 1, end=now + i * 120000 + 60000, title=f"Meet {i}")
@@ -748,6 +751,10 @@ def test_schedule_priority_is_scoped_and_does_not_reveal_hidden_conflicts(hub, m
     def listed(**opts):
         return [i["id"] for i in build_brief(hub, max_tokens=800, **opts)["items"]]
     before = listed()
+    # A cloud brief also carries the permission boundary. At a tight cap it
+    # can fit fewer items, so compare each reader against its own baseline.
+    before_cloud = listed(project="paper-kites", cloud=True)
+    assert before_cloud and "ev_later" not in before_cloud
     assert "ev_later" not in before
     for suffix, override in [
         ("project", {"project": "another-project"}), ("private", {"tier": "local_only"}),
@@ -755,7 +762,7 @@ def test_schedule_priority_is_scoped_and_does_not_reveal_hidden_conflicts(hub, m
         ("declined", {"ctx": {"rsvp_status": "declined"}}),
     ]:
         put(hub, f"other_{suffix}", now + 8 * HOUR, end=now + 10 * HOUR, **override)
-    assert listed(project="paper-kites", cloud=True) == before
+    assert listed(project="paper-kites", cloud=True) == before_cloud
     assert listed(query="Meet") == before
     assert "ev_later" in listed(project="paper-kites")
     empty = build_brief(hub, query="nonexistent")

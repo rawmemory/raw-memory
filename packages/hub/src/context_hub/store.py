@@ -846,13 +846,16 @@ class HubStore:
         self.db_path = self.data_dir / "hub.sqlite3"
         if read_only and not self.db_path.is_file():
             raise FileNotFoundError(f"Hub SQLite database not found: {self.db_path}")
-        from .md_memory_bridge import is_markdown_memory_active
+        create_markdown = False
+        if not read_only:
+            from .md_memory_bridge import is_markdown_memory_active
 
+            create_markdown = not is_markdown_memory_active(self.data_dir)
         self.raw_log = RawLog(self.data_dir / "raw", create=not read_only)
         self.blobs = BlobStore(self.data_dir / "blobs", create=not read_only)
         self.markdown = MarkdownSync(
             self.data_dir / "markdown",
-            create=not read_only and not is_markdown_memory_active(self.data_dir),
+            create=create_markdown,
         )
         self.entity_registry = EntityRegistry(self.data_dir)
         self.project_resolver = ProjectResolver(

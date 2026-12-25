@@ -18,13 +18,10 @@ from typing import Any
 from .agent_pause import PAUSE_SNAPSHOT_FILENAME as PAUSE_SNAPSHOT_FILENAME
 from .agent_pause import paused as is_agent_injection_paused
 from .atomic_io import atomic_write_json, atomic_write_text, ensure_valid_tempdir
-from .curation_rules import build_curator_prompt, build_dream_prompt
-from .diagnostics_log import package_version
 from .markdown_sync import MEMORY_INDEX_MAX_LINES, estimate_text_tokens
-from .mcp_server import default_data_dir, execute_expand, execute_recall, run_stdio_mcp
 from .models import classify_transcript_verification
+from .paths import default_data_dir
 from .store import HubStore, HubStoreError
-from .wiki_v6 import lint_wiki_v6, render_memory_md_v6, run_stage1_prescreen
 
 
 def _short_date(ms: Any) -> str:
@@ -678,6 +675,16 @@ def _drain_stdin_nonblocking(timeout_s: float = 0.05, max_bytes: int = 65_536) -
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+class _ShowVersion(argparse.Action):
+    """Only inspect distribution metadata when the caller requests a version."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from .diagnostics_log import package_version
+
+        print(f"{parser.prog} {package_version()}")
+        parser.exit()
+
+
 def main(argv: list[str] | None = None) -> int:
     ensure_valid_tempdir()
     parser = argparse.ArgumentParser(
@@ -687,8 +694,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--version",
         "-V",
-        action="version",
-        version=f"%(prog)s {package_version()}",
+        action=_ShowVersion,
+        nargs=0,
+        default=argparse.SUPPRESS,
+        help="show program's version number and exit",
     )
     parser.add_argument(
         "--data-dir",
@@ -1654,6 +1663,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "mcp":
+        from .mcp_server import run_stdio_mcp
+
         eff_profile = args.mode or args.profile
         run_stdio_mcp(
             args.data_dir,
@@ -1667,6 +1678,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "recall":
+        from .mcp_server import execute_recall
         from .md_memory_bridge import is_markdown_memory_active, recall_markdown_memory
 
         root = Path(args.data_dir).expanduser()
@@ -1748,6 +1760,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "expand":
+        from .mcp_server import execute_expand
         from .md_memory_bridge import expand_markdown_card, is_markdown_memory_active
 
         root = Path(args.data_dir).expanduser()
@@ -2091,6 +2104,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "curate-prompt":
+        from .curation_rules import build_curator_prompt
+
         print(
             build_curator_prompt(
                 curator_agent=args.agent, project=args.project, limit=args.limit
@@ -2099,6 +2114,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "dream-prompt":
+        from .curation_rules import build_dream_prompt
+
         print(
             build_dream_prompt(
                 curator_agent=args.agent, project=args.project, limit=args.limit
@@ -2107,6 +2124,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "wiki-prescreen":
+        from .wiki_v6 import run_stage1_prescreen
+
         db_path = Path(args.data_dir).expanduser() / "hub.sqlite3"
         if not db_path.is_file():
             err = f"MISSING_DATABASE: {db_path}"
@@ -2137,6 +2156,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "wiki-render-index":
+        from .wiki_v6 import render_memory_md_v6
+
         wiki_dir = Path(args.wiki_dir).expanduser()
         if not wiki_dir.is_dir():
             err = f"MISSING_WIKI_DIR: {wiki_dir}"
@@ -2181,6 +2202,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "wiki-lint":
+        from .wiki_v6 import lint_wiki_v6
+
         wiki_dir = Path(args.wiki_dir).expanduser()
         db_path = Path(args.data_dir).expanduser() / "hub.sqlite3"
         result = lint_wiki_v6(wiki_dir, db_path=db_path)

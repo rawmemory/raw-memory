@@ -269,8 +269,6 @@ def _superseded_ticket(conn: sqlite3.Connection, row: sqlite3.Row, text: str, no
 
 def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str | None, minutes: int, cloud: bool):
     """Only the last turn of each thread may surface. These are quotes, never commands."""
-    from .todo_signals import content, extract
-
     args: list[Any] = [now - minutes * 60_000, now]
     scope = ""
     if project:
@@ -313,6 +311,9 @@ def _signals(store: HubStore, conn: sqlite3.Connection, now: int, project: str |
         item = stream._record(r, size=2400)
         if item["role"] != "self" or item.get("gap") or item["next_offset"] is not None:
             continue
+        # The language rules are only needed for a readable, recent owner turn.
+        from .todo_signals import content, extract
+
         signals, _ = extract(item)
         if len(signals) != 1 or signals[0].tentative or signals[0].event not in ("promise", "wait", "request", "amend"):
             continue

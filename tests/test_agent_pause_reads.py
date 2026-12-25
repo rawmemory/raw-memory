@@ -108,7 +108,7 @@ def test_cli_discards_reads_finished_during_pause(hub, capsys, args, monkeypatch
     if args[0] == "context":
         monkeypatch.setattr(context_commands, "_read", stop)
     else:
-        monkeypatch.setattr(cli, "execute_" + args[0], stop)
+        monkeypatch.setattr(mcp_server, "execute_" + args[0], stop)
     for _ in range(2):
         assert cli.main(["--data-dir", str(hub.data_dir), *args, "--json"]) == 0
         output = capsys.readouterr()
