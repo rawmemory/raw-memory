@@ -62,13 +62,13 @@ from .evidence_visibility import (
     episode_scope_sql,
     evidence_sql,
     has_private_evidence,
+    has_raw_blob_col,
     hide_withheld_successors,
     link_scope_sql,
     lookup_only_ids,
     ordinary_source,
     raw_scope_sql,
     register_evidence_policy,
-    unchanged_index_inputs,
     visible_event_links,
     visible_profiles,
     withheld_project_refs,
@@ -2172,6 +2172,12 @@ class HubStore:
                         existing = live_state.advance_observation(
                             conn, existing, old_payload, event["t_observed"], valid_until,
                         )
+                        if valid_until is not None and valid_until <= now:
+                            self._purge_semantic_vectors_for_raw_ids(conn, [str(existing["id"])])
+                            if existing["episode_id"]:
+                                self._purge_semantic_vectors_for_episode_ids(
+                                    conn, [str(existing["episode_id"])]
+                                )
                     # Content identity is independent of permission. A late restriction must
                     # immediately reach dependent memories, even when the text never changed.
                     restricted = strictest_tier([existing["privacy_tier"], tier])
@@ -2321,7 +2327,7 @@ class HubStore:
                     )
                     self._insert_raw_fts_rows(conn, raw_id, fts_rows, chunk_fts_rows)
                     conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
-                    conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
+                    self._purge_semantic_vectors_for_raw_ids(conn, [raw_id])
                     self._sync_entity_edges_for_raw(
                         conn,
                         raw_id,
@@ -2333,6 +2339,10 @@ class HubStore:
                     )
                     self._invalidate_entity_df_cache()
                     self._invalidate_semantic_cache()
+                if tier != "shareable" or (valid_until is not None and valid_until <= now):
+                    self._purge_semantic_vectors_for_raw_ids(conn, [raw_id])
+                    if episode_id:
+                        self._purge_semantic_vectors_for_episode_ids(conn, [episode_id])
                 conn.execute("DELETE FROM event_anchors WHERE event_id=?", (raw_id,))
                 conn.executemany(
                     "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
@@ -3258,6 +3268,8 @@ class HubStore:
                WHERE id=?""",
             (t_start, t_end, tier, new_status, now, int(len(rows) > 1), episode_id),
         )
+        if tier != "shareable":
+            self._purge_semantic_vectors_for_episode_ids(conn, [episode_id])
         ep_project = ep["project"] if ep else None
         if ep_project and promote_projects:
             for r in rows:
@@ -3484,11 +3496,13 @@ class HubStore:
                     )
 
                 if not dry_run:
+                    self._purge_semantic_vectors_for_episode_ids(conn, [ep_id])
                     left_cnt = conn.execute(
                         "SELECT COUNT(*) FROM episode_events WHERE episode_id=?", (ep_id,)
                     ).fetchone()[0]
                     if left_cnt == 0:
                         conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (ep_id,))
+                        conn.execute("DELETE FROM entity_edges WHERE item_kind='episode' AND item_id=?", (ep_id,))
                         conn.execute("DELETE FROM episodes WHERE id=?", (ep_id,))
                     else:
                         self._recompute_episode_envelope(conn, ep_id, now, promote_projects=False)
@@ -4560,6 +4574,8 @@ class HubStore:
                 raw_id,
             ),
         )
+        if new_tier != "shareable":
+            self._purge_semantic_vectors_for_raw_ids(conn, [raw_id])
         if new_tier == "local_only":
             self._delete_raw_fts_rows(
                 conn,
@@ -4571,7 +4587,6 @@ class HubStore:
                 include_chunks_fts=True,
             )
             conn.execute("DELETE FROM entity_edges WHERE item_kind='raw' AND item_id=?", (raw_id,))
-            conn.execute("DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id=?", (raw_id,))
             cc_relations.purge_relations_for_raw(conn, [raw_id])
             if row["source"] in {"window", "clipboard"}:
                 conn.execute(
@@ -4868,6 +4883,8 @@ class HubStore:
 
                 if tier != row["privacy_tier"]:
                     self._propagate_evidence_privacy(conn, raw_id, now)
+            if text_changed or recheck_speaker or tier != "shareable":
+                self._purge_semantic_vectors_for_raw_ids(conn, [raw_id])
             if text_changed or recheck_speaker:
                 withdrawal.correct_evidence(self, conn, raw_id, now)
 
@@ -5351,6 +5368,7 @@ class HubStore:
                 ]
                 conn.execute("DELETE FROM raw_fts WHERE raw_id = ?", (rid,))
                 conn.execute("DELETE FROM raw_fts_rowids WHERE raw_id = ?", (rid,))
+                self._purge_semantic_vectors_for_raw_ids(conn, [rid])
                 chunk_fts_rows: list[tuple[str, str, str, str]] = []
                 if has_chunks_fts:
                     conn.execute("DELETE FROM raw_chunks_fts WHERE raw_id = ?", (rid,))
@@ -5436,20 +5454,13 @@ class HubStore:
                 "AND NOT (status='manual' AND boundary_reason='evidence_withdrawn')",
                 (ep_tier, now, ep_id),
             )
+            if ep_tier != "shareable":
+                self._purge_semantic_vectors_for_episode_ids(conn, [ep_id])
             if ep_tier == "local_only":
-                ep_esc = ep_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (ep_id,))
                 conn.execute(
                     "DELETE FROM entity_edges WHERE item_kind='episode' AND item_id=?",
                     (ep_id,),
-                )
-                conn.execute(
-                    "DELETE FROM semantic_vectors WHERE item_kind='episode' AND item_id=?",
-                    (ep_id,),
-                )
-                conn.execute(
-                    "DELETE FROM semantic_vectors WHERE item_kind='episode_chunk' AND item_id LIKE ? ESCAPE '\\'",
-                    (f"{ep_esc}::%",),
                 )
                 self._invalidate_entity_df_cache()
                 self._invalidate_semantic_cache()
@@ -5477,13 +5488,11 @@ class HubStore:
                 "AND (status='active' OR privacy_tier!='local_only')",
                 (dec_tier, now, dec_id),
             )
+            if dec_tier != "shareable":
+                self._purge_semantic_vectors_for_decision_ids(conn, [dec_id])
             if dec_tier == "local_only":
                 conn.execute(
                     "DELETE FROM entity_edges WHERE item_kind='decision' AND item_id=?",
-                    (dec_id,),
-                )
-                conn.execute(
-                    "DELETE FROM semantic_vectors WHERE item_kind='decision' AND item_id=?",
                     (dec_id,),
                 )
                 self._invalidate_entity_df_cache()
@@ -5518,9 +5527,10 @@ class HubStore:
                     "UPDATE memories SET privacy_tier=?, updated_at=?, revision=revision+1 WHERE id=? AND needs_review=0",
                     (mem_tier, now, mem_id),
                 )
+            if mem_tier != "shareable":
+                self._purge_semantic_vectors_for_memory_ids(conn, [mem_id])
             if mem_tier == "local_only":
                 conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
-                conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (mem_id,))
                 self._invalidate_entity_df_cache()
                 self._invalidate_semantic_cache()
             else:
@@ -6147,6 +6157,8 @@ class HubStore:
                         ),
                     ),
                 )
+                if final_tier != "shareable":
+                    self._purge_semantic_vectors_for_episode_ids(conn, [ep_in.episode_id])
                 results["episodes"].append(ep_in.episode_id)
                 touched_episodes.add(ep_in.episode_id)
                 if project:
@@ -6194,6 +6206,7 @@ class HubStore:
                            WHERE id=?""",
                         (valid_at, dec_id, now, old["id"]),
                     )
+                    self._purge_semantic_vectors_for_decision_ids(conn, [str(old["id"])])
                     withdrawal.plan_decision_updates(self, conn, old["id"], now)
 
                 conn.execute(
@@ -6528,9 +6541,11 @@ class HubStore:
                 tags=[t.strip() for t in mem_in.tags if t.strip()],
                 privacy_tier=tier,
             )
+            if tier != "shareable":
+                self._purge_semantic_vectors_for_memory_ids(conn, [mem_id])
         else:
             conn.execute("DELETE FROM entity_edges WHERE item_kind='memory' AND item_id=?", (mem_id,))
-            conn.execute("DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id=?", (mem_id,))
+            self._purge_semantic_vectors_for_memory_ids(conn, [mem_id])
             self._invalidate_entity_df_cache()
             self._invalidate_semantic_cache()
         return mem_id
@@ -7151,19 +7166,337 @@ class HubStore:
     # ------------------------------------------------------------------
     # Local Semantic Vector Index (SQLite + fastembed ONNX + numpy)
     # ------------------------------------------------------------------
-    def index_semantic(
+    def _purge_semantic_vectors_for_raw_ids(
+        self, conn: sqlite3.Connection, raw_ids: Iterable[str]
+    ) -> int:
+        ids = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
+        if not ids:
+            return 0
+        removed = 0
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"DELETE FROM semantic_vectors WHERE item_kind='raw' AND item_id IN ({ph})",
+                chunk,
+            )
+            removed += int(cur.rowcount or 0)
+        if removed:
+            self._invalidate_semantic_cache()
+        return removed
+
+    def _purge_semantic_vectors_for_episode_ids(
+        self, conn: sqlite3.Connection, episode_ids: Iterable[str]
+    ) -> int:
+        ids = list(dict.fromkeys(str(eid) for eid in episode_ids if eid))
+        if not ids:
+            return 0
+        removed = 0
+        for ep_id in ids:
+            cur1 = conn.execute(
+                "DELETE FROM semantic_vectors WHERE item_kind='episode' AND item_id=?",
+                (ep_id,),
+            )
+            # Literal prefix range (`::` .. `:;`) avoids SQL LIKE wildcard collisions on `_` / `%`.
+            cur2 = conn.execute(
+                "DELETE FROM semantic_vectors WHERE item_kind='episode_chunk' AND item_id>=? AND item_id<?",
+                (ep_id + "::", ep_id + ":;"),
+            )
+            removed += int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+        if removed:
+            self._invalidate_semantic_cache()
+        return removed
+
+    def _purge_semantic_vectors_for_memory_ids(
+        self, conn: sqlite3.Connection, memory_ids: Iterable[str]
+    ) -> int:
+        ids = list(dict.fromkeys(str(mid) for mid in memory_ids if mid))
+        if not ids:
+            return 0
+        removed = 0
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"DELETE FROM semantic_vectors WHERE item_kind='memory' AND item_id IN ({ph})",
+                chunk,
+            )
+            removed += int(cur.rowcount or 0)
+        if removed:
+            self._invalidate_semantic_cache()
+        return removed
+
+    def _purge_semantic_vectors_for_decision_ids(
+        self, conn: sqlite3.Connection, decision_ids: Iterable[str]
+    ) -> int:
+        ids = list(dict.fromkeys(str(did) for did in decision_ids if did))
+        if not ids:
+            return 0
+        removed = 0
+        for start in range(0, len(ids), 400):
+            chunk = ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"DELETE FROM semantic_vectors WHERE item_kind='decision' AND item_id IN ({ph})",
+                chunk,
+            )
+            removed += int(cur.rowcount or 0)
+        if removed:
+            self._invalidate_semantic_cache()
+        return removed
+
+    def _semantic_raw_scope_sql(
+        self, conn: sqlite3.Connection, alias: str = "", *, at_ms: int, agent: bool = True
+    ) -> str:
+        """Strict eligibility predicate for raw semantic vectors (shareable-only, non-expired, voice-approved)."""
+        if alias and not alias.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        p = f"{alias}." if alias else ""
+        if not agent:
+            return f"{p}deleted=0"
+        voice_pred = (
+            f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier,{p}body_blob_sha256)"
+            if has_raw_blob_col(conn)
+            else f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier)"
+        )
+        return (
+            f"({p}deleted=0 AND +{p}privacy_tier='shareable' "
+            f"AND {p}source!='vault' COLLATE NOCASE AND {p}source NOT LIKE 'vault.%' "
+            f"AND ({p}valid_until IS NULL OR {p}valid_until>{int(at_ms)}) "
+            f"AND (LENGTH(TRIM(COALESCE({p}title,'')))>0 OR LENGTH(TRIM(COALESCE({p}body_text,'')))>0) "
+            f"AND ({p}source!='voice' OR {voice_pred}>=1))"
+        )
+
+    def _semantic_episode_scope_sql(
+        self, alias: str = "episodes", *, at_ms: int, agent: bool = True
+    ) -> str:
+        """Strict eligibility predicate for episode semantic vectors (shareable-only, non-skipped, visible sources)."""
+        if alias and not alias.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        owner = alias or "episodes"
+        if not agent:
+            return "1=1"
+        return (
+            f"({owner}.privacy_tier='shareable' "
+            f"AND {owner}.status!='skipped_low_signal' "
+            f"AND {episode_scope_sql(owner, at_ms=at_ms)} "
+            f"AND NOT EXISTS ("
+            f"SELECT 1 FROM episode_events ee_sv "
+            f"JOIN raw_events r_sv ON r_sv.id=ee_sv.raw_id "
+            f"WHERE ee_sv.episode_id={owner}.id "
+            f"AND (r_sv.deleted!=0 OR r_sv.privacy_tier!='shareable')"
+            f"))"
+        )
+
+    def _semantic_memory_scope_sql(
+        self,
+        conn: sqlite3.Connection,
+        alias: str = "memories",
+        *,
+        at_ms: int,
+        agent: bool = True,
+    ) -> str:
+        """Strict eligibility predicate for memory semantic vectors (shareable-only, active, visible evidence)."""
+        if alias and not alias.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        owner = alias or "memories"
+        p = f"{owner}."
+        cols = self._memory_columns(conn)
+        clauses = [f"{p}deleted=0"]
+        if agent:
+            clauses.extend(
+                [
+                    f"{p}needs_review=0",
+                    f"{p}privacy_tier='shareable'",
+                    evidence_sql("memory", owner, at_ms=at_ms),
+                    (
+                        f"NOT EXISTS (SELECT 1 FROM memory_evidence me_sv "
+                        f"JOIN raw_events r_sv ON r_sv.id=me_sv.raw_id "
+                        f"WHERE me_sv.memory_id={owner}.id "
+                        f"AND (r_sv.deleted!=0 OR r_sv.privacy_tier!='shareable'))"
+                    ),
+                ]
+            )
+            if "expires_at" in cols:
+                clauses.append(f"({p}expires_at IS NULL OR {p}expires_at>{int(at_ms)})")
+            if "decayed" in cols:
+                clauses.append(f"COALESCE({p}decayed,0)=0")
+        return " AND ".join(clauses)
+
+    def _purge_ineligible_semantic_vectors(
+        self, *, kinds: tuple[str, ...], at_ms: int
+    ) -> int:
+        """Remove semantic vectors whose underlying item is deleted, private, redacted, expired, or unapproved.
+
+        Checks existence inside a read transaction first so clean databases acquire zero write locks.
+        """
+        want_raw = "raw" in kinds
+        want_mem = "memory" in kinds
+        want_ep = "episode" in kinds or "episode_chunk" in kinds
+        if not (want_raw or want_mem or want_ep):
+            return 0
+
+        dirty_raw = False
+        dirty_mem = False
+        dirty_ep = False
+        with self._tx(False) as conn:
+            if want_raw:
+                raw_scope_r = self._semantic_raw_scope_sql(conn, "r", at_ms=at_ms, agent=True)
+                dirty_raw = (
+                    conn.execute(
+                        f"""SELECT 1 FROM semantic_vectors sv
+                            WHERE sv.item_kind='raw' AND NOT EXISTS (
+                                SELECT 1 FROM raw_events r WHERE r.id=sv.item_id AND {raw_scope_r}
+                            ) LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                )
+            if want_mem:
+                mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=True)
+                dirty_mem = (
+                    conn.execute(
+                        f"""SELECT 1 FROM semantic_vectors sv
+                            WHERE sv.item_kind='memory' AND NOT EXISTS (
+                                SELECT 1 FROM memories m WHERE m.id=sv.item_id AND {mem_scope_m}
+                            ) LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                )
+            if want_ep:
+                ep_scope_e = self._semantic_episode_scope_sql("e", at_ms=at_ms, agent=True)
+                dirty_ep = (
+                    conn.execute(
+                        f"""SELECT 1 FROM semantic_vectors sv
+                            WHERE sv.item_kind IN ('episode','episode_chunk') AND NOT EXISTS (
+                                SELECT 1 FROM episodes e WHERE e.id=CASE sv.item_kind
+                                    WHEN 'episode' THEN sv.item_id
+                                    ELSE substr(sv.item_id,1,instr(sv.item_id,'::')-1) END
+                                  AND {ep_scope_e}
+                            ) LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                )
+
+        if not (dirty_raw or dirty_mem or dirty_ep):
+            return 0
+
+        purged = 0
+        with self._tx(True) as conn:
+            if dirty_raw:
+                raw_scope_r = self._semantic_raw_scope_sql(conn, "r", at_ms=at_ms, agent=True)
+                cur = conn.execute(
+                    f"""DELETE FROM semantic_vectors
+                        WHERE item_kind='raw' AND NOT EXISTS (
+                            SELECT 1 FROM raw_events r WHERE r.id=semantic_vectors.item_id
+                              AND {raw_scope_r}
+                        )"""
+                )
+                purged += int(cur.rowcount or 0)
+            if dirty_mem:
+                mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=True)
+                cur = conn.execute(
+                    f"""DELETE FROM semantic_vectors
+                        WHERE item_kind='memory' AND NOT EXISTS (
+                            SELECT 1 FROM memories m WHERE m.id=semantic_vectors.item_id
+                              AND {mem_scope_m}
+                        )"""
+                )
+                purged += int(cur.rowcount or 0)
+            if dirty_ep:
+                ep_scope_e = self._semantic_episode_scope_sql("e", at_ms=at_ms, agent=True)
+                cur = conn.execute(
+                    f"""DELETE FROM semantic_vectors
+                        WHERE item_kind IN ('episode','episode_chunk') AND NOT EXISTS (
+                            SELECT 1 FROM episodes e WHERE e.id=CASE item_kind
+                                WHEN 'episode' THEN item_id
+                                ELSE substr(item_id,1,instr(item_id,'::')-1) END
+                              AND {ep_scope_e}
+                        )"""
+                )
+                purged += int(cur.rowcount or 0)
+            if purged:
+                self._invalidate_semantic_cache()
+        return purged
+
+    def _has_pending_semantic_work(
+        self,
+        conn: sqlite3.Connection,
+        kind: str,
+        model: str,
+        *,
+        at_ms: int,
+        agent: bool,
+    ) -> bool:
+        if kind == "raw":
+            scope = self._semantic_raw_scope_sql(conn, "r", at_ms=at_ms, agent=agent)
+            row = conn.execute(
+                f"""SELECT 1 FROM raw_events r
+                    LEFT JOIN semantic_vectors sv
+                      ON sv.item_kind='raw' AND sv.item_id=r.id AND sv.model=?
+                    WHERE {scope} AND (sv.item_id IS NULL OR r.updated_at > sv.updated_at)
+                    LIMIT 1""",
+                (model,),
+            ).fetchone()
+            return row is not None
+        if kind == "memory":
+            scope = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=agent)
+            row = conn.execute(
+                f"""SELECT 1 FROM memories m
+                    LEFT JOIN semantic_vectors sv
+                      ON sv.item_kind='memory' AND sv.item_id=m.id AND sv.model=?
+                    WHERE {scope} AND (sv.item_id IS NULL OR m.updated_at > sv.updated_at)
+                    LIMIT 1""",
+                (model,),
+            ).fetchone()
+            return row is not None
+        if kind == "episode":
+            scope = self._semantic_episode_scope_sql("e", at_ms=at_ms, agent=agent)
+            row = conn.execute(
+                f"""SELECT 1 FROM episodes e
+                    LEFT JOIN semantic_vectors sv
+                      ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
+                    WHERE {scope} AND (sv.item_id IS NULL OR e.updated_at > sv.updated_at)
+                    LIMIT 1""",
+                (model,),
+            ).fetchone()
+            return row is not None
+        if kind == "episode_chunk":
+            scope = self._semantic_episode_scope_sql("e", at_ms=at_ms, agent=agent)
+            row = conn.execute(
+                f"""SELECT 1 FROM episodes e
+                    WHERE {scope} AND (
+                        NOT EXISTS (
+                            SELECT 1 FROM semantic_vectors sv
+                            WHERE sv.item_kind='episode_chunk' AND sv.model=?
+                              AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM semantic_vectors sv
+                            WHERE sv.item_kind='episode_chunk' AND sv.model=?
+                              AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                              AND e.updated_at > sv.updated_at
+                        )
+                    ) LIMIT 1""",
+                (model, model),
+            ).fetchone()
+            return row is not None
+        return False
+
+    def _index_semantic_core(
         self,
         *,
-        kinds: tuple[str, ...] = ("episode", "memory", "raw"),
-        model_name: str | None = None,
-        embed_cache: Any | None = None,
-        limit_per_kind: int | None = None,
-        raw_ids: list[str] | None = None,
-        contextualize_turns: bool = False,
-        batch_size: int = 64,
-        agent: bool = True,
+        kinds: tuple[str, ...],
+        model_name: str | None,
+        embed_cache: Any | None,
+        limit_per_kind: int | None,
+        total_limit: int | None,
+        raw_ids: list[str] | None,
+        contextualize_turns: bool,
+        batch_size: int,
+        agent: bool,
+        time_budget_s: float | None,
+        fail_open_on_embed_error: bool,
     ) -> dict[str, Any]:
-        """Incrementally compute and store L2-normalized local embeddings in `semantic_vectors`."""
         from .semantic import (
             DEFAULT_EMBED_MODEL,
             embed_texts_direct,
@@ -7171,37 +7504,131 @@ class HubStore:
             text_sha256,
         )
 
-        if not semantic_available():
-            return {"status": "unavailable", "indexed": {}, "model": model_name or DEFAULT_EMBED_MODEL}
-
         model = model_name or DEFAULT_EMBED_MODEL
-        now = now_ms()
-        indexed_counts: dict[str, int] = {}
-        priv_plain = "privacy_tier != 'local_only'" if agent else "1=1"
-        priv_r = "AND " + raw_scope_sql("r") if agent else ""
-        ep_scope = episode_scope_sql() if agent else "1=1"
-        raw_scope = raw_scope_sql() if agent else "1=1"
-        input_versions: dict[str, dict[str, tuple[int, int]]] = {}
-        previous_turn: dict[str, str] = {}
+        indexed_counts: dict[str, int] = {k: 0 for k in kinds}
+        skipped_counts: dict[str, int] = {k: 0 for k in kinds}
+        start_mono = time.monotonic()
 
-        def _collect_items(conn: sqlite3.Connection, kind: str) -> list[tuple[str, str]]:
-            lim = f" LIMIT {int(limit_per_kind)}" if limit_per_kind else ""
+        if not semantic_available():
+            return {
+                "status": "unavailable",
+                "reason": "semantic_deps_unavailable",
+                "indexed": {},
+                "skipped": skipped_counts,
+                "purged": 0,
+                "total_indexed": 0,
+                "has_more": False,
+                "budget_exhausted": False,
+                "elapsed_ms": 0,
+                "model": model,
+            }
+
+        if self.read_only:
+            if fail_open_on_embed_error:
+                return {
+                    "status": "skipped_read_only",
+                    "indexed": indexed_counts,
+                    "skipped": skipped_counts,
+                    "purged": 0,
+                    "total_indexed": 0,
+                    "has_more": False,
+                    "budget_exhausted": False,
+                    "elapsed_ms": 0,
+                    "model": model,
+                }
+            raise HubStoreError("HubStore is open in read-only mode", status=403)
+
+        deadline = (
+            start_mono + max(0.0, float(time_budget_s))
+            if time_budget_s is not None
+            else None
+        )
+        now = now_ms()
+        purged = (
+            self._purge_ineligible_semantic_vectors(kinds=kinds, at_ms=now)
+            if agent
+            else 0
+        )
+
+        total_indexed = 0
+        has_more = False
+        budget_exhausted = False
+        embed_error: str | None = None
+        chunk_sz = max(1, min(int(batch_size or 32), 128))
+
+        def _collect_for_kind(
+            conn: sqlite3.Connection,
+            kind: str,
+            kind_cap: int | None,
+        ) -> tuple[
+            list[tuple[str, str, str, int]],
+            list[tuple[str, str, int]],
+            dict[str, tuple[int, int]],
+            dict[str, str],
+            dict[str, set[str]],
+            int,
+            bool,
+        ]:
+            raw_scope_r = self._semantic_raw_scope_sql(conn, "r", at_ms=now, agent=agent)
+            ep_scope_e = self._semantic_episode_scope_sql("e", at_ms=now, agent=agent)
+            mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=now, agent=agent)
+            use_delta_sql = (
+                kind_cap is not None
+                and raw_ids is None
+                and not (kind == "raw" and contextualize_turns)
+            )
+            fetch_lim = int(kind_cap) + 1 if (use_delta_sql and kind_cap is not None) else None
+            pending_out: list[tuple[str, str, str, int]] = []
+            touch_out: list[tuple[str, str, int]] = []
+            versions_out: dict[str, tuple[int, int]] = {}
+            prev_turn_out: dict[str, str] = {}
+            emitted_chunks: dict[str, set[str]] = {}
+            skipped_local = 0
+            more_local = False
+
             if kind == "episode":
-                ep_rows = conn.execute(
-                    f"SELECT id, title, summary, overview, revision, updated_at FROM episodes WHERE {ep_scope} ORDER BY t_end DESC{lim}"
-                ).fetchall()
+                if use_delta_sql and fetch_lim is not None:
+                    ep_rows = conn.execute(
+                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at,
+                                   sv.text_hash AS existing_hash
+                            FROM episodes e
+                            LEFT JOIN semantic_vectors sv
+                              ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
+                            WHERE {ep_scope_e}
+                              AND (sv.item_id IS NULL OR e.updated_at > sv.updated_at)
+                            ORDER BY CASE WHEN sv.item_id IS NULL THEN 0 ELSE 1 END, e.t_end DESC, e.id DESC
+                            LIMIT ?""",
+                        (model, fetch_lim),
+                    ).fetchall()
+                    if kind_cap is not None and len(ep_rows) > kind_cap:
+                        more_local = True
+                        ep_rows = ep_rows[:kind_cap]
+                    existing_map = {str(r["id"]): r["existing_hash"] for r in ep_rows if r["existing_hash"]}
+                else:
+                    ep_rows = conn.execute(
+                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                            FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id DESC"""
+                    ).fetchall()
+                    existing_map = {
+                        str(r["item_id"]): str(r["text_hash"])
+                        for r in conn.execute(
+                            "SELECT item_id, text_hash FROM semantic_vectors WHERE item_kind='episode' AND model=?",
+                            (model,),
+                        ).fetchall()
+                    }
                 if agent:
-                    input_versions[kind] = {r["id"]: (r["revision"], r["updated_at"]) for r in ep_rows}
-                out: list[tuple[str, str]] = []
+                    versions_out = {str(r["id"]): (int(r["revision"]), int(r["updated_at"])) for r in ep_rows}
                 for er in ep_rows:
+                    eid = str(er["id"])
+                    src_upd = int(er["updated_at"] or 0)
                     txt = f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
                     if len(txt) < 120:
                         turn_rows = conn.execute(
                             f"""SELECT r.actor, r.body_text FROM raw_events r
                                JOIN episode_events ee ON ee.raw_id = r.id
-                               WHERE ee.episode_id=? AND r.deleted=0 {priv_r}
+                               WHERE ee.episode_id=? AND {raw_scope_r}
                                ORDER BY r.t_start ASC LIMIT 40""",
-                            (er["id"],),
+                            (eid,),
                         ).fetchall()
                         user_parts = [
                             f"user: {(tr['body_text'] or '')[:320]}"
@@ -7215,196 +7642,544 @@ class HubStore:
                         ]
                         joined = "\n".join(user_parts + other_parts)
                         txt = f"{txt}\n{joined}".strip()
-                    if txt:
-                        out.append((str(er["id"]), txt[:2000]))
-                return out
-            if kind == "episode_chunk":
-                ep_rows = conn.execute(
-                    f"SELECT id, title, summary, overview, revision, updated_at FROM episodes WHERE {ep_scope} ORDER BY t_end DESC{lim}"
-                ).fetchall()
+                    if not txt:
+                        continue
+                    clipped = txt[:2000]
+                    th = text_sha256(clipped)
+                    if existing_map.get(eid) == th:
+                        skipped_local += 1
+                        if use_delta_sql:
+                            touch_out.append((eid, th, src_upd))
+                    else:
+                        pending_out.append((eid, clipped, th, src_upd))
+
+            elif kind == "episode_chunk":
+                if use_delta_sql and fetch_lim is not None:
+                    ep_rows = conn.execute(
+                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                            FROM episodes e
+                            WHERE {ep_scope_e} AND (
+                                NOT EXISTS (
+                                    SELECT 1 FROM semantic_vectors sv
+                                    WHERE sv.item_kind='episode_chunk' AND sv.model=?
+                                      AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                                )
+                                OR EXISTS (
+                                    SELECT 1 FROM semantic_vectors sv
+                                    WHERE sv.item_kind='episode_chunk' AND sv.model=?
+                                      AND sv.item_id>=e.id || '::' AND sv.item_id<e.id || ':;'
+                                      AND e.updated_at > sv.updated_at
+                                )
+                            )
+                            ORDER BY e.t_end DESC, e.id DESC
+                            LIMIT ?""",
+                        (model, model, fetch_lim),
+                    ).fetchall()
+                    if kind_cap is not None and len(ep_rows) > kind_cap:
+                        more_local = True
+                        ep_rows = ep_rows[:kind_cap]
+                    existing_map = {}
+                    for er in ep_rows:
+                        eid = str(er["id"])
+                        for sr in conn.execute(
+                            "SELECT item_id, text_hash FROM semantic_vectors "
+                            "WHERE item_kind='episode_chunk' AND model=? AND item_id>=? AND item_id<?",
+                            (model, eid + "::", eid + ":;"),
+                        ).fetchall():
+                            existing_map[str(sr["item_id"])] = str(sr["text_hash"])
+                else:
+                    ep_rows = conn.execute(
+                        f"""SELECT e.id, e.title, e.summary, e.overview, e.revision, e.updated_at
+                            FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id DESC"""
+                    ).fetchall()
+                    existing_map = {
+                        str(r["item_id"]): str(r["text_hash"])
+                        for r in conn.execute(
+                            "SELECT item_id, text_hash FROM semantic_vectors WHERE item_kind='episode_chunk' AND model=?",
+                            (model,),
+                        ).fetchall()
+                    }
                 if agent:
-                    input_versions[kind] = {r["id"]: (r["revision"], r["updated_at"]) for r in ep_rows}
-                chunks_out: list[tuple[str, str]] = []
+                    versions_out = {str(r["id"]): (int(r["revision"]), int(r["updated_at"])) for r in ep_rows}
                 for er in ep_rows:
                     eid = str(er["id"])
+                    src_upd = int(er["updated_at"] or 0)
+                    ep_chunks: list[tuple[str, str]] = []
                     summary_txt = f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
                     if len(summary_txt) >= 120:
-                        chunks_out.append((f"{eid}::s0", summary_txt[:1500]))
+                        ep_chunks.append((f"{eid}::s0", summary_txt[:1500]))
+                    else:
+                        turn_rows = conn.execute(
+                            f"""SELECT r.actor, r.body_text FROM raw_events r
+                               JOIN episode_events ee ON ee.raw_id = r.id
+                               WHERE ee.episode_id=? AND {raw_scope_r}
+                               ORDER BY r.t_start ASC LIMIT 60""",
+                            (eid,),
+                        ).fetchall()
+                        user_turns = [
+                            (tr["body_text"] or "").strip()[:420]
+                            for tr in turn_rows
+                            if str(tr["actor"] or "").lower() in ("self", "user")
+                            and (tr["body_text"] or "").strip()
+                        ]
+                        asst_turns = [
+                            (tr["body_text"] or "").strip()[:300]
+                            for tr in turn_rows
+                            if str(tr["actor"] or "").lower() not in ("self", "user")
+                            and (tr["body_text"] or "").strip()
+                        ]
+                        step = 3
+                        for cidx in range(0, len(user_turns), step):
+                            grp = user_turns[cidx : cidx + step]
+                            chunk_txt = f"{er['title']}\n" + "\n".join(grp)
+                            ep_chunks.append((f"{eid}::u{cidx // step}", chunk_txt[:1400]))
+                        if asst_turns:
+                            asst_txt = f"{er['title']}\n" + "\n".join(asst_turns[:4])
+                            ep_chunks.append((f"{eid}::a0", asst_txt[:1400]))
+                        elif not user_turns and summary_txt:
+                            ep_chunks.append((f"{eid}::s0", summary_txt[:1400]))
+                    if not ep_chunks:
                         continue
-                    turn_rows = conn.execute(
-                        f"""SELECT r.actor, r.body_text FROM raw_events r
-                           JOIN episode_events ee ON ee.raw_id = r.id
-                           WHERE ee.episode_id=? AND r.deleted=0 {priv_r}
-                           ORDER BY r.t_start ASC LIMIT 60""",
-                        (eid,),
+                    emitted_chunks[eid] = {cid for cid, _ in ep_chunks}
+                    for cid, ctxt in ep_chunks:
+                        th = text_sha256(ctxt)
+                        if existing_map.get(cid) == th:
+                            skipped_local += 1
+                            if use_delta_sql:
+                                touch_out.append((cid, th, src_upd))
+                        else:
+                            pending_out.append((cid, ctxt, th, src_upd))
+
+            elif kind == "memory":
+                if use_delta_sql and fetch_lim is not None:
+                    rows = conn.execute(
+                        f"""SELECT m.id, m.title, m.body, m.updated_at, sv.text_hash AS existing_hash
+                            FROM memories m
+                            LEFT JOIN semantic_vectors sv
+                              ON sv.item_kind='memory' AND sv.item_id=m.id AND sv.model=?
+                            WHERE {mem_scope_m}
+                              AND (sv.item_id IS NULL OR m.updated_at > sv.updated_at)
+                            ORDER BY CASE WHEN sv.item_id IS NULL THEN 0 ELSE 1 END, m.updated_at DESC, m.id DESC
+                            LIMIT ?""",
+                        (model, fetch_lim),
                     ).fetchall()
-                    user_turns = [
-                        (tr["body_text"] or "").strip()[:420]
-                        for tr in turn_rows
-                        if str(tr["actor"] or "").lower() in ("self", "user")
-                        and (tr["body_text"] or "").strip()
-                    ]
-                    asst_turns = [
-                        (tr["body_text"] or "").strip()[:300]
-                        for tr in turn_rows
-                        if str(tr["actor"] or "").lower() not in ("self", "user")
-                        and (tr["body_text"] or "").strip()
-                    ]
-                    # Topic-preserving 3-user-turn windows prevent multi-topic session dilution
-                    step = 3
-                    for cidx in range(0, len(user_turns), step):
-                        grp = user_turns[cidx : cidx + step]
-                        chunk_txt = f"{er['title']}\n" + "\n".join(grp)
-                        chunks_out.append((f"{eid}::u{cidx // step}", chunk_txt[:1400]))
-                    if asst_turns:
-                        asst_txt = f"{er['title']}\n" + "\n".join(asst_turns[:4])
-                        chunks_out.append((f"{eid}::a0", asst_txt[:1400]))
-                    elif not user_turns and summary_txt:
-                        chunks_out.append((f"{eid}::s0", summary_txt[:1400]))
-                return chunks_out
-            if kind == "memory":
-                mem_extra = f"AND {self._active_memory_sql(conn)}" if agent else ""
-                rows = conn.execute(
-                    f"SELECT id, title, body FROM memories WHERE deleted=0 AND {priv_plain} {mem_extra} ORDER BY updated_at DESC{lim}"
-                ).fetchall()
-                return [(str(r["id"]), f"{r['title']}\n{r['body']}"[:2000]) for r in rows]
-            if kind == "raw":
+                    if kind_cap is not None and len(rows) > kind_cap:
+                        more_local = True
+                        rows = rows[:kind_cap]
+                    existing_map = {str(r["id"]): r["existing_hash"] for r in rows if r["existing_hash"]}
+                else:
+                    rows = conn.execute(
+                        f"""SELECT m.id, m.title, m.body, m.updated_at
+                            FROM memories m WHERE {mem_scope_m} ORDER BY m.updated_at DESC, m.id DESC"""
+                    ).fetchall()
+                    existing_map = {
+                        str(r["item_id"]): str(r["text_hash"])
+                        for r in conn.execute(
+                            "SELECT item_id, text_hash FROM semantic_vectors WHERE item_kind='memory' AND model=?",
+                            (model,),
+                        ).fetchall()
+                    }
+                for r in rows:
+                    mid = str(r["id"])
+                    src_upd = int(r["updated_at"] or 0)
+                    txt = f"{r['title']}\n{r['body']}"[:2000]
+                    th = text_sha256(txt)
+                    if existing_map.get(mid) == th:
+                        skipped_local += 1
+                        if use_delta_sql:
+                            touch_out.append((mid, th, src_upd))
+                    else:
+                        pending_out.append((mid, txt, th, src_upd))
+
+            elif kind == "raw":
                 if raw_ids is not None:
                     if not raw_ids:
-                        return []
+                        return [], [], {}, {}, {}, 0, False
                     ph = ",".join("?" for _ in raw_ids)
                     rows = conn.execute(
-                        f"SELECT id, episode_id, t_start, actor, title, body_text, revision, updated_at FROM raw_events WHERE deleted=0 AND {raw_scope} AND id IN ({ph}) ORDER BY episode_id, t_start ASC, id ASC",
+                        f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
+                                   r.revision, r.updated_at
+                            FROM raw_events r
+                            WHERE {raw_scope_r} AND r.id IN ({ph})
+                            ORDER BY r.episode_id, r.t_start ASC, r.id ASC""",
                         raw_ids,
                     ).fetchall()
-                else:
-                    order_sql = "episode_id, t_start ASC, id ASC" if contextualize_turns else "t_start DESC"
-                    rows = conn.execute(
-                        f"SELECT id, episode_id, t_start, actor, title, body_text, revision, updated_at FROM raw_events WHERE deleted=0 AND {raw_scope} ORDER BY {order_sql}{lim}"
-                    ).fetchall()
-                if agent:
-                    input_versions[kind] = {r["id"]: (r["revision"], r["updated_at"]) for r in rows}
-                if not contextualize_turns:
-                    return [(str(r["id"]), f"{r['title']}\n{r['body_text']}"[:2000]) for r in rows]
-                out_raw: list[tuple[str, str]] = []
-                prev_ep: str | None = None
-                prev_actor = ""
-                prev_body = ""
-                prev_id = ""
-                for r in rows:
-                    ep_id = r["episode_id"]
-                    body = str(r["body_text"] or "")
-                    base_txt = f"{r['title']}\n{body[:1350]}"
-                    if ep_id and ep_id == prev_ep and prev_body:
-                        previous_turn[r["id"]] = prev_id
-                        ctx_txt = f"{base_txt}\n[prev {prev_actor}]: {prev_body[:240]}"
-                    else:
-                        ctx_txt = base_txt
-                    out_raw.append((str(r["id"]), ctx_txt[:1800]))
-                    prev_id = r["id"]
-                    prev_ep = ep_id
-                    prev_actor = str(r["actor"] or "")
-                    prev_body = body
-                return out_raw
-            return []
-
-        if agent:
-            with self._tx(True) as conn:
-                if "raw" in kinds:
-                    conn.execute(
-                        f"""DELETE FROM semantic_vectors
-                            WHERE item_kind='raw' AND NOT EXISTS (
-                                SELECT 1 FROM raw_events WHERE id=semantic_vectors.item_id
-                                  AND deleted=0 AND {raw_scope}
-                            )"""
-                    )
-                if "memory" in kinds:
-                    conn.execute(
-                        f"""DELETE FROM semantic_vectors
-                            WHERE item_kind='memory' AND NOT EXISTS (
-                                SELECT 1 FROM memories WHERE id=semantic_vectors.item_id
-                                  AND {self._active_memory_sql(conn, at_ms=now)}
-                            )"""
-                    )
-                if "episode" in kinds or "episode_chunk" in kinds:
-                    conn.execute(
-                        f"""DELETE FROM semantic_vectors
-                            WHERE item_kind IN ('episode','episode_chunk') AND NOT EXISTS (
-                                SELECT 1 FROM episodes WHERE id=CASE item_kind
-                                   WHEN 'episode' THEN item_id
-                                   ELSE substr(item_id,1,instr(item_id,'::')-1) END
-                                 AND {ep_scope}
-                            )"""
-                    )
-                self._invalidate_semantic_cache()
-
-        with self._tx(False) as conn:
-            existing_hashes: dict[tuple[str, str], str] = {
-                (r["item_kind"], r["item_id"]): r["text_hash"]
-                for r in conn.execute(
-                    "SELECT item_kind, item_id, text_hash FROM semantic_vectors WHERE model=?",
-                    (model,),
-                ).fetchall()
-            }
-            pending_by_kind: dict[str, list[tuple[str, str, str]]] = {}
-            for kind in kinds:
-                items = _collect_items(conn, kind)
-                pending: list[tuple[str, str, str]] = []
-                for iid, txt in items:
-                    th = text_sha256(txt)
-                    if existing_hashes.get((kind, iid)) != th:
-                        pending.append((iid, txt, th))
-                pending_by_kind[kind] = pending
-
-        for kind, pending in pending_by_kind.items():
-            if not pending:
-                indexed_counts[kind] = 0
-                continue
-            texts = [t for _, t, _ in pending]
-            if embed_cache is not None:
-                mat = embed_cache.embed_texts(texts, model_name=model, batch_size=batch_size)
-            else:
-                mat = embed_texts_direct(texts, model_name=model, batch_size=batch_size)
-            dim = int(mat.shape[1]) if mat.ndim == 2 else 0
-            rows_to_write = [
-                (kind, iid, model, dim, th, mat[idx].tobytes(), now)
-                for idx, (iid, _, th) in enumerate(pending)
-            ]
-            with self._tx(True) as conn:
-                if agent and kind in input_versions:
-                    versions = input_versions.pop(kind)
-                    current_ids = unchanged_index_inputs(conn, kind, versions)
-                    rows_to_write = [
-                        r for r in rows_to_write
-                        if (r[1].rsplit("::", 1)[0] if kind == "episode_chunk" else r[1]) in current_ids
-                        and (kind != "raw" or previous_turn.get(r[1], r[1]) in current_ids)
-                    ]
-                if agent and kind == "memory":
-                    # Model inference runs outside the writer lock. A concurrent
-                    # withdrawal or correction must win over a late vector.
-                    current = {
-                        r["id"]: text_sha256(f"{r['title']}\n{r['body']}"[:2000])
+                    existing_map = {
+                        str(r["item_id"]): str(r["text_hash"])
                         for r in conn.execute(
-                            f"""SELECT id, title, body FROM memories
-                                WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0
-                                AND {self._active_memory_sql(conn)}""",
-                            (json.dumps([iid for iid, _, _ in pending]),),
-                        )
+                            "SELECT item_id, text_hash FROM semantic_vectors WHERE item_kind='raw' AND model=?",
+                            (model,),
+                        ).fetchall()
                     }
-                    rows_to_write = [r for r in rows_to_write if current.get(r[1]) == r[4]]
-                conn.executemany(
-                    """INSERT INTO semantic_vectors
-                       (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(item_kind, item_id, model) DO UPDATE SET
-                         dim=excluded.dim, text_hash=excluded.text_hash,
-                         vec_blob=excluded.vec_blob, updated_at=excluded.updated_at""",
-                    rows_to_write,
-                )
-            indexed_counts[kind] = len(rows_to_write)
-            self._invalidate_semantic_cache()
+                elif use_delta_sql and fetch_lim is not None:
+                    rows = conn.execute(
+                        f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
+                                   r.revision, r.updated_at, sv.text_hash AS existing_hash
+                            FROM raw_events r
+                            LEFT JOIN semantic_vectors sv
+                              ON sv.item_kind='raw' AND sv.item_id=r.id AND sv.model=?
+                            WHERE {raw_scope_r}
+                              AND (sv.item_id IS NULL OR r.updated_at > sv.updated_at)
+                            ORDER BY CASE WHEN sv.item_id IS NULL THEN 0 ELSE 1 END, r.t_start DESC, r.id DESC
+                            LIMIT ?""",
+                        (model, fetch_lim),
+                    ).fetchall()
+                    if kind_cap is not None and len(rows) > kind_cap:
+                        more_local = True
+                        rows = rows[:kind_cap]
+                    existing_map = {str(r["id"]): r["existing_hash"] for r in rows if r["existing_hash"]}
+                else:
+                    order_sql = "r.episode_id, r.t_start ASC, r.id ASC" if contextualize_turns else "r.t_start DESC, r.id DESC"
+                    rows = conn.execute(
+                        f"""SELECT r.id, r.episode_id, r.t_start, r.actor, r.title, r.body_text,
+                                   r.revision, r.updated_at
+                            FROM raw_events r WHERE {raw_scope_r} ORDER BY {order_sql}"""
+                    ).fetchall()
+                    existing_map = {
+                        str(r["item_id"]): str(r["text_hash"])
+                        for r in conn.execute(
+                            "SELECT item_id, text_hash FROM semantic_vectors WHERE item_kind='raw' AND model=?",
+                            (model,),
+                        ).fetchall()
+                    }
+                if agent:
+                    versions_out = {str(r["id"]): (int(r["revision"]), int(r["updated_at"])) for r in rows}
+                if not contextualize_turns:
+                    for r in rows:
+                        rid = str(r["id"])
+                        src_upd = int(r["updated_at"] or 0)
+                        txt = f"{r['title']}\n{r['body_text']}"[:2000]
+                        th = text_sha256(txt)
+                        if existing_map.get(rid) == th:
+                            skipped_local += 1
+                            if use_delta_sql:
+                                touch_out.append((rid, th, src_upd))
+                        else:
+                            pending_out.append((rid, txt, th, src_upd))
+                else:
+                    prev_ep: str | None = None
+                    prev_actor = ""
+                    prev_body = ""
+                    prev_id = ""
+                    for r in rows:
+                        rid = str(r["id"])
+                        src_upd = int(r["updated_at"] or 0)
+                        ep_id = r["episode_id"]
+                        body = str(r["body_text"] or "")
+                        base_txt = f"{r['title']}\n{body[:1350]}"
+                        if ep_id and ep_id == prev_ep and prev_body:
+                            prev_turn_out[rid] = prev_id
+                            ctx_txt = f"{base_txt}\n[prev {prev_actor}]: {prev_body[:240]}"
+                        else:
+                            ctx_txt = base_txt
+                        clipped = ctx_txt[:1800]
+                        th = text_sha256(clipped)
+                        if existing_map.get(rid) == th:
+                            skipped_local += 1
+                        else:
+                            pending_out.append((rid, clipped, th, src_upd))
+                        prev_id = rid
+                        prev_ep = ep_id
+                        prev_actor = str(r["actor"] or "")
+                        prev_body = body
 
-        return {"status": "ok", "model": model, "indexed": indexed_counts}
+            if kind_cap is not None and len(pending_out) > kind_cap:
+                truncated = pending_out[kind_cap:]
+                pending_out = pending_out[:kind_cap]
+                more_local = True
+                if kind == "episode_chunk" and emitted_chunks:
+                    for trunc_cid, _, _, _ in truncated:
+                        emitted_chunks.pop(trunc_cid.rsplit("::", 1)[0], None)
+
+            return (
+                pending_out,
+                touch_out,
+                versions_out,
+                prev_turn_out,
+                emitted_chunks,
+                skipped_local,
+                more_local,
+            )
+
+        for kind in kinds:
+            if embed_error is not None:
+                break
+            kind_cap = limit_per_kind
+            if total_limit is not None:
+                rem_total = max(0, int(total_limit) - total_indexed)
+                kind_cap = rem_total if kind_cap is None else min(kind_cap, rem_total)
+            if kind_cap is not None and kind_cap <= 0:
+                with self._tx(False) as conn:
+                    if self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent):
+                        has_more = True
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                with self._tx(False) as conn:
+                    if self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent):
+                        budget_exhausted = True
+                        has_more = True
+                break
+
+            with self._tx(False) as conn:
+                (
+                    pending,
+                    unchanged_touch,
+                    versions,
+                    previous_turn,
+                    emitted_chunks,
+                    skipped_local,
+                    more_local,
+                ) = _collect_for_kind(conn, kind, kind_cap)
+
+            skipped_counts[kind] += skipped_local
+            if more_local:
+                has_more = True
+
+            if unchanged_touch:
+                touch_now = now_ms()
+                with self._tx(True) as conn:
+                    conn.executemany(
+                        """UPDATE semantic_vectors SET updated_at=?
+                           WHERE item_kind=? AND item_id=? AND model=? AND text_hash=?""",
+                        [
+                            (max(touch_now, src_upd), kind, iid, model, th)
+                            for iid, th, src_upd in unchanged_touch
+                        ],
+                    )
+                    if kind == "episode_chunk" and emitted_chunks:
+                        pending_eps = {iid.rsplit("::", 1)[0] for iid, _, _, _ in pending}
+                        for eid, valid_cids in emitted_chunks.items():
+                            if eid in pending_eps:
+                                continue
+                            ph = ",".join("?" for _ in valid_cids)
+                            conn.execute(
+                                f"""DELETE FROM semantic_vectors
+                                    WHERE item_kind='episode_chunk' AND model=?
+                                      AND item_id>=? AND item_id<? AND item_id NOT IN ({ph})""",
+                                [model, eid + "::", eid + ":;", *sorted(valid_cids)],
+                            )
+
+            if not pending:
+                continue
+
+            ep_remaining_chunks: Counter[str] = Counter()
+            if kind == "episode_chunk":
+                for iid, _, _, _ in pending:
+                    ep_remaining_chunks[iid.rsplit("::", 1)[0]] += 1
+
+            for start in range(0, len(pending), chunk_sz):
+                if deadline is not None and time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    has_more = True
+                    break
+                chunk = pending[start : start + chunk_sz]
+                texts = [t for _, t, _, _ in chunk]
+                try:
+                    if embed_cache is not None:
+                        mat = embed_cache.embed_texts(texts, model_name=model, batch_size=chunk_sz)
+                    else:
+                        mat = embed_texts_direct(texts, model_name=model, batch_size=chunk_sz)
+                except (OSError, RuntimeError, ImportError, ValueError) as exc:
+                    if fail_open_on_embed_error:
+                        embed_error = f"{type(exc).__name__}: {exc}"
+                        has_more = True
+                        break
+                    raise
+
+                dim = int(mat.shape[1]) if getattr(mat, "ndim", 0) == 2 else 0
+                write_now = now_ms()
+                rows_to_write = [
+                    (
+                        kind,
+                        iid,
+                        model,
+                        dim,
+                        th,
+                        mat[idx].tobytes() if hasattr(mat[idx], "tobytes") else bytes(mat[idx]),
+                        max(write_now, src_upd),
+                    )
+                    for idx, (iid, _, th, src_upd) in enumerate(chunk)
+                ]
+                completed_eps_in_chunk: set[str] = set()
+                if kind == "episode_chunk":
+                    for iid, _, _, _ in chunk:
+                        eid = iid.rsplit("::", 1)[0]
+                        ep_remaining_chunks[eid] -= 1
+                        if ep_remaining_chunks[eid] <= 0:
+                            completed_eps_in_chunk.add(eid)
+
+                with self._tx(True) as conn:
+                    # Model inference ran outside the writer lock. Re-verify strict eligibility
+                    # and revisions atomically so concurrent withdrawals/deletes/downgrades always win.
+                    if agent and kind == "raw":
+                        check_ids = {r[1] for r in rows_to_write}
+                        for r in rows_to_write:
+                            prev_id = previous_turn.get(r[1])
+                            if prev_id:
+                                check_ids.add(prev_id)
+                        raw_scope_w = self._semantic_raw_scope_sql(conn, at_ms=write_now, agent=True)
+                        current_ids = {
+                            str(row["id"])
+                            for row in conn.execute(
+                                f"""SELECT id, revision, updated_at FROM raw_events
+                                    WHERE id IN (SELECT value FROM json_each(?)) AND {raw_scope_w}""",
+                                (json.dumps(sorted(check_ids)),),
+                            )
+                            if versions.get(str(row["id"])) == (int(row["revision"]), int(row["updated_at"]))
+                        }
+                        rows_to_write = [
+                            r
+                            for r in rows_to_write
+                            if r[1] in current_ids and previous_turn.get(r[1], r[1]) in current_ids
+                        ]
+                    elif agent and kind in ("episode", "episode_chunk"):
+                        check_ep_ids = sorted(
+                            {
+                                (r[1].rsplit("::", 1)[0] if kind == "episode_chunk" else r[1])
+                                for r in rows_to_write
+                            }
+                        )
+                        ep_scope_w = self._semantic_episode_scope_sql("episodes", at_ms=write_now, agent=True)
+                        current_ids = {
+                            str(row["id"])
+                            for row in conn.execute(
+                                f"""SELECT id, revision, updated_at FROM episodes
+                                    WHERE id IN (SELECT value FROM json_each(?)) AND {ep_scope_w}""",
+                                (json.dumps(check_ep_ids),),
+                            )
+                            if versions.get(str(row["id"])) == (int(row["revision"]), int(row["updated_at"]))
+                        }
+                        rows_to_write = [
+                            r
+                            for r in rows_to_write
+                            if (r[1].rsplit("::", 1)[0] if kind == "episode_chunk" else r[1]) in current_ids
+                        ]
+                        completed_eps_in_chunk &= current_ids
+                    elif agent and kind == "memory":
+                        mem_scope_w = self._semantic_memory_scope_sql(
+                            conn, "memories", at_ms=write_now, agent=True
+                        )
+                        current_mems = {
+                            str(row["id"]): text_sha256(f"{row['title']}\n{row['body']}"[:2000])
+                            for row in conn.execute(
+                                f"""SELECT id, title, body FROM memories
+                                    WHERE id IN (SELECT value FROM json_each(?)) AND {mem_scope_w}""",
+                                (json.dumps([r[1] for r in rows_to_write]),),
+                            )
+                        }
+                        rows_to_write = [r for r in rows_to_write if current_mems.get(r[1]) == r[4]]
+
+                    if rows_to_write:
+                        conn.executemany(
+                            """INSERT INTO semantic_vectors
+                               (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(item_kind, item_id, model) DO UPDATE SET
+                                 dim=excluded.dim, text_hash=excluded.text_hash,
+                                 vec_blob=excluded.vec_blob, updated_at=excluded.updated_at""",
+                            rows_to_write,
+                        )
+                    if kind == "episode_chunk" and completed_eps_in_chunk:
+                        for eid in sorted(completed_eps_in_chunk):
+                            valid_cids = emitted_chunks.get(eid)
+                            if not valid_cids:
+                                continue
+                            ph = ",".join("?" for _ in valid_cids)
+                            conn.execute(
+                                f"""DELETE FROM semantic_vectors
+                                    WHERE item_kind='episode_chunk' AND model=?
+                                      AND item_id>=? AND item_id<? AND item_id NOT IN ({ph})""",
+                                [model, eid + "::", eid + ":;", *sorted(valid_cids)],
+                            )
+
+                if rows_to_write:
+                    indexed_counts[kind] += len(rows_to_write)
+                    total_indexed += len(rows_to_write)
+                    self._invalidate_semantic_cache()
+
+        status = (
+            "unavailable"
+            if embed_error is not None and total_indexed == 0
+            else ("partial" if embed_error is not None else "ok")
+        )
+        result: dict[str, Any] = {
+            "status": status,
+            "model": model,
+            "indexed": indexed_counts,
+            "skipped": skipped_counts,
+            "purged": purged,
+            "total_indexed": total_indexed,
+            "has_more": has_more,
+            "budget_exhausted": budget_exhausted,
+            "elapsed_ms": int((time.monotonic() - start_mono) * 1000),
+        }
+        if embed_error is not None:
+            result["reason"] = "embedder_error"
+            result["error"] = embed_error
+        return result
+
+    def index_semantic(
+        self,
+        *,
+        kinds: tuple[str, ...] = ("episode", "memory", "raw"),
+        model_name: str | None = None,
+        embed_cache: Any | None = None,
+        limit_per_kind: int | None = None,
+        raw_ids: list[str] | None = None,
+        contextualize_turns: bool = False,
+        batch_size: int = 64,
+        agent: bool = True,
+        time_budget_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally compute and store L2-normalized local embeddings in `semantic_vectors`."""
+        return self._index_semantic_core(
+            kinds=kinds,
+            model_name=model_name,
+            embed_cache=embed_cache,
+            limit_per_kind=limit_per_kind,
+            total_limit=None,
+            raw_ids=raw_ids,
+            contextualize_turns=contextualize_turns,
+            batch_size=batch_size,
+            agent=agent,
+            time_budget_s=time_budget_s,
+            fail_open_on_embed_error=False,
+        )
+
+    def index_semantic_incremental(
+        self,
+        *,
+        kinds: tuple[str, ...] = ("memory", "episode", "raw"),
+        limit: int = 128,
+        time_budget_s: float = 8.0,
+        model_name: str | None = None,
+        embed_cache: Any | None = None,
+        batch_size: int = 32,
+        agent: bool = True,
+    ) -> dict[str, Any]:
+        """Safely index a bounded incremental batch of eligible shareable items into `semantic_vectors`.
+
+        Designed for background/post-Dream operation:
+        - Strictly enforces `privacy_tier == 'shareable'`, non-deleted, non-expired `valid_until`,
+          and `rm_voice_allowed` eligibility when `agent=True`.
+        - Prioritizes unindexed rows in SQL so repeated bounded calls advance steadily through
+          large backlogs while idempotent follow-up runs perform 0 embeddings and 0 write locks.
+        - Runs ONNX embedding outside SQLite write locks in small micro-batches and stops cleanly
+          once `limit` or `time_budget_s` is reached, failing open if the local embedder is absent.
+        """
+        return self._index_semantic_core(
+            kinds=kinds,
+            model_name=model_name,
+            embed_cache=embed_cache,
+            limit_per_kind=None,
+            total_limit=max(0, int(limit)),
+            raw_ids=None,
+            contextualize_turns=False,
+            batch_size=batch_size,
+            agent=agent,
+            time_budget_s=max(0.0, float(time_budget_s)),
+            fail_open_on_embed_error=True,
+        )
 
     def _invalidate_semantic_cache(self) -> None:
         if hasattr(self, "_sem_cache"):
@@ -7419,23 +8194,49 @@ class HubStore:
         if cache is None:
             cache = {}
             self._sem_cache = cache
+        sig_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(MAX(rowid), 0) "
+            "FROM semantic_vectors WHERE item_kind=? AND model=?",
+            (item_kind, model),
+        ).fetchone()
+        sig = (
+            (int(sig_row[0] or 0), int(sig_row[1] or 0), int(sig_row[2] or 0))
+            if sig_row is not None
+            else (0, 0, 0)
+        )
         key = (item_kind, model)
-        if key in cache:
-            return cache[key]
+        cached = cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+        if sig[0] == 0:
+            empty_ids: list[str] = []
+            empty_mat = np.zeros((0, 0), dtype=np.float32)
+            cache[key] = (sig, empty_ids, empty_mat)
+            return empty_ids, empty_mat
         rows = conn.execute(
             "SELECT item_id, dim, vec_blob FROM semantic_vectors WHERE item_kind=? AND model=?",
             (item_kind, model),
         ).fetchall()
         if not rows:
-            empty = ([], np.zeros((0, 0), dtype=np.float32))
-            cache[key] = empty
-            return empty
+            empty_ids = []
+            empty_mat = np.zeros((0, 0), dtype=np.float32)
+            cache[key] = (sig, empty_ids, empty_mat)
+            return empty_ids, empty_mat
         dim = int(rows[0]["dim"])
-        ids = [str(r["item_id"]) for r in rows]
-        mat = np.empty((len(rows), dim), dtype=np.float32)
-        for i, r in enumerate(rows):
+        expected_bytes = dim * 4
+        valid_rows = [
+            r for r in rows if dim > 0 and r["vec_blob"] is not None and len(r["vec_blob"]) == expected_bytes
+        ]
+        if not valid_rows:
+            empty_ids = []
+            empty_mat = np.zeros((0, 0), dtype=np.float32)
+            cache[key] = (sig, empty_ids, empty_mat)
+            return empty_ids, empty_mat
+        ids = [str(r["item_id"]) for r in valid_rows]
+        mat = np.empty((len(valid_rows), dim), dtype=np.float32)
+        for i, r in enumerate(valid_rows):
             mat[i] = np.frombuffer(r["vec_blob"], dtype=np.float32)
-        cache[key] = (ids, mat)
+        cache[key] = (sig, ids, mat)
         return ids, mat
 
     def _semantic_candidates(
@@ -10917,6 +11718,8 @@ class HubStore:
                     )
                     if update.rowcount:
                         applied.append(key)
+                if applied:
+                    self._purge_semantic_vectors_for_episode_ids(conn, applied)
             triaged_ids = applied
         return {"triaged_count": len(triaged_ids), "triaged_ids": triaged_ids if dry_run else triaged_ids[:50]}
 
@@ -12022,77 +12825,83 @@ class HubStore:
                     "SELECT COUNT(*) FROM semantic_vectors WHERE model=?", (active_model,)
                 ).fetchone()[0]
                 if vec_cnt > 0 and semantic_available():
-                    has_sem = True
-                    if embed_cache is not None:
-                        q_vec = embed_cache.embed_texts([query.strip()], model_name=active_model)[0]
-                    else:
-                        q_vec = embed_texts_direct([query.strip()], model_name=active_model)[0]
+                    q_vec: Any = None
+                    try:
+                        if embed_cache is not None:
+                            q_vec = embed_cache.embed_texts([query.strip()], model_name=active_model)[0]
+                        else:
+                            q_vec = embed_texts_direct([query.strip()], model_name=active_model)[0]
+                        has_sem = True
+                    except (OSError, RuntimeError, ImportError, ValueError):
+                        q_vec = None
+                        has_sem = False
 
-                    sem_ep_pairs, ep_sem_score_map, best_chunk_map = self._semantic_episode_maxsim(
-                        conn, query_vec=q_vec, model=active_model, top_k=limit * 2
-                    )
-                    if sem_ep_pairs:
-                        sem_ep_ids = [eid for eid, _ in sem_ep_pairs]
-                        ep_map = {e["id"]: e for e in episodes_out}
-                        missing_eps = [eid for eid in sem_ep_ids if eid not in ep_map]
-                        if missing_eps:
-                            ph = ",".join("?" for _ in missing_eps)
-                            for r in conn.execute(
-                                f"SELECT * FROM episodes WHERE id IN ({ph})"
-                                + (" AND " + episode_scope_sql() + " AND " +
-                                   browser_discovery.episode_filter(include_titles=True) if agent else ""), missing_eps
-                            ).fetchall():
-                                if agent and r["privacy_tier"] == "local_only":
-                                    continue
-                                if project and r["project"] != project:
-                                    continue
-                                if sources and r["primary_source"] not in sources:
-                                    continue
-                                if since_ms is not None and r["t_end"] < since_ms:
-                                    continue
-                                if until_ms is not None and r["t_start"] > until_ms:
-                                    continue
-                                ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent, discover_titles=True)
-                        fused_ep_ids = rrf_fuse_lists(
-                            [([e["id"] for e in episodes_out], 0.85), ([eid for eid in sem_ep_ids if eid in ep_map], 1.55)],
-                            k=18.0,
+                    if has_sem and q_vec is not None:
+                        sem_ep_pairs, ep_sem_score_map, best_chunk_map = self._semantic_episode_maxsim(
+                            conn, query_vec=q_vec, model=active_model, top_k=limit * 2
                         )
-                        episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
+                        if sem_ep_pairs:
+                            sem_ep_ids = [eid for eid, _ in sem_ep_pairs]
+                            ep_map = {e["id"]: e for e in episodes_out}
+                            missing_eps = [eid for eid in sem_ep_ids if eid not in ep_map]
+                            if missing_eps:
+                                ph = ",".join("?" for _ in missing_eps)
+                                for r in conn.execute(
+                                    f"SELECT * FROM episodes WHERE id IN ({ph})"
+                                    + (" AND " + episode_scope_sql() + " AND " +
+                                       browser_discovery.episode_filter(include_titles=True) if agent else ""), missing_eps
+                                ).fetchall():
+                                    if agent and r["privacy_tier"] == "local_only":
+                                        continue
+                                    if project and r["project"] != project:
+                                        continue
+                                    if sources and r["primary_source"] not in sources:
+                                        continue
+                                    if since_ms is not None and r["t_end"] < since_ms:
+                                        continue
+                                    if until_ms is not None and r["t_start"] > until_ms:
+                                        continue
+                                    ep_map[r["id"]] = self._episode_dict(conn, r, agent=agent, discover_titles=True)
+                            fused_ep_ids = rrf_fuse_lists(
+                                [([e["id"] for e in episodes_out], 0.85), ([eid for eid in sem_ep_ids if eid in ep_map], 1.55)],
+                                k=18.0,
+                            )
+                            episodes_out = [ep_map[eid] for eid in fused_ep_ids if eid in ep_map][:limit]
 
-                    sem_mem_pairs = self._semantic_candidates(
-                        conn, query_vec=q_vec, item_kind="memory", model=active_model, top_k=limit * 2
-                    )
-                    if sem_mem_pairs:
-                        sem_mem_ids = [mid for mid, _ in sem_mem_pairs]
-                        mem_map = {m["id"]: m for m in memories_out}
-                        missing_mems = [mid for mid in sem_mem_ids if mid not in mem_map]
-                        if missing_mems:
-                            ph = ",".join("?" for _ in missing_mems)
-                            for r in conn.execute(
-                                f"SELECT * FROM memories WHERE id IN ({ph}) AND deleted=0"
-                                + (" AND " + evidence_sql("memory") if agent else ""),
-                                missing_mems,
-                            ).fetchall():
-                                if agent and (r["privacy_tier"] == "local_only" or r["needs_review"]):
-                                    continue
-                                if agent and "expires_at" in m_cols_search and r["expires_at"] is not None and r["expires_at"] <= now_ts:
-                                    continue
-                                if agent and "decayed" in m_cols_search and r["decayed"]:
-                                    continue
-                                if project and r["project"] != project:
-                                    continue
-                                mem_map[r["id"]] = self._memory_dict(conn, r)
-                        fused_mem_ids = rrf_fuse_lists(
-                            [([m["id"] for m in memories_out], 1.0), ([mid for mid in sem_mem_ids if mid in mem_map], 1.2)],
-                            k=20.0,
+                        sem_mem_pairs = self._semantic_candidates(
+                            conn, query_vec=q_vec, item_kind="memory", model=active_model, top_k=limit * 2
                         )
-                        memories_out = [mem_map[mid] for mid in fused_mem_ids if mid in mem_map][:limit]
+                        if sem_mem_pairs:
+                            sem_mem_ids = [mid for mid, _ in sem_mem_pairs]
+                            mem_map = {m["id"]: m for m in memories_out}
+                            missing_mems = [mid for mid in sem_mem_ids if mid not in mem_map]
+                            if missing_mems:
+                                ph = ",".join("?" for _ in missing_mems)
+                                for r in conn.execute(
+                                    f"SELECT * FROM memories WHERE id IN ({ph}) AND deleted=0"
+                                    + (" AND " + evidence_sql("memory") if agent else ""),
+                                    missing_mems,
+                                ).fetchall():
+                                    if agent and (r["privacy_tier"] == "local_only" or r["needs_review"]):
+                                        continue
+                                    if agent and "expires_at" in m_cols_search and r["expires_at"] is not None and r["expires_at"] <= now_ts:
+                                        continue
+                                    if agent and "decayed" in m_cols_search and r["decayed"]:
+                                        continue
+                                    if project and r["project"] != project:
+                                        continue
+                                    mem_map[r["id"]] = self._memory_dict(conn, r)
+                            fused_mem_ids = rrf_fuse_lists(
+                                [([m["id"] for m in memories_out], 1.0), ([mid for mid in sem_mem_ids if mid in mem_map], 1.2)],
+                                k=20.0,
+                            )
+                            memories_out = [mem_map[mid] for mid in fused_mem_ids if mid in mem_map][:limit]
 
-                    sem_raw_pairs = self._semantic_candidates(
-                        conn, query_vec=q_vec, item_kind="raw", model=active_model, top_k=limit * 2
-                    )
-                    sem_raw_ids = [rid for rid, _ in sem_raw_pairs]
-                    sem_raw_scores = {rid: float(sc) for rid, sc in sem_raw_pairs}
+                        sem_raw_pairs = self._semantic_candidates(
+                            conn, query_vec=q_vec, item_kind="raw", model=active_model, top_k=limit * 2
+                        )
+                        sem_raw_ids = [rid for rid, _ in sem_raw_pairs]
+                        sem_raw_scores = {rid: float(sc) for rid, sc in sem_raw_pairs}
 
             # 3c. Soft Temporal Window RRF signal for queries with relative/calendar time cues
             if temp_window is not None:

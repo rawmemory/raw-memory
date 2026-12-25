@@ -94,6 +94,86 @@ def _trim_live_context_to_budget(
     return kept
 
 
+def _trim_relations_to_budget(
+    rel: dict[str, Any] | None, token_budget: int
+) -> dict[str, Any] | None:
+    if not rel or token_budget <= 0:
+        return None
+    trimmed: dict[str, list[dict[str, Any]]] = {}
+    for key in ("work_items", "temporal_supersessions", "executions", "causal_links", "active_people"):
+        vals = rel.get(key)
+        if isinstance(vals, list) and vals:
+            trimmed[key] = list(vals)
+    if not trimmed:
+        return None
+    trim_order = ("active_people", "causal_links", "temporal_supersessions", "executions", "work_items")
+    while _json_tokens(trimmed) > token_budget:
+        removed = False
+        for key in trim_order:
+            if key in trimmed and trimmed[key]:
+                trimmed[key].pop()
+                if not trimmed[key]:
+                    del trimmed[key]
+                removed = True
+                break
+        if not removed:
+            break
+    return trimmed if trimmed and _json_tokens(trimmed) <= token_budget else None
+
+
+def _trim_browser_context_to_budget(
+    items: list[dict[str, Any]], token_budget: int
+) -> list[dict[str, Any]]:
+    if token_budget <= 0 or not items:
+        return []
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        cand = [*kept, item]
+        if _json_tokens(cand) > token_budget:
+            break
+        kept = cand
+    return kept
+
+
+def _maybe_backfill_historical_relations(store: HubStore) -> None:
+    """Opportunistically backfill a bounded recent slice when historical relation tables are empty."""
+    if getattr(store, "read_only", False):
+        return
+    from .agent_pause import paused as _agent_paused
+
+    if _agent_paused(store.data_dir):
+        return
+    from .relations import (
+        _has_backfill_state_table,
+        backfill_relations_incremental,
+        has_relations_tables,
+    )
+
+    with contextlib.suppress(Exception):
+        needs_backfill = False
+        with store._tx(False) as conn:
+            if not has_relations_tables(conn):
+                needs_backfill = True
+            else:
+                has_rel = conn.execute("SELECT 1 FROM relation_entities LIMIT 1").fetchone()
+                if has_rel is None:
+                    completed = False
+                    if _has_backfill_state_table(conn):
+                        st = conn.execute(
+                            "SELECT completed FROM relation_backfill_state WHERE id = 1"
+                        ).fetchone()
+                        completed = bool(st is not None and int(st[0] or 0) == 1)
+                    if not completed:
+                        has_raw = conn.execute(
+                            "SELECT 1 FROM raw_events WHERE deleted = 0 "
+                            "AND privacy_tier IN ('shareable', 'redacted') "
+                            "AND source != 'vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' LIMIT 1"
+                        ).fetchone()
+                        needs_backfill = has_raw is not None
+        if needs_backfill:
+            backfill_relations_incremental(store, limit=100, time_budget_s=0.15)
+
+
 def _trim_knowledge_vault_to_budget(
     kv: dict[str, Any] | None, token_budget: int
 ) -> dict[str, Any] | None:
@@ -196,6 +276,12 @@ def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -
         while _over() and payload["live_context"]:
             payload["live_context"].pop()
 
+    if _over() and isinstance(payload.get("browser_context"), list):
+        while _over() and payload["browser_context"]:
+            payload["browser_context"].pop()
+        if _over() or not payload["browser_context"]:
+            payload.pop("browser_context", None)
+
     # 2. Trim verbose SQLite / project-state lists BEFORE cutting into `markdown_memory.cards`
     # so `scope="project"` with many episodes does not starve canonical Markdown memory.
     for key in (
@@ -213,7 +299,7 @@ def _enforce_unified_recall_budget(payload: dict[str, Any], total_budget: int) -
 
     if _over() and isinstance(payload.get("cross_channel_relations"), dict):
         ccr = payload["cross_channel_relations"]
-        for subkey in ("temporal_supersessions", "executions", "active_people", "work_items"):
+        for subkey in ("temporal_supersessions", "causal_links", "executions", "active_people", "work_items"):
             sub = ccr.get(subkey)
             if _over() and isinstance(sub, list):
                 while _over() and sub:
@@ -326,6 +412,11 @@ def execute_recall(
     redact_outbound: bool = True,
 ) -> dict[str, Any]:
     """Shared privacy-filtered (`agent=True`) recall helper for MCP (`lite`/`compact`) and CLI."""
+    from .agent_pause import paused as _agent_paused
+    from .agent_pause import paused_result as _agent_paused_result
+
+    if _agent_paused(store.data_dir):
+        return _agent_paused_result()
     sc = (scope or "auto").strip().lower()
     total_budget = max(64, int(max_tokens or 1000))
     if sc == "brief":
@@ -375,10 +466,45 @@ def execute_recall(
         if isinstance(urls, dict):
             urls["memory_index_file"] = md_pack.get("memory_index_path")
 
+    def _fetch_browser_context(q_val: str | None, p_val: str | None, limit: int = 4) -> list[dict[str, Any]]:
+        from .browser_context import recall_high_signal_objects
+
+        with contextlib.suppress(Exception), store.read_snapshot() as conn:
+            return recall_high_signal_objects(
+                conn,
+                query=q_val or None,
+                project=p_val or None,
+                limit=limit,
+                days=0 if q_val else 30,
+                blobs=store.blobs,
+            )
+        return []
+
+    def _fetch_compact_relations(q_val: str | None, p_val: str | None, limit: int = 10) -> dict[str, Any]:
+        from .relations import recall_compact_relations
+
+        with contextlib.suppress(Exception):
+            return recall_compact_relations(
+                store,
+                query=q_val or None,
+                project=p_val or None,
+                limit=limit,
+                agent=True,
+            )
+        return {}
+
+    def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+        if _agent_paused(store.data_dir):
+            return _agent_paused_result()
+        return _redact_expanded_payload(payload) if redact_outbound else payload
+
     if is_vault_lookup(q_str):
-        return redact_agent_payload(store.get_context_pack(
+        res_vault = store.get_context_pack(
             query=q_str, project=p_str or None, max_tokens=total_budget, agent=True,
-        ))
+        )
+        return _agent_paused_result() if _agent_paused(store.data_dir) else redact_agent_payload(res_vault)
+
+    _maybe_backfill_historical_relations(store)
 
     if sc == "project" and p_str:
         from .md_memory_bridge import is_markdown_memory_active
@@ -395,15 +521,32 @@ def execute_recall(
             "active_people": list(eff_state.get("active_people") or [])[:8],
             "temporal_supersessions": list(rel_summary.get("temporal_supersessions") or [])[:6],
         }
+        causal_edges = list((rel_summary.get("causal_provenance") or {}).get("edges") or [])[:5]
+        if causal_edges:
+            res["cross_channel_relations"]["causal_links"] = [
+                {
+                    "relation": e.get("relation"),
+                    "src_kind": e.get("src_kind"),
+                    "src_id": e.get("src_id"),
+                    "dst_kind": e.get("dst_kind"),
+                    "dst_id": e.get("dst_id"),
+                    "evidence_id": e.get("evidence_raw_id"),
+                }
+                for e in causal_edges
+            ]
         res["workbench_urls"] = {
             "project": f"{wb_url}/#/projects/{res.get('project') or p_str}",
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
         _attach_markdown_pack(res, md_pack)
         rem = max(0, total_budget - _json_tokens(res))
+        proj_browser = _trim_browser_context_to_budget(_fetch_browser_context(q_str or None, p_str, limit=4), rem)
+        if proj_browser:
+            res["browser_context"] = proj_browser
+            rem = max(0, total_budget - _json_tokens(res))
         _attach_knowledge_vault(res, rem)
         _enforce_unified_recall_budget(res, total_budget)
-        return _redact_expanded_payload(res) if redact_outbound else res
+        return _finish(res)
 
     if sc == "recent" and not q_str and not p_str:
         from .md_memory_bridge import is_markdown_memory_active
@@ -418,14 +561,28 @@ def execute_recall(
             "memory_index": f"{wb_url}/#/artifacts/MEMORY.md",
         }
         _attach_markdown_pack(recent, md_pack)
+        rem_recent = max(0, total_budget - _json_tokens(recent))
+        if rem_recent > 0:
+            rec_rel = _trim_relations_to_budget(_fetch_compact_relations(None, None, limit=6), rem_recent)
+            if rec_rel:
+                recent["cross_channel_relations"] = rec_rel
+                rem_recent = max(0, total_budget - _json_tokens(recent))
+        if rem_recent > 0:
+            rec_br = _trim_browser_context_to_budget(_fetch_browser_context(None, None, limit=3), rem_recent)
+            if rec_br:
+                recent["browser_context"] = rec_br
         _enforce_unified_recall_budget(recent, total_budget)
-        return _redact_expanded_payload(recent) if redact_outbound else recent
+        return _finish(recent)
 
-    # Unified single-budget allocation across markdown_memory, SQLite context pack, live_context, and knowledge_vault.
+    # Unified single-budget allocation across markdown_memory, SQLite context pack,
+    # cross_channel_relations, browser_context, live_context, and knowledge_vault.
     # HubStore.get_context_pack budgets its rendered content (`approx_tokens <= pack_budget`) while also returning
     # structured mirrors (`raw_evidence`, `memories`, `project_profiles`); preserve that contract without double-spending
     # by subtracting each section's actual consumed tokens from the shared `total_budget`.
     from .md_memory_bridge import is_markdown_memory_active
+
+    rel_cand = _fetch_compact_relations(q_str or None, p_str or None, limit=10)
+    browser_cand = _fetch_browser_context(q_str or None, p_str or None, limit=4)
 
     md_active = is_markdown_memory_active(store.data_dir)
     md_cap = max(0, total_budget - 64)
@@ -436,7 +593,27 @@ def execute_recall(
         else None
     )
     md_tokens = _json_tokens(md_pack) if md_pack else 0
-    pack_budget = max(64, total_budget - md_tokens)
+
+    rel_cand_toks = _json_tokens(rel_cand) if rel_cand else 0
+    br_cand_toks = _json_tokens(browser_cand) if browser_cand else 0
+    avail_after_md = max(0, total_budget - md_tokens)
+    min_pack_budget = min(avail_after_md, max(64, int(total_budget * 0.45)))
+    max_supp_reserve = max(0, avail_after_md - min_pack_budget)
+    rel_reserve = (
+        min(rel_cand_toks, max(48, int(total_budget * 0.18)))
+        if (rel_cand_toks > 0 and total_budget >= 250)
+        else 0
+    )
+    br_reserve = (
+        min(br_cand_toks, max(48, int(total_budget * 0.16)))
+        if (br_cand_toks > 0 and total_budget >= 250)
+        else 0
+    )
+    if rel_reserve + br_reserve > max_supp_reserve and (rel_reserve + br_reserve) > 0:
+        scale = max_supp_reserve / (rel_reserve + br_reserve)
+        rel_reserve = int(rel_reserve * scale)
+        br_reserve = int(br_reserve * scale)
+    pack_budget = max(64, total_budget - md_tokens - rel_reserve - br_reserve)
 
     pack = store.get_context_pack(
         query=q_str or None,
@@ -460,22 +637,67 @@ def execute_recall(
 
     remaining = max(0, total_budget - consumed_base - md_tokens)
     live_tokens = 0
-    if sc in ("auto", "recent"):
+    rel_tokens = 0
+    browser_tokens = 0
+
+    def _admit_relations(rem_cap: int) -> int:
+        nonlocal rel_tokens
+        if not rel_cand or rem_cap <= 0:
+            return 0
+        trimmed_rel = _trim_relations_to_budget(rel_cand, rem_cap)
+        if trimmed_rel:
+            pack["cross_channel_relations"] = trimmed_rel
+            rel_tokens = _json_tokens(trimmed_rel)
+            return rel_tokens
+        return 0
+
+    def _admit_browser(rem_cap: int) -> int:
+        nonlocal browser_tokens
+        if not browser_cand or rem_cap <= 0:
+            return 0
+        trimmed_br = _trim_browser_context_to_budget(browser_cand, rem_cap)
+        if trimmed_br:
+            pack["browser_context"] = trimmed_br
+            browser_tokens = _json_tokens(trimmed_br)
+            return browser_tokens
+        return 0
+
+    def _admit_live(rem_cap: int) -> int:
+        nonlocal live_tokens
+        if sc not in ("auto", "recent"):
+            return 0
         live_items = store.get_live_working_context(
             limit=12,
             project=p_str or None,
             agent=True,
         )
-        trimmed_live = _trim_live_context_to_budget(live_items, remaining)
+        trimmed_live = _trim_live_context_to_budget(live_items, rem_cap)
         pack["live_context"] = trimmed_live
         live_tokens = _json_tokens(trimmed_live) if trimmed_live else 0
-        remaining = max(0, remaining - live_tokens)
+        return live_tokens
+
+    if q_str:
+        # Targeted query: prioritize query-matched cross-channel relations & high-signal browser objects
+        # alongside live_context without exceeding the single shared `remaining` pool.
+        rel_cap = min(remaining, max(rel_reserve, remaining - br_reserve)) if br_cand_toks > 0 else remaining
+        remaining = max(0, remaining - _admit_relations(rel_cap))
+        remaining = max(0, remaining - _admit_browser(remaining))
+        remaining = max(0, remaining - _admit_live(remaining))
+    else:
+        # General auto recall: keep live_context first while protecting modest reserved slots
+        # for relevant cross-channel relations & browser_context when present.
+        live_cap = max(0, remaining - rel_reserve - br_reserve) if (rel_reserve + br_reserve) > 0 else remaining
+        remaining = max(0, remaining - _admit_live(live_cap))
+        rel_cap = min(remaining, max(rel_reserve, remaining - br_reserve)) if br_cand_toks > 0 else remaining
+        remaining = max(0, remaining - _admit_relations(rel_cap))
+        remaining = max(0, remaining - _admit_browser(remaining))
+
     _attach_knowledge_vault(pack, remaining)
     kv_tokens = _json_tokens(pack["knowledge_vault"]) if pack.get("knowledge_vault") else 0
 
     pack["max_tokens"] = total_budget
-    pack["approx_tokens"] = base_tokens + md_tokens + live_tokens + kv_tokens
-    return _redact_expanded_payload(pack) if redact_outbound else pack
+    pack["approx_tokens"] = consumed_base + md_tokens + live_tokens + rel_tokens + browser_tokens + kv_tokens
+    return _finish(pack)
 
 
 def execute_expand(
