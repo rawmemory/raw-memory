@@ -112,6 +112,12 @@ def demonstration(root: Path) -> TodoBoard:
             "Morning over the Marsh\nHerons Follow the Moon\nLight on Silver Reeds",
         ),
         ("paper-B", "user", "POND-87 只保留第二条，把它改成英文疑问句。"),
+        ("paper-stock", "user", "REED-36 请你核对展板的纸张报价。"),
+        ("paper-stock", "assistant", "两款纸的差价是 60 元。需要你确认用哑光纸还是棉纸。"),
+        ("map-review", "user", "FIR-75 请你准备折页地图的插图。"),
+        ("map-review", "assistant", "当前阻塞，缺少第三幅插图的使用许可。"),
+        ("paper-proof", "user", "REED-41 请你列出现场打样要核对的细节。"),
+        ("paper-proof", "assistant", "我已完成打样清单。请逐项核对出血位、字号和装订顺序。"),
     ]
     for i, (session, role, text) in enumerate(sample):
         paper = session.startswith("paper")

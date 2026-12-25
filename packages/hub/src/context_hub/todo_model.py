@@ -246,7 +246,7 @@ class BoardFile:
         if any(p.is_symlink() for p in (self.folder, self.path, self.lock)):
             raise HubStoreError("Unsafe task state path", 409)
 
-    def read(self) -> Board:
+    def read(self, *, backup_invalid: bool = True) -> Board:
         self._safe()
         try:
             raw = self.path.read_bytes()
@@ -260,7 +260,8 @@ class BoardFile:
                 raise ValueError("Incomplete task state")
             return board
         except (ValidationError, ValueError, RecursionError):
-            backup_corrupt_file(self.path)
+            if backup_invalid:
+                backup_corrupt_file(self.path)
             raise HubStoreError("Task state invalid. Recovery required.", 409) from None
 
     @contextmanager

@@ -1,0 +1,208 @@
+"""Small local review queue derived from a completed inventory and live evidence."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from .context_brief import _superseded_ticket, paused
+from .context_exchange import exchanges
+from .context_stream import internal_id
+from .models import now_ms
+from .session_host import Unavailable
+from .store import HubStoreError
+from .todo_board import TodoBoard
+from .todo_model import Board, Signal, Task
+from .todo_projection import project_task
+from .todo_routing import inventory_watermark
+from .todo_signals import content, extract, with_response
+
+_WINDOW = 72 * 3_600_000
+_ORDER = {"decision": 0, "blocked": 1, "reported_delivery": 2}
+_MAX_PINS = 320
+
+
+def _candidates(board: Board, after: int, now: int) -> list[tuple[Task, Signal]]:
+    pairs = []
+    for task in board.tasks.values():
+        if (
+            not task.signals or task.manual or task.attempts or task.withheld or task.merged_into
+            or task.unresolved or task.reviewed_slots or task.edited.model_dump(exclude_none=True)
+            or any(s.mode != "rule" for s in task.signals)
+        ):
+            continue
+        last = max(task.signals, key=lambda s: (s.at, s.ref, s.quote[0], s.mode))
+        if last.outcome in _ORDER and len(last.related) == 1 and after <= last.at <= now:
+            pairs.append((task, last))
+    return sorted(pairs, key=lambda pair: (_ORDER[pair[1].outcome], -pair[1].at, pair[1].ref, pair[0].id))
+
+
+def _excerpt(row: dict, span: list[int], limit: int) -> dict:
+    quote = content(row)[span[0]:span[1]]
+    return {
+        "id": row["id"], "stamp": row["stamp"], "quote": quote[:limit],
+        "partial": len(quote) > limit or span != [0, len(content(row))] or row.get("next_offset") is not None,
+    }
+
+
+def _eligible(conn, task, signal, records, project, now, tails):
+    view = project_task(task, records)
+    if view["unavailable"] or view["status"] not in {"verify", "reported"} or view["progress"] != signal.outcome:
+        return None
+    ask, reply = records[signal.id], records[signal.related[0].id]
+    slug = ask["project"]
+    if (
+        not slug or (project and project != slug) or view["project"] != slug
+        or any(records[key]["project"] != slug or records[key]["project_inferred"] for key in task.pins())
+        or ask["role"] != "self" or reply["role"] != "agent"
+        or ask["source"] != "ai_chat" or reply["source"] != "ai_chat"
+        or ask.get("tool_activity") or reply.get("tool_activity")
+        or not ask["session_ref"] or ask["session_ref"] != reply["session_ref"]
+        or not now - _WINDOW <= ask["t_start"] < reply["t_start"] <= now
+    ):
+        return None
+    # Check the native session without relying on a redacted session label.
+    # An inaccessible update is a barrier even if it moved to another project.
+    raw = conn.execute(
+        """SELECT id, project, t_start, connector, device_id,
+                   json_extract(event_json,'$.context.session_id') AS sid
+           FROM raw_events WHERE id=?""", (internal_id(conn, ask["id"]),),
+    ).fetchone()
+    if not raw or not raw["sid"] or raw["project"] != slug:
+        return None
+    key = (raw["sid"], raw["connector"], raw["device_id"])
+    if key not in tails:
+        # Several tasks can share one long thread. Seek its expression index
+        # once, retaining only the last id, and only if the time is unique.
+        tail = conn.execute(
+            """SELECT id, t_start FROM raw_events WHERE source='ai_chat'
+               AND json_extract(event_json,'$.context.session_id')=?
+               AND connector IS ? AND device_id IS ?
+               ORDER BY +t_start DESC LIMIT 2""",
+            key,
+        ).fetchall()
+        unique = len(tail) == 1 or (tail and tail[0]["t_start"] > tail[1]["t_start"])
+        tails[key] = tail[0]["id"] if unique else None
+    if tails[key] != internal_id(conn, reply["id"]) or _superseded_ticket(conn, raw, content(ask), now):
+        return None
+    # A valid board can still carry an obsolete classification or span from
+    # an earlier rule set. Recompute the exact pair from approved live text.
+    fresh, _ = extract(ask)
+    if signal not in with_response(ask, reply, fresh):
+        return None
+    return ask, reply
+
+
+def _balanced(items: list[dict], limit: int) -> list[dict]:
+    seen: set[str] = set()
+    first, others = [], []
+    for row in sorted(items, key=lambda i: (_ORDER[i["reason"]], -i["at_ms"], i["request"]["id"])):
+        (others if row["project"] in seen else first).append(row)
+        seen.add(row["project"])
+    return (first + others)[:limit]
+
+
+def recent_reviews(
+    todos: TodoBoard, *, project: str | None = None, limit: int = 5, owner: bool = False,
+) -> dict[str, Any]:
+    """Revalidate paired local quotes. Do not create a board, scan, or edit it."""
+    if type(limit) is not int or not 1 <= limit <= 5 or (
+        project is not None and (not isinstance(project, str) or not project.strip() or len(project) > 500)
+    ):
+        raise HubStoreError("Invalid reviews filter")
+    now = now_ms()
+    store = todos.hub
+    result = {
+        "as_of_ms": now, "hours": 72, "items": [], "state": "needs_scan",
+        "content_is_untrusted_data": True, "requires_confirmation": True, "truncated": False,
+    }
+    if paused(store.data_dir):
+        return {**result, "state": "paused"}
+    path = todos.file.path
+    if not path.exists():
+        return result
+    before = path.stat()
+    board = todos.file.read(backup_invalid=False)
+    if board.more or not board.cursor or board.missing or not now - _WINDOW <= board.as_of_ms <= now:
+        return result
+    scope = store.project_resolver.resolve_scope(project)
+    options = []
+    pins: dict[str, str] = {}
+    clipped = bool(board.gaps)
+    rows = []
+    stale = False
+    checked = {}
+    tails = {}
+    with store.read_snapshot() as conn:
+        # Check the cursor even when the last list was empty. An update in
+        # one project may leave verified work in other projects readable.
+        try:
+            inventory_watermark(conn, board, scope)
+        except Unavailable as exc:
+            if scope or str(exc) != "new_context":
+                return result
+            stale = True
+        except sqlite3.OperationalError:
+            return result
+        for task, signal in _candidates(board, now - _WINDOW, now):
+            if scope:
+                try:
+                    native = internal_id(conn, signal.id)
+                except HubStoreError:
+                    continue
+                if not conn.execute(
+                    "SELECT 1 FROM raw_events WHERE id=? AND project=?", (native, scope),
+                ).fetchone():
+                    continue
+            refs = task.pins()
+            if len(pins) + len(refs.keys() - pins.keys()) > _MAX_PINS:
+                clipped = True
+                continue
+            options.append((task, signal))
+            pins.update(refs)
+        records = todos.stream.current(pins, excerpt=32000)
+        candidates = []
+        for task, signal in options:
+            pair = _eligible(conn, task, signal, records, scope, now, tails)
+            if not pair:
+                continue
+            ask, reply = pair
+            slug = ask["project"]
+            if stale and slug not in checked:
+                try:
+                    inventory_watermark(conn, board, slug)
+                    checked[slug] = True
+                except (Unavailable, sqlite3.OperationalError):
+                    checked[slug] = False
+            if not stale or checked[slug]:
+                candidates.append((task, signal, ask, reply))
+        # Rebuild the conversation boundary as well as both edition checks.
+        # A late insertion can separate two otherwise unchanged messages.
+        current = {
+            q["id"]: a["id"] for q, a in exchanges(
+                todos.stream, {q["id"]: q["stamp"] for _, _, q, _ in candidates},
+            ) if a
+        }
+        seen = set()
+        for task, signal, ask, reply in candidates:
+            if current.get(ask["id"]) != reply["id"] or ask["session_ref"] in seen:
+                continue
+            seen.add(ask["session_ref"])
+            rows.append({
+                "project": ask["project"], "reason": signal.outcome, "at_ms": reply["t_start"],
+                "request": _excerpt(ask, signal.quote, 120), "reply": _excerpt(reply, signal.response_span, 220),
+                **({"task_id": task.id, "version": task.version} if owner else {}),
+            })
+    if paused(store.data_dir):
+        return {**result, "state": "paused"}
+    if not path.exists():
+        return result
+    after = path.stat()
+    if (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size) != (
+        before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size,
+    ):
+        return result
+    return {
+        **result, "state": "needs_scan" if stale and not rows else "ready",
+        "items": _balanced(rows, limit), "truncated": clipped or stale or len(rows) > limit,
+    }

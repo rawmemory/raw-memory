@@ -35,6 +35,10 @@ uv run python scripts/try_work_inventory.py --open
    authorized originals missed by both extraction passes. Check 前后文 and
    add the overlooked statement to 待核实. Look it up again. 查看事项 should
    open the same card. A match never implies an assignment.
+7. Open 先看. Compare the paper choice, missing illustration rights and reported
+   proof checklist. Filter to 湿地展板 and repeat. Only the two paper-related
+   items remain. 查看事项 checks both live citations before opening the card.
+   Check the actual result before accepting any reported delivery.
 
 ### Personal replay
 

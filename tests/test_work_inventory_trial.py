@@ -35,7 +35,10 @@ def test_demo_is_scoped_to_loopback_and_one_local_trial(tmp_path):
         assert result.json()["total"] == 1 and "偏暗" in result.json()["items"][0]["text"]
         assert client.post("/api/todos/leads/search", json={"query": "x" * 121}).status_code == 422
         items = client.get("/api/todos?history=true").json()["items"]
-        assert {c["status"] for c in items} == {"agent", "cancelled", "waiting", "verify"}
+        assert {c["status"] for c in items} == {"agent", "cancelled", "waiting", "verify", "reported"}
+        picks = client.post("/api/todos/reviews", json={}).json()
+        assert [r["reason"] for r in picks["items"]] == ["decision", "blocked", "reported_delivery"]
+        assert len({r["project"] for r in picks["items"]}) == 2
         task = next(c for c in items if c["status"] == "agent")
         path = "/api/todos/" + task["id"]
         target = client.get(path).json()["targets"]["items"][0]
@@ -174,11 +177,18 @@ const items = ["first","middle","other","last"].map(id=>({...f.detail,id,title:i
   project:id==="other"?"Other":"This",status:id==="last"?"reported":"verify"}));
 const changes = [];
 const when = (min,sec=0) => new Date(2026, 7, 4, 10, min,sec).toISOString();
-let historyAvailable=true;
+let historyAvailable=true,firstCalls=0,answerChanged=false;
 w.fetch = async (path,opts) => {
   let value;
   if (path.endsWith("?history=true")) value = {...f.listing,items};
-  else if (path.endsWith("/brief")) {
+  else if (path.endsWith("/reviews")) {
+    assert.deepEqual(JSON.parse(opts.body),{project:"This"});
+    firstCalls++;
+    const side=(id,quote)=>({id,stamp:"a".repeat(64),quote,partial:false});
+    const row={task_id:"first",version:f.detail.version,reason:"decision",project:"This",at_ms:Date.now(),
+      request:side("ev_one","Proof on paper"),reply:side("ev_two","<img src=x> check the price")};
+    value={state:"ready",as_of_ms:Date.now(),hours:72,items:answerChanged?[]:[row]};
+  } else if (path.endsWith("/brief")) {
     assert.deepEqual(JSON.parse(opts.body),{project:"This"});
     value={as_of_ms:Date.now(),items:[
       {id:"demo",stamp:"pin",type:"meeting",title:"Scoped meeting",at:when(0),until:when(30),overlaps:["peer"]},
@@ -216,6 +226,19 @@ const chosen = ()=>find('.td-row[aria-current="true"]')?.dataset.id;
   project.value="This";
   project.dispatchEvent(new w.Event("change",{bubbles:true}));
   await tick();
+  assert.equal(firstCalls,0);
+  await click("[data-td=reviews]");
+  assert.match(find("dialog").textContent,/This.*72/);
+  assert.match(find("dialog").textContent,/Proof on paper/);
+  assert.match(find("dialog").textContent,/<img src=x> check the price/);
+  assert.equal(find("dialog img"),null);
+  answerChanged=true;
+  await click("dialog [data-td=review-pick]");
+  assert.equal(firstCalls,2);
+  assert.doesNotMatch(find("dialog").textContent,/Proof on paper|check the price/);
+  assert.match(find("dialog").textContent,/变化|更新/);
+  await click("dialog [data-td=close]");
+  assert.equal(find("[data-filter=project]").value,"This");
   await click("[data-td=brief]");
   assert.match(find("dialog").textContent,/This.*更新于/);
   assert.match(find("dialog").textContent,/跨项目/);
