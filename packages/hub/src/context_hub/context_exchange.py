@@ -267,10 +267,34 @@ def around(
             raise HubStoreError("Evidence unavailable", 409)
         gaps = replay_guards.gaps(conn, ref["session"])
 
+        session = """r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
+                     AND device_id IS ? AND connector IS ?"""
+        scope = (ref["session"], ref["device_id"], ref["connector"])
+        checked: dict[int, bool] = {}
+
+        def ordered(at: int) -> bool:
+            # Verify the complete tie, including inaccessible rows, before
+            # skipping a prefix or accepting a group split by the lookahead.
+            if at not in checked:
+                row = conn.execute(
+                    f"""SELECT COUNT(*) = COUNT(DISTINCT CASE WHEN typeof(ord)='integer' THEN ord END)
+                        FROM (SELECT {_ORDINAL} AS ord FROM raw_events r
+                              WHERE {session} AND +r.t_start=?)""",
+                    (*scope, at),
+                ).fetchone()
+                checked[at] = bool(row[0])
+            return checked[at]
+
         def side(earlier: bool) -> tuple[list[dict[str, Any]], str]:
             order, op = ("DESC", "<=") if earlier else ("ASC", ">=")
-            # Include the anchor's timestamp on both sides. The last metadata
-            # row is a lookahead so the scan limit cannot split a tied group.
+            # Don't spend the neighborhood budget on the opposite side of
+            # the anchor. Ambiguous ties still go through _turns intact.
+            start = ref["t_start"]
+            turn = anchor["turn_index"]
+            if turn is not None and ordered(start):
+                seek, params = f"(+r.t_start, ord) {op} (?, ?)", (start, turn)
+            else:
+                seek, params = f"+r.t_start {op} ?", (start,)
             rows = conn.execute(
                 f"""SELECT id,t_start,({visible}) AS ok,project,{_ACTIVITY},
                        json_extract(event_json,'$.context.role') AS role,
@@ -280,11 +304,9 @@ def around(
                        json_extract(event_json,'$.context.parent_session_id') AS parent,
                        json_extract(event_json,'$.context.is_subagent') AS child
                     FROM raw_events r
-                    WHERE r.source='ai_chat' AND json_extract(event_json,'$.context.session_id')=?
-                      AND device_id IS ? AND connector IS ?
-                      AND +r.t_start {op} ?
+                    WHERE {session} AND {seek}
                     ORDER BY +r.t_start {order},ord {order},r.id {order} LIMIT 97""",
-                (ref["session"], ref["device_id"], ref["connector"], ref["t_start"]),
+                (*scope, *params),
             ).fetchall()
             cutoff = rows[-1]["t_start"] if len(rows) == 97 else None
 
@@ -294,9 +316,9 @@ def around(
 
             items = []
             reached = False
-            last, turn = ref["t_start"], anchor["turn_index"]
-            for r, tied in _turns(rows):
-                if r["t_start"] == cutoff:
+            last = start
+            for r, tied in _turns(rows[:96]):
+                if r["t_start"] == cutoff and not ordered(cutoff):
                     return items, "budget"
                 if tied:
                     if any(blocked(row) for row in tied):
@@ -330,7 +352,7 @@ def around(
                 if item["role"] not in ("self", "agent"):
                     return items, "boundary"
                 items.append(item)
-            return items, "end"
+            return items, "budget" if cutoff is not None else "end"
 
         previous, left = side(True)
         following, right = side(False)
