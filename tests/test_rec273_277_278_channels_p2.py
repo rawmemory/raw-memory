@@ -197,7 +197,10 @@ async function run() {
   const detailTitle = chTab.querySelector('.ch-dhead-title-txt')?.textContent?.trim() || '';
   const copyInMoreHidden = Boolean(chTab.querySelector('.ch-dhead-r .pop-menu.hidden [data-action="copy-ai-thread"]'));
   chTab.querySelector('[data-ch-action="toggle-ai-detail-more"]').click();
-  chTab.querySelector('.ch-dhead-r .pop-menu [data-action="copy-ai-thread"]').click();
+  const copy = chTab.querySelector('.ch-dhead-r .pop-menu [data-action="copy-ai-thread"]');
+  copy.focus();
+  copy.click();
+  const copyFocus = chTab.ownerDocument.activeElement.dataset.chAction || "";
   const detailMoreClosedAfterCopy = Boolean(chTab.querySelector('.ch-dhead-r .pop-menu.hidden'));
 
   // Tool-only consecutive turns (t2, t3) collapsed into single details.ch-tool-fold--turns
@@ -233,7 +236,7 @@ async function run() {
     provQueries: w.__provQueries,
     detailTitle,
     copyInMoreHidden,
-    detailMoreClosedAfterCopy,
+    detailMoreClosedAfterCopy, copyFocus,
     copiedLen: w.__copied.length,
     collapsedTurnCount,
     collapsedTurnSummary,
@@ -263,6 +266,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert "**" not in out["detailTitle"]
     assert out["copyInMoreHidden"] is True
     assert out["detailMoreClosedAfterCopy"] is True
+    assert out["copyFocus"] == "toggle-ai-detail-more"
     assert out["copiedLen"] == 1
     # Multi-line [tool_result: read_file]\n420 lines... AND [tool_result (error, exit=1)]\nTraceback... all fold cleanly!
     assert out["collapsedTurnCount"] == 3

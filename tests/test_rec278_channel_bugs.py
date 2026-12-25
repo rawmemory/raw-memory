@@ -404,3 +404,64 @@ console.log(JSON.stringify({
     assert res["voiceHasCleanTitle"] is True
     assert res["voiceHasDetailClamp"] is True
     assert res["voiceHasCompactMeta"] is True
+
+
+def test_channel_refresh_preserves_receipts_and_exposes_retry(tmp_path: Path) -> None:
+    script = r"""
+const {JSDOM} = require("jsdom");
+const payload = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+const dom = new JSDOM(payload.html, {
+  url:"http://127.0.0.1:8765/#channels/ai_chat", runScripts:"dangerously",
+  beforeParse(w) {
+    w.matchMedia = () => ({matches:false, addEventListener(){}, removeEventListener(){}});
+    w.fetch = async () => ({ok:true, json:async()=>({channels:[],items:[]})});
+  }
+});
+const w = dom.window, state = w.eval("STATE"), result = {};
+(async () => {
+  await new Promise(resolve=>setTimeout(resolve,30));
+  const calendar = {source:"calendar.local",name:"Calendar",counts:{total:0}};
+  Object.assign(state,{rawStreamSource:calendar.source,rawStreamData:{total:0,items:[]},
+    rawStreamError:"offline",showChatConfig:false});
+  result.calendarError = w.renderCalendarWorkspace(calendar).includes("data-raw-stream-error");
+  w.hasNativeActionBridge = ()=>true;
+  w.syncCalendarViaNativeEventKit = async()=>({ok:false,note:"denied"});
+  result.native = await w._warehouseSyncOne(calendar);
+  w.syncCalendarViaNativeEventKit = async()=>({ok:false,status:"primer_opened"});
+  result.primer = await w._warehouseSyncOne(calendar);
+  const ai = {source:"ai_chat",name:"AI",collector_name:"ai_chat"};
+  const channels = {channels:[ai]};
+  Object.assign(state,{channels,tab:"channels",selectedChannel:"ai_chat",showChatConfig:true});
+  const turns = [{role:"user",text:"sample"}], sessions = [{session_id:"fixture",title:"sample"}];
+  const report = {status:"degraded",has_gaps:true,gaps:{tool:{pending_bodies:2}}};
+  const messages = [];
+  w.showToast = text=>messages.push(text);
+  w.fetch = async path=>({ok:true,json:async()=>path.endsWith("/sync") ? {report}
+    : path.endsWith("/status") ? channels : path.includes("/sessions?") ? {sessions} : {turns}});
+  await w.triggerFirstPartyChannelSync("ai_chat","ai_chat");
+  result.gaps = w.renderAIChatWorkspace(ai).includes("消息正文尚未写入");
+  w.fetch = async()=>({ok:false,status:500,json:async()=>({detail:"failure"})});
+  await w.loadChannels();
+  result.keptStatus = state.channels === channels;
+  state.showChatConfig = false;
+  await w.loadAIChatSessions(80);
+  result.keptList = state.aiSessionsData?.sessions === sessions;
+  result.retryList = w.renderAIChatWorkspace(ai).includes('data-ch-action="ai-list-page" data-offset="80"');
+  w.fetch = async path=>({ok:true,json:async()=>path.includes("/sessions?") ? {sessions} : {turns}});
+  await w.loadAIChatSessions(80);
+  w.fetch = async()=>{throw Error("offline")};
+  await w.openAIChatSession("fixture", false, "", 160);
+  result.keptTurns = state.aiSessionTurns === turns;
+  result.retryTurns = w.renderAIChatWorkspace(ai).includes('data-ch-action="ai-turn-page" data-offset="160"');
+  w.fetch = async()=>({ok:true,json:async()=>({turns})});
+  await w.openAIChatSession("fixture", false, "", 160);
+  result.recovered = !w.renderAIChatWorkspace(ai).includes('role="alert"');
+})().catch(e=>result.error=String(e)).finally(()=>{console.log(JSON.stringify(result));w.close()});
+"""
+    result = _run_jsdom_script(tmp_path, "channel_refresh", script)
+    assert result["calendarError"], result
+    assert result["native"] == {"ok": False, "detail": "denied"}
+    assert result["primer"]["ok"] is False
+    assert result["gaps"]
+    assert result["keptStatus"] and result["keptList"] and result["retryList"]
+    assert result["keptTurns"] and result["retryTurns"] and result["recovered"]
