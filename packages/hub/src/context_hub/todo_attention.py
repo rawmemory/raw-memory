@@ -22,7 +22,7 @@ _ORDER = {"decision": 0, "blocked": 1, "reported_delivery": 2}
 _MAX_PINS = 320
 
 
-def _candidates(board: Board, after: int, now: int) -> list[tuple[Task, Signal]]:
+def _candidates(board: Board, after: int, now: int, *, unclassified: bool = False) -> list[tuple[Task, Signal]]:
     pairs = []
     for task in board.tasks.values():
         if (
@@ -32,9 +32,10 @@ def _candidates(board: Board, after: int, now: int) -> list[tuple[Task, Signal]]
         ):
             continue
         last = max(task.signals, key=lambda s: (s.at, s.ref, s.quote[0], s.mode))
-        if last.outcome in _ORDER and len(last.related) == 1 and after <= last.at <= now:
+        include = last.outcome == "response" if unclassified else last.outcome in _ORDER
+        if include and len(last.related) == 1 and after <= last.at <= now:
             pairs.append((task, last))
-    return sorted(pairs, key=lambda pair: (_ORDER[pair[1].outcome], -pair[1].at, pair[1].ref, pair[0].id))
+    return sorted(pairs, key=lambda pair: (_ORDER.get(pair[1].outcome, 3), -pair[1].at, pair[1].ref, pair[0].id))
 
 
 def _excerpt(row: dict, span: list[int], limit: int) -> dict:
@@ -96,7 +97,7 @@ def _eligible(conn, task, signal, records, project, now, tails):
 def _balanced(items: list[dict], limit: int) -> list[dict]:
     seen: set[str] = set()
     first, others = [], []
-    for row in sorted(items, key=lambda i: (_ORDER[i["reason"]], -i["at_ms"], i["request"]["id"])):
+    for row in sorted(items, key=lambda i: (_ORDER.get(i["reason"], 3), -i["at_ms"], i["request"]["id"])):
         (others if row["project"] in seen else first).append(row)
         seen.add(row["project"])
     return (first + others)[:limit]
@@ -104,9 +105,10 @@ def _balanced(items: list[dict], limit: int) -> list[dict]:
 
 def recent_reviews(
     todos: TodoBoard, *, project: str | None = None, limit: int = 5, owner: bool = False,
+    unclassified: bool = False,
 ) -> dict[str, Any]:
     """Revalidate paired local quotes. Do not create a board, scan, or edit it."""
-    if type(limit) is not int or not 1 <= limit <= 5 or (
+    if type(limit) is not int or not 1 <= limit <= 5 or type(unclassified) is not bool or (
         project is not None and (not isinstance(project, str) or not project.strip() or len(project) > 500)
     ):
         raise HubStoreError("Invalid reviews filter")
@@ -144,7 +146,7 @@ def recent_reviews(
             stale = True
         except sqlite3.OperationalError:
             return result
-        for task, signal in _candidates(board, now - _WINDOW, now):
+        for task, signal in _candidates(board, now - _WINDOW, now, unclassified=unclassified):
             if scope:
                 try:
                     native = internal_id(conn, signal.id)
@@ -189,7 +191,8 @@ def recent_reviews(
                 continue
             seen.add(ask["session_ref"])
             rows.append({
-                "project": ask["project"], "reason": signal.outcome, "at_ms": reply["t_start"],
+                "project": ask["project"], "at_ms": reply["t_start"],
+                "reason": "unclassified" if unclassified else signal.outcome,
                 "request": _excerpt(ask, signal.quote, 120), "reply": _excerpt(reply, signal.response_span, 220),
                 **({"task_id": task.id, "version": task.version} if owner else {}),
             })

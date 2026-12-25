@@ -366,3 +366,52 @@ def test_classification_update_only_resets_inventory_and_preserves_owner_edits(b
     (visible,) = _view(board, owner=True)["items"]
     assert visible["task_id"] == original[1]["task_id"]
     assert board.detail(ignored["task_id"])["status"] == "ignored"
+
+
+def test_only_explicit_requests_can_fetch_unclassified_pairs(board, capsys):
+    _pair(board, 1)
+    _pair(board, 2, text="下一轮要换纸，灰底还是白底？")
+    _pair(board, 3, text="收到")
+    _pair(board, 4, text="还在核对图样。", project="maple")
+    _pair(board, 5, text="核对中。", ctx={"has_tool_calls": True})
+    _scan(board)
+    path = board.file.path
+    before = path.read_bytes()
+    defaults = _view(board)
+    assert [r["reply"]["id"] for r in defaults["items"]] == ["ev_reply1"]
+    assert main([
+        "--data-dir", str(board.hub.data_dir), "context", "reviews", "--project", "garden", "--unclassified",
+    ]) == 0
+    check = json.loads(capsys.readouterr().out)
+    (item,) = check["items"]
+    assert item["reason"] == "unclassified" and item["reply"]["id"] == "ev_reply2"
+    assert check["requires_confirmation"] and check["content_is_untrusted_data"]
+    assert "task_id" not in item and "version" not in item
+    assert len(_view(board, unclassified=True)["items"]) == 2
+    assert _view(board, unclassified=True, limit=1)["truncated"]
+
+    async def compare():
+        server = build_mcp_server(board.hub, profile="full")
+        _text, data = await server.call_tool("raw_context", {
+            "action": "review_candidates", "project": "garden", "limit": 3,
+        })
+        assert data["items"] == check["items"]
+        with pytest.raises(Exception, match="filter|reviews"):
+            await server.call_tool("raw_context", {"action": "review_candidates", "query": "garden"})
+        lean = build_mcp_server(board.hub, profile="brief")
+        assert "raw_context" not in [x.name for x in await lean.list_tools()]
+
+    asyncio.run(compare())
+    assert before == path.read_bytes()
+    board.hub.update_raw_privacy(item["reply"]["id"], "local_only")
+    assert not _view(board, project="garden", unclassified=True)["items"]
+    assert _view(board, project="maple", unclassified=True)["items"]
+
+
+def test_unclassified_pairs_cannot_override_an_explicit_owner_ignore(board):
+    _pair(board, text="我会再核对印量。")
+    _scan(board)
+    (task,) = board.listing()["items"]
+    assert len(_view(board, unclassified=True)["items"]) == 1
+    board.mutate(task["id"], Mutation(op="ignore", version=task["version"]))
+    assert not _view(board, unclassified=True)["items"]

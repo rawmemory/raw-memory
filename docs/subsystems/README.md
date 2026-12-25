@@ -153,6 +153,8 @@ current eligibility, the last native session turn, later owner corrections,
 project-specific changes and the exact paired spans. Empty stale lists must
 request a scan. The local full MCP and CLI expose quotes and pins. Only the
 same-origin Workbench POST at `/api/todos/reviews` adds local task identities.
+Unclassified replies require a separate local CLI `--unclassified` or full
+MCP `review_candidates` read. Keep them outside the default recommendations.
 No extra collection, model call or automated handoff is involved.
 
 Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py tests/test_context_reviews.py tests/test_todo_reply_intent.py`.
