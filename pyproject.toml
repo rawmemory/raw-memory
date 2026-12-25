@@ -17,6 +17,7 @@ dependencies = [
     "pyyaml>=6.0,<7",
     "mcp>=1.9,<2",
     "cryptography>=44,<47",
+    "packaging>=24,<27",
 ]
 
 [project.optional-dependencies]
