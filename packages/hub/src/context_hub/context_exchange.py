@@ -339,18 +339,21 @@ def around(
                 last, turn = r["t_start"], r["ord"]
                 if _tool(r):
                     continue
-                if len(items) == radius:
-                    return items, "more"
                 row = conn.execute(
                     f"SELECT * FROM raw_events r WHERE r.id=? AND {visible}", (r["id"],)
                 ).fetchone()
                 if not row:
                     return items, "boundary"
-                item = stream._record(row, size=excerpt)
+                # A page edge is continuable only if the next turn is
+                # readable. Verify the body and actor without a preview.
+                lookahead = len(items) == radius
+                item = stream._record(row, size=0 if lookahead else excerpt)
                 if item.get("gap"):
                     return items, "missing_body"
                 if item["role"] not in ("self", "agent"):
                     return items, "boundary"
+                if lookahead:
+                    return items, "more"
                 items.append(item)
             return items, "budget" if cutoff is not None else "end"
 

@@ -15,7 +15,7 @@ def conversation(tmp_path):
         yield RawContext(hub)
 
 
-def turn(stream, key, at, order=None, *, private=False, role="user"):
+def turn(stream, key, at, order=None, *, private=False, role="user", text=None):
     ctx = {"role": role, "session_id": "fixture", "origin": "user", "cwd": "/sample"}
     if order is not None:
         ctx["turn_index"] = order
@@ -24,7 +24,7 @@ def turn(stream, key, at, order=None, *, private=False, role="user"):
         "actor": "self" if role == "user" else "writer",
         "device_id": "fixture", "t_start": at, "project": "sample",
         "privacy": {"tier": "local_only" if private else "shareable"},
-        "context": ctx, "content": {"text": f"Fixture {key}"},
+        "context": ctx, "content": {"text": text or f"Fixture {key}"},
         "provenance": {"connector": "sample", "source_id": key},
     })
 
@@ -137,3 +137,17 @@ def test_multiple_dense_groups_can_be_paged_until_a_private_neighbor(conversatio
                 break
             pin = tail[-1]
         assert seen == expected
+
+
+@pytest.mark.parametrize("stop", ["boundary", "missing_body"])
+def test_lookahead_only_advertises_readable_turns(conversation, tmp_path, stop):
+    turn(conversation, "anchor", 1)
+    turn(conversation, "visible", 2)
+    text = "<heartbeat>sample" if stop == "boundary" else "sample " * 1200
+    turn(conversation, "unavailable", 3, text=text)
+    turn(conversation, "later", 4)
+    if stop == "missing_body":
+        next((tmp_path / "blobs").rglob("*.txt")).unlink()
+    page = nearby(conversation, "anchor", radius=1)
+    assert [row["id"] for row in page["items"]] == ["ev_anchor", "ev_visible"]
+    assert page["after"] == nearby(conversation, "visible", radius=1)["after"] == stop
