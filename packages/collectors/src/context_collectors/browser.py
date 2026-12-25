@@ -510,7 +510,7 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
     wal_size = 0
     wal_mtime = 0
     try:
-        wst = os.lstat(wal)
+        wst = os.stat(wal, follow_symlinks=False)
         if not stat.S_ISREG(wst.st_mode):
             return None
         if wst.st_size > 0:
