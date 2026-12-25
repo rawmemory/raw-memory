@@ -40,16 +40,19 @@ def test_missing_optional_search_columns_do_not_lose_direct_evidence(native, sch
 
 
 @pytest.mark.parametrize("cap", [1, 100])
-def test_ambiguous_annotations_never_duplicate_a_visit_or_invent_a_search(native, cap, monkeypatch):
+@pytest.mark.parametrize(("declaration", "second"), [
+    ("INTEGER", 1), ("PRIMARY KEY", "1"), ("TEXT PRIMARY KEY", "1.0"),
+])
+def test_ambiguous_annotations_never_duplicate_a_visit_or_invent_a_search(native, cap, declaration, second, monkeypatch):
     src, store, collector, at = native
     collector.max_events_per_source = cap
     monkeypatch.setattr(capture_audit, "MAX_VISITS", cap)
     _insert(src, [_PAGE, _PAGE + "/another"], at)
     with closing(sqlite3.connect(src.db_path)) as db:
-        db.executescript("""
-            CREATE TABLE content_annotations(visit_id INTEGER, search_terms TEXT);
-            INSERT INTO content_annotations VALUES(1,'first'),(1,'second'),(2,'specific');
-        """)
+        db.execute(f"CREATE TABLE content_annotations(visit_id {declaration}, search_terms TEXT)")
+        db.executemany("INSERT INTO content_annotations VALUES(?, ?)",
+                       [(1, "first"), (second, "second"), (2, "specific"), ("2tail", "invalid")])
+        db.commit()
     report = _sync(store, collector)
     assert report.profiles[0]["rows_scanned"] == 2
     assert {e["context"].get("search_query") for e in store.list_raw()} == {None, "specific"}
@@ -153,6 +156,11 @@ def test_history_receipt_and_stored_coverage_agree_on_placeholder_body(native):
     assert report.total_events == report.created == 2
     assert report.markdown_events == 1
     assert report.to_dict()["markdown_coverage"] == collector.doctor()["markdown_coverage"]
+    original = next(row for row in store.list_raw() if row["context"]["visit_id"] == 1)
+    assert original["context"]["content_source"] == "metadata_only"
+    assert not original["context"].get("body_enriched")
+    assert original["content"]["text"] == f"Observed\n{_PAGE}"
+    assert original["content"]["summary"].startswith("Observed")
 
 
 @pytest.mark.parametrize("issue", ["broken", "empty"])
@@ -205,17 +213,18 @@ def test_retry_does_not_merge_with_a_new_visit_to_the_same_page(native):
     assert {e["context"]["visit_id"] for e in store.list_raw()} == {1, 2}
 
 
-def test_ambiguous_late_annotation_does_not_erase_other_pending_visits(native):
+@pytest.mark.parametrize(("declaration", "second"), [("INTEGER", 1), ("TEXT PRIMARY KEY", "1.0")])
+def test_ambiguous_late_annotation_does_not_erase_other_pending_visits(native, declaration, second):
     src, store, collector, _ = native
     at = int(time.time() * 1000) - 1_000
     _insert(src, [f"{_PAGE}/{i}" for i in range(32)], at)
     with closing(sqlite3.connect(src.db_path)) as db:
-        db.executescript("UPDATE urls SET title=''; CREATE TABLE content_annotations(visit_id INTEGER, search_terms TEXT)")
+        db.executescript("UPDATE urls SET title=''")
+        db.execute(f"CREATE TABLE content_annotations(visit_id {declaration}, search_terms TEXT)")
         assert _sync(store, collector).created == 0
-        db.executescript("""
-            UPDATE urls SET title='Ready';
-            INSERT INTO content_annotations VALUES(1,'first'),(1,'second');
-        """)
+        db.execute("UPDATE urls SET title='Ready'")
+        db.executemany("INSERT INTO content_annotations VALUES(?, ?)", [(1, "first"), (second, "second")])
+        db.commit()
     assert _sync(store, collector).created == 31
     assert {e["context"]["visit_id"] for e in store.list_raw(limit=40)} == set(range(2, 33))
 
@@ -271,3 +280,43 @@ def test_late_annotation_uses_current_identity_but_checks_both_daily_controls(na
     report = capture_audit.compare_capture(store.data_dir, "browser", settle_minutes=0)
     assert report["by_kind"]["search_query"]["deleted"] == 1
     assert row["provenance"]["source_id"] == current.provenance.source_id
+
+
+@pytest.mark.parametrize("value", ["Loading...", "# Existing", "正在加载页面", _PAGE, "  "])
+def test_unusable_refetch_preserves_prior_body_and_metadata(value):
+    content = {"title": "Existing", "text": "Earlier article", "url": _PAGE, "summary": "Earlier summary"}
+    context = {"content_source": "public_refetch", "content_observed_at_ms": 100}
+    before = (content.copy(), context.copy())
+    assert not browser.attach_public_article(content, context, {"markdown": value})
+    assert (content, context) == before
+
+
+def test_waiting_short_visits_are_counted_only_when_first_scanned(native):
+    src, store, collector, _ = native
+    at = int(time.time() * 1000) - 10_000
+    _insert(src, [_PAGE, _PAGE + "/second"], at)
+    with closing(sqlite3.connect(src.db_path)) as db:
+        db.executescript("ALTER TABLE visits ADD COLUMN visit_duration INTEGER DEFAULT 1000000;")
+        first = _sync(store, collector).profiles[0]
+        assert first["rows_scanned"] == first["filtered_short"] == 2
+        db.executescript("""
+            INSERT INTO urls VALUES(3,'https://example.org/article','Ready',1);
+            INSERT INTO visits SELECT 3,3,visit_time+5000,'Ready',8000000 FROM visits WHERE id=1;
+        """)
+        second = _sync(store, collector).profiles[0]
+        assert second["rows_scanned"] == second["events_emitted"] == 1
+        assert second["filtered_short"] == 0
+        db.executescript("UPDATE visits SET visit_duration=8000000 WHERE id<=2")
+        third = _sync(store, collector).profiles[0]
+        assert third["events_emitted"] == 2 and third["rows_scanned"] == third["filtered_short"] == 0
+
+
+def test_audit_accepts_writer_groups_at_both_inclusive_limits(native):
+    src, store, collector, at = native
+    _insert(src, [_PAGE], at)
+    _insert(src, [_PAGE] * 32, at + 120_000, first_id=2)
+    _insert(src, [_PAGE], at + 240_001, first_id=34)
+    assert _sync(store, collector).created == 3
+    result = capture_audit.compare_capture(store.data_dir, "browser")
+    assert result["counts"]["matched"] == result["sources"]["distinct_visits"] == 34
+    assert result["sources"]["grouped_visits"] == 31

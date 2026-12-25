@@ -1021,7 +1021,12 @@ def attach_public_article(
     content: dict[str, Any], context: dict[str, Any], article: dict[str, Any] | None,
 ) -> bool:
     """Attach a later, public representation without rewriting the observed page title."""
-    if not article or not article.get("markdown") or article.get("extractor") == "meta_description":
+    if not article or not isinstance(article.get("markdown"), str) or article.get("extractor") == "meta_description":
+        return False
+    # Check the prospective body before changing a title/URL receipt or
+    # replacing an earlier article. A later fetch can hit a loading screen.
+    candidate = {"title": content.get("title"), "text": article["markdown"]}
+    if not preview("page_visit", {"content_source": "public_refetch"}, candidate)[1]:
         return False
     final_url = str(article.get("final_url") or content["url"])
     fmt = str(article.get("format") or "markdown")
@@ -1351,7 +1356,17 @@ class BrowserHistoryCollector:
                 if {"visit_id", "search_terms"} <= {col[1] for col in columns}:
                     annotation = "ca.search_terms"
                     ann_join = "LEFT JOIN content_annotations ca ON ca.visit_id = v.id"
-                    if [col[1] for col in columns if col[5]] != ["visit_id"]:
+                    id_type = next(col[2] for col in columns if col[1] == "visit_id")
+                    if id_type != "INTEGER":
+                        # Distinct text keys such as "1" and "1.0" can both
+                        # equal a single integer visit. Resolve the join once
+                        # on the native index instead of scanning annotations
+                        # per visit. A cast would also accept malformed IDs.
+                        ann_join = """LEFT JOIN (
+                            SELECT matched.id AS visit_id, a.search_terms
+                            FROM content_annotations a JOIN visits matched ON matched.id = a.visit_id
+                        ) ca ON ca.visit_id = v.id"""
+                    if id_type != "INTEGER" or [col[1] for col in columns if col[5]] != ["visit_id"]:
                         group_by = "GROUP BY v.id"
 
             fields = f"""
@@ -1481,7 +1496,7 @@ class BrowserHistoryCollector:
                 continue
             # Filter sub-threshold bounce hops unless revisited repeatedly
             if short:
-                if meta is not None:
+                if meta is not None and not retry:
                     meta["filtered_short"] = meta.get("filtered_short", 0) + 1
                 continue
 
