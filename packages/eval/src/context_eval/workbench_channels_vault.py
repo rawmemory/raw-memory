@@ -6062,7 +6062,9 @@ def build_channels_and_vault_router(
         sink = DirectHubSink(store)
         cps = HubCheckpointStore(store)
         mapping: dict[str, Any] = {
-            "browser": BrowserHistoryCollector(since_days=body.since_days, data_dir=root),
+            "browser": BrowserHistoryCollector(
+                since_days=body.since_days if "since_days" in body.model_fields_set else None, data_dir=root,
+            ),
             "clipcontext": ClipContextCollector(
                 api_key_proposer=_propose_api_key_local,
                 is_blind_copy_fn=vault.is_recent_blind_copy,

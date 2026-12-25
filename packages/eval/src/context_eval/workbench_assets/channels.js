@@ -1880,6 +1880,12 @@ function copyTextVal(val, msg) {
   showToast(_copyTextExecFallback(text) ? okMsg : "复制失败");
 }
 
+// Default browser sync drains unseen visits after an outage. An explicit
+// since_days would instead discard the older part of that gap.
+function channelSyncOptions(collector) {
+  return collector === "browser" ? { collector } : { collector, since_days: 14.0 };
+}
+
 async function triggerChannelSync(collector, btnEl) {
   if (btnEl) {
     if (!btnEl.dataset.origLabel) btnEl.dataset.origLabel = (btnEl.textContent || "").trim() || "立即同步";
@@ -1890,7 +1896,7 @@ async function triggerChannelSync(collector, btnEl) {
     const res = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ collector, since_days: 14.0 }),
+      body: JSON.stringify(channelSyncOptions(collector)),
     }).then(r => r.json());
     const rep = res.report || {};
     await loadChannels();
@@ -2504,7 +2510,7 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     const r = await fetch("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({collector, since_days: 14.0,
+      body: JSON.stringify({...channelSyncOptions(collector),
         ...(source === "ai_chat" && btnEl?.dataset.allHistory ? {all_ai_history: true} : {})}),
     });
     const res = await r.json().catch(() => ({}));
@@ -6592,7 +6598,7 @@ async function _warehouseSyncOne(ch) {
       const r = await fetch("/api/channels/sync", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ collector: ch.collector_name, since_days: 14.0 }),
+        body: JSON.stringify(channelSyncOptions(ch.collector_name)),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) return { ok: false, detail: String(data.detail || `HTTP ${r.status}`) };

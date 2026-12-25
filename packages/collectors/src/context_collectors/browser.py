@@ -586,6 +586,7 @@ def _visit_rows(
             f"SELECT id, {stamp} FROM {table} WHERE id<=? ORDER BY id DESC LIMIT ?",
             (after_id, _POSITION_WINDOW),
         ).fetchall()
+        tail_start = rows[-1][0] if len(rows) == _POSITION_WINDOW else None
         saved = meta.get("positions") or {}
         if len(rows) == _POSITION_WINDOW and saved and saved.get(str(rows[0][0])) != rows[0][1]:
             # A changed tail can indicate a partial or a full restart. Probe
@@ -609,21 +610,43 @@ def _visit_rows(
             if prev == value:
                 shared = vid
                 break
-            if (prev is not None or vid == after_id or meta.get("database_replaced")
-                    or (isinstance(high, (int, float)) and value > high)):
+            # An inode change can just be compaction of the same history.
+            # Only a changed witness or a new timestamp proves ID reuse.
+            if prev is not None or (isinstance(high, (int, float)) and value > high):
                 earliest_change = (vid, f"{vid}:{value}")
         if earliest_change:
             first_id, identity = earliest_change
+            if first_id == tail_start and first_id > shared + 1 and saved and isinstance(high, (int, float)):
+                # A contiguous suffix of newly dated IDs can exceed the tail
+                # window. Stop at the first unproven row, even after a file
+                # replacement. This probe never runs on an ordinary append.
+                prior = conn.execute(
+                    f"""SELECT id FROM {table} WHERE id>? AND id<?
+                        AND (typeof({stamp}) NOT IN ('integer','real') OR {stamp}<=? OR {stamp}>=?)
+                        ORDER BY id DESC LIMIT 1""",
+                    (shared, first_id, high, _NATIVE_END[engine]),
+                ).fetchone()
+                start = prior[0] if prior else shared
+                earlier = conn.execute(
+                    f"SELECT id, {stamp} FROM {table} WHERE id>? AND id<? ORDER BY id LIMIT 1",
+                    (start, first_id),
+                ).fetchone()
+                if earlier:
+                    first_id, identity = earlier[0], f"{earlier[0]}:{earlier[1]}"
             meta["reset"] = hashlib.sha256(identity.encode()).hexdigest()[:16]
             after_id = shared
-            if first_id and saved and not meta.get("database_replaced"):
+            if first_id and saved:
                 # A gap between windows is not proof of reuse. Replaying that
                 # gap under a fresh identity would undo prior owner controls.
                 after_id = max(shared, first_id - 1)
             # With a legacy checkpoint, ordinary expiry may have removed all
-            # comparable records. Preserve its time floor unless replacement is proven.
-            if not shared and rows and not saved and not meta.get("database_replaced") and high:
+            # comparable records. Keep its time floor across subsequent pages.
+            if not shared and rows and not saved and high:
                 since = max(since, high)
+                meta["legacy_floor_raw"] = since
+            # The old high still covers the surviving prefix, including IDs
+            # outside the two windows. Do not lower it to a backdated tail.
+            meta["preserve_high"] = bool(after_id or meta.get("legacy_floor_raw"))
             # A second tail replacement must still recognize the shared
             # prefix. Re-emitting it under a fresh generation defeats deletes.
             survivors = {key: value for key, value in saved.items() if int(key) <= shared}
@@ -1130,7 +1153,7 @@ class BrowserHistoryCollector:
         *,
         sources: list[BrowserProfileSource] | None = None,
         home: Path | None = None,
-        since_days: float = 14.0,
+        since_days: float | None = None,
         min_dwell_ms: int | None = None,
         max_events_per_source: int = 2000,
         bookmark_import_limit: int | None = None,
@@ -1146,7 +1169,8 @@ class BrowserHistoryCollector:
         self._min_dwell_override = min_dwell_ms
         self._include_bookmarks = include_bookmarks
         self._include_searches = include_searches
-        self.since_days = since_days
+        self._explicit_window = since_days is not None
+        self.since_days = 14.0 if since_days is None else since_days
         self.min_dwell_ms = max(0, min_dwell_ms if min_dwell_ms is not None else int(cfg["min_dwell_ms"]))
         self.max_events_per_source = max(1, max_events_per_source)
         # Only the background watcher pages old bookmark snapshots. An explicit
@@ -1999,6 +2023,12 @@ class BrowserHistoryCollector:
             if has_backlog:
                 floor_ms = int(cursor.get("floor_ms") or floor_ms)
                 floor_raw = cursor.get("floor_raw", floor_raw)
+            elif after_id and not self._explicit_window:
+                # A watcher can sleep longer than its initial lookback. The
+                # ID cursor also distinguishes tied timestamps on resumption.
+                floor_ms = min(floor_ms, since_ms - 1)
+            if self._explicit_window and floor_ms < default_since_ms:
+                floor_ms, floor_raw = default_since_ms, None
             # Drain up to 4 pages in one sync pass so large histories catch up cleanly
             pages_run = 0
             has_more = True
@@ -2013,7 +2043,6 @@ class BrowserHistoryCollector:
                     "anchor_raw": anchor_raw,
                     "positions": positions,
                     "last_visit_raw": cur_raw,
-                    "database_replaced": profile.get("database_replaced", False),
                 }
                 ctx_tok = _SYNC_READ_CTX.set((floor_raw, page_meta))
                 try:
@@ -2046,7 +2075,9 @@ class BrowserHistoryCollector:
                     generation = page_meta["reset"]
                     profile["visit_ids_reused"] = True
                     after_id = 0
-                    cur_since, cur_raw = floor_ms, floor_raw
+                    floor_raw = page_meta.get("legacy_floor_raw", floor_raw)
+                    if not page_meta.get("preserve_high"):
+                        cur_since, cur_raw = floor_ms, floor_raw
                 observed_ms = max(observed_ms, max_ms)
                 anchor_raw = page_meta.get("anchor_raw")
                 positions = page_meta["positions"]
