@@ -216,6 +216,7 @@ def test_an_explicit_project_gets_its_own_pin_budget(board, monkeypatch):
     _pair(board, 2, ago=5, project="maple")
     _scan(board)
     assert _view(board)["truncated"]
+    assert not _view(board, project="garden")["truncated"]
     view = _view(board, project="maple")
     assert not view["truncated"]
     (row,) = view["items"]
@@ -277,6 +278,14 @@ def test_long_session_check_skips_the_old_prefix_only_for_user_pins(board, monke
         return barrier(row)
 
     monkeypatch.setattr(context_exchange, "_barrier", record)
+    requested = []
+    current = board.stream.current
+
+    def track(pins, **kwargs):
+        requested.extend(pins)
+        return current(pins, **kwargs)
+
+    monkeypatch.setattr(board.stream, "current", track)
     statements = []
     with board.hub.read_snapshot() as conn:
         conn.set_trace_callback(statements.append)
@@ -286,6 +295,7 @@ def test_long_session_check_skips_the_old_prefix_only_for_user_pins(board, monke
             conn.set_trace_callback(None)
     assert [row["request"]["id"] for row in view["items"]] == asks[-1:]
     assert calls == [asks[-1], answers[-1]]
+    assert set(requested) == {asks[-1], answers[-1]}
     assert sum("ORDER BY +t_start DESC LIMIT 2" in s for s in statements) == 1
 
     def select(*ids, revisit=False):

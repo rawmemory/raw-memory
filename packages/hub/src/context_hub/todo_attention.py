@@ -46,30 +46,18 @@ def _excerpt(row: dict, span: list[int], limit: int) -> dict:
     }
 
 
-def _eligible(conn, task, signal, records, project, now, tails):
-    view = project_task(task, records)
-    if view["unavailable"] or view["status"] not in {"verify", "reported"} or view["progress"] != signal.outcome:
-        return None
-    ask, reply = records[signal.id], records[signal.related[0].id]
-    slug = ask["project"]
-    if (
-        not slug or (project and project != slug) or view["project"] != slug
-        or any(records[key]["project"] != slug or records[key]["project_inferred"] for key in task.pins())
-        or ask["role"] != "self" or reply["role"] != "agent"
-        or ask["source"] != "ai_chat" or reply["source"] != "ai_chat"
-        or ask.get("tool_activity") or reply.get("tool_activity")
-        or not ask["session_ref"] or ask["session_ref"] != reply["session_ref"]
-        or not now - _WINDOW <= ask["t_start"] < reply["t_start"] <= now
-    ):
-        return None
+def _last_reply(conn, signal: Signal, project, tails):
+    """Discard superseded pairs on metadata before verifying any bodies."""
     # Check the native session without relying on a redacted session label.
     # An inaccessible update is a barrier even if it moved to another project.
     raw = conn.execute(
         """SELECT id, project, t_start, connector, device_id,
                    json_extract(event_json,'$.context.session_id') AS sid
-           FROM raw_events WHERE id=?""", (internal_id(conn, ask["id"]),),
+           FROM raw_events WHERE id=? AND source='ai_chat'""", (internal_id(conn, signal.id),),
     ).fetchone()
-    if not raw or not raw["sid"] or raw["project"] != slug:
+    if not raw or type(raw["sid"]) is not str or not raw["sid"] or not raw["project"]:
+        return None
+    if project and raw["project"] != project:
         return None
     key = (raw["sid"], raw["connector"], raw["device_id"])
     if key not in tails:
@@ -84,7 +72,28 @@ def _eligible(conn, task, signal, records, project, now, tails):
         ).fetchall()
         unique = len(tail) == 1 or (tail and tail[0]["t_start"] > tail[1]["t_start"])
         tails[key] = tail[0]["id"] if unique else None
-    if tails[key] != internal_id(conn, reply["id"]) or _superseded_ticket(conn, raw, content(ask), now):
+    if tails[key] != internal_id(conn, signal.related[0].id):
+        return None
+    return raw
+
+
+def _eligible(conn, task, signal, records, raw, now):
+    view = project_task(task, records)
+    if view["unavailable"] or view["status"] not in {"verify", "reported"} or view["progress"] != signal.outcome:
+        return None
+    ask, reply = records[signal.id], records[signal.related[0].id]
+    slug = ask["project"]
+    if (
+        not slug or raw["project"] != slug or view["project"] != slug
+        or any(records[key]["project"] != slug or records[key]["project_inferred"] for key in task.pins())
+        or ask["role"] != "self" or reply["role"] != "agent"
+        or ask["source"] != "ai_chat" or reply["source"] != "ai_chat"
+        or ask.get("tool_activity") or reply.get("tool_activity")
+        or not ask["session_ref"] or ask["session_ref"] != reply["session_ref"]
+        or not now - _WINDOW <= ask["t_start"] < reply["t_start"] <= now
+    ):
+        return None
+    if _superseded_ticket(conn, raw, content(ask), now):
         return None
     # A valid board can still carry an obsolete classification or span from
     # an earlier rule set. Recompute the exact pair from approved live text.
@@ -147,25 +156,24 @@ def recent_reviews(
         except sqlite3.OperationalError:
             return result
         for task, signal in _candidates(board, now - _WINDOW, now, unclassified=unclassified):
-            if scope:
-                try:
-                    native = internal_id(conn, signal.id)
-                except HubStoreError:
-                    continue
-                if not conn.execute(
-                    "SELECT 1 FROM raw_events WHERE id=? AND project=?", (native, scope),
-                ).fetchone():
-                    continue
+            try:
+                raw = _last_reply(conn, signal, scope, tails)
+            except HubStoreError:
+                continue
+            # Charge only in-scope candidates. Do not deserialize the many
+            # earlier replies in the same native thread.
+            if raw is None:
+                continue
             refs = task.pins()
             if len(pins) + len(refs.keys() - pins.keys()) > _MAX_PINS:
                 clipped = True
                 continue
-            options.append((task, signal))
+            options.append((task, signal, raw))
             pins.update(refs)
         records = todos.stream.current(pins, excerpt=32000)
         candidates = []
-        for task, signal in options:
-            pair = _eligible(conn, task, signal, records, scope, now, tails)
+        for task, signal, raw in options:
+            pair = _eligible(conn, task, signal, records, raw, now)
             if not pair:
                 continue
             ask, reply = pair
