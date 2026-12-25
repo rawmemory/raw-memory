@@ -30,7 +30,7 @@ def _signature(st: os.stat_result) -> tuple[int, ...]:
 
 
 def _read(path: Path, before: os.stat_result, cap: int) -> bytes:
-    if not 0 < before.st_size <= cap:
+    if not 0 <= before.st_size <= cap or (before.st_size == 0 and path.suffix != ".jsonl"):
         raise ValueError("Unavailable receipt")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
@@ -216,6 +216,7 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
            AND connector='clipcontext' AND kind='copy'""",
     ))
     withdrawals = db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone()
+    unsupported = clipcontext._unsupported_ids(cur)
     seen = set()
     checked = {}
     remaining = _MAX_CLIPBOARD_BYTES
@@ -234,16 +235,18 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
         sig = f"{sha}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
         if sig != cur["chunk_hashes"].get(file):
             raise ValueError
-        if info.st_size > min(remaining, _MAX_CHUNK_BYTES) or len(checked) >= _MAX_FILES:
-            stats["truncated"] += 1
+        if len(checked) >= _MAX_FILES:
+            stats["truncated"] = 1
             break
+        checked[file] = _signature(info)
+        if info.st_size > min(remaining, _MAX_CHUNK_BYTES):
+            stats["truncated"] = 1
+            continue
         remaining -= info.st_size
         raw = _read(chunk, info, _MAX_CHUNK_BYTES)
         if "sha256" in spec and hashlib.sha256(raw).hexdigest() != sha:
             raise ValueError
-        parsed = ([json.loads(line) for line in raw.splitlines() if line.strip()]
-                  if chunk.suffix == ".jsonl" else json.loads(raw))
-        items = clipcontext._checked_items(parsed)
+        items = clipcontext._chunk_items(chunk, raw)
         clipcontext._check_count(spec, len(items))
         clipcontext._check_count({"itemCount": cur["chunk_counts"][file]}, len(items))
         ids = cur["chunk_item_ids"][file]
@@ -254,12 +257,11 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
         if len(keys) != len(items) or seen & keys or not retained <= keys:
             raise ValueError
         seen.update(keys)
-        checked[file] = _signature(info)
         stats["compared"] += 1
         for item in items:
             key = item["id"].strip()
             try:
-                stamp = clipcontext._iso_to_ms(item.get("firstCopiedAt") or item.get("lastCopiedAt"))
+                stamp, _ = clipcontext._copy_times(item)
             except (TypeError, ValueError, OverflowError, OSError):
                 # Blocked items can bypass timestamp validation during intake.
                 stamp = 0
@@ -268,7 +270,7 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
                 continue
             if not start <= stamp <= end:
                 continue
-            if key not in retained:
+            if key not in retained or key in unsupported:
                 stats["filtered"] += 1
                 continue
             stats["retained"] += 1
@@ -285,8 +287,11 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
         # A chunk may contain attachments. Do not retain them across iterations.
         if items:
             del item
-        del raw, parsed, items
+        unsupported.difference_update(retained)
+        del raw, items
     if not stats["truncated"]:
+        if unsupported:
+            raise ValueError
         clipcontext._check_count(archive, len(seen))
     if _signature(path.lstat()) != _signature(st) or any(
         _signature((chunks / name).lstat()) != version for name, version in checked.items()
