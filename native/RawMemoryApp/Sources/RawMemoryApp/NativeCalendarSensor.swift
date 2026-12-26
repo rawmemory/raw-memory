@@ -12,7 +12,6 @@ struct CalendarSyncResult {
     let existing: Int
     let calendarAuthorized: Bool
     let remindersAuthorized: Bool
-    let privacyTier: String
     let note: String
     let calendarsScanned: [String]
     let reminderListsScanned: [String]
@@ -31,7 +30,6 @@ struct CalendarSyncResult {
             "existing": existing,
             "calendarAuthorized": calendarAuthorized,
             "remindersAuthorized": remindersAuthorized,
-            "privacyTier": privacyTier,
             "note": note,
             "calendarsScanned": calendarsScanned,
             "reminderListsScanned": reminderListsScanned,
@@ -42,8 +40,9 @@ struct CalendarSyncResult {
 }
 
 /// Strictly read-only native macOS EventKit collector for Apple Calendar & Reminders (`calendar.local`).
-/// Defaults to `local_only` so OS read permission never silently grants Agent visibility.
+/// Calendar data is available to connected local clients and excluded from remote access.
 final class NativeCalendarSensor {
+    static let capturePrivacy: [String: Any] = ["tier": "shareable", "device_bound": true]
     private static let maxCalendarEvents = 500
     private static let maxReminders = 250
 
@@ -99,18 +98,16 @@ final class NativeCalendarSensor {
         daysAhead: Int = 14,
         includeReminders: Bool = true,
         promptIfNeeded: Bool = true,
-        defaultPrivacyTier: String = "local_only",
         includeSubscriptions: Bool = false
     ) async -> CalendarSyncResult {
-        let effectiveTier = (defaultPrivacyTier == "shareable") ? "shareable" : "local_only"
         let calStatusNow = PermissionsManager.isAuthorized(EKEventStore.authorizationStatus(for: .event))
         let remStatusNow = PermissionsManager.isAuthorized(EKEventStore.authorizationStatus(for: .reminder))
         let syncedAtMs = Int64(Date().timeIntervalSince1970 * 1000.0)
 
-        if isPaused() {
-            return CalendarSyncResult(
+        func skipped(_ status: String, _ note: String) -> CalendarSyncResult {
+            CalendarSyncResult(
                 ok: false,
-                status: "privacy_paused",
+                status: status,
                 calendarCount: 0,
                 reminderCount: 0,
                 calendarTruncated: 0,
@@ -119,8 +116,7 @@ final class NativeCalendarSensor {
                 existing: 0,
                 calendarAuthorized: calStatusNow,
                 remindersAuthorized: remStatusNow,
-                privacyTier: effectiveTier,
-                note: "当前处于隐私暂停期间，已跳过日历与提醒同步",
+                note: note,
                 calendarsScanned: [],
                 reminderListsScanned: [],
                 skippedSubscriptionCalendars: 0,
@@ -128,6 +124,19 @@ final class NativeCalendarSensor {
             )
         }
 
+        func paused() -> CalendarSyncResult {
+            skipped("privacy_paused", "已暂停采集，跳过日历与提醒同步。")
+        }
+        if isPaused() { return paused() }
+        let health = await engine.fetchHealth()
+        guard health.ok else {
+            return skipped("engine_error", "本地引擎暂时不可用，请恢复连接后再同步。")
+        }
+        // Older engines ignore unknown event fields. Never send them calendar records.
+        guard health.deviceBoundSupported else {
+            return skipped("upgrade_required", "请先升级并重启本地引擎，再同步日历与提醒。")
+        }
+        if isPaused() { return paused() }
         let calOK = await requestCalendarAccess(promptIfNeeded: promptIfNeeded)
         let remOK = includeReminders
             ? await requestRemindersAccess(promptIfNeeded: promptIfNeeded)
@@ -152,7 +161,6 @@ final class NativeCalendarSensor {
                 existing: 0,
                 calendarAuthorized: calOK,
                 remindersAuthorized: remOK,
-                privacyTier: effectiveTier,
                 note: hint,
                 calendarsScanned: [],
                 reminderListsScanned: [],
@@ -179,7 +187,6 @@ final class NativeCalendarSensor {
             let (calPayloads, trunc, scannedCals, skippedSubs) = fetchCalendarEvents(
                 daysBack: daysBack,
                 daysAhead: daysAhead,
-                privacyTier: effectiveTier,
                 includeSubscriptions: includeSubscriptions
             )
             calCount = calPayloads.count
@@ -190,7 +197,7 @@ final class NativeCalendarSensor {
         }
 
         if includeReminders && remOK {
-            let (remPayloads, trunc, scannedLists) = await fetchIncompleteReminders(privacyTier: effectiveTier)
+            let (remPayloads, trunc, scannedLists) = await fetchIncompleteReminders()
             remCount = remPayloads.count
             remTruncated = trunc
             reminderListsScanned = scannedLists
@@ -213,7 +220,6 @@ final class NativeCalendarSensor {
                 existing: 0,
                 calendarAuthorized: calOK,
                 remindersAuthorized: remOK,
-                privacyTier: effectiveTier,
                 note: note,
                 calendarsScanned: calendarsScanned,
                 reminderListsScanned: reminderListsScanned,
@@ -222,6 +228,7 @@ final class NativeCalendarSensor {
             )
         }
 
+        if isPaused() { return paused() }
         let ingest = await engine.ingestBatchWithStats(rawEvents, chunkSize: 100)
         if !ingest.ok {
             return CalendarSyncResult(
@@ -235,7 +242,6 @@ final class NativeCalendarSensor {
                 existing: ingest.existing,
                 calendarAuthorized: calOK,
                 remindersAuthorized: remOK,
-                privacyTier: effectiveTier,
                 note: "已读取 \(calCount) 条日程 / \(remCount) 条提醒，但写入本地引擎失败（请确认 :\(engine.port) 在线）",
                 calendarsScanned: calendarsScanned,
                 reminderListsScanned: reminderListsScanned,
@@ -248,8 +254,7 @@ final class NativeCalendarSensor {
         if calTruncated > 0 { truncParts.append("日程超上限略过 \(calTruncated) 条") }
         if remTruncated > 0 { truncParts.append("提醒超上限略过 \(remTruncated) 条") }
         let truncSuffix = truncParts.isEmpty ? "" : "（\(truncParts.joined(separator: "，"))）"
-        let tierNote = effectiveTier == "local_only" ? " · 默认仅本机私密" : ""
-        let note = "系统日历同步完成 · 扫描 \(calendarsScanned.count) 个日历、\(reminderListsScanned.count) 个提醒清单，读取 \(calCount) 条日程、\(remCount) 条提醒（新增 \(ingest.created) 条，已有 \(ingest.existing) 条）\(tierNote)\(skippedSubNote)\(truncSuffix)"
+        let note = "系统日历同步完成 · 扫描 \(calendarsScanned.count) 个日历、\(reminderListsScanned.count) 个提醒清单，读取 \(calCount) 条日程、\(remCount) 条提醒（新增 \(ingest.created) 条，已有 \(ingest.existing) 条）\(skippedSubNote)\(truncSuffix)。新记录可供你手动连接的本机 Agent 使用。"
         return CalendarSyncResult(
             ok: true,
             status: "ok",
@@ -261,7 +266,6 @@ final class NativeCalendarSensor {
             existing: ingest.existing,
             calendarAuthorized: calOK,
             remindersAuthorized: remOK,
-            privacyTier: effectiveTier,
             note: note,
             calendarsScanned: calendarsScanned,
             reminderListsScanned: reminderListsScanned,
@@ -273,7 +277,6 @@ final class NativeCalendarSensor {
     private func fetchCalendarEvents(
         daysBack: Int,
         daysAhead: Int,
-        privacyTier: String,
         includeSubscriptions: Bool
     ) -> ([[String: Any]], Int, [String], Int) {
         let clampedBack = max(1, min(365, daysBack))
@@ -372,16 +375,14 @@ final class NativeCalendarSensor {
                 ],
                 "context": ctx,
                 "provenance": prov,
-                "privacy": [
-                    "tier": privacyTier,
-                ],
+                "privacy": Self.capturePrivacy,
             ]
             out.append(payload)
         }
         return (out, truncated, scannedNames, skippedSubCount)
     }
 
-    private func fetchIncompleteReminders(privacyTier: String) async -> ([[String: Any]], Int, [String]) {
+    private func fetchIncompleteReminders() async -> ([[String: Any]], Int, [String]) {
         let allLists = store.calendars(for: .reminder)
         var scannedListSet = Set(allLists.map {
             let trimmed = $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -456,9 +457,7 @@ final class NativeCalendarSensor {
                     "connector": "rawmemory-native-eventkit",
                     "source_id": "rem:\(rid)",
                 ],
-                "privacy": [
-                    "tier": privacyTier,
-                ],
+                "privacy": Self.capturePrivacy,
             ]
             out.append(payload)
         }

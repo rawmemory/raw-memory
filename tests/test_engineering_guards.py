@@ -265,7 +265,14 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     assert eng_swift.count("connectionProxyDictionary = [:]") >= 2
     assert "EKEventStore" in cal_swift
     assert "requestFullAccessToEvents" in cal_swift
-    assert 'defaultPrivacyTier: String = "local_only"' in cal_swift
+    assert "defaultPrivacyTier" not in cal_swift + wb_swift + state_swift
+    assert '["tier": "shareable", "device_bound": true]' in cal_swift
+    assert cal_swift.count('"privacy": Self.capturePrivacy') == 2
+    assert cal_swift.index("guard health.deviceBoundSupported") < cal_swift.index("let calOK = await")
+    assert 'EngineHealth.reportsDeviceBoundSupport(obj["device_bound_supported"])' in eng_swift
+    assert 'guard health.ok, health.deviceBoundSupported, canContactWorkbench' in eng_swift
+    assert 'Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: meta.title)' in focus_swift
+    assert "filter(Self.canReplay)" in focus_swift
     assert "calendarTruncated" in cal_swift
     assert "has_due_date" in cal_swift
     assert "focus_pending_queue.json" in focus_swift
@@ -298,6 +305,8 @@ def test_core_platform_neutrality_and_macos_shell_guards() -> None:
     menubar_swift = (_REPO_ROOT / "native/RawMemoryApp/Sources/RawMemoryApp/MenuBarView.swift").read_text(
         encoding="utf-8"
     )
+    assert "onTogglePrivacy" not in menubar_swift
+    assert "toggleRecentEventPrivacy" not in state_swift
     assert "blindDelegateArmed" in menubar_swift
     assert "lockVault(fullLock: true)" in menubar_swift
     assert "enableBlindDelegate(passphrase: nil)" in menubar_swift

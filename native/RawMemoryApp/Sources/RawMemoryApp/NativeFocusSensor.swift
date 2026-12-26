@@ -94,9 +94,8 @@ final class NativeFocusSensor {
         "incognito", "inprivate", "private browsing", "无痕", "隐私浏览",
         "password", "密码", "passkey", "私钥", "助记词", "seed phrase",
     ]
-    // Shift-left single-layer gate (REC-319): match sensitive email/SMS/banking/wallet apps
-    // precisely by bundle ID or exact app name — never via a broad `"chat"` substring that
-    // quarantined everyday AI assistants and desktop collaboration apps into `local_only`.
+    // Skip sensitive apps precisely. Everyday chat assistants and collaboration tools
+    // must not be dropped just because the app name contains "chat".
     private static let sensitiveWindowBundleIDs: Set<String> = [
         "com.apple.mail",
         "com.microsoft.outlook",
@@ -204,7 +203,8 @@ final class NativeFocusSensor {
         return (idle.isFinite && idle >= 0) ? idle : 0
     }
 
-    private static func isBlockedWindow(appName: String, bundleID: String, windowTitle: String) -> Bool {
+    static func isBlockedWindow(appName: String, bundleID: String, windowTitle: String) -> Bool {
+        if isSensitiveWindowApp(appName: appName, bundleID: bundleID) { return true }
         let exactName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if blockedExactAppNames.contains(exactName) {
             return true
@@ -455,6 +455,10 @@ final class NativeFocusSensor {
         let pid = app.processIdentifier
         let appName = app.localizedName ?? ""
         let bundleID = app.bundleIdentifier ?? ""
+        if Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: preloadedMeta?.title ?? "") {
+            resetActiveSessionState()
+            return
+        }
         let trustedNow = preloadedMeta?.accessibilityTrusted ?? AXIsProcessTrusted()
 
         activeAppName = appName
@@ -482,6 +486,10 @@ final class NativeFocusSensor {
             let meta = Self.readFrontWindowMetadataOffMain(pid: pid, appName: appName, bundleID: bundleID)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sessionGeneration == gen else { return }
+                if Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: meta.title) {
+                    self.resetActiveSessionState()
+                    return
+                }
                 self.activeAccessibilityTrusted = meta.accessibilityTrusted
                 self.activeWindowTitle = meta.title
                 self.activeDocumentPath = meta.document?.path ?? ""
@@ -599,6 +607,14 @@ final class NativeFocusSensor {
 
     private func resetActiveSessionState() {
         sessionGeneration &+= 1
+        activeAppName = ""
+        activeBundleID = ""
+        activePID = 0
+        activeWindowTitle = ""
+        activeDocumentPath = ""
+        activeDocumentName = ""
+        activeDocumentExt = ""
+        activeDocumentProject = ""
         sessionStartMs = 0
         lastTickMs = 0
         lastIdleSec = 0
@@ -789,6 +805,10 @@ final class NativeFocusSensor {
                 let meta = Self.readFrontWindowMetadataOffMain(pid: pid, appName: appName, bundleID: bundleID)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.sessionGeneration == gen, self.sessionStartMs > 0 else { return }
+                    if Self.isBlockedWindow(appName: appName, bundleID: bundleID, windowTitle: meta.title) {
+                        self.resetActiveSessionState()
+                        return
+                    }
                     self.activeAccessibilityTrusted = meta.accessibilityTrusted
                     let newDocPath = meta.document?.path ?? ""
                     let hadMetadata = !self.activeWindowTitle.isEmpty || !self.activeDocumentPath.isEmpty
@@ -878,7 +898,6 @@ final class NativeFocusSensor {
             return nil
         }
 
-        let isSensitiveApp = Self.isSensitiveWindowApp(appName: activeAppName, bundleID: activeBundleID)
         let dwellSec = (Double(activeDwellMs) / 1000.0 * 10.0).rounded() / 10.0
         let docLabel = activeDocumentName.isEmpty ? activeDocumentPath : activeDocumentName
         let title: String
@@ -938,10 +957,7 @@ final class NativeFocusSensor {
                 "source_id": sourceID,
                 "locator": "window://\(activeBundleID.isEmpty ? activeAppName : activeBundleID)#\(sessionStartMs)",
             ],
-            "privacy": [
-                "tier": isSensitiveApp ? "local_only" : "shareable",
-                "pii_tags": isSensitiveApp ? ["sensitive_app"] : [],
-            ],
+            "privacy": ["tier": "shareable"],
         ]
         if let inferredProject = Self.inferProjectFromWindow(
             appName: activeAppName,
@@ -1023,12 +1039,25 @@ final class NativeFocusSensor {
         }
     }
 
+    // Apply current exclusions before retrying older queued payloads. Never upgrade them.
+    static func canReplay(_ payload: [String: Any]) -> Bool {
+        guard (payload["source"] as? String) == "window",
+              (payload["kind"] as? String) == "window_focus",
+              let privacy = payload["privacy"] as? [String: Any],
+              privacy["tier"] as? String == "shareable",
+              let context = payload["context"] as? [String: Any],
+              let app = context["app_name"] as? String, !app.isEmpty,
+              let bundle = context["app_bundle"] as? String,
+              let title = context["window_title"] as? String else { return false }
+        return !isBlockedWindow(appName: app, bundleID: bundle, windowTitle: title)
+    }
+
     private func loadSpoolFromDisk() {
         guard FileManager.default.fileExists(atPath: spoolFileURL.path),
               let data = try? Data(contentsOf: spoolFileURL),
               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         else { return }
-        pendingQueue = Array(arr.suffix(200)).map { payload in
+        pendingQueue = arr.suffix(200).filter(Self.canReplay).map { payload in
             let seq = nextQueueSeq
             nextQueueSeq &+= 1
             return QueuedFocusEvent(seq: seq, payload: payload)

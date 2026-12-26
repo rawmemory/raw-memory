@@ -27,5 +27,9 @@ let package = Package(
                 .linkedFramework("WebKit"),
             ]
         ),
+        .testTarget(
+            name: "RawMemoryAppTests",
+            dependencies: ["RawMemoryApp"]
+        ),
     ]
 )

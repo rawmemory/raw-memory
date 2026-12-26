@@ -368,7 +368,7 @@ final class AppState: ObservableObject {
             pulse.recent = []
             periodicRefresh(mode: "full", checkSystemState: true)
         } else {
-            // Clear cached recent titles on close so items locked to local_only while closed can never flash on reopen.
+            // Drop cached titles on close so revoked records cannot flash on reopen.
             refreshEpoch += 1
             pulse.recent = []
         }
@@ -507,7 +507,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyPulsePayload(_ p: MenuBarPulse, mode: String, epoch: Int) {
-        // Drop responses initiated before a privacy mutation or popover close/reopen boundary.
+        // Drop responses initiated before the popover closed.
         guard epoch == refreshEpoch else { return }
         var next = p
         if mode == "lite" || !isPopoverVisible {
@@ -634,21 +634,6 @@ final class AppState: ObservableObject {
                 self.engineOnline = false
                 self.engineHostMode = "offline"
                 self.statusNote = "本地引擎暂时不可达，正在持续自动重试…"
-            }
-        }
-    }
-
-    func toggleRecentEventPrivacy(_ item: PulseRecentItem) {
-        let nextTier = item.isLocalOnly ? "shareable" : "local_only"
-        // Advance epoch immediately so any pre-mutation in-flight response cannot restore old plaintext.
-        refreshEpoch += 1
-        if nextTier == "local_only" {
-            pulse.recent.removeAll { $0.id == item.id }
-        }
-        Task {
-            let ok = await engine.setEventPrivacy(eventId: item.id, tier: nextTier)
-            if ok {
-                await self.applyPulseRefresh(mode: "full")
             }
         }
     }
@@ -849,8 +834,7 @@ final class AppState: ObservableObject {
                 daysBack: 30,
                 daysAhead: 14,
                 includeReminders: includeReminders,
-                promptIfNeeded: false,
-                defaultPrivacyTier: "local_only"
+                promptIfNeeded: false
             )
         }
     }
@@ -860,7 +844,6 @@ final class AppState: ObservableObject {
         daysAhead: Int = 14,
         includeReminders: Bool = true,
         promptIfNeeded: Bool = true,
-        defaultPrivacyTier: String = "local_only",
         includeSubscriptions: Bool = false
     ) async -> CalendarSyncResult {
         // Serialize EventKit access so overlapping periodic/manual syncs never race on EKEventStore.reset().
@@ -883,7 +866,6 @@ final class AppState: ObservableObject {
                 existing: 0,
                 calendarAuthorized: permissions.calendar,
                 remindersAuthorized: permissions.reminders,
-                privacyTier: defaultPrivacyTier,
                 note: "系统日历同步组件尚未初始化",
                 calendarsScanned: [],
                 reminderListsScanned: [],
@@ -905,7 +887,6 @@ final class AppState: ObservableObject {
                 daysAhead: daysAhead,
                 includeReminders: includeReminders,
                 promptIfNeeded: promptIfNeeded,
-                defaultPrivacyTier: defaultPrivacyTier,
                 includeSubscriptions: includeSubscriptions
             )
         }
@@ -1136,8 +1117,7 @@ final class AppState: ObservableObject {
                     daysBack: 30,
                     daysAhead: 14,
                     includeReminders: self.permissions.reminders,
-                    promptIfNeeded: false,
-                    defaultPrivacyTier: "local_only"
+                    promptIfNeeded: false
                 )
                 if !calRes.ok { failed.append("日历") }
             }

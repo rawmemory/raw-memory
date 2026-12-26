@@ -400,7 +400,6 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                     ?? Int((body["daysAhead"] as? Double) ?? 14)
                 let includeReminders = (body["includeReminders"] as? Bool) ?? true
                 let promptIfNeeded = (body["promptIfNeeded"] as? Bool) ?? true
-                let defaultTier = (body["defaultPrivacyTier"] as? String) ?? "local_only"
                 let includeSubscriptions = (body["includeSubscriptions"] as? Bool) ?? false
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -409,7 +408,6 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                         daysAhead: daysAhead,
                         includeReminders: includeReminders,
                         promptIfNeeded: promptIfNeeded,
-                        defaultPrivacyTier: defaultTier,
                         includeSubscriptions: includeSubscriptions
                     )
                     var payload = res.toDictionary()

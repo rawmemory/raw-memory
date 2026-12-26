@@ -762,9 +762,9 @@ struct MenuBarView: View {
                         AgentEmptyStatusRow(
                             dotColor: palette.inkMuted,
                             text: ag.installedCount > 0
-                                ? "发现 \(ag.installedCount) 个本机 AI 客户端可一键接入"
-                                : "暂未检测到已接入的 AI 客户端",
-                            cta: "去接入",
+                                ? "选择要连接的本机 Agent（共 \(ag.installedCount) 个）"
+                                : "手动连接本机 Agent 即可使用已采集内容",
+                            cta: "连接",
                             palette: palette
                         ) {
                             openWorkbench(route: "agents")
@@ -983,7 +983,7 @@ struct MenuBarView: View {
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkSecondary)
                         Spacer()
-                        Text("点锁即时切换私密")
+                        Text("点击查看来源")
                             .font(.system(size: 9.5))
                             .foregroundStyle(palette.inkMuted)
                     }
@@ -1000,8 +1000,7 @@ struct MenuBarView: View {
                             item: item,
                             freshness: relativeTimeLabel(item.tStart),
                             palette: palette,
-                            onOpen: { openWorkbench(route: item.route) },
-                            onTogglePrivacy: { state.toggleRecentEventPrivacy(item) }
+                            onOpen: { openWorkbench(route: item.route) }
                         )
                         if idx < state.pulse.recent.count - 1 {
                             Rectangle()
@@ -1536,7 +1535,6 @@ private struct RecentCaptureRow: View {
     let freshness: String
     let palette: MenuBarPalette
     let onOpen: () -> Void
-    let onTogglePrivacy: () -> Void
     @State private var hovered = false
 
     private var sourceIcon: String {
@@ -1572,25 +1570,16 @@ private struct RecentCaptureRow: View {
                     }
 
                     Spacer(minLength: 4)
+                    Image(systemName: item.masked ? "eye.slash" : "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.inkMuted)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            Button(action: onTogglePrivacy) {
-                Image(systemName: item.isLocalOnly ? "lock.fill" : "lock.open")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(item.isLocalOnly ? palette.amber : palette.inkMuted)
-                    .frame(width: 22, height: 22)
-                    .background(
-                        item.isLocalOnly
-                            ? palette.amber.opacity(0.13)
-                            : (hovered ? palette.surfaceSubtle : Color.clear),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help(item.isLocalOnly ? "仅本机私密（点击放行给 Agent）" : "已放行 Agent（点击立刻锁回仅本机）")
+            .accessibilityHint("在工作台查看来源")
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 6)

@@ -426,13 +426,14 @@ def test_p2_1_standalone_port_probe_no_reuseaddr_ipv6_and_toctou_guard() -> None
     assert 'hostMode: "conflict"' in health_fn
     assert health_fn.count('self.setHostMode("conflict")') >= 2
 
+    assert "func setEventPrivacy(" not in engine_swift
+    assert "api/channels/source/event/privacy" not in engine_swift
     for http_sig in (
         "func isConnectorEnabled(_ sourceNamespace: String) async -> Bool",
         "func fetchChannelCounts() async -> ChannelCountsSummary?",
         'func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full")',
         "func checkAppUpdate(force: Bool = false) async -> PulseAppUpdate?",
         "func dismissAppUpdate(version: String) async -> PulseAppUpdate?",
-        "func setEventPrivacy(eventId: String, tier: String) async -> Bool",
         "func startPluginDaemon(pluginId: String) async -> Bool",
         "func stopPluginDaemon(pluginId: String) async -> Bool",
         "func testAgentMCPHandshake() async -> AgentHandshakeResult",

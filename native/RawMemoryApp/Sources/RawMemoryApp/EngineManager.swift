@@ -17,6 +17,13 @@ struct EngineHealth {
     let hostMode: String
     let pid: Int?
     let service: String
+    var deviceBoundSupported = false
+
+    static func reportsDeviceBoundSupport(_ capability: Any?) -> Bool {
+        guard let value = capability as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
+    }
 }
 
 struct BatchIngestStats {
@@ -54,11 +61,8 @@ struct PulseRecentItem: Identifiable, Sendable {
     let kind: String
     let title: String
     let masked: Bool
-    let privacyTier: String
     let tStart: Int64
     let route: String
-
-    var isLocalOnly: Bool { privacyTier == "local_only" }
 }
 
 struct PulseAgentClient: Identifiable, Sendable {
@@ -250,7 +254,7 @@ final class EngineManager {
         }
     }
 
-    init(dataDir: URL? = nil, port: Int = 8765) {
+    init(dataDir: URL? = nil, port: Int = 8765, session: URLSession? = nil) {
         if let custom = dataDir {
             self.dataDir = custom
         } else if let env = ProcessInfo.processInfo.environment["CONTEXT_HUB_DATA_DIR"], !env.isEmpty {
@@ -264,7 +268,7 @@ final class EngineManager {
         cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 4.0
         cfg.timeoutIntervalForResource = 10.0
-        self.session = URLSession(configuration: cfg)
+        self.session = session ?? URLSession(configuration: cfg)
         let syncCfg = URLSessionConfiguration.ephemeral
         syncCfg.connectionProxyDictionary = [:]
         syncCfg.timeoutIntervalForRequest = 30.0
@@ -344,7 +348,11 @@ final class EngineManager {
                 guard current else { return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "") }
             }
             self.setHostMode(mode)
-            return EngineHealth(ok: true, hostMode: mode, pid: pid, service: service)
+            return EngineHealth(
+                ok: true, hostMode: mode, pid: pid, service: service,
+                deviceBoundSupported: service == "raw-memory-workbench"
+                    && EngineHealth.reportsDeviceBoundSupport(obj["device_bound_supported"])
+            )
         } catch {
             return EngineHealth(ok: false, hostMode: "offline", pid: nil, service: "")
         }
@@ -1417,14 +1425,14 @@ final class EngineManager {
             if let rArr = obj["recent"] as? [[String: Any]] {
                 out.recent = rArr.compactMap { row in
                     guard let rid = row["id"] as? String else { return nil }
+                    let masked = row["masked"] as? Bool ?? true
                     return PulseRecentItem(
                         id: rid,
                         source: row["source"] as? String ?? "",
                         sourceLabel: row["source_label"] as? String ?? "",
                         kind: row["kind"] as? String ?? "",
-                        title: row["title"] as? String ?? "",
-                        masked: row["masked"] as? Bool ?? false,
-                        privacyTier: row["privacy_tier"] as? String ?? "local_only",
+                        title: masked ? "受限记录，内容已隐藏" : (row["title"] as? String ?? ""),
+                        masked: masked,
                         tStart: (row["t_start"] as? NSNumber)?.int64Value ?? 0,
                         route: row["route"] as? String ?? "today"
                     )
@@ -1482,21 +1490,6 @@ final class EngineManager {
             return Self.parseAppUpdate(obj)
         } catch {
             return nil
-        }
-    }
-
-    func setEventPrivacy(eventId: String, tier: String) async -> Bool {
-        guard canContactWorkbench else { return false }
-        let url = baseURL.appendingPathComponent("api/channels/source/event/privacy")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["event_id": eventId, "tier": tier])
-        do {
-            let (_, resp) = try await syncSession.data(for: req)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
-        } catch {
-            return false
         }
     }
 
@@ -1600,6 +1593,14 @@ final class EngineManager {
             let end = min(idx + max(1, chunkSize), events.count)
             let slice = Array(events[idx..<end])
             idx = end
+
+            // Recheck after a service restart, before sending any device-bound contents.
+            if slice.contains(where: { ($0["privacy"] as? [String: Any])?["device_bound"] as? Bool == true }) {
+                let health = await fetchHealth()
+                guard health.ok, health.deviceBoundSupported, canContactWorkbench else {
+                    return BatchIngestStats(ok: false, created: totalCreated, existing: totalExisting)
+                }
+            }
 
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
