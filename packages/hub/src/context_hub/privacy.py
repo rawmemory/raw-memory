@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
@@ -124,11 +125,67 @@ API_KEY_PROVIDER_HINTS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Single-pass O(N) ReDoS-free PEM & PGP private/secret key block pattern (case-insensitive).
+# Covers RSA/EC/DSA/OPENSSH/ENCRYPTED/PGP PRIVATE KEY & SECRET KEY blocks: multi-line,
+# single-line (space-separated or glued), JSON/env escaped `\n`, AND truncated blocks without END.
+_PEM_BEGIN_HEADER = (
+    r"-{4,5}[ \t]*+BEGIN[ \t]++"
+    r"(?:(?!(?:PRIVATE|SECRET)[ \t]++KEY)[A-Z0-9][A-Z0-9_-]{0,23}[ \t]++){0,6}"
+    r"(?:PRIVATE|SECRET)[ \t]++KEY(?:[ \t]++BLOCK)?[ \t]*+-{4,5}"
+)
+_PEM_END_MARKER = (
+    r"-{4,5}[ \t]*+END[ \t]++"
+    r"(?:(?!(?:PRIVATE|SECRET)[ \t]++KEY)[A-Z0-9][A-Z0-9_-]{0,23}[ \t]++){0,6}"
+    r"(?:PRIVATE|SECRET)[ \t]++KEY(?:[ \t]++BLOCK)?[ \t]*+-{4,5}"
+)
+_PEM_LINE_SEP = r"[ \t]*+(?:\r\n|\n|\r|\\r\\n|\\n)[ \t]*+"
+_PEM_ARMOR_HEADERS = (
+    r"(?:[ \t]*+(?:"
+    r"(?:\r\n|\n|\r)[ \t]*+(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset|Subject|Cipher|MAC|KDF|X-[A-Za-z0-9-]{1,24}):[ \t]*+[^\r\n]{1,200}"
+    r"|(?:\\r\\n|\\n)[ \t]*+(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset|Subject|Cipher|MAC|KDF|X-[A-Za-z0-9-]{1,24}):[ \t]*+[^\r\n\"'\\]{1,200}"
+    r"))*+"
+)
+_PEM_NEWLINE_B64_CHUNK = (
+    r"(?:=[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{4,}+={0,2}|[A-Za-z0-9+/]{2,3}={1,2})"
+    r"(?=[ \t]*+(?:\r\n|\n|\r|\\r\\n|\\n|[\"'}\])`<>]|…|\.{3}|$))"
+)
+_PEM_INLINE_B64_CHUNK = (
+    r"(?:=[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{16,}+={0,2}|[A-Za-z0-9+/]{2,}+={1,2}"
+    r"|(?=[a-z]*+[A-Z0-9+/])[A-Za-z0-9+/]{4,}+={0,2})"
+    r"(?=[ \t\"'\r\n}\]),;`<>]|\\r?\\n|-{4,5}|…|\.{3}|$)"
+)
+_PEM_PRIVATE_KEY_RE = re.compile(
+    _PEM_BEGIN_HEADER
+    + _PEM_ARMOR_HEADERS
+    + r"(?>"
+    + r"(?:" + _PEM_LINE_SEP + r"){1,2}" + _PEM_NEWLINE_B64_CHUNK
+    + r"(?:" + _PEM_LINE_SEP + _PEM_NEWLINE_B64_CHUNK + r")*+"
+    + r"|"
+    + r"[ \t]*+" + _PEM_INLINE_B64_CHUNK + r"(?:[ \t]++" + _PEM_INLINE_B64_CHUNK + r")*+"
+    + r")?+"
+    + r"(?>"
+    + r"(?:" + _PEM_LINE_SEP + r"){1,2}" + _PEM_END_MARKER
+    + r"|"
+    + r"[ \t]*+" + _PEM_END_MARKER
+    + r")?+",
+    re.I,
+)
+
 # High-confidence secret detectors: never allow raw secrets to become shareable
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     *API_KEY_PATTERNS,
-    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("private_key", _PEM_PRIVATE_KEY_RE),
     ("bearer_jwt", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])")),
+    (
+        "basic_auth",
+        re.compile(
+            r"(?<![A-Za-z0-9_-])(?:proxy[-_])?authorization[*_`~\"']{0,4}[ \t]*+[:=：][ \t]*+"
+            r"(?:[*_`~\"']{1,4}[ \t]*+)?basic[ \t]++[*_`~\"']{0,4}"
+            r"(?!(?-i:[a-z]++)(?![A-Za-z0-9+/=]))"
+            r"[A-Za-z0-9+/=]{12,}+(?![A-Za-z0-9+/=])",
+            re.I,
+        ),
+    ),
 ]
 
 # Broader structural detectors for outbound evidence redaction & Wiki-First lint hygiene.
@@ -416,12 +473,28 @@ def privacy_is_locked(privacy: dict[str, Any]) -> bool:
     )
 
 
+def _extract_cf_chars(text: str) -> list[str]:
+    """Return unique Unicode Format (`Cf`) characters in `text` (O(1) fast path on ASCII)."""
+    if not text or text.isascii():
+        return []
+    return [ch for ch in set(text) if ord(ch) >= 0x80 and unicodedata.category(ch) == "Cf"]
+
+
+def _strip_unicode_cf(text: str) -> str:
+    """Remove all Unicode Format (`Cf`) invisible characters (ZWSP, ZWNJ, ZWJ, BOM, WJ, bidi, tags)."""
+    cf_chars = _extract_cf_chars(text)
+    if not cf_chars:
+        return text
+    return text.translate(str.maketrans("", "", "".join(cf_chars)))
+
+
 def detect_secrets(text: str) -> list[str]:
     if not text:
         return []
+    scan = _strip_unicode_cf(text)
     found: list[str] = []
     for tag, pattern in SECRET_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(scan):
             found.append(tag)
     return found
 
@@ -433,10 +506,11 @@ def extract_high_confidence_api_keys(text: str, *, max_keys: int = 5) -> list[di
     """
     if not text:
         return []
+    scan = _strip_unicode_cf(text)
     cap = max(1, int(max_keys))
     matches: list[tuple[int, int, str, str]] = []
     for tag, pattern in API_KEY_PATTERNS:
-        for m in pattern.finditer(text):
+        for m in pattern.finditer(scan):
             val = m.group(0).strip()
             if val:
                 matches.append((m.start(), m.end(), tag, val))
@@ -488,9 +562,10 @@ def detect_outbound_sensitive(text: str) -> list[str]:
     """Detect broader sensitive patterns (keys, private IPs, emails, phones, USCC, passcodes)."""
     if not text:
         return []
+    scan = _strip_unicode_cf(text)
     found: list[str] = []
     for tag, pattern in OUTBOUND_SENSITIVE_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(scan):
             found.append(tag)
     return found
 
@@ -499,17 +574,89 @@ def redact_sensitive_text(text: str) -> tuple[str, list[str]]:
     """Redact structural secrets & PII spans in outbound evidence text.
 
     Returns `(redacted_text, matched_tags)` while preserving surrounding semantic context.
+    Unicode Format (`Cf`) characters inserted inside secrets cannot evade redaction, while
+    unrelated `Cf` characters (such as ZWJ emoji sequences in normal prose) stay intact.
     """
     if not text:
         return text, []
-    out = text
-    matched: list[str] = []
+    cf_chars = _extract_cf_chars(text)
+    if not cf_chars:
+        out = text
+        matched: list[str] = []
+        for tag, pattern in OUTBOUND_SENSITIVE_PATTERNS:
+            new_out, count = pattern.subn(f"[REDACTED:{tag}]", out)
+            if count:
+                matched.append(tag)
+                out = new_out
+        return out, matched
+
+    cf_set = set(cf_chars)
+    cur_text = text
+    cur_stripped = text.translate(str.maketrans("", "", "".join(cf_chars)))
+    orig_indices: list[int] | None = None
+    matched = []
+
     for tag, pattern in OUTBOUND_SENSITIVE_PATTERNS:
-        new_out, count = pattern.subn(f"[REDACTED:{tag}]", out)
-        if count:
-            matched.append(tag)
-            out = new_out
-    return out, matched
+        if orig_indices is None and len(cur_stripped) == len(cur_text):
+            new_out, count = pattern.subn(f"[REDACTED:{tag}]", cur_text)
+            if count:
+                matched.append(tag)
+                cur_text = new_out
+                cur_stripped = new_out
+            continue
+
+        spans = [(m.start(), m.end()) for m in pattern.finditer(cur_stripped)]
+        if not spans:
+            continue
+
+        if orig_indices is None:
+            orig_indices = [i for i, ch in enumerate(cur_text) if ch not in cf_set]
+
+        repl = f"[REDACTED:{tag}]"
+        repl_len = len(repl)
+        matched.append(tag)
+
+        new_text_parts: list[str] = []
+        new_stripped_parts: list[str] = []
+        new_orig_indices: list[int] = []
+        prev_o = 0
+        prev_s = 0
+        new_text_pos = 0
+
+        for s_start, s_end in spans:
+            if s_end <= s_start:
+                continue
+            o_start = orig_indices[s_start]
+            o_end = orig_indices[s_end - 1] + 1
+
+            if o_start > prev_o:
+                new_text_parts.append(cur_text[prev_o:o_start])
+            if s_start > prev_s:
+                new_stripped_parts.append(cur_stripped[prev_s:s_start])
+                shift = new_text_pos - prev_o
+                new_orig_indices.extend(idx + shift for idx in orig_indices[prev_s:s_start])
+            new_text_pos += o_start - prev_o
+
+            new_text_parts.append(repl)
+            new_stripped_parts.append(repl)
+            new_orig_indices.extend(range(new_text_pos, new_text_pos + repl_len))
+            new_text_pos += repl_len
+
+            prev_o = o_end
+            prev_s = s_end
+
+        if prev_o < len(cur_text):
+            new_text_parts.append(cur_text[prev_o:])
+        if prev_s < len(cur_stripped):
+            new_stripped_parts.append(cur_stripped[prev_s:])
+            shift = new_text_pos - prev_o
+            new_orig_indices.extend(idx + shift for idx in orig_indices[prev_s:])
+
+        cur_text = "".join(new_text_parts)
+        cur_stripped = "".join(new_stripped_parts)
+        orig_indices = None if len(cur_stripped) == len(cur_text) else new_orig_indices
+
+    return cur_text, matched
 
 
 _AGENT_ID = re.compile(r"(?:ev|ep|mem|dec)_[0-7][0-9A-HJKMNP-TV-Z]{25}")
@@ -811,6 +958,40 @@ def _is_hard_sensitive_window_event(event: dict[str, Any]) -> bool:
     return any(tok in title_low for tok in _HARD_PRIVATE_WINDOW_TITLE_TOKENS)
 
 
+def _collect_event_secret_strings(obj: Any, out: list[str], *, max_depth: int = 8) -> None:
+    """Recursively collect scannable string leaves & `key: value` pairs from `content`/`context`."""
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if cur is None or depth > max_depth:
+            continue
+        if isinstance(cur, str):
+            if cur:
+                out.append(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                ks = k if isinstance(k, str) else ""
+                if isinstance(v, str):
+                    if ks and v:
+                        out.append(f"{ks}: {v}")
+                    elif v:
+                        out.append(v)
+                    elif ks:
+                        out.append(ks)
+                else:
+                    if ks:
+                        out.append(ks)
+                    if v is not None and depth < max_depth:
+                        stack.append((v, depth + 1))
+        elif isinstance(cur, (list, tuple)):
+            for item in cur:
+                if isinstance(item, str):
+                    if item:
+                        out.append(item)
+                elif item is not None and depth < max_depth:
+                    stack.append((item, depth + 1))
+
+
 def resolve_privacy_tier(
     event: dict[str, Any],
     rules: list[dict[str, Any]],
@@ -820,23 +1001,9 @@ def resolve_privacy_tier(
     existing_tags = list(dict.fromkeys(privacy.get("pii_tags") or []))
     content = event.get("content") or {}
     context = event.get("context") or {}
-    text_parts = [
-        str(content.get("text") or ""),
-        str(content.get("summary") or ""),
-        str(content.get("title") or ""),
-    ]
-    if event.get("source") == "browser":
-        text_parts.append(str(content.get("note") or ""))
-        text_parts.append(str(context.get("search_query") or ""))
-    elif event.get("source") == "window":
-        text_parts.append(str(context.get("window_title") or ""))
-        text_parts.append(str(context.get("document_path") or ""))
-        text_parts.append(str(context.get("document_name") or ""))
-    for ex in content.get("excerpts") or []:
-        if isinstance(ex, dict) and ex.get("text"):
-            text_parts.append(str(ex["text"]))
-        if event.get("source") == "browser" and isinstance(ex, dict) and ex.get("context"):
-            text_parts.append(str(ex["context"]))
+    text_parts: list[str] = []
+    _collect_event_secret_strings(content, text_parts)
+    _collect_event_secret_strings(context, text_parts)
     combined_text = "\n".join(text_parts)
 
     secret_tags = detect_secrets(combined_text)
