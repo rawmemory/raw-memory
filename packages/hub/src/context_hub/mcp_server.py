@@ -1087,7 +1087,19 @@ def execute_recall(
     q_str = (query or "").strip()
     p_str = store.project_resolver.resolve_scope(project) or ""
 
-    def _attach_knowledge_vault(target: dict[str, Any], remaining_budget: int) -> None:
+    def _without_conflicts(
+        rows: list[dict[str, Any]], overview: Overview | None = None,
+    ) -> list[dict[str, Any]]:
+        if sc != "auto" or p_str or not q_str or not rows:
+            return rows
+        from .md_memory_bridge import conflicts_with_overview
+
+        overview = overview or parse_overview(q_str, (row.get("title") or "" for row in rows))
+        return [row for row in rows if not conflicts_with_overview(overview, row)]
+
+    def _attach_knowledge_vault(
+        target: dict[str, Any], remaining_budget: int, overview: Overview | None = None,
+    ) -> None:
         if remaining_budget <= 0:
             return
         from .knowledge_vault import KnowledgeVaultManager
@@ -1098,6 +1110,11 @@ def execute_recall(
                 project=p_str or None,
                 limit=4,
             )
+            if kv and kv.get("hits"):
+                hits = _without_conflicts(kv["hits"], overview)
+                if not hits:
+                    return
+                kv = {**kv, "hits": hits}
             trimmed = _trim_knowledge_vault_to_budget(kv, remaining_budget)
             if trimmed:
                 target["knowledge_vault"] = trimmed
@@ -1309,7 +1326,9 @@ def execute_recall(
     from .md_memory_bridge import is_markdown_memory_active
 
     rel_cand = _fetch_compact_relations(q_str or None, p_str or None, limit=10)
-    browser_cand = _fetch_browser_context(q_str or None, p_str or None, limit=4)
+    # A neighbouring page must not earn a strong-match reserve before
+    # any of the requested project's evidence has been budgeted.
+    browser_cand = _without_conflicts(_fetch_browser_context(q_str or None, p_str or None, limit=4))
     rel_strong = bool(rel_cand and rel_cand.get("strong_match")) if q_str else bool(p_str and rel_cand)
     br_strong = (
         bool(browser_cand and any(bool(b.get("strong_match")) for b in browser_cand if isinstance(b, dict)))
@@ -1472,7 +1491,8 @@ def execute_recall(
         nonlocal browser_tokens
         if not browser_cand or rem_cap <= 0:
             return 0
-        trimmed_br = _trim_browser_context_to_budget(browser_cand, rem_cap)
+        rows = _without_conflicts(browser_cand, resolved[0]) if resolved else browser_cand
+        trimmed_br = _trim_browser_context_to_budget(rows, rem_cap)
         if trimmed_br:
             pack["browser_context"] = trimmed_br
             browser_tokens = _json_tokens(trimmed_br)
@@ -1496,7 +1516,7 @@ def execute_recall(
             )
             if overview:
                 live_items = [
-                    row for row in live_items
+                    row for row in _without_conflicts(live_items, overview)
                     if overview.matches_background(
                         row.get("source") or "", row.get("title") or "", row.get("snippet") or ""
                     )
@@ -1530,7 +1550,7 @@ def execute_recall(
         remaining = max(0, remaining - _admit_relations(rel_cap))
         remaining = max(0, remaining - _admit_browser(remaining))
 
-    _attach_knowledge_vault(pack, remaining)
+    _attach_knowledge_vault(pack, remaining, resolved[0] if resolved else None)
 
     raw_floor = (
         min(

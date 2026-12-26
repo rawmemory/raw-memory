@@ -75,6 +75,7 @@ from .memory_layout import (
     memory_root_dir,
 )
 from .models import RawEventIn, now_ms
+from .overview_query import Overview, parse_overview, project_heading
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import normalize_project_slug
 from .speaker_review import spoken_notes, unconfirmed_words
@@ -855,6 +856,44 @@ def search_markdown_inventory(
     return decisions[:limit], memories[:limit]
 
 
+def names_other_project(overview: Overview, row: dict[str, Any]) -> bool:
+    """A longer project key corroborates an otherwise ambiguous leading phrase."""
+    project = normalize_text(str(row.get("project") or "")).replace("-", " ")
+    name = overview.name.replace("-", " ")
+    if overview.topic or project == name or not project.startswith(name):
+        return False
+    title = normalize_text(str(row.get("title") or row.get("topic") or ""))
+    return title == project or title.startswith(project + (" " if project.isascii() else ""))
+
+
+def conflicts_with_overview(overview: Overview | None, row: dict[str, Any]) -> bool:
+    """Reject explicit neighbour labels without requiring a heading for every hit."""
+    if not overview or overview.topic:
+        return False
+    title = str(row.get("title") or row.get("topic") or row.get("display_name") or "")
+    name = overview.name
+    normalized = normalize_text(title)
+    if row.get("kind") == "project" or "display_name" in row:
+        # Profiles have a complete project name, not a free-form document heading.
+        project = normalize_text(str(row.get("project") or "")).replace("-", " ")
+        names = {normalized, project} - {""}
+        return name not in names and any(n.startswith(name) or name.startswith(n) for n in names)
+
+    label = project_heading(title, name)
+    if label == name:
+        return False
+    different = overview.different_heading(title)
+    if (different and label.startswith(name)) or names_other_project(overview, row):
+        return True
+    if overview.mentions(title) or not (different or (label and name.startswith(label)) or name in normalized):
+        return False
+    # A generic title can introduce an exact mention in the actual note.
+    return not any(
+        overview.mentions(str(row[key]))
+        for key in ("body", "summary", "snippet", "statement", "bullets") if row.get(key)
+    )
+
+
 def recall_markdown_memory(
     data_dir: Path | str,
     *,
@@ -931,6 +970,16 @@ def recall_markdown_memory(
     visible_project_cards = [
         c for c in all_project_cards if (c.id, c.rel_path) in allowed_keys
     ]
+
+    # The file-only CLI has no context pack. Use only the existing, visible
+    # candidates, after citation checks and before any item gets a budget.
+    if q_str and scope == "auto" and not p_str:
+        overview = parse_overview(q_str, (card.title for card, *_ in raw_cards))
+        if overview:
+            raw_cards = [row for row in raw_cards if not conflicts_with_overview(overview, row[0].to_dict())]
+            visible_project_cards = [
+                card for card in visible_project_cards[:20] if not conflicts_with_overview(overview, card.to_dict())
+            ]
 
     used_chars = 0
     matched_cards: list[dict[str, Any]] = []

@@ -17325,6 +17325,7 @@ class HubStore:
         a focused web inspection view directly from conversation.
         """
         from .agent_catalog import is_vault_lookup, receipt_catalog
+        from .md_memory_bridge import conflicts_with_overview, names_other_project
 
         base = workbench_base_url.rstrip("/")
         normalized_project = self.project_resolver.resolve_scope(project)
@@ -17437,6 +17438,8 @@ class HubStore:
                         if inactive:
                             raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
             overview = parse_overview(query, (r.get("title") or "" for r in raw_snippets))
+            if overview and not normalized_project:
+                raw_snippets = [r for r in raw_snippets if not names_other_project(overview, r)]
             if raw_snippets:
                 raw_snippets = self._filter_raw_evidence_for_pack(
                     raw_snippets,
@@ -17496,6 +17499,14 @@ class HubStore:
             episodes = recent["episodes"]
         if not overview and query and episodes:
             overview = parse_overview(query, (ep.get("title") or "" for ep in episodes))
+        if query and not normalized_project and (memories or active_decisions):
+            # Owner-authored Markdown can be the only surviving source. Filter
+            # before rendering, budgeting and accounting for cited memories.
+            overview = overview or parse_overview(
+                query, (row.get("title") or row.get("topic") or "" for row in (*memories, *active_decisions))
+            )
+            memories = [m for m in memories if not conflicts_with_overview(overview, m)]
+            active_decisions = [d for d in active_decisions if not conflicts_with_overview(overview, d)]
         if overview:
             if _overview_out is not None:
                 _overview_out.append(overview)
@@ -17505,7 +17516,7 @@ class HubStore:
                 ep for ep in episodes
                 if overview.matches_background(
                     ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
-                )
+                ) and (normalized_project or not names_other_project(overview, ep))
             ]
 
         # Suppress redundant `notes.manual` supporting episodes whose backing events are already
@@ -17548,6 +17559,11 @@ class HubStore:
                     for tok in (prof["project"].casefold(), prof["display_name"].casefold())
                 ) or (q_low in hay and len(q_low) >= 3):
                     project_profiles_out.append(prof)
+            if project_profiles_out:
+                profile_overview = overview or parse_overview(query, (p["display_name"] for p in project_profiles_out))
+                project_profiles_out = [
+                    p for p in project_profiles_out if not conflicts_with_overview(profile_overview, p)
+                ]
 
         from .semantic import query_targets_assistant
 
