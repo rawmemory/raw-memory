@@ -35,12 +35,13 @@ def _seed(hub, marker=MARK):
 
 
 @pytest.fixture
-def library(tmp_path, monkeypatch):
+def library(tmp_path, monkeypatch, connect_test_agents):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     monkeypatch.setattr(daily, "_which_cli", lambda name: "/synthetic/codex" if name == "codex" else None)
     monkeypatch.setattr(daily, "resolve_cli_model_for_stage", lambda *a, **kw: ("fixture", "low"))
     with closing(HubStore(tmp_path / "hub", initialize_memory=True)) as hub:
+        connect_test_agents(hub.data_dir, "codex")
         yield hub, _seed(hub)
 
 

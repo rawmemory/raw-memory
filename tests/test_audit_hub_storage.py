@@ -1311,7 +1311,7 @@ def test_p2_shadow_clone_copies_blobs_and_memory(tmp_path: Path) -> None:
 
 
 def test_p2_dream_runner_oserror_failover_stdin_argv_and_no_dead_mcp_json(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect_test_agents
 ) -> None:
     # 1. gemini and agy MUST NOT place prompt_text on argv; both use stdin_text
     secret_brief = "PERSONAL_BRIEF_NEVER_ON_ARGV_777 " * 500
@@ -1327,6 +1327,7 @@ def test_p2_dream_runner_oserror_failover_stdin_argv_and_no_dead_mcp_json(
 
     # 2. OSError (e.g. ENOENT/E2BIG) on first runner cleanly fails over to second runner & writes NO mcp_curator.json
     store = HubStore(tmp_path / "hub")
+    connect_test_agents(store.data_dir, "claude_code", "antigravity")
     try:
         seeded = store.ingest_event(
             RawEventIn(

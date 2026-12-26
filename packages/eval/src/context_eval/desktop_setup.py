@@ -32,11 +32,8 @@ def _app_runtime_bin() -> Path | None:
     return cli.parent
 
 
-def _cli_skill_for_client(data_dir: Path | None) -> str:
+def _cli_skill_for_client(source: str, data_dir: Path | None) -> str:
     """GUI clients need executable commands even when their shell has no CLI on PATH."""
-    from . import agent_connect as ac
-
-    source = ac._load_bundled_skills(data_dir)[ac.SINGLE_CLI_SKILL_NAME]
     bundled = _app_runtime_bin()
     if bundled is None:
         return source
@@ -129,9 +126,9 @@ def connect_codex(home: Path, data_dir: Path) -> int:
     if any((directory / name / "SKILL.md").exists() for name in ac.ALL_MANAGED_SKILL_NAMES):
         return EXISTING
     name = ac.SINGLE_CLI_SKILL_NAME
-    body = _cli_skill_for_client(data_dir)
-    ac._put_skill(directory / name, body)
+    ac._install_skills(spec, home_dir=home, data_dir=data_dir, skills_mode="single")
     ac._check_skill_targets(spec, home, data_dir, installing=True)
+    body = ac._load_bundled_skills(data_dir)[name]
     return 0 if (directory / name / "SKILL.md").read_bytes() == body.encode() else 1
 
 

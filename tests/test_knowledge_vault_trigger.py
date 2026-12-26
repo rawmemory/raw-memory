@@ -137,12 +137,13 @@ def test_vault_init_overview_fast_lint_pending_and_path_confinement(tmp_path: Pa
         vm.open_vault_file(rel_path="../outside.md", mode="default")
 
 
-def test_stage_context_to_vault_and_trigger_agent_with_budget_cap(tmp_path: Path, monkeypatch) -> None:
+def test_stage_context_to_vault_and_trigger_agent_with_budget_cap(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     import context_hub.knowledge_vault as kv_mod
 
     hub_dir = tmp_path / "hub"
     vault_dir = tmp_path / "vault"
     store = HubStore(hub_dir)
+    connect_test_agents(store.data_dir, "antigravity")
     base = now_ms() - 90 * 60_000
     v1 = store.ingest_event(
         _ev_voice(

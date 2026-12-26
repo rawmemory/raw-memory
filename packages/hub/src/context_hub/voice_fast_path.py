@@ -72,6 +72,7 @@ from .dream_runner import (
     is_capture_privacy_paused,
     is_lock_file_active,
     load_dream_config,
+    require_cli_connection,
     resolve_cli_model_for_stage,
 )
 from .evidence_visibility import eligible_voice, has_raw_blob_col, resolve_row_body
@@ -681,7 +682,9 @@ def _prepare_voice_fast_path_brief(
 
 
 def _validate_voice_inputs(store: HubStore, brief: dict[str, Any], *, force: bool) -> None:
-    """Verify ONLY the selected voice clip revisions, privacy tiers, and automatic policy digest."""
+    """Recheck the live agent, selected revisions and automatic policy."""
+    if brief.get("_connected_runner"):
+        require_cli_connection(store.data_dir, brief["_connected_runner"])
     if not force:
         if is_capture_privacy_paused(store.data_dir):
             raise StaleCurationError("Capture privacy pause activated during voice curation.")
@@ -1177,7 +1180,12 @@ def run_voice_fast_path(
                 candidate_kinds = [requested_mode] if (requested_mode != "manual" and cand and cand.get("ready")) else []
 
             if not candidate_kinds:
-                msg = "本机未检测到可用的自动整理 Runner"
+                if requested_mode == "auto" or (runner_map.get(requested_mode) or {}).get("installed"):
+                    return {
+                        "ok": not force, "status": "skipped_unconnected", "run_key": run_key,
+                        "message": "请先在「接入 AI」中连接助手，再整理语音。原始录音已保留。",
+                    }
+                msg = "尚未连接可用的语音整理助手"
                 _record_failure_state(
                     data_dir, prev_state, finished_ms=now_ms(), status="runner_missing", message=msg
                 )
@@ -1194,6 +1202,7 @@ def run_voice_fast_path(
 
             for cand_kind in candidate_kinds:
                 cand_info = runner_map.get(cand_kind) or {}
+                brief["_connected_runner"] = cand_kind
                 try:
                     if cand_kind == "openai_compat":
                         p_obj, code, msg, mdl, usg = _invoke_openai_compat_voice(

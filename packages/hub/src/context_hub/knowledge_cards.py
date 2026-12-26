@@ -56,6 +56,7 @@ from .dream_runner import (
     _private_model_route,
     _run_subprocess_with_pgkill,
     _unwrap_cli_response_text,
+    cli_connected,
     detect_dream_runners,
     is_capture_privacy_paused,
     load_dream_config,
@@ -2349,6 +2350,8 @@ class KnowledgeCardStore:
                     effort=light_effort,
                 )
                 env = _cli_subprocess_env()
+                if not cli_connected(self.root, kind):
+                    return None, "", 0
                 rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                     argv,
                     stdin_text=stdin_txt,
@@ -2388,6 +2391,8 @@ class KnowledgeCardStore:
                             mcp_config_path=tmp_path / "unused.json",
                             timeout_seconds=timeout_seconds,
                         )
+                    if not cli_connected(self.root, kind):
+                        return None, "", 0
                     rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                         argv_fb,
                         stdin_text=stdin_fb,
@@ -2395,6 +2400,8 @@ class KnowledgeCardStore:
                         env=env,
                         timeout_seconds=timeout_seconds,
                     )
+                if not cli_connected(self.root, kind):
+                    return None, "", 0
                 dt_ms = int((time.monotonic() - t0) * 1000)
                 if rc != 0 or timed_out:
                     cooldown = 45.0 if timed_out else _RUNNER_COOLDOWN_SECONDS

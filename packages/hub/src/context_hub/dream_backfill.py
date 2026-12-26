@@ -2409,9 +2409,11 @@ def _make_generic_json_caller(
         _run_cli_with_model_fallback,
         _unwrap_cli_response_text,
         _which_cli,
+        require_cli_connection,
         resolve_cli_model_for_stage,
     )
 
+    require_cli_connection(store.data_dir, runner_kind)
     exe = _which_cli(runner_kind)
     if not exe:
         raise RuntimeError(f"CLI runner `{runner_kind}` not found in PATH")
@@ -2444,7 +2446,9 @@ def _make_generic_json_caller(
             env=env,
             model=light_model,
             effort=light_effort,
+            before_send=lambda: require_cli_connection(store.data_dir, runner_kind),
         )
+        require_cli_connection(store.data_dir, runner_kind)
         if timed_out:
             raise TimeoutError(f"CLI runner `{runner_kind}` timed out")
         if rc != 0:
@@ -3174,6 +3178,14 @@ def run_historical_dream_backfill(
             "run_key": run_key,
             "message": "Voice Fast-Path 正在运行中，请稍后重试",
         }
+
+    # Explicit runner overrides select among connected clients and do not create a connection.
+    if not dry_run and llm_caller is None:
+        from .dream_runner import require_cli_connection
+
+        require_cli_connection(store.data_dir, selected_runner)
+        if selected_runner == "manual":
+            return {"ok": False, "status": "skipped_unconnected", "message": "请先在「接入 AI」中连接整理助手"}
 
     lock = DreamRunLock(store.data_dir, run_key=run_key, max_stale_seconds=3600)
     if not dry_run and not lock.acquire():
@@ -4295,6 +4307,9 @@ def run_historical_dream_backfill(
         keep_profiles = {r["project"] for r in prior_profiles}.intersection(
             s for s in final_raw.get("keep_profile_slugs") or [] if isinstance(s, str)
         )
+
+        if llm_caller is None:
+            require_cli_connection(store.data_dir, selected_runner)
 
         # Only the database mutation belongs in this short transaction. Never hold
         # a writer lock across model calls, file generation or validation work.

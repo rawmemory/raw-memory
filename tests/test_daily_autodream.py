@@ -203,7 +203,8 @@ def test_dream_run_lock_contention_and_stale_pid_eviction(tmp_path: Path) -> Non
     lock3.release()
 
 
-def test_detect_runners_and_claude_strict_mcp_sandbox_argv(tmp_path: Path, monkeypatch) -> None:
+def test_detect_runners_and_claude_strict_mcp_sandbox_argv(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
+    connect_test_agents(tmp_path, "claude_code", "codex")
     monkeypatch.setattr(
         "context_hub.dream_runner._which_cli",
         lambda name: f"/usr/local/bin/{name}" if name in {"claude", "codex"} else None,
@@ -495,7 +496,7 @@ def test_rec123_truthful_daily_timeline_bucketing_and_noise_triage(tmp_path: Pat
     assert by_id_7d[m_old["id"]]["day_key"] != body_today["summary"]["today_day_key"]
 
 
-def test_auto_mode_multi_runner_failover_and_sticky_preference(tmp_path: Path, monkeypatch) -> None:
+def test_auto_mode_multi_runner_failover_and_sticky_preference(tmp_path: Path, monkeypatch, connect_test_agents) -> None:
     store = HubStore(tmp_path)
     seeded = _seed_event(
         store,
@@ -509,6 +510,7 @@ def test_auto_mode_multi_runner_failover_and_sticky_preference(tmp_path: Path, m
     )
     ev_id = seeded["event"]["id"]
     ep_id = seeded["episode_id"]
+    connect_test_agents(tmp_path, "claude_code", "antigravity")
     monkeypatch.setattr(
         "context_hub.dream_runner._which_cli",
         lambda name: f"/usr/local/bin/{name}" if name in {"claude", "agy"} else None,

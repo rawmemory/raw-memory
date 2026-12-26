@@ -21,6 +21,7 @@ from .dream_runner import (
     _build_cli_invocation,
     _unwrap_cli_response_text,
     _which_cli,
+    cli_connected,
     is_capture_privacy_paused,
 )
 from .mobile_bridge import process_mobile_agent_inbox
@@ -229,6 +230,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
                         settings == _settings(store.data_dir)
                         and not is_capture_privacy_paused(store.data_dir)
                         and not is_agent_paused(store.data_dir)
+                        and (not is_cloud or cli_connected(store.data_dir, "claude"))
                     )
                 except (OSError, ValueError, TypeError):
                     return False
@@ -239,12 +241,13 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             # A restriction can be committed even when writing the receipt
             # failed. Retire prior answers and republish the filtered snapshot
             # independently. Leave new requests untouched while feedback failed or agents are paused.
-            quota = 0 if agent_paused else {"off": 0, "local": 10, "claude": 1}[settings["agent"]]
+            unavailable = agent_paused or (is_cloud and not cli_connected(store.data_dir, "claude"))
+            quota = 0 if unavailable else {"off": 0, "local": 10, "claude": 1}[settings["agent"]]
             try:
                 response = process_mobile_agent_inbox(
                     store,
                     bridge,
-                    runner=_isolated_claude if (is_cloud and not agent_paused) else None,
+                    runner=_isolated_claude if (is_cloud and not unavailable) else None,
                     max_tasks=quota if feedback["ok"] else 0,
                     still_enabled=still_enabled,
                 )

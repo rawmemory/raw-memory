@@ -347,10 +347,11 @@ def test_p0_5_and_p3_standalone_api_localhost_security_token_mode_and_neutral_se
 
 
 def test_p0_7_and_p1_11_knowledge_cards_local_only_gate_openai_compat_redaction_blobs_and_md_mirror(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, connect_test_agents
 ) -> None:
     hub_dir = tmp_path / "hub_kc_audit"
     store = HubStore(hub_dir)
+    connect_test_agents(store.data_dir, "claude_code")
     now = now_ms()
 
     # 1. Local-only episode with secret + vault.* event + expired event + ambient voice

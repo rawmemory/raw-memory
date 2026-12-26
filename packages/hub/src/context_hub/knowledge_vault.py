@@ -49,6 +49,7 @@ from .dream_runner import (
     _run_subprocess_with_pgkill,
     _safe_effort_token,
     _unwrap_cli_response_text,
+    cli_connected,
     detect_dream_runners,
     is_capture_privacy_paused,
     load_dream_config,
@@ -2342,6 +2343,8 @@ class KnowledgeVaultManager:
                     effort=v_effort,
                 )
                 t0 = time.monotonic()
+                if not cli_connected(self.root, kind):
+                    break
                 rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                     argv,
                     stdin_text=stdin_txt,
@@ -2381,6 +2384,8 @@ class KnowledgeVaultManager:
                             read_only=read_only,
                             timeout_seconds=timeout_seconds,
                         )
+                    if not cli_connected(self.root, kind):
+                        break
                     rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                         argv_fb,
                         stdin_text=stdin_fb,
@@ -2388,6 +2393,8 @@ class KnowledgeVaultManager:
                         env=_cli_subprocess_env(),
                         timeout_seconds=timeout_seconds,
                     )
+                if not cli_connected(self.root, kind):
+                    break
                 dt_ms = int((time.monotonic() - t0) * 1000)
                 if rc != 0 or timed_out:
                     continue

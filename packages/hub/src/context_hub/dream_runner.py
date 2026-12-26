@@ -694,6 +694,22 @@ def resolve_cli_model_for_stage(
     return None, None
 
 
+def cli_connected(data_dir: Path, kind: str) -> bool:
+    """Use the same on-disk bindings as the local client manager, without host probes."""
+    try:
+        from context_eval.agent_connect import connected_for_curation
+
+        return connected_for_curation(kind, data_dir)
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def require_cli_connection(data_dir: Path, kind: str) -> None:
+    """Re-check an explicit connection immediately before disclosing records or applying results."""
+    if kind in CLI_RUNNER_ORDER and not cli_connected(data_dir, kind):
+        raise StaleCurationError("Agent disconnected. Reconnect before continuing.")
+
+
 def detect_dream_runners(
     data_dir: Path,
     *,
@@ -714,7 +730,7 @@ def detect_dream_runners(
     for kind in CLI_RUNNER_ORDER:
         label, desc = cli_meta[kind]
         exe = _which_cli(kind)
-        ready = bool(exe)
+        ready = bool(exe) and cli_connected(data_dir, kind)
         light_mdl, _ = resolve_cli_model_for_stage(
             kind,
             stage="lightweight",
@@ -731,10 +747,14 @@ def detect_dream_runners(
                 "tier": "cli",
                 "installed": bool(exe),
                 "ready": ready,
+                "connected": ready,
                 "executable": exe or "",
                 "lightweight_model": light_mdl or ("auto-low" if kind == "agy" else ""),
                 "desc": desc,
-                "reason": "" if ready else f"未在 PATH 中检测到 `{kind}` CLI",
+                "reason": "" if ready else (
+                    "请在「接入 AI」中连接这个助手，或更新已有连接"
+                    if exe else f"未检测到 {kind} 命令行工具"
+                ),
             }
         )
 
@@ -815,7 +835,11 @@ def detect_dream_runners(
             if runner["kind"] != "manual" and not _private_model_route(runner["kind"], cfg):
                 runner["ready"] = False
                 runner["reason"] = "整理仅本机资料需要明确配置回环模型，已关闭云端和命令行回退"
-    ready_auto = [r["kind"] for r in runners if r["kind"] != "manual" and r["ready"]]
+    ready_auto = [
+        r["kind"] for r in runners if r["ready"] and (
+            r["tier"] == "cli" or (r["kind"] == "openai_compat" and _is_loopback_url(base_url))
+        )
+    ]
     sticky = (preferred_sticky_runner or "").strip().lower()
     if sticky and sticky in ready_auto:
         ready_auto = [sticky, *[k for k in ready_auto if k != sticky]]
@@ -3764,6 +3788,9 @@ def _validate_daily_inputs(
     store: HubStore, brief: dict[str, Any], allow_local_only: bool,
 ) -> set[str]:
     """Recheck the source before every dispatch and again under the commit lock."""
+    required_client = brief.get("_connected_runner")
+    if required_client:
+        require_cli_connection(store.data_dir, required_client)
     if brief.get("_scheduled"):
         policy = brief.get("_schedule_digest")
         if is_capture_privacy_paused(store.data_dir) or (
@@ -4896,6 +4923,16 @@ def run_daily_dream(
                 "lifecycle": lifecycle,
             }
 
+        if (
+            not candidate_kinds and brief["has_work"]
+            and requested_mode in ("auto", *CLI_RUNNER_ORDER)
+            and (requested_mode == "auto" or (runner_info or {}).get("installed"))
+        ):
+            return {
+                "ok": bool(if_due and not force), "status": "skipped_unconnected", "run_key": run_key,
+                "message": "请先在「接入 AI」中连接助手，再整理记忆。原始记录已保留。",
+            }
+
         if if_due and not force:
             brief["_scheduled"] = True
             if config_override is None:
@@ -4945,7 +4982,7 @@ def run_daily_dream(
             }
 
         if not candidate_kinds:
-            reason = (runner_info or {}).get("reason") or "本机未检测到可用的自动整理 Runner（可安装 claude/codex/gemini/agy 或配置本机 Ollama）"
+            reason = (runner_info or {}).get("reason") or "尚未连接可用的整理助手。请在「接入 AI」中连接助手，或配置本机模型。"
             done = store.finish_dream_run(
                 run_id,
                 status="runner_missing",
@@ -4977,6 +5014,10 @@ def run_daily_dream(
 
         for cand_kind in candidate_kinds:
             cand_info = runner_map.get(cand_kind) or {}
+            if cand_kind in CLI_RUNNER_ORDER:
+                brief["_connected_runner"] = cand_kind
+            else:
+                brief.pop("_connected_runner", None)
             if cand_kind == "vertex_ai":
                 v_meta: dict[str, Any] = {}
                 v_brief = {

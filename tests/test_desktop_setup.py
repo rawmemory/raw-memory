@@ -110,7 +110,12 @@ def test_standalone_codex_skill_rewrites_bundled_runtime_commands(tmp_path, monk
     monkeypatch.setattr(setup.sys, "prefix", str(runtime))
 
     default_hub = home / ".local/share/context-hub-v2"
+    from context_hub.dream_runner import cli_connected
+
+    assert not cli_connected(default_hub, "codex")
     assert setup.connect_codex(home, default_hub) == 0
+    assert cli_connected(default_hub, "codex")
+    assert not cli_connected(home / "second-library", "codex")
     skill = home / ".codex/skills/raw-memory/SKILL.md"
     body = skill.read_text(encoding="utf-8")
     line = next(ln for ln in body.splitlines() if ' recall "<query>"' in ln)

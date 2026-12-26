@@ -37,7 +37,7 @@ import yaml
 
 from context_hub import aggregate_changes
 from context_hub.agent_pause import read_pause_snapshot
-from context_hub.atomic_io import atomic_write_json, backup_corrupt_file
+from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
 from context_hub.cli import PAUSE_SNAPSHOT_FILENAME, _render_hook_context_output
 from context_hub.curation_rules import (
     build_always_on_rule_markdown,
@@ -809,12 +809,16 @@ def _extract_skill_frontmatter(markdown_text: str) -> str:
 
 
 def _load_bundled_skills(data_dir: Path | None = None) -> dict[str, str]:
+    from .desktop_setup import _cli_skill_for_client
+
     cli_path = find_cli_skill_path(data_dir)
     cli_md = (
         cli_path.read_text(encoding="utf-8")
         if cli_path is not None and cli_path.is_file()
         else _FALLBACK_CLI_SKILL
     )
+    # Compare and install the exact same app-relative commands, even without a shell PATH.
+    cli_md = _cli_skill_for_client(cli_md, data_dir)
     recall_path = find_recall_skill_path()
     recall_md = (
         recall_path.read_text(encoding="utf-8")
@@ -1062,6 +1066,12 @@ def _install_skills(
     for name in ALL_MANAGED_SKILL_NAMES:
         if name not in names:
             _remove_skill(base / name)
+    if data_dir and mode == "single":
+        # A skill file is shared by libraries. A connection to one library must
+        # never imply that its host may process records from another one.
+        atomic_write_json(
+            _skill_binding(data_dir, spec), {"client": spec.id, "version": 1}, mode=0o600,
+        )
     return list(names)
 
 
@@ -1072,6 +1082,8 @@ def _uninstall_skills(
         return []
     _check_skill_targets(spec, home_dir, data_dir)
     base = home_dir / spec.rel_skills_dir
+    if data_dir:
+        _skill_binding(data_dir, spec).unlink(missing_ok=True)
     return [name for name in ALL_MANAGED_SKILL_NAMES if _remove_skill(base / name)]
 
 
@@ -2050,6 +2062,48 @@ def _inspect_client_config(
         "skills_up_to_date": bool(skills_info["up_to_date"]),
         "hook_installed": bool(hook_info["installed"]),
     }
+
+
+def _skill_binding(data_dir: Path, spec: AgentClientSpec) -> Path:
+    return Path(data_dir) / f"agent-skill-{spec.id}.json"
+
+
+def connected_for_curation(
+    kind: str, data_dir: Path, *, home_dir: Path | None = None
+) -> bool:
+    """Re-read the current library binding. CLI presence is only a capability."""
+    clients = {"claude": "claude_code", "codex": "codex", "gemini": "gemini_cli", "agy": "antigravity"}
+    if kind not in clients:
+        return False
+    snapshot = read_pause_snapshot(data_dir)
+    if snapshot is None or snapshot["paused"]:
+        return False
+    spec = _find_client_spec(clients[kind])
+    home = home_dir or Path.home()
+    receipt = _skill_binding(data_dir, spec)
+    config = home / spec.rel_config_path
+    if not config.is_file() and not receipt.is_file():
+        return False
+    if config.is_symlink():
+        return False
+    url = os.environ.get("CONTEXT_HUB_WORKBENCH_URL") or "http://127.0.0.1:8765"
+    info = _inspect_client_config(
+        spec, home_dir=home, data_dir=data_dir, workbench_url=url,
+        expected_entry=build_mcp_server_entry(data_dir, url), pause_state=snapshot,
+        include_token_bill=False, allow_host_probe=False,
+    )
+    mcp = info["layers"]["mcp"]
+    if info.get("parse_error") or mcp.get("disabled"):
+        return False
+    if mcp["connected"]:
+        return bool(mcp.get("up_to_date") and mcp.get("profile") != "brief")
+    skills = info["layers"]["skills"]
+    if not skills.get("cli_skill_installed") or not skills.get("up_to_date"):
+        return False
+    if receipt.is_symlink() or not receipt.is_file():
+        return False
+    binding, corrupt = read_json_dict_safe(receipt, backup_invalid=False)
+    return not corrupt and binding == {"client": spec.id, "version": 1}
 
 
 def _find_client_spec(client_id: str) -> AgentClientSpec:
