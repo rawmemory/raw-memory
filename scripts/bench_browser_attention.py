@@ -4,6 +4,7 @@ Build dist with RAW_MEMORY_FEED_PROFILE pointing at a community observer.json
 with an adjacent synthetic fixture.html. No signed-in sites or live user data.
 Run from the repository root with a Playwright Python and Chromium installation.
 The Hub is always launched from the repository's .venv in a temporary HOME.
+Set BROWSER_SMOKE_WORKBENCH=1 to use the desktop Workbench routes on the same fixtures.
 """
 
 from __future__ import annotations
@@ -40,13 +41,24 @@ def events(root):
         return [json.loads(row[0]) for row in rows]
 
 
+def isolated_engine_command(root: Path, port: int) -> list[str]:
+    data = f"Path({str(root / 'data')!r})"
+    if os.environ.get("BROWSER_SMOKE_WORKBENCH") == "1":
+        imports = "from context_eval.workbench import create_workbench_app"
+        app = f"create_workbench_app({data}, enable_plugin_scheduler=False, allow_collector_probes=False)"
+    else:
+        imports = "from context_hub.api import create_app"
+        app = f"create_app({data})"
+    return [
+        ".venv/bin/python", "-c",
+        f"import uvicorn; from pathlib import Path; {imports}; "
+        f"uvicorn.run({app}, host='127.0.0.1', port={int(port)})",
+    ]
+
+
 def wait_for_hub(root, port):
     env = {**os.environ, "HOME": str(root), "CFFIXED_USER_HOME": str(root)}
-    cmd = [
-        ".venv/bin/python", "-c",
-        "import uvicorn; from pathlib import Path; from context_hub.api import create_app; "
-        f"uvicorn.run(create_app(Path({str(root / 'data')!r})), host='127.0.0.1', port={port})",
-    ]
+    cmd = isolated_engine_command(root, port)
     with (root / "hub.log").open("w") as log:
         hub = subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
     for _ in range(150):

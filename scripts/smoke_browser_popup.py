@@ -45,15 +45,20 @@ def toolbar_size(context) -> list[int]:
     # Measure only after layout. No simulated dimensions or extension API mocks.
     message = {"id": 1, "method": "Runtime.evaluate", "params": {
         "awaitPromise": True, "returnByValue": True,
-        "expression": """new Promise(resolve => setTimeout(() => resolve([
-            innerWidth, innerHeight, document.body.scrollWidth, document.body.scrollHeight
-        ]), 500))""",
+        "expression": """(async () => {
+            await new Promise(resolve => setTimeout(resolve, 500));
+            const flush = await chrome.runtime.sendMessage({type: 'FLUSH_SPOOL'});
+            return [innerWidth, innerHeight, document.body.scrollWidth, document.body.scrollHeight, flush];
+        })()""",
     }}
     session.send("Target.sendMessageToTarget", {"sessionId": target, "message": json.dumps(message)})
     while not replies and time.monotonic() < deadline:
         page.wait_for_timeout(50)
     assert replies, "No measurement received from the toolbar"
-    return replies[0]["result"]["result"]["value"]
+    values = replies[0]["result"]["result"]["value"]
+    result = values.pop()
+    assert result.get("sent") == result.get("remaining") == 0, result
+    return values
 
 
 def verify(browser, build: Path) -> None:
