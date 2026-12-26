@@ -1384,7 +1384,7 @@ function _bindAgentsEvents(host) {
           renderAgents();
         }
       } else if (cAct === "jump-sources") {
-        if (typeof switchTab === "function") switchTab("plugins");
+        _openRegularSourceDirectory();
       } else if (cAct === "refresh-overview") {
         if (typeof loadConnectOverview === "function") loadConnectOverview(true);
         if (chub.tab === "skills" && typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
@@ -2201,7 +2201,9 @@ function renderAgents() {
   const pendingDetectedCount = effectiveClients.filter(
     (c) => c && (c.installed || c.detected) && !c.connected && !(isLocalPaused && c.paused),
   ).length;
-  const allDetectedConnected = !isLocalPaused && detectedCount > 0 && pendingDetectedCount === 0;
+  const hasNoClients = !isLocalPaused && detectedCount === 0 && connectedClientsCount === 0 && connectedCount === 0;
+  const allDetectedConnected = !isLocalPaused && detectedCount > 0 && pendingDetectedCount === 0
+    && Math.max(connectedClientsCount, connectedCount) >= detectedCount;
   const bulkBtnDisabled = Boolean(chub.installingAll || isLocalPaused || allDetectedConnected);
   const bulkBtnLabel = chub.installingAll
     ? "批量接入中…"
@@ -2227,12 +2229,15 @@ function renderAgents() {
       </div>
       ${activeSubTab === "local" ? `
         <div class="chub-local-acts">
-          <span class="chub-local-summary tnum">${isLocalPaused ? "本机读取已暂停" : `已接入 ${fmtNum(ag.connected_count || 0)} / ${fmtNum(detectedCount)}`}</span>
+          <span class="chub-local-summary tnum">${isLocalPaused ? "本机读取已暂停" : hasNoClients ? "尚未检测到本机助手"
+            : `已接入 ${fmtNum(Math.max(connectedCount, connectedClientsCount))} / ${fmtNum(Math.max(detectedCount, connectedClientsCount, connectedCount))}`}</span>
           ${slimTipHtml}
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ag-action="open-memory-import">导入已有记忆</button>
-          <button type="button" class="md-btn ${allDetectedConnected || isLocalPaused ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-chub-action="install-all-local" ${bulkBtnDisabled ? "disabled" : ""}>
-            ${bulkBtnLabel}
-          </button>
+          ${hasNoClients
+            ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-chub-action="refresh-overview">重新检测</button>`
+            : `<button type="button" class="md-btn ${allDetectedConnected || isLocalPaused ? "md-btn--outlined" : "md-btn--tonal"} md-btn--compact" data-chub-action="install-all-local" ${bulkBtnDisabled ? "disabled" : ""}>
+                ${bulkBtnLabel}
+              </button>`}
         </div>
         <div class="chub-local-scope-note">
           <strong>采集后，手动连接本机助手即可使用新记录。助手可能按自身设置将内容发送给模型服务。</strong>
@@ -2395,6 +2400,16 @@ async function loadContextHealthForPlugins() {
       if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") renderTodayRailSlot();
     }
   } catch (_) {}
+}
+
+function _openRegularSourceDirectory() {
+  STATE.pluginsSub = "market";
+  STATE.pluginOriginFilter = "all";
+  STATE.pluginMarketSelected = null;
+  STATE.pluginMarketQuery = "";
+  STATE.pluginMarketCategory = "all";
+  STATE.pluginShowManual = false;
+  switchTab("plugins");
 }
 
 // A local catalog is independent from subscribed registries and never initiates a sync.

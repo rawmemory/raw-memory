@@ -111,7 +111,10 @@ const env = {console, document, Element,window:dom.window, STATE,CHANNEL_ORDER:[
       plugins.plugins.push({...sample,config:body.config,origin:"bundled:1.0"});
       return response(result);
     }
-    if(url==="/api/plugins/"+sample.id+"/config") return response({ok:true,plugin_id:sample.id});
+    if(url==="/api/plugins/"+sample.id+"/config"){
+      if(mode==="bad-path")return response({detail:{code:"invalid_scope",field:"watch_paths",extra:"SENSITIVE"}},false);
+      return response({ok:true,plugin_id:sample.id});
+    }
     return response({},false);
   }};
 vm.createContext(env);
@@ -181,6 +184,36 @@ const field=k=>one('[data-scope-key="'+k+'"]');
   const updated=requests.find(r=>r[0].endsWith("/config"));
   assert.equal(updated[1].config.extract_text_preview,true);
   assert.ok(!("confirm" in updated[1]));
+  const installed=plugins.plugins[0];
+  const remapped=env._channelSettingsSchema({...installed,bundled:true});
+  assert.equal(remapped.find(f=>f.key==="watch_paths").type,"text");
+  assert.equal(env._channelSettingsSchema(sample).find(f=>f.key==="watch_paths").type,"string_list");
+  const formHost=document.createElement("div");
+  document.body.append(formHost);
+  for(const attrs of [
+      'data-plkey="watch_paths" data-pltype="text" data-pl-array="1"',
+      'data-wh-cfg-field="watch_paths" data-wh-cfg-type="text" data-wh-cfg-array="1"']){
+    formHost.innerHTML="<textarea "+attrs+"></textarea>";
+    const box=formHost.querySelector("textarea");
+    box.value="/Project, example\n/Other";
+    mode="bad-path";
+    assert.equal(await env._saveConnectorFields(formHost,sample.id),false);
+    assert.equal(box.getAttribute("aria-invalid"),"true");
+    assert.equal(document.activeElement,box);
+    assert.ok(!notices.at(-1).includes("SENSITIVE"));
+    mode="ok";
+    const save=env._saveConnectorFields(formHost,sample.id);
+    assert.equal(await env._saveConnectorFields(formHost,sample.id),false);
+    assert.equal(await save,true);
+    assert.deepEqual(requests.at(-1)[1].config,{watch_paths:["/Project, example","/Other"]});
+  }
+  one('[data-pl-action=close-detail]')?.click();
+  one('[data-origin="separate"]').click();
+  env.switchTab=tab=>{STATE.tab=tab;};
+  env._openRegularSourceDirectory();
+  env.renderPlugins();
+  assert.ok(!document.body.textContent.includes("Independent"));
+  assert.equal(STATE.pluginOriginFilter,"all");
   assert.ok(requests.every(r=>r[0].startsWith("/api/plugins") && !/install|sync|action|daemon|enable/.test(r[0])));
   STATE.channels={channels:[{source:"im.extra",is_plugin:true,separate_extension:true},
     {source:"fake",collector_name:"manual"}]};
@@ -189,6 +222,16 @@ const field=k=>one('[data-scope-key="'+k+'"]');
   env._warehouseSyncOne=async ch=>{synced.push(ch.source);return {ok:true};};
   await env.syncAllWarehouseConnectors();
   assert.deepEqual(synced,["fake"]);
+  const host=document.createElement("main");
+  host.id="tab-agents";
+  document.body.append(host);
+  STATE.agents={clients:[],connected_count:0,installed_count:0};
+  env.renderAgents();
+  const summary=host.querySelector(".chub-local-scope-note").textContent;
+  assert.ok(summary.includes("手动连接本机助手") && summary.includes("发送给模型服务"));
+  assert.ok(host.querySelector("[data-chub-action=refresh-overview]"));
+  assert.equal(host.querySelector("[data-chub-action=install-all-local]"),null);
+  assert.ok(!host.textContent.includes("已接入 0 / 0"));
   dom.window.close();
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """

@@ -702,7 +702,11 @@ function _channelSettingsSchema(ch) {
   const retired = new Set(["default_privacy_tier", "default_privacy", "privacy_mode", "privacy_tier", "default_allowed_tier", "local_only_domains",
     "ocr_capture_all_local_only", "notif_capture_all_local_only", "articles_default_shareable",
     "allow_sessions", "session_tiers"]);
-  return (Array.isArray(ch?.settings_schema) ? ch.settings_schema : []).filter(f => !retired.has(f.key));
+  const fields = (Array.isArray(ch?.settings_schema) ? ch.settings_schema : []).filter(f => !retired.has(f.key));
+  if (!ch?.bundled && !String(ch?.origin || "").startsWith("bundled:")) return fields;
+  // The initial selection treats newlines as separators. A comma in a folder name is ordinary text.
+  return fields.map(f => f.type === "string_list"
+    ? { ...f, type: "text", default: Array.isArray(f.default) ? f.default : [] } : f);
 }
 
 function renderPluginSettingsDrawer(pluginCh) {
@@ -760,7 +764,7 @@ function renderPluginSettingsDrawer(pluginCh) {
       const isListDefault = Array.isArray(f.default);
       const txt = Array.isArray(curVal) ? curVal.join("\n") : String(curVal ?? "");
       return `<div class="list-pad" style="border-top:1px solid var(--line-2);">
-        <div style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(fLabel)}</div>
+        <label for="${fid}" style="font-size:12px;font-weight:600;margin-bottom:4px;">${esc(fLabel)}</label>
         ${fDesc ? `<div style="font-size:11px;color:var(--muted);margin-bottom:5px;">${esc(fDesc)}</div>` : ""}
         <textarea id="${fid}" data-plkey="${esc(f.key)}" data-pltype="text"${isListDefault ? ' data-pl-array="1"' : ""} rows="2" style="width:100%;">${esc(txt)}</textarea>
       </div>`;
@@ -813,8 +817,8 @@ function renderPluginSettingsDrawer(pluginCh) {
               </div>
             </div>`;
         })() : ""}
-        ${pluginCh.disclaimer ? `<div class="mem-fb-note warn" style="margin-top:0;"><strong>社区连接器免责声明</strong><span>· ${esc(_humanizePluginConfigText(pluginCh.disclaimer))}</span></div>` : ""}
-        ${ds.configured ? `
+        ${pluginCh.disclaimer ? `<div class="mem-fb-note warn" style="margin-top:0;"><strong>${pluginCh.bundled ? "权限与采集范围" : "社区连接器说明"}</strong><span>· ${esc(_humanizePluginConfigText(pluginCh.disclaimer))}</span></div>` : ""}
+        ${ds.configured && (!pluginCh.separate_extension || pluginCh.enabled !== false || ds.running) ? `
           <div class="list">
             <div class="cfg-row">
               <div>
@@ -1147,8 +1151,7 @@ function _bindChannelsEvents(host) {
       document.getElementById("chatFileInput")?.click();
     } else if (act === "open-plugins-market") {
       STATE.showChatImportMenu = false;
-      STATE.pluginsSub = "market";
-      switchTab("plugins");
+      _openRegularSourceDirectory();
       if (typeof renderPlugins === "function") renderPlugins();
     } else if (act === "jump-knowledge-tab") {
       STATE.showChatConfig = false;
@@ -1389,7 +1392,7 @@ function renderChannels() {
         ${caps.has("paste_import") ? `<button type="button" role="menuitem" class="pop-item" data-ch-action="open-im-paste"><span>粘贴聊天文本</span><span class="pop-item-sub">文本</span></button>` : ""}
         ${caps.has("archive_import") ? `<button type="button" role="menuitem" class="pop-item" data-ch-action="pick-chat-upload"><span>导入导出文件 / ZIP</span><span class="pop-item-sub">JSON · CSV</span></button>` : ""}
         <div class="pop-sep"></div>
-        <button type="button" role="menuitem" class="pop-item" data-ch-action="open-plugins-market"><span>管理社区连接器</span><span class="pop-item-sub">市场</span></button>
+        <button type="button" role="menuitem" class="pop-item" data-ch-action="open-plugins-market"><span>管理连接器</span><span class="pop-item-sub">目录</span></button>
       </div>` : "";
 
     let rightHtml = "";
@@ -1645,7 +1648,7 @@ function renderChannels() {
               <div class="hero-desc">${esc(CHANNEL_DESCRIPTIONS_ZH[activeCh.source] || activeCh.description)}</div>
             </div>
             <div class="hero-actions">
-              <button type="button" class="md-btn md-btn--filled" data-ch-action="open-plugins-market">前往社区市场安装 →</button>
+              <button type="button" class="md-btn md-btn--filled" data-ch-action="open-plugins-market">查看可用连接器</button>
             </div>
           </div>
           <div class="list">
@@ -2121,43 +2124,65 @@ function _bindChatImport(panel) {
   });
 }
 
-async function savePluginDynamicConfig(pluginId) {
-  const form = document.getElementById("pluginDynCfgForm");
-  if (!form) return;
-  const config = {};
-  form.querySelectorAll("[data-plkey]").forEach(inp => {
-    const key = inp.getAttribute("data-plkey");
-    const typ = inp.getAttribute("data-pltype");
+async function _saveConnectorFields(form, pluginId) {
+  if (!form || !pluginId || form.dataset.savingScope === "1") return false;
+  const config = Object.create(null);
+  const fields = new Map();
+  form.querySelectorAll("[data-plkey], [data-wh-cfg-field]").forEach(inp => {
+    const key = inp.dataset.plkey || inp.dataset.whCfgField;
+    const kind = inp.dataset.pltype || inp.dataset.whCfgType || "text";
     if (!key) return;
-    if (typ === "boolean") {
-      if (inp.tagName === "INPUT" && inp.type === "checkbox") {
-        config[key] = Boolean(inp.checked);
-      } else {
-        config[key] = inp.getAttribute("aria-checked") === "true" || inp.classList.contains("on");
-      }
-    } else if (typ === "string_list") {
+    fields.set(key, inp);
+    inp.removeAttribute("aria-invalid");
+    if (kind === "boolean") {
+      config[key] = inp.type === "checkbox" ? Boolean(inp.checked)
+        : inp.getAttribute("aria-checked") === "true" || inp.classList.contains("on");
+    } else if (kind === "string_list") {
       config[key] = String(inp.value || "").split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
-    } else if (typ === "text") {
-      if (inp.getAttribute("data-pl-array") === "1") {
-        config[key] = String(inp.value || "").split("\n").map(x => x.trim()).filter(Boolean);
-      } else {
-        config[key] = String(inp.value ?? "");
-      }
-    } else if (typ === "select") {
+    } else if (kind === "text" && (inp.dataset.plArray === "1" || inp.dataset.whCfgArray === "1")) {
+      config[key] = String(inp.value || "").split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    } else if (kind === "text" || kind === "select") {
       config[key] = String(inp.value ?? "");
+    } else if (kind === "number" || kind === "integer") {
+      const value = String(inp.value || "").trim();
+      if (value && Number.isFinite(Number(value))) config[key] = kind === "integer" ? Math.round(Number(value)) : Number(value);
     } else {
       config[key] = String(inp.value || "").trim();
     }
   });
-  const r = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/config`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ config }),
-  });
-  if (!r.ok) { showToast("保存连接器配置失败"); return; }
+  form.dataset.savingScope = "1";
+  form.setAttribute("aria-busy", "true");
+  try {
+    const response = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/config`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ config }),
+    });
+    const data = await response.json();
+    if (response.ok && data?.ok === true && (!data.plugin_id || data.plugin_id === pluginId)) return true;
+    const field = fields.get(data?.detail?.field);
+    if (data?.detail?.code === "invalid_scope" && field) {
+      field.setAttribute("aria-invalid", "true");
+      field.focus();
+      field.addEventListener("input", () => field.removeAttribute("aria-invalid"), {once:true});
+      showToast(field.tagName === "TEXTAREA"
+        ? "未保存。请检查选中项的格式，每行填写一项。目录需要存在且可读取。"
+        : "未保存。请核对标记的选项，至少选择一项可用来源。");
+    } else showToast("未能确认保存结果。请核对连接器状态和采集范围。");
+  } catch (_) {
+    showToast("连接中断，请核对保存结果后再试。");
+  } finally {
+    delete form.dataset.savingScope;
+    form.removeAttribute("aria-busy");
+  }
+  return false;
+}
+
+async function savePluginDynamicConfig(pluginId) {
+  const form = document.getElementById("pluginDynCfgForm");
+  if (!await _saveConnectorFields(form, pluginId)) return;
   STATE.showChatConfig = false;
   await reloadAll(false);
-  showToast("连接器配置已保存（实时生效）");
+  showToast("配置已保存，下次同步按新范围采集。");
 }
 
 async function previewChatSession(sessionId) {
@@ -6559,8 +6584,7 @@ function _bindWarehouseEvents(host) {
         if (typeof CONNECT_HUB_STATE !== "undefined") CONNECT_HUB_STATE.tab = "local";
         switchTab("agents");
       } else if (act === "open-plugins") {
-        STATE.pluginsSub = "market";
-        switchTab("plugins");
+        _openRegularSourceDirectory();
       } else if (act === "sync-all") {
         syncAllWarehouseConnectors();
       } else if (act === "open-config") {
@@ -7238,45 +7262,9 @@ function _bindWarehouseConfigEvents() {
       if (typeof openPermissionPrimer === "function") openPermissionPrimer(permKey);
     } else if (act === "save-plugin-cfg") {
       const pid = btn.dataset.pluginId || "";
-      if (!pid) return;
-      const payload = {};
-      modal.querySelectorAll("[data-wh-cfg-field]").forEach(inp => {
-        const k = inp.dataset.whCfgField;
-        const kind = inp.dataset.whCfgType || "text";
-        if (!k) return;
-        if (kind === "boolean") {
-          payload[k] = Boolean(inp.checked);
-        } else if (kind === "string_list") {
-          payload[k] = String(inp.value || "").split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
-        } else if (kind === "text") {
-          if (inp.getAttribute("data-wh-cfg-array") === "1") {
-            payload[k] = String(inp.value || "").split("\n").map(x => x.trim()).filter(Boolean);
-          } else {
-            payload[k] = String(inp.value ?? "");
-          }
-        } else if (kind === "select") {
-          payload[k] = String(inp.value ?? "");
-        } else if (kind === "number" || kind === "integer") {
-          const raw = String(inp.value ?? "").trim();
-          if (raw !== "") {
-            const n = Number(raw);
-            if (Number.isFinite(n)) payload[k] = kind === "integer" ? Math.round(n) : n;
-          }
-        } else {
-          payload[k] = String(inp.value || "").trim();
-        }
-      });
-      const r = await fetch(`/api/plugins/${encodeURIComponent(pid)}/config`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ config: payload }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (r.ok) {
+      if (await _saveConnectorFields(modal, pid)) {
         showToast("已保存同步配置");
         await loadWarehouse(true);
-      } else {
-        showToast(`保存失败：${data.detail || `HTTP ${r.status}`}`);
       }
     }
   });
@@ -7913,7 +7901,7 @@ function _renderWarehouseConfigModal() {
               <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:6px;">
                 <div class="settings-row-t">${esc(f.label || key)}</div>
                 ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
-                <textarea rows="3" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="text" data-wh-cfg-array="1" placeholder="每行一项">${esc(linesVal)}</textarea>
+                <textarea aria-label="${esc(f.label || key)}" rows="3" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="text" data-wh-cfg-array="1" placeholder="每行一项">${esc(linesVal)}</textarea>
               </div>`;
           }
           const isSecret = ftype === "password" || Boolean(f.secret) || /(token|secret|password|api_key|apikey|cookie)/i.test(key);
