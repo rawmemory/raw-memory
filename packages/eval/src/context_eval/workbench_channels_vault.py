@@ -1023,10 +1023,15 @@ def _probe_context_changes_delta(
     conn: sqlite3.Connection,
     prev_seq: int | None,
     *,
+    prev_max_rowid: int = 0,
     max_rows: int = _INVENTORY_MAX_CHANGE_ROWS,
 ) -> tuple[bool, int | None, set[str]]:
     """Inspect `context_changes` since `prev_seq` for cross-process UPDATE/DELETE mutations.
 
+    Uses a covering-index `LEFT JOIN` on `raw_events(id)` so both `old_source IS NOT NULL`
+    mutations AND `old_source IS NULL` mutations on existing rows (`r.rowid <= prev_max_rowid`,
+    e.g. external `local_only -> shareable` promotions or `deleted=1 -> deleted=0` un-deletes)
+    are detected immediately while pure new appends (`r.rowid > prev_max_rowid`) are skipped.
     Returns `(incremental_safe, current_max_seq, dirty_sources)`.
     """
     try:
@@ -1048,35 +1053,44 @@ def _probe_context_changes_delta(
     if cur_max <= int(prev_seq):
         return True, cur_max, set()
     rows = conn.execute(
-        """SELECT old_source, raw_id
-           FROM context_changes
-           WHERE seq > ? AND old_source IS NOT NULL
+        """SELECT cc.old_source, cc.raw_id
+           FROM context_changes cc
+           LEFT JOIN raw_events r ON r.id = cc.raw_id
+           WHERE cc.seq > ?
+             AND (cc.old_source IS NOT NULL OR r.rowid IS NULL OR r.rowid <= ?)
            LIMIT ?""",
-        (int(prev_seq), max_rows + 1),
+        (int(prev_seq), int(prev_max_rowid), max_rows + 1),
     ).fetchall()
     if len(rows) > max_rows:
         return False, cur_max, set()
     dirty_sources: set[str] = set()
     raw_ids: list[str] = []
+    unknown_source_ids: set[str] = set()
     for r in rows:
         osrc = str(r[0] or "")
+        rid = str(r[1] or "")
         if osrc:
             dirty_sources.add(osrc)
-        rid = str(r[1] or "")
+        elif rid:
+            unknown_source_ids.add(rid)
         if rid:
             raw_ids.append(rid)
+    found_by_id: dict[str, str] = {}
     if raw_ids:
         uniq = list(dict.fromkeys(raw_ids))
         for start in range(0, len(uniq), 400):
             chunk = uniq[start : start + 400]
             ph = ",".join("?" for _ in chunk)
             for sr in conn.execute(
-                f"SELECT DISTINCT source FROM raw_events WHERE id IN ({ph})",
+                f"SELECT id, source FROM raw_events WHERE id IN ({ph})",
                 chunk,
             ).fetchall():
-                sval = str(sr[0] or "")
+                sval = str(sr[1] or "")
                 if sval:
+                    found_by_id[str(sr[0])] = sval
                     dirty_sources.add(sval)
+    if any(uid not in found_by_id for uid in unknown_source_ids):
+        return False, cur_max, set()
     return True, cur_max, dirty_sources
 
 
@@ -1147,7 +1161,10 @@ def _inventory_by_source(
         cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
         cur_lo_del = _probe_local_only_deleted_count(active_conn)
         prev_cc_seq = cached_snap.get("cc_seq") if cached_snap is not None else None
-        cc_ok, cur_cc_seq, cc_dirty = _probe_context_changes_delta(active_conn, prev_cc_seq)
+        prev_snap_max_rid = int(cached_snap.get("max_rowid") or 0) if cached_snap is not None else 0
+        cc_ok, cur_cc_seq, cc_dirty = _probe_context_changes_delta(
+            active_conn, prev_cc_seq, prev_max_rowid=prev_snap_max_rid
+        )
 
         can_incremental = (
             not force_full
@@ -3639,6 +3656,7 @@ def build_channels_and_vault_router(
         "im_by_key_sig": None,
         "im_by_key": None,
         "browser_cc_seq": None,
+        "browser_max_rowid": 0,
         "recomputing": False,
     }
     known_sessions_ro_db: dict[str, Any] = {
@@ -3860,6 +3878,7 @@ def build_channels_and_vault_router(
         if dirty_set is None or "browser" in dirty_set:
             with channels_ro_db["state_lock"]:
                 channels_ro_db["browser_cc_seq"] = None
+                channels_ro_db["browser_max_rowid"] = 0
         _invalidate_global_inventory_cache(root / "hub.sqlite3")
 
     def _invalidate_pulse_cache(
@@ -4146,6 +4165,8 @@ def build_channels_and_vault_router(
                     ro_slot["local_only_del_cnt"] = None
                 if "browser_cc_seq" in ro_slot:
                     ro_slot["browser_cc_seq"] = None
+                if "browser_max_rowid" in ro_slot:
+                    ro_slot["browser_max_rowid"] = 0
                 if "cache_disk_sig" in ro_slot:
                     ro_slot["cache_disk_sig"] = None
                 if "dirty_sources" in ro_slot:
@@ -4255,7 +4276,9 @@ def build_channels_and_vault_router(
                 max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                 cur_max_rowid = int(max_row[0] or 0) if max_row else 0
                 cur_lo_del = _probe_local_only_deleted_count(conn)
-                cc_ok, cur_change_seq, cc_dirty = _probe_context_changes_delta(conn, prev_change_seq)
+                cc_ok, cur_change_seq, cc_dirty = _probe_context_changes_delta(
+                    conn, prev_change_seq, prev_max_rowid=prev_max_rowid
+                )
                 eff_dirty = set(dirty_snap)
                 if cc_ok and cc_dirty:
                     eff_dirty.update(cc_dirty)
@@ -6719,6 +6742,7 @@ def build_channels_and_vault_router(
                             channels_ro_db["recomputing"] = True
                             prev_ch_data = channels_ro_db["cache_data"]
                             prev_ch_browser_seq = channels_ro_db["browser_cc_seq"]
+                            prev_ch_browser_max_rid = int(channels_ro_db["browser_max_rowid"] or 0)
                         snap_sig = db_sig
                         in_tx = False
                         im_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -6733,7 +6757,7 @@ def build_channels_and_vault_router(
                             if dv_snap_row:
                                 snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
                             ch_cc_ok, cur_ch_cc_seq, ch_cc_dirty = _probe_context_changes_delta(
-                                conn, prev_ch_browser_seq
+                                conn, prev_ch_browser_seq, prev_max_rowid=prev_ch_browser_max_rid
                             )
                             can_reuse_browser = (
                                 not refresh
@@ -6790,6 +6814,7 @@ def build_channels_and_vault_router(
                             channels_ro_db["im_by_key_sig"] = snap_sig
                             channels_ro_db["im_by_key"] = im_by_key
                             channels_ro_db["browser_cc_seq"] = cur_ch_cc_seq
+                            channels_ro_db["browser_max_rowid"] = ch_max_rid
                             channels_ro_db["im_seed"] = (
                                 (snap_sig[0], snap_sig[1]),
                                 im_by_key,

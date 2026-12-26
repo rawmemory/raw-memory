@@ -23898,38 +23898,52 @@ class HubStore:
         dirty_sources: set[str] = set()
         if can_incremental and has_cc:
             prev_cc_seq = cached.get("cc_seq") if cached is not None else None
+            prev_max_rid_cc = int(cached["max_rowid"]) if cached is not None else 0
             min_retained = (cur_cc_min - 1) if cur_cc_min > 0 else 0
             if prev_cc_seq is None or int(prev_cc_seq) < min_retained:
                 can_incremental = False
             elif cur_cc_max > int(prev_cc_seq):
+                # Covering-index LEFT JOIN on `raw_events(id)` catches BOTH `old_source IS NOT NULL`
+                # (shareable/redacted update/delete) AND `old_source IS NULL` mutations on pre-existing
+                # rows (`r.rowid <= prev_max_rowid`, e.g. external `local_only -> shareable` promotions
+                # or `deleted=1 -> deleted=0` un-deletes) while skipping pure new appends (`r.rowid > prev_max_rowid`).
                 cc_rows = conn.execute(
-                    """SELECT old_source, raw_id
-                       FROM context_changes
-                       WHERE seq > ? AND old_source IS NOT NULL
+                    """SELECT cc.old_source, cc.raw_id
+                       FROM context_changes cc
+                       LEFT JOIN raw_events r ON r.id = cc.raw_id
+                       WHERE cc.seq > ?
+                         AND (cc.old_source IS NOT NULL OR r.rowid IS NULL OR r.rowid <= ?)
                        LIMIT ?""",
-                    (int(prev_cc_seq), self._HEALTH_RAW_MAX_CHANGE_ROWS + 1),
+                    (int(prev_cc_seq), prev_max_rid_cc, self._HEALTH_RAW_MAX_CHANGE_ROWS + 1),
                 ).fetchall()
                 if len(cc_rows) > self._HEALTH_RAW_MAX_CHANGE_ROWS:
                     can_incremental = False
                 elif cc_rows:
                     raw_ids_touched: list[str] = []
+                    unknown_source_ids: set[str] = set()
                     for cr in cc_rows:
                         osrc = str(cr[0] or "")
+                        rid = str(cr[1] or "")
                         if osrc:
                             dirty_sources.add(osrc)
-                        rid = str(cr[1] or "")
+                        elif rid:
+                            unknown_source_ids.add(rid)
                         if rid:
                             raw_ids_touched.append(rid)
+                    found_by_id: dict[str, str] = {}
                     if raw_ids_touched:
                         uniq_rids = list(dict.fromkeys(raw_ids_touched))
                         ph = ",".join("?" for _ in uniq_rids)
                         for sr in conn.execute(
-                            f"SELECT DISTINCT source FROM raw_events WHERE id IN ({ph})",
+                            f"SELECT id, source FROM raw_events WHERE id IN ({ph})",
                             uniq_rids,
                         ).fetchall():
-                            sval = str(sr[0] or "")
+                            sval = str(sr[1] or "")
                             if sval:
+                                found_by_id[str(sr[0])] = sval
                                 dirty_sources.add(sval)
+                    if any(uid not in found_by_id for uid in unknown_source_ids):
+                        can_incremental = False
 
         if can_incremental and cached is not None:
             stats: dict[str, dict[str, int]] = {

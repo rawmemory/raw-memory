@@ -678,6 +678,97 @@ def test_p1_context_health_and_inventory_incremental_delta_and_external_mutation
             statuses = list(pool.map(_worker, range(18)))
         assert all(code == 200 for code in statuses)
 
+        # 4. External local_only -> shareable promotion & deleted=1 -> deleted=0 un-delete
+        #    MUST invalidate incremental caches immediately across get_context_health,
+        #    _inventory_by_source, and /api/channels/status (_get_inventory_by_source_cached)!
+        lo_promo_id = _seed_event(
+            ext_store,
+            source="clipboard",
+            kind="copy",
+            source_id="c-promo-ext",
+            t_start=ts + 200,
+            tier="local_only",
+        )
+        sh_undel_id = _seed_event(
+            ext_store,
+            source="browser",
+            kind="page_visit",
+            source_id="b-undel-ext",
+            t_start=ts + 300,
+            tier="shareable",
+        )
+        ext_store.delete_raw(sh_undel_id)
+
+        # Warm all three incremental caches before external raw-SQL mutations
+        h_pre = store.get_context_health(now_ms=ts + 400)
+        inv_pre = wcv._inventory_by_source(db_path)
+        st_pre = client.get("/api/channels/status").json()
+        clip_pre = next(c for c in st_pre["channels"] if c["source"] == "clipboard")["counts"]
+        br_pre = next(c for c in st_pre["channels"] if c["source"] == "browser")["counts"]
+        assert h_pre["by_source"]["clipboard"]["shareable_total"] == 0
+        assert h_pre["by_source"]["clipboard"]["local_only_total"] == 1
+        assert inv_pre["clipboard"]["shareable"] == 0 and inv_pre["clipboard"]["local_only"] == 1
+        assert clip_pre["shareable"] == 0 and clip_pre["local_only"] == 1
+        br_total_before = br_pre["total"]
+
+        # 4a. External raw-SQL local_only -> shareable promotion (emits context_changes with old_source=NULL!)
+        with sqlite3.connect(str(db_path)) as wconn:
+            wconn.execute("UPDATE raw_events SET privacy_tier = 'shareable' WHERE id = ?", (lo_promo_id,))
+            wconn.commit()
+
+        h_promo = store.get_context_health(now_ms=ts + 500)
+        h_promo_full = store.get_context_health(now_ms=ts + 500, force_refresh=True)
+        assert h_promo["by_source"]["clipboard"]["shareable_total"] == 1
+        assert h_promo["by_source"]["clipboard"]["local_only_total"] == 0
+        assert h_promo["by_source"] == h_promo_full["by_source"]
+
+        inv_promo = wcv._inventory_by_source(db_path)
+        inv_promo_full = wcv._inventory_by_source(db_path, force_full=True)
+        assert inv_promo["clipboard"]["shareable"] == 1 and inv_promo["clipboard"]["local_only"] == 0
+        assert inv_promo == inv_promo_full
+
+        st_promo = client.get("/api/channels/status").json()
+        clip_promo = next(c for c in st_promo["channels"] if c["source"] == "clipboard")["counts"]
+        assert clip_promo["shareable"] == 1 and clip_promo["local_only"] == 0
+
+        # 4b. External raw-SQL deleted=1 -> deleted=0 un-delete on shareable row (emits old_source=NULL!)
+        with sqlite3.connect(str(db_path)) as wconn:
+            wconn.execute("UPDATE raw_events SET deleted = 0 WHERE id = ?", (sh_undel_id,))
+            wconn.commit()
+
+        h_undel = store.get_context_health(now_ms=ts + 600)
+        h_undel_full = store.get_context_health(now_ms=ts + 600, force_refresh=True)
+        assert h_undel["by_source"]["browser"]["raw_total"] == br_total_before + 1
+        assert h_undel["by_source"]["browser"]["shareable_total"] == br_pre["shareable"] + 1
+        assert h_undel["by_source"] == h_undel_full["by_source"]
+
+        inv_undel = wcv._inventory_by_source(db_path)
+        inv_undel_full = wcv._inventory_by_source(db_path, force_full=True)
+        assert inv_undel["browser"]["total"] == br_total_before + 1
+        assert inv_undel == inv_undel_full
+
+        st_undel = client.get("/api/channels/status").json()
+        br_undel = next(c for c in st_undel["channels"] if c["source"] == "browser")["counts"]
+        assert br_undel["total"] == br_total_before + 1
+        assert br_undel["shareable"] == br_pre["shareable"] + 1
+
+        # 4c. Verify covering-index EQP on context_changes LEFT JOIN raw_events
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as ro:
+            eqp = [
+                str(r[3])
+                for r in ro.execute(
+                    """EXPLAIN QUERY PLAN
+                       SELECT cc.old_source, cc.raw_id
+                       FROM context_changes cc
+                       LEFT JOIN raw_events r ON r.id = cc.raw_id
+                       WHERE cc.seq > ?
+                         AND (cc.old_source IS NOT NULL OR r.rowid IS NULL OR r.rowid <= ?)
+                       LIMIT ?""",
+                    (0, 10, 65),
+                ).fetchall()
+            ]
+            assert any("COVERING INDEX" in d and "raw_events" in d for d in eqp), eqp
+
     ext_store.close()
     store.close()
 
