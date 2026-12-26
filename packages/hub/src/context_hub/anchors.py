@@ -33,14 +33,15 @@ _GH_RELEASE_RE = re.compile(
     r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/tag/([A-Za-z0-9_.+-]+)",
     re.I,
 )
-_ISSUE_KEY_RE = re.compile(r"\b([A-Z]{2,8}-\d{1,6})\b")
+_ISSUE_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b")
 _COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _REPO_PAIR_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _EXPLICIT_ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}-\d{1,6}$")
-_BRANCH_ISSUE_KEY_RE = re.compile(r"(?:^|[/_\-\s])([a-zA-Z]{2,8}-\d{1,6})(?:$|[/_\-\s])")
-_NON_ISSUE_BRANCH_PREFIXES = frozenset(
+_BRANCH_ISSUE_KEY_RE = re.compile(r"(?:^|[/_\-\s])([a-zA-Z][a-zA-Z0-9]{1,9}-\d{1,6})(?:$|[/_\-\s])")
+NON_ISSUE_TRACKER_PREFIXES = frozenset(
     {
+        # Legacy branch prefixes & common web/dev standards
         "UTF",
         "HTTP",
         "HTTPS",
@@ -80,8 +81,260 @@ _NON_ISSUE_BRANCH_PREFIXES = frozenset(
         "MAC",
         "IOS",
         "ARM",
+        # Crypto, encodings, security standards & AI/ML models
+        "AES",
+        "RSA",
+        "HMAC",
+        "ECDSA",
+        "DES",
+        "DSA",
+        "GCM",
+        "CBC",
+        "CTR",
+        "ECB",
+        "CVE",
+        "CWE",
+        "CVSS",
+        "ASCII",
+        "BASE",
+        "HEX",
+        "B64",
+        "GPT",
+        "GLM",
+        "LLM",
+        "VLM",
+        "OCR",
+        "ASR",
+        "TTS",
+        "NLP",
+        "RAG",
+        "MCP",
+        "QWEN",
+        "LLAMA",
+        "BERT",
+        "CLIP",
+        "FLUX",
+        # Auth, protocols, serialization, media, runtime & infra
+        "JWT",
+        "OAUTH",
+        "SAML",
+        "OIDC",
+        "CORS",
+        "CSRF",
+        "XSS",
+        "GRPC",
+        "RPC",
+        "REST",
+        "TOML",
+        "CSV",
+        "TSV",
+        "PDF",
+        "PNG",
+        "JPG",
+        "JPEG",
+        "WEBP",
+        "SVG",
+        "GIF",
+        "MP3",
+        "MP4",
+        "WAV",
+        "AAC",
+        "HEVC",
+        "H264",
+        "H265",
+        "AV1",
+        "SDK",
+        "CLI",
+        "ABI",
+        "GUI",
+        "TUI",
+        "ORM",
+        "WASM",
+        "LLVM",
+        "GCC",
+        "CLANG",
+        "UUID",
+        "ULID",
+        "GUID",
+        "PID",
+        "TID",
+        "UID",
+        "GID",
+        "FD",
+        "HOST",
+        "PORT",
+        "URL",
+        "URI",
+        "URN",
+        "EOF",
+        "ERR",
+        "WARN",
+        "LOG",
+        # Hardware, OS & architectures
+        "CPU",
+        "GPU",
+        "NPU",
+        "TPU",
+        "RAM",
+        "VRAM",
+        "ROM",
+        "SSD",
+        "HDD",
+        "NVME",
+        "USB",
+        "HDMI",
+        "PCI",
+        "PCIE",
+        "WIN",
+        "MACOS",
+        "IPADOS",
+        "X86",
+        "AMD",
+        "INTEL",
+        # Open-source licenses
+        "GPL",
+        "LGPL",
+        "AGPL",
+        "MIT",
+        "BSD",
+        "MPL",
+        "CC",
+        "APACHE",
+        # Version / priority / quarter / layer / heading tags
+        "V1",
+        "V2",
+        "V3",
+        "V4",
+        "V5",
+        "V6",
+        "V7",
+        "V8",
+        "V9",
+        "P0",
+        "P1",
+        "P2",
+        "P3",
+        "P4",
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4",
+        "L0",
+        "L1",
+        "L2",
+        "L3",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "H5",
+        "H6",
     }
 )
+_NON_ISSUE_BRANCH_PREFIXES = NON_ISSUE_TRACKER_PREFIXES
+_PROVIDER_DOC_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*:[^/:]+$", re.I)
+_GENERIC_DOC_STEMS = frozenset(
+    {
+        "readme",
+        "index",
+        "main",
+        "app",
+        "init",
+        "__init__",
+        "mod",
+        "lib",
+        "notes",
+        "note",
+        "todo",
+        "todos",
+        "changelog",
+        "license",
+        "contributing",
+        "agents",
+        "claude",
+        "memory",
+        "plan",
+        "spec",
+        "design",
+        "config",
+        "settings",
+        "package",
+        "pyproject",
+        "cargo",
+        "makefile",
+        "dockerfile",
+        "untitled",
+        "draft",
+        "scratch",
+        "journal",
+        "daily",
+        "summary",
+        "review",
+        "overview",
+        "guide",
+        "manual",
+        "docs",
+        "test",
+        "tests",
+        "temp",
+        "tmp",
+        "example",
+        "sample",
+        "笔记",
+        "备忘",
+        "备忘录",
+        "待办",
+        "草稿",
+        "日记",
+        "周报",
+        "会议记录",
+        "会议纪要",
+        "总结",
+        "未命名",
+    }
+)
+
+
+def is_valid_issue_tracker_key(value: str | None, *, allow_single_letter: bool = False) -> bool:
+    """Return True iff `value` looks like a genuine tracker key (e.g. REC-319), not a tech acronym."""
+    raw = str(value or "").strip().upper()
+    if not raw or "-" not in raw:
+        return False
+    prefix, _, num = raw.partition("-")
+    if not prefix or not num or not num.isdigit():
+        return False
+    min_len = 1 if allow_single_letter else 2
+    if len(prefix) < min_len or not prefix[0].isalpha():
+        return False
+    return prefix not in NON_ISSUE_TRACKER_PREFIXES
+
+
+def canonical_doc_basename(raw_path_or_name: str | None) -> str | None:
+    """Return canonical lowercase document basename for cross-channel `doc:` anchoring."""
+    raw = str(raw_path_or_name or "").strip()
+    if not raw or "\x00" in raw or raw.lower().startswith(("http://", "https://")):
+        return None
+    cleaned = raw.removeprefix("doc:").removeprefix("path:").strip()
+    if not cleaned or _PROVIDER_DOC_ID_RE.fullmatch(cleaned):
+        return None
+    norm = cleaned.replace("\\", "/").rstrip("/")
+    base = norm.rsplit("/", 1)[-1].strip().casefold()
+    if not base or "/" in base or len(base) > 160 or base in {".", ".."}:
+        return None
+    return base
+
+
+def is_generic_doc_basename(raw_path_or_name: str | None) -> bool:
+    """Return True when a document basename is too generic to bridge safely without a project."""
+    base = canonical_doc_basename(raw_path_or_name)
+    if not base:
+        return True
+    if base in _GENERIC_DOC_STEMS:
+        return True
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    if not stem or stem in _GENERIC_DOC_STEMS:
+        return True
+    return all(ord(ch) < 128 for ch in stem) and len(stem) < 4
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 _UNIX_PATH_RE = re.compile(r"(?:^|[\s`'(])(/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,})")
 
@@ -321,7 +574,9 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
             anchors.add(f"release:{rel_repo}@{rel_m.group(2)}")
 
     for m in _ISSUE_KEY_RE.finditer(joined):
-        anchors.add(f"issue:{m.group(1)}")
+        key = m.group(1)
+        if is_valid_issue_tracker_key(key):
+            anchors.add(f"issue:{key}")
 
     # Structured neutral work-item metadata in context (issue keys, repos, branches, commits, tags)
     repo_norm = ""
@@ -336,7 +591,9 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
         val = context.get(key_field)
         if isinstance(val, str):
             norm_issue = val.strip().upper()
-            if _EXPLICIT_ISSUE_KEY_RE.match(norm_issue):
+            if _EXPLICIT_ISSUE_KEY_RE.match(norm_issue) and is_valid_issue_tracker_key(
+                norm_issue, allow_single_letter=True
+            ):
                 anchors.add(f"issue:{norm_issue}")
 
     raw_branch = context.get("branch") or context.get("head_branch")
@@ -345,8 +602,7 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
         anchors.add(f"branch:{repo_norm}@{br}" if repo_norm else f"branch:{br}")
         for m in _BRANCH_ISSUE_KEY_RE.finditer(br):
             key = m.group(1).upper()
-            prefix = key.split("-", 1)[0]
-            if prefix not in _NON_ISSUE_BRANCH_PREFIXES:
+            if is_valid_issue_tracker_key(key):
                 anchors.add(f"issue:{key}")
 
     for sha_field in ("commit_sha", "head_sha", "sha"):
@@ -384,9 +640,11 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
         wv = context.get(wk_key)
         if isinstance(wv, str) and wv.strip():
             clean_w = wv.strip().removeprefix("work_item:")
-            if _ISSUE_KEY_RE.fullmatch(clean_w.upper()):
-                anchors.add(f"issue:{clean_w.upper()}")
-                anchors.add(f"work_item:{clean_w.upper()}")
+            upper_w = clean_w.upper()
+            if _ISSUE_KEY_RE.fullmatch(upper_w):
+                if is_valid_issue_tracker_key(upper_w):
+                    anchors.add(f"issue:{upper_w}")
+                    anchors.add(f"work_item:{upper_w}")
             elif clean_w:
                 anchors.add(f"work_item:{clean_w.lower()[:120]}")
 
@@ -397,8 +655,10 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
             if not isinstance(raw_iv, str) or not raw_iv.strip():
                 continue
             clean_i = raw_iv.strip().removeprefix("issue:")
-            if _ISSUE_KEY_RE.fullmatch(clean_i.upper()):
-                anchors.add(f"issue:{clean_i.upper()}")
+            upper_i = clean_i.upper()
+            if _ISSUE_KEY_RE.fullmatch(upper_i):
+                if is_valid_issue_tracker_key(upper_i):
+                    anchors.add(f"issue:{upper_i}")
             elif ik_key != "identifier" and clean_i:
                 anchors.add(f"issue:{clean_i.lower()[:120]}")
 
@@ -449,13 +709,36 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
             ("/api/", "/v1/", "/v2/", "/static/")
         ):
             anchors.add(f"path:{fp_clean}")
+            base = canonical_doc_basename(fp_clean)
+            if base and not is_generic_doc_basename(base):
+                anchors.add(f"doc:{base}")
         elif fp_clean:
-            anchors.add(f"doc:{fp_clean.removeprefix('doc:')[:160]}")
+            rel_fp = fp_clean.removeprefix("doc:").replace("\\", "/").strip("/")
+            if rel_fp:
+                anchors.add(f"doc:{rel_fp.casefold()[:160]}")
+                if "/" in rel_fp:
+                    base = canonical_doc_basename(rel_fp)
+                    if base and not is_generic_doc_basename(base):
+                        anchors.add(f"doc:{base}")
 
-    for doc_key in ("doc_id", "doc_path", "document_name", "source_document"):
-        dv = context.get(doc_key)
-        if isinstance(dv, str) and dv.strip():
-            anchors.add(f"doc:{dv.strip().removeprefix('doc:')[:160]}")
+    doc_id_val = context.get("doc_id")
+    if isinstance(doc_id_val, str) and doc_id_val.strip():
+        did_clean = doc_id_val.strip().removeprefix("doc:")[:160]
+        if _PROVIDER_DOC_ID_RE.fullmatch(did_clean):
+            prov, rest = did_clean.split(":", 1)
+            anchors.add(f"doc:{prov.lower()}:{rest}")
+        elif did_clean:
+            anchors.add(f"doc:{did_clean.replace(chr(92), '/').strip('/').casefold()[:160]}")
+
+    doc_path_val = context.get("doc_path")
+    if isinstance(doc_path_val, str) and doc_path_val.strip():
+        dp_rel = doc_path_val.strip().removeprefix("doc:").replace("\\", "/").strip("/")
+        if dp_rel:
+            anchors.add(f"doc:{dp_rel.casefold()[:160]}")
+            if "/" in dp_rel:
+                base = canonical_doc_basename(dp_rel)
+                if base and not is_generic_doc_basename(base):
+                    anchors.add(f"doc:{base}")
 
     agent_sess = context.get("agent_session_id")
     if not agent_sess and context.get("execution_status") and context.get("session_id"):
@@ -477,12 +760,19 @@ def extract_anchors(event: dict[str, Any]) -> list[str]:
             dp_clean = dp.strip()
             if dp_clean and len(dp_clean) <= 320 and not dp_clean.startswith(("http://", "https://")):
                 anchors.add(f"path:{dp_clean}")
+                base = canonical_doc_basename(dp_clean)
+                if base and not is_generic_doc_basename(base):
+                    anchors.add(f"doc:{base}")
     for doc_name_key in ("document_name", "source_document"):
         dn = context.get(doc_name_key)
         if isinstance(dn, str):
-            dn_clean = dn.strip().lower()
-            if dn_clean and len(dn_clean) <= 160 and "/" not in dn_clean:
+            dn_clean = dn.strip().removeprefix("doc:").replace("\\", "/").strip("/").casefold()
+            if dn_clean and len(dn_clean) <= 160:
                 anchors.add(f"doc:{dn_clean}")
+                if "/" in dn_clean:
+                    base = canonical_doc_basename(dn_clean)
+                    if base and not is_generic_doc_basename(base):
+                        anchors.add(f"doc:{base}")
 
     project = event.get("project") or context.get("project")
     if isinstance(project, str) and project.strip():

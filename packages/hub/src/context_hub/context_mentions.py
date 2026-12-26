@@ -45,6 +45,9 @@ def _leaf(row) -> str:
     return _safe(parts[-1])
 
 
+_NON_SELF_SOURCES = frozenset({"browser", "window", "clipboard", "location", "voice"})
+
+
 def mentions(
     stream: RawContext,
     query: str,
@@ -90,6 +93,8 @@ def mentions(
             scanned += 1
             last_time, last_id = row["t_start"], row["id"]
             if not ordinary_source(row["source"]):
+                continue
+            if mine and row["source"] in _NON_SELF_SOURCES:
                 continue
             blob = row["body_blob_sha256"]
             body = stream.store.blobs.verify_blob_text(blob) if blob else (row["body_text"] or "")
