@@ -11864,6 +11864,8 @@ def build_channels_and_vault_router(
                     page["returned_chars"] = len(page["text"])
                     page["total_chars"] = len(fallback)
                     page["has_more"] = (max(0, int(offset)) + len(page["text"])) < len(fallback)
+        except sqlite3.OperationalError:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         with store._tx(False) as conn:
@@ -12557,6 +12559,8 @@ def build_channels_and_vault_router(
                 "rule": rule,
                 "updated_events": updated_events,
             }
+        except sqlite3.OperationalError:
+            raise
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -12603,6 +12607,8 @@ def build_channels_and_vault_router(
                 )
             _invalidate_plugin_caches()
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
+        except sqlite3.OperationalError:
+            raise
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:

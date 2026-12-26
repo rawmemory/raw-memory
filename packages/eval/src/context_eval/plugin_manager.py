@@ -39,7 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from context_collectors.registry import (
     BUILTIN_MODULES_CONFIG_FILENAME as BUILTIN_MODULES_CONFIG_FILENAME,
@@ -274,8 +274,17 @@ _LEGACY_SAFE_CONFIG_FILES: frozenset[str] = frozenset(
 )
 
 
-def _is_legacy_safe_config_file(raw_parts: list[str], norm_posix: str) -> bool:
-    return norm_posix in _LEGACY_SAFE_CONFIG_FILES and raw_parts == norm_posix.split("/")
+def _is_legacy_safe_config_file(
+    raw_parts: list[str],
+    norm_posix: str,
+    *,
+    schema_version: int,
+) -> bool:
+    return (
+        schema_version == 1
+        and norm_posix in _LEGACY_SAFE_CONFIG_FILES
+        and raw_parts == norm_posix.split("/")
+    )
 
 
 class ConnectorManifest(BaseModel):
@@ -351,7 +360,7 @@ class ConnectorManifest(BaseModel):
 
     @field_validator("config_file")
     @classmethod
-    def _check_config_file(cls, v: str) -> str:
+    def _check_config_file(cls, v: str, info: ValidationInfo) -> str:
         s = v.strip()
         if not s:
             return ""
@@ -364,7 +373,9 @@ class ConnectorManifest(BaseModel):
         ):
             raise ValueError("config_file must be a safe relative path inside 'plugin_configs/' without '..'")
         norm = p.as_posix()
-        if _is_legacy_safe_config_file(raw_parts, norm):
+        raw_sv = info.data.get("schema_version")
+        schema_ver = raw_sv if isinstance(raw_sv, int) and not isinstance(raw_sv, bool) else 0
+        if _is_legacy_safe_config_file(raw_parts, norm, schema_version=schema_ver):
             return norm
         if len(raw_parts) < 2 or raw_parts[0] != "plugin_configs":
             raise ValueError(
@@ -956,7 +967,7 @@ class PluginManager:
                     f"Unsafe config_file '{manifest.config_file}': must stay strictly inside 'plugin_configs/'"
                 )
             norm = p.as_posix()
-            if _is_legacy_safe_config_file(raw_parts, norm):
+            if _is_legacy_safe_config_file(raw_parts, norm, schema_version=manifest.schema_version):
                 cur = self.root
                 for part in p.parts:
                     cur = cur / part
@@ -2179,8 +2190,89 @@ class PluginManager:
             return
         old_ckpt = backup_dir / "checkpoint.json"
         new_ckpt = target_dir / "checkpoint.json"
-        if old_ckpt.is_file() and not new_ckpt.exists():
+        if old_ckpt.is_file() and not old_ckpt.is_symlink() and not os.path.lexists(new_ckpt):
             shutil.copy2(old_ckpt, new_ckpt)
+
+    @staticmethod
+    def _safe_copy_state_tree(src_root: Path, dst_root: Path) -> None:
+        """Recursively copy regular files & directories from `src_root` into `dst_root`.
+
+        Walks strictly without following symlinks (`lstat`, `O_NOFOLLOW`), verifies `realpath`
+        containment inside `src_root`, skips any symlinks or non-regular files (FIFOs/sockets/
+        devices), tracks `(st_dev, st_ino)` to prevent directory cycles, and never overwrites
+        existing destination entries.
+        """
+        try:
+            root_st = os.lstat(src_root)
+        except OSError:
+            return
+        if not stat.S_ISDIR(root_st.st_mode):
+            return
+        if os.path.islink(dst_root):
+            return
+        real_src_root = os.path.realpath(src_root)
+        real_dst_root = os.path.realpath(dst_root)
+        if real_src_root == real_dst_root:
+            return
+        visited_dirs: set[tuple[int, int]] = {(root_st.st_dev, root_st.st_ino)}
+
+        def _is_contained(path_str: str) -> bool:
+            real_p = os.path.realpath(path_str)
+            try:
+                return os.path.commonpath([real_src_root, real_p]) == real_src_root
+            except ValueError:
+                return False
+
+        def _copy_dir(cur_src: Path, cur_dst: Path) -> None:
+            try:
+                with os.scandir(cur_src) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                return
+            for entry in entries:
+                src_path = Path(entry.path)
+                if os.path.islink(src_path):
+                    continue
+                try:
+                    st = os.lstat(src_path)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if not _is_contained(entry.path):
+                    continue
+                dst_path = cur_dst / entry.name
+                if os.path.lexists(dst_path):
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    cur_dst.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    try:
+                        fd = os.open(str(src_path), open_flags)
+                    except OSError:
+                        continue
+                    try:
+                        fst = os.fstat(fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            continue
+                        with os.fdopen(fd, "rb") as src_fh:
+                            fd = -1
+                            with dst_path.open("wb") as dst_fh:
+                                shutil.copyfileobj(src_fh, dst_fh, length=65536)
+                        with contextlib.suppress(OSError):
+                            os.chmod(dst_path, stat.S_IMODE(fst.st_mode))
+                    finally:
+                        if fd >= 0:
+                            os.close(fd)
+                elif stat.S_ISDIR(st.st_mode):
+                    dir_key = (st.st_dev, st.st_ino)
+                    if dir_key in visited_dirs:
+                        continue
+                    visited_dirs.add(dir_key)
+                    dst_path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    _copy_dir(src_path, dst_path)
+
+        _copy_dir(src_root, dst_root)
 
     def _migrate_superseded_plugin_data(
         self,
@@ -2220,16 +2312,7 @@ class PluginManager:
             and not legacy_state_dir.is_symlink()
             and legacy_state_dir.resolve() != new_state_dir.resolve()
         ):
-            for item in sorted(legacy_state_dir.iterdir()):
-                if item.is_symlink():
-                    continue
-                dst = new_state_dir / item.name
-                if dst.exists():
-                    continue
-                if item.is_file():
-                    shutil.copy2(item, dst)
-                elif item.is_dir():
-                    shutil.copytree(item, dst, symlinks=False)
+            self._safe_copy_state_tree(legacy_state_dir, new_state_dir)
 
     def _commit_installed_state(
         self,
@@ -2343,7 +2426,7 @@ class PluginManager:
                         )
                     self._migrate_legacy_config_if_needed(manifest, target_dir)
                 for _, legacy_manifest in superseded:
-                    stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=True)
+                    stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=False)
                     if not stop_leg.get("ok"):
                         raise RuntimeError(
                             str(
@@ -2445,7 +2528,7 @@ class PluginManager:
 
             if target_dir.resolve() == src:
                 for _, legacy_manifest in superseded:
-                    stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=True)
+                    stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=False)
                     if not stop_leg.get("ok"):
                         raise RuntimeError(
                             str(
@@ -2490,7 +2573,7 @@ class PluginManager:
                     )
                 self._migrate_legacy_config_if_needed(manifest, target_dir)
             for _, legacy_manifest in superseded:
-                stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=True)
+                stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=False)
                 if not stop_leg.get("ok"):
                     raise RuntimeError(
                         str(
@@ -2980,7 +3063,9 @@ class PluginManager:
                     or any(part in {"", ".", ".."} for part in raw_cfg_parts)
                     or any(part in {"", ".", ".."} for part in cfg_p.parts)
                     or (
-                        not _is_legacy_safe_config_file(raw_cfg_parts, cfg_norm)
+                        not _is_legacy_safe_config_file(
+                            raw_cfg_parts, cfg_norm, schema_version=manifest.schema_version
+                        )
                         and (len(raw_cfg_parts) < 2 or raw_cfg_parts[0] != "plugin_configs")
                     )
                 ):

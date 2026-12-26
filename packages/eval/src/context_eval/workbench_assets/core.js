@@ -2470,9 +2470,15 @@ function loadDebugOverview(opts = {}) {
     return Promise.resolve(STATE.overview);
   }
   const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
-  return fetch("/api/debug/overview" + qs).then(r => r.json()).then(ov => {
+  return fetch("/api/debug/overview" + qs).then(r => {
+    if (!r || !r.ok) {
+      throw new Error("HTTP " + (r ? r.status : 0));
+    }
+    return r.json();
+  }).then(ov => {
+    if (!ov || typeof ov !== "object") return null;
     STATE.overview = ov;
-    if (!STATE.project && ov && Array.isArray(ov.projects)) {
+    if (!STATE.project && Array.isArray(ov.projects)) {
       STATE.globalOverviewProjects = ov.projects;
       if (ov.project_profiles) STATE.globalOverviewProjectProfiles = ov.project_profiles;
     }
@@ -2500,7 +2506,13 @@ function loadDebugOverview(opts = {}) {
 function loadDebugBenchmarks(opts = {}) {
   const force = Boolean(opts && opts.force);
   if (!force && STATE.benchmarks) return Promise.resolve(STATE.benchmarks);
-  return fetch("/api/debug/benchmarks").then(r => r.json()).then(bm => {
+  return fetch("/api/debug/benchmarks").then(r => {
+    if (!r || !r.ok) {
+      throw new Error("HTTP " + (r ? r.status : 0));
+    }
+    return r.json();
+  }).then(bm => {
+    if (!bm || typeof bm !== "object") return null;
     STATE.benchmarks = bm;
     if (STATE.tab === "debug" && typeof renderBenchmarks === "function") renderBenchmarks();
     return bm;
