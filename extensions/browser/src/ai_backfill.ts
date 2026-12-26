@@ -13,7 +13,9 @@ export const BACKFILL = {
 };
 export type OtherSite = keyof typeof BACKFILL;
 export type HistorySite = OtherSite | 'chatgpt';
-export const ALL_SITES:HistorySite[] = ['chatgpt', ...Object.keys(BACKFILL) as OtherSite[]];
+export const ALL_SITES: HistorySite[] = [
+  'chatgpt', 'kimi', 'qwen', 'yuanbao', 'doubao', 'gemini-web', 'deepseek-web', 'claude-web',
+];
 
 export const siteHome = (site:HistorySite) => 'https://' + AI_HOSTS[site][0] + '/';
 const reserved=/(?:^|\/)(?:share|shared|public|private|anonymous|temporary|temp|incognito|guest|settings|login|workbench)(?:\/|$)/i;

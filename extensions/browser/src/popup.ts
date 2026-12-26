@@ -390,7 +390,7 @@ async function saveSettings() {
   }
   const hubUrl = select('endpoint').value || input('hubUrl').value.trim();
   if (hubUrl !== settings.hubUrl) {
-    if (!/^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/?$/i.test(hubUrl) || !URL.canParse(hubUrl)) {
+    if (!isLocalHubUrl(hubUrl)) {
       (el('connection') as HTMLDetailsElement).open = true;
       input('hubUrl').setAttribute('aria-invalid', 'true');
       input('hubUrl').focus();

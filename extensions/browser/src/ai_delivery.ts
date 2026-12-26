@@ -6,14 +6,16 @@ import { validRenderedKey } from './ai_rendered_keys';
 import { aiSession, aiSite, AI_HOSTS, siteEnabled } from './ai_routes';
 import type { AiBatch } from './ai_observer';
 import { isAiDomainBlocked } from './sanitizer';
-import type { ExtensionSettings } from './types';
+import { LOCAL_HUB, isLocalHubUrl, type ExtensionSettings } from './types';
 
 const KEY = 'raw_ai_local_queue_v1';
+const QUEUE_CORRUPT = 'raw_ai_local_queue_v1.corrupt';
 const LIMIT = 6_000_000;
 type Settings = () => Promise<ExtensionSettings>;
 const HEALTH = 'raw_ai_delivery_health_v1';
+const HEALTH_CORRUPT = 'raw_ai_delivery_health_v1.corrupt';
+const MAX_CORRUPT_BYTES = 16384;
 const STOPPED = 'raw_ai_discard_v1';
-const LOOPBACK = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/;
 type Item = {id: string; batch: AiBatch; base?: string; rejected?: true; lastSeen?: number};
 type Health = {issue?: string; lastAckAt?: number; filtered?: number; writeFailedAt?: number};
 let writes: Promise<unknown> = Promise.resolve();
@@ -24,12 +26,37 @@ let policyRevision = 0;
 let storageError = false;
 const inFlight = new Set<string>();
 const discard = new Set<string>();
-const target = (cfg: ExtensionSettings) => cfg.hubUrl.replace(/\/$/, '');
+const target = (cfg: ExtensionSettings) => cfg.hubUrl.trim().replace(/\/$/, '');
+const isLoopbackBase = (raw: unknown): raw is string =>
+  typeof raw === 'string' && LOCAL_HUB.test(raw) && isLocalHubUrl(raw);
 const serial = <T>(fn: () => Promise<T>) => {
   const step = writes.then(fn, fn);
   writes = step.catch(() => {});
   return step;
 };
+
+function corruptDiagnostic(raw: unknown, redactTranscripts: boolean) {
+  const type = raw === null ? 'null' : Array.isArray(raw) ? 'array' : typeof raw;
+  let serialized = '';
+  try { serialized = JSON.stringify(raw) ?? ''; } catch { serialized = ''; }
+  const summary = {
+    quarantinedAt: Date.now(),
+    type,
+    ...(Array.isArray(raw) ? { length: raw.length } : {}),
+    bytes: serialized.length,
+  };
+  if (redactTranscripts) {
+    // Never retain potentially revoked conversation text/images in a diagnostic slot.
+    if (raw === null || typeof raw !== 'object') {
+      return { ...summary, sample: serialized.slice(0, 256) };
+    }
+    return summary;
+  }
+  if (serialized && serialized.length <= MAX_CORRUPT_BYTES) {
+    return { ...summary, value: raw };
+  }
+  return { ...summary, truncated: true };
+}
 
 const paused = new Set<string>();
 
@@ -63,7 +90,7 @@ async function read(): Promise<Item[]> {
   for (const item of raw) {
     const b: AiBatch = item?.batch;
     if (!item?.id || typeof item.id !== 'string' || ids.has(item.id) ||
-        (item.base !== undefined && (typeof item.base !== 'string' || !LOOPBACK.test(item.base))) ||
+        (item.base !== undefined && !isLoopbackBase(item.base)) ||
         (item.rejected !== undefined && item.rejected !== true) ||
         !b || 'history' in b || !Object.hasOwn(AI_HOSTS,b.provider) || !AI_HOSTS[b.provider].includes(b.host) ||
         !b.session || !Number.isSafeInteger(b.observed_at) || b.observed_at < 1 ||
@@ -200,7 +227,7 @@ async function drain(settings: Settings, retryRejected: boolean) {
     const cfg = await settings();
     if (!cfg.enabled) return;
     const base = target(cfg);
-    if (!LOOPBACK.test(base)) return problem('unsupported');
+    if (!isLoopbackBase(base)) return problem('unsupported');
     if (item.base && base !== item.base) { issue='destination'; continue; }
     if (!keep(item.batch,cfg)) { issue='blocked'; continue; }
     const result: Result = await deliver(base,item.batch,settings,revision,item.lastSeen).catch(()=>({problem:'offline'}));
@@ -274,20 +301,20 @@ export async function acceptAi(batch: AiBatch, sender: chrome.runtime.MessageSen
   const cfg = await settings();
   if (!acceptsAiBatch(batch, sender, cfg)) return {ok:false};
   const base = target(cfg);
-  if (!LOOPBACK.test(base)) {
+  if (!isLoopbackBase(base)) {
     await problem('unsupported').catch(()=>{storageError=true;});
     return {ok:false};
   }
   const id = crypto.randomUUID();
   try {
-    const allowed = await serial(async () => {
+    const trackedId = await serial(async (): Promise<string | null> => {
       const next=await settings();
-      if (target(next)!==base || !acceptsAiBatch(batch,sender,next)) return false;
+      if (target(next)!==base || !acceptsAiBatch(batch,sender,next)) return null;
       const items=await read();
       const same=matchingSnapshot(items,batch,base);
       if (same) {
         const first=same.batch.observed_at, last=same.lastSeen ?? first;
-        if (batch.observed_at>=first && batch.observed_at<=last) return true;
+        if (batch.observed_at>=first && batch.observed_at<=last) return same.id;
         same.lastSeen=Math.max(last,batch.observed_at);
         same.batch.observed_at=Math.min(first,batch.observed_at);
       } else items.push({id,batch,base});
@@ -296,13 +323,13 @@ export async function acceptAi(batch: AiBatch, sender: chrome.runtime.MessageSen
       await storeQueue(KEY, items, bytes);
       if (!same) inFlight.add(id);
       storageError=false;
-      return true;
+      return same ? same.id : id;
     });
-    if (!allowed) return {ok:false};
+    if (!trackedId) return {ok:false};
     await flushAi(settings);
     if (discard.has(id)) return {ok:false};
     if (paused.has(id)) return {ok:true,paused:true};
-    return {ok:true,queued:(await read()).length>0};
+    return {ok:true,queued:(await read()).some(item=>item.id===trackedId)};
   } catch {
     storageError=true;
     // Overload never evicts older observations. Surface a possible gap even
@@ -318,38 +345,79 @@ export async function acceptAi(batch: AiBatch, sender: chrome.runtime.MessageSen
   }
 }
 
-// Serialize consent and queue changes with enqueues. A history worker
-// failure after this write must not resurrect a revoked site or preview.
+// Serialize consent and queue changes with enqueues. A corrupt queue/health
+// record or history worker failure must never block privacy opt-out or
+// resurrect a revoked site or preview.
 export function pruneAi(
   cfg: ExtensionSettings, resetImages = false, change?: {key: string; previous: ExtensionSettings | null},
 ) {
   policyRevision++;
   return serial(async () => {
-    const rows = await read();
-    let changed = false;
-    for (const row of rows) {
-      if (!row.base && change?.previous) {
-        const base=target(change.previous);
-        if (!LOOPBACK.test(base)) throw new Error('Unknown previous AI destination');
-        row.base=base;
-        changed=true;
-      }
-      if (cfg.aiImages !== true || resetImages) {
-        for (const t of row.batch.turns) if (t.images !== undefined) {
-          delete t.images;
-          row.batch.incomplete = true;
+    const patch: Record<string,unknown> = change ? {[change.key]:cfg} : {};
+    let kept: Item[] = [];
+    let queueCorrupt = false;
+    try {
+      const rows = await read();
+      let changed = false;
+      const retained: Item[] = [];
+      for (const row of rows) {
+        if (!row.base && change?.previous) {
+          const base = target(change.previous);
+          if (!isLoopbackBase(base)) {
+            changed = true;
+            continue;
+          }
+          row.base = base;
           changed = true;
+        }
+        if (cfg.aiImages !== true || resetImages) {
+          for (const t of row.batch.turns) if (t.images !== undefined) {
+            delete t.images;
+            row.batch.incomplete = true;
+            changed = true;
+          }
+        }
+        if (keep(row.batch, cfg)) retained.push(row);
+      }
+      kept = retained;
+      if (changed || rows.length !== kept.length) patch[KEY] = kept;
+    } catch {
+      queueCorrupt = true;
+      const rawQueue = (await chrome.storage.local.get(KEY).catch(() => ({} as Record<string, unknown>)))[KEY];
+      patch[QUEUE_CORRUPT] = corruptDiagnostic(rawQueue, true);
+      patch[KEY] = [];
+      kept = [];
+    }
+    if (!kept.length) {
+      try {
+        const status = await health();
+        if (status.issue) patch[HEALTH] = {...status, issue: ''};
+      } catch {
+        const rawHealth = (await chrome.storage.local.get(HEALTH).catch(() => ({} as Record<string, unknown>)))[HEALTH];
+        patch[HEALTH_CORRUPT] = corruptDiagnostic(rawHealth, false);
+        patch[HEALTH] = {};
+      }
+    }
+    if (Object.keys(patch).length) {
+      try {
+        await chrome.storage.local.set(patch);
+      } catch (err) {
+        if (!change) throw err;
+        // Consent/opt-out persistence must still succeed even if storage is tight.
+        const fallback = { ...patch };
+        delete fallback[QUEUE_CORRUPT];
+        delete fallback[HEALTH_CORRUPT];
+        try {
+          await chrome.storage.local.set(fallback);
+        } catch {
+          if (Array.isArray(fallback[KEY]) && fallback[KEY].length === 0) {
+            await chrome.storage.local.set({ [KEY]: [] }).catch(() => {});
+          }
+          await chrome.storage.local.set({ [change.key]: cfg });
         }
       }
     }
-    const kept = rows.filter(item => keep(item.batch, cfg));
-    const patch: Record<string,unknown> = change ? {[change.key]:cfg} : {};
-    if (changed || rows.length !== kept.length) patch[KEY]=kept;
-    if (!kept.length) {
-      const status = await health();
-      if (status.issue) patch[HEALTH]={...status,issue:''};
-    }
-    if (Object.keys(patch).length) await chrome.storage.local.set(patch);
+    if (queueCorrupt) storageError = false;
     policyRevision++;
   });
 }
