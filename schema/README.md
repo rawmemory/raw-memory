@@ -27,7 +27,7 @@
 - 为每条证据分配唯一且稳定的 `id`。同一来源记录使用固定的 `source`、`provenance.connector`、`provenance.source_id` 和证据 ID。使用内置来源或类似 `notes.fixture` 的命名空间。扩展字段放入 `content`、`context` 或 `provenance.extra`，不要添加自定义顶层键。
 - 时间为 Unix 毫秒，`t_end >= t_start`。可选的 `valid_until` 表示观察结果的有效期。浏览记录可带 `context.curation_tier`，例如 `raw_history` 或 `low_signal`。
 - 显式指定 `privacy.tier`。上例中的 `shareable` 与 `device_bound: true` 允许用户手动连接的本机助手检索符合条件的记录，同时禁止 Raw Memory 通过远程接口分发这条记录。助手自身可能使用云端模型。设备限制字段缺失或为 `false` 都不代表用户授权远程访问。
-- 重放时保留原有权限和设备限制，不要批量改写历史记录。密钥、排除项和受限记录继续受保护。归档可能包含全文，应限制目录访问权限。
+- 离线写入供本机助手检索的新记录时，必须显式写入 `device_bound: true`。重放会沿用归档记录的权限，不会应用今天的采集默认值。不要批量改写历史记录。密钥、排除项和受限记录继续受保护。归档可能包含全文，应限制目录访问权限。
 - 按来源撤销时，向 `POST /api/v2/events/revoke` 提交 `source`、`connector` 和 `source_id`。Hub 撤下相关索引和引用，在数据库提交后记录 tombstone。读取归档时，先收集撤销 ID，再排除这些 ID 的**所有版本**。原始文件仍保留历史字节，撤销不会擦除已有副本。直接追加文件不会即时更新运行中的 Hub。
 
 ## 重放和备份

@@ -30,7 +30,7 @@ def is_external() -> bool:
 
 
 def portable_sql(alias: str = "") -> str:
-    """Older valid records have no flag. Invalid JSON / flag types fail closed."""
+    """Only an intact privacy envelope may use the pre-flag delivery default."""
     if not is_external():
         return "1"
     if alias and not alias.isidentifier():
@@ -38,6 +38,8 @@ def portable_sql(alias: str = "") -> str:
     payload = (alias + "." if alias else "") + "event_json"
     return (
         f"(CASE WHEN json_valid({payload}) THEN "
+        f"coalesce(json_extract({payload}, '$.privacy.tier'), '') "
+        "IN ('local_only','redacted','shareable') AND "
         f"coalesce(json_type({payload}, '$.privacy.device_bound'), 'absent') "
         "IN ('absent','false') ELSE 0 END)"
     )

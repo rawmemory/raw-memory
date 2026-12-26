@@ -128,3 +128,21 @@ def test_delivery_does_not_change_device_or_leave_a_view(tmp_path, in_memory):
             scopes = [True, False] * 4
             with ThreadPoolExecutor(max_workers=4) as pool:
                 assert list(pool.map(is_restricted, scopes)) == scopes
+
+
+def test_only_intact_privacy_objects_can_use_the_legacy_delivery_default(tmp_path):
+    """An absent device flag in a valid old record differs from a damaged envelope."""
+    with closing(HubStore(tmp_path)) as store:
+        old = _ingest(store, "notes", "legacy", text=PUBLIC, tier="shareable")["id"]
+        bound = _ingest(store, "im.chat", "bound")["id"]
+        for payload in (
+            "[]", "null", "{}", '{"privacy":null}', '{"privacy":"shareable"}',
+            '{"privacy":{}}', '{"privacy":{"tier":"unknown"}}',
+            '{"privacy":{"tier":"shareable","device_bound":"false"}}',
+            '{"privacy":{"tier":"shareable","device_bound":null}}',
+        ):
+            with store._tx(True) as conn:
+                conn.execute("UPDATE raw_events SET event_json=? WHERE id=?", (payload, bound))
+            with external_delivery(), store.read_snapshot() as conn:
+                assert not has_private_evidence(conn, [old])
+                assert has_private_evidence(conn, [bound]), payload
