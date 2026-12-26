@@ -4776,7 +4776,7 @@ function _scrollAiImportIntoView() {
     || extInput?.closest(".ch-import-form")
     || document.querySelector(".detail-col, .ch-detail, .ch-import");
   if (target && typeof target.scrollIntoView === "function") {
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.scrollIntoView({ behavior: "smooth", block: "start", inline: "nearest" });
   }
 }
 
