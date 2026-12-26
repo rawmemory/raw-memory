@@ -25,7 +25,7 @@ from .browser import (
 from .runtime import default_device_id
 
 ITEMS = ("matched", "withdrawn", "pending", "missing", "unverified")
-FIELDS = ("compared_profiles", "unavailable_profiles", "changed_profiles", "items", *ITEMS)
+FIELDS = ("compared_profiles", "unavailable_profiles", "changed_profiles", "items", *ITEMS, "device_id_only")
 
 
 def _receipt(db: sqlite3.Connection, src: BrowserProfileSource, sid: str, proof: list[str],
@@ -47,17 +47,23 @@ def _receipt(db: sqlite3.Connection, src: BrowserProfileSource, sid: str, proof:
                 return "withdrawn"
         return "missing"
     deleted, device_id, kind, expiry, stamp, tier, context, title = row
-    if device != device_id or kind != "bookmark":
+    if kind != "bookmark":
         return "unverified"
     if deleted or (expiry is not None and expiry <= now):
-        return "withdrawn"
+        return "withdrawn" if device == device_id else "unverified"
     ctx = json.loads(context or "{}")
     if (not isinstance(ctx, dict) or ctx.get("profile_ref") != src.profile_ref
             or not isinstance(ctx.get("folder"), str) or not isinstance(title, str)
             or ctx.get("time_source") not in {"bookmark_date_added", "file_mtime"}
             or ctx.get("page_ref") != proof[0]):
         return "unverified"
-    return "matched" if _bookmark_proof(ctx, title, tier, stamp) == proof else "unverified"
+    if _bookmark_proof(ctx, title, tier, stamp) != proof:
+        return "unverified"
+    # Device names can change. Equal metadata alone cannot prove that the
+    # receipt belongs to this device. Keep these records inside unverified.
+    if device != device_id:
+        return "device_id_only" if device_id and device else "unverified"
+    return "matched"
 
 
 def snapshot(
@@ -96,6 +102,8 @@ def snapshot(
                     or not all(isinstance(d, str) and re.fullmatch(r"(?:hist-)?[a-f0-9]{24}", d) for d in proof)):
                 return unavailable
             outcome = "pending" if sid in waiting else _receipt(db, src, sid, proof, device, now, withdrawals)
+            if outcome == "device_id_only":
+                counts["unverified"] += 1
             counts[outcome] += 1
         if _bookmark_signature(_bookmark_stat(src.bookmarks_path)) != _bookmark_signature(before):
             return changed

@@ -187,6 +187,18 @@ uv run python scripts/bench_browser_context_quality.py --sizes 1000 10000 100000
 - 后台常驻采集器每轮在所有配置档间合计最多导入 96 条初始书签快照，新检测到的变化优先投递。检查点保存尚未入库的书签引用和完整基线摘要，重启可续传，期间移除或编辑的书签不会按旧内容补写。手动同步可以一次补齐。初次导入的总时间取决于书签数和后台同步间隔。
 - 书签差分使用单独的配置档检查点，记录匿名摘要和文件状态，无待导入书签时跳过未变化的文件。解析失败或读取时文件发生变化则保留原检查点，暂停再恢复、根目录集合或过滤策略变化后重建基线。书签身份包含原生标识和规范化 URL，换网址可能表现为一删一增。
 
+## 如何核对书签
+
+采集过书签后，在主工程目录运行下方命令。它只核对这台设备已登记的浏览器配置和书签检查点，不重新读取书签正文，也不会改写原始记录。
+
+```bash
+uv run python scripts/audit_capture_coverage.py --source-dir "$HOME/.local/share/context-hub-v2" --collector browser --compare --days 30 --bookmark-snapshot
+```
+
+访问统计覆盖最近 30 天，默认留出 10 分钟供采集完成。书签统计反映当前快照，两者独立核对。某个配置的访问记录无法打开时，仍能核对该配置已有的书签凭据。
+
+查看 `bookmark_snapshot` 下的 `matched`、`missing` 和 `unverified`。`device_id_only` 是 `unverified` 的一部分，表示页面、文件夹、标题和时间等凭据匹配，设备标识不同。此时应保留原记录，避免仅凭内容相同合并两台设备。报告只包含汇总数。
+
 ## 验证
 
 在独立工作树根目录执行。浏览器冒烟测试需要已构建的扩展、仓库的 Python 虚拟环境、可导入 Playwright 的 Python 以及可用的 Chromium。脚本使用临时配置档、合成网页和临时 Hub，复制构建包并仅替换本地端口。宿主空闲时脚本会说明并仅模拟测试扩展的活跃信号。可用 `BROWSER_SMOKE_EXECUTABLE` 指定另一 Chromium 系浏览器，`BROWSER_SMOKE_LABEL` 测试手动标注。

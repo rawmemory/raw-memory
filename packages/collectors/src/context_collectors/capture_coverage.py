@@ -109,6 +109,7 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
             current = _numbers(raw["bookmark_snapshot"], capture_bookmarks.FIELDS)
             if (len(current) != len(capture_bookmarks.FIELDS)
                     or sum(current[k] for k in capture_bookmarks.ITEMS) != current["items"]
+                    or current["device_id_only"] > current["unverified"]
                     or not current["compared_profiles"] and current["items"]
                     or sum(current[k] for k in capture_bookmarks.FIELDS[:3]) > stats["profiles"]):
                 raise ValueError

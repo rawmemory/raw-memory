@@ -49,7 +49,7 @@ def test_opt_in_distinguishes_current_checkpoint_backlog_and_withdrawal(ledger, 
     assert output["counts"]["eligible"] == 1
     assert output["bookmark_snapshot"] == dict(
         compared_profiles=1, unavailable_profiles=0, changed_profiles=0, items=3,
-        matched=2, withdrawn=0, pending=1, missing=0, unverified=0,
+        matched=2, withdrawn=0, pending=1, missing=0, unverified=0, device_id_only=0,
     )
     assert tick().created == 1 and tick().events_emitted == 0
     monkeypatch.setattr(browser, "_parse_chromium_bookmarks", lambda *a, **kw: pytest.fail("opened bookmark body"))
@@ -90,7 +90,7 @@ def test_current_bookmark_proofs_do_not_depend_on_a_readable_visit_cursor(ledger
     assert snapshot["bookmark_snapshot"]["compared_profiles"] == 1
 
 
-@pytest.mark.parametrize("what", ["stale", "missing", "wrong_device", "title", "scope", "paused"])
+@pytest.mark.parametrize("what", ["stale", "missing", "wrong_device", "mixed", "title", "scope", "paused"])
 def test_stale_policy_and_foreign_editions_never_prove_a_bookmark(ledger, what):
     path, store, tick, check = ledger
     tick()
@@ -106,6 +106,8 @@ def test_stale_policy_and_foreign_editions_never_prove_a_bookmark(ledger, what):
         statement = {
             "missing": "DELETE FROM raw_events",
             "wrong_device": "UPDATE raw_events SET device_id='other-device'",
+            "mixed": "UPDATE raw_events SET device_id='other-device', "
+                     "event_json=json_set(event_json,'$.content.title','other')",
             "title": "UPDATE raw_events SET event_json=json_set(event_json,'$.content.title','other')",
         }[what]
         with closing(sqlite3.connect(store.data_dir / "hub.sqlite3")) as db, db:
@@ -117,6 +119,8 @@ def test_stale_policy_and_foreign_editions_never_prove_a_bookmark(ledger, what):
     assert result["status"] == "review"
     counts = result["channels"][0]["bookmark_snapshot"]
     assert counts["matched"] == 0
+    assert counts["device_id_only"] == (3 if what == "wrong_device" else 0)
+    assert "other-device" not in json.dumps(result)
     if what == "stale":
         assert counts["changed_profiles"] == 1
     elif what == "scope":
