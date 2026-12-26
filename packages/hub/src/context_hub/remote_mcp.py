@@ -281,16 +281,38 @@ def _cloud_citation(record: dict[str, Any]) -> dict[str, Any]:
         value = record.get(key)
         if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
             safe[key] = value
-    decision = record.get("decision_id")
-    if isinstance(decision, str) and (
-        is_outbound_identifier("decision_id", decision) or re.fullmatch(r"opaque\.[a-f0-9]{64}", decision)
+    object_id = record.get("object_id")
+    if isinstance(object_id, str) and re.fullmatch(r"[a-f0-9]{32}", object_id):
+        safe["object_id"] = object_id
+    for id_key in ("decision_id", "evidence_id"):
+        val = record.get(id_key)
+        if isinstance(val, str) and (
+            is_outbound_identifier(id_key, val) or re.fullmatch(r"opaque\.[a-f0-9]{64}", val)
+        ):
+            safe[id_key] = val
+    raw_eids = record.get("evidence_ids")
+    if (
+        isinstance(raw_eids, list)
+        and isinstance(safe.get("evidence_ids"), list)
+        and all(isinstance(x, str) for x in raw_eids)
+        and len(raw_eids) == len(safe["evidence_ids"])
     ):
-        safe["decision_id"] = decision
+        safe["evidence_ids"] = [
+            orig
+            if (
+                is_outbound_identifier("evidence_ids", orig)
+                or re.fullmatch(r"opaque\.[a-f0-9]{64}", orig)
+            )
+            else scrubbed
+            for orig, scrubbed in zip(raw_eids, safe["evidence_ids"], strict=True)
+        ]
     return safe
 
 
 def _cloud_brief(payload: dict[str, Any]) -> dict[str, Any]:
-    safe = _sanitize_cloud_value({k: v for k, v in payload.items() if k != "items"})
+    safe = _sanitize_cloud_value(
+        {k: v for k, v in payload.items() if k not in {"items", "browser_context"}}
+    )
     rows = [item for item in payload["items"] if not _is_private_record(item)]
     items = [_cloud_citation(row) for row in rows]
     # Reuse the same public handles as the visible timed items, never text
@@ -303,6 +325,11 @@ def _cloud_brief(payload: dict[str, Any]) -> dict[str, Any]:
             if peers:
                 item["overlaps"] = peers
     safe["items"] = items
+    if "browser_context" in payload and isinstance(payload["browser_context"], list):
+        b_rows = [b for b in payload["browser_context"] if not _is_private_record(b)]
+        b_items = [_cloud_citation(b) for b in b_rows]
+        if b_items:
+            safe["browser_context"] = b_items
     return safe
 
 

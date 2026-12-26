@@ -26,19 +26,21 @@ sqlite3 "file:$DB?mode=ro" <<'SQL'
 PRAGMA quick_check(1);
 SELECT
   (SELECT COUNT(*) FROM raw_events WHERE deleted = 0) AS active_raw_events,
+  (SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND COALESCE(curation_tier, '') = 'tool_trace') AS tool_trace_events,
   (SELECT COUNT(*) FROM raw_events WHERE deleted != 0) AS deleted_raw_events,
   (SELECT COUNT(*) FROM raw_fts) AS raw_fts_rows,
-  (SELECT COUNT(*) FROM raw_fts) - (SELECT COUNT(*) FROM raw_events WHERE deleted = 0) AS raw_fts_delta,
+  (SELECT COUNT(*) FROM raw_fts) - (SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND COALESCE(curation_tier, '') != 'tool_trace') AS raw_fts_delta,
   (SELECT COUNT(*) FROM (SELECT raw_id FROM raw_fts GROUP BY raw_id HAVING COUNT(*) > 1)) AS dup_raw_ids,
   (SELECT COUNT(*) FROM raw_fts_rowids WHERE tbl = 'raw_fts') AS tracked_raw_fts_rows,
   (SELECT COUNT(*) FROM raw_events r
      WHERE r.deleted = 0
+       AND COALESCE(r.curation_tier, '') != 'tool_trace'
        AND NOT EXISTS (
          SELECT 1 FROM raw_fts_rowids m WHERE m.raw_id = r.id AND m.tbl = 'raw_fts'
        )) AS untracked_active_events,
   (SELECT COUNT(*) FROM raw_chunks_fts f
      JOIN raw_events r ON r.id = f.raw_id
-     WHERE r.deleted != 0 OR r.privacy_tier = 'local_only') AS local_only_chunk_leaks;
+     WHERE r.deleted != 0 OR r.privacy_tier = 'local_only' OR COALESCE(r.curation_tier, '') = 'tool_trace') AS local_only_chunk_leaks;
 SQL
 ```
 
@@ -96,7 +98,7 @@ Do **not** proceed unless `PRAGMA quick_check(1)` prints `ok` on the backup file
 
 ### Step 4A — Deduplicate `raw_fts` & Rebuild `raw_fts` / `raw_chunks_fts` / `raw_fts_rowids`
 
-Use the repository's own `HubStore` tokenizer, blob hydration, and privacy gates so `raw_fts` has **exactly 1 clean row per active `raw_events` row**, `raw_chunks_fts` excludes all `deleted` / `local_only` rows, and `raw_fts_rowids` tracks **100%** of active FTS rowids:
+Use the repository's own `HubStore` canonical single-row FTS builder (`_build_canonical_raw_fts_rows`), graceful blob hydration (`_resolve_full_body`), and privacy/SNR gates so `raw_fts` has **exactly 1 clean canonical row per non-`tool_trace` active `raw_events` row**, pruned mechanical tool rows (`curation_tier = 'tool_trace'`) are NOT re-indexed, `raw_chunks_fts` excludes all `deleted` / `local_only` / `tool_trace` rows, and `raw_fts_rowids` tracks **100%** of indexed FTS rowids:
 
 ```bash
 RUNTIME_PY="$HOME/.local/share/context-hub-v2/runtime/bin/python3"
@@ -107,15 +109,16 @@ import json
 import sys
 from pathlib import Path
 from context_hub.project_search import current_anchors
-from context_hub.blob_store import chunk_text
 from context_hub.store import HubStore
-from context_hub.tokenizer import index_tokens
 
 data_dir = Path(sys.argv[1])
 store = HubStore(data_dir)
 try:
     with store._tx(True) as conn:
         before_active = conn.execute("SELECT COUNT(*) FROM raw_events WHERE deleted=0").fetchone()[0]
+        skipped_tool_trace = conn.execute(
+            "SELECT COUNT(*) FROM raw_events WHERE deleted=0 AND COALESCE(curation_tier, '') = 'tool_trace'"
+        ).fetchone()[0]
         before_fts = conn.execute("SELECT COUNT(*) FROM raw_fts").fetchone()[0]
         has_chunks = store._has_raw_chunks_fts(conn)
 
@@ -126,12 +129,14 @@ try:
 
         reindexed = 0
         for row in conn.execute(
-            "SELECT id, title, body_text, body_blob_sha256, project, privacy_tier, event_json "
-            "FROM raw_events WHERE deleted=0 ORDER BY rowid"
+            "SELECT id, title, body_text, body_blob_sha256, project, privacy_tier, curation_tier, event_json "
+            "FROM raw_events "
+            "WHERE deleted=0 AND COALESCE(curation_tier, '') != 'tool_trace' "
+            "ORDER BY rowid"
         ):
             raw_id = str(row["id"])
             digest = row["body_blob_sha256"]
-            full_body = str(store.blobs.get_text(digest)["text"]) if digest else str(row["body_text"] or "")
+            full_body = store._resolve_full_body(row)
             title = str(row["title"] or "")
             project = row["project"]
             tier = str(row["privacy_tier"] or "local_only")
@@ -141,10 +146,7 @@ try:
                 ev_obj = {}
             anchors = current_anchors(ev_obj.get("anchors") if isinstance(ev_obj, dict) else None, project)
             header = f"{title}\n{project or ''}\n{' '.join(anchors)}"
-            fts_rows = [
-                (raw_id, index_tokens(f"{header}\n{chunk}" if idx == 0 else chunk))
-                for idx, chunk in enumerate(chunk_text(full_body) if full_body else [""])
-            ]
+            fts_rows = store._build_canonical_raw_fts_rows(raw_id, full_body, header=header)
             chunk_rows = (
                 store._build_raw_chunk_fts_rows(
                     raw_id,
@@ -173,6 +175,7 @@ try:
                 {
                     "ok": True,
                     "before_active_raw": before_active,
+                    "skipped_tool_trace": skipped_tool_trace,
                     "before_raw_fts": before_fts,
                     "reindexed_active_raw": reindexed,
                     "after_raw_fts": after_fts,
@@ -226,15 +229,16 @@ SELECT
   (SELECT COUNT(*) FROM (SELECT raw_id FROM raw_fts GROUP BY raw_id HAVING COUNT(*) > 1)) AS dup_raw_ids,
   (SELECT COUNT(*) FROM raw_fts f
      LEFT JOIN raw_events r ON r.id = f.raw_id
-     WHERE r.id IS NULL OR r.deleted != 0) AS orphan_raw_fts_rows,
+     WHERE r.id IS NULL OR r.deleted != 0 OR COALESCE(r.curation_tier, '') = 'tool_trace') AS orphan_raw_fts_rows,
   (SELECT COUNT(*) FROM raw_events r
      WHERE r.deleted = 0
+       AND COALESCE(r.curation_tier, '') != 'tool_trace'
        AND NOT EXISTS (
          SELECT 1 FROM raw_fts_rowids m WHERE m.raw_id = r.id AND m.tbl = 'raw_fts'
        )) AS untracked_active_events,
   (SELECT COUNT(*) FROM raw_chunks_fts f
      JOIN raw_events r ON r.id = f.raw_id
-     WHERE r.deleted != 0 OR r.privacy_tier = 'local_only') AS local_only_chunk_leaks;
+     WHERE r.deleted != 0 OR r.privacy_tier = 'local_only' OR COALESCE(r.curation_tier, '') = 'tool_trace') AS local_only_chunk_leaks;
 
 -- Smoke-test FTS5 query execution
 SELECT COUNT(*) AS fts_smoke_hits FROM raw_fts WHERE raw_fts MATCH 'memory' LIMIT 5;
@@ -272,7 +276,7 @@ fi
 
 # 3. Verify Workbench health & zero new write-lock errors
 sleep 3
-curl -fsS "http://127.0.0.1:8765/api/health" && echo ""
+curl -fsS "http://127.0.0.1:8765/api/v2/health" && echo ""
 curl -fsS "http://127.0.0.1:8765/api/v2/context/health?refresh=true" | python3 -m json.tool | head -n 40
 ```
 
@@ -291,4 +295,4 @@ cp -p "$BACKUP_DIR/hub.sqlite3" "$DB"
 sqlite3 "file:$DB?mode=ro" "PRAGMA quick_check(1);"
 ```
 
-Once verified `ok`, restart services using Section 6. Remove `$BACKUP_DIR` only after confirming 24+ hours of healthy operation with zero `database is locked` errors in `~/.local/share/context-hub-v2/ai_diagnostics.jsonl`.
+Once verified `ok`, restart services using Section 6. Remove `$BACKUP_DIR` only after confirming 24+ hours of healthy operation with zero `database is locked` errors in `~/.local/share/context-hub-v2/logs/ai_diagnostics.jsonl`.

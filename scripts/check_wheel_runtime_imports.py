@@ -83,20 +83,51 @@ def _python_version_at_least(exe: str, major: int, minor: int) -> bool:
         return False
 
 
+def _git_common_repo_root(repo_root: Path) -> Path | None:
+    """Resolve the primary checkout root when invoked from a linked git worktree."""
+    dot_git = repo_root / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        raw = dot_git.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw.startswith("gitdir:"):
+        return None
+    gitdir_text = raw.split(":", 1)[1].strip()
+    if not gitdir_text:
+        return None
+    gitdir = Path(gitdir_text)
+    gitdir = gitdir.resolve() if gitdir.is_absolute() else (repo_root / gitdir).resolve()
+    if gitdir.parent.name == "worktrees" and len(gitdir.parents) >= 3 and gitdir.parents[1].name == ".git":
+        return gitdir.parents[2]
+    return None
+
+
+def _discover_reexec_python_candidates(repo_root: Path) -> list[str]:
+    """Build ordered Python >= 3.11 re-exec candidates without hardcoding folder names."""
+    candidates: list[str] = []
+    active_venv = os.environ.get("VIRTUAL_ENV")
+    if active_venv:
+        candidates.append(str(Path(active_venv) / "bin" / "python3"))
+    candidates.append(str(repo_root / ".venv" / "bin" / "python3"))
+    common_root = _git_common_repo_root(repo_root)
+    if common_root is not None and common_root != repo_root:
+        candidates.append(str(common_root / ".venv" / "bin" / "python3"))
+    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    return candidates
+
+
 def _maybe_reexec_python311() -> None:
     """Re-exec with Python >= 3.11 if invoked via macOS system `/usr/bin/python3` (3.9)."""
     if sys.version_info >= (3, 11) or os.environ.get(_REEXEC_ENV) == "1":
         return
 
     repo_root = Path(__file__).resolve().parents[1]
-    candidates: list[str] = [
-        str(repo_root / ".venv" / "bin" / "python3"),
-        str(repo_root.parent / "context-instrumentality-project" / ".venv" / "bin" / "python3"),
-    ]
-    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(found)
+    candidates = _discover_reexec_python_candidates(repo_root)
 
     seen: set[str] = set()
     for cand in candidates:

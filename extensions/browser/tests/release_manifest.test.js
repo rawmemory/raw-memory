@@ -158,8 +158,78 @@ it('builds a reader with only optional web access and no desktop pairing or auto
     }
     writeFileSync(join(dist, 'content.js'), 'READER_STATE APPLY_BLIND_FILL');
     expect(() => validateReader(dist, output)).toThrow(/desktop/);
+    for (const marker of [
+      'data-accepted-prompt-id',
+      'data-chatgpt-assistant-response',
+      'cds-user-message-body',
+      'user-query-content',
+      'ds-assistant-message',
+      'flow-markdown-body',
+      'qk-markdown',
+      'agent-chat__list__item',
+      'hyc-component-reasoner',
+      'data-sidebar-project-mode',
+      'data-app-action-sidebar-project-row',
+      'data-virtualized-turn',
+      'settings/archived-chats',
+      'https://chatgpt.com/',
+      'AI_HISTORY_READ',
+      'raw_ai_local_queue_v1',
+      'raw_ai_history_v1',
+    ]) {
+      writeFileSync(join(dist, 'content.js'), `READER_STATE "${marker}"`);
+      expect(() => validateReader(dist, output)).toThrow(/desktop/);
+    }
     writeFileSync(join(dist, 'content.js'), 'empty');
     expect(() => validateReader(dist, output)).toThrow(/gate/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('excludes all AI scraping selectors and backfill URLs from every compiled store bundle', () => {
+  const root = new URL('../', import.meta.url);
+  const dir = mkdtempSync(new URL('node_modules/.reader-store-isolation-', root));
+  try {
+    for (const file of ['scripts', 'src', 'manifest.json', 'icons']) {
+      cpSync(new URL(file, root), join(dir, file), { recursive: true });
+    }
+    execFileSync(process.execPath, ['scripts/build.mjs', '--store'], {
+      cwd: dir, env: { ...process.env, RAW_MEMORY_FEED_PROFILE: '', RAW_MEMORY_FEED_PROFILES: '' },
+    });
+    const dist = join(dir, 'dist-store');
+    const output = releaseManifest(dist, storeFiles);
+    expect(() => validateReader(dist, output)).not.toThrow();
+    const forbidden = [
+      'data-accepted-prompt-id',
+      'data-chatgpt-assistant-response',
+      'cds-user-message-body',
+      'user-query-content',
+      'ds-assistant-message',
+      'flow-markdown-body',
+      'qk-markdown',
+      'agent-chat__list__item',
+      'hyc-component-reasoner',
+      'data-sidebar-project-mode',
+      'data-app-action-sidebar-project-row',
+      'data-virtualized-turn',
+      'settings/archived-chats',
+      'https://chatgpt.com/',
+      'AI_HISTORY_READ',
+      'AI_HISTORY_CHECK',
+      'AI_HISTORY_CONTROL',
+      'SAVE_AI_TURNS',
+      'raw_ai_local_queue_v1',
+      'raw_ai_delivery_health_v1',
+      'raw_ai_history_v1',
+      'raw-memory:rendered-times',
+    ];
+    for (const file of ['content.js', 'background.js', 'popup.js']) {
+      const code = readFileSync(join(dist, file), 'utf8');
+      for (const marker of forbidden) {
+        expect(code, `${file} must not bundle ${marker}`).not.toContain(marker);
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

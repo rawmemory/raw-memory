@@ -81,6 +81,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build & verify neutral Raw Memory.app (ad-hoc signed)
         run: SIGN_IDENTITY="-" bash native/RawMemoryApp/scripts/build_app.sh
+      - name: Enforce L8 clean ad-hoc signing (TeamIdentifier=not set, Signature=adhoc)
+        run: |
+          SIG_INFO="$(codesign -dvv "dist/deliverables/macos-app/Raw Memory.app" 2>&1)"
+          printf '%s\n' "$SIG_INFO"
+          grep -Fxq "TeamIdentifier=not set" <<<"$SIG_INFO"
+          grep -Fxq "Signature=adhoc" <<<"$SIG_INFO"
+          if grep -Eq "^Authority=" <<<"$SIG_INFO"; then
+            echo "ERROR: Personal Authority certificate leaked into ad-hoc bundle" >&2
+            exit 1
+          fi
 
   browser-extension:
     runs-on: ubuntu-latest
@@ -100,3 +110,13 @@ jobs:
         run: npm test
       - name: Typecheck & bundle MV3 extension
         run: npm run build
+      - name: Build & audit store MV3 bundle (releaseManifest + validateReader)
+        run: |
+          node scripts/build.mjs --store
+          node --input-type=module -e "
+            import { files, releaseManifest, storeFiles, validateReader } from './scripts/release_manifest.mjs';
+            const desktopManifest = releaseManifest('dist', files);
+            const storeManifest = releaseManifest('dist-store', storeFiles);
+            validateReader('dist-store', storeManifest);
+            console.log('MV3 audits passed:', desktopManifest.version_name, '(desktop & store)');
+          "

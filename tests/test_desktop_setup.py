@@ -174,7 +174,8 @@ def test_preview_gates_window_menu_and_automatic_capture():
     assert "guard !showWelcome, !didBootstrap" in state
     assert state.index("guard !standalonePortBusy") < state.index("engine.collectionEnabled = allowCollection")
     assert "guard engine.collectionEnabled else" in state
-    assert "var collectionEnabled = !EngineManager.isStandalone" in engine
+    assert "private var _collectionEnabled: Bool = !EngineManager.isStandalone" in engine
+    assert "var collectionEnabled: Bool {" in engine
     assert "guard collectionEnabled else" in engine
     assert '"context_eval.desktop_setup", "workbench"' in engine
     assert '"context_eval.desktop_setup", "watch-collect-only"' in engine

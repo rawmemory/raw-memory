@@ -456,3 +456,28 @@ it('preserves native list gaps between packets and never transports internal ind
   delete sample.turns[24].history_index;
   expect(()=>historyBatches(sample,epoch,'doubao')).toThrow('unreadable');
 });
+
+it('cancels active lease in settingsChanged even when stored checkpoint is corrupt', async () => {
+  const io = new MemoryIO();
+  io.load.mockResolvedValueOnce({ version: 1, phase: 'reading', entries: 'corrupt' });
+  const sync = new HistorySync(io);
+  await expect(sync.settingsChanged()).rejects.toThrow('storage');
+  expect(io.cancel).toHaveBeenCalledTimes(1);
+});
+
+it.each(['http://LOCALHOST:8765', 'http://[::1]:8765'])('accepts %s as a valid loopback base in validJob', hubUrl => {
+  const job: HistoryJob = {
+    version: 1,
+    scope,
+    base: hubUrl,
+    phase: 'done',
+    reason: '',
+    automatic: false,
+    scanned: true,
+    listing: false,
+    updatedAt: epoch,
+    entries: [],
+  };
+  expect(validJob(job)).toBe(true);
+  expect(validJob({ ...job, base: 'http://127.0.0.1:99999' })).toBe(false);
+});
