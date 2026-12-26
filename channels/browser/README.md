@@ -10,7 +10,8 @@
 2. **Chrome / Arc / Ego Lite MV3 深度阅读扩展**（[`extensions/browser/`](../../extensions/browser/README.md)）：
    - 三层有效停留门禁（含无痕模式绝对防火墙 + Service Worker 休眠后实时状态恢复）+ Defuddle / Readability 正文转 Markdown。
    - 选区、复制分别保存为 `excerpt`，主动收藏 `page_pin` 可附批注。额外的 `page_activity` 默认关闭。可排除网站以停止后续采集，已保存的记录可另行撤回。
-   - 区分页面标识和清洗后的网址，支持 SPA 路由切换实时刷新 Promnesia 关联侧边栏，并同时直连 Hub (`:8741`) 与 Workbench (`:8765`)。
+   - 在原扩展的提示中可撤销新剪藏和 Note，无需配对。旧记录或重装前的记录在工作台「浏览器」列表中删除。
+   - 桌面配套版的[关联侧边栏](../../docs/browser-context.md#撤销和关联侧边栏)默认关闭，需先配对再手动开启。两步均不影响本机助手接入。
 
 ## 助手访问范围
 

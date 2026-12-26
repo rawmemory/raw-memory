@@ -19,10 +19,10 @@ Help the user install or reuse **Raw Memory** on their computer. Start with a sa
 
 ## Explain data flow before installation
 
-- Keep raw logs and the SQLite search index on disk. Curated memories are editable Markdown files. Credentials use the separate encrypted Vault. Search runs on the computer. Folder sync follows the user’s storage settings.
-- The user selects sources, then manually connects each local assistant. Enabling capture never connects an assistant or uploads the archive. After connection, the assistant can request collected context and may send retrieved excerpts to a hosted model. Explain how to pause capture, exclude a site or conversation, and withdraw stored records. Previously restricted history remains protected. Keep recall output out of chat unless the user wants it shared.
+- Keep raw logs and the SQLite search index on disk. Once a library switches to Markdown, its files are the only source of curated memories and decisions. Leave older libraries in their existing format unless migration is requested. Credentials use the separate encrypted Vault. Search runs on the computer. Folder sync follows the user’s storage settings.
+- The user selects sources, then manually connects each local assistant. Enabling capture never connects an assistant or uploads the archive. After connection, the assistant can retrieve eligible raw records even before a memory card exists. A hosted model may receive retrieved excerpts. Explain how to pause capture, exclude a site or conversation, and withdraw stored records. Previously restricted history remains protected. Keep recall output out of chat unless the user wants it shared.
 - The app includes 13 optional connectors. Select each source and its scope with the user before starting it. Separately distributed desktop chat extensions stay out of both installers.
-- The [default AutoDream configuration](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/dream_runner.py) enables scheduling. In `auto` mode only a manually connected, supported CLI or an explicitly configured loopback model is eligible. When neither is ready, curation waits. A connected CLI may send a brief to its provider. Direct cloud endpoints need explicit selection and exclude device-bound records. The [macOS installer](https://github.com/rawmemory/raw-memory/blob/main/scripts/install-beta.sh) can register a nightly job when scheduling is requested. Step 1A skips new schedules and preserves existing ones. Check the settings before syncing and explain the manual option in Step 8.
+- The [default AutoDream configuration](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/dream_runner.py) enables scheduling, but a fresh standalone Mac install has no nightly job until the user enables one in Today. In `auto` mode only a manually connected, supported CLI or an explicitly configured loopback model is eligible. When neither is ready, curation waits. A connected CLI may send a brief to its provider. Direct cloud endpoints need explicit selection and exclude device-bound records. The [macOS installer](https://github.com/rawmemory/raw-memory/blob/main/scripts/install-beta.sh) can register a nightly job when scheduling is requested. Step 1A skips new schedules and preserves existing ones. Check the settings before syncing and explain the manual option in Step 8.
 - [Remote MCP](https://github.com/rawmemory/raw-memory/blob/main/packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and encrypted Vault secrets stay out of Remote MCP. A client with `knowledge:read` can still request Markdown summaries.
 
 The optional [edge bridge](https://github.com/rawmemory/raw-memory/blob/main/docs/context-brief.md) accepts cited reads only when both endpoints
@@ -254,11 +254,13 @@ For a one-off read use `raw-memory brief --budget 1000`. See the [brief guide](h
 
 ### Option 4D · On-Demand CLI Consumption & Transparent Audit / Clean-Room Pause
 
+For a read-only check, use `recall` and expand a matching ID from `raw_evidence` before quoting it. If nothing matches, check the selected source and sync status. No memory write is needed.
+
 These are independent reference examples. A sample-only setup ends without reading private history, changing existing connections, or running any pause, resume or slim command. Run only an operation the user requested.
 
 ```bash
 # On-demand CLI memory loop (privacy-filtered + outbound secret redaction):
-"$RM_BIN/raw-memory" recall "<query>" --budget 600
+"$RM_BIN/raw-memory" recall "<query>" --budget 600 --json
 "$RM_BIN/raw-memory" expand "<record_id>" --level raw --budget 800
 "$RM_BIN/raw-memory" remember "<title>" --body "<durable fact>" --quote "<user verbatim>" --dry-run
 
@@ -388,6 +390,8 @@ Check `"$RM_BIN/raw-memory" status` afterward to confirm the new memory & decisi
 
 ## Step 8 · Configure Ongoing Memory Maintenance (AutoDream + Everyday Habits)
 
+For the standalone Mac app, set the schedule in Workbench → Today (今天) and verify its status there. A CLI preference alone does not register a nightly job.
+
 ### If Headless `raw-memory dream` CLI Is Available (`$RM_BIN/raw-memory dream --help` succeeds)
 
 Apply the user's preference from Step 6:
@@ -433,5 +437,5 @@ Finish with a crisp, welcoming handoff in the user's language:
    - **Intel Mac / Source Install** — mention login services only when requested and verified. Report a CLI-only setup accurately.
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
-   - **Browser Reader (`Read for Agent` MV3)**: Load unpacked from `~/.local/share/context-hub-v2/extensions/browser/dist` in Chrome / Arc / Edge / Brave.
+   - **Browser Reader (`Read for Agent` MV3)**: Load the folder containing `manifest.json` from the unzipped download or the installer’s `~/.local/share/context-hub-v2/extensions/browser/dist`. New clips and Notes can be undone in the original extension. Use Workbench → Browser for older records. The optional desktop sidebar requires pairing and a separate switch. Connecting an agent requires neither.
    - **Diagnostics**: Run `"$HOME/.local/bin/rawmemory-diagnostics"` anytime for a privacy-scrubbed diagnostic snapshot.

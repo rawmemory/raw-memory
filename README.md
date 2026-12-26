@@ -49,9 +49,9 @@ The [Raw Memory](https://github.com/rawmemory) project develops the local memory
 
 [Try the interoperability walkthrough](docs/INTEROPERABILITY.md) to bind an existing Obsidian or Markdown folder, edit a note, recall it in another agent and check its SHA-256 on disk.
 
-1. **Keep your files on disk.** Raw event logs and the SQLite search index stay on your device. You can read and edit curated memories as Markdown. Private fields live in a separate encrypted Vault. Storage and retrieval require no vendor cloud.
+1. **Keep your files on disk.** Raw event logs and the SQLite search index stay on your device. Once a library switches to Markdown, its files are the only source of curated memories and decisions. Older libraries keep their existing format until migrated. Private fields live in a separate encrypted Vault. Storage and retrieval require no vendor cloud.
 2. **Trace a memory to its sources.** Memories and decisions link to `evidence_ids`. Inspect the surrounding conversation and see which decisions superseded earlier ones.
-3. **Choose your sources and assistants.** Open **Workbench → Connect Agents** and manually connect each local assistant you want to use. Connected assistants can retrieve newly collected records on request, including [imported AI conversations](channels/ai-chat/README.md). Try a [cited brief](docs/context-brief.md) for upcoming events, blockers and confirmed decisions.
+3. **Choose your sources and assistants.** Open **Workbench → Connect Agents** and manually connect each local assistant you want to use. Assistants can search eligible records, including [imported AI conversations](channels/ai-chat/README.md), before you create a memory card. Try a [cited brief](docs/context-brief.md) for upcoming events, blockers and confirmed decisions.
 4. **Control access to private fields.** The local Vault encrypts each record with AES-256-GCM. Agents can read T1 fields. T2 fields require approval. T3 credentials support operations such as origin-bound Blind Fill without returning the plaintext to the agent.
 5. **Add a source.** The app includes 13 optional connectors for files, calendars, mail, project tools and more. Choose a source and its scope to start collecting. [Community plugins](docs/PLUGIN_SDK.md) run in separate processes. WeChat is an optional, separately distributed extension. It is off by default and is excluded from both installers. You can [import an authorized chat export](channels/chat/README.md) without a plugin.
 
@@ -60,7 +60,7 @@ You can pause capture or exclude sites and conversations from future collection.
 ### When context can leave the device
 
 - **Agent inference.** An assistant you connect receives the context it requests. If it uses a hosted model, that provider can receive the snippets even when the CLI or MCP server runs locally.
-- **Optional curation.** AutoDream schedules daily curation by default. In `auto` mode it can use an assistant you connected or a loopback model you configured. A connected assistant may use a hosted model. Direct cloud endpoints require explicit selection and exclude device-bound evidence. See the [install guide](docs/AGENT_INSTALL.md) to switch to manual maintenance.
+- **Optional curation.** Check the AutoDream schedule in Today. A fresh standalone Mac install requires you to turn scheduling on. Other setups may already run daily. In `auto` mode it can use an assistant you connected or a loopback model you configured. A connected assistant may use a hosted model. Direct cloud endpoints require explicit selection and exclude device-bound evidence. See the [install guide](docs/AGENT_INSTALL.md) to switch to manual maintenance.
 - **Remote access.** [Remote MCP](packages/hub/src/context_hub/remote_mcp.py) requires separate authorization. Device-bound records, restricted history and Vault secrets are excluded. Clients with `knowledge:read` can request Markdown summaries. Folder sync follows your own storage settings.
 
 ### Historical answer accuracy

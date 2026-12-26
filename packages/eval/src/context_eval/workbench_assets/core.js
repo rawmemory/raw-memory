@@ -4126,7 +4126,7 @@ async function updateTelemetryConfig(patch, opts) {
       if (STATE.settingsModalOpen && typeof renderSettingsModal === "function") renderSettingsModal();
       if (patch && patch.reset_id) showToast("已重新生成随机匿名 ID，并重置本地上报记录");
       else if (patch && patch.enabled === true) showToast("已加入用户体验改进计划，感谢支持！");
-      else if (patch && patch.enabled === false) showToast("已退出用户体验改进计划，保持完全离线");
+      else if (patch && patch.enabled === false) showToast("已退出用户体验改进计划");
       else if (patch && typeof patch.usage_stats === "boolean") {
         showToast(patch.usage_stats ? "已开启匿名使用量统计" : "已关闭匿名使用量统计");
       } else if (patch && typeof patch.auto_error_reports === "boolean") {

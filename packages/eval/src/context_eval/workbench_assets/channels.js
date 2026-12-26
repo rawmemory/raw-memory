@@ -7569,10 +7569,12 @@ function _browserWarehousePanel(prefix = "whBr") {
           </div>
           <div class="setup-step">
             <span class="setup-step-num">3</span>
-            <div class="setup-step-body">点「加载已解压的扩展程序」，选中 <code>dist</code> 文件夹，再回到这里重新检测。无痕窗口不采集。</div>
+            <div class="setup-step-body">点「加载已解压的扩展程序」，选中含 <code>manifest.json</code> 的目录（脚本安装的 <code>dist</code> 或 ZIP 解压目录），再回到这里重新检测。无痕窗口不采集。</div>
           </div>
         </div>
         <p>默认设置下，符合条件的文章在前台满 10 秒尝试保存片段，满 30 秒尝试补全正文。详细页面活动需单独开启。</p>
+        <p>新剪藏或 Note 可在原扩展的提示中撤销，无需配对。旧记录或重装前的记录请回到「浏览器」列表删除。</p>
+        <p>桌面配套版的关联侧边栏默认关闭。如需使用，在扩展「设置 → Vault 自动填表」绑定，再到「更多采集选项」打开「显示关联侧边栏」。连接本机助手无需开启侧边栏。</p>
       </details>
     </section>
     <section id="${prefix}Policy" class="wh-cfg-sec">

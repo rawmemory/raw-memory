@@ -1238,7 +1238,7 @@ function _renderVaultModeAndPairingCard(v) {
         <div class="row-who">
           <div class="row-title" style="font-size:13px;">浏览器自动填表</div>
           <div class="row-sub wrap" style="margin-top:2px;">
-            ${ep.paired ? "已绑定 Read for Agent，其他浏览器插件一律拦截" : "在 Chrome 的 Read for Agent 弹窗点「绑定自动填表」即可"}
+            ${ep.paired ? "已绑定 Read for Agent。关联侧边栏需在扩展设置中另行开启。" : "在桌面配套版 Read for Agent 的「设置 → Vault 自动填表」中选择「绑定自动填表」。"}
           </div>
         </div>
         <div class="row-right" style="gap:6px;flex:none;">${extStatusHtml}</div>
