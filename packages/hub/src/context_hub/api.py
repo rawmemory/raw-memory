@@ -14,8 +14,7 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
@@ -56,7 +55,11 @@ from .store import HubStore, HubStoreError
 
 logger = logging.getLogger(__name__)
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+_RETIRED_WEB_SPA_NOTICE: dict[str, str] = {
+    "service": "Context Hub v2",
+    "message": "Legacy web/ SPA has been retired. Launch the local Workbench with `uv run raw-memory-eval workbench --port 8765`.",
+    "docs": "/docs",
+}
 
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "testclient"})
 _EXTENSION_ORIGIN_RE = re.compile(
@@ -1264,23 +1267,11 @@ def create_app(
             raise HTTPException(status_code=exc.status, detail=str(exc)) from None
         return {**res, "lifecycle": store.get_memory_lifecycle_summary(agent=True)}
 
-    # ---------------- Embedded Static Workbench ----------------
-    if (STATIC_DIR / "assets").is_dir():
-        app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
-
+    # ---------------- Retired Legacy Static Workbench ----------------
     @app.get("/{full_path:path}")
     def serve_workbench(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Unknown API endpoint")
-        index = STATIC_DIR / "index.html"
-        if index.is_file():
-            return FileResponse(index)
-        return JSONResponse(
-            {
-                "service": "Context Hub v2",
-                "message": "Legacy web/ SPA has been retired. Launch the local Workbench with `uv run raw-memory-eval workbench --port 8765`.",
-                "docs": "/docs",
-            }
-        )
+        return JSONResponse(dict(_RETIRED_WEB_SPA_NOTICE))
 
     return app

@@ -15,6 +15,7 @@ Defaults (REC-214):
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -24,8 +25,10 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1358,6 +1361,98 @@ def _load_json_config_object(
     return loaded
 
 
+_HOST_PROBE_CACHE_TTL_SEC = 15.0
+_HOST_PROBE_CACHE_LOCK = threading.Lock()
+_HOST_PROBE_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "path_env": "",
+    "bins": {},
+    "apps": {},
+}
+_ORIG_SHUTIL_WHICH = shutil.which
+
+_CLIENT_SCAN_CACHE_MAX = 16
+_CLIENT_SCAN_CACHE_LOCK = threading.Lock()
+_CLIENT_SCAN_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[tuple[Any, ...], tuple[Any, ...] | None, list[dict[str, Any]]]
+] = OrderedDict()
+
+_VISIBILITY_RO_CACHE_MAX = 4
+_VISIBILITY_FULL_RECONCILE_TTL_SEC = 600.0
+_VISIBILITY_MAX_DELTA_ROWS = 50_000
+_VISIBILITY_RO_CACHE_LOCK = threading.Lock()
+_VISIBILITY_RO_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+
+def invalidate_agents_connect_cache() -> None:
+    """Drop cached local client scans, host binary probes, and visibility snapshots."""
+    with _HOST_PROBE_CACHE_LOCK:
+        _HOST_PROBE_CACHE["ts"] = 0.0
+        _HOST_PROBE_CACHE["bins"] = {}
+        _HOST_PROBE_CACHE["apps"] = {}
+    with _CLIENT_SCAN_CACHE_LOCK:
+        _CLIENT_SCAN_CACHE.clear()
+    with _VISIBILITY_RO_CACHE_LOCK:
+        for slot in _VISIBILITY_RO_CACHE.values():
+            slot["cache_key"] = None
+            slot["raw_by_src_priv"] = None
+            slot["max_rowid"] = 0
+            slot["full_reconciled_at"] = 0.0
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        lst = path.lstat()
+        st = path.stat() if path.is_symlink() else lst
+        return (int(st.st_mtime_ns), int(st.st_size), int(lst.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def _dir_exists_sig(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _probe_host_installed_cached(spec: AgentClientSpec) -> bool:
+    """Cached check of host binaries (`shutil.which`) and `/Applications/*.app` paths."""
+    if shutil.which is not _ORIG_SHUTIL_WHICH:
+        return any(shutil.which(bin_name) for bin_name in spec.detect_bins) or any(
+            Path(app_path).exists() for app_path in spec.detect_app_paths
+        )
+
+    now_t = time.monotonic()
+    path_env = os.environ.get("PATH") or ""
+    with _HOST_PROBE_CACHE_LOCK:
+        if (now_t - float(_HOST_PROBE_CACHE["ts"])) >= _HOST_PROBE_CACHE_TTL_SEC or _HOST_PROBE_CACHE["path_env"] != path_env:
+            _HOST_PROBE_CACHE["ts"] = now_t
+            _HOST_PROBE_CACHE["path_env"] = path_env
+            _HOST_PROBE_CACHE["bins"] = {}
+            _HOST_PROBE_CACHE["apps"] = {}
+        bins_cache: dict[str, bool] = _HOST_PROBE_CACHE["bins"]
+        apps_cache: dict[str, bool] = _HOST_PROBE_CACHE["apps"]
+
+    for bin_name in spec.detect_bins:
+        hit = bins_cache.get(bin_name)
+        if hit is None:
+            hit = bool(shutil.which(bin_name))
+            with _HOST_PROBE_CACHE_LOCK:
+                _HOST_PROBE_CACHE["bins"][bin_name] = hit
+        if hit:
+            return True
+    for app_path in spec.detect_app_paths:
+        hit = apps_cache.get(app_path)
+        if hit is None:
+            hit = Path(app_path).exists()
+            with _HOST_PROBE_CACHE_LOCK:
+                _HOST_PROBE_CACHE["apps"][app_path] = hit
+        if hit:
+            return True
+    return False
+
+
 def _detect_client_installed(
     spec: AgentClientSpec,
     *,
@@ -1374,12 +1469,7 @@ def _detect_client_installed(
     elif cfg_path.parent != home_dir and cfg_path.parent.is_dir():
         return True
     if allow_host_probe:
-        for bin_name in spec.detect_bins:
-            if shutil.which(bin_name):
-                return True
-        for app_path in spec.detect_app_paths:
-            if Path(app_path).exists():
-                return True
+        return _probe_host_installed_cached(spec)
     return False
 
 
@@ -1640,6 +1730,7 @@ def _inspect_client_config(
     bundled_skills: dict[str, str] | None = None,
     allow_host_probe: bool = False,
     pause_state: dict[str, Any] | None = None,
+    include_token_bill: bool = True,
 ) -> dict[str, Any]:
     cfg_path = home_dir / spec.rel_config_path
     file_exists = cfg_path.is_file()
@@ -1826,19 +1917,28 @@ def _inspect_client_config(
     has_skills_channel = bool(skills_info.get("cli_skill_installed") or skills_info.get("installed"))
     connected = bool(mcp_connected or has_skills_channel)
 
-    token_bill = compute_client_token_bill(
-        spec,
-        home_dir=home_dir,
-        data_dir=data_dir,
-        mcp_info=mcp_info,
-        rule_info=rule_info,
-        skills_info=skills_info,
-        hook_info=hook_info,
-        detected=detected,
-        connected=connected,
-        paused=is_paused_global and not connected,
-        bundled_skills=bundled_skills,
-    )
+    if include_token_bill:
+        token_bill = compute_client_token_bill(
+            spec,
+            home_dir=home_dir,
+            data_dir=data_dir,
+            mcp_info=mcp_info,
+            rule_info=rule_info,
+            skills_info=skills_info,
+            hook_info=hook_info,
+            detected=detected,
+            connected=connected,
+            paused=is_paused_global and not connected,
+            bundled_skills=bundled_skills,
+        )
+    else:
+        token_bill = {
+            "startup_tokens": 0,
+            "layers": {"skills": 0, "mcp": 0, "rule": 0, "hook": 0},
+            "is_legacy_4layer": False,
+            "can_slim_down": False,
+            "target_slim_tokens": 0,
+        }
 
     legacy_skills = list(skills_info.get("legacy_installed_names") or [])
     if not connected:
@@ -2236,6 +2336,7 @@ def install_agent_mcp(
     if eff_install_hook and _install_hook(spec, home_dir=home, data_dir=data_dir):
         installed_layers.append("hook")
 
+    invalidate_agents_connect_cache()
     return {
         "ok": True,
         "action": "installed",
@@ -2289,6 +2390,7 @@ def uninstall_agent_mcp(
     if _uninstall_hook(spec, home_dir=home):
         removed_layers.append("hook")
 
+    invalidate_agents_connect_cache()
     return {
         "ok": True,
         "action": "uninstalled",
@@ -2374,6 +2476,7 @@ def set_agent_client_layers(
             if _uninstall_hook(spec, home_dir=home):
                 changed_layers.append("hook:off")
 
+    invalidate_agents_connect_cache()
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
     client = _inspect_client_config(
         spec,
@@ -2447,6 +2550,7 @@ def slim_down_agent_client(
     else:
         _uninstall_rule(spec, home_dir=home, force_strip=True)
     _uninstall_hook(spec, home_dir=home)
+    invalidate_agents_connect_cache()
 
     after = _inspect_client_config(
         spec,
@@ -2480,6 +2584,9 @@ def slim_down_all_agents(
         data_dir,
         workbench_url=workbench_url,
         home_dir=home_dir,
+        include_visibility=False,
+        include_dream_status=False,
+        include_snippets=False,
     )
     before_total = int(st_before.get("total_startup_tokens") or 0)
     targets = [
@@ -2503,6 +2610,9 @@ def slim_down_all_agents(
         data_dir,
         workbench_url=workbench_url,
         home_dir=home_dir,
+        include_visibility=False,
+        include_dream_status=False,
+        include_snippets=False,
     )
     after_total = int(st_after.get("total_startup_tokens") or 0)
     return {
@@ -2542,7 +2652,14 @@ def pause_all_agent_injections(
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     for spec in DEFAULT_AGENT_CLIENTS:
         _check_skill_targets(spec, home, data_dir)
-    st = get_agents_connect_status(data_dir, workbench_url=workbench_url, home_dir=home)
+    st = get_agents_connect_status(
+        data_dir,
+        workbench_url=workbench_url,
+        home_dir=home,
+        include_visibility=False,
+        include_dream_status=False,
+        include_snippets=False,
+    )
 
     # Snapshot EVERY client BEFORE stripping any file (critical for shared `.gemini/GEMINI.md`!)
     snapshot_clients: dict[str, dict[str, Any]] = {}
@@ -2604,6 +2721,7 @@ def pause_all_agent_injections(
         if saved["hook"]:
             _uninstall_hook(spec, home_dir=home)
 
+    invalidate_agents_connect_cache()
     return {
         "ok": True,
         "paused": True,
@@ -2685,7 +2803,15 @@ def resume_all_agent_injections(
     except OSError as exc:
         raise ValueError("Could not clear Agent pause snapshot. Check permissions before retrying.") from exc
 
-    st_after = get_agents_connect_status(data_dir, workbench_url=workbench_url, home_dir=home)
+    invalidate_agents_connect_cache()
+    st_after = get_agents_connect_status(
+        data_dir,
+        workbench_url=workbench_url,
+        home_dir=home,
+        include_visibility=False,
+        include_dream_status=False,
+        include_snippets=False,
+    )
     return {
         "ok": True,
         "paused": False,
@@ -2706,6 +2832,7 @@ def get_client_injection_preview(
     spec = _find_client_spec(client_id)
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     allow_host_probe = home_dir is None
+    invalidate_agents_connect_cache()
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
     client = _inspect_client_config(
         spec,
@@ -2857,7 +2984,14 @@ def audit_all_agents(
     workbench_url: str = "http://127.0.0.1:8765",
 ) -> dict[str, Any]:
     """Full transparent audit report across all 9 local AI clients."""
-    st = get_agents_connect_status(data_dir, workbench_url=workbench_url, home_dir=home_dir)
+    st = get_agents_connect_status(
+        data_dir,
+        workbench_url=workbench_url,
+        home_dir=home_dir,
+        include_visibility=False,
+        include_dream_status=False,
+        include_snippets=False,
+    )
     warnings: list[str] = []
     if st.get("pause_recovery_required"):
         warnings.append("Agent pause snapshot needs recovery. Restore a verified backup before resuming.")
@@ -2914,6 +3048,9 @@ def install_all_detected_agents(
         workbench_url=workbench_url,
         home_dir=home_dir,
         profile=profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE,
+        include_visibility=False,
+        include_dream_status=False,
+        include_snippets=False,
     )
     installed_ids: list[str] = []
     skipped_ids: list[str] = []
@@ -2952,6 +3089,109 @@ def install_all_detected_agents(
     }
 
 
+_ORIG_INSPECT_CLIENT_CONFIG = _inspect_client_config
+_ORIG_DEFAULT_AGENT_CLIENTS = DEFAULT_AGENT_CLIENTS
+_ORIG_LOAD_BUNDLED_SKILLS = _load_bundled_skills
+_ORIG_RENDER_HOOK_CONTEXT_OUTPUT = _render_hook_context_output
+_ORIG_MEASURE_MCP_PROFILE_TOKENS = measure_mcp_profile_tokens
+
+
+def _compute_clients_scan_fingerprint(
+    home: Path,
+    data_dir: Path,
+    *,
+    allow_host_probe: bool,
+    cmd_tuple: tuple[str, tuple[str, ...], bool],
+    pause_state: dict[str, Any],
+) -> tuple[Any, ...]:
+    """Fast (~0.3ms) filesystem stat fingerprint covering every client config/rule/skill/hook path."""
+    root = Path(data_dir).expanduser()
+    per_client: list[tuple[Any, ...]] = []
+    for spec in DEFAULT_AGENT_CLIENTS:
+        cfg_path = home / spec.rel_config_path
+        cfg_sig = _stat_sig(cfg_path)
+        if spec.detect_rel_paths:
+            det_sig: Any = tuple(_dir_exists_sig(home / rel) for rel in spec.detect_rel_paths)
+        else:
+            det_sig = cfg_path.parent != home and cfg_path.parent.is_dir()
+        rule_sig = _stat_sig(home / spec.rel_rule_path) if spec.rel_rule_path else None
+        hook_sig = _stat_sig(home / spec.rel_hook_path) if spec.rel_hook_path else None
+        skill_sigs: tuple[Any, ...] = ()
+        if spec.rel_skills_dir:
+            sdir = home / spec.rel_skills_dir
+            sdir_sig = _stat_sig(sdir)
+            if sdir_sig is not None:
+                names = (SINGLE_CLI_SKILL_NAME, *SKILL_NAMES)
+                skill_sigs = (
+                    sdir_sig,
+                    tuple((_stat_sig(sdir / nm), _stat_sig(sdir / nm / "SKILL.md")) for nm in names),
+                )
+        host_sig = _probe_host_installed_cached(spec) if allow_host_probe else False
+        per_client.append((spec.id, cfg_sig, det_sig, rule_sig, hook_sig, skill_sigs, host_sig))
+
+    skills_override_dir = root / "skills"
+    override_sig = _stat_sig(skills_override_dir)
+    if override_sig is not None:
+        override_files = tuple(
+            _stat_sig(skills_override_dir / nm / "SKILL.md")
+            for nm in ("raw-memory", "context-curator", "raw-memory-knowledge", "raw-memory-feedback")
+        )
+    else:
+        override_files = ()
+
+    pause_sig = (
+        bool(pause_state.get("paused")),
+        bool(pause_state.get("recovery_required")),
+        pause_state.get("paused_at_ms"),
+        int(pause_state.get("paused_client_count") or 0),
+        _stat_sig(_pause_snapshot_path(root)),
+    )
+    return (
+        cmd_tuple,
+        pause_sig,
+        override_sig,
+        override_files,
+        tuple(per_client),
+    )
+
+
+def _close_visibility_slot_locked(slot: dict[str, Any]) -> None:
+    old = slot.get("conn")
+    slot["conn"] = None
+    slot["inode"] = None
+    slot["cache_key"] = None
+    slot["raw_by_src_priv"] = None
+    slot["max_rowid"] = 0
+    slot["full_reconciled_at"] = 0.0
+    if old is not None:
+        with contextlib.suppress(Exception):
+            old.close()
+
+
+def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
+    with _VISIBILITY_RO_CACHE_LOCK:
+        slot = _VISIBILITY_RO_CACHE.get(db_key)
+        if slot is not None:
+            _VISIBILITY_RO_CACHE.move_to_end(db_key)
+            return slot
+        while len(_VISIBILITY_RO_CACHE) >= _VISIBILITY_RO_CACHE_MAX:
+            _, evicted = _VISIBILITY_RO_CACHE.popitem(last=False)
+            with evicted["lock"]:
+                _close_visibility_slot_locked(evicted)
+        slot = {
+            "lock": threading.Lock(),
+            "conn": None,
+            "inode": None,
+            "cache_key": None,
+            "snap": None,
+            "raw_by_src_priv": None,
+            "max_rowid": 0,
+            "full_reconciled_at": 0.0,
+        }
+        _VISIBILITY_RO_CACHE[db_key] = slot
+        return slot
+
+
 def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
     db_path = Path(data_dir).expanduser() / "hub.sqlite3"
     snap = {
@@ -2965,55 +3205,143 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
         "connector_local_only": 0,
         "episodes_pending": 0,
     }
-    if not db_path.is_file():
-        return snap
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        snap["decisions_shareable"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE status='active' AND privacy_tier != 'local_only'"
-            ).fetchone()[0]
-        )
-        snap["decisions_local_only"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE status='active' AND privacy_tier = 'local_only'"
-            ).fetchone()[0]
-        )
-        snap["memories_shareable"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE deleted=0 AND needs_review=0 AND privacy_tier != 'local_only'"
-            ).fetchone()[0]
-        )
-        snap["memories_local_only"] = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE deleted=0 AND (privacy_tier = 'local_only' OR needs_review=1)"
-            ).fetchone()[0]
-        )
-        core_sources = frozenset(
-            {"browser", "clipboard", "window", "ai_chat", "voice", "audio", "vault", "notes.manual"}
-        )
-        for src_val, pt_val, cnt_val in conn.execute(
-            """SELECT source, privacy_tier, COUNT(*)
-               FROM raw_events
-               WHERE deleted=0
-               GROUP BY source, privacy_tier"""
-        ).fetchall():
-            cnt = int(cnt_val or 0)
-            is_local = str(pt_val or "") == "local_only"
-            if is_local:
-                snap["raw_local_only"] += cnt
-            else:
-                snap["raw_shareable"] += cnt
-            if str(src_val or "") not in core_sources:
-                if is_local:
-                    snap["connector_local_only"] += cnt
-                else:
-                    snap["connector_shareable"] += cnt
-        snap["episodes_pending"] = int(
-            conn.execute("SELECT COUNT(*) FROM episodes WHERE status='pending_curation'").fetchone()[0]
-        )
-    finally:
-        conn.close()
+        st = db_path.stat()
+    except OSError:
+        db_key_missing = str(db_path.resolve())
+        with _VISIBILITY_RO_CACHE_LOCK:
+            stale_slot = _VISIBILITY_RO_CACHE.pop(db_key_missing, None)
+        if stale_slot is not None:
+            with stale_slot["lock"]:
+                _close_visibility_slot_locked(stale_slot)
+        return snap
+
+    inode = (int(st.st_dev), int(st.st_ino))
+    db_key = str(db_path.resolve())
+    slot = _get_or_create_visibility_slot(db_key)
+    core_sources = frozenset(
+        {"browser", "clipboard", "window", "ai_chat", "voice", "audio", "vault", "notes.manual"}
+    )
+
+    with slot["lock"]:
+        for attempt in range(2):
+            try:
+                if slot["conn"] is None or slot["inode"] != inode:
+                    _close_visibility_slot_locked(slot)
+                    conn = sqlite3.connect(
+                        f"file:{db_path}?mode=ro",
+                        uri=True,
+                        check_same_thread=False,
+                        timeout=1.0,
+                    )
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("PRAGMA temp_store = MEMORY")
+                    conn.execute("PRAGMA cache_size = -16000")
+                    slot["conn"] = conn
+                    slot["inode"] = inode
+
+                conn = slot["conn"]
+                dv_row = conn.execute("PRAGMA data_version").fetchone()
+                dv = int(dv_row[0]) if dv_row is not None else 0
+                cache_key = (inode, dv)
+                if slot["cache_key"] == cache_key and isinstance(slot["snap"], dict):
+                    return dict(slot["snap"])
+
+                in_tx = False
+                snap_dv = dv
+                now_mono = time.monotonic()
+                try:
+                    conn.execute("BEGIN")
+                    in_tx = True
+                    dv2_row = conn.execute("PRAGMA data_version").fetchone()
+                    if dv2_row is not None:
+                        snap_dv = int(dv2_row[0])
+
+                    snap["decisions_shareable"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM decisions WHERE status='active' AND privacy_tier != 'local_only'"
+                        ).fetchone()[0]
+                    )
+                    snap["decisions_local_only"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM decisions WHERE status='active' AND privacy_tier = 'local_only'"
+                        ).fetchone()[0]
+                    )
+                    snap["memories_shareable"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memories WHERE deleted=0 AND needs_review=0 AND privacy_tier != 'local_only'"
+                        ).fetchone()[0]
+                    )
+                    snap["memories_local_only"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM memories WHERE deleted=0 AND (privacy_tier = 'local_only' OR needs_review=1)"
+                        ).fetchone()[0]
+                    )
+                    snap["episodes_pending"] = int(
+                        conn.execute("SELECT COUNT(*) FROM episodes WHERE status='pending_curation'").fetchone()[0]
+                    )
+
+                    max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+                    cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+                    prev_map = slot["raw_by_src_priv"]
+                    prev_max_rowid = int(slot["max_rowid"] or 0)
+                    prev_full_at = float(slot["full_reconciled_at"] or 0.0)
+                    can_incremental = (
+                        isinstance(prev_map, dict)
+                        and prev_max_rowid > 0
+                        and cur_max_rowid > prev_max_rowid
+                        and (cur_max_rowid - prev_max_rowid) <= _VISIBILITY_MAX_DELTA_ROWS
+                        and (now_mono - prev_full_at) < _VISIBILITY_FULL_RECONCILE_TTL_SEC
+                    )
+                    if can_incremental:
+                        by_src_priv: dict[tuple[str, bool], int] = dict(prev_map)
+                        full_reconciled_at = prev_full_at
+                        for src_val, pt_val, cnt_val in conn.execute(
+                            """SELECT source, privacy_tier, COUNT(*)
+                               FROM raw_events NOT INDEXED
+                               WHERE rowid > ? AND deleted = 0
+                               GROUP BY source, privacy_tier""",
+                            (prev_max_rowid,),
+                        ).fetchall():
+                            key = (str(src_val or ""), str(pt_val or "") == "local_only")
+                            by_src_priv[key] = by_src_priv.get(key, 0) + int(cnt_val or 0)
+                    else:
+                        by_src_priv = {}
+                        full_reconciled_at = now_mono
+                        for src_val, pt_val, cnt_val in conn.execute(
+                            """SELECT source, privacy_tier, COUNT(*)
+                               FROM raw_events
+                               WHERE deleted=0
+                               GROUP BY source, privacy_tier"""
+                        ).fetchall():
+                            key = (str(src_val or ""), str(pt_val or "") == "local_only")
+                            by_src_priv[key] = by_src_priv.get(key, 0) + int(cnt_val or 0)
+                finally:
+                    if in_tx:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("COMMIT")
+
+                for (src_str, is_local), cnt in by_src_priv.items():
+                    if is_local:
+                        snap["raw_local_only"] += cnt
+                    else:
+                        snap["raw_shareable"] += cnt
+                    if src_str not in core_sources:
+                        if is_local:
+                            snap["connector_local_only"] += cnt
+                        else:
+                            snap["connector_shareable"] += cnt
+
+                slot["cache_key"] = (inode, snap_dv)
+                slot["snap"] = dict(snap)
+                slot["raw_by_src_priv"] = by_src_priv
+                slot["max_rowid"] = cur_max_rowid
+                slot["full_reconciled_at"] = full_reconciled_at
+                return snap
+            except sqlite3.Error:
+                _close_visibility_slot_locked(slot)
+                if attempt == 1:
+                    return snap
     return snap
 
 
@@ -3024,27 +3352,92 @@ def get_agents_connect_status(
     home_dir: Path | None = None,
     profile: str = DEFAULT_MCP_PROFILE,
     store: HubStore | None = None,
+    include_visibility: bool = True,
+    include_dream_status: bool = True,
+    include_snippets: bool = True,
+    include_token_bill: bool = True,
 ) -> dict[str, Any]:
     allow_host_probe = home_dir is None
     home = Path(home_dir).expanduser() if home_dir else Path.home()
+    root = Path(data_dir).expanduser()
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
-    cmd, args, ready = resolve_mcp_command(data_dir, profile=prof)
-    entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
-    bundled_skills = _load_bundled_skills(data_dir)
-    pause_state = get_agent_pause_state(data_dir)
-    clients = [
-        _inspect_client_config(
-            s,
-            home_dir=home,
-            data_dir=data_dir,
-            expected_entry=entry,
-            workbench_url=workbench_url,
-            bundled_skills=bundled_skills,
+    cmd, args, ready = resolve_mcp_command(root, profile=prof)
+    pause_state = get_agent_pause_state(root)
+
+    can_use_scan_cache = (
+        _inspect_client_config is _ORIG_INSPECT_CLIENT_CONFIG
+        and DEFAULT_AGENT_CLIENTS is _ORIG_DEFAULT_AGENT_CLIENTS
+        and _load_bundled_skills is _ORIG_LOAD_BUNDLED_SKILLS
+        and _render_hook_context_output is _ORIG_RENDER_HOOK_CONTEXT_OUTPUT
+        and measure_mcp_profile_tokens is _ORIG_MEASURE_MCP_PROFILE_TOKENS
+    )
+    clients: list[dict[str, Any]] | None = None
+    scan_cache_key: tuple[Any, ...] | None = None
+    scan_fp: tuple[Any, ...] | None = None
+    if can_use_scan_cache:
+        scan_cache_key = (
+            str(root),
+            str(home),
+            workbench_url.rstrip("/"),
+            prof,
+            allow_host_probe,
+            include_token_bill,
+        )
+        scan_fp = _compute_clients_scan_fingerprint(
+            home,
+            root,
             allow_host_probe=allow_host_probe,
+            cmd_tuple=(cmd, tuple(args), bool(ready)),
             pause_state=pause_state,
         )
-        for s in DEFAULT_AGENT_CLIENTS
-    ]
+        with _CLIENT_SCAN_CACHE_LOCK:
+            cached_entry = _CLIENT_SCAN_CACHE.get(scan_cache_key)
+            if cached_entry is not None and cached_entry[0] == scan_fp:
+                cached_hook_sig = cached_entry[1]
+                cached_clients = cached_entry[2]
+                hook_ok = True
+                if cached_hook_sig is not None:
+                    cur_hook_sig = (
+                        _stat_sig(root / "memory" / "MEMORY.md"),
+                        _stat_sig(root / "hub.sqlite3"),
+                        _stat_sig(root / "hub.sqlite3-wal"),
+                    )
+                    hook_ok = cached_hook_sig == cur_hook_sig
+                if hook_ok:
+                    _CLIENT_SCAN_CACHE.move_to_end(scan_cache_key)
+                    clients = copy.deepcopy(cached_clients)
+
+    bundled_skills: dict[str, str] | None = None
+    if clients is None:
+        entry = build_mcp_server_entry(root, workbench_url, profile=prof)
+        bundled_skills = _load_bundled_skills(root)
+        clients = [
+            _inspect_client_config(
+                s,
+                home_dir=home,
+                data_dir=root,
+                expected_entry=entry,
+                workbench_url=workbench_url,
+                bundled_skills=bundled_skills,
+                allow_host_probe=allow_host_probe,
+                pause_state=pause_state,
+                include_token_bill=include_token_bill,
+            )
+            for s in DEFAULT_AGENT_CLIENTS
+        ]
+        if can_use_scan_cache and scan_cache_key is not None and scan_fp is not None:
+            stored_hook_sig: tuple[Any, ...] | None = None
+            if include_token_bill and any(c.get("hook_installed") for c in clients):
+                stored_hook_sig = (
+                    _stat_sig(root / "memory" / "MEMORY.md"),
+                    _stat_sig(root / "hub.sqlite3"),
+                    _stat_sig(root / "hub.sqlite3-wal"),
+                )
+            with _CLIENT_SCAN_CACHE_LOCK:
+                while len(_CLIENT_SCAN_CACHE) >= _CLIENT_SCAN_CACHE_MAX and scan_cache_key not in _CLIENT_SCAN_CACHE:
+                    _CLIENT_SCAN_CACHE.popitem(last=False)
+                _CLIENT_SCAN_CACHE[scan_cache_key] = (scan_fp, stored_hook_sig, copy.deepcopy(clients))
+
     connected_count = sum(1 for c in clients if c["connected"])
     installed_count = sum(1 for c in clients if c["detected"])
     connected_names = [str(c["name"]) for c in clients if c["connected"]]
@@ -3052,14 +3445,15 @@ def get_agents_connect_status(
     legacy_4layer_count = sum(1 for c in clients if (c.get("token_bill") or {}).get("is_legacy_4layer"))
 
     dream_status: dict[str, Any] = {}
-    if store is not None:
-        dream_status = store.get_dream_status(agent=True)
-    elif (Path(data_dir).expanduser() / "hub.sqlite3").is_file():
-        tmp_store = HubStore(Path(data_dir).expanduser())
-        try:
-            dream_status = tmp_store.get_dream_status(agent=True)
-        finally:
-            tmp_store.close()
+    if include_dream_status:
+        if store is not None:
+            dream_status = store.get_dream_status(agent=True)
+        elif (root / "hub.sqlite3").is_file():
+            tmp_store = HubStore(root)
+            try:
+                dream_status = tmp_store.get_dream_status(agent=True)
+            finally:
+                tmp_store.close()
 
     if prof == "brief":
         tools_catalog = MCP_TOOL_CATALOG_BRIEF
@@ -3070,13 +3464,34 @@ def get_agents_connect_status(
     else:
         tools_catalog = MCP_TOOL_CATALOG_FULL
 
+    if include_snippets:
+        if bundled_skills is None:
+            bundled_skills = _load_bundled_skills(root)
+        brief_json = build_universal_json_snippet(root, workbench_url, profile="brief")
+        brief_toml = build_codex_toml_block(root, workbench_url, profile="brief")
+        universal_json = build_universal_json_snippet(root, workbench_url, profile=prof)
+        codex_toml = build_codex_toml_block(root, workbench_url, profile=prof)
+        always_on_rule = build_always_on_rule_markdown()
+        cli_skill_snippet = bundled_skills.get(SINGLE_CLI_SKILL_NAME, _FALLBACK_CLI_SKILL)
+        curator_prompt = build_curator_prompt(curator_agent="my-agent", limit=5)
+        dream_prompt = build_dream_prompt(curator_agent="my-agent", limit=5)
+    else:
+        brief_json = ""
+        brief_toml = ""
+        universal_json = ""
+        codex_toml = ""
+        always_on_rule = ""
+        cli_skill_snippet = ""
+        curator_prompt = ""
+        dream_prompt = ""
+
     return {
         "server_name": MCP_SERVER_NAME,
         "profile": prof,
         "command": cmd,
         "args": args,
         "binary_ready": ready,
-        "data_dir": str(Path(data_dir).expanduser()),
+        "data_dir": str(root),
         "workbench_url": workbench_url.rstrip("/"),
         "paused": bool(pause_state["paused"]),
         "paused_at_ms": pause_state["paused_at_ms"],
@@ -3090,21 +3505,21 @@ def get_agents_connect_status(
         "total_count": len(clients),
         "connected_names": connected_names,
         "clients": clients,
-        "brief_json": build_universal_json_snippet(data_dir, workbench_url, profile="brief"),
-        "brief_toml": build_codex_toml_block(data_dir, workbench_url, profile="brief"),
-        "universal_json": build_universal_json_snippet(data_dir, workbench_url, profile=prof),
-        "codex_toml": build_codex_toml_block(data_dir, workbench_url, profile=prof),
-        "always_on_rule": build_always_on_rule_markdown(),
-        "cli_skill_snippet": bundled_skills.get(SINGLE_CLI_SKILL_NAME, _FALLBACK_CLI_SKILL),
-        "curator_prompt": build_curator_prompt(curator_agent="my-agent", limit=5),
-        "dream_prompt": build_dream_prompt(curator_agent="my-agent", limit=5),
+        "brief_json": brief_json,
+        "brief_toml": brief_toml,
+        "universal_json": universal_json,
+        "codex_toml": codex_toml,
+        "always_on_rule": always_on_rule,
+        "cli_skill_snippet": cli_skill_snippet,
+        "curator_prompt": curator_prompt,
+        "dream_prompt": dream_prompt,
         "dream_status": dream_status,
         "tools": tools_catalog,
         "tools_brief": MCP_TOOL_CATALOG_BRIEF,
         "tools_lite": MCP_TOOL_CATALOG_LITE,
         "tools_compact": MCP_TOOL_CATALOG_COMPACT,
         "tools_full": MCP_TOOL_CATALOG_FULL,
-        "visibility": build_agent_visibility_snapshot(data_dir),
+        "visibility": build_agent_visibility_snapshot(root) if include_visibility else {},
     }
 
 
