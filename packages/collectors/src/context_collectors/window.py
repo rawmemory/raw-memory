@@ -13,13 +13,14 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,8 +33,13 @@ from .runtime import (
     HubSink,
     SyncReport,
     default_device_id,
+    is_loopback_url,
     open_loopback_aware,
+    read_bounded_response,
 )
+
+MAX_ACTIVITYWATCH_RESPONSE_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+_ACTIVITYWATCH_ALLOWED_HOSTS_ENV = "CONTEXT_ACTIVITYWATCH_ALLOWED_HOSTS"
 
 _BLOCKED_APP_TOKENS = (
     "1password",
@@ -623,37 +629,108 @@ def _parse_iso_ms(raw: str) -> int:
     return int(dt.timestamp() * 1000)
 
 
+def _parse_allowed_activitywatch_hosts(allowed_hosts: Iterable[str] | None = None) -> frozenset[str]:
+    hosts: set[str] = set()
+    if allowed_hosts is not None:
+        for h in allowed_hosts:
+            cleaned = str(h or "").strip().lower().rstrip(".")
+            if cleaned:
+                hosts.add(cleaned)
+    raw_env = os.environ.get(_ACTIVITYWATCH_ALLOWED_HOSTS_ENV, "")
+    for part in raw_env.split(","):
+        cleaned = part.strip().lower().rstrip(".")
+        if cleaned:
+            hosts.add(cleaned)
+    return frozenset(hosts)
+
+
+def _validate_activitywatch_base_url(
+    base_url: str,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> tuple[str, bool]:
+    """Validate ActivityWatch `base_url` against file:// and remote SSRF attacks.
+
+    Allows loopback HTTP(S) endpoints by default. Non-loopback hosts are rejected
+    unless explicitly allowlisted AND using `https://`.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("ActivityWatch base_url must be a non-empty URL")
+    cleaned = base_url.strip()
+    if any(ch in cleaned for ch in "\r\n\x00"):
+        raise ValueError("ActivityWatch base_url contains forbidden control characters")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported ActivityWatch URL scheme: {scheme or '<missing>'}")
+    if parsed.username or parsed.password:
+        raise ValueError("ActivityWatch base_url must not contain credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("ActivityWatch base_url must not contain query or fragment")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("ActivityWatch base_url must include a hostname")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("ActivityWatch base_url has an invalid port") from exc
+
+    normalized = cleaned.rstrip("/")
+    if is_loopback_url(normalized):
+        return normalized, True
+
+    allowlist = _parse_allowed_activitywatch_hosts(allowed_hosts)
+    if host.rstrip(".") not in allowlist:
+        raise ValueError(
+            "ActivityWatch base_url must target loopback unless host is explicitly allowlisted"
+        )
+    if scheme != "https":
+        raise ValueError("Allowlisted remote ActivityWatch base_url must use https://")
+    return normalized, False
+
+
 def fetch_activitywatch_window_samples(
     *,
     base_url: str = "http://127.0.0.1:5600",
     since_ms: int = 0,
     limit: int = 500,
     timeout: float = 2.0,
+    allowed_hosts: Iterable[str] | None = None,
+    max_response_bytes: int = MAX_ACTIVITYWATCH_RESPONSE_BYTES,
 ) -> list[WindowSample]:
     """Pull window focus events from a local ActivityWatch server if running."""
-    base = base_url.rstrip("/")
+    base, is_loopback = _validate_activitywatch_base_url(base_url, allowed_hosts=allowed_hosts)
+    eff_limit = max(1, int(limit))
+    eff_max_bytes = max(1, int(max_response_bytes))
     req = urllib.request.Request(f"{base}/api/0/buckets/", method="GET")
-    with open_loopback_aware(req, timeout=timeout) as resp:
-        buckets = json.loads(resp.read().decode("utf-8"))
+    with open_loopback_aware(req, timeout=timeout, loopback_only=is_loopback) as resp:
+        buckets = json.loads(
+            read_bounded_response(resp, max_bytes=eff_max_bytes).decode("utf-8")
+        )
     if not isinstance(buckets, dict):
         return []
 
     win_buckets = [
         bid
         for bid, meta in buckets.items()
-        if isinstance(meta, dict)
-        and (meta.get("type") == "currentwindow" or str(bid).startswith("aw-watcher-window"))
+        if isinstance(bid, str)
+        and bid.strip()
+        and isinstance(meta, dict)
+        and (meta.get("type") == "currentwindow" or bid.startswith("aw-watcher-window"))
     ]
     samples: list[WindowSample] = []
     for bid in win_buckets:
-        url = f"{base}/api/0/buckets/{bid}/events?limit={limit}"
+        encoded_bid = urllib.parse.quote(bid, safe="")
+        url = f"{base}/api/0/buckets/{encoded_bid}/events?limit={eff_limit}"
         if since_ms > 0:
             iso = datetime.datetime.fromtimestamp(
                 since_ms / 1000.0, tz=datetime.UTC
             ).isoformat()
-            url += f"&start={urllib.parse.quote(iso)}"  # type: ignore[attr-defined]
-        with open_loopback_aware(url, timeout=timeout) as resp:
-            events = json.loads(resp.read().decode("utf-8"))
+            url += f"&start={urllib.parse.quote(iso, safe='')}"
+        with open_loopback_aware(url, timeout=timeout, loopback_only=is_loopback) as resp:
+            events = json.loads(
+                read_bounded_response(resp, max_bytes=eff_max_bytes).decode("utf-8")
+            )
         if not isinstance(events, list):
             continue
         for ev in events:
@@ -914,8 +991,10 @@ class WindowFocusCollector:
         native_sampler: Any | None = None,
         screen_lock_checker: Callable[[], bool] | None = None,
         sample_log_path: Path | None = None,
+        allowed_activitywatch_hosts: Iterable[str] | None = None,
     ):
         self.activitywatch_url = activitywatch_url.rstrip("/")
+        self._allowed_activitywatch_hosts = allowed_activitywatch_hosts
         self.min_dwell_ms = max(0, min_dwell_ms)
         self.max_open_session_ms = max(self.min_dwell_ms, max_open_session_ms)
         self.max_idle_seconds = max_idle_seconds
@@ -927,9 +1006,15 @@ class WindowFocusCollector:
 
     def _activitywatch_available(self) -> bool:
         try:
-            with open_loopback_aware(f"{self.activitywatch_url}/api/0/info", timeout=1.0) as r:
+            base, is_loopback = _validate_activitywatch_base_url(
+                self.activitywatch_url,
+                allowed_hosts=self._allowed_activitywatch_hosts,
+            )
+            with open_loopback_aware(
+                f"{base}/api/0/info", timeout=1.0, loopback_only=is_loopback
+            ) as r:
                 return r.status == 200
-        except (OSError, urllib.error.URLError):
+        except (OSError, urllib.error.URLError, ValueError):
             return False
 
     def doctor(self) -> dict[str, Any]:
@@ -1044,6 +1129,7 @@ class WindowFocusCollector:
                 aw_samples = fetch_activitywatch_window_samples(
                     base_url=self.activitywatch_url,
                     since_ms=since_ms,
+                    allowed_hosts=self._allowed_activitywatch_hosts,
                 )
                 samples.extend(aw_samples)
                 if aw_samples:

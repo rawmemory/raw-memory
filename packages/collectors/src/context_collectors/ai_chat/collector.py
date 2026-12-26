@@ -57,8 +57,17 @@ DEFAULT_MAX_CYCLE_SECONDS: float = 20.0
 DEFAULT_MAX_BYTES_PER_CYCLE: int = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_FILES_PER_CYCLE: int | None = None
 DEFAULT_CHECKPOINT_GC_INTERVAL_SECONDS: float = 86_400.0  # once per 24h
-DEFAULT_CHECKPOINT_GC_MIN_AGE_DAYS: float = 30.0
-DEFAULT_CHECKPOINT_GC_BATCH_SIZE: int = 500
+DEFAULT_CHECKPOINT_GC_MIN_AGE_DAYS: float = 7.0
+DEFAULT_CHECKPOINT_GC_BATCH_SIZE: int = 2000
+_CHECKPOINT_GC_DELETE_CHUNK_SIZE: int = 200
+_CODEX_IDLE_COMPACT_AGE_SECONDS: float = 3600.0  # 1 hour unchanged => idle/completed
+_CODEX_DEDUP_RETENTION_MS: int = 10_000  # 2x 5s cross-wire dedup window
+_CODEX_ACTIVE_MAX_SEEN_TURNS: int = 256
+_CODEX_IDLE_MAX_SEEN_TURNS: int = 32
+_CODEX_ACTIVE_MAX_TOOL_CALLS: int = 128
+_CODEX_IDLE_MAX_TOOL_CALLS: int = 32
+_CODEX_GC_COMPACT_MIN_BYTES: int = 16 * 1024  # 16 KiB
+_CODEX_GC_COMPACT_BATCH_SIZE: int = 200
 _CHECKPOINT_GC_MARKER_FILENAME = "ai_chat_checkpoint_gc.json"
 # Only prune checkpoints whose `source_key` stores an explicit filesystem path.
 # Hashed opt-in desktop stores (`grok-bot`, `zcode`, `qwen-work`) are never path-probed.
@@ -201,15 +210,96 @@ class AIChatSyncReport(SyncReport):
         }
 
 
+def _compact_codex_state(
+    state: dict[str, Any],
+    *,
+    is_compressed: bool = False,
+    file_mtime_ns: int = 0,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Bound Codex `seen_turns` and `tool_calls_by_id` in persisted checkpoints without breaking dedup."""
+    compacted = dict(state)
+    if is_compressed:
+        # Compressed `.zst`/`.zstd` archives always re-parse from byte 0; incremental dedup caches are unused.
+        if isinstance(compacted.get("seen_turns"), dict):
+            compacted["seen_turns"] = {}
+        if isinstance(compacted.get("tool_calls_by_id"), dict):
+            compacted["tool_calls_by_id"] = {}
+        return compacted
+
+    eff_now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    is_idle = file_mtime_ns > 0 and (eff_now_ns - int(file_mtime_ns)) >= int(
+        _CODEX_IDLE_COMPACT_AGE_SECONDS * 1_000_000_000
+    )
+    max_seen = _CODEX_IDLE_MAX_SEEN_TURNS if is_idle else _CODEX_ACTIVE_MAX_SEEN_TURNS
+    max_tools = _CODEX_IDLE_MAX_TOOL_CALLS if is_idle else _CODEX_ACTIVE_MAX_TOOL_CALLS
+
+    raw_seen = compacted.get("seen_turns")
+    if isinstance(raw_seen, dict):
+        cleaned_seen: dict[str, int] = {
+            str(k): int(v)
+            for k, v in raw_seen.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        raw_last_ts = compacted.get("last_ts_ms")
+        latest_ts_ms: int | None = (
+            int(raw_last_ts)
+            if isinstance(raw_last_ts, (int, float))
+            and not isinstance(raw_last_ts, bool)
+            and int(raw_last_ts) >= 0
+            else None
+        )
+        for ts in cleaned_seen.values():
+            if ts >= 0 and (latest_ts_ms is None or ts > latest_ts_ms):
+                latest_ts_ms = ts
+        if latest_ts_ms is not None:
+            cutoff_ts_ms = latest_ts_ms - _CODEX_DEDUP_RETENTION_MS
+            cleaned_seen = {
+                k: ts for k, ts in cleaned_seen.items() if ts < 0 or ts >= cutoff_ts_ms
+            }
+        if len(cleaned_seen) > max_seen:
+            # Prioritize recent timed turns over untimed `-1` sentinels while keeping newest entries.
+            timed_items = [(k, ts) for k, ts in cleaned_seen.items() if ts >= 0]
+            untimed_items = [(k, ts) for k, ts in cleaned_seen.items() if ts < 0]
+            kept_timed = timed_items[-max_seen:]
+            remaining_slots = max(0, max_seen - len(kept_timed))
+            kept_untimed = untimed_items[-remaining_slots:] if remaining_slots > 0 else []
+            keep_keys = {k for k, _ in kept_timed} | {k for k, _ in kept_untimed}
+            cleaned_seen = {k: ts for k, ts in cleaned_seen.items() if k in keep_keys}
+        compacted["seen_turns"] = cleaned_seen
+
+    raw_tools = compacted.get("tool_calls_by_id")
+    if isinstance(raw_tools, dict):
+        cleaned_tools = {
+            str(k): str(v)
+            for k, v in raw_tools.items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
+        if len(cleaned_tools) > max_tools:
+            keep_tool_items = list(cleaned_tools.items())[-max_tools:]
+            cleaned_tools = dict(keep_tool_items)
+        compacted["tool_calls_by_id"] = cleaned_tools
+
+    return compacted
+
+
 def _boundary(path: Path, *, inode: int, offset: int) -> str:
     """Check the session header and the committed tail, with bounded I/O on append."""
     if offset <= 0:
         return ""
     size = min(4096, offset)
-    with path.open("rb") as fh:
-        st = os.fstat(fh.fileno())
-        if st.st_ino != inode or st.st_size < offset:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_ino != inode or st.st_size < offset:
             raise OSError("transcript changed during read")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    with fh:
         head = fh.read(size)
         fh.seek(offset - size)
         tail = fh.read(size)
@@ -1036,6 +1126,12 @@ class AIChatCollector:
             return None
         raw_cursor = cp.get("cursor")
         new_cursor: dict[str, Any] = dict(raw_cursor) if isinstance(raw_cursor, dict) else {}
+        if source_key.startswith("codex:") and isinstance(new_cursor.get("state"), dict):
+            new_cursor["state"] = _compact_codex_state(
+                new_cursor["state"],
+                is_compressed=is_compressed,
+                file_mtime_ns=mtime_ns,
+            )
         new_cursor["boundary"] = boundary
         saved_offset = file_size if not is_compressed else int(cp.get("byte_offset") or file_size)
         saved_cp = checkpoints.put(
@@ -1175,7 +1271,7 @@ class AIChatCollector:
                     start_off = 0 if (batch.rotated or prev_offset > batch.next_offset) else prev_offset
                     budget.record_bytes(max(0, batch.next_offset - start_off))
                 has_more_batches = (
-                    len(batch.records) >= 5000
+                    (len(batch.records) >= 5000 or batch.batch_limit_reached)
                     and batch.next_offset < saved_size
                     and batch.next_offset > prev_offset
                 )
@@ -1339,6 +1435,11 @@ class AIChatCollector:
             provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
             saved_size = after.st_size if saved_offset > before.st_size else before.st_size
             saved_mtime = after.st_mtime_ns if saved_offset > before.st_size else before.st_mtime_ns
+            compacted_state = _compact_codex_state(
+                next_state,
+                is_compressed=is_compressed,
+                file_mtime_ns=saved_mtime,
+            )
             saved_cp = checkpoints.put(
                 self.name,
                 source_key,
@@ -1346,7 +1447,7 @@ class AIChatCollector:
                 file_size=saved_size,
                 mtime_ns=saved_mtime,
                 byte_offset=saved_offset,
-                cursor={"state": next_state, "boundary": boundary, "malformed": malformed},
+                cursor={"state": compacted_state, "boundary": boundary, "malformed": malformed},
             )
             if budget is not None:
                 bytes_read = st_size if is_compressed else max(0, saved_offset - start_offset)
@@ -1694,6 +1795,84 @@ class AIChatCollector:
                 mode=0o600,
             )
 
+    def _compact_bloated_codex_checkpoints(
+        self,
+        checkpoints: CheckpointBackend,
+        *,
+        now_ns: int,
+        max_rows: int = _CODEX_GC_COMPACT_BATCH_SIZE,
+    ) -> int:
+        """Self-heal pre-existing oversized `codex:` checkpoint rows in bounded batches."""
+        store = getattr(checkpoints, "store", None)
+        db_path = getattr(checkpoints, "db_path", None)
+        if store is not None and getattr(store, "read_only", False):
+            return 0
+        bloated_keys: list[str] = []
+        sql = (
+            "SELECT source_key FROM collector_checkpoints "
+            "WHERE collector=? AND source_key LIKE 'codex:%' AND length(cursor_json) > ? "
+            "ORDER BY length(cursor_json) DESC LIMIT ?"
+        )
+        try:
+            if store is not None and hasattr(store, "_tx"):
+                with store._tx(False) as conn:
+                    rows = conn.execute(
+                        sql, (self.name, _CODEX_GC_COMPACT_MIN_BYTES, max(1, int(max_rows)))
+                    ).fetchall()
+                    bloated_keys = [str(r[0]) for r in rows if r and r[0]]
+            elif isinstance(db_path, Path) and db_path.is_file():
+                conn = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    rows = conn.execute(
+                        sql, (self.name, _CODEX_GC_COMPACT_MIN_BYTES, max(1, int(max_rows)))
+                    ).fetchall()
+                    bloated_keys = [str(r[0]) for r in rows if r and r[0]]
+                finally:
+                    conn.close()
+        except (OSError, sqlite3.Error, HubStoreError):
+            return 0
+
+        compacted_count = 0
+        for source_key in bloated_keys:
+            try:
+                cp = checkpoints.get(self.name, source_key)
+                if not isinstance(cp, dict):
+                    continue
+                cursor = cp.get("cursor")
+                if not isinstance(cursor, dict) or not isinstance(cursor.get("state"), dict):
+                    continue
+                file_path = self._extract_checkpoint_file_path(source_key)
+                is_compressed = bool(file_path and file_path.suffix in {".zst", ".zstd"})
+                old_state = cursor["state"]
+                new_state = _compact_codex_state(
+                    old_state,
+                    is_compressed=is_compressed,
+                    file_mtime_ns=int(cp.get("mtime_ns") or 0),
+                    now_ns=now_ns,
+                )
+                if new_state == old_state:
+                    continue
+                new_cursor = {**cursor, "state": new_state}
+                old_len = len(json.dumps(cursor, ensure_ascii=False))
+                new_len = len(json.dumps(new_cursor, ensure_ascii=False))
+                if new_len >= old_len:
+                    continue
+                checkpoints.put(
+                    self.name,
+                    source_key,
+                    device_id=str(cp.get("device_id") or ""),
+                    inode=int(cp.get("inode") or 0),
+                    file_size=int(cp.get("file_size") or 0),
+                    mtime_ns=int(cp.get("mtime_ns") or 0),
+                    byte_offset=int(cp.get("byte_offset") or 0),
+                    content_sha256=str(cp.get("content_sha256") or ""),
+                    cursor=new_cursor,
+                )
+                compacted_count += 1
+            except (OSError, sqlite3.Error, HubStoreError, ValueError):
+                break
+        return compacted_count
+
     def _maybe_gc_orphaned_checkpoints(
         self,
         checkpoints: CheckpointBackend,
@@ -1702,12 +1881,13 @@ class AIChatCollector:
         active_source_keys: set[str],
         now_epoch_ms: int | None = None,
     ) -> int:
-        """Periodically prune old (`>30d`) orphaned `ai_chat` checkpoints whose files no longer exist.
+        """Periodically prune old (`>7d`) orphaned `ai_chat` checkpoints whose files no longer exist.
 
         Runs at most once per `checkpoint_gc_interval_seconds` (default 24h) tracked by an
         atomic marker file + in-memory timestamp, bounded to `checkpoint_gc_batch_size` rows
-        per run, using read-only `os.lstat` checks so active, recent, hashed, or unreadable
-        files are never pruned.
+        per run (deleted in short SQLite sub-batches), using read-only `os.lstat` checks so
+        active, recent, hashed, or unreadable files are never pruned. Also compacts pre-existing
+        bloated Codex checkpoints in bounded batches.
         """
         if not checkpoint_rows:
             return 0
@@ -1758,12 +1938,20 @@ class AIChatCollector:
 
         deleted = 0
         if to_delete:
-            try:
-                deleted = int(delete_many(self.name, to_delete))
-            except (OSError, sqlite3.Error, HubStoreError):
-                return 0
-            for key in to_delete:
-                checkpoint_rows.pop(key, None)
+            for idx in range(0, len(to_delete), _CHECKPOINT_GC_DELETE_CHUNK_SIZE):
+                sub_batch = to_delete[idx : idx + _CHECKPOINT_GC_DELETE_CHUNK_SIZE]
+                try:
+                    deleted += int(delete_many(self.name, sub_batch))
+                except (OSError, sqlite3.Error, HubStoreError):
+                    return deleted
+                for key in sub_batch:
+                    checkpoint_rows.pop(key, None)
+
+        with contextlib.suppress(Exception):
+            self._compact_bloated_codex_checkpoints(
+                checkpoints,
+                now_ns=now_ms_val * 1_000_000,
+            )
 
         self._last_gc_at_ms = now_ms_val
         if marker_path is not None:

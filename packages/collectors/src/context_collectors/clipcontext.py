@@ -1253,6 +1253,81 @@ class DiversionOutcome(tuple[bool, list[Any]]):
         return obj
 
 
+DEFAULT_MAX_CHECKPOINT_CHUNKS: int = 512
+DEFAULT_MAX_CHECKPOINT_UNSUPPORTED_IDS: int = 4096
+DEFAULT_MAX_CHECKPOINT_INTERCEPTED_IDS: int = 4096
+
+
+def _bound_manifest_checkpoint_maps(
+    *,
+    chunk_order: list[str],
+    changed_names: set[str],
+    chunk_hashes: dict[str, str],
+    chunk_counts: dict[str, int],
+    chunk_filtered_counts: dict[str, int],
+    chunk_item_ids: dict[str, list[str]],
+    chunk_intercepted_ids: dict[str, list[str]],
+    unsupported_ids: set[str],
+    intercepted_ids: set[str],
+    max_chunks: int = DEFAULT_MAX_CHECKPOINT_CHUNKS,
+    max_unsupported_ids: int = DEFAULT_MAX_CHECKPOINT_UNSUPPORTED_IDS,
+    max_intercepted_ids: int = DEFAULT_MAX_CHECKPOINT_INTERCEPTED_IDS,
+) -> tuple[
+    dict[str, str],
+    dict[str, int],
+    dict[str, int],
+    dict[str, list[str]],
+    dict[str, list[str]],
+    list[str],
+    list[str],
+]:
+    """Bound persisted manifest checkpoint maps to a deterministic rolling/LRU window."""
+    limit = max(1, int(max_chunks))
+    # Unchanged chunks stay in manifest order (oldest -> newest); chunks modified in this
+    # sync move to the hot tail so active chunks are never evicted by older static entries.
+    lru_order = [name for name in chunk_order if name not in changed_names] + [
+        name for name in chunk_order if name in changed_names
+    ]
+    kept_set = set(lru_order[-limit:])
+    kept_order = [name for name in chunk_order if name in kept_set]
+
+    bounded_hashes = {name: chunk_hashes[name] for name in kept_order if name in chunk_hashes}
+    bounded_counts = {name: chunk_counts[name] for name in kept_order if name in chunk_counts}
+    bounded_filtered = {
+        name: chunk_filtered_counts[name]
+        for name in kept_order
+        if name in chunk_filtered_counts
+    }
+    bounded_item_ids = {
+        name: chunk_item_ids[name] for name in kept_order if name in chunk_item_ids
+    }
+    bounded_chunk_intercepted = {
+        name: chunk_intercepted_ids[name]
+        for name in kept_order
+        if name in chunk_intercepted_ids
+    }
+
+    retained_item_ids = {iid for ids in bounded_item_ids.values() for iid in ids}
+    bounded_unsupported = sorted(unsupported_ids & retained_item_ids)
+    if len(bounded_unsupported) > max_unsupported_ids:
+        bounded_unsupported = bounded_unsupported[-max_unsupported_ids:]
+
+    retained_intercepted_ids = {iid for ids in bounded_chunk_intercepted.values() for iid in ids}
+    bounded_intercepted = sorted(intercepted_ids & retained_intercepted_ids)
+    if len(bounded_intercepted) > max_intercepted_ids:
+        bounded_intercepted = bounded_intercepted[-max_intercepted_ids:]
+
+    return (
+        bounded_hashes,
+        bounded_counts,
+        bounded_filtered,
+        bounded_item_ids,
+        bounded_chunk_intercepted,
+        bounded_unsupported,
+        bounded_intercepted,
+    )
+
+
 class ClipContextCollector:
     """Incremental ClipContext collector supporting snapshot JSON & chunked Raw manifests."""
 
@@ -1274,6 +1349,7 @@ class ClipContextCollector:
         window_context_lookup: Callable[[int, str | None], dict[str, Any] | None] | None = None,
         target_switch_window_ms: int = _DEFAULT_TARGET_SWITCH_WINDOW_MS,
         local_device_aliases: Iterable[str] | None = None,
+        max_checkpoint_chunks: int = DEFAULT_MAX_CHECKPOINT_CHUNKS,
     ):
         default_snap, default_manifest = default_clipcontext_paths()
         self.snapshot_path = snapshot_path if snapshot_path is not None else default_snap
@@ -1289,6 +1365,7 @@ class ClipContextCollector:
         self.stale_after_seconds = max(0.0, float(stale_after_seconds))
         self.window_context_lookup = window_context_lookup
         self.target_switch_window_ms = max(1_000, int(target_switch_window_ms))
+        self.max_checkpoint_chunks = max(1, int(max_checkpoint_chunks))
         self.local_device_aliases: frozenset[str] | None = (
             frozenset(str(a).strip() for a in local_device_aliases if str(a or "").strip())
             if local_device_aliases is not None
@@ -2029,6 +2106,27 @@ class ClipContextCollector:
         # Verify archive stayed unchanged across the streaming sync before advancing checkpoint.
         check_archive()
 
+        (
+            persisted_hashes,
+            persisted_counts,
+            persisted_filtered_counts,
+            persisted_item_ids,
+            persisted_chunk_intercepted,
+            persisted_unsupported,
+            persisted_intercepted,
+        ) = _bound_manifest_checkpoint_maps(
+            chunk_order=list(new_seen_chunks.keys()),
+            changed_names={chunk_path.name for chunk_path, _ in changed},
+            chunk_hashes=new_seen_chunks,
+            chunk_counts=counts,
+            chunk_filtered_counts=new_filtered_counts,
+            chunk_item_ids=new_chunk_item_ids,
+            chunk_intercepted_ids=new_chunk_intercepted,
+            unsupported_ids=unsupported,
+            intercepted_ids=current_intercepted_raw | (prior_intercepted_raw & all_ids),
+            max_chunks=self.max_checkpoint_chunks,
+        )
+
         checkpoints.put(
             self.name,
             source_key,
@@ -2040,14 +2138,14 @@ class ClipContextCollector:
                 "device_id": device_id,
                 "archive_id": archive_id,
                 "revision": revision,
-                "chunk_hashes": new_seen_chunks,
-                "chunk_item_ids": new_chunk_item_ids,
-                "unsupported_ids": sorted(unsupported),
-                "chunk_counts": counts,
-                "chunk_filtered_counts": new_filtered_counts,
-                "chunk_intercepted_ids": new_chunk_intercepted,
+                "chunk_hashes": persisted_hashes,
+                "chunk_item_ids": persisted_item_ids,
+                "unsupported_ids": persisted_unsupported,
+                "chunk_counts": persisted_counts,
+                "chunk_filtered_counts": persisted_filtered_counts,
+                "chunk_intercepted_ids": persisted_chunk_intercepted,
                 "intercept_api_keys": bool(self.intercept_api_keys),
-                "intercepted_ids": sorted(current_intercepted_raw | (prior_intercepted_raw & all_ids)),
+                "intercepted_ids": persisted_intercepted,
                 "collections_sig": collections_sig,
                 "collection_membership": cur_membership,
             },

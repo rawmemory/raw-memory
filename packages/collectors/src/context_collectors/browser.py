@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -46,6 +47,11 @@ from .ai_chat.web_capture import WEB_HOSTS
 from .browser_settle import LateVisits
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
 from .web_reader import fetch_public_article
+
+_LOGGER = logging.getLogger(__name__)
+MAX_BROWSER_DB_COPY_BYTES: int = 512 * 1024 * 1024  # 512 MiB cap for History DB + WAL copy
+MIN_BROWSER_TMP_FREE_HEADROOM_BYTES: int = 512 * 1024 * 1024  # 512 MiB free headroom in tmp_dir
+_BROWSER_COPY_CHUNK_BYTES: int = 1024 * 1024
 
 _POSITION_WINDOW = 32
 _CHROMIUM_EPOCH_OFFSET_MS = 11_644_473_600_000
@@ -579,45 +585,130 @@ def _db_freshness_signature(db_path: Path) -> dict[str, int] | None:
 
 
 def _snapshot_sqlite_run(
-    db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None, snapshot: sqlite3.Connection | None = None,
+    db_path: Path,
+    fn: Any,
+    *,
+    meta: dict[str, Any] | None = None,
+    snapshot: sqlite3.Connection | None = None,
+    max_db_bytes: int | None = None,
+    min_free_headroom_bytes: int | None = None,
 ) -> Any:
-    """Snapshot regular files only. An offline audit borrows one private copy across pages."""
+    """Snapshot regular files only with size + free-disk guards and deterministic temp cleanup."""
     if snapshot is not None:
         return fn(snapshot)
 
-    def copy_regular(src: Path, dest: Path) -> None:
+    eff_max_bytes = max(
+        1, int(MAX_BROWSER_DB_COPY_BYTES if max_db_bytes is None else max_db_bytes)
+    )
+    eff_headroom = max(
+        0,
+        int(
+            MIN_BROWSER_TMP_FREE_HEADROOM_BYTES
+            if min_free_headroom_bytes is None
+            else min_free_headroom_bytes
+        ),
+    )
+
+    ensure_valid_tempdir()
+    db_before = os.lstat(db_path)
+    if not stat.S_ISREG(db_before.st_mode):
+        raise OSError("Non-regular browser database")
+    wal_side = Path(f"{db_path}-wal")
+    wal_size = 0
+    try:
+        wal_before = os.lstat(wal_side)
+        if stat.S_ISREG(wal_before.st_mode):
+            wal_size = max(0, wal_before.st_size)
+    except OSError:
+        wal_size = 0
+
+    source_bytes = max(0, db_before.st_size) + wal_size
+    if source_bytes > eff_max_bytes:
+        _LOGGER.warning(
+            "Skipping browser DB snapshot: source size (%d bytes) exceeds limit (%d bytes)",
+            source_bytes,
+            eff_max_bytes,
+        )
+        raise OSError(
+            errno.EFBIG,
+            f"Browser database size ({source_bytes} bytes) exceeds snapshot limit ({eff_max_bytes} bytes)",
+        )
+
+    tmp_dir = Path(tempfile.gettempdir())
+    free_bytes = shutil.disk_usage(tmp_dir).free
+    required_free = source_bytes + eff_headroom
+    if free_bytes < required_free:
+        _LOGGER.warning(
+            "Skipping browser DB snapshot: insufficient temp disk space (%d < %d bytes required)",
+            free_bytes,
+            required_free,
+        )
+        raise OSError(
+            errno.ENOSPC,
+            f"Insufficient free space in temp dir for browser DB snapshot ({free_bytes} < {required_free} bytes)",
+        )
+
+    def copy_regular(src: Path, dest: Path, *, remaining_budget: int) -> int:
         before = os.lstat(src)
         if not stat.S_ISREG(before.st_mode):
             raise OSError("Non-regular browser database")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(src, flags), "rb") as reader:
-            actual = os.fstat(reader.fileno())
+        fd = os.open(src, flags)
+        try:
+            actual = os.fstat(fd)
             if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(before, actual):
                 raise OSError("Browser database replaced")
-            with dest.open("xb") as writer:
-                shutil.copyfileobj(reader, writer, length=1024 * 1024)
+            reader = os.fdopen(fd, "rb")
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        copied = 0
+        with reader, dest.open("xb") as writer:
+            while True:
+                to_read = min(_BROWSER_COPY_CHUNK_BYTES, remaining_budget - copied + 1)
+                chunk = reader.read(to_read)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > remaining_budget:
+                    raise OSError(
+                        errno.EFBIG,
+                        f"Browser database exceeded snapshot copy budget ({eff_max_bytes} bytes)",
+                    )
+                writer.write(chunk)
+        return copied
 
-    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix="raw-mem-browser-") as td:
         tmp_db = Path(td) / "history.sqlite3"
-        copy_regular(db_path, tmp_db)
-        wal_side = Path(f"{db_path}-wal")
         tmp_wal = Path(f"{tmp_db}-wal")
+        tmp_shm = Path(f"{tmp_db}-shm")
+        conn: sqlite3.Connection | None = None
         try:
-            copy_regular(wal_side, tmp_wal)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            tmp_wal.unlink(missing_ok=True)
-            if meta is None:
-                raise
-            meta["wal_copy_failed"] = True
-        conn = sqlite3.connect(tmp_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
-        conn.row_factory = sqlite3.Row
-        try:
+            copied_db = copy_regular(db_path, tmp_db, remaining_budget=eff_max_bytes)
+            try:
+                copy_regular(
+                    wal_side,
+                    tmp_wal,
+                    remaining_budget=max(0, eff_max_bytes - copied_db),
+                )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                tmp_wal.unlink(missing_ok=True)
+                if exc.errno in {errno.EFBIG, errno.ENOSPC} or meta is None:
+                    raise
+                meta["wal_copy_failed"] = True
+            conn = sqlite3.connect(tmp_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+            conn.row_factory = sqlite3.Row
             return fn(conn)
         finally:
-            conn.close()
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.close()
+            for tmp_file in (tmp_wal, tmp_shm, tmp_db):
+                with suppress(OSError):
+                    tmp_file.unlink(missing_ok=True)
 
 
 def _visit_rows(
@@ -2174,11 +2265,17 @@ class BrowserHistoryCollector:
                             src, floor_ms, policy=policy
                         )
                 except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
-                    # e.g. macOS Full Disk Access not granted for Safari/History.db
-                    profile["status"] = "permission_denied" if _is_permission_error(exc) else "query_failed"
+                    # e.g. macOS Full Disk Access not granted for Safari/History.db, or low disk / oversized DB
                     if _is_permission_error(exc):
+                        profile["status"] = "permission_denied"
                         permission_skipped.append(f"{src.browser}:{src.profile}: {exc}")
                     else:
+                        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                            profile["status"] = "skipped_low_disk"
+                        elif isinstance(exc, OSError) and exc.errno == errno.EFBIG:
+                            profile["status"] = "skipped_oversized_db"
+                        else:
+                            profile["status"] = "query_failed"
                         report.skipped_errors += 1
                         report.errors.append(f"{src.browser}:{src.profile}: {exc}")
                     profile_failed = True
