@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import browser_ingest
 from .agent_pause import paused as _agent_paused
+from .anchors import is_generic_doc_basename, is_valid_issue_tracker_key
 from .entity_registry import (
     EntityRegistry,
     normalize_email,
@@ -100,6 +101,14 @@ CREATE TABLE IF NOT EXISTS relation_backfill_state (
     processed_total INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS relation_raw_refs (
+    dst_raw_id TEXT NOT NULL,
+    src_raw_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE,
+    PRIMARY KEY(dst_raw_id, src_raw_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rel_raw_refs_src
+    ON relation_raw_refs(src_raw_id);
 """
 
 RELATION_DIMENSIONS = ("person", "project", "work_item", "temporal", "causal", "execution")
@@ -247,17 +256,21 @@ HIGH_SPECIFICITY_ANCHOR_PREFIXES = (
 )
 
 def needs_document_scope(anchor: str) -> bool:
-    """Basenames and relative paths identify an object only within its project."""
+    """Generic basenames and relative paths identify an object only within its project."""
     prefix, _, value = anchor.partition(":")
     if prefix == "path":
         return not value.startswith("/")
     if prefix == "doc":
         # Provider-qualified document IDs remain globally comparable.
-        return not re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", value)
+        if re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", value, re.I):
+            return False
+        # Generic filenames (e.g. README.md, index.md, design.md) must stay project-scoped,
+        # while distinctive document names/paths can bridge across channels without a project.
+        return is_generic_doc_basename(value)
     return False
 
 
-_TRACKER_KEY_RE = re.compile(r"^[A-Za-z]{2,10}-\d{1,6}$")
+_TRACKER_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,9}-\d{1,6}$")
 _ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?$")
 _TEXT_FIXES_RE = re.compile(
     r"\b(?:fix|fixes|fixed|close|closes|closed|resolve|resolves|resolved)\s+"
@@ -278,10 +291,34 @@ _TEXT_BLOCKED_RE = re.compile(
 
 def ensure_relations_schema(conn: sqlite3.Connection) -> None:
     """Create derived cross-channel relation tables and indexes idempotently without implicit COMMIT."""
+    had_raw_refs = _has_raw_refs_table(conn)
     for stmt in RELATIONS_SCHEMA_SQL.split(";"):
         sql = stmt.strip()
         if sql:
             conn.execute(sql)
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_rel_raw_refs_soft_delete
+           AFTER UPDATE OF deleted ON raw_events
+           WHEN NEW.deleted = 1
+           BEGIN
+               DELETE FROM relation_raw_refs WHERE dst_raw_id = NEW.id OR src_raw_id = NEW.id;
+           END"""
+    )
+    conn.execute(
+        """CREATE TRIGGER IF NOT EXISTS trg_rel_raw_refs_hard_delete
+           AFTER DELETE ON raw_events
+           BEGIN
+               DELETE FROM relation_raw_refs WHERE dst_raw_id = OLD.id OR src_raw_id = OLD.id;
+           END"""
+    )
+    if not had_raw_refs:
+        # One-time indexed seed from existing raw->raw relation_edges via idx_rel_edges_dst.
+        conn.execute(
+            """INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id)
+               SELECT DISTINCT dst_id, evidence_raw_id
+               FROM relation_edges
+               WHERE dst_kind = 'raw' AND dst_id != '' AND evidence_raw_id != dst_id"""
+        )
 
 
 def has_relations_tables(conn: sqlite3.Connection) -> bool:
@@ -295,6 +332,13 @@ def has_relations_tables(conn: sqlite3.Connection) -> bool:
 def _has_backfill_state_table(conn: sqlite3.Connection) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='relation_backfill_state' LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
+def _has_raw_refs_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='relation_raw_refs' LIMIT 1"
     ).fetchone()
     return row is not None
 
@@ -344,17 +388,20 @@ def normalize_work_item_key(value: str | None) -> str | None:
         if not inner:
             return None
         if _TRACKER_KEY_RE.fullmatch(inner):
-            return f"work_item:{inner.upper()}"
+            return f"work_item:{inner.upper()}" if is_valid_issue_tracker_key(inner) else None
         if inner.casefold().startswith(("pr:", "issue:", "release:")):
             prefix, rest = inner.split(":", 1)
-            return f"work_item:{prefix.lower()}:{rest.strip().lower()}"
+            rest_clean = rest.strip()
+            if prefix.lower() == "issue" and _TRACKER_KEY_RE.fullmatch(rest_clean):
+                return f"work_item:{rest_clean.upper()}" if is_valid_issue_tracker_key(rest_clean) else None
+            return f"work_item:{prefix.lower()}:{rest_clean.lower()}"
         return f"work_item:{inner.lower()[:120]}"
     if low.startswith("issue:"):
         inner = raw[len("issue:") :].strip()
         if not inner:
             return None
         if _TRACKER_KEY_RE.fullmatch(inner):
-            return f"work_item:{inner.upper()}"
+            return f"work_item:{inner.upper()}" if is_valid_issue_tracker_key(inner) else None
         return f"work_item:issue:{inner.lower()[:120]}"
     if low.startswith("pr:"):
         inner = raw[len("pr:") :].strip().lower()
@@ -363,7 +410,7 @@ def normalize_work_item_key(value: str | None) -> str | None:
         inner = raw[len("release:") :].strip()
         return f"work_item:release:{inner[:120]}" if inner else None
     if _TRACKER_KEY_RE.fullmatch(raw):
-        return f"work_item:{raw.upper()}"
+        return f"work_item:{raw.upper()}" if is_valid_issue_tracker_key(raw) else None
     if "/" in raw and "#" in raw:
         return f"work_item:pr:{raw.lower()[:120]}"
     return f"work_item:{raw.lower()[:120]}"
@@ -401,11 +448,12 @@ def _infer_target_ref(raw_target: str) -> tuple[str, str]:
     if low.startswith(("session:", "run:")):
         return "session", normalize_session_key(t) or t.lower()
     if low.startswith(("work_item:", "issue:", "pr:")):
-        return "work_item", normalize_work_item_key(t) or t.lower()
+        wk = normalize_work_item_key(t)
+        return ("work_item", wk) if wk else ("", "")
     if low.startswith(("commit:", "release:", "doc:", "artifact:")):
         return "artifact", t.lower()
     if _TRACKER_KEY_RE.fullmatch(t):
-        return "work_item", f"work_item:{t.upper()}"
+        return ("work_item", f"work_item:{t.upper()}") if is_valid_issue_tracker_key(t) else ("", "")
     if "/" in t and "#" in t:
         return "work_item", f"work_item:pr:{t.lower()}"
     return "raw", t
@@ -1016,10 +1064,18 @@ def extract_event_relations(
         elif anc.startswith(("meeting:", "calendar_event:")):
             _add_entity("meeting", anc, "linked", 1.0, "resolved")
         elif anc.startswith("doc:"):
-            if not needs_document_scope(anc):
-                _add_entity("doc", anc, "linked", 1.0, "resolved")
+            doc_val = anc[len("doc:") :].strip()
+            if not doc_val:
+                continue
+            if re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", doc_val, re.I):
+                prov, rest = doc_val.split(":", 1)
+                norm_doc = f"doc:{prov.lower()}:{rest}"
+            else:
+                norm_doc = f"doc:{doc_val.replace(chr(92), '/').strip('/').casefold()}"
+            if not needs_document_scope(norm_doc):
+                _add_entity("doc", norm_doc, "linked", 1.0, "resolved")
             elif eff_project_str:
-                _add_entity("doc", f"project:{eff_project_str}/{anc}", "linked", 1.0, "resolved")
+                _add_entity("doc", f"project:{eff_project_str}/{norm_doc}", "linked", 1.0, "resolved")
 
     raw_cal_id = str(ctx.get("calendar_event_id") or "").strip()
     if raw_cal_id:
@@ -1246,9 +1302,35 @@ def purge_relations_for_raw(conn: sqlite3.Connection, raw_ids: list[str]) -> Non
     if not raw_ids or not has_relations_tables(conn):
         return
     unique_ids = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
+    has_refs = _has_raw_refs_table(conn)
     for start in range(0, len(unique_ids), 400):
         chunk = unique_ids[start : start + 400]
         ph = ",".join("?" for _ in chunk)
+        if has_refs:
+            deleted_ids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT id FROM raw_events WHERE id IN ({ph}) AND deleted = 1", chunk
+                ).fetchall()
+            }
+            live_downgraded = [rid for rid in chunk if rid not in deleted_ids]
+            if live_downgraded:
+                lph = ",".join("?" for _ in live_downgraded)
+                # Snapshot incoming edges from other shareable rows before purging `relation_edges`
+                # so a later privacy restoration can resync them via indexed lookup (zero table scan).
+                conn.execute(
+                    f"""INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id)
+                        SELECT DISTINCT dst_id, evidence_raw_id
+                        FROM relation_edges
+                        WHERE dst_kind = 'raw' AND dst_id IN ({lph})
+                          AND evidence_raw_id NOT IN ({ph})""",
+                    [*live_downgraded, *chunk],
+                )
+            conn.execute(f"DELETE FROM relation_raw_refs WHERE src_raw_id IN ({ph})", chunk)
+            if deleted_ids:
+                del_list = sorted(deleted_ids)
+                dph = ",".join("?" for _ in del_list)
+                conn.execute(f"DELETE FROM relation_raw_refs WHERE dst_raw_id IN ({dph})", del_list)
         conn.execute(f"DELETE FROM relation_entities WHERE event_id IN ({ph})", chunk)
         conn.execute(f"DELETE FROM relation_edges WHERE evidence_raw_id IN ({ph})", chunk)
         conn.execute(
@@ -1275,8 +1357,11 @@ def sync_relations_for_raw(
     raw_id = str(event.get("id") or "").strip()
     if not raw_id or not has_relations_tables(conn):
         return 0, 0
+    has_refs = _has_raw_refs_table(conn)
     conn.execute("DELETE FROM relation_entities WHERE event_id=?", (raw_id,))
     conn.execute("DELETE FROM relation_edges WHERE evidence_raw_id=?", (raw_id,))
+    if has_refs:
+        conn.execute("DELETE FROM relation_raw_refs WHERE src_raw_id=?", (raw_id,))
     source = str(event.get("source") or "")
     kind = str(event.get("kind") or "")
     if (
@@ -1324,6 +1409,15 @@ def sync_relations_for_raw(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             edge_rows,
         )
+        if has_refs:
+            raw_ref_pairs = sorted(
+                {(str(er[6]), raw_id) for er in edge_rows if er[5] == "raw" and er[6] and er[6] != raw_id}
+            )
+            if raw_ref_pairs:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id) VALUES (?, ?)",
+                    raw_ref_pairs,
+                )
     if remirror_curated:
         for lr in conn.execute(
             """SELECT src_id, dst_id, relation, confidence, evidence, method
@@ -1355,19 +1449,42 @@ def resync_incoming_relations_for_raw(
     """Re-derive incoming event/curated edges referencing `target_raw_id` after a privacy restoration."""
     if not target_raw_id or not has_relations_tables(conn):
         return 0
-    rows = conn.execute(
-        """SELECT id, source, kind, project, privacy_tier, curation_tier,
-                  body_text, body_blob_sha256, event_json
-           FROM raw_events
-           WHERE id != ?
-             AND deleted = 0
-             AND privacy_tier IN ('shareable', 'redacted')
-             AND source != 'vault' COLLATE NOCASE
-             AND source NOT LIKE 'vault.%'
-             AND (id IN (SELECT src_id FROM links WHERE dst_id = ?)
-                  OR INSTR(COALESCE(event_json, ''), ?) > 0)""",
-        (target_raw_id, target_raw_id, target_raw_id),
-    ).fetchall()
+    if _has_raw_refs_table(conn):
+        rows = conn.execute(
+            """SELECT id, source, kind, project, privacy_tier, curation_tier,
+                      body_text, body_blob_sha256, event_json
+               FROM raw_events
+               WHERE id != ?
+                 AND deleted = 0
+                 AND +privacy_tier IN ('shareable', 'redacted')
+                 AND source != 'vault' COLLATE NOCASE
+                 AND source NOT LIKE 'vault.%'
+                 AND id IN (
+                     SELECT src_id FROM links WHERE dst_id = ?
+                     UNION
+                     SELECT src_raw_id FROM relation_raw_refs WHERE dst_raw_id = ?
+                     UNION
+                     SELECT evidence_raw_id FROM relation_edges WHERE dst_kind = 'raw' AND dst_id = ?
+                 )""",
+            (target_raw_id, target_raw_id, target_raw_id, target_raw_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT id, source, kind, project, privacy_tier, curation_tier,
+                      body_text, body_blob_sha256, event_json
+               FROM raw_events
+               WHERE id != ?
+                 AND deleted = 0
+                 AND +privacy_tier IN ('shareable', 'redacted')
+                 AND source != 'vault' COLLATE NOCASE
+                 AND source NOT LIKE 'vault.%'
+                 AND id IN (
+                     SELECT src_id FROM links WHERE dst_id = ?
+                     UNION
+                     SELECT evidence_raw_id FROM relation_edges WHERE dst_kind = 'raw' AND dst_id = ?
+                 )""",
+            (target_raw_id, target_raw_id, target_raw_id),
+        ).fetchall()
     updated = 0
     for row in rows:
         if (
@@ -1482,6 +1599,8 @@ def rebuild_all_relations(
     ensure_relations_schema(conn)
     conn.execute("DELETE FROM relation_entities")
     conn.execute("DELETE FROM relation_edges")
+    if _has_raw_refs_table(conn):
+        conn.execute("DELETE FROM relation_raw_refs")
 
     events_indexed = 0
     entities_created = 0
@@ -1491,7 +1610,7 @@ def rebuild_all_relations(
                   body_text, body_blob_sha256, event_json
            FROM raw_events
            WHERE deleted = 0
-             AND privacy_tier IN ('shareable', 'redacted')
+             AND +privacy_tier IN ('shareable', 'redacted')
              AND source != 'vault' COLLATE NOCASE
              AND source NOT LIKE 'vault.%'
            ORDER BY rowid ASC"""
@@ -2303,19 +2422,66 @@ def _filter_visible_edges(
     ]
 
 
+_ALL_RELATION_ENTITY_TYPES: tuple[str, ...] = (
+    "work_item",
+    "session",
+    "thread",
+    "meeting",
+    "doc",
+    "person",
+    "project",
+    "artifact",
+)
+
+
+def _infer_relation_entity_types_for_anchor(anchor_key: str) -> tuple[str, ...]:
+    """Infer bounded `relation_entities.entity_type` values so queries hit `idx_rel_entities_lookup`."""
+    low = anchor_key.casefold()
+    if low.startswith("work_item:"):
+        return ("work_item",)
+    if low.startswith(("session:", "run:")):
+        return ("session",)
+    if low.startswith("thread:"):
+        return ("thread",)
+    if low.startswith(("meeting:", "calendar_event:")):
+        return ("meeting",)
+    if low.startswith("doc:"):
+        return ("doc", "artifact")
+    if low.startswith(("person:", "person_ref:")):
+        return ("person",)
+    if low.startswith("project:"):
+        return ("doc",) if "/doc:" in low else ("project",)
+    if low.startswith(("commit:", "pr:", "release:", "artifact:", "url:", "repo:", "path:", "domain:", "branch:")):
+        return ("artifact",)
+    if low.startswith("issue:"):
+        return ()
+    return _ALL_RELATION_ENTITY_TYPES
+
+
 def _normalize_anchor_query(anchor: str) -> str:
     raw = anchor.strip()
     low = raw.casefold()
     if low.startswith(("work_item:", "issue:", "pr:")):
-        if low.startswith("issue:") and _TRACKER_KEY_RE.fullmatch(raw[len("issue:") :].strip()):
-            return f"issue:{raw[len('issue:'):].strip().upper()}"
+        if low.startswith("issue:"):
+            inner = raw[len("issue:") :].strip()
+            if _TRACKER_KEY_RE.fullmatch(inner):
+                return f"issue:{inner.upper()}" if is_valid_issue_tracker_key(inner) else ""
         if low.startswith("work_item:"):
-            return normalize_work_item_key(raw) or raw
+            return normalize_work_item_key(raw) or ""
         return f"{raw.split(':', 1)[0].lower()}:{raw.split(':', 1)[1].strip().lower()}"
     if low.startswith(("session:", "run:")):
         return normalize_session_key(raw) or raw
     if low.startswith("person:"):
         return normalize_person_id(raw) or raw.lower()
+    if low.startswith("doc:"):
+        inner = raw[len("doc:") :].strip()
+        if not inner:
+            return ""
+        if re.fullmatch(r"[a-z][a-z0-9_-]*:[^/:]+", inner, re.I):
+            prov, rest = inner.split(":", 1)
+            return f"doc:{prov.lower()}:{rest}"
+        norm_doc = inner.replace("\\", "/").strip("/").casefold()
+        return f"doc:{norm_doc}" if norm_doc else ""
     return raw
 
 
@@ -2545,15 +2711,32 @@ def query_cross_channel_relations(
                     (resolved_anchor,),
                 ).fetchall()
             }
-            # Also check relation_entities by key (e.g. work_item:, session:, thread:, meeting:, doc:, person:)
-            for (eid,) in conn.execute(
-                f"""SELECT DISTINCT re.event_id
-                    FROM relation_entities re
-                    JOIN raw_events r ON r.id = re.event_id
-                    WHERE re.entity_key = ? AND {vis_sql}""",
-                (resolved_anchor,),
-            ).fetchall():
-                a_ids.add(str(eid))
+            # Also check relation_entities by indexed (entity_type, entity_key) prefix
+            re_types = _infer_relation_entity_types_for_anchor(resolved_anchor)
+            if re_types:
+                et_ph = ",".join("?" for _ in re_types)
+                for (eid,) in conn.execute(
+                    f"""SELECT DISTINCT re.event_id
+                        FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE re.entity_type IN ({et_ph})
+                          AND re.entity_key = ?
+                          AND {vis_sql}""",
+                    (*re_types, resolved_anchor),
+                ).fetchall():
+                    a_ids.add(str(eid))
+            if resolved_anchor.startswith("doc:") and resolved_project:
+                scoped_doc = f"project:{resolved_project}/{resolved_anchor}"
+                for (eid,) in conn.execute(
+                    f"""SELECT DISTINCT re.event_id
+                        FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE re.entity_type = 'doc'
+                          AND re.entity_key = ?
+                          AND {vis_sql}""",
+                    (scoped_doc,),
+                ).fetchall():
+                    a_ids.add(str(eid))
             if resolved_anchor.startswith(("issue:", "pr:")):
                 wk_eq = normalize_work_item_key(resolved_anchor)
                 if wk_eq:
@@ -3177,7 +3360,13 @@ def query_cross_channel_relations(
 
         row_title = safe_text(row["title"] or "") if agent else str(row["title"] or "")
         row_snippet = safe_text((row["body_text"] or "")[:280]) if agent else str(row["body_text"] or "")[:280]
-        row_wks = sorted({e["entity_key"] for e in ents if e["entity_type"] == "work_item"})
+        row_wks = sorted(
+            {
+                e["entity_key"]
+                for e in ents
+                if e["entity_type"] == "work_item" and normalize_work_item_key(e["entity_key"]) is not None
+            }
+        )
         row_stage = next(
             (e["metadata"].get("stage") for e in ents if e["entity_type"] == "work_item" and e["metadata"].get("stage")),
             None,
@@ -3536,7 +3725,7 @@ def query_cross_channel_relations(
     }
 
 
-_QUERY_TRACKER_RE = re.compile(r"\b([A-Za-z]{2,10}-\d{1,6})\b")
+_QUERY_TRACKER_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9]{1,9}-\d{1,6})\b")
 _QUERY_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b")
 _QUERY_ANCHOR_RE = re.compile(
     r"(?i)\b((?:pr|issue|commit|release|session|run|thread|meeting|calendar_event|doc):[^\s,;'\")\]}]+)"
@@ -3999,6 +4188,8 @@ def recall_compact_relations(
                 matched_seeds: list[tuple[float, str]] = []
                 matched_seed_seen: set[str] = set()
                 for cr in cand_q:
+                    if cr["entity_type"] == "work_item" and normalize_work_item_key(str(cr["entity_key"])) is None:
+                        continue
                     clean_ek = _strip_rel_key_prefix(_compact_clean(cr["entity_key"], 120))
                     primary_hay = " ".join(
                         part
