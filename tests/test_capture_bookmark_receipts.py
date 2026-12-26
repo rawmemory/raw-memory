@@ -135,3 +135,28 @@ def test_same_url_distinct_ids_survive_but_ambiguous_nodes_cannot_advance(ledger
     assert tick().skipped_errors == 1
     assert prior == store.list_collector_checkpoints()
     assert check(bookmark_snapshot=True)["channels"][0]["bookmark_snapshot"]["changed_profiles"] == 1
+
+
+def test_cli_separates_snapshot_from_the_requested_visit_dates(tmp_path):
+    from test_capture_coverage import _audit
+
+    home = tmp_path.resolve()
+    profile = home / "Library/Application Support/Google/Chrome/Default"
+    _source(profile)
+    src, = browser.discover_browser_sources(home)
+    now = time.time_ns() // 1_000_000
+    _insert(src, [_PAGE], now - 3_600_000)
+    (profile / "Bookmarks").write_text(json.dumps({"roots": {"bar": {"children": [
+        {"type": "url", "id": "7", "url": _PAGE, "name": "unit-private", "date_added": "12414000000000000"},
+    ]}}}))
+    src, = browser.discover_browser_sources(home)
+    with closing(HubStore(home / "hub")) as store:
+        report = _sync(store, browser.BrowserHistoryCollector(data_dir=store.data_dir, sources=[src]))
+        assert report.created == 2
+    args = ["--collector", "browser", "--bookmark-snapshot"]
+    assert _audit(home, *args, code=2) == {"status": "invalid_request"}
+    result = _audit(home, *args, "--compare", code=0)
+    item, = result["channels"]
+    assert item["counts"]["eligible"] == 1
+    assert item["bookmark_snapshot"]["matched"] == 1
+    assert not item["indexed_events"]["active_by_kind"].get("bookmark")
