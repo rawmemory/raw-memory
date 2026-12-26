@@ -192,7 +192,7 @@ Grounded in `packages/hub/src/context_hub/knowledge_vault.py` (`@ext/<mount_id>/
 During ecosystem research (including `joeseesun/sip`, licensed under **`AGPL-3.0-only`**), Raw Memory enforces an absolute legal and architectural boundary:
 
 1. **Zero AGPL-3.0 Code Copying**:
-   - Never copy, port, translate, vendor, or derive any source code, SQL schemas, Swift/Rust modules, stylesheets, or assets from `AGPL-3.0` repositories into Raw Memory (`packages/`, `native/RawMemoryApp/`, `workbench_assets/`, `extensions/`, `web/`).
+   - Never copy, port, translate, vendor, or derive any source code, SQL schemas, Swift/Rust modules, stylesheets, or assets from `AGPL-3.0` repositories into Raw Memory (`packages/`, `native/RawMemoryApp/`, `workbench_assets/`, `extensions/`).
    - Every visual rule in this `DESIGN.md` is authored independently on top of Raw Memory's own M3 token architecture (`workbench.css`).
 2. **External `.rmplugin` Bridge Only**:
    - Any future integration with third-party local reading/podcast/highlight applications MUST live strictly outside core as an independent external connector plugin (`.rmplugin`, conforming to `docs/PLUGIN_SDK.md`), running in an isolated process and pushing normalized events solely via `POST /api/v2/events/batch` (reading user-exported Markdown or documented local read-only interfaces).

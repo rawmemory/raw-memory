@@ -38,5 +38,5 @@ Run `make check-all` (or the individual targets below) at the exact commit head 
 - `uv run pytest -q` (includes core neutrality, localhost security, atomic I/O, JS syntax, and JSDOM UI smoke guards)
 - `node --check packages/eval/src/context_eval/workbench_assets/*.js`
 - When touching `native/RawMemoryApp/`: `SIGN_IDENTITY="-" bash native/RawMemoryApp/scripts/build_app.sh`
-- When touching `extensions/browser/` or `web/`: run their respective `npm test` / `npm run build`
+- When touching `extensions/browser/`: run `npm test` / `npm run build`
 - When deploying locally to `~/.local/share/context-hub-v2`: always rebuild the wheel (`uv build --wheel --out-dir dist/deliverables/python`) before `uv run context-collectors service install --port 8765`.

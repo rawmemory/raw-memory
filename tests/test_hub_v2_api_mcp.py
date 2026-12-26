@@ -18,6 +18,13 @@ def test_http_api_demo_seed_search_and_role_isolation(tmp_path: Path) -> None:
 
     assert client.get("/api/v2/health").status_code == 200
 
+    # Root route remains graceful after retiring legacy web/ SPA
+    root = client.get("/")
+    assert root.status_code == 200
+    root_payload = root.json()
+    assert "npm --prefix web" not in root_payload["message"]
+    assert "8765" in root_payload["message"]
+
     # Seed realistic cross-channel demo data as loopback owner
     seeded = client.post("/api/v2/demo/seed")
     assert seeded.status_code == 200

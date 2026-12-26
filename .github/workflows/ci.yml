@@ -82,23 +82,6 @@ jobs:
       - name: Build & verify neutral Raw Memory.app (ad-hoc signed)
         run: SIGN_IDENTITY="-" bash native/RawMemoryApp/scripts/build_app.sh
 
-  web:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install frontend dependencies
-        run: npm ci
-      - name: Typecheck & build Workbench
-        run: npm run build
-
   browser-extension:
     runs-on: ubuntu-latest
     defaults:

@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **Raw Memory**! We welcome bug re
 
 ### Prerequisites
 - **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/)
-- **Node.js 22+** (for `extensions/browser/` MV3 extension and `web/` frontend)
+- **Node.js 22+** (for `extensions/browser/` MV3 extension and Workbench JS checks)
 - **macOS 14+ & Xcode Command Line Tools** (optional, only needed when editing `native/RawMemoryApp/`)
 
 ### Install & Run Checks
