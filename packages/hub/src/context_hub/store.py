@@ -4752,6 +4752,171 @@ class HubStore:
                 return inline_text
         return inline_text
 
+    @staticmethod
+    def _stratify_or_tail_candidates(
+        head_items: list[tuple[str, float]],
+        tail_items: list[tuple[str, float]],
+        row_by_id: dict[str, Any],
+        *,
+        extra_budget: int = 32,
+        underrep_threshold: int = 2,
+        pass1_per_source: int = 2,
+        max_per_source: int = 8,
+        skip_predicate: Callable[[Any], bool] | None = None,
+    ) -> list[tuple[str, float]]:
+        """Deterministic 2-pass round-robin stratification for OR-backfill tail candidates.
+
+        Pass 1 admits up to `pass1_per_source` docs round-robin from each distinct
+        underrepresented source (`head_count < underrep_threshold`) so matching rare
+        channels always reach salience scoring before high-volume sources consume
+        `extra_budget`. Pass 2 distributes remaining budget round-robin across all
+        sources up to `max_per_source`.
+        """
+        if extra_budget <= 0 or not tail_items:
+            return list(head_items)
+        head_src_counts: Counter[str] = Counter()
+        for rid, _ in head_items:
+            row = row_by_id[rid]
+            if skip_predicate is not None and skip_predicate(row):
+                continue
+            head_src_counts[str(row["source"] or "").casefold()] += 1
+
+        tail_by_src: dict[str, list[tuple[str, float]]] = {}
+        for rid, bm_sc in tail_items:
+            row = row_by_id[rid]
+            if skip_predicate is not None and skip_predicate(row):
+                continue
+            src = str(row["source"] or "").casefold()
+            tail_by_src.setdefault(src, []).append((rid, bm_sc))
+        if not tail_by_src:
+            return list(head_items)
+
+        out = list(head_items)
+        admitted: Counter[str] = Counter()
+        cursors: dict[str, int] = {src: 0 for src in tail_by_src}
+        remaining = int(extra_budget)
+
+        # Pass 1: admit up to `pass1_per_source` docs round-robin per underrepresented source.
+        underrep_srcs = sorted(
+            (src for src in tail_by_src if head_src_counts[src] < underrep_threshold),
+            key=lambda src: (head_src_counts[src], tail_by_src[src][0][1], src),
+        )
+        for _ in range(max(0, pass1_per_source)):
+            if remaining <= 0:
+                break
+            progressed = False
+            for src in underrep_srcs:
+                if remaining <= 0:
+                    break
+                bucket = tail_by_src[src]
+                pos = cursors[src]
+                if pos < len(bucket) and admitted[src] < max_per_source:
+                    out.append(bucket[pos])
+                    cursors[src] = pos + 1
+                    admitted[src] += 1
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
+
+        # Pass 2: distribute remaining budget round-robin across all tail sources up to cap.
+        if remaining > 0:
+            all_srcs = sorted(
+                tail_by_src.keys(),
+                key=lambda src: (
+                    head_src_counts[src] + admitted[src],
+                    tail_by_src[src][0][1],
+                    src,
+                ),
+            )
+            while remaining > 0:
+                progressed = False
+                for src in all_srcs:
+                    if remaining <= 0:
+                        break
+                    bucket = tail_by_src[src]
+                    pos = cursors[src]
+                    if pos < len(bucket) and admitted[src] < max_per_source:
+                        out.append(bucket[pos])
+                        cursors[src] = pos + 1
+                        admitted[src] += 1
+                        remaining -= 1
+                        progressed = True
+                if not progressed:
+                    break
+        return out
+
+    @staticmethod
+    def _match_quality_tier(
+        *,
+        in_and: bool,
+        is_low_sig: bool,
+        is_mech_tool: bool = False,
+        matched_score: float = 0.0,
+        matched_units: int = 0,
+        coverage: float = 0.0,
+        sem_score: float = 0.0,
+    ) -> int:
+        """Map a candidate's match strength into a coarse tier (smaller is stronger).
+
+        Used to scope `title_only` browser demotion strictly within the same match tier:
+        - 0: exact conjunctive `AND` hit (or explicit voice window)
+        - 1: strong multi-term `OR` hit (`>=3` units, or `>=2` units with `>=0.60` coverage)
+             or strong semantic hit (`>=0.55`)
+        - 2: multi-term `OR` hit (`>=2` units or `matched_score >= 2.0`)
+        - 3: single-term / weak `OR` hit
+        - 4: low-signal browser record (feed homepages, `curation_tier='low_signal'`)
+        - 5: demoted mechanical AI tool trace
+        """
+        if is_mech_tool:
+            return 5
+        if is_low_sig:
+            return 4
+        if in_and:
+            return 0
+        if matched_units >= 3 or (matched_units >= 2 and coverage >= 0.60) or sem_score >= 0.55:
+            return 1
+        if matched_units >= 2 or matched_score >= 2.0:
+            return 2
+        return 3
+
+    @staticmethod
+    def _demote_title_only_within_tier(
+        items: list[Any],
+        *,
+        is_title_only: Callable[[Any], bool],
+        tier_of: Callable[[Any], int],
+    ) -> list[Any]:
+        """Demote `title_only` browser items strictly behind same-or-stronger-tier real-body
+        items while preserving non-`title_only` relative order and never letting weaker-tier
+        noise outrank stronger-tier `title_only` hits."""
+        non_title: list[tuple[int, int, Any]] = []
+        title_items: list[tuple[int, int, Any]] = []
+        for pos, item in enumerate(items):
+            tier = tier_of(item)
+            if is_title_only(item):
+                title_items.append((pos, tier, item))
+            else:
+                non_title.append((pos, tier, item))
+        if not title_items or not non_title:
+            return list(items)
+        buckets: dict[int, list[Any]] = defaultdict(list)
+        for t_pos, t_tier, t_item in title_items:
+            anchor = 0
+            for idx, (nt_pos, nt_tier, _) in enumerate(non_title):
+                if nt_pos < t_pos or nt_tier <= t_tier:
+                    anchor = idx + 1
+            buckets[anchor].append(t_item)
+        out: list[Any] = []
+        if 0 in buckets:
+            out.extend(buckets[0])
+        for idx, (_, _, nt_item) in enumerate(non_title):
+            out.append(nt_item)
+            slot = idx + 1
+            if slot in buckets:
+                out.extend(buckets[slot])
+        return out
+
     def _query_raw_fts_with_chunks(
         self,
         conn: sqlite3.Connection,
@@ -4824,7 +4989,7 @@ class HubStore:
             and since_ms is None
             and until_ms is None
         )
-        sub_cap = max(160, fetch_cap * 3)
+        sub_cap = max(320, fetch_cap * 5)
         sub_priv = (
             "r.deleted = 0 AND " + raw_scope_sql("r", at_ms=active_at_ms)
             if agent
@@ -4866,13 +5031,69 @@ class HubStore:
         )
 
         def _supplement_non_tool_rows(
-            rows: list[sqlite3.Row], expr: str, *, chunks: bool
+            rows: list[sqlite3.Row],
+            expr: str,
+            *,
+            chunks: bool,
+            exhausted: bool = False,
+            from_unfiltered_prefix: bool = False,
         ) -> list[sqlite3.Row]:
-            if not demote_tool_traces or not rows:
+            if not demote_tool_traces or not rows or exhausted:
                 return rows
             non_tool_cnt = sum(1 for r in rows if not is_mechanical_ai_tool_record(r))
-            if non_tool_cnt >= limit + offset or non_tool_cnt == len(rows):
+            tool_cnt = len(rows) - non_tool_cnt
+            if tool_cnt <= 0:
                 return rows
+            supp_limit = sub_cap if unfiltered else fetch_cap
+            need_supp = non_tool_cnt < fetch_cap or (
+                unfiltered
+                and non_tool_cnt < supp_limit
+                and tool_cnt >= max(16, len(rows) // 4)
+            )
+            if not need_supp:
+                return rows
+            tbl = "raw_chunks_fts" if chunks else "raw_fts"
+            if from_unfiltered_prefix and len(rows) < sub_cap:
+                more = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
+                    (expr, sub_cap),
+                ).fetchone()
+                if not more:
+                    return rows
+            col = "_chunk_bm25" if chunks else "_fts_bm25"
+            extra_cols = (
+                "CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+                "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
+                if chunks
+                else ""
+            )
+            supp_pool_cap = min(4096, max(1600, supp_limit * 6))
+            extra = conn.execute(
+                f"""WITH ranked AS (
+                       SELECT rowid AS _rid, bm25({tbl}) AS {col}
+                       FROM {tbl} WHERE {tbl} MATCH ? ORDER BY {col} LIMIT ?
+                   )
+                   SELECT r.*, {extra_cols}p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size
+                   FROM ranked p
+                   CROSS JOIN {tbl} f ON f.rowid=p._rid
+                   CROSS JOIN raw_events r ON r.id=f.raw_id
+                   WHERE {inner_where}
+                     AND NOT {mechanical_ai_tool_sql('r')}
+                   ORDER BY p.{col}, r.t_start DESC LIMIT ?""",
+                [expr, supp_pool_cap, *params, supp_limit],
+            ).fetchall()
+            if extra and (
+                len(extra) >= limit + offset
+                or extra[0]["_pool_size"] < supp_pool_cap
+            ):
+                return [*rows, *extra]
+            if not extra:
+                more_pool = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
+                    (expr, supp_pool_cap),
+                ).fetchone()
+                if not more_pool:
+                    return rows
             non_tool_sql = (
                 (
                     "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
@@ -4892,7 +5113,9 @@ class HubStore:
                     "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
                 )
             )
-            extra = conn.execute(non_tool_sql, [expr, *params, fetch_cap]).fetchall()
+            fallback_extra = conn.execute(non_tool_sql, [expr, *params, supp_limit]).fetchall()
+            if fallback_extra:
+                return [*rows, *fallback_extra]
             return [*rows, *extra] if extra else rows
 
         def ranked_rows(expr: str, *, chunks: bool) -> list[sqlite3.Row]:
@@ -4901,7 +5124,9 @@ class HubStore:
                 prefix = chunk_sub_sql if chunks else fts_sub_sql
                 rows = conn.execute(prefix, [expr, sub_cap]).fetchall()
                 if not clean or len(rows) >= limit + offset:
-                    return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+                    return _supplement_non_tool_rows(
+                        rows, expr, chunks=chunks, from_unfiltered_prefix=True
+                    )
                 # Hundreds of identical status pages can occupy the entire
                 # BM25 prefix. Fall back only if there are more candidates.
                 table = "raw_chunks_fts" if chunks else "raw_fts"
@@ -4910,9 +5135,13 @@ class HubStore:
                     (expr, sub_cap),
                 ).fetchone()
                 if not more:
-                    return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+                    return _supplement_non_tool_rows(
+                        rows, expr, chunks=chunks, exhausted=True
+                    )
             rows = conn.execute(direct, [expr, *params, fetch_cap]).fetchall()
-            return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+            return _supplement_non_tool_rows(
+                rows, expr, chunks=chunks, exhausted=(len(rows) < fetch_cap)
+            )
 
         row_by_id: dict[str, sqlite3.Row] = {}
         best_chunk_by_raw: dict[str, tuple[int, int]] = {}
@@ -5015,11 +5244,17 @@ class HubStore:
                     rows[0]["_pool_size"] < pool_cap
                     or (len(rows) == fetch_cap and rows[-1][col] < rows[0]["_boundary"])
                 ):
-                    return _supplement_non_tool_rows(rows, fts_or, chunks=chunks)
+                    is_exhausted = rows[0]["_pool_size"] < pool_cap and len(rows) < fetch_cap
+                    return _supplement_non_tool_rows(
+                        rows, fts_or, chunks=chunks, exhausted=is_exhausted
+                    )
             rows = conn.execute(direct_sql, [fts_or, *params, fetch_cap]).fetchall()
-            return _supplement_non_tool_rows(rows, fts_or, chunks=chunks)
+            return _supplement_non_tool_rows(
+                rows, fts_or, chunks=chunks, exhausted=(len(rows) < fetch_cap)
+            )
 
         # Stage 2: OR fallback with salience scoring + low-signal demotion
+        or_salience_info: dict[str, tuple[float, int, float]] = {}
         high_sig_and_cnt = (
             sum(1 for rid in ordered_ids if not is_mechanical_ai_tool_record(row_by_id[rid]))
             if demote_tool_traces
@@ -5068,21 +5303,25 @@ class HubStore:
                     ]
                     ranked_or_bm = non_tool_or + tool_or
                 if unfiltered and len(ranked_or_bm) > salience_cap:
-                    top_or_items = list(ranked_or_bm[:salience_cap])
-                    per_src_extra: Counter[str] = Counter()
-                    extra_budget = 32
-                    for rid, bm_sc in ranked_or_bm[salience_cap:]:
-                        if extra_budget <= 0:
-                            break
-                        if demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]):
-                            continue
-                        src = str(row_by_id[rid]["source"] or "").casefold()
-                        if per_src_extra[src] < 8:
-                            top_or_items.append((rid, bm_sc))
-                            per_src_extra[src] += 1
-                            extra_budget -= 1
+                    top_or_items = self._stratify_or_tail_candidates(
+                        ranked_or_bm[:salience_cap],
+                        ranked_or_bm[salience_cap:],
+                        row_by_id,
+                        extra_budget=32,
+                        underrep_threshold=2,
+                        pass1_per_source=2,
+                        max_per_source=8,
+                        skip_predicate=(
+                            is_mechanical_ai_tool_record if demote_tool_traces else None
+                        ),
+                    )
                 else:
                     top_or_items = ranked_or_bm[:salience_cap]
+                total_q_w = (
+                    sum(0.5 if k == "zh1" else 1.0 for k, _, _ in q_units)
+                    if q_units
+                    else 0.0
+                )
                 scored_or: list[tuple[int, float, float, int, str]] = []
                 or_unit_weights_by_id: dict[str, dict[int, float]] = {}
                 max_sal_chars = MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE
@@ -5141,6 +5380,15 @@ class HubStore:
                         )
                         if u_weights:
                             or_unit_weights_by_id[rid] = u_weights
+                        strong_units = (
+                            sum(1 for w in u_weights.values() if w >= 0.5)
+                            if u_weights
+                            else 0
+                        )
+                        sal_cov = (
+                            matched_sc / max(1e-6, total_q_w) if total_q_w > 0.0 else 0.0
+                        )
+                        or_salience_info[rid] = (matched_sc, strong_units, sal_cov)
                     else:
                         matched_sc = 0.0
                     scored_or.append(
@@ -5215,14 +5463,34 @@ class HubStore:
                     ordered_ids.extend(item[4] for item in scored_or)
 
         if clean:
-            # Within the FTS candidate set keep real bodies ahead of title-only
-            # browser results before applying the page boundary.
-            def title_only(rid: str) -> bool:
+            # Within each match-quality tier keep real bodies ahead of title-only
+            # browser results before applying the page boundary (never demoting an
+            # exact AND or strong multi-term browser title hit below weaker OR noise).
+            def _is_title_only_rid(rid: str) -> bool:
                 row = row_by_id[rid]
-                return (row["source"] == "browser" and row["kind"] in ("page_visit", "page_read")
-                        and browser_discovery.page_signal(row["event_json"]) == 1)
+                return (
+                    row["source"] == "browser"
+                    and row["kind"] in ("page_visit", "page_read")
+                    and browser_discovery.page_signal(row["event_json"]) == 1
+                )
 
-            ordered_ids.sort(key=title_only)
+            def _rid_tier(rid: str) -> int:
+                row = row_by_id[rid]
+                sal_sc, sal_units, sal_cov = or_salience_info.get(rid, (0.0, 0, 0.0))
+                return self._match_quality_tier(
+                    in_and=(rid in and_ids),
+                    is_low_sig=is_low_signal_browser_record(row),
+                    is_mech_tool=(demote_tool_traces and is_mechanical_ai_tool_record(row)),
+                    matched_score=sal_sc,
+                    matched_units=sal_units,
+                    coverage=sal_cov,
+                )
+
+            ordered_ids = self._demote_title_only_within_tier(
+                ordered_ids,
+                is_title_only=_is_title_only_rid,
+                tier_of=_rid_tier,
+            )
         if demote_tool_traces:
             ordered_ids.sort(key=lambda rid: is_mechanical_ai_tool_record(row_by_id[rid]))
         page_ids = ordered_ids[offset : offset + limit]
@@ -8923,34 +9191,155 @@ class HubStore:
         low_priority = sorted(s for s in present if s in low_set)
         return primary, low_priority, has_null
 
+    _SEMANTIC_SPARSE_EPISODE_MAX_ROWS = 250
+    _SEMANTIC_SPARSE_RAW_MAX_ROWS = 3000
+    _SEMANTIC_RAW_VOLUME_PROBE_CAP = 10001
+
+    def _semantic_source_volumes(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        table: str,
+        col: str,
+        sources: list[str | None],
+        agent: bool,
+    ) -> list[int]:
+        """Measure bounded per-source corpus volumes using indexed SQL for sparse-channel detection."""
+        if not sources:
+            return []
+        if (table, col) == ("episodes", "primary_source"):
+            where = (
+                "WHERE privacy_tier='shareable' AND status != 'skipped_low_signal'"
+                if agent
+                else ""
+            )
+            counts: dict[str, int] = {}
+            for r in conn.execute(
+                f"SELECT primary_source, COUNT(*) FROM episodes {where} GROUP BY primary_source"
+            ).fetchall():
+                if r[0] is not None and str(r[0]).strip():
+                    counts[str(r[0])] = int(r[1] or 0)
+            max_seen = max(counts.values(), default=0)
+            null_vol = max(max_seen, self._SEMANTIC_SPARSE_EPISODE_MAX_ROWS + 1)
+            return [null_vol if src is None else counts.get(src, 0) for src in sources]
+        if (table, col) == ("raw_events", "source"):
+            probe_cap = self._SEMANTIC_RAW_VOLUME_PROBE_CAP
+            out: list[int] = []
+            for src in sources:
+                if src is None:
+                    out.append(probe_cap)
+                    continue
+                cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM raw_events WHERE source = ? LIMIT ?)",
+                        (src, probe_cap),
+                    ).fetchone()[0]
+                    or 0
+                )
+                out.append(cnt)
+            return out
+        raise ValueError(f"Unsupported semantic source table/column: {table}.{col}")
+
     @staticmethod
     def _interleave_source_buckets(
-        buckets: list[list[sqlite3.Row]], cap: int
+        buckets: list[list[sqlite3.Row]],
+        cap: int,
+        *,
+        source_volumes: list[int] | None = None,
+        sparse_abs_cap: int = 250,
+        target_cap: int | None = None,
     ) -> list[sqlite3.Row]:
-        """Round-robin interleave rows across per-source buckets up to `cap` items."""
+        """Round-robin interleave rows across per-source buckets up to `cap` items.
+
+        When `source_volumes` is provided, active low-volume sources (`0 < vol <= sparse_abs_cap`
+        and `vol * 3 <= max_vol`) receive a bounded guaranteed floor in Pass 1 (sparsest first)
+        before Pass 2 round-robins the remaining budget across dense and rotated sparse sources.
+        """
         if cap <= 0 or not buckets:
             return []
-        non_empty = [b for b in buckets if b]
-        if not non_empty:
+        active: list[tuple[int, list[sqlite3.Row], int | None]] = [
+            (
+                idx,
+                b,
+                (
+                    int(source_volumes[idx])
+                    if source_volumes is not None and idx < len(source_volumes)
+                    else None
+                ),
+            )
+            for idx, b in enumerate(buckets)
+            if b
+        ]
+        if not active:
             return []
+
         out: list[sqlite3.Row] = []
         seen_ids: set[str] = set()
-        cursors = [0] * len(non_empty)
+        cursors: dict[int, int] = {idx: 0 for idx, _, _ in active}
+
+        def _take_one(orig_idx: int, bucket: list[sqlite3.Row]) -> bool:
+            pos = cursors[orig_idx]
+            while pos < len(bucket):
+                row = bucket[pos]
+                pos += 1
+                rid = str(row["id"])
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                out.append(row)
+                cursors[orig_idx] = pos
+                return True
+            cursors[orig_idx] = pos
+            return False
+
+        vols = [v for _, _, v in active if v is not None]
+        max_vol = max(vols) if vols else 0
+        sparse: list[tuple[int, list[sqlite3.Row], int]] = []
+        dense: list[tuple[int, list[sqlite3.Row]]] = []
+        if source_volumes is not None and len(active) > 1 and max_vol > 0:
+            for orig_idx, bucket, vol in active:
+                if vol is not None and 0 < vol <= sparse_abs_cap and vol * 3 <= max_vol:
+                    sparse.append((orig_idx, bucket, vol))
+                else:
+                    dense.append((orig_idx, bucket))
+            sparse.sort(key=lambda item: (item[2], item[0]))
+
+        if sparse and dense:
+            budget_base = max(1, int(target_cap)) if target_cap is not None else cap
+            sparse_budget = min(
+                cap,
+                min(budget_base, max(len(sparse), int(budget_base * 0.45))),
+            )
+            per_sparse_cap = max(4, min(16, budget_base // 3))
+            sparse_limit = min(sparse_budget, len(sparse) * per_sparse_cap)
+            sparse_taken: Counter[int] = Counter()
+            next_sparse_idx = 0
+            while len(out) < sparse_limit:
+                progressed = False
+                for s_pos, (orig_idx, bucket, _) in enumerate(sparse):
+                    if len(out) >= sparse_limit:
+                        break
+                    if sparse_taken[orig_idx] >= per_sparse_cap:
+                        continue
+                    if _take_one(orig_idx, bucket):
+                        sparse_taken[orig_idx] += 1
+                        next_sparse_idx = (s_pos + 1) % len(sparse)
+                        progressed = True
+                if not progressed:
+                    break
+            pass2_order: list[tuple[int, list[sqlite3.Row]]] = [
+                *dense,
+                *((oi, b) for oi, b, _ in sparse[next_sparse_idx:]),
+                *((oi, b) for oi, b, _ in sparse[:next_sparse_idx]),
+            ]
+        else:
+            pass2_order = [(orig_idx, bucket) for orig_idx, bucket, _ in active]
+
         while len(out) < cap:
             progressed = False
-            for idx, bucket in enumerate(non_empty):
-                pos = cursors[idx]
-                while pos < len(bucket):
-                    row = bucket[pos]
-                    pos += 1
-                    rid = str(row["id"])
-                    if rid in seen_ids:
-                        continue
-                    seen_ids.add(rid)
-                    out.append(row)
+            for orig_idx, bucket in pass2_order:
+                if _take_one(orig_idx, bucket):
                     progressed = True
-                    break
-                cursors[idx] = pos
                 if len(out) >= cap:
                     break
             if not progressed:
@@ -9171,9 +9560,19 @@ class HubStore:
                     tier1_keys: list[str | None] = list(prim_srcs)
                     if has_null_src:
                         tier1_keys.append(None)
+                    ep_vols = self._semantic_source_volumes(
+                        conn,
+                        table="episodes",
+                        col="primary_source",
+                        sources=tier1_keys,
+                        agent=agent,
+                    )
                     ep_rows = self._interleave_source_buckets(
                         [_fetch_ep_bucket(src, fetch_lim) for src in tier1_keys],
                         fetch_lim,
+                        source_volumes=ep_vols,
+                        sparse_abs_cap=self._SEMANTIC_SPARSE_EPISODE_MAX_ROWS,
+                        target_cap=kind_cap,
                     )
                     if len(ep_rows) < fetch_lim and low_srcs:
                         rem_lim = fetch_lim - len(ep_rows)
@@ -9273,9 +9672,19 @@ class HubStore:
                     tier1_keys: list[str | None] = list(prim_srcs)
                     if has_null_src:
                         tier1_keys.append(None)
+                    epc_vols = self._semantic_source_volumes(
+                        conn,
+                        table="episodes",
+                        col="primary_source",
+                        sources=tier1_keys,
+                        agent=agent,
+                    )
                     ep_rows = self._interleave_source_buckets(
                         [_fetch_epc_bucket(src, fetch_lim) for src in tier1_keys],
                         fetch_lim,
+                        source_volumes=epc_vols,
+                        sparse_abs_cap=self._SEMANTIC_SPARSE_EPISODE_MAX_ROWS,
+                        target_cap=kind_cap,
                     )
                     if len(ep_rows) < fetch_lim and low_srcs:
                         rem_lim = fetch_lim - len(ep_rows)
@@ -9473,12 +9882,22 @@ class HubStore:
                     tier1_keys: list[str | None] = list(prim_srcs)
                     if has_null_src:
                         tier1_keys.append(None)
+                    raw_vols = self._semantic_source_volumes(
+                        conn,
+                        table="raw_events",
+                        col="source",
+                        sources=tier1_keys,
+                        agent=agent,
+                    )
                     rows = self._interleave_source_buckets(
                         [
                             _fetch_raw_bucket(src, rich_only=True, lim=fetch_lim)
                             for src in tier1_keys
                         ],
                         fetch_lim,
+                        source_volumes=raw_vols,
+                        sparse_abs_cap=self._SEMANTIC_SPARSE_RAW_MAX_ROWS,
+                        target_cap=kind_cap,
                     )
                     if len(rows) < fetch_lim and low_srcs:
                         rem_lim = fetch_lim - len(rows)
@@ -16062,7 +16481,70 @@ class HubStore:
             and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
         }
         if title_only_ids:
-            raw_hits.sort(key=lambda r: r["id"] in title_only_ids)
+            tier_units = (
+                extract_salient_query_units(query, project=project)
+                if query.strip()
+                else []
+            )
+            tier_cache: dict[str, int] = {}
+
+            def _hit_tier(r: dict[str, Any]) -> int:
+                rid = str(r.get("id") or "")
+                cached = tier_cache.get(rid)
+                if cached is not None:
+                    return cached
+                in_and = rid in and_raw_ids or rid in voice_window_ids
+                is_low = is_low_signal_browser_record(r)
+                is_tool = demote_tool_traces and is_mechanical_ai_tool_record(r)
+                sem_sc = float(sem_raw_scores.get(rid, 0.0))
+                sal_sc = 0.0
+                sal_units = 0
+                sal_cov = 0.0
+                if tier_units and not in_and and not is_low and not is_tool:
+                    body_txt = self._resolve_full_body(r)
+                    chunk_hint = best_chunk_by_raw.get(rid)
+                    if chunk_hint is not None and len(body_txt) > 3200:
+                        c_off, c_len = chunk_hint
+                        ws = max(0, c_off - 400)
+                        we = c_off + max(c_len, 1600) + 400
+                        body_txt = (
+                            f"{body_txt[: min(800, ws)]}\n{body_txt[ws:we]}"
+                            if ws > 0
+                            else body_txt[:we]
+                        )
+                    elif len(body_txt) > 3200:
+                        centered, c_off = extract_query_centered_snippet(
+                            body_txt[: MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE],
+                            query,
+                            max_chars=2400,
+                        )
+                        body_txt = (
+                            f"{body_txt[: min(800, c_off)]}\n{centered}"
+                            if c_off > 0
+                            else centered
+                        )
+                    sal_sc, _, sal_cov, sal_units = score_query_salience(
+                        tier_units,
+                        title=str(r.get("title") or ""),
+                        body=body_txt,
+                    )
+                tier = self._match_quality_tier(
+                    in_and=in_and,
+                    is_low_sig=is_low,
+                    is_mech_tool=is_tool,
+                    matched_score=sal_sc,
+                    matched_units=sal_units,
+                    coverage=sal_cov,
+                    sem_score=sem_sc,
+                )
+                tier_cache[rid] = tier
+                return tier
+
+            raw_hits = self._demote_title_only_within_tier(
+                raw_hits,
+                is_title_only=lambda r: r["id"] in title_only_ids,
+                tier_of=_hit_tier,
+            )
         if demote_tool_traces:
             raw_hits.sort(key=is_mechanical_ai_tool_record)
         for r in raw_hits:
