@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { postBatchToHub } from '../src/background';
+import { postBatchToHub, revokeEventFromHub } from '../src/background';
 import { buildActiveClipEvent, buildExcerptEvent } from '../src/content';
 import { feedProfiles, type FeedRecipe } from '../src/feed_recipe';
 import { mayDeliver } from '../src/observations';
@@ -28,6 +28,19 @@ const profile: FeedRecipe = {
   permalink: '/post/:id', controls: {},
 };
 const post = (init?: RequestInit): BrowserRawEvent[] => JSON.parse(String(init?.body)).events;
+
+function gate() {
+  let open!: () => void;
+  const pending = new Promise<void>(resolve => { open = resolve; });
+  return { pending, open };
+}
+
+function pendingClip() {
+  return buildActiveClipEvent({
+    url, title: 'Synthetic page', sessionKey: visit, text: 'First action', capturedAt: 1234,
+    dwellMs: 1800, scrollDepth: 0.25,
+  });
+}
 afterEach(() => {
   if (feedProfiles.at(-1) === profile) feedProfiles.pop();
 });
@@ -134,3 +147,73 @@ it.each([{ enabled: false }, { blockedDomains: ['public.example'] }, { recordAct
     expect(send).toHaveBeenCalledWith(settings.hubUrl + '/api/v2/health', expect.objectContaining({ method: 'GET' }));
   },
 );
+
+it('cancels a same-ID direct write still probing when the previous offline copy is withdrawn', async () => {
+  const spool = new EventSpool(storage());
+  const clip = pendingClip();
+  const sourceId = clip.provenance.source_id;
+  const entered = gate(), release = gate();
+  const writes: string[] = [];
+  await spool.enqueue({ ...clip, privacy: { tier: 'local_only' } });
+  const send = async (target: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'GET') {
+      entered.open();
+      await release.pending;
+      return Response.json({ device_bound_supported: true });
+    }
+    writes.push(String(target));
+    return Response.json({ created: 1 });
+  };
+  const direct = postBatchToHub(settings, [clip], send, spool);
+  await entered.pending;
+  const undo = revokeEventFromHub({ settings, sourceId, spool, fetchFn: async () => Response.json({ deleted: false }) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  release.open();
+  expect(await undo).toMatchObject({ ok: true, removedFromSpool: true, revokedOnHub: false });
+  expect(await direct).toMatchObject({ ok: false, rejected: true, status: 'withdrawn' });
+  expect(await postBatchToHub(settings, [clip], send, spool)).toMatchObject({ rejected: true, status: 'withdrawn' });
+  expect(await spool.enqueueWithReceipt([clip], true)).toEqual({ queued: 0, retained: 0 });
+  expect(writes).toEqual([]);
+  expect(await spool.list()).toEqual([]);
+});
+
+it.each(['direct', 'retry'] as const)('orders undo behind a %s POST and never confirms a missing delete receipt', async path => {
+  for (const lost of [false, true]) {
+    const spool = new EventSpool(storage());
+    const clip = pendingClip();
+    const sourceId = clip.provenance.source_id;
+    const entered = gate(), release = gate();
+    const sequence: string[] = [];
+    const endpoint = { ...settings, hubUrl: 'http://127.0.0.1:8742' };
+    const send = async (target: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'GET') return Response.json({ device_bound_supported: true });
+      if (String(target).endsWith('/revoke')) {
+        sequence.push('revoke');
+        return Response.json({ deleted: !lost });
+      }
+      entered.open();
+      await release.pending;
+      sequence.push('write');
+      if (lost) throw new TypeError('acknowledgement lost');
+      return Response.json({ created: 1 });
+    };
+    await spool.enqueue(clip);
+    const write = path === 'direct'
+      ? postBatchToHub(endpoint, [clip], send, spool)
+      : spool.flush(async batch => {
+        const result = await postBatchToHub(endpoint, batch, send, 'retry');
+        return result.ok || 'unconfirmed';
+      });
+    await entered.pending;
+    const undo = revokeEventFromHub({ settings: endpoint, sourceId, spool, fetchFn: send });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const before = sequence.slice();
+    release.open();
+    const result = await write;
+    expect(await undo).toMatchObject({ ok: !lost, deleted: !lost, revokedOnHub: !lost });
+    expect(before).toEqual([]);
+    expect(sequence).toEqual(['write', 'revoke']);
+    if (path === 'direct') expect(result).toMatchObject({ rejected: true, status: 'withdrawn' });
+    expect(await spool.list()).toEqual([]);
+  }
+});

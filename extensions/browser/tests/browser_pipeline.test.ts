@@ -732,12 +732,18 @@ describe('REC-64 Active Selection Clip, URL Sanitization, Spool Revoke & Undo', 
       },
     ]);
 
-    // When hub is offline, revoking a spooled-only event still succeeds cleanly
-    await spool.enqueue(ev);
+    // A late delivery callback cannot restore the withdrawn ID. A fresh
+    // capture still supports immediate undo, even while the Hub is offline.
+    expect(await spool.enqueue(ev)).toBe(0);
+    const fresh = buildFallbackActiveClipEvent({
+      url: 'https://example.org/revoke', selectionText: 'A new offline clip',
+    });
+    expect(fresh.provenance.source_id).not.toBe(ev.provenance.source_id);
+    expect(await spool.enqueue(fresh)).toBe(1);
     const offlineRes = await revokeEventFromHub({
       settings: DEFAULT_SETTINGS,
       spool,
-      sourceId: ev.provenance.source_id,
+      sourceId: fresh.provenance.source_id,
       fetchFn: (async () => {
         throw new Error('ECONNREFUSED');
       }) as unknown as typeof fetch,

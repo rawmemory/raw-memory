@@ -121,6 +121,10 @@ export class EventSpool {
   private writes: Promise<unknown> = Promise.resolve();
   private flushing?: Promise<{ sent: number; remaining: number }>;
   private sending?: { ids: Set<string>; done: Promise<Delivery> };
+  private readonly direct = new Set<{
+    ids: string[]; cancel: () => boolean; done: Promise<unknown>;
+  }>();
+  private readonly withdrawn = new Set<string>();
   // Newly marked entries can be restored to local-only after an explicit
   // rejection. Share one cleanup across recursive splits of a rejected batch.
   private readonly provisional = new Set<string>();
@@ -140,6 +144,8 @@ export class EventSpool {
     return this.update(async () => {
       this.deferred.clear();
       this.provisional.clear();
+      for (const active of this.direct) active.cancel();
+      this.withdrawn.clear();
       await this.storage.set(SPOOL_STORAGE_KEY, []);
       await this.storage.set(RETRY_OFFSET, 0);
       await this.storage.set(SPOOL_STORAGE_KEY + '_lost', 0);
@@ -186,6 +192,9 @@ export class EventSpool {
     const byId = new Map(items.map(it => [it.provenance.source_id, it]));
     for (const event of events) {
       const id = event.provenance.source_id;
+      // A delayed credential check or failed direct delivery can finish
+      // after the user has already withdrawn this exact observation.
+      if (this.withdrawn.has(id)) continue;
       const before = byId.get(id);
       // Even an unusable snapshot can be evidence of a previous remote write.
       if (uncertain) {
@@ -237,16 +246,43 @@ export class EventSpool {
     return this.update(async () => (await this.remove(sourceId)).removed);
   }
 
+  // Register a direct write before its health probe. Cancellation before
+  // submit must not write. Once submitted, wait for the bounded POST even
+  // if its acknowledgement is lost. Never requeue an interrupted action.
+  async sendDirect<T>(ids: string[], send: (submit: () => boolean) => Promise<T>): Promise<T | undefined> {
+    if (ids.some(id => this.withdrawn.has(id))) return;
+    let cancelled = false, submitted = false;
+    const done = Promise.resolve().then(() => send(() => {
+      if (cancelled) return false;
+      submitted = true;
+      return true;
+    }));
+    const request = { ids, cancel: () => { cancelled = true; return submitted; }, done };
+    this.direct.add(request);
+    try {
+      const result = await done;
+      if (!cancelled) return result;
+    } finally {
+      this.direct.delete(request);
+    }
+  }
+
   // Withdrawal and starting a batch share the same serialization boundary.
   // Wait outside the write lock, and only for requests carrying this clip.
   async withdraw(sourceId: string) {
+    // A repeated clip after undo has a new ID. Keep delayed callbacks for
+    // the old ID from initiating another direct delivery in this worker.
+    this.withdrawn.add(sourceId);
+    if (this.withdrawn.size > MAX_SPOOL_EVENTS) this.withdrawn.delete(this.withdrawn.values().next().value!);
+    const posted = [...this.direct].filter(item => item.ids.includes(sourceId) && item.cancel());
     const { removed, uncertain, pending } = await this.update(async () => {
       const pending = this.sending?.ids.has(sourceId) ? this.sending.done : undefined;
       return { pending, ...await this.remove(sourceId) };
     });
     const result = pending && await pending.catch(() => false);
+    await Promise.allSettled(posted.map(item => item.done));
     const attempted = !!pending && result !== 'not_sent' && result !== 'rejected';
-    return { removed, needsReceipt: uncertain || attempted };
+    return { removed, needsReceipt: uncertain || attempted || posted.length > 0 };
   }
 
   private async remove(sourceId: string) {

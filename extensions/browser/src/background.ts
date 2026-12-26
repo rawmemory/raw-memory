@@ -507,6 +507,20 @@ export async function postBatchToHub(
   delivery?: EventSpool | 'retry',
   readCurrent?: () => Promise<ExtensionSettings>,
 ): Promise<BatchPostResult> {
+  const actions = events.filter(canUndo);
+  if (delivery && delivery !== 'retry' && actions.length) {
+    const ids = actions.map(event => event.provenance.source_id);
+    return await delivery.sendDirect(ids, submit =>
+      sendBatch(settings, events, fetchFn, delivery, readCurrent, submit)) ??
+      { ok: false, rejected: true, status: 'withdrawn' };
+  }
+  return sendBatch(settings, events, fetchFn, delivery, readCurrent);
+}
+
+async function sendBatch(
+  settings: ExtensionSettings, events: BrowserRawEvent[], fetchFn: typeof fetch,
+  delivery?: EventSpool | 'retry', readCurrent?: () => Promise<ExtensionSettings>, submit?: () => boolean,
+): Promise<BatchPostResult> {
   const endpoints = hubEndpoints(settings.hubUrl);
   if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
   // A failed fetch cannot distinguish an offline machine from a lost
@@ -561,6 +575,7 @@ export async function postBatchToHub(
     }
     let resp: Response;
     try {
+      if (submit && !submit()) return { ok: false, rejected: true, status: 'withdrawn' };
       resp = await fetchFn(base + '/api/v2/events/batch', {
         method: 'POST', redirect: 'manual', credentials: 'omit', signal: AbortSignal.timeout(8000),
         headers: { ...authHeaders(settings), ...revoke }, body: JSON.stringify({ events: outgoing }),
