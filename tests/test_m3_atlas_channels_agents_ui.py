@@ -1638,10 +1638,15 @@ async function run() {
   await w.runAgentHandshakeTest(false);
   const hsText = agTab.textContent || '';
 
-  // Clean-room pause shows '已暂停' instead of '一键接入'
+  // Paused bindings may still be revoked so resume cannot silently restore them.
   w.__paused = true;
   await w.loadAgents(true);
-  const pausedCardBtnTexts = Array.from(agTab.querySelectorAll('.agent-card .ag-client-foot button:not(.ag-detail-toggle)')).map((b) => b.textContent.trim());
+  const pausedActions = Array.from(agTab.querySelectorAll('.agent-card .ag-client-foot button:not(.ag-detail-toggle)'));
+  const pausedCardBtnTexts = pausedActions.map((b) => b.textContent.trim());
+  const canRevokePaused = pausedActions.every((b) => !b.disabled
+    && b.dataset.agAction === 'uninstall-client'
+    && b.getAttribute('aria-label')?.includes(b.dataset.clientName)
+    && b.getAttribute('aria-label')?.includes('保持断开'));
 
   // Remote tab localized audit
   agTab.querySelector('[data-chub-action="set-tab"][data-chub-tab="remote"]')?.click();
@@ -1759,6 +1764,7 @@ async function run() {
     cardHasNoVerboseDesc,
     hsHumanized: hsText.includes('默认采用本地存储引擎') && !hsText.includes('storage_engine_policy') && hsText.includes('偏好'),
     pausedCardBtnTexts,
+    canRevokePaused,
     remoteAuditLocalized: remoteAuditText.includes('召回记忆') && remoteAuditText.includes('成功') && remoteAuditText.includes('权限不足'),
     failCardWarn,
     failCardDescClean: failCardDesc.includes('同步日程') && !/仅本机|local_only|旧版受限记录|  /.test(failCardDesc),
@@ -1797,7 +1803,8 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["noHygieneClutter"] is True
     assert out["cardHasNoVerboseDesc"] is True
     assert out["hsHumanized"] is True
-    assert out["pausedCardBtnTexts"] == ["已暂停", "已暂停"]
+    assert out["pausedCardBtnTexts"] == ["断开", "断开"]
+    assert out["canRevokePaused"] is True
     assert out["remoteAuditLocalized"] is True
     assert out["failCardWarn"] is True
     assert out["failCardDescClean"] is True

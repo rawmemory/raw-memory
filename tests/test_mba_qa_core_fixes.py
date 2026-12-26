@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -516,13 +517,24 @@ def test_debug_query_and_agent_test_do_not_inflate_usage_count(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 def test_agent_install_path_7b_payload_validates_and_diagnostics_path_safe(tmp_path: Path) -> None:
     runbook = (REPO_ROOT / "docs" / "AGENT_INSTALL.md").read_text(encoding="utf-8")
-    m = re.search(r"/api/timeline/memory/create[\s\S]*?-d\s+'(\{[^']+\})'", runbook)
-    assert m is not None, "Missing Path 7B curl payload in docs/AGENT_INSTALL.md"
-    payload = json.loads(m.group(1))
+    path_b = runbook.split("### Path 7B", 1)[1].split("\n###", 1)[0]
+    sample = re.search(r"\x60raw-memory (remember [^\x60]+)\x60", path_b)
+    assert sample is not None, "Missing Path 7B evidence-backed CLI example in docs/AGENT_INSTALL.md"
+    assert "/api/timeline/memory/create" not in path_b
+    args = shlex.split(sample.group(1))
+    assert args == ["remember", "<title>", "--body", "<fact>", "--quote", "<user words>"]
+    values = {"<title>": "Test rule", "<fact>": "Use green.", "<user words>": "I prefer green."}
+    assert hub_cli_main(["--data-dir", str(tmp_path), *(values.get(arg, arg) for arg in args)]) == 0
+    index = (tmp_path / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "[Test rule]" in index and "Use green." in index
+    assert "$HOME/.local/bin/rawmemory-diagnostics" in runbook
+
+
+def test_workbench_timeline_create_payload_validates(tmp_path: Path) -> None:
+    payload = {"target_type": "fact", "title": "Sample fact", "body": "Green is a colour."}
     validated = TimelineCreateIn.model_validate(payload)
     assert validated.target_type == "fact"
     assert validated.privacy_tier == "shareable"
-    assert "$HOME/.local/bin/rawmemory-diagnostics" in runbook
 
     store = HubStore(tmp_path)
     store.close()
