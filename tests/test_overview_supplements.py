@@ -164,3 +164,19 @@ def test_longer_name_confirmed_by_project_key_does_not_reappear_in_background(hu
     bundle = execute_recall(hub, query="Atlas status?", max_tokens=4000)
     assert {r["id"] for r in bundle["raw_evidence"]} == {wanted}
     assert title not in str(bundle) and project not in str(bundle)
+
+def test_display_name_with_explicit_label_works_under_an_unrelated_storage_key(hub):
+    """Use the visible label even if an older key was chosen before the rename."""
+    from context_hub.md_memory_bridge import recall_markdown_memory
+
+    for key, name in (("studio", "Atlas / overview"), ("atlas-one", "Atlas One")):
+        hub.upsert_project_profile(ProjectProfileIn(project=key, display_name=name, summary=f"Plan for {name}"))
+    for payload in (
+        hub.get_context_pack(query="Atlas", max_tokens=4000),
+        execute_recall(hub, query="Atlas", max_tokens=4000),
+        recall_markdown_memory(hub.data_dir, query="Atlas status?", max_tokens=4000),
+    ):
+        assert "Atlas / overview" in str(payload)
+        assert "Atlas One" not in str(payload)
+    scoped = hub.get_context_pack(query="Atlas status?", project="atlas-one", max_tokens=4000)
+    assert [p["project"] for p in scoped["project_profiles"]] == ["atlas-one"]

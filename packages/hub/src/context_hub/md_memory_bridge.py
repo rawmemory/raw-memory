@@ -873,15 +873,15 @@ def conflicts_with_overview(overview: Overview | None, row: dict[str, Any]) -> b
     title = str(row.get("title") or row.get("topic") or row.get("display_name") or "")
     name = overview.name
     normalized = normalize_text(title)
+    label = project_heading(title, name)
+    if label == name:
+        return False
     if row.get("kind") == "project" or "display_name" in row:
-        # Profiles have a complete project name, not a free-form document heading.
+        # Without a heading, use the full display name and project key.
         project = normalize_text(str(row.get("project") or "")).replace("-", " ")
         names = {normalized, project} - {""}
         return name not in names and any(n.startswith(name) or name.startswith(n) for n in names)
 
-    label = project_heading(title, name)
-    if label == name:
-        return False
     different = overview.different_heading(title)
     if (different and label.startswith(name)) or names_other_project(overview, row):
         return True
