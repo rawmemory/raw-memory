@@ -11,6 +11,7 @@ const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 async function mount(options: {
   enabled?: boolean; denied?: boolean; repair?: boolean; incognito?: boolean;
   language?: string; undoFails?: boolean; offline?: boolean; queued?: number; held?: number; page?: Partial<PageLiveStatus> | null;
+  undoDenied?: boolean;
 } = {}) {
   const tab = { id: 4, incognito: !!options.incognito, url: 'https://reading.example/article' };
   const settings = { ...DEFAULT_SETTINGS, enabled: !!options.enabled, blockedDomains: [] as string[],
@@ -32,7 +33,8 @@ async function mount(options: {
       case 'GET_STATUS': return { online: !options.offline, settings, queuedCount, heldCount: options.held };
       case 'BLOCK_DOMAIN': settings.blockedDomains = msg.unblock ? [] : [msg.domain!]; return { ok: true };
       case 'FLUSH_SPOOL': queuedCount = 0; return { sent: 1, remaining: 0 };
-      case 'REVOKE_EVENT': return { ok: !options.undoFails, deleted: !options.undoFails };
+      case 'REVOKE_EVENT': return options.undoDenied ? { ok: false, error: 'permission_denied' } :
+        { ok: !options.undoFails, deleted: !options.undoFails };
       default: throw new Error('unexpected message');
     }
   });
@@ -57,6 +59,17 @@ async function mount(options: {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetModules();
+});
+
+it('directs the user to Workbench for a clip the extension cannot revoke', async () => {
+  await mount({ enabled: true, undoDenied: true });
+  el('clip').click();
+  await tick();
+  el('undo').click();
+  await tick();
+  expect(el('feedback').hidden).toBe(false);
+  expect(el('message').textContent).toContain('Permission denied. Delete this clip in Workbench.');
+  expect(el('undo').hidden).toBe(true);
 });
 
 it('shows both the collection scope and destination before requesting access or reading any tab', async () => {

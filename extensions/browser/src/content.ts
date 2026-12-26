@@ -795,6 +795,11 @@ function showClipToast(opts: {
           undoBtn.remove();
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
           clipToastTimer = window.setTimeout(() => removeClipToast(), 2_000);
+        } else if (res?.error === 'permission_denied' || res?.error === 'forbidden') {
+          msgSpan.textContent = '无权撤销，请在工作台删除';
+          sep.remove();
+          undoBtn.remove();
+          clipToastTimer = window.setTimeout(removeClipToast, 6000);
         } else retry();
       })
       .catch(retry);
@@ -835,6 +840,7 @@ async function markNote(pageUrl: string, selectionText?: string) {
     const activeHubUrl = res.activeHubUrl;
     receipt.confirm(target, queued, async () => {
       const reply = await pageRequest({ type: 'REVOKE_EVENT', sourceId, activeHubUrl });
+      if (reply?.error === 'permission_denied' || reply?.error === 'forbidden') return 'denied';
       return reply?.ok === true && reply.deleted === true;
     });
     return { ok: true, spooled: queued };
@@ -1360,7 +1366,8 @@ async function refreshSidebarForCurrentUrl(): Promise<void> {
   const sidebarVisit = sessionKey;
   const rel = await pageRequest({ type: 'GET_RELATED', url: currentUrl })
     .catch(() => null);
-  if (sidebarVisit !== sessionKey || !isSameDocumentAnchorOnlyChange(currentUrl, location.href)) return;
+  if (sidebarVisit !== sessionKey || !isSameDocumentAnchorOnlyChange(currentUrl, location.href) ||
+      !settings?.sidebarEnabled || !permitted()) return;
   if (rel?.items?.length) {
     relatedItems = rel.items as RelatedItem[];
     mountSidebar(relatedItems, settings.hubUrl);
@@ -1682,8 +1689,23 @@ async function synchronizeSignals(): Promise<void> {
     applySignals(false, false);
     return;
   }
-  settings = cfg.settings;
+  applyFreshConfig(cfg.settings);
   applySignals(cfg.windowFocused === true, cfg.userActive === true);
+}
+
+function applyFreshConfig(next: ExtensionSettings) {
+  const previous = settings;
+  settings = next;
+  if (!previous) return;
+  if (permitted(previous) !== permitted(next) || previous.browserLabel !== next.browserLabel ||
+      previous.trackReading !== next.trackReading || previous.trackFeed !== next.trackFeed ||
+      previous.trackObjects !== next.trackObjects) {
+    handleRouteChange(location.href, false, true);
+  } else if (!next.sidebarEnabled) {
+    removeSidebar();
+  } else if (!previous.sidebarEnabled) {
+    void refreshSidebarForCurrentUrl();
+  }
 }
 
 if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
@@ -1695,18 +1717,17 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     const next = parsed && (!__READER_STORE__ || parsed.readerSession === readerTab.session)
       ? (__READER_STORE__ ? parsed : { ...parsed, ownerToken: '', vaultExtensionToken: '' })
       : { ...settings, enabled: false };
-    const changed = permitted(settings) !== permitted(next) || settings.browserLabel !== next.browserLabel
-      || settings.trackReading !== next.trackReading || settings.trackFeed !== next.trackFeed
-      || settings.trackObjects !== next.trackObjects;
-    settings = next;
-    if (changed) handleRouteChange(location.href, false, true);
-    else if (!next.sidebarEnabled) removeSidebar();
+    applyFreshConfig(next);
     void synchronizeSignals();
   });
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'BROWSER_SETTINGS_CHANGED') {
+      if (!incognito) void synchronizeSignals();
+      return false;
+    }
     if (msg?.type === 'CLIP_REVOKED') {
       const ok = recordClipUndo(msg.sourceId);
       if (ok && msg.sourceId === visibleClip) removeClipToast();

@@ -131,7 +131,7 @@ export function beginNoteFeedback(point?: MenuPoint, target?: Element) {
   render('pending', '正在记录…', 0);
   return {
     fail(message: string) { render('error', message, 3500); },
-    confirm(target: 'page' | 'post' | 'selection', queued: boolean, revoke: () => Promise<boolean>) {
+    confirm(target: 'page' | 'post' | 'selection', queued: boolean, revoke: () => Promise<boolean | 'denied'>) {
       if (host !== current) return;
       const text = { page: '已记下这个网页', post: '已记下这条帖子', selection: '已记下这段文字' }[target];
       render(queued ? 'queued' : 'saved', queued ? '已暂存，稍后自动写入' : text, queued ? 2400 : SAVED_MS);
@@ -143,7 +143,8 @@ export function beginNoteFeedback(point?: MenuPoint, target?: Element) {
         schedule(0);
         const removed = await revoke().catch(() => false);
         if (host !== current) return;
-        if (removed) render('undone', '已撤销标记', 800);
+        if (removed === 'denied') render('error', '无权撤销，请在工作台删除', 6000);
+        else if (removed) render('undone', '已撤销标记', 800);
         else {
           undo.removeAttribute('aria-disabled');
           undo.textContent = '重试撤销';

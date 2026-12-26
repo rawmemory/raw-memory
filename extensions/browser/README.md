@@ -8,7 +8,9 @@ Choose one package per browser profile. The desktop companion handles ordinary p
 
 Use the matching Hub and Workbench versions. New activity, reading, feed and object observations, link navigation, Notes and feed excerpts are device-bound. The extension checks each destination before sending these records. Older services receive a restricted copy. Upgrading preserves prior restrictions on saved and queued records. If you restricted clips in an earlier version, you can opt in for future clips in extension settings. The store edition keeps its separate consent controls.
 
-Foreground summaries and observed link navigation are enabled by default. Detailed click, scroll, submit and foreground events are opt-in. The sidebar is off on first install. See [浏览器上下文的证据边界](../../docs/browser-context.md) for attribution, known gaps and end-to-end verification.
+Foreground summaries and observed link navigation are enabled by default. Detailed click, scroll, submit and foreground events are opt-in. The desktop sidebar is off on first install. To query related records for the current page, pair the extension with Vault and explicitly enable the sidebar. See [浏览器上下文的证据边界](../../docs/browser-context.md) for attribution, known gaps and end-to-end verification.
+
+To undo a new clip, Note or pinned page on a matching Workbench, use the same browser installation that saved it. The extension keeps an installation-specific undo credential in local extension storage. It grants no read access and does not require Vault pairing. If you reinstall or cannot undo an older record, delete it in the Workbench.
 
 **Generic interaction prototype** — Enable 「通用内容与互动（实验）」 once in Settings for local object visibility, interaction outcomes and foreground media progress. It is off by default and requires a matching Hub. The observer uses semantic markup on eligible top-level pages. Scoped sites keep their existing route restrictions. See [the local test plan](../../docs/browser-context.md#通用内容与互动实验) for coverage and performance checks.
 

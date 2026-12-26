@@ -570,6 +570,7 @@ describe('P1-9: Loopback hubUrl enforcement, redirect/credentials guards, deskto
     expect(activeTabCalls[0].init).toMatchObject({ redirect: 'error', credentials: 'omit' });
 
     // 4. GET_RELATED passes redirect:error + credentials:omit
+    env.localStore.context_hub_settings_v1 = { ...DEFAULT_SETTINGS, sidebarEnabled: true, vaultExtensionToken: 'test-pair' };
     const relCalls: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal(
       'fetch',
@@ -958,6 +959,7 @@ describe('P2 #8, #10, #11: Spool binary-split withdraw race, delayed revokeObjec
     });
     vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     vi.stubGlobal('chrome', {
+      runtime: { onMessage: { addListener: vi.fn() } },
       tabs: {
         query: vi.fn(async () => [tab]),
         sendMessage: vi.fn(async () => ({
@@ -1125,6 +1127,9 @@ describe('Round 2 P1-10: Desktop vs Store content entry isolation', () => {
       expect(listeners.length).toBeGreaterThanOrEqual(1);
       // AI_HISTORY_READ must fall through (return false) to the dedicated history listener.
       expect(listeners[0]({ type: 'AI_HISTORY_READ' }, { id: 'test-ext-id' }, () => {})).toBe(false);
+      const reply = vi.fn();
+      expect(listeners[0]({ type: 'READ_VISIBLE_CHAT_ONCE' }, { id: 'test-ext-id' }, reply)).toBe(false);
+      expect(reply).not.toHaveBeenCalled();
 
       // Non-AI capture commands must be rejected with ai_conversation.
       const noteReply = await new Promise<unknown>(resolve =>

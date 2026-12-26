@@ -641,6 +641,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const { sourceId, activeHubUrl, clipTabId } = clip;
     const res = await chrome.runtime.sendMessage({ type: 'REVOKE_EVENT', sourceId, activeHubUrl, clipTabId }).catch(() => null);
     if (lastClip !== clip) return;
+    if (res?.error === 'permission_denied' || res?.error === 'forbidden') {
+      clipReceipt();
+      return feedback('无权撤销，请在工作台删除这条剪藏');
+    }
     if (!res?.ok) return clipReceipt('未能撤销，请重试', clip);
     clipReceipt();
     feedback(res.removedFromSpool && !res.revokedOnHub ? '已从待补传队列移除' : '已撤销剪藏');

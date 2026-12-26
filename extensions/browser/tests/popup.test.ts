@@ -25,6 +25,7 @@ async function mount(options: {
   vaultOffline?: boolean;
   paired?: boolean;
   undoFails?: boolean;
+  undoDenied?: boolean;
   focusable?: boolean;
 } = {}) {
   const tab = { id: 7, url: options.url ?? 'https://reading.example/article', incognito: !!options.incognito };
@@ -51,7 +52,7 @@ async function mount(options: {
         Object.assign(settings, msg.patch);
         return { settings: { ...settings } };
       case 'VAULT_PAIR_STATUS': return { online: !options.vaultOffline, paired: !!options.paired, pending: false };
-      case 'REVOKE_EVENT': return { ok: !options.undoFails };
+      case 'REVOKE_EVENT': return options.undoDenied ? { ok: false, error: 'permission_denied' } : { ok: !options.undoFails };
       default: return { ok: false };
     }
   });
@@ -184,6 +185,19 @@ it('saves just the edited switch without resubmitting hidden credentials', async
   expect(runtime.mock.calls.filter(([msg]) => msg.type === 'SAVE_CONFIG')).toEqual([
     [{ type: 'SAVE_CONFIG', patch: { trackLinks: false } }],
   ]);
+});
+
+it('gives an actionable Workbench fallback when permission to undo is denied', async () => {
+  await mount({ page: { hasSelection: true }, undoDenied: true });
+  el('clipSelectionBtn').click();
+  await settle();
+  el('undoClipBtn').click();
+  await settle();
+  expect(el('receipt').hidden).toBe(false);
+  expect(el('feedback').textContent).toContain('无权撤销，请在工作台删除');
+  expect(el('undoClipBtn').hidden).toBe(true);
+  el('settingsBtn').click();
+  expect(el('sidebarHint').textContent).toContain('手动配对 Vault');
 });
 
 it('keeps a selection inert and revokes only its explicit clip', async () => {
