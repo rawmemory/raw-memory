@@ -14632,6 +14632,22 @@
     flex-direction: column;
     gap: 4px;
   }
+  .ch-secret-field { padding-block: 8px; min-width: 0; }
+  .ch-secret-field > label { font-size: 12px; font-weight: 580; }
+  .ch-secret-field > input { min-width: 0; width: 100%; }
+  .ch-secret-field > input::placeholder { color: var(--fg-2); opacity: 1; }
+  .ch-secret-field > input[aria-invalid="true"] { border-color: var(--red); }
+  .ch-secret-help {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .ch-secret-help label:not([hidden]) { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; cursor: pointer; }
+  .ch-secret-help label:has(:checked) { color: var(--red); }
   .ch-tool-recent-list {
     display: flex;
     flex-direction: column;

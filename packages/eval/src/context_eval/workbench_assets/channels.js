@@ -697,6 +697,29 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
   `;
 }
 
+function _pluginSettingIsSecret(f) {
+  // Older engines and community manifests may only identify credentials by key or label.
+  return Boolean(f.secret) || f.type === "password"
+    || /password|passwd|passphrase|secret|apikey|accesskey|privatekey|token|credential|cookie|authorization|authheader|bearer|sessionkey/i.test(String(f.key || "").replace(/[^A-Za-z0-9]/g, ""))
+    || /密码|口令|密钥|私钥|凭据|令牌|password|passphrase|secret|api[ _-]?key|access[ _-]?token/i.test(f.label || "");
+}
+
+function _secretSettingField(f, fid, warehouse = false) {
+  const configured = f.configured === true;
+  const attrs = warehouse ? `data-wh-cfg-field="${esc(f.key)}" data-wh-cfg-type="password"`
+    : `data-plkey="${esc(f.key)}" data-pltype="password"`;
+  const label = _humanizePluginConfigText(f.label || f.key);
+  return `<div class="ch-tool-cfg-field ch-secret-field">
+    <label for="${fid}">${esc(label)}</label>
+    <input type="password" id="${fid}" ${attrs} autocomplete="new-password" spellcheck="false"
+      aria-describedby="${fid}-help" placeholder="${configured ? "已保存，留空保留" : "尚未设置"}" />
+    <div class="ch-secret-help">
+      <span id="${fid}-help">输入新值并保存即可替换。</span>
+      <label ${configured ? "" : "hidden"}><input type="checkbox" data-secret-clear aria-label="清除已保存的${esc(label)}" />清除已保存的值</label>
+    </div>
+  </div>`;
+}
+
 function _channelSettingsSchema(ch) {
   // Old connector manifests still describe switches the workbench no longer writes.
   const retired = new Set(["default_privacy_tier", "default_privacy", "privacy_mode", "privacy_tier", "default_allowed_tier", "local_only_domains",
@@ -724,6 +747,7 @@ function renderPluginSettingsDrawer(pluginCh) {
 
   const renderField = (f) => {
     const fid = `plcfg_${safeDomId(f.key)}`;
+    if (_pluginSettingIsSecret(f)) return _secretSettingField(f, fid);
     const curVal = cfg[f.key] !== undefined ? cfg[f.key] : f.default;
     const fLabel = _humanizePluginConfigText(f.label);
     const fDesc = f.description ? _humanizePluginConfigText(f.description) : "";
@@ -2128,13 +2152,24 @@ async function _saveConnectorFields(form, pluginId) {
   if (!form || !pluginId || form.dataset.savingScope === "1") return false;
   const config = Object.create(null);
   const fields = new Map();
+  const secrets = [];
+  const clearSecrets = [];
+  let conflict = null;
   form.querySelectorAll("[data-plkey], [data-wh-cfg-field]").forEach(inp => {
     const key = inp.dataset.plkey || inp.dataset.whCfgField;
     const kind = inp.dataset.pltype || inp.dataset.whCfgType || "text";
     if (!key) return;
     fields.set(key, inp);
     inp.removeAttribute("aria-invalid");
-    if (kind === "boolean") {
+    if (kind === "password") {
+      const clear = inp.closest(".ch-secret-field")?.querySelector("[data-secret-clear]");
+      const value = String(inp.value || "");
+      if (clear?.checked && value.trim()) conflict ||= inp;
+      else if (clear?.checked) clearSecrets.push(key);
+      else if (value.trim()) config[key] = value;
+      else return;
+      secrets.push({inp, clear});
+    } else if (kind === "boolean") {
       config[key] = inp.type === "checkbox" ? Boolean(inp.checked)
         : inp.getAttribute("aria-checked") === "true" || inp.classList.contains("on");
     } else if (kind === "string_list") {
@@ -2150,15 +2185,36 @@ async function _saveConnectorFields(form, pluginId) {
       config[key] = String(inp.value || "").trim();
     }
   });
+  if (conflict) {
+    conflict.setAttribute("aria-invalid", "true");
+    conflict.focus();
+    conflict.closest(".ch-secret-field")?.addEventListener("input", () => {
+      conflict.removeAttribute("aria-invalid");
+    }, {once:true});
+    showToast("未保存。替换时请取消勾选清除，清除时请留空。");
+    return false;
+  }
   form.dataset.savingScope = "1";
   form.setAttribute("aria-busy", "true");
+  const pending = form.querySelectorAll(".ch-secret-field input:enabled");
+  pending.forEach(inp => { inp.disabled = true; });
   try {
     const response = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/config`, {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ config }),
+      body: JSON.stringify(clearSecrets.length ? { config, clear_secrets: clearSecrets } : { config }),
     });
     const data = await response.json();
-    if (response.ok && data?.ok === true && (!data.plugin_id || data.plugin_id === pluginId)) return true;
+    if (response.ok && data?.ok === true && (!data.plugin_id || data.plugin_id === pluginId)) {
+      for (const {inp, clear} of secrets) {
+        inp.value = "";
+        inp.placeholder = clear?.checked ? "尚未设置" : "已保存，留空保留";
+        if (clear) {
+          clear.closest("label").hidden = clear.checked;
+          clear.checked = false;
+        }
+      }
+      return true;
+    }
     const field = fields.get(data?.detail?.field);
     if (data?.detail?.code === "invalid_scope" && field) {
       field.setAttribute("aria-invalid", "true");
@@ -2173,6 +2229,7 @@ async function _saveConnectorFields(form, pluginId) {
   } finally {
     delete form.dataset.savingScope;
     form.removeAttribute("aria-busy");
+    pending.forEach(inp => { inp.disabled = false; });
   }
   return false;
 }
@@ -5720,6 +5777,7 @@ function renderToolConnectorStatusPage(ch) {
           ${schema.map(f => {
             const cfg = ch.config || {};
             const fid = `plcfg_${safeDomId(f.key)}`;
+            if (_pluginSettingIsSecret(f)) return _secretSettingField(f, fid);
             const curVal = cfg[f.key] !== undefined ? cfg[f.key] : f.default;
             const fLabel = _humanizePluginConfigText(f.label || f.key);
             const fDesc = f.description ? _humanizePluginConfigText(f.description) : "";
@@ -7862,6 +7920,7 @@ function _renderWarehouseConfigModal() {
         ${schema.map(f => {
           const key = f.key || "";
           const ftype = f.type || "text";
+          if (_pluginSettingIsSecret(f)) return _secretSettingField(f, `whcfg_${safeDomId(key)}`, true);
           const val = cfgObj[key] !== undefined ? cfgObj[key] : f.default;
           if (ftype === "boolean") {
             return `
@@ -7904,14 +7963,13 @@ function _renderWarehouseConfigModal() {
                 <textarea aria-label="${esc(f.label || key)}" rows="3" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="text" data-wh-cfg-array="1" placeholder="每行一项">${esc(linesVal)}</textarea>
               </div>`;
           }
-          const isSecret = ftype === "password" || Boolean(f.secret) || /(token|secret|password|api_key|apikey|cookie)/i.test(key);
-          const inputType = (ftype === "number" || ftype === "integer") ? "number" : (isSecret ? "password" : "text");
+          const inputType = (ftype === "number" || ftype === "integer") ? "number" : "text";
           const strVal = val == null ? "" : (Array.isArray(val) ? val.join(", ") : String(val));
           return `
             <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:6px;">
               <div class="settings-row-t">${esc(f.label || key)}</div>
               ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
-              <input type="${inputType}" ${isSecret ? 'autocomplete="off"' : ""} data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="${esc(ftype)}" value="${esc(strVal)}" />
+              <input type="${inputType}" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="${esc(ftype)}" value="${esc(strVal)}" />
             </div>`;
         }).join("")}
       </div>`;

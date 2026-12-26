@@ -127,6 +127,7 @@ from .plugin_manager import (
     is_daemon_only_plugin,
     is_plugin_privacy_paused,
     list_builtin_modules_state,
+    public_plugin_manifest,
     resolve_effective_last_run,
     set_builtin_module_config,
 )
@@ -367,6 +368,7 @@ class PluginEnableIn(BaseModel):
 
 class PluginConfigIn(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
+    clear_secrets: list[str] = Field(default_factory=list, max_length=256)
 
 
 class PluginDirIn(BaseModel):
@@ -11766,7 +11768,10 @@ def build_channels_and_vault_router(
 
     @router.post("/api/plugins/validate")
     def plugins_validate(body: PluginDirIn) -> dict[str, Any]:
-        return plugin_mgr.validate_plugin_dir(Path(body.dir_path))
+        result = plugin_mgr.validate_plugin_dir(Path(body.dir_path))
+        if result.get("manifest"):
+            result["manifest"] = public_plugin_manifest(result["manifest"])
+        return result
 
     @router.post("/api/plugins/verify")
     def plugins_verify(body: PluginDirIn) -> dict[str, Any]:
@@ -12900,12 +12905,12 @@ def build_channels_and_vault_router(
     @router.get("/api/plugins/{plugin_id}/config")
     def plugins_get_config(plugin_id: str) -> dict[str, Any]:
         try:
-            cfg = plugin_mgr.get_config(plugin_id)
+            cfg = plugin_mgr.public_config(plugin_id)
             return {"ok": True, "plugin_id": plugin_id, "config": cfg}
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到此连接器。") from None
+        except Exception:
+            raise HTTPException(400, "无法读取配置，请检查连接器文件。") from None
 
     @router.post("/api/plugins/{plugin_id}/config")
     def plugins_save_config(plugin_id: str, body: PluginConfigIn) -> dict[str, Any]:
@@ -12914,17 +12919,20 @@ def build_channels_and_vault_router(
                 "articles_default_shareable", "allow_sessions", "session_tiers"} & body.config.keys():
             _retired_access_control()
         try:
-            saved = plugin_mgr.save_config(plugin_id, body.config)
+            if body.clear_secrets:
+                saved = plugin_mgr.save_config(plugin_id, body.config, clear_secrets=body.clear_secrets)
+            else:
+                saved = plugin_mgr.save_config(plugin_id, body.config)
             _invalidate_plugin_caches()
             return {"ok": True, "plugin_id": plugin_id, "config": saved}
         except sqlite3.OperationalError:
             raise
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError:
+            raise HTTPException(404, "未找到此连接器。") from None
         except ScopeError as exc:
             raise HTTPException(422, detail={"code": "invalid_scope", "field": exc.key}) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            raise HTTPException(400, "配置未保存，请核对输入或先修复本机配置。") from None
 
     @router.post("/api/plugins/{plugin_id}/daemon/start")
     def plugins_daemon_start(plugin_id: str, request: Request) -> dict[str, Any]:
@@ -12932,12 +12940,12 @@ def build_channels_and_vault_router(
             res = plugin_mgr.start_daemon(plugin_id, workbench_url=_resolve_workbench_url(request))
             _invalidate_plugin_caches(invalidate_procs=True)
             return res
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError:
+            raise HTTPException(403, "请先启用连接器并核对本机权限。") from None
+        except FileNotFoundError:
+            raise HTTPException(404, "找不到后台程序，请检查连接器安装。") from None
+        except Exception:
+            raise HTTPException(400, "启动失败，请检查连接器配置。") from None
 
     @router.post("/api/plugins/{plugin_id}/daemon/stop")
     def plugins_daemon_stop(plugin_id: str) -> dict[str, Any]:
@@ -12986,12 +12994,12 @@ def build_channels_and_vault_router(
                 _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
                 _invalidate_pulse_cache(sources=None, has_updates_or_deletes=True)
             return res
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except (FileNotFoundError, KeyError) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError:
+            raise HTTPException(403, "请先启用连接器并核对本机权限。") from None
+        except (FileNotFoundError, KeyError):
+            raise HTTPException(404, "找不到该操作，请检查连接器安装。") from None
+        except Exception:
+            raise HTTPException(400, "执行失败，请检查连接器配置。") from None
 
     router.vault_store = vault  # type: ignore[attr-defined]
     router.vault_broker = broker  # type: ignore[attr-defined]
