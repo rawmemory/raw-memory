@@ -1961,7 +1961,7 @@ class ClipContextCollector:
             and not (self.intercept_api_keys and has_proposal_target and prev_frozen_has_unproposed)
             and isinstance(prev_frozen_count, int)
             and not isinstance(prev_frozen_count, bool)
-            and 0 < prev_frozen_count <= len(resolved_chunks)
+            and 0 < prev_frozen_count <= len(resolved_chunks) - self.max_checkpoint_chunks
             and isinstance(prev_frozen_sig, str)
             and bool(re.fullmatch(r"[a-f0-9]{64}", prev_frozen_sig))
             and isinstance(prev_frozen_item_count, int)

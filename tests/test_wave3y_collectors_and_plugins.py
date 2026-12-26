@@ -1077,6 +1077,57 @@ def test_clipcontext_frozen_prefix_prevents_thrashing_duplicate_proposals_and_mi
         assert r6.created == 1
         assert proposed_ids == ["sec-0"]
 
+        # Rev 7: manifest shrinks by removing newest chunk c6 (7 -> 6 chunks, frozen_prefix_count 3 -> 2)
+        # MUST NOT retain stale frozen_prefix_item_count or fail on subsequent Rev 8 edit!
+        chunks_shrunk = {k: v for k, v in chunks.items() if k != "c6.jsonl"}
+        _write_manifest(7, chunks_shrunk)
+        r7 = run_collector(col, sink, cps)
+        assert r7.status == "ok"
+        assert r7.revoked == 1  # clip-6 withdrawn cleanly
+        cp7 = cps.get(col.name, f"manifest:{manifest_path}")
+        assert cp7 is not None
+        assert cp7["cursor"]["frozen_prefix_count"] == 2
+        assert cp7["cursor"]["frozen_prefix_item_count"] == 4  # c0 (3 items) + c1 (1 item)
+        assert list(cp7["cursor"]["chunk_counts"].keys()) == ["c2.jsonl", "c3.jsonl", "c4.jsonl", "c5.jsonl"]
+
+        # Rev 8: normal edit to c5 succeeds cleanly (no Clipboard item count mismatch!)
+        chunks_rev8 = {**chunks_shrunk, "c5.jsonl": [*chunks_shrunk["c5.jsonl"], _mk("clip-5d", "five-d")]}
+        _write_manifest(8, chunks_rev8)
+        r8 = run_collector(col, sink, cps)
+        assert r8.status == "ok"
+        assert r8.created == 1
+        assert proposed_ids == ["sec-0"]
+
+        # Rev 9: increasing `max_checkpoint_chunks` (4 -> 5) cleanly shrinks frozen prefix (2 -> 1)
+        # with exact frozen_prefix_item_count and zero subsequent mismatch!
+        col_wider = ClipContextCollector(
+            snapshot_path=tmp_path / "missing_snapshot.json",
+            raw_manifest_path=manifest_path,
+            check_producer_health=False,
+            max_checkpoint_chunks=5,
+            api_key_proposer=lambda payload: {"ok": True},
+        )
+        monkeypatch.setattr(col_wider, "inspect_and_divert_item", _spy_divert)
+        chunks_rev9 = {**chunks_rev8, "c5.jsonl": [*chunks_rev8["c5.jsonl"], _mk("clip-5e", "five-e")]}
+        _write_manifest(9, chunks_rev9)
+        r9 = run_collector(col_wider, sink, cps)
+        assert r9.status == "ok"
+        assert r9.created == 1
+        cp9 = cps.get(col_wider.name, f"manifest:{manifest_path}")
+        assert cp9 is not None
+        assert cp9["cursor"]["frozen_prefix_count"] == 1
+        assert cp9["cursor"]["frozen_prefix_item_count"] == 3  # c0 only (3 items)
+        assert list(cp9["cursor"]["chunk_counts"].keys()) == ["c1.jsonl", "c2.jsonl", "c3.jsonl", "c4.jsonl", "c5.jsonl"]
+        assert proposed_ids == ["sec-0"]
+
+        # Rev 10: follow-up edit under wider cap stays 100% consistent!
+        chunks_rev10 = {**chunks_rev9, "c5.jsonl": [*chunks_rev9["c5.jsonl"], _mk("clip-5f", "five-f")]}
+        _write_manifest(10, chunks_rev10)
+        r10 = run_collector(col_wider, sink, cps)
+        assert r10.status == "ok"
+        assert r10.created == 1
+        assert proposed_ids == ["sec-0"]
+
 
 # ===========================================================================
 # 4. P1-3: Browser DB Disk/Size Guard & ActivityWatch SSRF/Encoding/Read Caps
