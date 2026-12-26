@@ -11,14 +11,18 @@ Design goals:
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
+import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -111,21 +115,116 @@ class _LoopbackOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _SafeExternalRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse non-HTTP(S) redirects and cross-origin Authorization leaks on external URLs."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if any(ch in resolved for ch in "\r\n\x00") or _url_origin_tuple(resolved) is None:
+            raise urllib.error.HTTPError(
+                resolved, code, "Refusing non-HTTP(S) redirect", headers, fp
+            )
+        if req.has_header("Authorization") and _url_origin_tuple(req.full_url) != _url_origin_tuple(
+            resolved
+        ):
+            raise urllib.error.HTTPError(
+                resolved, code, "Refusing cross-origin Authorization redirect", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 _DIRECT_LOOPBACK_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     _LoopbackOnlyRedirectHandler(),
 )
+_ORIG_URLOPEN = urllib.request.urlopen
+
+MAX_HUB_HTTP_RESPONSE_BYTES: int = 8 * 1024 * 1024  # 8 MiB
+MAX_SPOOL_BYTES: int = 32 * 1024 * 1024  # 32 MiB per collector offline spool
+MAX_SPOOL_LINE_BYTES: int = 4 * 1024 * 1024  # 4 MiB per spooled event line
+MIN_SPOOL_FREE_DISK_BYTES: int = 256 * 1024 * 1024  # 256 MiB free-disk floor before spool append
+_SPOOL_DRAIN_BATCH_MAX_BYTES: int = 8 * 1024 * 1024  # 8 MiB per drained batch
+_SPOOL_ATOMIC_HEADROOM_BYTES: int = 1024 * 1024  # 1 MiB headroom above remaining size for atomic swap
+DEFAULT_JSONL_MAX_LINE_BYTES: int = 4 * 1024 * 1024  # 4 MiB per JSONL line
+DEFAULT_JSONL_MAX_BATCH_BYTES: int = 32 * 1024 * 1024  # 32 MiB per incremental JSONL batch
+_STREAM_CHUNK_BYTES: int = 65536
+
+
+def _validate_http_url(url: str) -> str:
+    """Validate that `url` is a well-formed `http://` or `https://` URL without control chars."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty http:// or https:// string")
+    if any(ch in url for ch in "\r\n\x00"):
+        raise ValueError("URL contains forbidden control characters")
+    if _url_origin_tuple(url) is None:
+        raise ValueError("Only valid http:// and https:// URLs are allowed")
+    return url
+
+
+def read_bounded_response(
+    resp: Any,
+    *,
+    max_bytes: int = MAX_HUB_HTTP_RESPONSE_BYTES,
+    chunk_size: int = _STREAM_CHUNK_BYTES,
+) -> bytes:
+    """Read an HTTP response body in bounded chunks, aborting before OOM if `max_bytes` is exceeded."""
+    limit = max(1, int(max_bytes))
+    step = max(1, int(chunk_size))
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        to_read = min(step, limit - total + 1)
+        try:
+            chunk = resp.read(to_read)
+        except TypeError:
+            if total != 0:
+                raise
+            chunk = resp.read()
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("Expected bytes from HTTP response stream") from None
+            if len(chunk) > limit:
+                raise ValueError(f"HTTP response exceeds maximum size ({limit} bytes)") from None
+            return bytes(chunk)
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise ValueError("Expected bytes from HTTP response stream")
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"HTTP response exceeds maximum size ({limit} bytes)")
+        chunks.append(bytes(chunk))
+    return b"".join(chunks)
 
 
 def open_loopback_aware(
-    req_or_url: str | urllib.request.Request, *, timeout: float
+    req_or_url: str | urllib.request.Request,
+    *,
+    timeout: float,
+    loopback_only: bool = False,
 ) -> Any:
-    """Bypass env/system proxies for loopback HTTP(S) URLs while refusing off-loopback redirects."""
+    """Validate HTTP(S) URLs, bypass proxies for loopback, and guard against unsafe redirects."""
     raw_url = (
         req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else req_or_url
     )
+    _validate_http_url(raw_url)
     if is_loopback_url(raw_url):
         return _DIRECT_LOOPBACK_OPENER.open(req_or_url, timeout=timeout)
+    if loopback_only:
+        raise ValueError("Refusing non-loopback URL")
+    if urllib.request.urlopen is _ORIG_URLOPEN:
+        return urllib.request.build_opener(_SafeExternalRedirectHandler()).open(
+            req_or_url, timeout=timeout
+        )
     return urllib.request.urlopen(req_or_url, timeout=timeout)
 
 
@@ -571,14 +670,36 @@ class HttpHubSink:
         spool_dir: Path | None = None,
         batch_size: int = 100,
         timeout_seconds: float = 15.0,
+        max_spool_bytes: int | None = None,
+        min_free_disk_bytes: int | None = None,
     ):
         self.hub_url = hub_url.rstrip("/")
         self.owner_token = owner_token
         self.spool_dir = spool_dir
         self.batch_size = max(1, min(batch_size, 500))
         self.timeout_seconds = timeout_seconds
+        self._max_spool_bytes = (
+            max(1, int(max_spool_bytes)) if max_spool_bytes is not None else None
+        )
+        self._min_free_disk_bytes = (
+            max(0, int(min_free_disk_bytes)) if min_free_disk_bytes is not None else None
+        )
         if self.spool_dir is not None:
             self.spool_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def _effective_max_spool_bytes(self) -> int:
+        return (
+            self._max_spool_bytes
+            if self._max_spool_bytes is not None
+            else max(1, int(MAX_SPOOL_BYTES))
+        )
+
+    def _effective_min_free_disk_bytes(self) -> int:
+        return (
+            self._min_free_disk_bytes
+            if self._min_free_disk_bytes is not None
+            else max(0, int(MIN_SPOOL_FREE_DISK_BYTES))
+        )
 
     def _request_json(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -589,7 +710,9 @@ class HttpHubSink:
             f"{self.hub_url}{path}", data=body, headers=headers, method=method
         )
         with open_loopback_aware(req, timeout=self.timeout_seconds) as resp:
-            raw = resp.read().decode("utf-8")
+            raw = read_bounded_response(
+                resp, max_bytes=MAX_HUB_HTTP_RESPONSE_BYTES
+            ).decode("utf-8")
             return json.loads(raw) if raw else {}
 
     def _spool_path(self, collector: str) -> Path | None:
@@ -598,12 +721,25 @@ class HttpHubSink:
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in collector)
         return self.spool_dir / f"{safe}.jsonl"
 
+    @staticmethod
+    def _has_queue_bytes(path: Path | None) -> bool:
+        if path is None:
+            return False
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("Unsafe offline queue path")
+        return st.st_size > 0
+
     def has_pending(self, collector: str, *, validate: bool = False) -> bool:
         with self._queue(collector) as path:
-            if path is None or not path.is_file():
+            if not self._has_queue_bytes(path):
                 return False
+            assert path is not None
             if validate:
-                self._queued(path)
+                self._validate_queue_stream(path)
             return True
 
     @contextmanager
@@ -619,43 +755,285 @@ class HttpHubSink:
             yield path
 
     @staticmethod
-    def _queued(path: Path) -> list[str]:
+    def _validate_queue_line(raw_line: bytes) -> str:
+        if len(raw_line) > MAX_SPOOL_LINE_BYTES:
+            raise ValueError("Invalid offline queue, original preserved")
+        try:
+            text = raw_line.rstrip(b"\n").decode("utf-8")
+        except UnicodeError:
+            raise ValueError("Invalid offline queue, original preserved") from None
+        if not text.strip():
+            return ""
+        try:
+            RawEventIn.model_validate_json(text)
+        except ValueError:
+            raise ValueError("Invalid offline queue, original preserved") from None
+        return text
+
+    @classmethod
+    def _validate_queue_stream(cls, path: Path) -> int:
+        """Stream-validate every line in `path` using O(1) RAM without modifying the file."""
+        count = 0
+        with _open_regular_readonly(path) as (fh, _st):
+            while True:
+                raw_line = fh.readline(MAX_SPOOL_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > MAX_SPOOL_LINE_BYTES:
+                    raise ValueError("Invalid offline queue, original preserved")
+                if cls._validate_queue_line(raw_line):
+                    count += 1
+        return count
+
+    @classmethod
+    def _validate_trailing_record(cls, path: Path) -> None:
+        """Validate ONLY the final non-LF-terminated record in O(1) instead of reloading the spool."""
+        with _open_regular_readonly(path) as (fh, st):
+            size = st.st_size
+            if size <= 0:
+                return
+            scan_bytes = min(size, MAX_SPOOL_LINE_BYTES + 1)
+            fh.seek(size - scan_bytes)
+            tail = fh.read(scan_bytes)
+            nl_idx = tail.rfind(b"\n")
+            if nl_idx >= 0:
+                last_line = tail[nl_idx + 1 :]
+            else:
+                if scan_bytes < size:
+                    raise ValueError("Invalid offline queue, original preserved")
+                last_line = tail
+            if last_line.strip():
+                cls._validate_queue_line(last_line)
+
+    @classmethod
+    def _queued(cls, path: Path) -> list[str]:
         # U+2028 is valid inside a JSON string. Only LF separates records.
-        lines = [s for s in path.read_text(encoding="utf-8").split("\n") if s.strip()]
-        for line in lines:
-            try:
-                RawEventIn.model_validate_json(line)
-            except ValueError:
-                raise ValueError("Invalid offline queue, original preserved") from None
+        lines: list[str] = []
+        with _open_regular_readonly(path) as (fh, _st):
+            while True:
+                raw_line = fh.readline(MAX_SPOOL_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > MAX_SPOOL_LINE_BYTES:
+                    raise ValueError("Invalid offline queue, original preserved")
+                validated = cls._validate_queue_line(raw_line)
+                if validated:
+                    lines.append(validated)
         return lines
 
     def _append_queue(self, path: Path, events: list[RawEventIn]) -> None:
         # A valid last record without LF must not merge with the next JSON
         # object. A torn record is never silently overwritten or skipped.
         separator = False
-        if path.is_file() and path.stat().st_size:
-            with path.open("rb") as old:
-                old.seek(-1, os.SEEK_END)
-                separator = old.read(1) != b"\n"
-            if separator:
-                self._queued(path)
+        current_size = 0
+        try:
+            with _open_regular_readonly(path) as (old, st):
+                current_size = st.st_size
+                if current_size > 0:
+                    old.seek(-1, os.SEEK_END)
+                    separator = old.read(1) != b"\n"
+        except FileNotFoundError:
+            current_size = 0
+            separator = False
+        if separator:
+            self._validate_trailing_record(path)
+
+        serialized = "".join(
+            json.dumps(ev.model_dump(exclude_none=True), ensure_ascii=False) + "\n"
+            for ev in events
+        )
+        if separator:
+            serialized = "\n" + serialized
+        payload_bytes = serialized.encode("utf-8")
+
+        max_spool = self._effective_max_spool_bytes()
+        if current_size + len(payload_bytes) > max_spool:
+            raise OSError(
+                errno.ENOSPC,
+                f"Offline spool exceeds maximum size ({max_spool} bytes)",
+            )
+        min_free = self._effective_min_free_disk_bytes()
+        free_bytes = shutil.disk_usage(path.parent).free
+        if free_bytes < min_free + len(payload_bytes):
+            raise OSError(
+                errno.ENOSPC,
+                "Insufficient free disk space for offline spool",
+            )
+
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as fh:
+        fd = os.open(path, flags, 0o600)
+        try:
+            st_out = os.fstat(fd)
+            if not stat.S_ISREG(st_out.st_mode):
+                raise OSError("Unsafe offline queue path")
             if hasattr(os, "fchmod"):
-                os.fchmod(fh.fileno(), 0o600)
-            if separator:
-                fh.write("\n")
-            for ev in events:
-                fh.write(json.dumps(ev.model_dump(exclude_none=True), ensure_ascii=False) + "\n")
+                os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "ab")
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            raise
+        with fh:
+            fh.write(payload_bytes)
             fh.flush()
             os.fsync(fh.fileno())
 
     @staticmethod
-    def _replace_queue(path: Path, lines: list[str]) -> None:
-        if lines:
-            atomic_write_text(path, "\n".join(lines) + "\n", mode=0o600)
-        else:
+    def _clear_queue_file(path: Path) -> None:
+        try:
             path.unlink(missing_ok=True)
+            return
+        except OSError:
+            pass
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("Unsafe offline queue path")
+            os.ftruncate(fd, 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _rewrite_queue_inplace(path: Path, data: bytes) -> None:
+        """Shrink/overwrite `path` in place without allocating a 2x temp file on ENOSPC."""
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("Unsafe offline queue path")
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            os.lseek(fd, 0, os.SEEK_SET)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(errno.EIO, "Short write during in-place spool compaction")
+                written += n
+            os.ftruncate(fd, len(data))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _compact_queue_prefix(cls, path: Path, consumed_offset: int) -> None:
+        """Drop `[0:consumed_offset]` from `path`, falling back to 0-extra-byte in-place shift on ENOSPC."""
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("Unsafe offline queue path")
+        if consumed_offset <= 0:
+            return
+        if consumed_offset >= st.st_size:
+            cls._clear_queue_file(path)
+            return
+        remaining = st.st_size - consumed_offset
+
+        # Prefer crash-atomic temp-file swap when disk has clear headroom.
+        use_atomic = False
+        with suppress(OSError):
+            use_atomic = shutil.disk_usage(path.parent).free >= (
+                remaining + _SPOOL_ATOMIC_HEADROOM_BYTES
+            )
+        if use_atomic:
+            tmp_path: Path | None = None
+            try:
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(tmp_fd, 0o600)
+                    dst_fh = os.fdopen(tmp_fd, "wb")
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(tmp_fd)
+                    raise
+                with _open_regular_readonly(path) as (src_fh, _src_st), dst_fh:
+                    src_fh.seek(consumed_offset)
+                    while True:
+                        chunk = src_fh.read(_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+                    os.fsync(dst_fh.fileno())
+                os.replace(tmp_path, path)
+                tmp_path = None
+                return
+            except OSError as exc:
+                if tmp_path is not None:
+                    with suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                if exc.errno != errno.ENOSPC:
+                    raise
+
+        # Zero-extra-space in-place forward shift: read_pos >= write_pos so overlap is safe.
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError("Unsafe offline queue path")
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            read_pos = consumed_offset
+            write_pos = 0
+            while read_pos < fst.st_size:
+                os.lseek(fd, read_pos, os.SEEK_SET)
+                buf = os.read(fd, _STREAM_CHUNK_BYTES)
+                if not buf:
+                    break
+                os.lseek(fd, write_pos, os.SEEK_SET)
+                view = memoryview(buf)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(errno.EIO, "Short write during in-place spool compaction")
+                    written += n
+                read_pos += len(buf)
+                write_pos += len(buf)
+            os.ftruncate(fd, write_pos)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _replace_queue(cls, path: Path, lines: list[str]) -> None:
+        if not lines:
+            cls._clear_queue_file(path)
+            return
+        content = "\n".join(lines) + "\n"
+        encoded = content.encode("utf-8")
+        current_size = 0
+        with suppress(OSError):
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode):
+                current_size = st.st_size
+        use_atomic = True
+        with suppress(OSError):
+            if (
+                current_size >= len(encoded)
+                and shutil.disk_usage(path.parent).free < len(encoded) + _SPOOL_ATOMIC_HEADROOM_BYTES
+            ):
+                use_atomic = False
+        if use_atomic:
+            try:
+                atomic_write_text(path, content, mode=0o600)
+                return
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC or current_size < len(encoded):
+                    raise
+        cls._rewrite_queue_inplace(path, encoded)
 
     def _post_events(self, events: list[dict[str, Any]]) -> dict[str, int]:
         res = self._request_json("POST", "/api/v2/events/batch", {"events": events})
@@ -668,34 +1046,100 @@ class HttpHubSink:
     def drain_spool(self, collector: str) -> int:
         return self.replay_spool(collector)[0]
 
+    def _stream_drain_queue(self, path: Path) -> int:
+        """Stream-drain `path` in bounded batches with O(batch_size) RAM and ENOSPC-safe compaction."""
+        drained = 0
+        consumed_offset = 0
+        eof_reached = False
+        validation_error: ValueError | None = None
+
+        with _open_regular_readonly(path) as (fh, st):
+            if st.st_size <= 0:
+                eof_reached = True
+            else:
+                while True:
+                    batch_events: list[dict[str, Any]] = []
+                    batch_bytes = 0
+                    batch_end_offset = consumed_offset
+                    hit_eof = False
+                    while len(batch_events) < self.batch_size:
+                        raw_line = fh.readline(MAX_SPOOL_LINE_BYTES + 1)
+                        if not raw_line:
+                            hit_eof = True
+                            break
+                        if len(raw_line) > MAX_SPOOL_LINE_BYTES:
+                            validation_error = ValueError(
+                                "Invalid offline queue, original preserved"
+                            )
+                            break
+                        try:
+                            validated = self._validate_queue_line(raw_line)
+                        except ValueError as exc:
+                            validation_error = exc
+                            break
+                        batch_end_offset += len(raw_line)
+                        if not validated:
+                            continue
+                        batch_events.append(json.loads(validated))
+                        batch_bytes += len(raw_line)
+                        if batch_bytes >= _SPOOL_DRAIN_BATCH_MAX_BYTES:
+                            break
+
+                    if validation_error is not None:
+                        break
+                    if not batch_events:
+                        if hit_eof:
+                            consumed_offset = batch_end_offset
+                            eof_reached = True
+                        break
+                    try:
+                        self._post_events(batch_events)
+                    except (OSError, ValueError, HTTPException):
+                        break
+                    drained += len(batch_events)
+                    consumed_offset = batch_end_offset
+                    if hit_eof:
+                        eof_reached = True
+                        break
+
+        if eof_reached:
+            self._clear_queue_file(path)
+        elif consumed_offset > 0:
+            self._compact_queue_prefix(path, consumed_offset)
+        if validation_error is not None:
+            raise validation_error
+        return drained
+
     def replay_spool(
         self, collector: str, prepare: Callable[[], Callable[[dict[str, Any]], bool]] | None = None,
     ) -> tuple[int, int]:
         """Return accepted and withdrawn counts. Reconcile every queued ID under the lock."""
         with self._queue(collector) as path:
-            if path is None or not path.is_file():
+            if not self._has_queue_bytes(path):
                 return 0, 0
+            assert path is not None
+            if prepare is None:
+                return self._stream_drain_queue(path), 0
             lines = self._queued(path)
             revoked = 0
-            if prepare:
-                is_current = prepare()
-                # A crash may leave a durable queue but no checkpoint. There
-                # may even have been a successful POST with a lost reply.
-                # Keep the original until the Hub confirms each withdrawal.
-                keep = []
-                stale = set()
-                for line in lines:
-                    event = json.loads(line)
-                    if is_current(event):
-                        keep.append(line)
-                    else:
-                        prov = event["provenance"]
-                        stale.add((event["source"], prov["connector"], prov["source_id"]))
-                for key in sorted(stale):
-                    revoked += int(self._post_withdrawal(*key))
-                if stale:
-                    self._replace_queue(path, keep)
-                    lines = keep
+            is_current = prepare()
+            # A crash may leave a durable queue but no checkpoint. There
+            # may even have been a successful POST with a lost reply.
+            # Keep the original until the Hub confirms each withdrawal.
+            keep = []
+            stale = set()
+            for line in lines:
+                event = json.loads(line)
+                if is_current(event):
+                    keep.append(line)
+                else:
+                    prov = event["provenance"]
+                    stale.add((event["source"], prov["connector"], prov["source_id"]))
+            for key in sorted(stale):
+                revoked += int(self._post_withdrawal(*key))
+            if stale:
+                self._replace_queue(path, keep)
+                lines = keep
             drained = 0
             for idx in range(0, len(lines), self.batch_size):
                 chunk = [json.loads(line) for line in lines[idx : idx + self.batch_size]]
@@ -715,7 +1159,7 @@ class HttpHubSink:
         with self._queue(collector) as path:
             for idx in range(0, len(events), self.batch_size):
                 # Never deliver a correction ahead of its older offline edition.
-                if path is None or not path.is_file():
+                if not self._has_queue_bytes(path):
                     chunk = events[idx : idx + self.batch_size]
                     try:
                         counts = self._post_events([ev.model_dump(exclude_none=True) for ev in chunk])
@@ -750,7 +1194,8 @@ class HttpHubSink:
         # withdrawal leaves the source checkpoint in place for retry.
         ids = set(source_ids)
         with self._queue(connector) as path:
-            if path is not None and path.is_file():
+            if self._has_queue_bytes(path):
+                assert path is not None
                 lines = self._queued(path)
                 keep = []
                 for line in lines:
@@ -812,23 +1257,44 @@ _ZSTD_KILL_WAIT_TIMEOUT_SECONDS = 2.0
 
 
 @contextmanager
+def _open_regular_readonly(path: Path) -> Iterator[tuple[Any, os.stat_result]]:
+    """Open a local regular file read-only without following symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular file: {path.name}")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    with fh:
+        yield fh, st
+
+
+@contextmanager
 def open_maybe_zstd(
     path: Path,
     *,
     wait_timeout: float = _ZSTD_WAIT_TIMEOUT_SECONDS,
     kill_timeout: float = _ZSTD_KILL_WAIT_TIMEOUT_SECONDS,
+    allow_early_close: bool = False,
 ) -> Iterator[Any]:
     if path.suffix not in {".zst", ".zstd"}:
-        with path.open("rb") as fh:
+        with _open_regular_readonly(path) as (fh, _st):
             yield fh
         return
-    with path.open("rb") as src:
+    with _open_regular_readonly(path) as (src, _st):
         proc = subprocess.Popen(
             ["zstd", "-dc"], stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
         assert proc.stdout is not None
         try:
             yield proc.stdout
+            if allow_early_close and proc.stdout.closed:
+                return
             try:
                 rc = proc.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
@@ -865,6 +1331,29 @@ class IncrementalJsonlBatch:
     unchanged: bool = False
     rotated: bool = False
     skipped_errors: int = 0
+    batch_limit_reached: bool = False
+
+
+def _discard_oversized_line(
+    stream: Any,
+    initial_bytes: int,
+    *,
+    discard_cap: int,
+) -> tuple[int, bool, bool]:
+    """Consume remainder of an oversized line in bounded chunks.
+
+    Returns `(total_bytes, found_newline, exceeded_cap)`.
+    """
+    consumed = initial_bytes
+    while consumed <= discard_cap:
+        step = min(_STREAM_CHUNK_BYTES, discard_cap - consumed + 1)
+        more = stream.readline(step)
+        if not more:
+            return consumed, False, False
+        consumed += len(more)
+        if more.endswith(b"\n"):
+            return consumed, True, False
+    return consumed, False, True
 
 
 def read_incremental_jsonl(
@@ -872,17 +1361,28 @@ def read_incremental_jsonl(
     checkpoint: dict[str, Any] | None = None,
     *,
     max_lines: int = 5000,
+    max_line_bytes: int = DEFAULT_JSONL_MAX_LINE_BYTES,
+    max_batch_bytes: int = DEFAULT_JSONL_MAX_BATCH_BYTES,
 ) -> IncrementalJsonlBatch:
     """Read only newly appended complete newline-terminated JSONL objects from `path`.
 
     Guarantees:
+    - Refuses symlinks, FIFOs, and non-regular files (`O_NOFOLLOW | O_NONBLOCK` + `S_ISREG`).
     - O(1) stat skip if `(inode, size, mtime_ns)` match checkpoint.
     - Never advances past a partially written trailing line lacking `\\n`.
+    - Enforces `max_lines`, `max_line_bytes`, and `max_batch_bytes` on both plain and `.zst`/`.zstd`.
     - Detects rotation/truncation (`inode` change or `size < byte_offset`) and cleanly
       re-reads from offset 0.
-    - Isolates individual malformed JSON lines (`skipped_errors`) instead of aborting.
+    - Isolates individual malformed or oversized JSON lines (`skipped_errors`) instead of aborting.
     """
-    st = path.stat()
+    eff_max_lines = max(1, int(max_lines))
+    eff_max_line_bytes = max(1, int(max_line_bytes))
+    eff_max_batch_bytes = max(1, int(max_batch_bytes))
+    oversized_discard_cap = max(eff_max_batch_bytes, eff_max_line_bytes * 4)
+
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"Refusing non-regular file: {path.name}")
     inode = st.st_ino
     size = st.st_size
     mtime_ns = st.st_mtime_ns
@@ -920,8 +1420,41 @@ def read_incremental_jsonl(
         records: list[tuple[int, dict[str, Any]]] = []
         skipped = 0
         line_no = 0
-        with open_maybe_zstd(path) as stream:
-            for line_no, raw_line in enumerate(stream, 1):
+        bytes_read = 0
+        batch_limit_reached = False
+        with open_maybe_zstd(path, allow_early_close=True) as stream:
+            while True:
+                if len(records) >= eff_max_lines or bytes_read >= eff_max_batch_bytes:
+                    batch_limit_reached = True
+                    stream.close()
+                    break
+                raw_line = stream.readline(eff_max_line_bytes + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > eff_max_line_bytes:
+                    if raw_line.endswith(b"\n"):
+                        consumed = len(raw_line)
+                        exceeded_cap = False
+                    else:
+                        consumed, _found_nl, exceeded_cap = _discard_oversized_line(
+                            stream,
+                            len(raw_line),
+                            discard_cap=max(1, eff_max_batch_bytes - bytes_read),
+                        )
+                    bytes_read += consumed
+                    line_no += 1
+                    skipped += 1
+                    if exceeded_cap or bytes_read >= eff_max_batch_bytes:
+                        batch_limit_reached = True
+                        stream.close()
+                        break
+                    continue
+                if (records or skipped) and bytes_read + len(raw_line) > eff_max_batch_bytes:
+                    batch_limit_reached = True
+                    stream.close()
+                    break
+                bytes_read += len(raw_line)
+                line_no += 1
                 if not raw_line.strip():
                     continue
                 try:
@@ -941,29 +1474,64 @@ def read_incremental_jsonl(
             unchanged=False,
             rotated=bool(checkpoint),
             skipped_errors=skipped,
+            batch_limit_reached=batch_limit_reached,
         )
-
-    rotated = False
-    start_offset = cp_offset
-    line_no = cp_line_no
-    if not checkpoint or cp_inode != inode or size < cp_offset:
-        rotated = bool(checkpoint)
-        start_offset = 0
-        line_no = 0
 
     records = []
     skipped = 0
-    cursor_offset = start_offset
-    with path.open("rb") as fh:
+    bytes_read = 0
+    batch_limit_reached = False
+    with _open_regular_readonly(path) as (fh, opened_st):
+        inode = opened_st.st_ino
+        size = opened_st.st_size
+        mtime_ns = opened_st.st_mtime_ns
+        rotated = False
+        start_offset = cp_offset
+        line_no = cp_line_no
+        if not checkpoint or cp_inode != inode or size < cp_offset:
+            rotated = bool(checkpoint)
+            start_offset = 0
+            line_no = 0
+        cursor_offset = start_offset
         fh.seek(start_offset)
-        while len(records) < max_lines:
-            raw_line = fh.readline()
+        while True:
+            if len(records) >= eff_max_lines or bytes_read >= eff_max_batch_bytes:
+                batch_limit_reached = cursor_offset < size
+                break
+            raw_line = fh.readline(eff_max_line_bytes + 1)
             if not raw_line:
                 break
+            if len(raw_line) > eff_max_line_bytes:
+                if raw_line.endswith(b"\n"):
+                    consumed = len(raw_line)
+                    found_nl = True
+                    exceeded_cap = False
+                else:
+                    consumed, found_nl, exceeded_cap = _discard_oversized_line(
+                        fh,
+                        len(raw_line),
+                        discard_cap=oversized_discard_cap,
+                    )
+                if exceeded_cap:
+                    raise ValueError(
+                        f"JSONL line exceeds maximum size ({eff_max_line_bytes} bytes) without newline"
+                    )
+                if not found_nl:
+                    # Guard against partial concurrent writes even on oversized trailing lines.
+                    break
+                cursor_offset += consumed
+                bytes_read += consumed
+                line_no += 1
+                skipped += 1
+                continue
             # Guard against partial concurrent writes: only commit complete newline-terminated lines
             if not raw_line.endswith(b"\n"):
                 break
+            if (records or skipped) and bytes_read + len(raw_line) > eff_max_batch_bytes:
+                batch_limit_reached = True
+                break
             cursor_offset += len(raw_line)
+            bytes_read += len(raw_line)
             line_no += 1
             if not raw_line.strip():
                 continue
@@ -985,6 +1553,7 @@ def read_incremental_jsonl(
         unchanged=False,
         rotated=rotated,
         skipped_errors=skipped,
+        batch_limit_reached=batch_limit_reached,
     )
 
 

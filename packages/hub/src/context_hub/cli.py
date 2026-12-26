@@ -1515,6 +1515,15 @@ def _emit_paused(args: argparse.Namespace) -> None:
     print('{"paused":true,"items":[]}' if args.as_json else "Agent memory paused.")
 
 
+def _emit_remember_paused(args: argparse.Namespace) -> None:
+    from .agent_pause import paused_result
+
+    if args.as_json:
+        print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
+    else:
+        print("[paused] Agent memory is paused.")
+
+
 def _emit_agent_read(args: argparse.Namespace, text: str, **kwargs: Any) -> None:
     if is_agent_injection_paused(args.data_dir):
         _emit_paused(args)
@@ -1855,6 +1864,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
     if args.command == "remember":
         root = Path(args.data_dir).expanduser()
+        if is_agent_injection_paused(root):
+            _emit_remember_paused(args)
+            return 0
+
         title = (args.title or "").strip()
         body = (args.body or "").strip()
         quote = (args.quote or "").strip() or None
@@ -1874,52 +1887,54 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 print(f"Error: {err}", file=sys.stderr)
             return 1
 
-        if args.dry_run and is_agent_injection_paused(root):
-            from .agent_pause import paused_result
-
-            if args.as_json:
-                print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
-            else:
-                print("[paused] Agent memory reads are paused.")
-            return 0
-
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
-        from .privacy import redact_agent_payload
+        from .privacy import redact_agent_payload, redact_sensitive_text
 
         store = HubStore(root)
         try:
             if is_markdown_memory_active(root):
                 if args.dry_run:
-                    preview = {
-                        "ok": True,
-                        **remember_to_markdown(
-                            store,
-                            title=title,
-                            body=body,
-                            kind=args.kind,
-                            project=args.project,
-                            tags=args.tags,
-                            evidence_ids=ev_ids or None,
-                            source_quote=quote,
-                            replace_memory_id=args.replace_memory_id,
-                            author="agent-cli",
-                            dry_run=True,
-                        ),
-                    }
+                    preview = redact_agent_payload(
+                        {
+                            "ok": True,
+                            **remember_to_markdown(
+                                store,
+                                title=title,
+                                body=body,
+                                kind=args.kind,
+                                project=args.project,
+                                tags=args.tags,
+                                evidence_ids=ev_ids or None,
+                                source_quote=quote,
+                                replace_memory_id=args.replace_memory_id,
+                                author="agent-cli",
+                                dry_run=True,
+                            ),
+                        }
+                    )
                     if is_agent_injection_paused(root):
-                        from .agent_pause import paused_result
-
-                        if args.as_json:
-                            print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
-                        else:
-                            print("[paused] Agent memory reads are paused.")
+                        _emit_remember_paused(args)
                         return 0
                     if args.as_json:
                         print(json.dumps(preview, ensure_ascii=False, indent=2))
                     else:
-                        print(f"[dry-run] Would save ({args.kind}) {title}: {_compact_snip(body, 140)}")
-                        for s in preview.get("similar_existing") or []:
-                            print(f"    - [{s.get('id', '')}] {s.get('title', '')}")
+                        redacted_ws = preview.get("would_save") or {}
+                        redacted_similar = preview.get("similar_existing") or []
+                        safe_title = str(
+                            redacted_ws.get("title") or redact_sensitive_text(title)[0]
+                        )
+                        safe_body = str(
+                            redacted_ws.get("body") or redact_sensitive_text(body)[0]
+                        )
+                        print(
+                            f"[dry-run] Would save ({redacted_ws.get('kind', args.kind)}) {safe_title}: "
+                            f"{_compact_snip(safe_body, 140)}"
+                        )
+                        if redacted_similar:
+                            if preview.get("conflict_hint"):
+                                print(f"  Warning: {preview['conflict_hint']}")
+                            for s in redacted_similar:
+                                print(f"    - [{s.get('id', '')}] {s.get('title', '')}")
                     return 0
 
                 res = remember_to_markdown(
@@ -1972,21 +1987,22 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     }
                 )
                 if is_agent_injection_paused(root):
-                    from .agent_pause import paused_result
-
-                    if args.as_json:
-                        print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
-                    else:
-                        print("[paused] Agent memory reads are paused.")
+                    _emit_remember_paused(args)
                     return 0
                 if args.as_json:
                     print(json.dumps(preview, ensure_ascii=False, indent=2))
                 else:
                     redacted_ws = preview.get("would_save") or {}
                     redacted_similar = preview.get("similar_existing") or []
+                    safe_title = str(
+                        redacted_ws.get("title") or redact_sensitive_text(title)[0]
+                    )
+                    safe_body = str(
+                        redacted_ws.get("body") or redact_sensitive_text(body)[0]
+                    )
                     print(
-                        f"[dry-run] Would save ({args.kind}) {redacted_ws.get('title', title)}: "
-                        f"{_compact_snip(str(redacted_ws.get('body', body)), 140)}"
+                        f"[dry-run] Would save ({args.kind}) {safe_title}: "
+                        f"{_compact_snip(safe_body, 140)}"
                     )
                     if redacted_similar:
                         print(f"  Warning: {preview.get('conflict_hint', conflict_hint)}")
@@ -2007,24 +2023,33 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     allow_local_only=False,
                 )
         except HubStoreError as exc:
+            if is_agent_injection_paused(root):
+                _emit_remember_paused(args)
+                return 0
+            safe_err = redact_sensitive_text(str(exc))[0]
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                print(json.dumps({"ok": False, "error": safe_err}, ensure_ascii=False, indent=2))
             else:
-                print(f"Error: {exc}", file=sys.stderr)
+                print(f"Error: {safe_err}", file=sys.stderr)
             return exit_code
         finally:
             store.close()
 
+        if is_agent_injection_paused(root):
+            _emit_remember_paused(args)
+            return 0
+        safe_res = redact_agent_payload({"ok": True, **res})
         if args.as_json:
-            print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
+            print(json.dumps(safe_res, ensure_ascii=False, indent=2))
         else:
-            mem = res.get("memory") or {}
-            print(f"Saved memory [{mem.get('id', '')}] ({mem.get('kind', args.kind)}): {mem.get('title', title)}")
-            if res.get("replaced_memory_id"):
-                print(f"  Superseded: {res['replaced_memory_id']}")
-            if res.get("conflict_hint"):
-                print(f"  Note: {res['conflict_hint']}")
+            mem = safe_res.get("memory") or {}
+            safe_title = str(mem.get("title") or redact_sensitive_text(title)[0])
+            print(f"Saved memory [{mem.get('id', '')}] ({mem.get('kind', args.kind)}): {safe_title}")
+            if safe_res.get("replaced_memory_id"):
+                print(f"  Superseded: {safe_res['replaced_memory_id']}")
+            if safe_res.get("conflict_hint"):
+                print(f"  Note: {safe_res['conflict_hint']}")
         return 0
 
     if args.command == "agent":
@@ -2138,21 +2163,27 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
     if args.command == "curate-prompt":
         from .curation_rules import build_curator_prompt
+        from .privacy import redact_sensitive_text
 
         print(
-            build_curator_prompt(
-                curator_agent=args.agent, project=args.project, limit=args.limit
-            )
+            redact_sensitive_text(
+                build_curator_prompt(
+                    curator_agent=args.agent, project=args.project, limit=args.limit
+                )
+            )[0]
         )
         return 0
 
     if args.command == "dream-prompt":
         from .curation_rules import build_dream_prompt
+        from .privacy import redact_sensitive_text
 
         print(
-            build_dream_prompt(
-                curator_agent=args.agent, project=args.project, limit=args.limit
-            )
+            redact_sensitive_text(
+                build_dream_prompt(
+                    curator_agent=args.agent, project=args.project, limit=args.limit
+                )
+            )[0]
         )
         return 0
 
@@ -2557,20 +2588,38 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         finally:
             repair_store.close()
         return 0
+    if args.command == "dream-status" and is_agent_injection_paused(args.data_dir):
+        from .agent_pause import paused_result
+
+        print(json.dumps(paused_result(), ensure_ascii=False, indent=2))
+        return 0
+    if (
+        args.command == "relations"
+        and args.relations_action == "query"
+        and not bool(args.include_local_only)
+        and is_agent_injection_paused(args.data_dir)
+    ):
+        from .agent_pause import paused_result
+
+        print(json.dumps(paused_result(), ensure_ascii=False, indent=2))
+        return 0
     store = HubStore(args.data_dir)
     try:
         if args.command == "dream-status":
-            print(
-                json.dumps(
-                    store.get_dream_status(
-                        min_hours=args.min_hours,
-                        min_pending_episodes=args.min_pending,
-                        agent=True,
-                    ),
-                    ensure_ascii=False,
-                    indent=2,
-                )
+            from .agent_pause import paused_result
+            from .privacy import redact_agent_payload
+
+            dream_st = store.get_dream_status(
+                min_hours=args.min_hours,
+                min_pending_episodes=args.min_pending,
+                agent=True,
             )
+            out_dream_st = (
+                paused_result()
+                if is_agent_injection_paused(args.data_dir)
+                else redact_agent_payload(dream_st)
+            )
+            print(json.dumps(out_dream_st, ensure_ascii=False, indent=2))
         elif args.command == "status":
             print(json.dumps(store.stats(), ensure_ascii=False, indent=2))
         elif args.command == "seed-demo":
@@ -2628,6 +2677,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
             act = args.relations_action
             if act == "query":
+                agent_mode = not bool(args.include_local_only)
                 res = store.query_relations(
                     project=args.project,
                     person=args.person,
@@ -2637,8 +2687,16 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     item_id=args.item_id,
                     include_superseded=not bool(args.active_only),
                     limit=args.limit,
-                    agent=not bool(args.include_local_only),
+                    agent=agent_mode,
                 )
+                if agent_mode:
+                    from .agent_pause import paused_result
+                    from .privacy import redact_agent_payload
+
+                    if is_agent_injection_paused(args.data_dir):
+                        res = paused_result()
+                    else:
+                        res = redact_agent_payload(res)
             elif act == "rebuild":
                 res = store.reconcile_relations()
             elif act == "registry":

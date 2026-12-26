@@ -14,8 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_pause import paused as is_agent_paused
-from .atomic_io import atomic_write_json, ensure_valid_tempdir, read_json_dict_safe
-from .cloud_files import local_file_stat
+from .atomic_io import atomic_write_json, backup_corrupt_file, ensure_valid_tempdir
 from .dream_runner import (
     DreamRunLock,
     _build_cli_invocation,
@@ -23,6 +22,7 @@ from .dream_runner import (
     _which_cli,
     is_capture_privacy_paused,
 )
+from .md_memory import MarkdownFileReadError, read_regular_text_bounded
 from .mobile_bridge import process_mobile_agent_inbox
 from .mobile_export import export_mobile_snapshot
 from .mobile_feedback import process_mobile_feedback_queues
@@ -30,6 +30,8 @@ from .mobile_grounding import verified_citations
 from .mobile_publish import assert_no_symlink
 from .models import now_ms
 from .store import HubStore, HubStoreError
+
+_MAX_MOBILE_SETTINGS_BYTES = 256 * 1024
 
 
 def configure_mobile_sync(
@@ -103,13 +105,30 @@ def _isolated_claude(prompt: str, pack: dict[str, Any]) -> str:
 
 def _settings(data: Path) -> dict[str, Any] | None:
     path = data / "mobile_sync.json"
-    if not path.exists() and not path.is_symlink():
+    try:
+        raw_text = read_regular_text_bounded(
+            path,
+            root=data,
+            max_bytes=_MAX_MOBILE_SETTINGS_BYTES,
+            reject_placeholder=True,
+            errors="strict",
+        )
+    except FileNotFoundError:
         explicit = os.environ.get("RAW_MEMORY_MOBILE_EXPORT_DIR", "").strip()
         return {"output_dir": explicit, "agent": "off", "max_days": 30} if explicit else None
-    if not local_file_stat(path):
-        raise ValueError("Invalid mobile settings file")
-    doc, is_corrupt = read_json_dict_safe(path)
-    if is_corrupt or not isinstance(doc, dict) or doc.get("schema_version") != 1:
+    except MarkdownFileReadError as exc:
+        raise ValueError("Invalid mobile settings file") from exc
+    except UnicodeDecodeError as exc:
+        backup_corrupt_file(path)
+        raise ValueError("Unknown mobile settings") from exc
+    try:
+        doc = json.loads(raw_text)
+    except (ValueError, RecursionError) as exc:
+        backup_corrupt_file(path)
+        raise ValueError("Unknown mobile settings") from exc
+    if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+        if not isinstance(doc, dict):
+            backup_corrupt_file(path)
         raise ValueError("Unknown mobile settings")
     if doc.get("enabled") is not True:
         return None
@@ -126,6 +145,18 @@ def _settings(data: Path) -> dict[str, Any] | None:
     return doc
 
 
+def _is_transient_snapshot_409(exc: HubStoreError) -> tuple[bool, bool]:
+    """Return ``(is_retryable, is_cloud_placeholder)`` for transient 409 export conflicts."""
+    if exc.status != 409:
+        return False, False
+    msg = str(exc).lower()
+    if "changed while preparing" in msg:
+        return True, False
+    if bool(getattr(exc, "transient_cloud_placeholder", False)) or "cloud placeholder" in msg:
+        return True, True
+    return False, False
+
+
 def export_mobile_snapshot_with_retry(
     store: HubStore,
     out: Path,
@@ -135,10 +166,11 @@ def export_mobile_snapshot_with_retry(
     retry_delay_s: float = 0.25,
     pre_attempt: Callable[[], bool] | None = None,
 ) -> dict[str, Any] | None:
-    """Retry transient 409 optimistic-concurrency conflicts and SQLite lock/busy errors while preserving snapshot consistency.
+    """Retry transient 409 snapshot/placeholder conflicts and SQLite lock/busy errors while preserving consistency.
 
     Returns ``None`` if ``pre_attempt()`` reports settings changed or privacy paused before a retry.
-    All other errors fail closed immediately without retrying.
+    All permanent conflicts (external edits, unmanaged/foreign files, hardlinks, malformed receipts,
+    or non-409 errors) fail closed immediately without retrying.
     """
     attempts = max(1, int(max_attempts))
     for attempt in range(attempts):
@@ -147,11 +179,16 @@ def export_mobile_snapshot_with_retry(
         try:
             return export_mobile_snapshot(store, out, max_days=max_days)
         except HubStoreError as exc:
-            is_transient = exc.status == 409 and "changed while preparing" in str(exc).lower()
+            is_transient, is_placeholder_delay = _is_transient_snapshot_409(exc)
             if not is_transient or attempt + 1 >= attempts:
                 raise
             if retry_delay_s > 0:
-                time.sleep(retry_delay_s)
+                delay = (
+                    min(2.0, retry_delay_s * (2**attempt))
+                    if is_placeholder_delay
+                    else retry_delay_s
+                )
+                time.sleep(delay)
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             is_lock = "locked" in msg or "busy" in msg

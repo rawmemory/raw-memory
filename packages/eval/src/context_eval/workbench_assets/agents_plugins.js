@@ -196,6 +196,9 @@ let _agentsAbortCtrl = null;
 let _pluginsAbortCtrl = null;
 let _connectorFeedsAbortCtrl = null;
 let _cmdkAbortCtrl = null;
+let _injectionPreviewSeq = 0;
+let _injectionPreviewAbortCtrl = null;
+let _registryPrefetchSeq = 0;
 
 function _apNextSeq(key) {
   if (typeof _nextReqSeq === "function") return _nextReqSeq(key);
@@ -208,14 +211,62 @@ function _apIsLatestSeq(key, seq) {
   return _AP_LOCAL_SEQ[key] === seq;
 }
 
+function _apFormatErrorDetail(rawDetail) {
+  if (typeof rawDetail === "string" && rawDetail.trim()) return rawDetail.trim();
+  if (Array.isArray(rawDetail)) {
+    const msgs = rawDetail
+      .map((item) => (item && typeof item === "object" ? (item.msg || item.message || "") : String(item || "")))
+      .map((s) => String(s || "").trim())
+      .filter(Boolean);
+    if (msgs.length) return msgs.join("；");
+  }
+  return "";
+}
+
+function _apErrMsg(err, fallback) {
+  const status = err && Number(err.status || 0);
+  const body = err && err.body && typeof err.body === "object" ? err.body : null;
+  const bodyDetail = body ? _apFormatErrorDetail(body.detail ?? body.error ?? body.message) : "";
+  if (bodyDetail) {
+    if (status && Array.isArray(body && body.detail)) return `${bodyDetail} (${status})`;
+    return bodyDetail;
+  }
+  if (err && typeof err.detail === "string" && err.detail.trim() && !err.detail.includes("[object Object]")) {
+    return err.detail.trim();
+  }
+  if (err && typeof err.message === "string" && err.message.trim() && !err.message.includes("[object Object]")) {
+    return err.message.trim();
+  }
+  if (status) return `${fallback || "请求失败"} (${status})`;
+  return fallback || "请求失败";
+}
+
 async function _apFetchJson(url, opts) {
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
   if (typeof fetchJsonChecked === "function") {
     return fetchJsonChecked(url, opts);
   }
-  const res = opts ? await fetch(url, opts) : await fetch(url);
+  let fetchOpts = opts;
+  if (opts && typeof opts === "object" && ("maxRetries" in opts || "maxRetryDelayMs" in opts)) {
+    const { maxRetries: _mr, maxRetryDelayMs: _md, ...rest } = opts;
+    fetchOpts = Object.keys(rest).length ? rest : undefined;
+  }
+  const res = fetchOpts ? await fetch(url, fetchOpts) : await fetch(url);
   if (!res || !res.ok) {
-    const err = new Error(`HTTP ${res ? res.status : 0}`);
-    err.status = res ? Number(res.status || 0) : 0;
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object")
+      ? _apFormatErrorDetail(body.detail ?? body.error ?? body.message)
+      : "";
+    const status = res ? Number(res.status || 0) : 0;
+    const err = new Error(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`);
+    err.status = status;
+    err.detail = detail;
+    err.body = body;
     throw err;
   }
   return res.json();
@@ -252,13 +303,11 @@ async function installAllDetectedAgents() {
   chub.installingAll = true;
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/local/install-all", {
+    const data = await _apFetchJson("/api/v1/connect/local/install-all", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "批量接入失败");
     const cnt = Number(data.installed_count || 0);
     const errs = Array.isArray(data.errors) ? data.errors : [];
     await loadAgents(true);
@@ -287,13 +336,11 @@ async function toggleCleanRoomPause() {
   renderAgents();
   try {
     const ep = isPaused ? "/api/v1/connect/local/resume" : "/api/v1/connect/local/pause";
-    const res = await fetch(ep, {
+    const data = await _apFetchJson(ep, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "操作失败");
     await loadAgents(true);
     if (isPaused) {
       const cnt = (data.restored_clients || []).length;
@@ -317,13 +364,11 @@ async function slimDownAgents(clientId, clientName) {
   renderAgents();
   try {
     const payload = clientId ? { client_id: clientId, all: false } : { all: true };
-    const res = await fetch("/api/v1/connect/local/slim-down", {
+    const data = await _apFetchJson("/api/v1/connect/local/slim-down", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "切换轻量模式失败");
     await loadAgents(true);
     const saved = Number(data.saved_tokens || 0);
     if (clientId) {
@@ -358,13 +403,11 @@ async function toggleAgentClientLayer(clientId, layer, nextVal) {
     } else if (layer === "rule") {
       body.rule = nextVal === "1";
     }
-    const res = await fetch("/api/v1/connect/local/layers", {
+    const data = await _apFetchJson("/api/v1/connect/local/layers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "更新分层失败");
     await loadAgents(true);
     if (layer === "mcp") chub.testProfile = nextVal === "brief" ? "brief" : "";
     const peers = Array.isArray(data.shared_rule_affected_peers) ? data.shared_rule_affected_peers : [];
@@ -383,21 +426,43 @@ async function toggleAgentClientLayer(clientId, layer, nextVal) {
 async function openClientInjectionPreview(clientId) {
   const chub = _getChubState();
   if (!clientId) return;
+  const seq = ++_injectionPreviewSeq;
+  if (_injectionPreviewAbortCtrl) {
+    try { _injectionPreviewAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _injectionPreviewAbortCtrl = ctrl;
   chub.injectionPreview = { loading: true, clientId, data: null, error: "" };
   renderAgents();
   try {
-    const res = await fetch(`/api/v1/connect/local/${encodeURIComponent(clientId)}/injection-preview`);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "读取注入原文失败");
+    const data = await _apFetchJson(
+      `/api/v1/connect/local/${encodeURIComponent(clientId)}/injection-preview`,
+      ctrl ? { signal: ctrl.signal } : {},
+    );
+    if (seq !== _injectionPreviewSeq || !chub.injectionPreview || chub.injectionPreview.clientId !== clientId) return;
     chub.injectionPreview = { loading: false, clientId, data, error: "" };
   } catch (err) {
-    chub.injectionPreview = { loading: false, clientId, data: null, error: String(err.message || err) };
+    if (
+      (err && err.name === "AbortError")
+      || seq !== _injectionPreviewSeq
+      || !chub.injectionPreview
+      || chub.injectionPreview.clientId !== clientId
+    ) return;
+    chub.injectionPreview = { loading: false, clientId, data: null, error: _apErrMsg(err, "读取注入原文失败") };
+  } finally {
+    if (_injectionPreviewAbortCtrl === ctrl) _injectionPreviewAbortCtrl = null;
   }
+  if (seq !== _injectionPreviewSeq || !chub.injectionPreview || chub.injectionPreview.clientId !== clientId) return;
   renderAgents();
 }
 
 function closeClientInjectionPreview() {
   const chub = _getChubState();
+  ++_injectionPreviewSeq;
+  if (_injectionPreviewAbortCtrl) {
+    try { _injectionPreviewAbortCtrl.abort(); } catch (_) {}
+    _injectionPreviewAbortCtrl = null;
+  }
   if (!chub.injectionPreview) return;
   chub.injectionPreview = null;
   renderAgents();
@@ -443,9 +508,8 @@ async function discoverAgentMemories() {
   chub.memoryImport = mi;
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/discover");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
+    const data = await _apFetchJson("/api/v1/connect/agent-memories/discover");
+    if (data && data.ok === false) {
       throw new Error(data.detail || data.error || "扫描其他 Agent 记忆失败");
     }
     const sel = {};
@@ -484,13 +548,12 @@ async function runAuthorizedAgentMemoryImport() {
   mi.error = "";
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/import", {
+    const data = await _apFetchJson("/api/v1/connect/agent-memories/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ authorized: true, source_keys: keys }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
+    if (data && data.ok === false) {
       throw new Error(data.detail || data.error || "导入失败");
     }
     mi.result = data;
@@ -665,7 +728,7 @@ async function startRemoteMcpServer() {
   chub.remoteBusy = true;
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/remote/start", {
+    const data = await _apFetchJson("/api/v1/connect/remote/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -673,8 +736,7 @@ async function startRemoteMcpServer() {
         custom_public_url: tunnelMode === "custom" ? customUrl : "",
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
+    if (data && data.ok === false) {
       throw new Error(data.detail || data.error || (data.status && data.status.last_error) || "启动云端入口失败");
     }
     if (data.status && chub.overview) {
@@ -698,13 +760,11 @@ async function stopRemoteMcpServer() {
   chub.remoteBusy = true;
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/remote/stop", {
+    const data = await _apFetchJson("/api/v1/connect/remote/stop", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "停止失败");
     if (data.status && chub.overview) {
       chub.overview.remote = { ...(chub.overview.remote || {}), ...data.status };
     }
@@ -740,7 +800,7 @@ async function mintRemoteMcpToken(presetId, presetName, scopesOverride) {
   chub.mintingPresetId = pid;
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/remote/token", {
+    const data = await _apFetchJson("/api/v1/connect/remote/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -749,9 +809,8 @@ async function mintRemoteMcpToken(presetId, presetName, scopesOverride) {
         scopes,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.token) {
-      throw new Error(data.detail || "生成访问密钥失败");
+    if (!data || !data.token) {
+      throw new Error((data && data.detail) || "生成访问密钥失败");
     }
     const rem = (chub.overview && chub.overview.remote) || {};
     chub.lastMintedToken = {
@@ -787,11 +846,9 @@ async function revokeRemoteMcpGrant(grantId, label) {
   chub.revokingGrantId = grantId;
   renderAgents();
   try {
-    const res = await fetch(`/api/v1/connect/remote/grants/${encodeURIComponent(grantId)}`, {
+    await _apFetchJson(`/api/v1/connect/remote/grants/${encodeURIComponent(grantId)}`, {
       method: "DELETE",
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "吊销失败");
     if (chub.lastMintedToken && chub.lastMintedToken.id === grantId) {
       chub.lastMintedToken = null;
     }
@@ -819,7 +876,7 @@ async function exportPortableContextBrief() {
   chub.briefLoading = true;
   renderAgents();
   try {
-    const res = await fetch("/api/v1/connect/brief/export", {
+    const data = await _apFetchJson("/api/v1/connect/brief/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -830,8 +887,6 @@ async function exportPortableContextBrief() {
         format,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "生成上下文包失败");
     chub.briefResult = data;
     const md = String(data.markdown || "");
     if (md) {
@@ -907,7 +962,7 @@ function _collectBriefProjects() {
 
 async function installAgentClient(clientId, name) {
   try {
-    const res = await fetch("/api/agents/install", {
+    const data = await _apFetchJson("/api/agents/install", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -918,8 +973,6 @@ async function installAgentClient(clientId, name) {
         install_hook: false,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "接入失败");
     await loadAgents(true);
     const tok = Number((data.client && data.client.token_bill && data.client.token_bill.startup_tokens) || 0);
     const modeLabel = data.mode === "brief" ? "只读简报 MCP（2 工具）"
@@ -932,30 +985,26 @@ async function installAgentClient(clientId, name) {
 
 async function uninstallAgentClient(clientId, name) {
   try {
-    const res = await fetch("/api/agents/uninstall", {
+    await _apFetchJson("/api/agents/uninstall", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ client_id: clientId }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "断开失败");
     await loadAgents(true);
     showToast(`已从 ${name} 清理 Raw Memory 接入层（原文件已保留备份）`);
   } catch (err) {
-    showToast("断开失败：" + String(err.message || err));
+    showToast("断开失败：" + _apErrMsg(err, "断开失败"));
   }
 }
 
 async function runAgentDreamReindex() {
   try {
-    const res = await fetch("/api/agents/dream/reindex", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "重建失败");
+    const data = await _apFetchJson("/api/agents/dream/reindex", { method: "POST" });
     await loadAgents(true);
     const lines = (data.dream_status && data.dream_status.memory_index_lines) || 0;
     showToast(`已重建快速记忆目录（当前 ${lines} / 200 行）`);
   } catch (err) {
-    showToast("重建失败：" + String(err.message || err));
+    showToast("重建失败：" + _apErrMsg(err, "重建失败"));
   }
 }
 
@@ -990,7 +1039,7 @@ async function runAgentHandshakeTest(scrollToPreview) {
     }
   }
   try {
-    const res = await fetch("/api/agents/test", {
+    const result = await _apFetchJson("/api/agents/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -999,7 +1048,6 @@ async function runAgentHandshakeTest(scrollToPreview) {
         profile,
       }),
     });
-    const result = await res.json();
     if (request !== chub.testRequest) return;
     STATE.agentsTest = { ...result, pack_preview: includePack ? result.pack_preview : null };
     if (STATE.agentsTest && STATE.agentsTest.ok) {
@@ -2378,10 +2426,9 @@ function renderAgents() {
 
 // ==================== Connector Hub & Community Marketplace (Obsidian / Magpie Style) ====================
 async function loadContextHealthForPlugins() {
+  if (typeof fetch !== "function") return;
   try {
-    const res = await fetch("/api/v2/context/health");
-    if (!res || !res.ok) return;
-    const data = await res.json().catch(() => null);
+    const data = await _apFetchJson("/api/v2/context/health");
     if (data && (data.dimensions || data.by_source || Array.isArray(data.sources))) {
       STATE.contextHealth = data;
       if (typeof CONTEXT_HEALTH_STATE !== "undefined" && CONTEXT_HEALTH_STATE) {
@@ -2440,30 +2487,32 @@ function _humanizeRegistryError(rawErr) {
 }
 
 async function prefetchSubscribedRegistries(forceRefresh) {
+  if (typeof fetch !== "function") return;
   const regs = ((STATE.plugins || {}).registries || []);
   if (!regs.length) return;
   if (!STATE.pluginRegistryErrors) STATE.pluginRegistryErrors = {};
   const targets = regs.filter(r => forceRefresh || !STATE.pluginRegistryCatalogs[r.url]);
   if (!targets.length) return;
+  const seq = ++_registryPrefetchSeq;
   STATE.pluginCatalogLoading = true;
   if (STATE.tab === "plugins") renderPlugins();
   await Promise.allSettled(
     targets.map(async r => {
       try {
         const qs = "url=" + encodeURIComponent(r.url) + (forceRefresh ? "&refresh=true" : "");
-        const res = await fetch("/api/plugins/registries/catalog?" + qs);
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data) {
+        const data = await _apFetchJson("/api/plugins/registries/catalog?" + qs, { maxRetries: 0 });
+        if (seq !== _registryPrefetchSeq) return;
+        if (data) {
           STATE.pluginRegistryCatalogs[r.url] = data;
           delete STATE.pluginRegistryErrors[r.url];
-        } else {
-          STATE.pluginRegistryErrors[r.url] = String((data && data.detail) || `HTTP ${res.status}`);
         }
       } catch (err) {
-        STATE.pluginRegistryErrors[r.url] = String((err && err.message) || err || "无法连接目录源");
+        if (seq !== _registryPrefetchSeq) return;
+        STATE.pluginRegistryErrors[r.url] = _apErrMsg(err, "无法连接目录源");
       }
     })
   );
+  if (seq !== _registryPrefetchSeq) return;
   STATE.pluginCatalogLoading = false;
   if (STATE.tab === "plugins") renderPlugins();
 }
@@ -2819,13 +2868,11 @@ async function toggleBuiltinModule(source, enabled) {
   const src = String(source || "").trim();
   if (!src) return;
   try {
-    const res = await fetch("/api/channels/builtin-modules", {
+    const data = await _apFetchJson("/api/channels/builtin-modules", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source: src, enabled: Boolean(enabled) }),
     });
-    const data = await _safePluginJson(res);
-    if (!res.ok) throw new Error(_pluginErrorDetail(data, `切换内置模块失败 (${res.status})`));
     if (Array.isArray(data.builtin_modules)) {
       if (STATE.plugins) STATE.plugins.builtin_modules = data.builtin_modules;
       if (STATE.channels) STATE.channels.builtin_modules = data.builtin_modules;
@@ -2844,18 +2891,16 @@ async function verifyPluginDirUi() {
   if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
   showToast("正在运行静态安全扫描与临时本地 Hub 双轮幂等检验…");
   try {
-    const resp = await fetch("/api/plugins/verify", {
+    const res = await _apFetchJson("/api/plugins/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir_path }),
     });
-    const res = await _safePluginJson(resp);
-    if (!resp.ok) throw new Error(_pluginErrorDetail(res, `检验请求失败 (${resp.status})`));
     STATE.pluginVerifyResult = res;
     renderPlugins();
     showToast(res.ok ? "✓ 规范自检全部通过" : "规范自检未通过，请查看下方门禁详情");
   } catch (err) {
-    showToast("检验失败：" + String((err && err.message) || err));
+    showToast("检验失败：" + _apErrMsg(err, "检验请求失败"));
   }
 }
 
@@ -2871,13 +2916,11 @@ async function uploadPluginPackage(input) {
       fr.readAsDataURL(file);
     });
     const content_b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
-    const res = await fetch("/api/plugins/install/upload", {
+    const data = await _apFetchJson("/api/plugins/install/upload", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ filename: file.name, content_b64 }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "安装失败");
     STATE.pluginsSub = "market";
     await reloadAll(false);
     showToast(`已安装连接器「${(data.plugin || {}).name || file.name}」`);
@@ -2896,13 +2939,11 @@ async function installPluginFromUrl(urlOverride, expectedSha256) {
   const payload = digest ? { url, expected_sha256: digest } : { url };
   showToast("正在获取并校验社区连接器…");
   try {
-    const res = await fetch("/api/plugins/install/url", {
+    const data = await _apFetchJson("/api/plugins/install/url", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "安装失败");
     if (inp) inp.value = "";
     STATE.pluginsSub = "market";
     await reloadAll(false);
@@ -2914,61 +2955,55 @@ async function installPluginFromUrl(urlOverride, expectedSha256) {
 
 async function togglePluginEnabled(pluginId, enabled) {
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/enable`, {
+    await _apFetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/enable`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled }),
     });
-    if (!res.ok) throw new Error("更新状态失败");
     await reloadAll(false);
     showToast(enabled ? "已启用该连接器" : "已停用该连接器");
   } catch (err) {
-    showToast(String(err.message || err));
+    showToast(_apErrMsg(err, "更新状态失败"));
   }
 }
 
 async function togglePluginPrivacy(pluginId, nextTier) {
   const tier = nextTier === "shareable" ? "shareable" : "local_only";
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/privacy`, {
+    const data = await _apFetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/privacy`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ privacy_tier: tier, apply_existing: true }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "更新可见范围失败");
     await reloadAll(false);
     await loadContextHealthForPlugins();
     const upd = Number(data.updated_events || 0);
     const suffix = upd > 0 ? ` · 已同步更新 ${fmtNum(upd)} 条历史记录` : "";
     showToast((tier === "shareable" ? "已允许 AI 读取该数据源" : "已设为仅本机可见") + suffix);
   } catch (err) {
-    showToast("切换可见范围失败：" + String((err && err.message) || err));
+    showToast("切换可见范围失败：" + _apErrMsg(err, "更新可见范围失败"));
   }
 }
 
 async function uninstallPlugin(pluginId, name) {
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}`, { method: "DELETE" });
-    if (!res.ok) throw new Error("卸载失败");
+    await _apFetchJson(`/api/plugins/${encodeURIComponent(pluginId)}`, { method: "DELETE" });
     if (STATE.tab === "channels") STATE.selectedChannel = "browser";
     await reloadAll(false);
     showToast(`已卸载连接器「${name || pluginId}」（历史本地数据已保留）`);
   } catch (err) {
-    showToast(String(err.message || err));
+    showToast(_apErrMsg(err, "卸载失败"));
   }
 }
 
 async function togglePluginDaemon(pluginId, start) {
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/daemon/${start ? "start" : "stop"}`, { method: "POST" });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "操作失败");
+    const data = await _apFetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/daemon/${start ? "start" : "stop"}`, { method: "POST" });
     await loadPlugins();
     await loadChannels();
     showToast(start ? `后台采集进程已启动（PID ${data.pid || "-"}）` : "后台采集进程已停止");
   } catch (err) {
-    showToast("进程操作失败：" + String(err.message || err));
+    showToast("进程操作失败：" + _apErrMsg(err, "操作失败"));
   }
 }
 
@@ -3047,9 +3082,19 @@ async function runPluginAction(pluginId, actionId, label) {
   const actLabel = label || actionId || "同步";
   showToast(`正在执行：${actLabel}…`);
   try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
-    const data = await _safePluginJson(res);
-    if (!res.ok || data.ok === false) {
+    let data = null;
+    let reqFailed = false;
+    try {
+      data = await _apFetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
+    } catch (err) {
+      if (err && err.body && typeof err.body === "object") {
+        data = err.body;
+        reqFailed = true;
+      } else {
+        throw err;
+      }
+    }
+    if (reqFailed || !data || data.ok === false) {
       const notes = Array.isArray(data.notes)
         ? data.notes.map(x => String(x || "").trim()).filter(Boolean)
         : [];
@@ -3093,48 +3138,42 @@ async function addPluginRegistry(overrideUrl = "", overrideName = "") {
   const name = String(overrideName || (document.getElementById("pluginRegName")?.value || "")).trim();
   if (!url) { showToast("请输入社区插件源 registry.json 地址"); return; }
   try {
-    const res = await fetch("/api/plugins/registries", {
+    const data = await _apFetchJson("/api/plugins/registries", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url, name }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "添加失败");
     if (data.catalog) STATE.pluginRegistryCatalogs[url] = data.catalog;
     await loadPlugins();
     showToast(`已订阅社区目录「${(data.registry || {}).name || url}」`);
   } catch (err) {
-    showToast("订阅失败：" + String(err.message || err));
+    showToast("订阅失败：" + _apErrMsg(err, "添加失败"));
   }
 }
 
 async function fetchPluginRegistryCatalog(url) {
   if (!STATE.pluginRegistryErrors) STATE.pluginRegistryErrors = {};
   try {
-    const res = await fetch("/api/plugins/registries/catalog?url=" + encodeURIComponent(url) + "&refresh=true");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "拉取失败");
+    const data = await _apFetchJson("/api/plugins/registries/catalog?url=" + encodeURIComponent(url) + "&refresh=true", { maxRetries: 0 });
     STATE.pluginRegistryCatalogs[url] = data;
     delete STATE.pluginRegistryErrors[url];
     renderPlugins();
   } catch (err) {
-    STATE.pluginRegistryErrors[url] = _humanizeRegistryError(err.message || err);
+    STATE.pluginRegistryErrors[url] = _humanizeRegistryError(_apErrMsg(err, "拉取失败"));
     renderPlugins();
-    showToast("拉取目录失败：" + _humanizeRegistryError(err.message || err));
+    showToast("拉取目录失败：" + _humanizeRegistryError(_apErrMsg(err, "拉取失败")));
   }
 }
 
 async function removePluginRegistry(url) {
   try {
-    const res = await fetch("/api/plugins/registries?url=" + encodeURIComponent(url), { method: "DELETE" });
-    const data = await _safePluginJson(res);
-    if (!res.ok) throw new Error(_pluginErrorDetail(data, `移除失败 (${res.status})`));
+    await _apFetchJson("/api/plugins/registries?url=" + encodeURIComponent(url), { method: "DELETE" });
     if (STATE.pluginRegistryCatalogs) delete STATE.pluginRegistryCatalogs[url];
     if (STATE.pluginRegistryErrors) delete STATE.pluginRegistryErrors[url];
     await loadPlugins();
     showToast("已移除该社区目录源");
   } catch (err) {
-    showToast("移除目录源失败：" + String((err && err.message) || err));
+    showToast("移除目录源失败：" + _apErrMsg(err, "移除失败"));
   }
 }
 
@@ -3142,18 +3181,16 @@ async function validatePluginDirUi() {
   const dir_path = (document.getElementById("plugAuthorDir")?.value || "").trim();
   if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
   try {
-    const resp = await fetch("/api/plugins/validate", {
+    const res = await _apFetchJson("/api/plugins/validate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir_path }),
     });
-    const res = await _safePluginJson(resp);
-    if (!resp.ok) throw new Error(_pluginErrorDetail(res, `校验请求失败 (${resp.status})`));
     STATE.pluginValResult = res;
     renderPlugins();
     showToast(res.ok ? "manifest.json 校验通过" : "校验发现问题，请查看下方详情");
   } catch (err) {
-    showToast("校验失败：" + String((err && err.message) || err));
+    showToast("校验失败：" + _apErrMsg(err, "校验请求失败"));
   }
 }
 
@@ -3161,18 +3198,16 @@ async function packPluginDirUi() {
   const dir_path = (document.getElementById("plugAuthorDir")?.value || "").trim();
   if (!dir_path) { showToast("请输入本地插件目录路径"); return; }
   try {
-    const res = await fetch("/api/plugins/pack", {
+    const data = await _apFetchJson("/api/plugins/pack", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir_path }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "打包失败");
     STATE.pluginPackResult = data;
     renderPlugins();
     showToast(`打包成功：${data.package_name}`);
   } catch (err) {
-    showToast("打包失败：" + String(err.message || err));
+    showToast("打包失败：" + _apErrMsg(err, "打包失败"));
   }
 }
 
@@ -3187,13 +3222,11 @@ async function scaffoldPluginDirUi() {
     return;
   }
   try {
-    const res = await fetch("/api/plugins/scaffold", {
+    const data = await _apFetchJson("/api/plugins/scaffold", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ target_dir, plugin_id, name, source_namespace, author }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "生成失败");
     STATE.pluginScaffoldResult = data;
     const authorInp = document.getElementById("plugAuthorDir");
     if (authorInp) authorInp.value = data.plugin_dir;
@@ -3874,34 +3907,32 @@ function setConnectorSurface(surf) {
 
 async function toggleConnectorFeedPrivacy(targetId, surface, nextTier) {
   try {
-    const res = await fetch("/api/channels/chat/feed/privacy", {
+    await _apFetchJson("/api/channels/chat/feed/privacy", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ target_id: targetId, surface, tier: nextTier }),
     });
-    if (!res.ok) throw new Error("切换隐私状态失败");
     showToast(nextTier === "shareable" ? "已放行给 Agent 可见" : "已切回仅本机私密");
     await loadConnectorFeeds(STATE.selectedChannel);
   } catch (err) {
-    showToast(String(err.message || err));
+    showToast(_apErrMsg(err, "切换隐私状态失败"));
   }
 }
 
 async function deleteConnectorFeed(targetId) {
   try {
-    const res = await fetch("/api/channels/chat/feed/" + encodeURIComponent(targetId), { method: "DELETE" });
-    if (!res.ok) throw new Error("删除失败");
+    await _apFetchJson("/api/channels/chat/feed/" + encodeURIComponent(targetId), { method: "DELETE" });
     STATE.connectorSelectedFeedId = null;
     showToast("已删除该条内容记录");
     await loadConnectorFeeds(STATE.selectedChannel);
   } catch (err) {
-    showToast(String(err.message || err));
+    showToast(_apErrMsg(err, "删除失败"));
   }
 }
 
 async function promoteConnectorFeedToMemory(title, body, targetType, privacyTier) {
   try {
-    const res = await fetch("/api/timeline/memory/create", {
+    await _apFetchJson("/api/timeline/memory/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -3913,12 +3944,10 @@ async function promoteConnectorFeedToMemory(title, body, targetType, privacyTier
         tags: ["连接器沉淀"],
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "沉淀失败");
     showToast("已沉淀为正式记忆并同步到「今天」时间流");
     await loadTimeline();
   } catch (err) {
-    showToast("沉淀失败：" + String(err.message || err));
+    showToast("沉淀失败：" + _apErrMsg(err, "沉淀失败"));
   }
 }
 

@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import worker, { McpAuthStore, McpWorkspaceStore } from "../src/index.js";
+import { MAX_WORKSPACE_MEMORIES } from "../src/workspace_do.js";
 import {
   containsSensitiveSecret,
   redactSensitiveSecrets,
@@ -2117,5 +2118,259 @@ describe("rawmemory-remote-mcp edge worker", () => {
       [32, 32],
       [32, 32],
     ]);
+  });
+
+  it("P2-R6: caps workspace DO memories (default 5000 + superseded eviction) and rate-limits /oauth/token & /mcp", async () => {
+    // 1. Default MAX_WORKSPACE_MEMORIES === 5000 and enforced cleanly at 5000 active rows
+    assert.equal(MAX_WORKSPACE_MEMORIES, 5000);
+    const fullSql = createFakeSqlStorage();
+    const fullWs = new McpWorkspaceStore({ storage: { sql: fullSql } }, {});
+    const baseTs = Date.now();
+    fullSql.exec("BEGIN");
+    for (let i = 0; i < MAX_WORKSPACE_MEMORIES; i += 1) {
+      fullSql.exec(
+        `INSERT INTO memories (id, title, body, kind, project, status, superseded_by, evidence_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'fact', 'cap', 'active', NULL, ?, ?, ?)`,
+        `mem_bulk_${i}`,
+        `Title ${i}`,
+        `Body ${i}`,
+        `ev_bulk_${i}`,
+        baseTs + i,
+        baseTs + i,
+      );
+    }
+    fullSql.exec("COMMIT");
+
+    const overflowResp = await fullWs.fetch(
+      new Request("https://do.internal/tools/remember", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Overflow 5001",
+          body: "Should be rejected at 5000 active cap",
+          source_quote: "Remember overflow 5001",
+        }),
+      }),
+    );
+    assert.equal(overflowResp.status, 429);
+    const overflowJson = await overflowResp.json();
+    assert.equal(overflowJson.code, "workspace_memory_limit_exceeded");
+    assert.equal(overflowJson.limit, 5000);
+
+    // 2. Superseded eviction + replace_memory_id at capacity + bounded recall query
+    const smallSql = createFakeSqlStorage();
+    const smallWs = new McpWorkspaceStore(
+      { storage: { sql: smallSql } },
+      { MAX_WORKSPACE_MEMORIES: 3, MAX_WORKSPACE_NOTES: 2 },
+    );
+    const saveMem = async (title, extra = {}) =>
+      smallWs.fetch(
+        new Request("https://do.internal/tools/remember", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title,
+            body: `Body for ${title}`,
+            source_quote: `Quote for ${title}`,
+            ...extra,
+          }),
+        }),
+      );
+
+    const m1 = await (await saveMem("Mem 1")).json();
+    const m2 = await (await saveMem("Mem 2")).json();
+    // Supersede m1 -> total rows = 3 (m1 superseded, m2 active, m3 active)
+    const m3 = await (await saveMem("Mem 3", { replace_memory_id: m1.memory.id })).json();
+    assert.equal(m3.status, "superseded");
+    // Adding m4 MUST evict superseded m1 (and its evidence) and succeed (total stays 3)
+    const r4 = await saveMem("Mem 4");
+    assert.equal(r4.status, 200);
+    assert.equal(smallSql.exec("SELECT COUNT(*) AS cnt FROM memories").toArray()[0].cnt, 3);
+    assert.equal(
+      smallSql.exec("SELECT COUNT(*) AS cnt FROM evidence WHERE memory_id = ?", m1.memory.id).toArray()[0].cnt,
+      0,
+    );
+    // Now all 3 rows are active -> new remember without replace_memory_id returns 429
+    const r5Blocked = await saveMem("Mem 5");
+    assert.equal(r5Blocked.status, 429);
+    // Replacing an existing active memory at capacity STILL succeeds and keeps count === 3
+    const r5Replace = await saveMem("Mem 2 Updated", { replace_memory_id: m2.memory.id });
+    assert.equal(r5Replace.status, 200);
+    assert.equal(smallSql.exec("SELECT COUNT(*) AS cnt FROM memories").toArray()[0].cnt, 3);
+
+    // Bounded recall & knowledge notes SQL LIMIT
+    for (let i = 0; i < 4; i += 1) {
+      smallSql.exec(
+        "INSERT INTO knowledge_notes (id, rel_path, title, category, body, updated_at) VALUES (?, ?, ?, 'ops', 'shared keyword', ?)",
+        `note_${i}`,
+        `ops/n${i}.md`,
+        `Note ${i}`,
+        baseTs + i,
+      );
+    }
+    const kvResp = await smallWs.fetch(
+      new Request("https://do.internal/tools/search_knowledge_vault", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "shared keyword", limit: 20 }),
+      }),
+    );
+    assert.equal(kvResp.status, 200);
+    assert.equal((await kvResp.json()).total, 2, "search_knowledge_vault must cap SQL rows to MAX_WORKSPACE_NOTES");
+
+    // 3. /oauth/token per-IP and per-client rate limits (429 + Retry-After)
+    const envTok = createEnv({
+      TOKEN_MAX_PER_IP: 3,
+      TOKEN_MAX_PER_CLIENT: 2,
+    });
+    // Per-client limit: 2 attempts from different IPs for same client_id -> 3rd gets 429
+    for (let i = 0; i < 2; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/oauth/token", {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            "cf-connecting-ip": `203.0.113.${10 + i}`,
+          },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: "bad-rt",
+            client_id: "rmc_target_client",
+          }),
+        }),
+        envTok,
+      );
+      assert.equal(r.status, 400);
+    }
+    const tokClient429 = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "cf-connecting-ip": "203.0.113.19",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: "bad-rt",
+          client_id: "rmc_target_client",
+        }),
+      }),
+      envTok,
+    );
+    assert.equal(tokClient429.status, 429);
+    assert.equal((await tokClient429.json()).error, "too_many_requests");
+    assert.ok(Number(tokClient429.headers.get("retry-after")) >= 1);
+
+    // Per-IP limit: 3 attempts from same IP across distinct clients -> 4th gets 429
+    for (let i = 0; i < 3; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/oauth/token", {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            "cf-connecting-ip": "203.0.113.80",
+          },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: "bad-rt",
+            client_id: `rmc_other_${i}`,
+          }),
+        }),
+        envTok,
+      );
+      assert.equal(r.status, 400);
+    }
+    const tokIp429 = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "cf-connecting-ip": "203.0.113.80",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: "bad-rt",
+          client_id: "rmc_other_99",
+        }),
+      }),
+      envTok,
+    );
+    assert.equal(tokIp429.status, 429);
+    assert.ok(Number(tokIp429.headers.get("retry-after")) >= 1);
+
+    // 4. /mcp pre-auth auth-failure rate limit + per-client + per-IP rate limits
+    const envMcp = createEnv({
+      MCP_AUTH_FAIL_MAX_PER_IP: 3,
+      MCP_MAX_PER_CLIENT: 3,
+      MCP_MAX_PER_IP: 10,
+    });
+    const { tokens } = await completeOAuthFlow(envMcp, {
+      email: "ratelimit-mcp@example.com",
+      password: "ratelimit-pass-1234",
+      action: "signup_and_approve",
+    });
+
+    // Pre-auth invalid-token flood from IP 203.0.113.90 -> 3x 401, 4th returns 429 BEFORE tokens/verify!
+    for (let i = 0; i < 3; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "203.0.113.90",
+            authorization: `Bearer bad-token-${i}`,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "ping" }),
+        }),
+        envMcp,
+      );
+      assert.equal(r.status, 401);
+    }
+    const mcpAuthFail429 = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.90",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }),
+      }),
+      envMcp,
+    );
+    assert.equal(mcpAuthFail429.status, 429);
+    assert.ok(Number(mcpAuthFail429.headers.get("retry-after")) >= 1);
+
+    // Valid client from clean IP hits per-client limit (3 -> 4th returns 429)
+    for (let i = 0; i < 3; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "198.51.100.55",
+            authorization: `Bearer ${tokens.access_token}`,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "ping" }),
+        }),
+        envMcp,
+      );
+      assert.equal(r.status, 200);
+    }
+    const mcpClient429 = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.56",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
+      }),
+      envMcp,
+    );
+    assert.equal(mcpClient429.status, 429);
+    assert.equal((await mcpClient429.json()).error, "too_many_requests");
+    assert.ok(Number(mcpClient429.headers.get("retry-after")) >= 1);
   });
 });

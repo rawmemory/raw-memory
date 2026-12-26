@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -907,10 +907,244 @@ def _inventory_by_source_for_sources(
     return out
 
 
-def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
+_INVENTORY_BY_SOURCE_LOCK = threading.Lock()
+_INVENTORY_BY_SOURCE_CACHE: dict[str, dict[str, Any]] = {}
+_INVENTORY_FULL_RECONCILE_TTL_SEC = 900.0
+_INVENTORY_MAX_DELTA_ROWS = 2000
+_INVENTORY_MAX_CHANGE_ROWS = 64
+
+_RO_PROBE_POOL_LOCK = threading.Lock()
+_RO_PROBE_POOL: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_RO_PROBE_POOL_MAX = 12
+
+
+def _close_ro_probe_pool(db_path: Path | None = None) -> None:
+    """Close pooled read-only PRAGMA data_version probe connections."""
+    targets: list[dict[str, Any]] = []
+    with _RO_PROBE_POOL_LOCK:
+        if db_path is None:
+            targets.extend(_RO_PROBE_POOL.values())
+            _RO_PROBE_POOL.clear()
+        else:
+            key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+            slot = _RO_PROBE_POOL.pop(key, None)
+            if slot is not None:
+                targets.append(slot)
+    for slot in targets:
+        with slot["lock"]:
+            conn = slot.get("conn")
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                slot["conn"] = None
+                slot["inode"] = None
+
+
+def _get_or_create_ro_probe_slot(db_path: Path) -> tuple[str, tuple[int, int], dict[str, Any]] | None:
+    try:
+        st = db_path.stat()
+        inode = (int(st.st_dev), int(st.st_ino))
+        key = str(db_path.resolve())
+    except OSError:
+        return None
+    evicted: list[dict[str, Any]] = []
+    with _RO_PROBE_POOL_LOCK:
+        slot = _RO_PROBE_POOL.get(key)
+        if slot is None:
+            slot = {"lock": threading.Lock(), "conn": None, "inode": None}
+            _RO_PROBE_POOL[key] = slot
+        else:
+            _RO_PROBE_POOL.move_to_end(key)
+        while len(_RO_PROBE_POOL) > _RO_PROBE_POOL_MAX:
+            _, old_slot = _RO_PROBE_POOL.popitem(last=False)
+            evicted.append(old_slot)
+    for old_slot in evicted:
+        with old_slot["lock"]:
+            old_conn = old_slot.get("conn")
+            if old_conn is not None:
+                with contextlib.suppress(Exception):
+                    old_conn.close()
+                old_slot["conn"] = None
+                old_slot["inode"] = None
+    return key, inode, slot
+
+
+def _ensure_ro_probe_conn_locked(
+    slot: dict[str, Any],
+    db_path: Path,
+    inode: tuple[int, int],
+) -> tuple[sqlite3.Connection | None, tuple[int, int, int] | None]:
+    conn: sqlite3.Connection | None = slot.get("conn")
+    if conn is None or slot.get("inode") != inode:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        try:
+            conn = sqlite3.connect(
+                f"file:{db_path}?mode=ro",
+                uri=True,
+                check_same_thread=False,
+                isolation_level=None,
+                timeout=2.0,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 2000")
+            slot["conn"] = conn
+            slot["inode"] = inode
+        except sqlite3.Error:
+            slot["conn"] = None
+            slot["inode"] = None
+            return None, None
+    try:
+        dv_row = conn.execute("PRAGMA data_version").fetchone()
+        dv = int(dv_row[0]) if dv_row is not None else 0
+        return conn, (inode[0], inode[1], dv)
+    except sqlite3.Error:
+        with contextlib.suppress(Exception):
+            conn.close()
+        slot["conn"] = None
+        slot["inode"] = None
+        return None, None
+
+
+def _probe_db_data_version(db_path: Path) -> tuple[int, int, int] | None:
+    """Return `(st_dev, st_ino, PRAGMA data_version)` in ~0.02ms via persistent RO probe handle."""
+    info = _get_or_create_ro_probe_slot(db_path)
+    if info is None:
+        return None
+    _, inode, slot = info
+    with slot["lock"]:
+        _, sig = _ensure_ro_probe_conn_locked(slot, db_path, inode)
+        return sig
+
+
+def _probe_context_changes_delta(
+    conn: sqlite3.Connection,
+    prev_seq: int | None,
+    *,
+    prev_max_rowid: int = 0,
+    max_rows: int = _INVENTORY_MAX_CHANGE_ROWS,
+) -> tuple[bool, int | None, set[str]]:
+    """Inspect `context_changes` since `prev_seq` for cross-process UPDATE/DELETE mutations.
+
+    Uses a covering-index `LEFT JOIN` on `raw_events(id)` so both `old_source IS NOT NULL`
+    mutations AND `old_source IS NULL` mutations on existing rows (`r.rowid <= prev_max_rowid`,
+    e.g. external `local_only -> shareable` promotions or `deleted=1 -> deleted=0` un-deletes)
+    are detected immediately while pure new appends (`r.rowid > prev_max_rowid`) are skipped.
+    Returns `(incremental_safe, current_max_seq, dirty_sources)`.
+    """
+    try:
+        bounds = conn.execute(
+            """SELECT COALESCE((SELECT MIN(seq) FROM context_changes), 0),
+                      COALESCE((SELECT MAX(seq) FROM context_changes), 0)"""
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False, None, set()
+    if bounds is None:
+        return False, None, set()
+    cur_min = int(bounds[0] or 0)
+    cur_max = int(bounds[1] or 0)
+    if prev_seq is None:
+        return False, cur_max, set()
+    min_retained = (cur_min - 1) if cur_min > 0 else 0
+    if int(prev_seq) < min_retained:
+        return False, cur_max, set()
+    if cur_max <= int(prev_seq):
+        return True, cur_max, set()
+    rows = conn.execute(
+        """SELECT cc.old_source, cc.raw_id
+           FROM context_changes cc
+           LEFT JOIN raw_events r ON r.id = cc.raw_id
+           WHERE cc.seq > ?
+             AND (cc.old_source IS NOT NULL OR r.rowid IS NULL OR r.rowid <= ?)
+           LIMIT ?""",
+        (int(prev_seq), int(prev_max_rowid), max_rows + 1),
+    ).fetchall()
+    if len(rows) > max_rows:
+        return False, cur_max, set()
+    dirty_sources: set[str] = set()
+    raw_ids: list[str] = []
+    unknown_source_ids: set[str] = set()
+    for r in rows:
+        osrc = str(r[0] or "")
+        rid = str(r[1] or "")
+        if osrc:
+            dirty_sources.add(osrc)
+        elif rid:
+            unknown_source_ids.add(rid)
+        if rid:
+            raw_ids.append(rid)
+    found_by_id: dict[str, str] = {}
+    if raw_ids:
+        uniq = list(dict.fromkeys(raw_ids))
+        for start in range(0, len(uniq), 400):
+            chunk = uniq[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for sr in conn.execute(
+                f"SELECT id, source FROM raw_events WHERE id IN ({ph})",
+                chunk,
+            ).fetchall():
+                sval = str(sr[1] or "")
+                if sval:
+                    found_by_id[str(sr[0])] = sval
+                    dirty_sources.add(sval)
+    if any(uid not in found_by_id for uid in unknown_source_ids):
+        return False, cur_max, set()
+    return True, cur_max, dirty_sources
+
+
+def _probe_local_only_deleted_count(conn: sqlite3.Connection) -> int | None:
+    """Fast (~0.18ms live) covering-index count of soft-deleted local_only rows."""
+    try:
+        row = conn.execute(
+            """SELECT COUNT(*)
+               FROM raw_events INDEXED BY idx_raw_privacy_time
+               WHERE privacy_tier = 'local_only' AND deleted = 1"""
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    except sqlite3.OperationalError:
+        return None
+
+
+def _invalidate_global_inventory_cache(db_path: Path | None = None) -> None:
+    with _INVENTORY_BY_SOURCE_LOCK:
+        if db_path is None:
+            _INVENTORY_BY_SOURCE_CACHE.clear()
+            return
+        key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+        _INVENTORY_BY_SOURCE_CACHE.pop(key, None)
+
+
+def _inventory_by_source(
+    db_path: Path,
+    *,
+    conn: sqlite3.Connection | None = None,
+    force_full: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Return per-source event inventory with `PRAGMA data_version` + `rowid` delta caching.
+
+    Pass `force_full=True` to execute a full covering-index reconciliation scan unconditionally.
+    """
     out: dict[str, dict[str, Any]] = {}
     if conn is None and not db_path.is_file():
         return out
+
+    cache_key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    caller_in_tx = bool(conn is not None and conn.in_transaction)
+    db_sig_before = _probe_db_data_version(db_path) if db_path.is_file() else None
+    inode = db_sig_before[:2] if db_sig_before is not None else None
+
+    if not force_full and not caller_in_tx and db_sig_before is not None:
+        with _INVENTORY_BY_SOURCE_LOCK:
+            cached = _INVENTORY_BY_SOURCE_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached.get("db_sig") == db_sig_before
+                and isinstance(cached.get("data"), dict)
+            ):
+                return {k: dict(v) for k, v in cached["data"].items()}
+
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
@@ -919,22 +1153,113 @@ def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = Non
         active_conn.execute("PRAGMA query_only = ON")
         active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
-        rows = active_conn.execute(
-            """SELECT source,
-                      COUNT(*) AS total,
-                      SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
-                      SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
-                      MAX(t_start) AS last_t_start
-               FROM raw_events WHERE deleted = 0
-               GROUP BY source"""
-        ).fetchall()
-        for r in rows:
-            out[str(r["source"])] = {
-                "total": int(r["total"]),
-                "shareable": int(r["shareable"] or 0),
-                "local_only": int(r["local_only"] or 0),
-                "last_t_start": int(r["last_t_start"] or 0),
-            }
+        now_mono = time.monotonic()
+        with _INVENTORY_BY_SOURCE_LOCK:
+            cached_snap = _INVENTORY_BY_SOURCE_CACHE.get(cache_key)
+
+        max_row = active_conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+        cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+        cur_lo_del = _probe_local_only_deleted_count(active_conn)
+        prev_cc_seq = cached_snap.get("cc_seq") if cached_snap is not None else None
+        prev_snap_max_rid = int(cached_snap.get("max_rowid") or 0) if cached_snap is not None else 0
+        cc_ok, cur_cc_seq, cc_dirty = _probe_context_changes_delta(
+            active_conn, prev_cc_seq, prev_max_rowid=prev_snap_max_rid
+        )
+
+        can_incremental = (
+            not force_full
+            and cached_snap is not None
+            and inode is not None
+            and cached_snap.get("inode") == inode
+            and cur_lo_del is not None
+            and cached_snap.get("local_only_del_cnt") == cur_lo_del
+            and isinstance(cached_snap.get("data"), dict)
+            and int(cached_snap.get("max_rowid") or 0) > 0
+            and cur_max_rowid >= int(cached_snap["max_rowid"])
+            and (cur_max_rowid - int(cached_snap["max_rowid"])) <= _INVENTORY_MAX_DELTA_ROWS
+            and (now_mono - float(cached_snap.get("full_reconciled_at") or 0.0))
+            < _INVENTORY_FULL_RECONCILE_TTL_SEC
+            and cc_ok
+        )
+
+        if can_incremental and cached_snap is not None:
+            out = {k: dict(v) for k, v in cached_snap["data"].items()}
+            prev_max_rowid = int(cached_snap["max_rowid"])
+            full_reconciled_at = float(cached_snap["full_reconciled_at"])
+            if cur_max_rowid > prev_max_rowid:
+                for r in active_conn.execute(
+                    """SELECT source,
+                              COUNT(*) AS total,
+                              SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                              SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                              MAX(t_start) AS last_t_start
+                       FROM raw_events NOT INDEXED
+                       WHERE rowid > ? AND deleted = 0
+                       GROUP BY source""",
+                    (prev_max_rowid,),
+                ).fetchall():
+                    src = str(r["source"] or "")
+                    if not src or src in cc_dirty:
+                        continue
+                    cur_entry = out.get(src)
+                    if cur_entry is None:
+                        out[src] = {
+                            "total": int(r["total"] or 0),
+                            "shareable": int(r["shareable"] or 0),
+                            "local_only": int(r["local_only"] or 0),
+                            "last_t_start": int(r["last_t_start"] or 0),
+                        }
+                    else:
+                        cur_entry["total"] += int(r["total"] or 0)
+                        cur_entry["shareable"] += int(r["shareable"] or 0)
+                        cur_entry["local_only"] += int(r["local_only"] or 0)
+                        cur_entry["last_t_start"] = max(
+                            int(cur_entry["last_t_start"] or 0),
+                            int(r["last_t_start"] or 0),
+                        )
+            if cc_dirty:
+                refreshed = _inventory_by_source_for_sources(active_conn, sorted(cc_dirty))
+                for src in cc_dirty:
+                    if src in refreshed:
+                        out[src] = refreshed[src]
+                    else:
+                        out.pop(src, None)
+        else:
+            rows = active_conn.execute(
+                """SELECT source,
+                          COUNT(*) AS total,
+                          SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                          SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                          MAX(t_start) AS last_t_start
+                   FROM raw_events WHERE deleted = 0
+                   GROUP BY source"""
+            ).fetchall()
+            for r in rows:
+                out[str(r["source"])] = {
+                    "total": int(r["total"]),
+                    "shareable": int(r["shareable"] or 0),
+                    "local_only": int(r["local_only"] or 0),
+                    "last_t_start": int(r["last_t_start"] or 0),
+                }
+            full_reconciled_at = now_mono
+
+        if inode is not None:
+            db_sig_after = _probe_db_data_version(db_path) if not caller_in_tx else None
+            stamped_sig = (
+                db_sig_after
+                if (db_sig_before is not None and db_sig_after == db_sig_before and not caller_in_tx)
+                else None
+            )
+            with _INVENTORY_BY_SOURCE_LOCK:
+                _INVENTORY_BY_SOURCE_CACHE[cache_key] = {
+                    "inode": inode,
+                    "db_sig": stamped_sig,
+                    "local_only_del_cnt": cur_lo_del,
+                    "max_rowid": cur_max_rowid,
+                    "cc_seq": cur_cc_seq,
+                    "full_reconciled_at": full_reconciled_at,
+                    "data": {k: dict(v) for k, v in out.items()},
+                }
     finally:
         if owned_conn:
             active_conn.close()
@@ -1754,6 +2079,121 @@ _CONNECTOR_FEEDS_BUILD_GEN = 0
 _CONNECTOR_FEEDS_TTL_SEC = 1800.0
 _CONNECTOR_FEEDS_MAX_DELTA_ROWS = 2000
 _CONNECTOR_FEED_KINDS_SQL = "('moment_post', 'article_read', 'favorite_item', 'channel_video', 'miniprogram_view')"
+_MAX_VAULT_ATTACH_BODY_BYTES = 29 * 1024 * 1024
+
+_MD_TIMELINE_CARDS_LOCK = threading.Lock()
+_MD_TIMELINE_CARDS_CACHE: OrderedDict[str, tuple[tuple[Any, ...], list[Any]]] = OrderedDict()
+_MD_TIMELINE_CARDS_CACHE_MAX = 8
+_ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _md_all_cards_signature(root: Path) -> tuple[Any, ...]:
+    """Full stat signature over `<data_dir>/memory/` (including `archive/`) for timeline card caching."""
+    base_sig = md_memory_dir_signature(root)
+    if not base_sig[0]:
+        return (False,)
+    mem_dir = memory_root_dir(root)
+    file_sigs: list[tuple[str, int, int]] = []
+    for sub in ("user", "projects", "decisions", ARCHIVE_DIR):
+        sub_dir = mem_dir / sub
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        with contextlib.suppress(OSError):
+            for path in sorted(sub_dir.rglob("*.md")):
+                if path.is_symlink():
+                    continue
+                rel = path.relative_to(mem_dir).as_posix()
+                if any(part.startswith(".") for part in Path(rel).parts):
+                    continue
+                st = path.lstat()
+                file_sigs.append((rel, int(st.st_mtime_ns), int(st.st_size)))
+    return (base_sig, tuple(file_sigs))
+
+
+def _get_md_all_cards_cached(root: Path) -> tuple[MarkdownMemoryStore, list[Any]]:
+    """Return `(md_store, md_all_cards)` cached by full directory/manifest/archive mtime+size signature."""
+    mem_dir = memory_root_dir(root)
+    md_store = MarkdownMemoryStore(mem_dir)
+    sig = _md_all_cards_signature(root)
+    if not sig[0]:
+        return md_store, []
+    cache_key = str(mem_dir.resolve()) if mem_dir.exists() else str(mem_dir)
+    with _MD_TIMELINE_CARDS_LOCK:
+        hit = _MD_TIMELINE_CARDS_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            _MD_TIMELINE_CARDS_CACHE.move_to_end(cache_key)
+            return md_store, list(hit[1])
+    cards = md_store.list_cards(
+        status=None,
+        include_archived=True,
+        include_expired=True,
+    )
+    with _MD_TIMELINE_CARDS_LOCK:
+        _MD_TIMELINE_CARDS_CACHE[cache_key] = (sig, list(cards))
+        _MD_TIMELINE_CARDS_CACHE.move_to_end(cache_key)
+        while len(_MD_TIMELINE_CARDS_CACHE) > _MD_TIMELINE_CARDS_CACHE_MAX:
+            _MD_TIMELINE_CARDS_CACHE.popitem(last=False)
+    return md_store, cards
+
+
+def _filter_active_md_cards(all_cards: list[Any], *, today_iso: str) -> list[Any]:
+    """Derive active non-archived non-expired Markdown cards in memory (parity with `list_cards()`)."""
+    out: list[Any] = []
+    archive_prefix = f"{ARCHIVE_DIR}/"
+    for c in all_cards:
+        if c.rel_path.startswith(archive_prefix):
+            continue
+        if c.status != "active":
+            continue
+        exp = (c.expires_at or "").strip()
+        if exp and len(exp) >= 10 and _ISO_DATE_PREFIX_RE.match(exp[:10]) and exp[:10] < today_iso:
+            continue
+        out.append(c)
+    return out
+
+
+def _resolve_feed_target_ids(
+    conn: sqlite3.Connection,
+    target_id: str,
+    *,
+    surface: str | None = None,
+) -> list[str]:
+    """Resolve feed/stitched-article target raw_event IDs via PK seek + `idx_raw_active_feed_kind_time`.
+
+    Avoids the `OR`-predicate full-index scan across 850k+ rows (`idx_raw_citation_state`).
+    """
+    matched: list[str] = []
+    pk_row = conn.execute(
+        "SELECT id FROM raw_events WHERE deleted = 0 AND id = ?",
+        (target_id,),
+    ).fetchone()
+    if pk_row is not None:
+        matched.append(str(pk_row["id"]))
+
+    if surface == "articles":
+        feed_rows = conn.execute(
+            f"""SELECT id FROM raw_events
+                WHERE deleted = 0
+                  AND kind IN {_CONNECTOR_FEED_KINDS_SQL}
+                  AND (json_extract(event_json, '$.context.article_id') = ?
+                       OR json_extract(event_json, '$.context.session_id') = ?)
+                ORDER BY t_start DESC""",
+            (target_id, target_id),
+        ).fetchall()
+    else:
+        feed_rows = conn.execute(
+            f"""SELECT id FROM raw_events
+                WHERE deleted = 0
+                  AND kind IN {_CONNECTOR_FEED_KINDS_SQL}
+                  AND +kind = 'article_read'
+                  AND (json_extract(event_json, '$.context.article_id') = ?
+                       OR json_extract(event_json, '$.context.session_id') = ?)
+                ORDER BY t_start DESC""",
+            (target_id, target_id),
+        ).fetchall()
+    for r in feed_rows:
+        matched.append(str(r["id"]))
+    return list(dict.fromkeys(matched))
 _PULSE_FULL_RECONCILE_TTL_SEC = 900.0
 _PULSE_MAX_DELTA_ROWS = 2000
 
@@ -1843,155 +2283,100 @@ def _get_connector_feed_rows(
     conn: sqlite3.Connection | None = None,
     force_full_rebuild: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return cached incremental connector feed rows ordered by t_start DESC."""
+    """Return cached connector feed rows ordered by t_start DESC.
+
+    Gates cache freshness on `PRAGMA data_version` (~0.02ms) instead of scanning all 850k+ rows via
+    `_probe_raw_events_state`, and queries partial index `idx_raw_active_feed_kind_time` directly
+    (~0.1-2ms) on cache miss so inserts, deletes, and privacy flips are reflected immediately.
+    """
     global _CONNECTOR_FEEDS_BUILD_GEN
     if conn is None and not db_path.is_file():
         return []
-    try:
-        st = db_path.stat()
-        inode: tuple[int, int] | None = (int(st.st_dev), int(st.st_ino))
-    except OSError:
-        inode = None
     cache_key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    caller_in_tx = bool(conn is not None and conn.in_transaction)
+    db_sig_before = _probe_db_data_version(db_path) if db_path.is_file() else None
+    inode = db_sig_before[:2] if db_sig_before is not None else None
+    now_mono = time.monotonic()
 
-    owned_conn = conn is None
-    active_conn = conn
-    if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
-        active_conn.row_factory = sqlite3.Row
-        active_conn.execute("PRAGMA query_only = ON")
-        active_conn.execute("PRAGMA busy_timeout = 2000")
+    if not force_full_rebuild and not caller_in_tx and db_sig_before is not None:
+        hit_rows: list[dict[str, Any]] | None = None
+        stale_refresh = False
+        with _CONNECTOR_FEEDS_LOCK:
+            cached = _CONNECTOR_FEEDS_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached.get("db_sig") == db_sig_before
+                and isinstance(cached.get("rows"), list)
+            ):
+                hit_rows = list(cached["rows"])
+                stale_refresh = (now_mono - float(cached.get("built_at") or 0.0)) >= _CONNECTOR_FEEDS_TTL_SEC
+        if hit_rows is not None:
+            if stale_refresh:
+                _schedule_connector_feeds_refresh(db_path, cache_key)
+            return hit_rows
 
-    try:
-        gen_before = _CONNECTOR_FEEDS_BUILD_GEN
-        cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
+    with _CONNECTOR_FEEDS_BUILD_LOCK:
+        db_sig_cur = _probe_db_data_version(db_path) if db_path.is_file() else None
+        inode = db_sig_cur[:2] if db_sig_cur is not None else inode
         now_mono = time.monotonic()
-
-        if not force_full_rebuild:
-            stale_refresh = False
-            hit_rows: list[dict[str, Any]] | None = None
+        if not force_full_rebuild and not caller_in_tx and db_sig_cur is not None:
+            hit_inner: list[dict[str, Any]] | None = None
+            stale_inner = False
             with _CONNECTOR_FEEDS_LOCK:
                 cached = _CONNECTOR_FEEDS_CACHE.get(cache_key)
                 if (
                     cached is not None
-                    and inode is not None
-                    and cached.get("inode") == inode
-                    and int(cached["active_cnt"]) == cur_active_cnt
-                    and int(cached["del_cnt"]) == cur_del_cnt
-                    and int(cached["max_rid"]) == cur_max_rid
-                    and cached["priv_active"] == cur_priv_active
+                    and cached.get("db_sig") == db_sig_cur
+                    and isinstance(cached.get("rows"), list)
                 ):
-                    hit_rows = list(cached["rows"])
-                    stale_refresh = (now_mono - float(cached.get("built_at") or 0.0)) >= _CONNECTOR_FEEDS_TTL_SEC
-            if hit_rows is not None:
-                if stale_refresh:
+                    hit_inner = list(cached["rows"])
+                    stale_inner = (
+                        now_mono - float(cached.get("built_at") or 0.0)
+                    ) >= _CONNECTOR_FEEDS_TTL_SEC
+            if hit_inner is not None:
+                if stale_inner:
                     _schedule_connector_feeds_refresh(db_path, cache_key)
-                return hit_rows
+                return hit_inner
 
-        with _CONNECTOR_FEEDS_BUILD_LOCK:
-            if gen_before != _CONNECTOR_FEEDS_BUILD_GEN:
-                cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
-            now_mono = time.monotonic()
-            delta_base: list[dict[str, Any]] | None = None
-            prev_max_rid = 0
-            built_at = now_mono
-            stale_refresh = False
+        owned_conn = conn is None
+        active_conn = conn
+        if active_conn is None:
+            active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            active_conn.row_factory = sqlite3.Row
+            active_conn.execute("PRAGMA query_only = ON")
+            active_conn.execute("PRAGMA busy_timeout = 2000")
+        try:
+            merged = [
+                dict(r)
+                for r in active_conn.execute(
+                    f"""SELECT id, source, kind, t_start, actor, title, body_text, privacy_tier, event_json
+                        FROM raw_events
+                        WHERE deleted = 0
+                          AND kind IN {_CONNECTOR_FEED_KINDS_SQL}
+                        ORDER BY t_start DESC
+                        LIMIT 2000"""
+                ).fetchall()
+            ]
+        finally:
+            if owned_conn:
+                active_conn.close()
 
-            if not force_full_rebuild:
-                hit_rows_inner: list[dict[str, Any]] | None = None
-                stale_inner = False
-                with _CONNECTOR_FEEDS_LOCK:
-                    cached = _CONNECTOR_FEEDS_CACHE.get(cache_key)
-                    if cached is not None and inode is not None and cached.get("inode") == inode:
-                        prev_active_cnt = int(cached["active_cnt"])
-                        prev_del_cnt = int(cached["del_cnt"])
-                        prev_max_rid_cached = int(cached["max_rid"])
-                        prev_priv_active: dict[str, int] = cached["priv_active"]
-                        prev_built_at = float(cached.get("built_at") or 0.0)
-                        if (
-                            prev_active_cnt == cur_active_cnt
-                            and prev_del_cnt == cur_del_cnt
-                            and prev_max_rid_cached == cur_max_rid
-                            and prev_priv_active == cur_priv_active
-                        ):
-                            hit_rows_inner = list(cached["rows"])
-                            stale_inner = (now_mono - prev_built_at) >= _CONNECTOR_FEEDS_TTL_SEC
-                        else:
-                            delta_cnt = cur_active_cnt - prev_active_cnt
-                            priv_monotonic = all(
-                                cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
-                            )
-                            if (
-                                prev_del_cnt == cur_del_cnt
-                                and delta_cnt > 0
-                                and cur_max_rid > prev_max_rid_cached
-                                and priv_monotonic
-                                and delta_cnt <= _CONNECTOR_FEEDS_MAX_DELTA_ROWS
-                            ):
-                                delta_base = list(cached["rows"])
-                                prev_max_rid = prev_max_rid_cached
-                                built_at = prev_built_at
-                                stale_refresh = (now_mono - prev_built_at) >= _CONNECTOR_FEEDS_TTL_SEC
-                if hit_rows_inner is not None:
-                    if stale_inner:
-                        _schedule_connector_feeds_refresh(db_path, cache_key)
-                    return hit_rows_inner
-
-            if delta_base is not None:
-                new_rows = [
-                    dict(r)
-                    for r in active_conn.execute(
-                        f"""SELECT id, source, kind, t_start, actor, title, body_text, privacy_tier, event_json
-                            FROM raw_events
-                            WHERE deleted = 0
-                              AND rowid > ?
-                              AND kind IN {_CONNECTOR_FEED_KINDS_SQL}""",
-                        (prev_max_rid,),
-                    ).fetchall()
-                ]
-                if new_rows:
-                    by_id = {str(item["id"]): item for item in delta_base}
-                    for item in new_rows:
-                        by_id[str(item["id"])] = item
-                    merged = sorted(
-                        by_id.values(),
-                        key=lambda x: (-int(x["t_start"] or 0), str(x["id"])),
-                    )[:2000]
-                else:
-                    merged = delta_base
-            else:
-                merged = [
-                    dict(r)
-                    for r in active_conn.execute(
-                        f"""SELECT id, source, kind, t_start, actor, title, body_text, privacy_tier, event_json
-                            FROM raw_events
-                            WHERE deleted = 0
-                              AND kind IN {_CONNECTOR_FEED_KINDS_SQL}
-                            ORDER BY t_start DESC
-                            LIMIT 2000"""
-                    ).fetchall()
-                ]
-                built_at = now_mono
-                stale_refresh = False
-
-            if inode is not None:
-                with _CONNECTOR_FEEDS_LOCK:
-                    _CONNECTOR_FEEDS_CACHE[cache_key] = {
-                        "inode": inode,
-                        "active_cnt": cur_active_cnt,
-                        "del_cnt": cur_del_cnt,
-                        "max_rid": cur_max_rid,
-                        "priv_active": cur_priv_active,
-                        "built_at": built_at,
-                        "rows": merged,
-                    }
-                _CONNECTOR_FEEDS_BUILD_GEN += 1
-            if stale_refresh:
-                _schedule_connector_feeds_refresh(db_path, cache_key)
-            return list(merged)
-    finally:
-        if owned_conn:
-            active_conn.close()
+        if inode is not None:
+            db_sig_after = _probe_db_data_version(db_path) if not caller_in_tx else None
+            stamped_sig = (
+                db_sig_after
+                if (db_sig_cur is not None and db_sig_after == db_sig_cur and not caller_in_tx)
+                else None
+            )
+            with _CONNECTOR_FEEDS_LOCK:
+                _CONNECTOR_FEEDS_CACHE[cache_key] = {
+                    "inode": inode,
+                    "db_sig": stamped_sig,
+                    "built_at": now_mono,
+                    "rows": merged,
+                }
+            _CONNECTOR_FEEDS_BUILD_GEN += 1
+        return list(merged)
 
 
 def _invalidate_im_sessions_cache(db_path: Path | None = None) -> None:
@@ -2171,12 +2556,24 @@ def _get_ai_chat_index(
     global _AI_CHAT_BUILD_GEN
     if conn is None and not db_path.is_file():
         return {"sessions": {}, "rowid_to_sid": {}}
-    try:
-        st = db_path.stat()
-        inode: tuple[int, int] | None = (int(st.st_dev), int(st.st_ino))
-    except OSError:
-        inode = None
     cache_key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    caller_in_tx = bool(conn is not None and conn.in_transaction)
+    db_sig_before = _probe_db_data_version(db_path) if db_path.is_file() else None
+    inode: tuple[int, int] | None = db_sig_before[:2] if db_sig_before is not None else None
+    now_mono = time.monotonic()
+
+    if not force_full_rebuild and not caller_in_tx and db_sig_before is not None:
+        hit_fast: dict[str, Any] | None = None
+        stale_fast = False
+        with _AI_CHAT_INDEX_LOCK:
+            cached = _AI_CHAT_INDEX_CACHE.get(cache_key)
+            if cached is not None and cached.get("db_sig") == db_sig_before:
+                hit_fast = cached
+                stale_fast = (now_mono - float(cached.get("built_at") or 0.0)) >= _AI_CHAT_CACHE_TTL_SEC
+        if hit_fast is not None:
+            if stale_fast:
+                _schedule_ai_chat_index_refresh(db_path, cache_key)
+            return hit_fast
 
     owned_conn = conn is None
     active_conn = conn
@@ -2187,72 +2584,65 @@ def _get_ai_chat_index(
         active_conn.execute("PRAGMA busy_timeout = 2000")
 
     try:
-        gen_before = _AI_CHAT_BUILD_GEN
-        cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
-        now_mono = time.monotonic()
-
-        if not force_full_rebuild:
-            hit_snap: dict[str, Any] | None = None
-            stale_refresh = False
-            with _AI_CHAT_INDEX_LOCK:
-                cached = _AI_CHAT_INDEX_CACHE.get(cache_key)
-                if (
-                    cached is not None
-                    and inode is not None
-                    and cached.get("inode") == inode
-                    and int(cached["active_cnt"]) == cur_active_cnt
-                    and int(cached["del_cnt"]) == cur_del_cnt
-                    and int(cached["max_rid"]) == cur_max_rid
-                    and cached["priv_active"] == cur_priv_active
-                ):
-                    hit_snap = cached
-                    stale_refresh = (now_mono - float(cached.get("built_at") or 0.0)) >= _AI_CHAT_CACHE_TTL_SEC
-            if hit_snap is not None:
-                if stale_refresh:
-                    _schedule_ai_chat_index_refresh(db_path, cache_key)
-                return hit_snap
-
         with _AI_CHAT_BUILD_LOCK:
-            # Reuse initial probe unless another builder updated the cache while waiting on lock.
-            if gen_before != _AI_CHAT_BUILD_GEN:
-                cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
+            db_sig_cur = _probe_db_data_version(db_path) if db_path.is_file() else None
+            inode = db_sig_cur[:2] if db_sig_cur is not None else inode
             now_mono = time.monotonic()
+            if not force_full_rebuild and not caller_in_tx and db_sig_cur is not None:
+                hit_inner: dict[str, Any] | None = None
+                stale_inner = False
+                with _AI_CHAT_INDEX_LOCK:
+                    cached = _AI_CHAT_INDEX_CACHE.get(cache_key)
+                    if cached is not None and cached.get("db_sig") == db_sig_cur:
+                        hit_inner = cached
+                        stale_inner = (
+                            now_mono - float(cached.get("built_at") or 0.0)
+                        ) >= _AI_CHAT_CACHE_TTL_SEC
+                if hit_inner is not None:
+                    if stale_inner:
+                        _schedule_ai_chat_index_refresh(db_path, cache_key)
+                    return hit_inner
+
+            max_row = active_conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+            cur_max_rid = int(max_row[0] or 0) if max_row is not None else 0
+            cur_ai_sig = _probe_known_sources_sig(active_conn, ("ai_chat",))
+
             delta_base: dict[str, dict[str, Any]] | None = None
             delta_r2s: dict[int, str] | None = None
             prev_max_rid = 0
             built_at = now_mono
             stale_refresh = False
 
-            if not force_full_rebuild:
-                hit_inner: dict[str, Any] | None = None
-                stale_inner = False
+            if not force_full_rebuild and inode is not None:
+                hit_sig: dict[str, Any] | None = None
+                stale_sig = False
                 with _AI_CHAT_INDEX_LOCK:
                     cached = _AI_CHAT_INDEX_CACHE.get(cache_key)
-                    if cached is not None and inode is not None and cached.get("inode") == inode:
-                        prev_active_cnt = int(cached["active_cnt"])
-                        prev_del_cnt = int(cached["del_cnt"])
-                        prev_max_rid_cached = int(cached["max_rid"])
-                        prev_priv_active: dict[str, int] = cached["priv_active"]
+                    if cached is not None and cached.get("inode") == inode:
+                        prev_ai_sig = cached.get("ai_sig")
+                        prev_max_rid_cached = int(cached.get("max_rid") or 0)
                         prev_built_at = float(cached.get("built_at") or 0.0)
-                        if (
-                            prev_active_cnt == cur_active_cnt
-                            and prev_del_cnt == cur_del_cnt
-                            and prev_max_rid_cached == cur_max_rid
-                            and prev_priv_active == cur_priv_active
-                        ):
-                            hit_inner = cached
-                            stale_inner = (now_mono - prev_built_at) >= _AI_CHAT_CACHE_TTL_SEC
-                        else:
-                            delta_cnt = cur_active_cnt - prev_active_cnt
-                            priv_monotonic = all(
-                                cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
+                        if prev_ai_sig == cur_ai_sig and cur_max_rid >= prev_max_rid_cached:
+                            db_sig_after = _probe_db_data_version(db_path) if not caller_in_tx else None
+                            stamped = (
+                                db_sig_after
+                                if (db_sig_cur is not None and db_sig_after == db_sig_cur and not caller_in_tx)
+                                else None
                             )
+                            cached["db_sig"] = stamped
+                            cached["max_rid"] = cur_max_rid
+                            hit_sig = cached
+                            stale_sig = (now_mono - prev_built_at) >= _AI_CHAT_CACHE_TTL_SEC
+                        elif isinstance(prev_ai_sig, tuple) and prev_max_rid_cached > 0:
+                            prev_priv = {(s, pt): cnt for s, pt, cnt, _, _ in prev_ai_sig}
+                            cur_priv = {(s, pt): cnt for s, pt, cnt, _, _ in cur_ai_sig}
+                            priv_monotonic = all(cur_priv.get(k, 0) >= n for k, n in prev_priv.items())
+                            delta_cnt = sum(cur_priv.values()) - sum(prev_priv.values())
+                            rid_span = cur_max_rid - prev_max_rid_cached
                             if (
-                                prev_del_cnt == cur_del_cnt
-                                and delta_cnt > 0
-                                and cur_max_rid > prev_max_rid_cached
-                                and priv_monotonic
-                                and delta_cnt <= _AI_CHAT_MAX_DELTA_ROWS
+                                priv_monotonic
+                                and 0 < delta_cnt <= _AI_CHAT_MAX_DELTA_ROWS
+                                and 0 < rid_span <= 10_000
                             ):
                                 delta_base = {
                                     k: {
@@ -2266,18 +2656,18 @@ def _get_ai_chat_index(
                                 prev_max_rid = prev_max_rid_cached
                                 built_at = prev_built_at
                                 stale_refresh = (now_mono - prev_built_at) >= _AI_CHAT_CACHE_TTL_SEC
-                if hit_inner is not None:
-                    if stale_inner:
+                if hit_sig is not None:
+                    if stale_sig:
                         _schedule_ai_chat_index_refresh(db_path, cache_key)
-                    return hit_inner
+                    return hit_sig
 
             if delta_base is not None and delta_r2s is not None:
                 rows = active_conn.execute(
                     """SELECT rowid, id, actor, project, privacy_tier, t_start, title,
                               substr(body_text, 1, 240) AS body_head,
                               json_extract(event_json, '$.context') AS ctx_json
-                       FROM raw_events
-                       WHERE deleted = 0 AND +source = 'ai_chat' AND rowid > ?""",
+                       FROM raw_events NOT INDEXED
+                       WHERE rowid > ? AND deleted = 0 AND +source = 'ai_chat'""",
                     (prev_max_rid,),
                 ).fetchall()
                 sessions_by_id = delta_base
@@ -2299,12 +2689,17 @@ def _get_ai_chat_index(
                 built_at = now_mono
                 stale_refresh = False
 
+            db_sig_after = _probe_db_data_version(db_path) if not caller_in_tx else None
+            stamped_sig = (
+                db_sig_after
+                if (db_sig_cur is not None and db_sig_after == db_sig_cur and not caller_in_tx)
+                else None
+            )
             snapshot = {
                 "inode": inode,
-                "active_cnt": cur_active_cnt,
-                "del_cnt": cur_del_cnt,
+                "db_sig": stamped_sig,
                 "max_rid": cur_max_rid,
-                "priv_active": cur_priv_active,
+                "ai_sig": cur_ai_sig,
                 "built_at": built_at,
                 "sessions": sessions_by_id,
                 "rowid_to_sid": rowid_to_sid,
@@ -2560,19 +2955,36 @@ def _get_im_sessions_by_key(
 
     All non-core connector sources (including `?source=<ns>` queries) share a single canonical
     `(db_path, '')` cache bucket so warmup, `/api/channels/status`, and `/api/channels/chat/sessions/known`
-    never duplicate full JSON table scans.
+    never duplicate full JSON table scans. Gates freshness on `PRAGMA data_version` (~0.02ms) +
+    IM-source-scoped covering-index signatures instead of scanning all 850k+ rows via `_probe_raw_events_state`.
     """
     global _IM_SESSIONS_BUILD_GEN
     if conn is None and not db_path.is_file():
         return {}
-    try:
-        st = db_path.stat()
-        inode = (int(st.st_dev), int(st.st_ino))
-    except OSError:
-        inode = None
     # Explicit queries for excluded core sources keep their own bucket; all IM/plugin sources share "".
     bucket_src = source_filter if (source_filter and source_filter in _NON_IM_CORE_SOURCES) else ""
     cache_key = (str(db_path.resolve()) if db_path.exists() else str(db_path), bucket_src)
+    caller_in_tx = bool(conn is not None and conn.in_transaction)
+    db_sig_before = _probe_db_data_version(db_path) if db_path.is_file() else None
+    inode: tuple[int, int] | None = db_sig_before[:2] if db_sig_before is not None else None
+    now_mono = time.monotonic()
+
+    if not force_full_rebuild and not caller_in_tx and db_sig_before is not None:
+        hit_fast: dict[tuple[str, str], dict[str, Any]] | None = None
+        stale_fast = False
+        with _IM_SESSIONS_CACHE_LOCK:
+            cached = _IM_SESSIONS_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached.get("db_sig") == db_sig_before
+                and isinstance(cached.get("by_key"), dict)
+            ):
+                hit_fast = cached["by_key"]
+                stale_fast = (now_mono - float(cached.get("built_at") or 0.0)) >= _IM_SESSIONS_CACHE_TTL_SEC
+        if hit_fast is not None:
+            if stale_fast:
+                _schedule_im_sessions_refresh(db_path, cache_key, bucket_src)
+            return hit_fast
 
     owned_conn = conn is None
     active_conn = conn
@@ -2594,83 +3006,50 @@ def _get_im_sessions_by_key(
         )
         params: list[Any] = [bucket_src] if bucket_src else []
 
-        def _check_cache(
-            cur_active_cnt: int,
-            cur_del_cnt: int,
-            cur_max_rid: int,
-            cur_priv_active: dict[str, int],
-        ) -> tuple[
-            dict[tuple[str, str], dict[str, Any]] | None,
-            dict[tuple[str, str], dict[str, Any]] | None,
-            int,
-            float,
-            bool,
-        ]:
-            now_mono = time.monotonic()
-            if force_full_rebuild:
-                return None, None, 0, now_mono, False
-            with _IM_SESSIONS_CACHE_LOCK:
-                cached = _IM_SESSIONS_CACHE.get(cache_key)
-                if cached is not None and inode is not None and cached.get("inode") == inode:
-                    prev_active_cnt = int(cached["active_cnt"])
-                    prev_del_cnt = int(cached["del_cnt"])
-                    prev_max_rid_cached = int(cached["max_rid"])
-                    prev_priv_active: dict[str, int] = cached["priv_active"]
-                    prev_built_at = float(cached.get("built_at") or 0.0)
-                    is_stale = (now_mono - prev_built_at) >= _IM_SESSIONS_CACHE_TTL_SEC
-                    if (
-                        prev_active_cnt == cur_active_cnt
-                        and prev_del_cnt == cur_del_cnt
-                        and prev_max_rid_cached == cur_max_rid
-                        and prev_priv_active == cur_priv_active
-                    ):
-                        return cached["by_key"], None, 0, prev_built_at, is_stale
-                    delta_cnt = cur_active_cnt - prev_active_cnt
-                    priv_monotonic = all(
-                        cur_priv_active.get(t, 0) >= n for t, n in prev_priv_active.items()
-                    )
-                    if (
-                        prev_del_cnt == cur_del_cnt
-                        and delta_cnt > 0
-                        and cur_max_rid > prev_max_rid_cached
-                        and priv_monotonic
-                        and delta_cnt <= _IM_SESSIONS_MAX_DELTA_ROWS
-                    ):
-                        return (
-                            None,
-                            {k: dict(v) for k, v in cached["by_key"].items()},
-                            prev_max_rid_cached,
-                            prev_built_at,
-                            is_stale,
-                        )
-            return None, None, 0, now_mono, False
-
-        gen_before = _IM_SESSIONS_BUILD_GEN
-        cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
-        hit, _, _, _, stale_hit = _check_cache(cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active)
-        if hit is not None:
-            if stale_hit:
-                _schedule_im_sessions_refresh(db_path, cache_key, bucket_src)
-            return hit
-
         with _IM_SESSIONS_BUILD_LOCK:
-            if gen_before != _IM_SESSIONS_BUILD_GEN:
-                cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active = _probe_raw_events_state(active_conn)
-            hit2, delta_base, prev_max_rid, built_at, stale_refresh = _check_cache(
-                cur_active_cnt, cur_del_cnt, cur_max_rid, cur_priv_active
-            )
-            if hit2 is not None:
-                if stale_refresh:
-                    _schedule_im_sessions_refresh(db_path, cache_key, bucket_src)
-                return hit2
+            db_sig_cur = _probe_db_data_version(db_path) if db_path.is_file() else None
+            inode = db_sig_cur[:2] if db_sig_cur is not None else inode
+            now_mono = time.monotonic()
 
-            # When global delta fails solely due to core/non-IM churn (e.g. >2k ai_chat burst or a browser
-            # soft-delete/privacy change), verify IM-source-only monotonicity via O(K log N) skip-scan +
-            # covering-index signature so 100k+ IM connector rows are never needlessly rescanned.
+            if not force_full_rebuild and not caller_in_tx and db_sig_cur is not None:
+                hit_inner: dict[tuple[str, str], dict[str, Any]] | None = None
+                stale_inner = False
+                with _IM_SESSIONS_CACHE_LOCK:
+                    cached = _IM_SESSIONS_CACHE.get(cache_key)
+                    if (
+                        cached is not None
+                        and cached.get("db_sig") == db_sig_cur
+                        and isinstance(cached.get("by_key"), dict)
+                    ):
+                        hit_inner = cached["by_key"]
+                        stale_inner = (
+                            now_mono - float(cached.get("built_at") or 0.0)
+                        ) >= _IM_SESSIONS_CACHE_TTL_SEC
+                if hit_inner is not None:
+                    if stale_inner:
+                        _schedule_im_sessions_refresh(db_path, cache_key, bucket_src)
+                    return hit_inner
+
+            max_row = active_conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+            cur_max_rid = int(max_row[0] or 0) if max_row is not None else 0
+
+            # Discover active IM sources + covering-index signature without scanning 850k core rows.
+            cur_str_s: list[str] = []
+            cur_mix_s: list[str] = []
+            if bucket_src:
+                cur_im_sources_cache: tuple[str, ...] = (bucket_src,)
+            else:
+                cur_str_s, cur_mix_s = _discover_im_session_sources(active_conn)
+                cur_im_sources_cache = tuple(sorted(set(cur_str_s) | set(cur_mix_s)))
+            cur_im_sig_cache = _probe_known_sources_sig(active_conn, cur_im_sources_cache)
+
+            delta_base: dict[tuple[str, str], dict[str, Any]] | None = None
+            prev_max_rid = 0
+            built_at = now_mono
+            stale_refresh = False
             im_delta_sources: tuple[str, ...] | None = None
-            cur_im_sources_cache: tuple[str, ...] | None = None
-            cur_im_sig_cache: tuple[tuple[str, str, int, int, int], ...] | None = None
-            if delta_base is None and not bucket_src and not force_full_rebuild and inode is not None:
+
+            if not force_full_rebuild and inode is not None:
                 with _IM_SESSIONS_CACHE_LOCK:
                     cached_snap = _IM_SESSIONS_CACHE.get(cache_key)
                 if (
@@ -2683,19 +3062,20 @@ def _get_im_sessions_by_key(
                     prev_im_sig = tuple(cached_snap.get("im_src_sig") or ())
                     prev_max_rid_cached = int(cached_snap.get("max_rid") or 0)
                     prev_built_at = float(cached_snap.get("built_at") or 0.0)
-                    is_stale_im = (time.monotonic() - prev_built_at) >= _IM_SESSIONS_CACHE_TTL_SEC
-                    cur_str_s, cur_mix_s = _discover_im_session_sources(active_conn)
-                    cur_im_sources_cache = tuple(sorted(set(cur_str_s) | set(cur_mix_s)))
-                    cur_im_sig_cache = _probe_known_sources_sig(active_conn, cur_im_sources_cache)
+                    is_stale_im = (now_mono - prev_built_at) >= _IM_SESSIONS_CACHE_TTL_SEC
                     if cur_im_sources_cache == prev_im_sources and cur_im_sig_cache == prev_im_sig:
                         by_key_kept = cached_snap["by_key"]
+                        db_sig_after = _probe_db_data_version(db_path) if not caller_in_tx else None
+                        stamped_sig = (
+                            db_sig_after
+                            if (db_sig_cur is not None and db_sig_after == db_sig_cur and not caller_in_tx)
+                            else None
+                        )
                         with _IM_SESSIONS_CACHE_LOCK:
                             _IM_SESSIONS_CACHE[cache_key] = {
                                 **cached_snap,
-                                "active_cnt": cur_active_cnt,
-                                "del_cnt": cur_del_cnt,
+                                "db_sig": stamped_sig,
                                 "max_rid": cur_max_rid,
-                                "priv_active": cur_priv_active,
                                 "im_sources": cur_im_sources_cache,
                                 "im_src_sig": cur_im_sig_cache,
                             }
@@ -2713,7 +3093,8 @@ def _get_im_sessions_by_key(
                     im_delta_cnt = sum(cur_im_priv.values()) - sum(prev_im_priv.values())
                     rid_span = cur_max_rid - prev_max_rid_cached
                     if (
-                        im_monotonic
+                        prev_max_rid_cached > 0
+                        and im_monotonic
                         and 0 < im_delta_cnt <= _IM_SESSIONS_MAX_DELTA_ROWS
                         and 0 < rid_span <= 10_000
                         and cur_im_sources_cache
@@ -2722,7 +3103,7 @@ def _get_im_sessions_by_key(
                         prev_max_rid = prev_max_rid_cached
                         built_at = prev_built_at
                         stale_refresh = is_stale_im
-                        im_delta_sources = cur_im_sources_cache
+                        im_delta_sources = None if bucket_src else cur_im_sources_cache
 
             agg_sql_tmpl = """SELECT json_extract(event_json, '$.context.session_id') AS sid,
                           source,
@@ -2789,12 +3170,10 @@ def _get_im_sessions_by_key(
                     for r in rows:
                         _merge_im_session_row(by_key, r)
                 else:
-                    # Resolve active non-core sources with actual session_id values so SQLite uses
-                    # `SEARCH raw_events USING INDEX idx_raw_source_session` instead of scanning all 300k+ rows.
-                    str_sources, mixed_sources = _discover_im_session_sources(active_conn)
-                    cur_im_sources_cache = tuple(sorted(set(str_sources) | set(mixed_sources)))
-                    for chunk_start in range(0, len(str_sources), 400):
-                        chunk = str_sources[chunk_start : chunk_start + 400]
+                    # Reuse already-discovered active non-core sources with session_id rows so SQLite uses
+                    # `SEARCH raw_events USING INDEX idx_raw_source_session` instead of scanning all 850k+ rows.
+                    for chunk_start in range(0, len(cur_str_s), 400):
+                        chunk = cur_str_s[chunk_start : chunk_start + 400]
                         ph = ",".join("?" for _ in chunk)
                         rows = active_conn.execute(
                             agg_sql_tmpl.format(
@@ -2808,8 +3187,8 @@ def _get_im_sessions_by_key(
                         ).fetchall()
                         for r in rows:
                             _merge_im_session_row(by_key, r)
-                    for chunk_start in range(0, len(mixed_sources), 400):
-                        chunk = mixed_sources[chunk_start : chunk_start + 400]
+                    for chunk_start in range(0, len(cur_mix_s), 400):
+                        chunk = cur_mix_s[chunk_start : chunk_start + 400]
                         ph = ",".join("?" for _ in chunk)
                         rows = active_conn.execute(
                             agg_sql_tmpl.format(
@@ -2827,20 +3206,20 @@ def _get_im_sessions_by_key(
                 stale_refresh = False
 
             if inode is not None:
-                if not bucket_src and cur_im_sources_cache is None:
-                    cur_im_sources_cache = tuple(sorted({src for _, src in by_key}))
-                if not bucket_src and cur_im_sig_cache is None:
-                    cur_im_sig_cache = _probe_known_sources_sig(active_conn, cur_im_sources_cache or ())
+                db_sig_after = _probe_db_data_version(db_path) if not caller_in_tx else None
+                stamped_sig = (
+                    db_sig_after
+                    if (db_sig_cur is not None and db_sig_after == db_sig_cur and not caller_in_tx)
+                    else None
+                )
                 with _IM_SESSIONS_CACHE_LOCK:
                     _IM_SESSIONS_CACHE[cache_key] = {
                         "inode": inode,
-                        "active_cnt": cur_active_cnt,
-                        "del_cnt": cur_del_cnt,
+                        "db_sig": stamped_sig,
                         "max_rid": cur_max_rid,
-                        "priv_active": cur_priv_active,
                         "built_at": built_at,
                         "by_key": by_key,
-                        "im_sources": cur_im_sources_cache or (),
+                        "im_sources": cur_im_sources_cache,
                         "im_src_sig": cur_im_sig_cache,
                     }
                 _IM_SESSIONS_BUILD_GEN += 1
@@ -3258,6 +3637,8 @@ def build_channels_and_vault_router(
         "cache_data": None,
         "data_inode": None,
         "max_rowid": 0,
+        "local_only_del_cnt": None,
+        "change_seq": None,
         "full_reconciled_at": 0.0,
         "gen": 0,
         "dirty_sources": set(),
@@ -3274,6 +3655,8 @@ def build_channels_and_vault_router(
         "inv_data": None,
         "im_by_key_sig": None,
         "im_by_key": None,
+        "browser_cc_seq": None,
+        "browser_max_rowid": 0,
         "recomputing": False,
     }
     known_sessions_ro_db: dict[str, Any] = {
@@ -3334,11 +3717,14 @@ def build_channels_and_vault_router(
     }
     health_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
+        "state_lock": threading.Lock(),
         "conn": None,
         "inode": None,
         "cache_key": None,
+        "cache_disk_sig": None,
         "cache_data": None,
         "cache_ts": 0.0,
+        "recomputing": False,
     }
     _context_health_ttl_s = 30.0
     plugin_meta_cache: dict[str, Any] = {
@@ -3387,10 +3773,14 @@ def build_channels_and_vault_router(
             proc_topo_cache["gen"] = int(proc_topo_cache["gen"]) + 1
 
     def _invalidate_context_health_cache() -> None:
-        with health_ro_db["lock"]:
+        with health_ro_db["state_lock"]:
             health_ro_db["cache_key"] = None
+            health_ro_db["cache_disk_sig"] = None
             health_ro_db["cache_data"] = None
             health_ro_db["cache_ts"] = 0.0
+        inv_raw = getattr(store, "_invalidate_raw_health_cache", None)
+        if callable(inv_raw):
+            inv_raw()
 
     def _context_health_disk_sig() -> tuple[Any, ...]:
         pdir = plugin_mgr.plugins_dir
@@ -3485,6 +3875,11 @@ def build_channels_and_vault_router(
                 inventory_ro_db["dirty_sources"].clear()
             elif dirty_set:
                 inventory_ro_db["dirty_sources"].update(dirty_set)
+        if dirty_set is None or "browser" in dirty_set:
+            with channels_ro_db["state_lock"]:
+                channels_ro_db["browser_cc_seq"] = None
+                channels_ro_db["browser_max_rowid"] = 0
+        _invalidate_global_inventory_cache(root / "hub.sqlite3")
 
     def _invalidate_pulse_cache(
         *,
@@ -3764,6 +4159,16 @@ def build_channels_and_vault_router(
                     ro_slot["data_inode"] = None
                     ro_slot["max_rowid"] = 0
                     ro_slot["full_reconciled_at"] = 0.0
+                if "change_seq" in ro_slot:
+                    ro_slot["change_seq"] = None
+                if "local_only_del_cnt" in ro_slot:
+                    ro_slot["local_only_del_cnt"] = None
+                if "browser_cc_seq" in ro_slot:
+                    ro_slot["browser_cc_seq"] = None
+                if "browser_max_rowid" in ro_slot:
+                    ro_slot["browser_max_rowid"] = 0
+                if "cache_disk_sig" in ro_slot:
+                    ro_slot["cache_disk_sig"] = None
                 if "dirty_sources" in ro_slot:
                     ro_slot["dirty_sources"].clear()
                 if "force_full" in ro_slot:
@@ -3840,6 +4245,8 @@ def build_channels_and_vault_router(
                 prev_data = inventory_ro_db["cache_data"]
                 prev_inode = inventory_ro_db["data_inode"]
                 prev_max_rowid = int(inventory_ro_db["max_rowid"] or 0)
+                prev_lo_del = inventory_ro_db["local_only_del_cnt"]
+                prev_change_seq = inventory_ro_db["change_seq"]
                 prev_full_at = float(inventory_ro_db["full_reconciled_at"] or 0.0)
                 dirty_snap = set(inventory_ro_db["dirty_sources"])
                 force_full_snap = bool(inventory_ro_db["force_full"])
@@ -3855,6 +4262,8 @@ def build_channels_and_vault_router(
             snap_sig = db_sig
             now_mono = time.monotonic()
             cur_max_rowid = 0
+            cur_lo_del: int | None = None
+            cur_change_seq: int | None = None
             full_reconciled_at = now_mono
             inv: dict[str, dict[str, Any]] = {}
             in_tx = False
@@ -3866,16 +4275,29 @@ def build_channels_and_vault_router(
                     snap_sig = (db_sig[0], db_sig[1], int(dv_row[0]))
                 max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                 cur_max_rowid = int(max_row[0] or 0) if max_row else 0
+                cur_lo_del = _probe_local_only_deleted_count(conn)
+                cc_ok, cur_change_seq, cc_dirty = _probe_context_changes_delta(
+                    conn, prev_change_seq, prev_max_rowid=prev_max_rowid
+                )
+                eff_dirty = set(dirty_snap)
+                if cc_ok and cc_dirty:
+                    eff_dirty.update(cc_dirty)
+                lo_del_unchanged = cur_lo_del is not None and prev_lo_del == cur_lo_del
                 can_incremental = (
                     not force_refresh
                     and not force_full_snap
                     and isinstance(prev_data, dict)
                     and prev_inode == snap_sig[:2]
                     and prev_max_rowid > 0
+                    and lo_del_unchanged
                     and (now_mono - prev_full_at) < _PULSE_FULL_RECONCILE_TTL_SEC
                     and (
-                        (cur_max_rowid > prev_max_rowid and (cur_max_rowid - prev_max_rowid) <= _PULSE_MAX_DELTA_ROWS)
-                        or (cur_max_rowid == prev_max_rowid and bool(dirty_snap))
+                        (
+                            cur_max_rowid > prev_max_rowid
+                            and (cur_max_rowid - prev_max_rowid) <= _PULSE_MAX_DELTA_ROWS
+                            and (cc_ok or prev_change_seq is None)
+                        )
+                        or (cur_max_rowid == prev_max_rowid and (bool(dirty_snap) or cc_ok))
                     )
                 )
                 if can_incremental:
@@ -3894,7 +4316,7 @@ def build_channels_and_vault_router(
                             (prev_max_rowid,),
                         ).fetchall():
                             src = str(r["source"] or "")
-                            if not src or src in dirty_snap:
+                            if not src or src in eff_dirty:
                                 continue
                             cur_entry = inv.get(src)
                             if cur_entry is None:
@@ -3912,15 +4334,15 @@ def build_channels_and_vault_router(
                                     int(cur_entry["last_t_start"] or 0),
                                     int(r["last_t_start"] or 0),
                                 )
-                    if dirty_snap:
-                        refreshed = _inventory_by_source_for_sources(conn, sorted(dirty_snap))
-                        for src in dirty_snap:
+                    if eff_dirty:
+                        refreshed = _inventory_by_source_for_sources(conn, sorted(eff_dirty))
+                        for src in eff_dirty:
                             if src in refreshed:
                                 inv[src] = refreshed[src]
                             else:
                                 inv.pop(src, None)
                 else:
-                    inv = _inventory_by_source(db_path, conn=conn)
+                    inv = _inventory_by_source(db_path, conn=conn, force_full=True)
                     full_reconciled_at = now_mono
             finally:
                 if in_tx:
@@ -3933,6 +4355,8 @@ def build_channels_and_vault_router(
                     inventory_ro_db["cache_data"] = inv
                     inventory_ro_db["data_inode"] = snap_sig[:2]
                     inventory_ro_db["max_rowid"] = cur_max_rowid
+                    inventory_ro_db["local_only_del_cnt"] = cur_lo_del
+                    inventory_ro_db["change_seq"] = cur_change_seq
                     inventory_ro_db["full_reconciled_at"] = full_reconciled_at
                     inventory_ro_db["dirty_sources"].clear()
                     inventory_ro_db["force_full"] = False
@@ -4745,25 +5169,51 @@ def build_channels_and_vault_router(
         db_path = root / "hub.sqlite3"
         disk_sig = _context_health_disk_sig()
         now_mono = time.monotonic()
+        if not refresh:
+            with health_ro_db["state_lock"]:
+                if (
+                    health_ro_db["recomputing"]
+                    and health_ro_db["cache_data"] is not None
+                    and health_ro_db["cache_disk_sig"] == disk_sig
+                ):
+                    return health_ro_db["cache_data"]
         with health_ro_db["lock"]:
             _, db_sig = _get_ro_conn_locked(health_ro_db, db_path)
-            if (
-                not refresh
-                and db_sig is not None
-                and health_ro_db["cache_data"] is not None
-                and health_ro_db["cache_key"] == (db_sig, disk_sig)
-                and (now_mono - float(health_ro_db["cache_ts"] or 0.0)) < _context_health_ttl_s
-            ):
-                return health_ro_db["cache_data"]
-            plugins_meta = plugin_mgr.list_plugins_health_summary()
-            data = store.get_context_health(plugins=plugins_meta)
+            with health_ro_db["state_lock"]:
+                cached_hit = (
+                    health_ro_db["cache_data"]
+                    if (
+                        not refresh
+                        and db_sig is not None
+                        and health_ro_db["cache_data"] is not None
+                        and health_ro_db["cache_key"] == (db_sig, disk_sig)
+                        and (now_mono - float(health_ro_db["cache_ts"] or 0.0)) < _context_health_ttl_s
+                    )
+                    else None
+                )
+            if cached_hit is not None:
+                return cached_hit
+            with health_ro_db["state_lock"]:
+                health_ro_db["recomputing"] = True
+            try:
+                if refresh:
+                    inv_raw = getattr(store, "_invalidate_raw_health_cache", None)
+                    if callable(inv_raw):
+                        inv_raw()
+                plugins_meta = plugin_mgr.list_plugins_health_summary()
+                data = store.get_context_health(plugins=plugins_meta)
+            finally:
+                with health_ro_db["state_lock"]:
+                    health_ro_db["recomputing"] = False
             _, db_sig_after = _get_ro_conn_locked(health_ro_db, db_path)
             if db_sig is not None and db_sig_after == db_sig:
                 disk_sig_after = _context_health_disk_sig()
                 if disk_sig_after == disk_sig:
-                    health_ro_db["cache_key"] = (db_sig_after, disk_sig_after)
-                    health_ro_db["cache_data"] = data
-                    health_ro_db["cache_ts"] = time.monotonic()
+                    with health_ro_db["state_lock"]:
+                        health_ro_db["cache_key"] = (db_sig_after, disk_sig_after)
+                        health_ro_db["cache_disk_sig"] = disk_sig_after
+                        health_ro_db["cache_data"] = data
+                        health_ro_db["cache_ts"] = time.monotonic()
             return data
 
     @router.get("/api/menubar/pulse")
@@ -6290,11 +6740,15 @@ def build_channels_and_vault_router(
                     else:
                         with channels_ro_db["state_lock"]:
                             channels_ro_db["recomputing"] = True
+                            prev_ch_data = channels_ro_db["cache_data"]
+                            prev_ch_browser_seq = channels_ro_db["browser_cc_seq"]
+                            prev_ch_browser_max_rid = int(channels_ro_db["browser_max_rowid"] or 0)
                         snap_sig = db_sig
                         in_tx = False
                         im_by_key: dict[tuple[str, str], dict[str, Any]] = {}
                         ch_max_rid = 0
-                        ch_src_sig: tuple[tuple[str, str, int], ...] = ()
+                        ch_src_sig: tuple[tuple[str, str, int, int, int], ...] = ()
+                        cur_ch_cc_seq: int | None = None
                         try:
                             inv = _get_inventory_by_source_cached(db_path, force_refresh=refresh)
                             conn.execute("BEGIN")
@@ -6302,13 +6756,45 @@ def build_channels_and_vault_router(
                             dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
                             if dv_snap_row:
                                 snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
-                            browser_bk = _browser_breakdown(db_path, conn=conn)
+                            ch_cc_ok, cur_ch_cc_seq, ch_cc_dirty = _probe_context_changes_delta(
+                                conn, prev_ch_browser_seq, prev_max_rowid=prev_ch_browser_max_rid
+                            )
+                            can_reuse_browser = (
+                                not refresh
+                                and isinstance(prev_ch_data, dict)
+                                and isinstance(prev_ch_data.get("browser_bk"), dict)
+                                and isinstance(prev_ch_data.get("inv"), dict)
+                                and prev_ch_data["inv"].get("browser") == inv.get("browser")
+                                and ch_cc_ok
+                                and "browser" not in ch_cc_dirty
+                            )
+                            if can_reuse_browser:
+                                browser_bk = prev_ch_data["browser_bk"]
+                            else:
+                                browser_bk = _browser_breakdown(db_path, conn=conn)
                             im_by_key = _get_im_sessions_by_key(db_path, source_filter=None, conn=conn)
                             max_rid_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                             ch_max_rid = int(max_rid_row[0] or 0) if max_rid_row else 0
-                            ch_src_sig = _probe_known_sources_sig(
-                                conn, tuple(sorted({src for _, src in im_by_key}))
+                            im_cache_key = (
+                                str(db_path.resolve()) if db_path.exists() else str(db_path),
+                                "",
                             )
+                            cached_im_sig = None
+                            with _IM_SESSIONS_CACHE_LOCK:
+                                g_im = _IM_SESSIONS_CACHE.get(im_cache_key)
+                                if (
+                                    isinstance(g_im, dict)
+                                    and g_im.get("inode") == snap_sig[:2]
+                                    and int(g_im.get("max_rid") or 0) == ch_max_rid
+                                    and isinstance(g_im.get("im_src_sig"), tuple)
+                                ):
+                                    cached_im_sig = g_im["im_src_sig"]
+                            if cached_im_sig is not None:
+                                ch_src_sig = cached_im_sig
+                            else:
+                                ch_src_sig = _probe_known_sources_sig(
+                                    conn, tuple(sorted({src for _, src in im_by_key}))
+                                )
                             raw_im_sessions = _materialize_im_sessions(im_by_key, {})
                         finally:
                             if in_tx:
@@ -6327,6 +6813,8 @@ def build_channels_and_vault_router(
                             channels_ro_db["inv_data"] = inv
                             channels_ro_db["im_by_key_sig"] = snap_sig
                             channels_ro_db["im_by_key"] = im_by_key
+                            channels_ro_db["browser_cc_seq"] = cur_ch_cc_seq
+                            channels_ro_db["browser_max_rowid"] = ch_max_rid
                             channels_ro_db["im_seed"] = (
                                 (snap_sig[0], snap_sig[1]),
                                 im_by_key,
@@ -7051,6 +7539,7 @@ def build_channels_and_vault_router(
                         conn_ref.close()
                     ro_slot["conn"] = None
                     ro_slot["inode"] = None
+        _close_ro_probe_pool(root / "hub.sqlite3")
 
     @router.get("/api/channels/warehouse-summary")
     def channels_warehouse_summary(
@@ -10006,9 +10495,46 @@ def build_channels_and_vault_router(
     async def vault_attach(record_id: str, request: Request) -> dict[str, Any]:
         pw = _resolve_owner_passphrase(request, None)
         content_type = (request.headers.get("content-type") or "").lower()
+        max_body_bytes = _MAX_VAULT_ATTACH_BODY_BYTES
         try:
+            cl_hdr = (request.headers.get("content-length") or "").strip()
+            if cl_hdr:
+                try:
+                    cl_val = int(cl_hdr)
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="Invalid Content-Length header") from None
+                if cl_val < 0:
+                    raise HTTPException(status_code=400, detail="Invalid Content-Length header")
+                if cl_val > max_body_bytes:
+                    kind_lbl = "multipart" if "multipart/form-data" in content_type else "JSON"
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Attachment {kind_lbl} payload exceeds maximum allowed size ({max_body_bytes} bytes)",
+                    )
+
             if "multipart/form-data" in content_type:
-                async with request.form() as form:
+                mp_chunks: deque[bytes] = deque()
+                mp_total = 0
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    mp_total += len(chunk)
+                    if mp_total > max_body_bytes:
+                        mp_chunks.clear()
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Attachment multipart payload exceeds maximum allowed size ({max_body_bytes} bytes)",
+                        )
+                    mp_chunks.append(chunk)
+
+                async def _replay_multipart_receive() -> dict[str, Any]:
+                    if mp_chunks:
+                        part = mp_chunks.popleft()
+                        return {"type": "http.request", "body": part, "more_body": bool(mp_chunks)}
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                bounded_request = Request(request.scope, receive=_replay_multipart_receive)
+                async with bounded_request.form(max_files=8, max_fields=32) as form:
                     upload = form.get("file")
                     if upload is None or not hasattr(upload, "read"):
                         raise HTTPException(status_code=400, detail="Missing 'file' part in multipart upload")
@@ -10036,21 +10562,14 @@ def build_channels_and_vault_router(
                     note = str(form.get("note") or "")
                     access_tier = str(form.get("access_tier") or "approval_required")
             else:
-                max_json_bytes = 29 * 1024 * 1024
-                cl_hdr = (request.headers.get("content-length") or "").strip()
-                if cl_hdr.isdigit() and int(cl_hdr) > max_json_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Attachment JSON payload exceeds maximum allowed size ({max_json_bytes} bytes)",
-                    )
                 body_chunks: list[bytes] = []
                 body_total = 0
                 async for chunk in request.stream():
                     body_total += len(chunk)
-                    if body_total > max_json_bytes:
+                    if body_total > max_body_bytes:
                         raise HTTPException(
                             status_code=413,
-                            detail=f"Attachment JSON payload exceeds maximum allowed size ({max_json_bytes} bytes)",
+                            detail=f"Attachment JSON payload exceeds maximum allowed size ({max_body_bytes} bytes)",
                         )
                     body_chunks.append(chunk)
                 raw_body = b"".join(body_chunks)
@@ -10456,14 +10975,10 @@ def build_channels_and_vault_router(
             md_active = is_markdown_memory_active(root)
             md_store: MarkdownMemoryStore | None = None
             md_all_cards: list[Any] = []
+            today_iso = now_local.date().isoformat()
             if md_active:
                 try:
-                    md_store = MarkdownMemoryStore(memory_root_dir(root))
-                    md_all_cards = md_store.list_cards(
-                        status=None,
-                        include_archived=True,
-                        include_expired=True,
-                    )
+                    md_store, md_all_cards = _get_md_all_cards_cached(root)
                 except (ValueError, OSError):
                     md_active = False
                     md_store = None
@@ -10497,7 +11012,7 @@ def build_channels_and_vault_router(
                 "episode_pending": ep_today if range == "today" else ep_pending,
             }
             if md_active and md_store is not None:
-                md_active_cards = md_store.list_cards(include_archived=False, include_expired=False)
+                md_active_cards = _filter_active_md_cards(md_all_cards, today_iso=today_iso)
                 dec_active = sum(1 for c in md_active_cards if c.kind == "decision")
                 mem_active = sum(1 for c in md_active_cards if c.kind != "decision")
                 kind_counts["decision"] = dec_active
@@ -10551,6 +11066,56 @@ def build_channels_and_vault_router(
                 total_map: dict[str, int] = {}
                 if not owner_ids:
                     return ev_map, total_map
+                if link_table == "episode_events" and owner_col == "episode_id":
+                    # Avoid `ROW_NUMBER() OVER (PARTITION BY episode_id ...)` materializing thousands of
+                    # linked rows per episode: seek `idx_raw_episode_time` directly (`LIMIT ?`) + covering
+                    # `COUNT(*)` on `episode_events`, falling back per-episode only if cross-episode/orphan
+                    # links cause a shortfall.
+                    for eid in dict.fromkeys(owner_ids):
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*) FROM episode_events WHERE episode_id = ?",
+                            (eid,),
+                        ).fetchone()
+                        cnt = int(cnt_row[0] or 0) if cnt_row is not None else 0
+                        if cnt <= 0:
+                            continue
+                        ep_rows = conn.execute(
+                            """SELECT id, source, connector, title,
+                                      substr(body_text, 1, 240) AS body_text,
+                                      actor, t_start, privacy_tier
+                               FROM raw_events
+                               WHERE episode_id = ? AND deleted = 0
+                               ORDER BY t_start DESC
+                               LIMIT ?""",
+                            (eid, per_owner_limit),
+                        ).fetchall()
+                        expected = min(cnt, per_owner_limit)
+                        if len(ep_rows) < expected and (cnt <= 200 or len(ep_rows) == 0):
+                            ep_rows = conn.execute(
+                                """SELECT r.id, r.source, r.connector, r.title,
+                                          substr(r.body_text, 1, 240) AS body_text,
+                                          r.actor, r.t_start, r.privacy_tier
+                                   FROM episode_events lnk
+                                   CROSS JOIN raw_events r ON r.id = lnk.raw_id
+                                   WHERE lnk.episode_id = ? AND r.deleted = 0
+                                   ORDER BY r.t_start DESC
+                                   LIMIT ?""",
+                                (eid, per_owner_limit),
+                            ).fetchall()
+                            if with_total:
+                                exact_cnt_row = conn.execute(
+                                    """SELECT COUNT(*)
+                                       FROM episode_events lnk
+                                       CROSS JOIN raw_events r ON r.id = lnk.raw_id
+                                       WHERE lnk.episode_id = ? AND r.deleted = 0""",
+                                    (eid,),
+                                ).fetchone()
+                                cnt = int(exact_cnt_row[0] or 0) if exact_cnt_row is not None else 0
+                        if ep_rows:
+                            ev_map[eid] = ep_rows
+                            if with_total:
+                                total_map[eid] = cnt
+                    return ev_map, total_map
                 join_kw = "CROSS JOIN" if cross_join else "JOIN"
                 total_expr = (
                     f", COUNT(*) OVER (PARTITION BY lnk.{owner_col}) AS total_ev"
@@ -10589,7 +11154,6 @@ def build_channels_and_vault_router(
             want_decisions = kind in {"all", "artifacts", "decision"}
             want_memories = kind in {"all", "artifacts", "memory"} or kind in specific_mem_kinds
             if md_active and md_store is not None:
-                today_iso = datetime.now(tz=local_tz).date().isoformat()
                 proj_norm_filter = (
                     (store.project_resolver.resolve_scope(proj_filter) or proj_filter).casefold()
                     if proj_filter
@@ -10861,20 +11425,41 @@ def build_channels_and_vault_router(
             # 3. Episodes (curated + chronological semantic activity episodes)
             want_episodes = kind in {"all", "episode", "pending"}
             if want_episodes:
-                ep_sql = "SELECT * FROM episodes WHERE primary_source != 'notes.manual'"
                 ep_params: list[Any] = []
-                if not include_dismissed:
-                    ep_sql += " AND status != 'skipped_low_signal'"
-                if kind == "pending":
-                    ep_sql += " AND status = 'pending_curation'"
-                if since_ms > 0:
-                    ep_sql += " AND (COALESCE(t_end, created_at) >= ? OR (status = 'curated' AND COALESCE(updated_at, t_end, created_at) >= ?))"
-                    ep_params.extend([since_ms, since_ms])
-                if proj_filter:
-                    ep_sql += " AND project = ?"
-                    ep_params.append(proj_filter)
-                ep_sql += " ORDER BY CASE WHEN status='curated' THEN 0 ELSE 1 END, COALESCE(t_end, t_start, 0) DESC LIMIT ?"
-                ep_params.append(capped)
+                if since_ms > 0 and kind != "pending" and not proj_filter:
+                    # Split `OR` predicate into indexed UNION branches (`idx_episodes_status` + `idx_episodes_time`)
+                    # so `range=today` / `range=7d` avoid full `SCAN episodes`.
+                    status_clause = "" if include_dismissed else " AND status != 'skipped_low_signal'"
+                    ep_sql = (
+                        "SELECT * FROM ("
+                        "  SELECT * FROM episodes"
+                        "  WHERE status = 'curated' AND primary_source != 'notes.manual'"
+                        "    AND (COALESCE(t_end, created_at) >= ? OR COALESCE(updated_at, t_end, created_at) >= ?)"
+                        "  UNION"
+                        f"  SELECT * FROM episodes WHERE t_end >= ? AND primary_source != 'notes.manual'{status_clause}"
+                        "  UNION"
+                        f"  SELECT * FROM episodes WHERE t_end IS NULL AND created_at >= ? AND primary_source != 'notes.manual'{status_clause}"
+                        ") ORDER BY CASE WHEN status='curated' THEN 0 ELSE 1 END, COALESCE(t_end, t_start, 0) DESC LIMIT ?"
+                    )
+                    ep_params = [since_ms, since_ms, since_ms, since_ms, capped]
+                else:
+                    ep_sql = "SELECT * FROM episodes WHERE primary_source != 'notes.manual'"
+                    if not include_dismissed:
+                        ep_sql += " AND status != 'skipped_low_signal'"
+                    if kind == "pending":
+                        ep_sql += " AND status = 'pending_curation'"
+                    if since_ms > 0:
+                        if kind == "pending":
+                            ep_sql += " AND COALESCE(t_end, created_at) >= ?"
+                            ep_params.append(since_ms)
+                        else:
+                            ep_sql += " AND (COALESCE(t_end, created_at) >= ? OR (status = 'curated' AND COALESCE(updated_at, t_end, created_at) >= ?))"
+                            ep_params.extend([since_ms, since_ms])
+                    if proj_filter:
+                        ep_sql += " AND project = ?"
+                        ep_params.append(proj_filter)
+                    ep_sql += " ORDER BY CASE WHEN status='curated' THEN 0 ELSE 1 END, COALESCE(t_end, t_start, 0) DESC LIMIT ?"
+                    ep_params.append(capped)
                 kept_eps: list[tuple[sqlite3.Row, str, dict[str, Any] | None, bool]] = []
                 for ep in conn.execute(ep_sql, ep_params).fetchall():
                     st_raw = str(ep["status"] or "pending_curation")
@@ -11819,76 +12404,71 @@ def build_channels_and_vault_router(
         if not db_path.is_file():
             return {"surface": surface, "source": source, "counts": counts, "articles": [], "items": []}
 
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
         articles_by_id: dict[str, dict[str, Any]] = {}
         feed_items: list[dict[str, Any]] = []
-        try:
-            all_rows = _get_connector_feed_rows(db_path, conn=conn)
-            rows = [r for r in all_rows if not source or str(r["source"] or "") == source][:800]
+        all_rows = _get_connector_feed_rows(db_path)
+        rows = [r for r in all_rows if not source or str(r["source"] or "") == source][:800]
 
-            for r in rows:
-                kind = str(r["kind"] or "")
-                surf_key, surf_lbl = _FEED_KINDS.get(kind, ("other", kind))
-                try:
-                    ev_obj = json.loads(str(r["event_json"] or "{}"))
-                except json.JSONDecodeError:
-                    ev_obj = {}
-                ctx = ev_obj.get("context") if isinstance(ev_obj, dict) else {}
-                content = ev_obj.get("content") if isinstance(ev_obj, dict) else {}
-                ctx = ctx if isinstance(ctx, dict) else {}
-                content = content if isinstance(content, dict) else {}
-                text = str(content.get("text") or r["body_text"] or "").strip()
-                title = str(content.get("title") or r["title"] or "").strip()
-                url = str(content.get("url") or "").strip()
-                tier = str(r["privacy_tier"] or "local_only")
-                t_start = int(r["t_start"] or 0)
+        for r in rows:
+            kind = str(r["kind"] or "")
+            surf_key, surf_lbl = _FEED_KINDS.get(kind, ("other", kind))
+            try:
+                ev_obj = json.loads(str(r["event_json"] or "{}"))
+            except json.JSONDecodeError:
+                ev_obj = {}
+            ctx = ev_obj.get("context") if isinstance(ev_obj, dict) else {}
+            content = ev_obj.get("content") if isinstance(ev_obj, dict) else {}
+            ctx = ctx if isinstance(ctx, dict) else {}
+            content = content if isinstance(content, dict) else {}
+            text = str(content.get("text") or r["body_text"] or "").strip()
+            title = str(content.get("title") or r["title"] or "").strip()
+            url = str(content.get("url") or "").strip()
+            tier = str(r["privacy_tier"] or "local_only")
+            t_start = int(r["t_start"] or 0)
 
-                if surf_key == "articles":
-                    art_id = str(ctx.get("article_id") or ctx.get("session_id") or r["id"])
-                    art = articles_by_id.get(art_id)
-                    if art is None:
-                        art = {
-                            "id": art_id,
-                            "surface": "articles",
-                            "surface_label": surf_lbl,
-                            "title": str(ctx.get("article_title") or title or "订阅文章"),
-                            "account_name": str(ctx.get("account_name") or r["actor"] or "订阅源"),
-                            "url": url,
-                            "privacy_tier": tier,
-                            "first_t_start": t_start,
-                            "last_t_start": t_start,
-                            "chunks": [],
-                            "event_ids": [],
-                        }
-                        articles_by_id[art_id] = art
-                    art["chunks"].append((t_start, text))
-                    art["event_ids"].append(str(r["id"]))
-                    art["first_t_start"] = min(art["first_t_start"], t_start)
-                    art["last_t_start"] = max(art["last_t_start"], t_start)
-                    if url and not art["url"]:
-                        art["url"] = url
-                    if tier == "shareable":
-                        art["privacy_tier"] = "shareable"
-                else:
-                    counts[surf_key] = counts.get(surf_key, 0) + 1
-                    feed_items.append(
-                        {
-                            "id": str(r["id"]),
-                            "surface": surf_key,
-                            "surface_label": surf_lbl,
-                            "kind": kind,
-                            "title": title or surf_lbl,
-                            "author": str(ctx.get("author") or r["actor"] or surf_lbl),
-                            "text": text,
-                            "time_hint": str(ctx.get("time_hint") or ""),
-                            "url": url,
-                            "privacy_tier": tier,
-                            "t_start": t_start,
-                        }
-                    )
-        finally:
-            conn.close()
+            if surf_key == "articles":
+                art_id = str(ctx.get("article_id") or ctx.get("session_id") or r["id"])
+                art = articles_by_id.get(art_id)
+                if art is None:
+                    art = {
+                        "id": art_id,
+                        "surface": "articles",
+                        "surface_label": surf_lbl,
+                        "title": str(ctx.get("article_title") or title or "订阅文章"),
+                        "account_name": str(ctx.get("account_name") or r["actor"] or "订阅源"),
+                        "url": url,
+                        "privacy_tier": tier,
+                        "first_t_start": t_start,
+                        "last_t_start": t_start,
+                        "chunks": [],
+                        "event_ids": [],
+                    }
+                    articles_by_id[art_id] = art
+                art["chunks"].append((t_start, text))
+                art["event_ids"].append(str(r["id"]))
+                art["first_t_start"] = min(art["first_t_start"], t_start)
+                art["last_t_start"] = max(art["last_t_start"], t_start)
+                if url and not art["url"]:
+                    art["url"] = url
+                if tier == "shareable":
+                    art["privacy_tier"] = "shareable"
+            else:
+                counts[surf_key] = counts.get(surf_key, 0) + 1
+                feed_items.append(
+                    {
+                        "id": str(r["id"]),
+                        "surface": surf_key,
+                        "surface_label": surf_lbl,
+                        "kind": kind,
+                        "title": title or surf_lbl,
+                        "author": str(ctx.get("author") or r["actor"] or surf_lbl),
+                        "text": text,
+                        "time_hint": str(ctx.get("time_hint") or ""),
+                        "url": url,
+                        "privacy_tier": tier,
+                        "t_start": t_start,
+                    }
+                )
 
         stitched_articles: list[dict[str, Any]] = []
         for art in articles_by_id.values():
@@ -11940,28 +12520,8 @@ def build_channels_and_vault_router(
     @router.post("/api/channels/chat/feed/privacy")
     def connector_feed_privacy(body: FeedPrivacyIn) -> dict[str, Any]:
         """Toggle privacy_tier for a stitched article (all chunks) or a single feed/saved item."""
-        target_ids: list[str] = []
         with store._tx(False) as conn:
-            if body.surface == "articles":
-                rows = conn.execute(
-                    """SELECT id FROM raw_events
-                       WHERE deleted = 0
-                         AND (json_extract(event_json, '$.context.article_id') = ?
-                              OR json_extract(event_json, '$.context.session_id') = ?
-                              OR id = ?)""",
-                    (body.target_id, body.target_id, body.target_id),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT id FROM raw_events
-                       WHERE deleted = 0
-                         AND (id = ?
-                              OR (kind = 'article_read'
-                                  AND (json_extract(event_json, '$.context.article_id') = ?
-                                       OR json_extract(event_json, '$.context.session_id') = ?)))""",
-                    (body.target_id, body.target_id, body.target_id),
-                ).fetchall()
-            target_ids = [str(r["id"]) for r in rows]
+            target_ids = _resolve_feed_target_ids(conn, body.target_id, surface=body.surface)
 
         if not target_ids:
             raise HTTPException(status_code=404, detail="Feed item not found")
@@ -11971,30 +12531,35 @@ def build_channels_and_vault_router(
             updated += 1
         _invalidate_known_sessions_cache(clear_global=True)
         _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+        _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
         _invalidate_context_health_cache()
+        with channels_ro_db["state_lock"]:
+            channels_ro_db["cache_key"] = None
+            channels_ro_db["inv_key"] = None
         return {"ok": True, "target_id": body.target_id, "tier": body.tier, "updated": updated}
 
     @router.delete("/api/channels/chat/feed/{target_id}")
     def connector_feed_delete(target_id: str) -> dict[str, Any]:
         """Soft-delete a feed/saved item or all chunks of a stitched article."""
         now = now_ms()
+        # Resolve target PKs in a read-only transaction FIRST so 404s never acquire a write lock
+        # and the `BEGIN IMMEDIATE` write transaction touches only matched PKs.
+        with store._tx(False) as conn:
+            ids = _resolve_feed_target_ids(conn, target_id, surface=None)
+        if not ids:
+            raise HTTPException(status_code=404, detail="Feed item not found")
         with store._tx(True) as conn:
-            rows = conn.execute(
-                """SELECT id FROM raw_events
-                   WHERE deleted = 0
-                     AND (id = ?
-                          OR (kind = 'article_read'
-                              AND (json_extract(event_json, '$.context.article_id') = ?
-                                   OR json_extract(event_json, '$.context.session_id') = ?)))""",
-                (target_id, target_id, target_id),
-            ).fetchall()
-            ids = [str(r["id"]) for r in rows]
-            if not ids:
-                raise HTTPException(status_code=404, detail="Feed item not found")
             del_res = store._soft_delete_raw_ids_in_tx(conn, ids, now=now)
             deleted_ids = list(del_res["deleted_ids"])
+        if not deleted_ids:
+            raise HTTPException(status_code=404, detail="Feed item not found")
         _invalidate_known_sessions_cache(clear_global=True)
         _invalidate_connector_feeds_cache(root / "hub.sqlite3")
+        _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
+        _invalidate_context_health_cache()
+        with channels_ro_db["state_lock"]:
+            channels_ro_db["cache_key"] = None
+            channels_ro_db["inv_key"] = None
         return {"ok": True, "deleted": len(deleted_ids), "target_id": target_id, "deleted_at_ms": now}
 
     # ---------------- Connect Agents Studio (1-Click MCP Setup + Handshake Test + Agent Visibility Preview) ----------------

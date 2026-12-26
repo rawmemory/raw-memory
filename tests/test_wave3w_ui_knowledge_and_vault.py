@@ -131,7 +131,7 @@ def test_wave3w_static_syntax_raw_fetch_audit_and_mobile_css() -> None:
     base_stage_idx = css_src.find(".kn-atlas-stage {")
     assert base_stage_idx > 0
     mobile_rule_re = re.compile(
-        r"@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?\.kn-atlas-stage\s*\{[\s\S]*?min-height:\s*max\(460px,\s*calc\(100dvh\s*-\s*150px\)\)",
+        r"@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*?\.kn-atlas-stage\s*\{[\s\S]*?min-height:\s*460px;[\s\S]*?height:\s*max\(460px,\s*calc\(100dvh\s*-\s*184px\)\)",
     )
     m = mobile_rule_re.search(css_src, pos=base_stage_idx)
     assert m is not None, "Missing @media (max-width: 860px) .kn-atlas-stage min-height rule after base rule"

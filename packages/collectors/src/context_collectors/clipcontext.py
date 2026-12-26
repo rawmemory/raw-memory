@@ -1253,6 +1253,92 @@ class DiversionOutcome(tuple[bool, list[Any]]):
         return obj
 
 
+DEFAULT_MAX_CHECKPOINT_CHUNKS: int = 512
+DEFAULT_MAX_CHECKPOINT_UNSUPPORTED_IDS: int = 4096
+DEFAULT_MAX_CHECKPOINT_INTERCEPTED_IDS: int = 4096
+
+
+def _compute_frozen_prefix_sig(entries: list[tuple[str, str]]) -> str:
+    """Compute a deterministic 64-hex SHA-256 digest over an immutable prefix of `(name, sig)` pairs."""
+    encoded = json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _bound_manifest_checkpoint_maps(
+    *,
+    chunk_order: list[str],
+    chunk_hashes: dict[str, str],
+    chunk_counts: dict[str, int],
+    chunk_filtered_counts: dict[str, int],
+    chunk_item_ids: dict[str, list[str]],
+    chunk_intercepted_ids: dict[str, list[str]],
+    unsupported_ids: set[str],
+    intercepted_ids: set[str],
+    max_chunks: int = DEFAULT_MAX_CHECKPOINT_CHUNKS,
+    max_unsupported_ids: int = DEFAULT_MAX_CHECKPOINT_UNSUPPORTED_IDS,
+    max_intercepted_ids: int = DEFAULT_MAX_CHECKPOINT_INTERCEPTED_IDS,
+) -> tuple[
+    list[str],
+    dict[str, str],
+    dict[str, int],
+    dict[str, int],
+    dict[str, list[str]],
+    dict[str, list[str]],
+    list[str],
+    list[str],
+]:
+    """Keep detailed checkpoint maps strictly on the newest `max_chunks` chunks in manifest order.
+
+    Older prefix chunks are summarized in O(1) via `frozen_prefix_*` fields instead of
+    evicting active recent chunks (preventing Belady/LRU thrashing and missed withdrawals).
+    """
+    limit = max(1, int(max_chunks))
+    if len(chunk_order) > limit:
+        frozen_names = chunk_order[:-limit]
+        kept_order = chunk_order[-limit:]
+    else:
+        frozen_names = []
+        kept_order = list(chunk_order)
+
+    bounded_hashes = {name: chunk_hashes[name] for name in kept_order if name in chunk_hashes}
+    bounded_counts = {name: chunk_counts[name] for name in kept_order if name in chunk_counts}
+    bounded_filtered = {
+        name: chunk_filtered_counts[name]
+        for name in kept_order
+        if name in chunk_filtered_counts
+    }
+    bounded_item_ids = {
+        name: chunk_item_ids[name] for name in kept_order if name in chunk_item_ids
+    }
+    bounded_chunk_intercepted = {
+        name: chunk_intercepted_ids[name]
+        for name in kept_order
+        if name in chunk_intercepted_ids
+    }
+
+    retained_item_ids = {iid for ids in bounded_item_ids.values() for iid in ids}
+    bounded_unsupported = sorted(unsupported_ids & retained_item_ids)
+    if len(bounded_unsupported) > max_unsupported_ids:
+        bounded_unsupported = bounded_unsupported[-max_unsupported_ids:]
+
+    # Preserve already-proposed intercepted IDs across the frozen prefix (bounded deterministically)
+    # so a fallback prefix rescan never re-fires duplicate Vault secret proposals.
+    bounded_intercepted = sorted(intercepted_ids)
+    if len(bounded_intercepted) > max_intercepted_ids:
+        bounded_intercepted = bounded_intercepted[-max_intercepted_ids:]
+
+    return (
+        frozen_names,
+        bounded_hashes,
+        bounded_counts,
+        bounded_filtered,
+        bounded_item_ids,
+        bounded_chunk_intercepted,
+        bounded_unsupported,
+        bounded_intercepted,
+    )
+
+
 class ClipContextCollector:
     """Incremental ClipContext collector supporting snapshot JSON & chunked Raw manifests."""
 
@@ -1274,6 +1360,7 @@ class ClipContextCollector:
         window_context_lookup: Callable[[int, str | None], dict[str, Any] | None] | None = None,
         target_switch_window_ms: int = _DEFAULT_TARGET_SWITCH_WINDOW_MS,
         local_device_aliases: Iterable[str] | None = None,
+        max_checkpoint_chunks: int = DEFAULT_MAX_CHECKPOINT_CHUNKS,
     ):
         default_snap, default_manifest = default_clipcontext_paths()
         self.snapshot_path = snapshot_path if snapshot_path is not None else default_snap
@@ -1289,6 +1376,7 @@ class ClipContextCollector:
         self.stale_after_seconds = max(0.0, float(stale_after_seconds))
         self.window_context_lookup = window_context_lookup
         self.target_switch_window_ms = max(1_000, int(target_switch_window_ms))
+        self.max_checkpoint_chunks = max(1, int(max_checkpoint_chunks))
         self.local_device_aliases: frozenset[str] | None = (
             frozenset(str(a).strip() for a in local_device_aliases if str(a or "").strip())
             if local_device_aliases is not None
@@ -1726,14 +1814,18 @@ class ClipContextCollector:
         prev_proposed_ids = {
             str(x) for x in (prev_cursor.get("intercepted_ids") or []) if str(x).strip()
         }
+        prev_frozen_has_unproposed = bool(prev_cursor.get("frozen_prefix_has_unproposed"))
         has_pending_proposals = bool(
             self.intercept_api_keys
             and has_proposal_target
-            and any(
-                str(iid) not in prev_proposed_ids
-                for ids_list in (prev_cursor.get("chunk_intercepted_ids") or {}).values()
-                if isinstance(ids_list, list)
-                for iid in ids_list
+            and (
+                prev_frozen_has_unproposed
+                or any(
+                    str(iid) not in prev_proposed_ids
+                    for ids_list in (prev_cursor.get("chunk_intercepted_ids") or {}).values()
+                    if isinstance(ids_list, list)
+                    for iid in ids_list
+                )
             )
         )
         if _matches_checkpoint(cp, st) and not collections_changed and not has_pending_proposals:
@@ -1837,8 +1929,10 @@ class ClipContextCollector:
         all_ids: set[str] = set()
         stats: dict[Path, os.stat_result] = {}
 
-        # Validate the complete inventory before sending its first event. Retain
-        # only identifiers and digests so a large archive fits in bounded memory.
+        # Preflight-stat every manifest chunk first so an unchanged immutable frozen prefix
+        # can be recognized in O(1) without re-reading disk, re-emitting, or re-proposing secrets.
+        resolved_chunks: list[tuple[Path, dict[str, Any], str, str]] = []
+        seen_manifest_names: set[str] = set()
         for entry in chunk_entries:
             chunk_name = entry.get("file") if isinstance(entry, dict) else entry
             spec = entry if isinstance(entry, dict) else {}
@@ -1848,13 +1942,48 @@ class ClipContextCollector:
             if not isinstance(chunk_name, str) or not chunk_name.strip():
                 raise ValueError("Invalid clipboard chunk name")
             chunk_path = chunks_dir / Path(chunk_name).name
-            if chunk_path.name in new_seen_chunks:
+            if chunk_path.name in seen_manifest_names:
                 raise ValueError("Duplicate clipboard chunk")
+            seen_manifest_names.add(chunk_path.name)
             if chunks_dir.is_symlink() or chunk_path.is_symlink() or not chunk_path.is_file():
                 raise ValueError("Clipboard chunk unavailable, retry after sync")
             cst = chunk_path.stat()
             stats[chunk_path] = cst
             chunk_sig = f"{declared_sha}:{cst.st_ino}:{cst.st_size}:{cst.st_mtime_ns}"
+            resolved_chunks.append((chunk_path, spec, declared_sha, chunk_sig))
+
+        prev_frozen_count = prev_cursor.get("frozen_prefix_count") if same_stream else 0
+        prev_frozen_sig = prev_cursor.get("frozen_prefix_sig") if same_stream else ""
+        prev_frozen_item_count = prev_cursor.get("frozen_prefix_item_count") if same_stream else 0
+        frozen_prefix_hit = (
+            same_stream
+            and same_intercept_policy
+            and not (self.intercept_api_keys and has_proposal_target and prev_frozen_has_unproposed)
+            and isinstance(prev_frozen_count, int)
+            and not isinstance(prev_frozen_count, bool)
+            and 0 < prev_frozen_count <= len(resolved_chunks) - self.max_checkpoint_chunks
+            and isinstance(prev_frozen_sig, str)
+            and bool(re.fullmatch(r"[a-f0-9]{64}", prev_frozen_sig))
+            and isinstance(prev_frozen_item_count, int)
+            and not isinstance(prev_frozen_item_count, bool)
+            and prev_frozen_item_count >= 0
+            and _compute_frozen_prefix_sig(
+                [(cp.name, csig) for cp, _sp, _sha, csig in resolved_chunks[:prev_frozen_count]]
+            )
+            == prev_frozen_sig
+        )
+        frozen_hit_count = prev_frozen_count if frozen_prefix_hit else 0
+        frozen_hit_item_count = prev_frozen_item_count if frozen_prefix_hit else 0
+
+        if frozen_prefix_hit:
+            for chunk_path, _spec, declared_sha, chunk_sig in resolved_chunks[:frozen_hit_count]:
+                new_seen_chunks[chunk_path.name] = chunk_sig
+                if dirty_collection_keys:
+                    collection_rescan_chunks.append((chunk_path, declared_sha or None))
+
+        # Validate active tail chunks before sending the first event. Retain
+        # only identifiers and digests so a large archive fits in bounded memory.
+        for chunk_path, spec, declared_sha, chunk_sig in resolved_chunks[frozen_hit_count:]:
             prev_filtered = prev_filtered_counts.get(chunk_path.name)
             prev_total = prev_counts.get(chunk_path.name)
             prev_chunk_inter = prev_chunk_intercepted.get(chunk_path.name, [])
@@ -1923,7 +2052,7 @@ class ClipContextCollector:
             for path, before in stats.items():
                 _check_unchanged(path, before)
 
-        _check_count(manifest, sum(counts.values()))
+        _check_count(manifest, frozen_hit_item_count + sum(counts.values()))
         check_archive()
         # Reconcile withdrawals BEFORE emitting new/updated batches (matching `_sync_snapshot_json`)
         # so an offline Hub never causes repeated duplicate spool appends before withdrawal fails.
@@ -2029,6 +2158,77 @@ class ClipContextCollector:
         # Verify archive stayed unchanged across the streaming sync before advancing checkpoint.
         check_archive()
 
+        if frozen_prefix_hit:
+            prev_tail_intercepted = {
+                iid for ids in prev_chunk_intercepted.values() for iid in ids
+            }
+            frozen_prior_intercepted = prior_intercepted_raw - prev_tail_intercepted
+            effective_intercepted_raw = (
+                frozen_prior_intercepted | current_intercepted_raw | (prior_intercepted_raw & all_ids)
+            )
+        else:
+            effective_intercepted_raw = current_intercepted_raw | (prior_intercepted_raw & all_ids)
+
+        (
+            frozen_names,
+            persisted_hashes,
+            persisted_counts,
+            persisted_filtered_counts,
+            persisted_item_ids,
+            persisted_chunk_intercepted,
+            persisted_unsupported,
+            persisted_intercepted,
+        ) = _bound_manifest_checkpoint_maps(
+            chunk_order=[cp.name for cp, _sp, _sha, _sig in resolved_chunks],
+            chunk_hashes=new_seen_chunks,
+            chunk_counts=counts,
+            chunk_filtered_counts=new_filtered_counts,
+            chunk_item_ids=new_chunk_item_ids,
+            chunk_intercepted_ids=new_chunk_intercepted,
+            unsupported_ids=unsupported,
+            intercepted_ids=effective_intercepted_raw,
+            max_chunks=self.max_checkpoint_chunks,
+        )
+
+        next_cursor: dict[str, Any] = {
+            "device_id": device_id,
+            "archive_id": archive_id,
+            "revision": revision,
+            "chunk_hashes": persisted_hashes,
+            "chunk_item_ids": persisted_item_ids,
+            "unsupported_ids": persisted_unsupported,
+            "chunk_counts": persisted_counts,
+            "chunk_filtered_counts": persisted_filtered_counts,
+            "chunk_intercepted_ids": persisted_chunk_intercepted,
+            "intercept_api_keys": bool(self.intercept_api_keys),
+            "intercepted_ids": persisted_intercepted,
+            "collections_sig": collections_sig,
+            "collection_membership": cur_membership,
+        }
+        if frozen_names:
+            next_frozen_count = len(frozen_names)
+            next_frozen_sig = _compute_frozen_prefix_sig(
+                [(cp.name, csig) for cp, _sp, _sha, csig in resolved_chunks[:next_frozen_count]]
+            )
+            newly_frozen_names = frozen_names[frozen_hit_count:]
+            next_frozen_item_count = frozen_hit_item_count + sum(
+                counts[name] for name in newly_frozen_names
+            )
+            persisted_intercepted_set = set(persisted_intercepted)
+            newly_frozen_unproposed = any(
+                iid not in persisted_intercepted_set
+                for name in newly_frozen_names
+                for iid in new_chunk_intercepted.get(name, [])
+            )
+            next_frozen_has_unproposed = bool(
+                (frozen_prefix_hit and prev_frozen_has_unproposed) or newly_frozen_unproposed
+            )
+            next_cursor["frozen_prefix_count"] = next_frozen_count
+            next_cursor["frozen_prefix_sig"] = next_frozen_sig
+            next_cursor["frozen_prefix_item_count"] = next_frozen_item_count
+            if next_frozen_has_unproposed:
+                next_cursor["frozen_prefix_has_unproposed"] = True
+
         checkpoints.put(
             self.name,
             source_key,
@@ -2036,23 +2236,9 @@ class ClipContextCollector:
             inode=st.st_ino,
             file_size=st.st_size,
             mtime_ns=st.st_mtime_ns,
-            cursor={
-                "device_id": device_id,
-                "archive_id": archive_id,
-                "revision": revision,
-                "chunk_hashes": new_seen_chunks,
-                "chunk_item_ids": new_chunk_item_ids,
-                "unsupported_ids": sorted(unsupported),
-                "chunk_counts": counts,
-                "chunk_filtered_counts": new_filtered_counts,
-                "chunk_intercepted_ids": new_chunk_intercepted,
-                "intercept_api_keys": bool(self.intercept_api_keys),
-                "intercepted_ids": sorted(current_intercepted_raw | (prior_intercepted_raw & all_ids)),
-                "collections_sig": collections_sig,
-                "collection_membership": cur_membership,
-            },
+            cursor=next_cursor,
         )
-        report.watermark = f"raw_device={device_id},rev={revision},chunks={len(new_seen_chunks)}"
+        report.watermark = f"raw_device={device_id},rev={revision},chunks={len(resolved_chunks)}"
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)

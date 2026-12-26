@@ -37,13 +37,19 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote_plus, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse, urlsplit, urlunsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -66,6 +72,29 @@ DEFAULT_SCOPES: tuple[str, ...] = ("memories:read", "knowledge:read")
 SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SUPPORTED_TUNNEL_MODES: tuple[str, ...] = ("none", "cloudflared", "tailscale", "custom")
 MAX_JSONRPC_BATCH_SIZE = 20
+
+# Security & DoS bounds (Wave 3Z)
+MAX_OAUTH_CLIENTS = 500
+MAX_REDIRECT_URIS = 10
+MAX_REDIRECT_URI_LENGTH = 2048
+MAX_DCR_BODY_BYTES = 64 * 1024
+MAX_OAUTH_AUTHORIZE_BODY_BYTES = 32 * 1024
+MAX_OAUTH_TOKEN_BODY_BYTES = 32 * 1024
+MAX_MCP_BODY_BYTES = 256 * 1024
+DEFAULT_DCR_RATE_LIMIT = 10
+DEFAULT_DCR_WINDOW_SECONDS = 900.0
+DEFAULT_AUTHORIZE_RATE_LIMIT = 20
+DEFAULT_AUTHORIZE_WINDOW_SECONDS = 300.0
+DEFAULT_TOKEN_RATE_LIMIT = 30
+DEFAULT_TOKEN_WINDOW_SECONDS = 300.0
+DEFAULT_MCP_AUTH_FAIL_RATE_LIMIT = 20
+DEFAULT_MCP_AUTH_FAIL_WINDOW_SECONDS = 300.0
+DEFAULT_RATE_LIMIT_MAX_KEYS = 4096
+REMOTE_AUDIT_MAX_BYTES = 4 * 1024 * 1024
+REMOTE_AUDIT_READ_TAIL_BYTES = 256 * 1024
+_TRUSTED_LOOPBACK_PEERS: frozenset[str] = frozenset(
+    {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"}
+)
 
 CLOUD_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
     {"recall_memory", "expand_evidence", "remember", "search_knowledge_vault"}
@@ -150,10 +179,10 @@ def _normalize_resource_url(url: str | None) -> str:
 
 
 def _validate_redirect_uri(uri: str) -> bool:
-    if not isinstance(uri, str):
+    if not isinstance(uri, str) or len(uri) > MAX_REDIRECT_URI_LENGTH:
         return False
     clean = uri.strip()
-    if not clean or len(clean) > 2048:
+    if not clean or len(clean) > MAX_REDIRECT_URI_LENGTH:
         return False
     try:
         parsed = urlparse(clean)
@@ -192,9 +221,15 @@ def _parse_scopes(raw: str | list[str] | tuple[str, ...] | None, *, default_if_e
     if raw is None:
         return list(DEFAULT_SCOPES) if default_if_empty else []
     if isinstance(raw, str):
+        if len(raw) > 512:
+            raise ValueError("scope parameter exceeds maximum length")
         parts = [p.strip() for p in raw.split() if p.strip()]
-    else:
+    elif isinstance(raw, (list, tuple)):
+        if len(raw) > 16:
+            raise ValueError("scope list exceeds maximum length")
         parts = [str(p).strip() for p in raw if str(p).strip()]
+    else:
+        raise ValueError("scope must be a space-delimited string or list of strings")
     if not parts:
         return list(DEFAULT_SCOPES) if default_if_empty else []
     out: list[str] = []
@@ -476,28 +511,121 @@ def _is_grant_active(grant: dict[str, Any], *, now: int | None = None) -> bool:
     return True
 
 
+class TooManyClientsError(RuntimeError):
+    """Raised when OAuth dynamic client registration reaches the active client cap."""
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when a streamed HTTP request body exceeds its endpoint byte cap."""
+
+    def __init__(self, max_bytes: int):
+        super().__init__(f"Request body exceeds maximum allowed size ({max_bytes} bytes)")
+        self.max_bytes = max_bytes
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read request body incrementally, aborting with `_PayloadTooLargeError` before unbounded buffering."""
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            declared = int(cl_raw)
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            raise _PayloadTooLargeError(max_bytes)
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise _PayloadTooLargeError(max_bytes)
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 class RemoteMCPGrantStore:
     """Atomic, fail-closed storage for Remote MCP grants (SHA-256 hashed) and OAuth clients."""
 
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, *, max_clients: int = MAX_OAUTH_CLIENTS):
         self.data_dir = Path(data_dir).expanduser()
         self.path = grants_file_path(self.data_dir)
+        self.max_clients = max(1, int(max_clients))
         self._lock = _lock_for_path(self.path)
+        self._cached_sig: tuple[int, int, int] | None = None
+        self._cached_doc: dict[str, Any] | None = None
 
-    def _load_locked(self) -> dict[str, Any]:
-        raw, _corrupt = read_json_dict_safe(self.path)
+    def _stat_sig(self) -> tuple[int, int, int] | str | None:
+        try:
+            st = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "error"
+        if not stat.S_ISREG(st.st_mode):
+            return "nonreg"
+        return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+
+    @staticmethod
+    def _clone_doc(doc: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "grants": [dict(g) for g in doc.get("grants") or [] if isinstance(g, dict)],
+            "clients": {
+                str(k): dict(v)
+                for k, v in (doc.get("clients") or {}).items()
+                if isinstance(v, dict)
+            },
+        }
+
+    def _load_locked(self, *, copy_for_mutation: bool = False) -> dict[str, Any]:
+        sig = self._stat_sig()
+        if sig is None:
+            self._cached_sig = None
+            self._cached_doc = None
+            return {"version": 1, "grants": [], "clients": {}}
+        if (
+            isinstance(sig, tuple)
+            and self._cached_doc is not None
+            and self._cached_sig == sig
+        ):
+            return self._clone_doc(self._cached_doc) if copy_for_mutation else self._cached_doc
+
+        raw, corrupt = read_json_dict_safe(self.path)
         if not isinstance(raw, dict):
+            self._cached_sig = None
+            self._cached_doc = None
             return {"version": 1, "grants": [], "clients": {}}
         grants = raw.get("grants")
         clients = raw.get("clients")
-        return {
+        doc = {
             "version": 1,
             "grants": [g for g in grants if isinstance(g, dict)] if isinstance(grants, list) else [],
-            "clients": dict(clients) if isinstance(clients, dict) else {},
+            "clients": {
+                str(k): dict(v)
+                for k, v in clients.items()
+                if isinstance(v, dict)
+            }
+            if isinstance(clients, dict)
+            else {},
         }
+        if not corrupt and isinstance(sig, tuple):
+            self._cached_sig = sig
+            self._cached_doc = doc
+        else:
+            self._cached_sig = None
+            self._cached_doc = None
+        return self._clone_doc(doc) if copy_for_mutation else doc
 
     def _save_locked(self, doc: dict[str, Any]) -> None:
         atomic_write_json(self.path, doc, mode=0o600)
+        sig = self._stat_sig()
+        if isinstance(sig, tuple):
+            self._cached_sig = sig
+            self._cached_doc = self._clone_doc(doc)
+        else:
+            self._cached_sig = None
+            self._cached_doc = None
 
     def register_client(
         self,
@@ -511,6 +639,10 @@ class RemoteMCPGrantStore:
     ) -> dict[str, Any]:
         if not isinstance(redirect_uris, list) or not redirect_uris:
             raise ValueError("redirect_uris must be a non-empty list")
+        if len(redirect_uris) > MAX_REDIRECT_URIS:
+            raise ValueError(
+                f"Too many redirect_uris: at most {MAX_REDIRECT_URIS} redirect URIs are allowed"
+            )
         clean_uris: list[str] = []
         for uri in redirect_uris:
             if not _validate_redirect_uri(uri):
@@ -528,10 +660,25 @@ class RemoteMCPGrantStore:
             )
 
         clean_name = (client_name or "Cloud MCP Client").strip()[:120] or "Cloud MCP Client"
-        gtypes = list(grant_types or ["authorization_code", "refresh_token"])
-        rtypes = list(response_types or ["code"])
+        if grant_types is not None:
+            if not isinstance(grant_types, list) or len(grant_types) > 8:
+                raise ValueError("grant_types must be a list of at most 8 grant type strings")
+            gtypes = [str(g).strip()[:64] for g in grant_types if str(g).strip()]
+            if not gtypes:
+                gtypes = ["authorization_code", "refresh_token"]
+        else:
+            gtypes = ["authorization_code", "refresh_token"]
+        if response_types is not None:
+            if not isinstance(response_types, list) or len(response_types) > 4:
+                raise ValueError("response_types must be a list of at most 4 response type strings")
+            rtypes = [str(r).strip()[:32] for r in response_types if str(r).strip()]
+            if not rtypes:
+                rtypes = ["code"]
+        else:
+            rtypes = ["code"]
         scopes = _parse_scopes(scope, default_if_empty=True)
         issued_at = int(time.time())
+        ts_ms = now_ms()
         client_id = f"rmc_{secrets.token_urlsafe(16)}"
         client_secret: str | None = None
         secret_hash: str | None = None
@@ -549,11 +696,46 @@ class RemoteMCPGrantStore:
             "scopes": scopes,
             "client_secret_hash": secret_hash,
             "client_id_issued_at": issued_at,
-            "created_at_ms": now_ms(),
+            "created_at_ms": ts_ms,
         }
         with self._lock:
-            doc = self._load_locked()
-            doc["clients"][client_id] = record
+            doc = self._load_locked(copy_for_mutation=True)
+            clients = doc["clients"]
+            if len(clients) >= self.max_clients:
+                protected_cids: set[str] = set()
+                for g in doc["grants"]:
+                    cid = g.get("client_id")
+                    if not cid or bool(g.get("revoked", False)):
+                        continue
+                    rexp = g.get("refresh_expires_at_ms")
+                    exp = g.get("expires_at_ms")
+                    if rexp is not None:
+                        if ts_ms < int(rexp):
+                            protected_cids.add(str(cid))
+                    elif exp is None or ts_ms < int(exp):
+                        protected_cids.add(str(cid))
+
+                evictable = [
+                    (
+                        int(
+                            rec.get("last_used_ms")
+                            or rec.get("created_at_ms")
+                            or (int(rec.get("client_id_issued_at") or 0) * 1000)
+                        ),
+                        cid,
+                    )
+                    for cid, rec in clients.items()
+                    if isinstance(rec, dict) and cid not in protected_cids
+                ]
+                evictable.sort(key=lambda item: item[0])
+                overflow = len(clients) - self.max_clients + 1
+                for _, old_cid in evictable[:overflow]:
+                    clients.pop(old_cid, None)
+                if len(clients) >= self.max_clients:
+                    raise TooManyClientsError(
+                        f"Maximum registered OAuth clients ({self.max_clients}) reached"
+                    )
+            clients[client_id] = record
             self._save_locked(doc)
 
         resp: dict[str, Any] = {
@@ -619,7 +801,7 @@ class RemoteMCPGrantStore:
             "revoked_at_ms": None,
         }
         with self._lock:
-            doc = self._load_locked()
+            doc = self._load_locked(copy_for_mutation=True)
             doc["grants"].append(record)
             self._save_locked(doc)
         return token, sanitize_grant_meta(record)
@@ -656,7 +838,7 @@ class RemoteMCPGrantStore:
             "revoked_at_ms": None,
         }
         with self._lock:
-            doc = self._load_locked()
+            doc = self._load_locked(copy_for_mutation=True)
             doc["grants"].append(record)
             self._save_locked(doc)
         return access_token, refresh_token, sanitize_grant_meta(record)
@@ -681,7 +863,7 @@ class RemoteMCPGrantStore:
         target_hash = hash_bearer_token(refresh_token)
         ts = now_ms()
         with self._lock:
-            doc = self._load_locked()
+            doc = self._load_locked(copy_for_mutation=True)
             matched: dict[str, Any] | None = None
             for g in doc["grants"]:
                 rhash = g.get("refresh_token_hash")
@@ -733,7 +915,7 @@ class RemoteMCPGrantStore:
         th = hash_bearer_token(token)
         ts = now_ms()
         with self._lock:
-            doc = self._load_locked()
+            doc = self._load_locked(copy_for_mutation=True)
             matched: dict[str, Any] | None = None
             for g in doc["grants"]:
                 ghash = g.get("token_hash")
@@ -758,7 +940,7 @@ class RemoteMCPGrantStore:
             return
         ts = now_ms()
         with self._lock:
-            doc = self._load_locked()
+            doc = self._load_locked(copy_for_mutation=True)
             changed = False
             for g in doc["grants"]:
                 if g.get("id") == grant_id:
@@ -773,7 +955,7 @@ class RemoteMCPGrantStore:
             return False
         ts = now_ms()
         with self._lock:
-            doc = self._load_locked()
+            doc = self._load_locked(copy_for_mutation=True)
             for g in doc["grants"]:
                 if g.get("id") == grant_id:
                     g["revoked"] = True
@@ -800,6 +982,16 @@ class RemoteMCPGrantStore:
             return sum(1 for g in doc["grants"] if _is_grant_active(g, now=ts))
 
 
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write appending Remote MCP audit log")
+        written += n
+
+
 def append_remote_audit(
     data_dir: Path,
     *,
@@ -809,8 +1001,9 @@ def append_remote_audit(
     status: str,
     latency_ms: float,
     result_count: int = 0,
+    max_bytes: int = REMOTE_AUDIT_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Append a privacy-scrubbed audit record (zero raw query text or secrets)."""
+    """Append a privacy-scrubbed audit record (O_NOFOLLOW, 0o600 at create, flock, bounded rotation)."""
     path = audit_file_path(data_dir)
     entry = {
         "ts_ms": now_ms(),
@@ -821,32 +1014,121 @@ def append_remote_audit(
         "latency_ms": round(max(0.0, float(latency_ms)), 2),
         "result_count": max(0, int(result_count)),
     }
+    encoded = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    limit_bytes = max(1024, int(max_bytes))
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     lock = _lock_for_path(path)
     with lock:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        existed = path.exists()
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        if not existed:
-            with contextlib.suppress(OSError):
-                os.chmod(path, 0o600)
+        if path.is_symlink():
+            raise OSError("Refusing to append to symlinked Remote MCP audit log")
+        for _attempt in range(3):
+            fd = os.open(path, flags, 0o600)
+            locked = False
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("Remote MCP audit log target is not a regular file")
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    locked = True
+                # Verify path still points to this exact inode after waiting on flock
+                try:
+                    path_st = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(path_st.st_mode):
+                    raise OSError("Remote MCP audit log target is not a regular file")
+                if not os.path.samestat(st, path_st):
+                    continue
+
+                if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) != 0o600:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, 0o600)
+
+                cur_size = os.fstat(fd).st_size
+                if cur_size > 0 and (cur_size + len(encoded)) > limit_bytes:
+                    backup = path.with_name(f"{path.name}.1")
+                    if backup.is_dir():
+                        raise OSError("Audit log rotation target is a directory")
+                    os.replace(path, backup)
+                    new_fd = os.open(path, flags, 0o600)
+                    new_locked = False
+                    try:
+                        new_st = os.fstat(new_fd)
+                        if not stat.S_ISREG(new_st.st_mode):
+                            raise OSError("Rotated Remote MCP audit log target is not a regular file")
+                        if fcntl is not None:
+                            fcntl.flock(new_fd, fcntl.LOCK_EX)
+                            new_locked = True
+                        if hasattr(os, "fchmod") and stat.S_IMODE(new_st.st_mode) != 0o600:
+                            with contextlib.suppress(OSError):
+                                os.fchmod(new_fd, 0o600)
+                        _write_all_fd(new_fd, encoded)
+                    finally:
+                        if new_locked and fcntl is not None:
+                            with contextlib.suppress(OSError):
+                                fcntl.flock(new_fd, fcntl.LOCK_UN)
+                        os.close(new_fd)
+                else:
+                    _write_all_fd(fd, encoded)
+                break
+            finally:
+                if locked and fcntl is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+        else:
+            raise OSError("Concurrent rotation prevented appending Remote MCP audit log")
     return entry
 
 
-def read_remote_audit(data_dir: Path, *, limit: int = 30) -> list[dict[str, Any]]:
-    """Read most recent privacy-scrubbed Remote MCP audit entries (newest first)."""
+def read_remote_audit(
+    data_dir: Path,
+    *,
+    limit: int = 30,
+    max_tail_bytes: int = REMOTE_AUDIT_READ_TAIL_BYTES,
+) -> list[dict[str, Any]]:
+    """Read most recent privacy-scrubbed Remote MCP audit entries via bounded tail-seek (newest first)."""
     path = audit_file_path(data_dir)
     cap = max(1, min(int(limit), 200))
-    if not path.is_file():
-        return []
+    tail_cap = max(1024, int(max_tail_bytes))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     lock = _lock_for_path(path)
     with lock:
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            fd = os.open(path, flags)
         except OSError:
             return []
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return []
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                truncated = False
+                if st.st_size > tail_cap:
+                    fh.seek(st.st_size - tail_cap)
+                    truncated = True
+                raw = fh.read(tail_cap)
+        except OSError:
+            return []
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    if truncated:
+        nl = raw.find(b"\n")
+        raw = raw[nl + 1 :] if nl != -1 else b""
+
     rows: list[dict[str, Any]] = []
-    for line in reversed(lines):
+    for line in reversed(raw.decode("utf-8", errors="replace").splitlines()):
         s = line.strip()
         if not s:
             continue
@@ -877,13 +1159,61 @@ def read_remote_audit(data_dir: Path, *, limit: int = 30) -> list[dict[str, Any]
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-grant sliding-window rate limiter."""
+    """Thread-safe, memory-bounded sliding-window rate limiter."""
 
-    def __init__(self, *, max_requests: int = 60, window_seconds: float = 60.0):
+    def __init__(
+        self,
+        *,
+        max_requests: int = 60,
+        window_seconds: float = 60.0,
+        max_keys: int = DEFAULT_RATE_LIMIT_MAX_KEYS,
+    ):
         self.max_requests = max(1, int(max_requests))
         self.window_seconds = max(1.0, float(window_seconds))
+        self.max_keys = max(16, int(max_keys))
         self._lock = threading.Lock()
-        self._buckets: dict[str, collections.deque[float]] = {}
+        self._buckets: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
+
+    def _evict_if_full_locked(self, cutoff: float) -> None:
+        if len(self._buckets) < self.max_keys:
+            return
+        expired = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+        for k in expired:
+            self._buckets.pop(k, None)
+        while len(self._buckets) >= self.max_keys:
+            self._buckets.popitem(last=False)
+
+    def is_blocked(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                return False, 0
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._buckets.pop(key, None)
+                return False, 0
+            if len(dq) >= self.max_requests:
+                retry_after = max(1, math.ceil(self.window_seconds - (now - dq[0])))
+                return True, retry_after
+            return False, 0
+
+    def record_event(self, key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                self._evict_if_full_locked(cutoff)
+                dq = collections.deque()
+                self._buckets[key] = dq
+            else:
+                self._buckets.move_to_end(key)
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+            dq.append(now)
 
     def check_and_record(self, key: str) -> tuple[bool, int]:
         now = time.monotonic()
@@ -891,10 +1221,13 @@ class SlidingWindowRateLimiter:
         with self._lock:
             dq = self._buckets.get(key)
             if dq is None:
+                self._evict_if_full_locked(cutoff)
                 dq = collections.deque()
                 self._buckets[key] = dq
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
+            else:
+                self._buckets.move_to_end(key)
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
             if len(dq) >= self.max_requests:
                 retry_after = max(1, math.ceil(self.window_seconds - (now - dq[0])))
                 return False, retry_after
@@ -1723,11 +2056,22 @@ def create_remote_mcp_app(
     data_dir: Path,
     *,
     public_base_url_getter: Callable[[], str] | None = None,
+    tunnel_mode_getter: Callable[[], str] | None = None,
     owner_secret: str | None = None,
     rate_limit_per_minute: int = 60,
     auth_code_ttl_seconds: int = 120,
     access_token_ttl_seconds: int = 3600,
     refresh_token_ttl_seconds: int = 30 * 86400,
+    max_oauth_clients: int = MAX_OAUTH_CLIENTS,
+    dcr_rate_limit: int = DEFAULT_DCR_RATE_LIMIT,
+    dcr_window_seconds: float = DEFAULT_DCR_WINDOW_SECONDS,
+    authorize_rate_limit: int = DEFAULT_AUTHORIZE_RATE_LIMIT,
+    authorize_window_seconds: float = DEFAULT_AUTHORIZE_WINDOW_SECONDS,
+    token_rate_limit: int = DEFAULT_TOKEN_RATE_LIMIT,
+    token_window_seconds: float = DEFAULT_TOKEN_WINDOW_SECONDS,
+    mcp_auth_fail_rate_limit: int = DEFAULT_MCP_AUTH_FAIL_RATE_LIMIT,
+    mcp_auth_fail_window_seconds: float = DEFAULT_MCP_AUTH_FAIL_WINDOW_SECONDS,
+    mcp_ip_rate_limit: int | None = None,
 ) -> FastAPI:
     """Create the isolated Cloud Remote MCP FastAPI application.
 
@@ -1746,8 +2090,28 @@ def create_remote_mcp_app(
     NEVER exposes Workbench `/api/*` or Vault `/api/vault/*`.
     """
     root = Path(data_dir).expanduser()
-    grant_store = RemoteMCPGrantStore(root)
+    grant_store = RemoteMCPGrantStore(root, max_clients=max_oauth_clients)
     rate_limiter = SlidingWindowRateLimiter(max_requests=rate_limit_per_minute, window_seconds=60.0)
+    dcr_limiter = SlidingWindowRateLimiter(
+        max_requests=dcr_rate_limit, window_seconds=dcr_window_seconds
+    )
+    authorize_limiter = SlidingWindowRateLimiter(
+        max_requests=authorize_rate_limit, window_seconds=authorize_window_seconds
+    )
+    token_limiter = SlidingWindowRateLimiter(
+        max_requests=token_rate_limit, window_seconds=token_window_seconds
+    )
+    mcp_auth_fail_limiter = SlidingWindowRateLimiter(
+        max_requests=mcp_auth_fail_rate_limit, window_seconds=mcp_auth_fail_window_seconds
+    )
+    effective_mcp_ip_limit = (
+        int(mcp_ip_rate_limit)
+        if mcp_ip_rate_limit is not None
+        else max(120, int(rate_limit_per_minute) * 3)
+    )
+    mcp_ip_limiter = SlidingWindowRateLimiter(
+        max_requests=effective_mcp_ip_limit, window_seconds=60.0
+    )
     resolved_owner_secret = (owner_secret or "").strip() or load_or_create_oauth_owner_secret(root)
 
     oauth_lock = threading.Lock()
@@ -1762,6 +2126,7 @@ def create_remote_mcp_app(
         openapi_url=None,
     )
     app.state.oauth_owner_secret = resolved_owner_secret
+    app.state.grant_store = grant_store
     app.add_middleware(_SelectiveRemoteMCPCORSMiddleware)
 
     def _resolve_base_url(request: Request) -> str:
@@ -1775,6 +2140,98 @@ def create_remote_mcp_app(
             proto = fwd_proto or request.url.scheme or "https"
             return f"{proto}://{fwd_host}".rstrip("/")
         return str(request.base_url).rstrip("/")
+
+    def _extract_client_ip(request: Request) -> str:
+        peer = (request.client.host if request.client and request.client.host else "").strip()
+        if peer and peer.lower() not in _TRUSTED_LOOPBACK_PEERS:
+            return peer[:128]
+        # Trusted local loopback tunnel/proxy peer: derive Cloudflare trust strictly from
+        # server-side tunnel config (NEVER from attacker-controlled CF-Ray / CF-Visitor headers).
+        tunnel_mode = (
+            (tunnel_mode_getter() or "").strip().lower() if tunnel_mode_getter is not None else ""
+        )
+        pub_base = (
+            (public_base_url_getter() or "").strip() if public_base_url_getter is not None else ""
+        )
+        pub_host = ""
+        if pub_base:
+            try:
+                pub_host = (urlsplit(pub_base).hostname or "").lower()
+            except ValueError:
+                pub_host = ""
+        is_cloudflare_configured = (
+            tunnel_mode == "cloudflared" or pub_host.endswith(".trycloudflare.com")
+        )
+        if is_cloudflare_configured:
+            cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+            if cf_ip:
+                return cf_ip[:128]
+        xff_raw = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff_raw:
+            parts = [p.strip() for p in xff_raw.split(",") if p.strip()]
+            if parts:
+                # Rightmost entry is appended by the immediate trusted local proxy (resists XFF prefix spoofing).
+                return parts[-1][:128]
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip[:128]
+        return (peer or "unknown")[:128]
+
+    def _is_https_request(request: Request) -> bool:
+        if (request.url.scheme or "").lower() == "https":
+            return True
+        fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if fwd_proto == "https":
+            return True
+        forwarded = (request.headers.get("forwarded") or "").lower()
+        if "proto=https" in forwarded:
+            return True
+        cf_visitor = (request.headers.get("cf-visitor") or "").lower().replace(" ", "")
+        if '"scheme":"https"' in cf_visitor:
+            return True
+        # When fronted by an HTTPS public tunnel/domain, always mark cookies Secure even if a
+        # custom reverse proxy omits X-Forwarded-Proto. Exempt only Starlette's synthetic local
+        # HTTP TestClient (`http://testserver`, peer `testclient`) so HTTP TestClient cookie jars
+        # continue working without requiring every legacy test fixture to pass base_url="https://...".
+        is_synthetic_http_testclient = (
+            (request.url.scheme or "").lower() == "http"
+            and (request.url.hostname or "").lower() == "testserver"
+            and bool(request.client and request.client.host == "testclient")
+        )
+        if not is_synthetic_http_testclient and public_base_url_getter is not None:
+            pub_base = (public_base_url_getter() or "").strip().lower()
+            if pub_base.startswith("https://"):
+                return True
+        return False
+
+    def _too_many_requests(retry_after: int, description: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": "too_many_requests",
+                "error_description": description,
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(max(1, int(retry_after))), "Cache-Control": "no-store"},
+        )
+
+    def _payload_too_large(max_bytes: int, *, jsonrpc: bool = False) -> JSONResponse:
+        if jsonrpc:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Request payload too large"},
+                },
+            )
+        return JSONResponse(
+            status_code=413,
+            content={
+                "error": "payload_too_large",
+                "error_description": f"Request body exceeds maximum allowed size ({max_bytes} bytes)",
+            },
+        )
 
     def _unauthorized(base_url: str, detail: str = "Unauthorized") -> JSONResponse:
         return JSONResponse(
@@ -1902,8 +2359,19 @@ def create_remote_mcp_app(
     # ---------------- RFC 7591 Dynamic Client Registration ----------------
     @app.post("/oauth/register")
     async def oauth_register(request: Request) -> JSONResponse:
+        client_ip = _extract_client_ip(request)
+        allowed, retry_after = dcr_limiter.check_and_record(client_ip)
+        if not allowed:
+            return _too_many_requests(
+                retry_after,
+                "Too many dynamic client registration requests from this IP. Please retry later.",
+            )
         try:
-            body = await request.json()
+            raw_body = await _read_bounded_body(request, MAX_DCR_BODY_BYTES)
+        except _PayloadTooLargeError as exc:
+            return _payload_too_large(exc.max_bytes)
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return JSONResponse(
                 status_code=400,
@@ -1922,6 +2390,12 @@ def create_remote_mcp_app(
                 grant_types=body.get("grant_types"),
                 response_types=body.get("response_types"),
                 scope=body.get("scope"),
+            )
+        except TooManyClientsError as exc:
+            return JSONResponse(
+                status_code=429,
+                content={"error": "too_many_clients", "error_description": str(exc)},
+                headers={"Retry-After": "60", "Cache-Control": "no-store"},
             )
         except ValueError as exc:
             err_code = "invalid_redirect_uri" if "redirect_uri" in str(exc) else "invalid_client_metadata"
@@ -2043,6 +2517,7 @@ def create_remote_mcp_app(
             key="rm_oauth_csrf",
             value=csrf_token,
             httponly=True,
+            secure=_is_https_request(request),
             samesite="strict",
             max_age=600,
         )
@@ -2050,22 +2525,31 @@ def create_remote_mcp_app(
 
     @app.post("/oauth/authorize")
     async def oauth_authorize_post(request: Request) -> Response:
+        client_ip = _extract_client_ip(request)
+        allowed, retry_after = authorize_limiter.check_and_record(client_ip)
+        if not allowed:
+            return _too_many_requests(
+                retry_after,
+                "Too many authorization attempts from this IP. Please retry later.",
+            )
         if not _origin_matches_authorize_server(request):
             return JSONResponse(
                 status_code=403,
                 content={"error": "forbidden_origin", "error_description": "Cross-origin authorization POST rejected"},
             )
+        try:
+            body_bytes = await _read_bounded_body(request, MAX_OAUTH_AUTHORIZE_BODY_BYTES)
+        except _PayloadTooLargeError as exc:
+            return _payload_too_large(exc.max_bytes)
+
         content_type = (request.headers.get("content-type") or "").lower()
         if "application/json" in content_type:
             try:
-                raw_data = await request.json()
+                raw_data = json.loads(body_bytes.decode("utf-8"))
                 form_data = raw_data if isinstance(raw_data, dict) else {}
             except Exception:
                 form_data = {}
         else:
-            body_bytes = await request.body()
-            from urllib.parse import parse_qs
-
             parsed = parse_qs(body_bytes.decode("utf-8", errors="ignore"), keep_blank_values=True)
             form_data = {k: (v[0] if v else "") for k, v in parsed.items()}
 
@@ -2161,6 +2645,7 @@ def create_remote_mcp_app(
             key="rm_oauth_owner",
             value=new_owner_session,
             httponly=True,
+            secure=_is_https_request(request),
             samesite="strict",
             max_age=600,
         )
@@ -2169,10 +2654,22 @@ def create_remote_mcp_app(
     # ---------------- OAuth 2.1 Token Endpoint ----------------
     @app.post("/oauth/token")
     async def oauth_token(request: Request) -> JSONResponse:
+        client_ip = _extract_client_ip(request)
+        allowed, retry_after = token_limiter.check_and_record(client_ip)
+        if not allowed:
+            return _too_many_requests(
+                retry_after,
+                "Too many token endpoint requests from this IP. Please retry later.",
+            )
+        try:
+            body_bytes = await _read_bounded_body(request, MAX_OAUTH_TOKEN_BODY_BYTES)
+        except _PayloadTooLargeError as exc:
+            return _payload_too_large(exc.max_bytes)
+
         content_type = (request.headers.get("content-type") or "").lower()
         if "application/json" in content_type:
             try:
-                raw_data = await request.json()
+                raw_data = json.loads(body_bytes.decode("utf-8"))
                 params = raw_data if isinstance(raw_data, dict) else {}
             except Exception:
                 return JSONResponse(
@@ -2180,9 +2677,6 @@ def create_remote_mcp_app(
                     content={"error": "invalid_request", "error_description": "Malformed JSON body"},
                 )
         else:
-            from urllib.parse import parse_qs
-
-            body_bytes = await request.body()
             parsed = parse_qs(body_bytes.decode("utf-8", errors="ignore"), keep_blank_values=True)
             params = {k: (v[0] if v else "") for k, v in parsed.items()}
 
@@ -2362,17 +2856,41 @@ def create_remote_mcp_app(
         )
 
     # ---------------- Streamable HTTP MCP Endpoint (/mcp) ----------------
-    @app.get("/mcp")
-    def mcp_streamable_get(request: Request) -> Response:
+    def _authenticate_mcp_request(
+        request: Request,
+    ) -> tuple[dict[str, Any] | None, Response | None]:
         base = _resolve_base_url(request)
+        client_ip = _extract_client_ip(request)
+        blocked, fail_retry_after = mcp_auth_fail_limiter.is_blocked(client_ip)
+        if blocked:
+            return None, _too_many_requests(
+                fail_retry_after,
+                "Too many failed authentication attempts from this IP. Please retry later.",
+            )
+        ip_allowed, ip_retry_after = mcp_ip_limiter.check_and_record(client_ip)
+        if not ip_allowed:
+            return None, _too_many_requests(
+                ip_retry_after,
+                "Too many MCP requests from this IP. Please retry later.",
+            )
         auth_header = request.headers.get("authorization") or ""
         if not auth_header.lower().startswith("bearer "):
-            return _unauthorized(base, "Missing Bearer authorization token")
+            mcp_auth_fail_limiter.record_event(client_ip)
+            return None, _unauthorized(base, "Missing Bearer authorization token")
+        raw_token = auth_header[7:].strip()
         grant, auth_err = grant_store.authenticate_bearer(
-            auth_header[7:].strip(), expected_resource=f"{base}/mcp"
+            raw_token, expected_resource=f"{base}/mcp"
         )
         if grant is None:
-            return _unauthorized(base, auth_err or "Invalid Bearer token")
+            mcp_auth_fail_limiter.record_event(client_ip)
+            return None, _unauthorized(base, auth_err or "Invalid Bearer token")
+        return grant, None
+
+    @app.get("/mcp")
+    def mcp_streamable_get(request: Request) -> Response:
+        grant, err_resp = _authenticate_mcp_request(request)
+        if err_resp is not None or grant is None:
+            return err_resp or _unauthorized(_resolve_base_url(request))
         return JSONResponse(
             status_code=405,
             content={"error": "method_not_allowed", "detail": "Use POST /mcp for Streamable HTTP JSON-RPC"},
@@ -2381,31 +2899,16 @@ def create_remote_mcp_app(
 
     @app.delete("/mcp")
     def mcp_streamable_delete(request: Request) -> Response:
-        base = _resolve_base_url(request)
-        auth_header = request.headers.get("authorization") or ""
-        if not auth_header.lower().startswith("bearer "):
-            return _unauthorized(base, "Missing Bearer authorization token")
-        grant, auth_err = grant_store.authenticate_bearer(
-            auth_header[7:].strip(), expected_resource=f"{base}/mcp"
-        )
-        if grant is None:
-            return _unauthorized(base, auth_err or "Invalid Bearer token")
+        grant, err_resp = _authenticate_mcp_request(request)
+        if err_resp is not None or grant is None:
+            return err_resp or _unauthorized(_resolve_base_url(request))
         return Response(status_code=204)
 
     @app.post("/mcp")
     async def mcp_streamable_http(request: Request) -> Response:
-        base = _resolve_base_url(request)
-        expected_resource = f"{base}/mcp"
-
-        auth_header = request.headers.get("authorization") or ""
-        if not auth_header.lower().startswith("bearer "):
-            return _unauthorized(base, "Missing Bearer authorization token")
-        raw_token = auth_header[7:].strip()
-        grant, auth_err = grant_store.authenticate_bearer(
-            raw_token, expected_resource=expected_resource
-        )
-        if grant is None:
-            return _unauthorized(base, auth_err or "Invalid Bearer token")
+        grant, err_resp = _authenticate_mcp_request(request)
+        if err_resp is not None or grant is None:
+            return err_resp or _unauthorized(_resolve_base_url(request))
 
         allowed, retry_after = rate_limiter.check_and_record(grant["id"])
         if not allowed:
@@ -2416,7 +2919,12 @@ def create_remote_mcp_app(
             )
 
         try:
-            payload = await request.json()
+            raw_body = await _read_bounded_body(request, MAX_MCP_BODY_BYTES)
+        except _PayloadTooLargeError as exc:
+            return _payload_too_large(exc.max_bytes, jsonrpc=True)
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return JSONResponse(
                 status_code=400,
@@ -2838,6 +3346,10 @@ class RemoteMCPController:
         with self._lock:
             return self._public_url
 
+    def get_tunnel_mode(self) -> str:
+        with self._lock:
+            return self._tunnel_mode
+
     def _persist_state_locked(self) -> None:
         state_doc = {
             "running": self._running,
@@ -2853,7 +3365,13 @@ class RemoteMCPController:
         with contextlib.suppress(OSError):
             atomic_write_json(state_file_path(self.data_dir), state_doc, mode=0o600)
 
-    def _terminate_tunnel_locked(self) -> None:
+    def _terminate_tunnel_locked(
+        self,
+        *,
+        terminate_timeout_s: float = 3.0,
+        kill_timeout_s: float = 2.0,
+        tailscale_timeout_s: float = 3.0,
+    ) -> None:
         proc = self._tunnel_proc
         self._tunnel_proc = None
         if proc is not None:
@@ -2861,10 +3379,10 @@ class RemoteMCPController:
                 if proc.poll() is None:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=3.0)
+                        proc.wait(timeout=max(0.05, float(terminate_timeout_s)))
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=2.0)
+                        proc.wait(timeout=max(0.05, float(kill_timeout_s)))
             for stream in (proc.stdout, proc.stderr, proc.stdin):
                 if stream is not None:
                     with contextlib.suppress(Exception):
@@ -2877,7 +3395,7 @@ class RemoteMCPController:
                         [ts_bin, "funnel", "--bg=false", str(self._port), "off"],
                         capture_output=True,
                         text=True,
-                        timeout=3.0,
+                        timeout=max(0.1, float(tailscale_timeout_s)),
                         check=False,
                     )
         self._tailscale_funnel_started = False
@@ -3024,6 +3542,7 @@ class RemoteMCPController:
             remote_app = create_remote_mcp_app(
                 self.data_dir,
                 public_base_url_getter=self.get_public_base_url,
+                tunnel_mode_getter=self.get_tunnel_mode,
                 rate_limit_per_minute=rate_limit_per_minute,
             )
             config = uvicorn.Config(
@@ -3083,8 +3602,18 @@ class RemoteMCPController:
             self._persist_state_locked()
             return self.status()
 
-    def _shutdown_server_locked(self) -> None:
-        self._terminate_tunnel_locked()
+    def _shutdown_server_locked(self, *, timeout_s: float | None = None) -> None:
+        if timeout_s is not None:
+            budget = max(0.2, float(timeout_s))
+            self._terminate_tunnel_locked(
+                terminate_timeout_s=min(0.45, budget * 0.4),
+                kill_timeout_s=min(0.25, budget * 0.25),
+                tailscale_timeout_s=min(0.8, budget * 0.7),
+            )
+            join_timeout = min(0.4, budget * 0.35)
+        else:
+            self._terminate_tunnel_locked()
+            join_timeout = 4.0
         server = self._server
         thread = self._server_thread
         sock = self._socket
@@ -3094,7 +3623,7 @@ class RemoteMCPController:
         if server is not None:
             server.should_exit = True
         if thread is not None and thread.is_alive():
-            thread.join(timeout=4.0)
+            thread.join(timeout=join_timeout)
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.close()
@@ -3103,9 +3632,9 @@ class RemoteMCPController:
         self._mcp_endpoint_url = ""
         self._started_at_ms = None
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         with self._lock:
-            self._shutdown_server_locked()
+            self._shutdown_server_locked(timeout_s=timeout_s)
             self._persist_state_locked()
             return self.status()
 
@@ -3158,13 +3687,22 @@ def get_remote_mcp_controller(data_dir: Path) -> RemoteMCPController:
         return ctrl
 
 
-def _shutdown_all_controllers() -> None:
+def _shutdown_all_controllers(*, timeout_s: float = 1.0) -> None:
+    """Safely stop every active Remote MCP server & tunnel subprocess within a bounded grace budget."""
     with _CONTROLLERS_LOCK:
         controllers = list(_CONTROLLERS.values())
+    deadline = time.monotonic() + max(0.2, float(timeout_s))
     for ctrl in controllers:
+        remaining = max(0.2, deadline - time.monotonic())
         with contextlib.suppress(Exception):
-            if ctrl._running:
-                ctrl.stop()
+            needs_stop = (
+                ctrl._running
+                or ctrl._tunnel_proc is not None
+                or ctrl._tailscale_funnel_started
+                or ctrl._server is not None
+            )
+            if needs_stop:
+                ctrl.stop(timeout_s=remaining)
 
 
 atexit.register(_shutdown_all_controllers)

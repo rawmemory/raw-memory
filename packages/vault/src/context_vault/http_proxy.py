@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from context_hub.models import now_ms
 
+from .attachments import MAX_ATTACHMENT_BYTES
 from .crypto import decrypt_payload
 from .entities import canonicalize_origin, resolve_record_field_value
 
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     from .store import VaultStore
 
 ALLOWED_HTTP_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
+MAX_MULTIPART_FILES: int = 10
+MAX_MULTIPART_BODY_BYTES: int = max(25 * 1024 * 1024, MAX_ATTACHMENT_BYTES + 5 * 1024 * 1024)
 _VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ANY_PLACEHOLDER_RE = re.compile(r"\{\{([^}]*)\}\}")
 _VALID_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
@@ -265,6 +268,10 @@ def validate_http_templates(
     for var_name in secret_bindings:
         if not _VAR_NAME_RE.match(str(var_name).strip()):
             raise ValueError(f"Invalid secret binding variable name: {var_name!r}")
+    if file_fields and len(file_fields) > MAX_MULTIPART_FILES:
+        raise ValueError(
+            f"Too many multipart file fields ({len(file_fields)} > {MAX_MULTIPART_FILES} max)"
+        )
     for field_name, att_id in (file_fields or {}).items():
         fn = str(field_name or "").strip()
         aid = str(att_id or "").strip()
@@ -320,8 +327,13 @@ def check_attachments_allow_origin(
     norm_target = canonicalize_origin(target_origin)
     if not norm_target:
         raise ValueError("Invalid target_origin")
+    if len(file_fields) > MAX_MULTIPART_FILES:
+        raise ValueError(
+            f"Too many multipart file fields ({len(file_fields)} > {MAX_MULTIPART_FILES} max)"
+        )
 
     bound_files: list[dict[str, Any]] = []
+    declared_total_bytes = 0
     with vault._tx(False) as conn:
         for field_name, att_id in file_fields.items():
             aid = str(att_id or "").strip()
@@ -353,6 +365,11 @@ def check_attachments_allow_origin(
                     f"Origin '{norm_target}' is not in allowed_hosts for vault record {rid} "
                     f"(attachment {aid}, allowed={allowed_hosts}; fail-closed)"
                 )
+            declared_total_bytes += max(0, int(att_row["byte_size"] or 0))
+            if declared_total_bytes > MAX_MULTIPART_BODY_BYTES:
+                raise ValueError(
+                    f"Total multipart upload size exceeds maximum allowed {MAX_MULTIPART_BODY_BYTES} bytes"
+                )
             bound_files.append(
                 {
                     "field_name": str(field_name).strip(),
@@ -365,51 +382,90 @@ def check_attachments_allow_origin(
     return bound_files
 
 
+def _format_multipart_form_part(b_bytes: bytes, name: str, val: str) -> bytes:
+    safe_name = name.replace('"', "_").replace("\r", "").replace("\n", "")
+    return (
+        b"--"
+        + b_bytes
+        + b'\r\nContent-Disposition: form-data; name="'
+        + safe_name.encode("utf-8")
+        + b'"\r\n\r\n'
+        + val.encode("utf-8")
+        + b"\r\n"
+    )
+
+
+def _format_multipart_file_header(
+    b_bytes: bytes,
+    field_name: str,
+    filename: str,
+    mime_type: str,
+) -> bytes:
+    safe_field = field_name.replace('"', "_").replace("\r", "").replace("\n", "")
+    safe_fname = filename.replace('"', "_").replace("\r", "").replace("\n", "") or "attachment.bin"
+    safe_mime = (
+        (mime_type or "application/octet-stream")
+        .split(";", 1)[0]
+        .replace("\r", "")
+        .replace("\n", "")
+        .strip()
+        or "application/octet-stream"
+    )
+    return (
+        b"--"
+        + b_bytes
+        + b'\r\nContent-Disposition: form-data; name="'
+        + safe_field.encode("utf-8")
+        + b'"; filename="'
+        + safe_fname.encode("utf-8")
+        + b'"\r\nContent-Type: '
+        + safe_mime.encode("ascii", errors="ignore")
+        + b"\r\n\r\n"
+    )
+
+
 def _build_multipart_body(
     form_fields: Mapping[str, str],
     files: Sequence[tuple[str, str, str, bytes]],
+    *,
+    max_files: int | None = None,
+    max_body_bytes: int | None = None,
 ) -> tuple[bytes, str]:
-    """Encode an RFC 7578 `multipart/form-data` payload in memory."""
+    """Encode a bounded RFC 7578 `multipart/form-data` payload in a single contiguous buffer."""
+    eff_max_files = MAX_MULTIPART_FILES if max_files is None else int(max_files)
+    eff_max_bytes = MAX_MULTIPART_BODY_BYTES if max_body_bytes is None else int(max_body_bytes)
+    if len(files) > eff_max_files:
+        raise ValueError(f"Too many multipart file parts ({len(files)} > {eff_max_files} max)")
     boundary = f"----RawMemoryVault{secrets.token_hex(16)}"
     b_bytes = boundary.encode("ascii")
-    parts: list[bytes] = []
-    for name, val in form_fields.items():
-        safe_name = name.replace('"', "_").replace("\r", "").replace("\n", "")
-        parts.append(
-            b"--"
-            + b_bytes
-            + b'\r\nContent-Disposition: form-data; name="'
-            + safe_name.encode("utf-8")
-            + b'"\r\n\r\n'
-            + val.encode("utf-8")
-            + b"\r\n"
+    closing = b"--" + b_bytes + b"--\r\n"
+
+    form_parts = [_format_multipart_form_part(b_bytes, name, val) for name, val in form_fields.items()]
+    file_headers = [
+        _format_multipart_file_header(b_bytes, field_name, filename, mime_type)
+        for field_name, filename, mime_type, _raw in files
+    ]
+    total_size = (
+        sum(len(p) for p in form_parts)
+        + sum(len(hdr) + len(raw) + 2 for hdr, (_, _, _, raw) in zip(file_headers, files, strict=True))
+        + len(closing)
+    )
+    if total_size > eff_max_bytes:
+        raise ValueError(
+            f"Total multipart upload size ({total_size} bytes) exceeds maximum allowed {eff_max_bytes} bytes"
         )
-    for field_name, filename, mime_type, raw_bytes in files:
-        safe_field = field_name.replace('"', "_").replace("\r", "").replace("\n", "")
-        safe_fname = filename.replace('"', "_").replace("\r", "").replace("\n", "") or "attachment.bin"
-        safe_mime = (
-            (mime_type or "application/octet-stream")
-            .split(";", 1)[0]
-            .replace("\r", "")
-            .replace("\n", "")
-            .strip()
-            or "application/octet-stream"
-        )
-        parts.append(
-            b"--"
-            + b_bytes
-            + b'\r\nContent-Disposition: form-data; name="'
-            + safe_field.encode("utf-8")
-            + b'"; filename="'
-            + safe_fname.encode("utf-8")
-            + b'"\r\nContent-Type: '
-            + safe_mime.encode("ascii", errors="ignore")
-            + b"\r\n\r\n"
-            + raw_bytes
-            + b"\r\n"
-        )
-    parts.append(b"--" + b_bytes + b"--\r\n")
-    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    buf = bytearray()
+    for part in form_parts:
+        buf.extend(part)
+    for hdr, (_, _, _, raw_bytes) in zip(file_headers, files, strict=True):
+        buf.extend(hdr)
+        buf.extend(raw_bytes)
+        buf.extend(b"\r\n")
+    buf.extend(closing)
+    out = bytes(buf)
+    buf.clear()
+    return out, f"multipart/form-data; boundary={boundary}"
 
 
 def check_bindings_allow_origin(
@@ -993,10 +1049,18 @@ def execute_allowlisted_http_request(
         if has_var:
             secret_header_values.append(rendered_val)
 
-    body_bytes: bytes | None = None
+    timeout = max(1.0, min(float(timeout_seconds), 60.0))
+    cap = max(1024, min(int(max_response_bytes), 1024 * 1024))
+
+    body_bytes: bytes | bytearray | None = None
+    body_buf: bytearray | None = None
     uploaded_attachments: list[dict[str, Any]] = []
-    uploaded_raw_blobs: list[bytes] = []
+    attachment_needles: list[str] = []
     if bound_files:
+        if len(bound_files) > MAX_MULTIPART_FILES:
+            raise ValueError(
+                f"Too many multipart file fields ({len(bound_files)} > {MAX_MULTIPART_FILES} max)"
+            )
         rendered_form: dict[str, str] = {
             fk: _sub(fv, url_encode=False) for fk, fv in clean_form_fields.items()
         }
@@ -1004,55 +1068,106 @@ def execute_allowlisted_http_request(
             rendered_body_str = _sub(str(body), url_encode=False)
             if rendered_body_str.strip():
                 rendered_form["payload"] = rendered_body_str
-        file_parts: list[tuple[str, str, str, bytes]] = []
+
+        boundary = f"----RawMemoryVault{secrets.token_hex(16)}"
+        b_bytes = boundary.encode("ascii")
+        closing = b"--" + b_bytes + b"--\r\n"
+
+        # Pre-flight size check BEFORE reading or decrypting any attachment blobs from disk.
+        form_parts = [
+            _format_multipart_form_part(b_bytes, fk, fv) for fk, fv in rendered_form.items()
+        ]
+        estimated_total = sum(len(p) for p in form_parts) + len(closing)
         for bf in bound_files:
-            att_meta, att_raw = vault.get_attachment_bytes(
-                passphrase,
-                bf["attachment_id"],
-                actor=f"{actor}->http_proxy",
+            att_row = bf["att_row"]
+            est_hdr = _format_multipart_file_header(
+                b_bytes,
+                bf["field_name"],
+                str(att_row["filename"]),
+                str(att_row["mime_type"]),
             )
-            uploaded_raw_blobs.append(att_raw)
-            file_parts.append(
-                (
-                    bf["field_name"],
-                    str(att_meta["filename"]),
-                    str(att_meta["mime_type"]),
-                    att_raw,
+            estimated_total += len(est_hdr) + max(0, int(att_row["byte_size"] or 0)) + 2
+            if estimated_total > MAX_MULTIPART_BODY_BYTES:
+                raise ValueError(
+                    f"Total multipart upload size ({estimated_total} bytes) exceeds maximum allowed "
+                    f"{MAX_MULTIPART_BODY_BYTES} bytes"
                 )
-            )
-            uploaded_attachments.append(
-                {
-                    "field_name": bf["field_name"],
-                    "attachment_id": bf["attachment_id"],
-                    "record_id": bf["record_id"],
-                    "slot": att_meta.get("slot", "custom"),
-                    "label": att_meta.get("label", ""),
-                    "filename": att_meta["filename"],
-                    "mime_type": att_meta["mime_type"],
-                    "byte_size": len(att_raw),
-                }
-            )
-        body_bytes, multipart_ct = _build_multipart_body(rendered_form, file_parts)
+
+        # Assemble directly into a single bytearray, extracting bounded redaction needles and
+        # immediately dropping each decrypted attachment buffer to avoid 3-4x RAM amplification.
+        body_buf = bytearray()
+        try:
+            for part in form_parts:
+                body_buf.extend(part)
+            form_parts.clear()
+
+            for bf in bound_files:
+                att_meta, att_raw = vault.get_attachment_bytes(
+                    passphrase,
+                    bf["attachment_id"],
+                    actor=f"{actor}->http_proxy",
+                )
+                try:
+                    file_hdr = _format_multipart_file_header(
+                        b_bytes,
+                        bf["field_name"],
+                        str(att_meta["filename"]),
+                        str(att_meta["mime_type"]),
+                    )
+                    projected = len(body_buf) + len(file_hdr) + len(att_raw) + 2 + len(closing)
+                    if projected > MAX_MULTIPART_BODY_BYTES:
+                        raise ValueError(
+                            f"Total multipart upload size ({projected} bytes) exceeds maximum allowed "
+                            f"{MAX_MULTIPART_BODY_BYTES} bytes"
+                        )
+                    attachment_needles.extend(_expand_attachment_redaction_needles((att_raw,), cap))
+                    body_buf.extend(file_hdr)
+                    body_buf.extend(att_raw)
+                    body_buf.extend(b"\r\n")
+                    uploaded_attachments.append(
+                        {
+                            "field_name": bf["field_name"],
+                            "attachment_id": bf["attachment_id"],
+                            "record_id": bf["record_id"],
+                            "slot": att_meta.get("slot", "custom"),
+                            "label": att_meta.get("label", ""),
+                            "filename": att_meta["filename"],
+                            "mime_type": att_meta["mime_type"],
+                            "byte_size": len(att_raw),
+                        }
+                    )
+                finally:
+                    del att_raw
+
+            body_buf.extend(closing)
+        except BaseException:
+            body_buf.clear()
+            raise
+
+        body_bytes = body_buf
         for existing_k in [k for k in rendered_headers if k.lower() == "content-type"]:
             rendered_headers.pop(existing_k, None)
-        rendered_headers["Content-Type"] = multipart_ct
+        rendered_headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
     elif body is not None:
         body_bytes = _sub(str(body), url_encode=False).encode("utf-8")
 
-    timeout = max(1.0, min(float(timeout_seconds), 60.0))
-    cap = max(1024, min(int(max_response_bytes), 1024 * 1024))
     needles = _expand_redaction_needles(secrets_by_var, secret_header_values)
-    if uploaded_raw_blobs:
-        needles.extend(_expand_attachment_redaction_needles(uploaded_raw_blobs, cap))
+    if attachment_needles:
+        needles.extend(attachment_needles)
     overlap_margin = _redaction_overlap_margin(needles)
     read_limit = cap + overlap_margin + 1
 
     pinned_ips: list[str] = []
     if transport is None:
-        if allow_private_network:
-            pinned_ips = _resolve_hostname_allow_private(target["hostname"], int(target["port"]))
-        else:
-            pinned_ips = _verify_public_hostname(target["hostname"], int(target["port"]))
+        try:
+            if allow_private_network:
+                pinned_ips = _resolve_hostname_allow_private(target["hostname"], int(target["port"]))
+            else:
+                pinned_ips = _verify_public_hostname(target["hostname"], int(target["port"]))
+        except BaseException:
+            if body_buf is not None:
+                body_buf.clear()
+            raise
 
     status_code = 0
     raw_resp_headers: dict[str, str] = {}
@@ -1060,12 +1175,19 @@ def execute_allowlisted_http_request(
     redirect_blocked = False
 
     if transport is not None:
+        transport_body: bytes | None
+        if body_buf is not None:
+            transport_body = bytes(body_buf)
+            body_buf.clear()
+            body_bytes = None
+        else:
+            transport_body = bytes(body_bytes) if body_bytes is not None else None
         try:
             status_code, hdrs_map, raw_resp_bytes = transport(
                 target["method"],
                 rendered_url,
                 rendered_headers,
-                body_bytes,
+                transport_body,
                 timeout,
             )
             raw_resp_headers = {str(k): str(v) for k, v in hdrs_map.items()}
@@ -1080,43 +1202,47 @@ def execute_allowlisted_http_request(
             req_target = f"{req_target}?{parsed_rendered.query}"
         last_exc: Exception | None = None
         connected_ok = False
-        for pinned_ip in pinned_ips:
-            conn: http.client.HTTPConnection
-            if target["scheme"] == "https":
-                conn = _PinnedHTTPSConnection(
-                    target["hostname"],
-                    int(target["port"]),
-                    pinned_ip=pinned_ip,
-                    timeout=timeout,
-                )
-            else:
-                conn = _PinnedHTTPConnection(
-                    target["hostname"],
-                    int(target["port"]),
-                    pinned_ip=pinned_ip,
-                    timeout=timeout,
-                )
-            try:
-                conn.request(
-                    target["method"],
-                    req_target,
-                    body=body_bytes,
-                    headers=rendered_headers,
-                )
-                resp = conn.getresponse()
-                status_code = int(resp.status)
-                redirect_blocked = 300 <= status_code < 400
-                raw_resp_headers = {str(k): str(v) for k, v in resp.getheaders()}
-                raw_resp_bytes = resp.read(read_limit)
-                connected_ok = True
-                break
-            except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
-                last_exc = exc
-                if isinstance(exc, ssl.SSLError):
+        try:
+            for pinned_ip in pinned_ips:
+                conn: http.client.HTTPConnection
+                if target["scheme"] == "https":
+                    conn = _PinnedHTTPSConnection(
+                        target["hostname"],
+                        int(target["port"]),
+                        pinned_ip=pinned_ip,
+                        timeout=timeout,
+                    )
+                else:
+                    conn = _PinnedHTTPConnection(
+                        target["hostname"],
+                        int(target["port"]),
+                        pinned_ip=pinned_ip,
+                        timeout=timeout,
+                    )
+                try:
+                    conn.request(
+                        target["method"],
+                        req_target,
+                        body=body_bytes,
+                        headers=rendered_headers,
+                    )
+                    resp = conn.getresponse()
+                    status_code = int(resp.status)
+                    redirect_blocked = 300 <= status_code < 400
+                    raw_resp_headers = {str(k): str(v) for k, v in resp.getheaders()}
+                    raw_resp_bytes = resp.read(read_limit)
+                    connected_ok = True
                     break
-            finally:
-                with suppress(Exception):
-                    conn.close()
+                except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
+                    last_exc = exc
+                    if isinstance(exc, ssl.SSLError):
+                        break
+                finally:
+                    with suppress(Exception):
+                        conn.close()
+        finally:
+            if body_buf is not None:
+                body_buf.clear()
         if not connected_ok:
             safe_err = redact_secrets(str(last_exc or "connection failed"), needles)
             raise RuntimeError(f"Controlled HTTP proxy request failed: {safe_err}") from None

@@ -73,6 +73,10 @@ _REGISTRY_RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_FILES = 2000
 MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024  # 150 MB
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_ARCHIVE_MEMBER_BYTES = MAX_UNCOMPRESSED_BYTES
+_ZIP_READ_CHUNK_BYTES = 65536
+_SCAFFOLD_HTTP_MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB
 DEFAULT_PLUGIN_SYNC_COOLDOWN_S = 900.0  # 15 minutes
 DAEMON_RESTART_BACKOFF_SCHEDULE_S: tuple[float, ...] = (0.0, 60.0, 180.0, 600.0, 900.0)
 DAEMON_RESTART_WINDOW_S = 3600.0
@@ -2375,7 +2379,7 @@ class PluginManager:
                     return ""
                 offset = max(0, size - max_bytes)
                 fh.seek(offset)
-                chunk = fh.read()
+                chunk = fh.read(max_bytes)
             text = chunk.decode("utf-8", errors="replace")
             lines = text.splitlines()
             if offset > 0 and len(lines) > 1:
@@ -2883,6 +2887,62 @@ class PluginManager:
                 f"upgraded namespace '{manifest.source_namespace}' replacing legacy plugin(s): {', '.join(replaced_ids)}",
             )
 
+    @staticmethod
+    def _read_zip_member_bounded(
+        zf: zipfile.ZipFile,
+        member: zipfile.ZipInfo,
+        *,
+        max_bytes: int,
+        label: str = "archive member",
+    ) -> bytes:
+        """Stream-decompress a ZIP member with a hard cap independent of spoofed ZIP headers."""
+        limit = max(0, int(max_bytes))
+        chunks: list[bytes] = []
+        total = 0
+        with zf.open(member, "r") as fh:
+            while True:
+                to_read = min(_ZIP_READ_CHUNK_BYTES, limit - total + 1)
+                chunk = fh.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError(
+                        f"Plugin {label} exceeds maximum uncompressed size ({limit} bytes)"
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    @staticmethod
+    def _read_local_archive_bounded(path: Path, *, max_bytes: int) -> bytes:
+        """Read a local `.rmplugin`/`.zip` regular file without following symlinks or OOMing."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Plugin archive must be a regular file: {path.name}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"Plugin package exceeds {max_bytes // (1024 * 1024)} MB limit")
+            fh = os.fdopen(fd, "rb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        chunks: list[bytes] = []
+        total = 0
+        with fh:
+            while True:
+                to_read = min(_ZIP_READ_CHUNK_BYTES, max_bytes - total + 1)
+                chunk = fh.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Plugin package exceeds {max_bytes // (1024 * 1024)} MB limit")
+                chunks.append(chunk)
+        return b"".join(chunks)
+
     def install_from_zip_bytes(
         self,
         raw_bytes: bytes,
@@ -2898,39 +2958,56 @@ class PluginManager:
             raise ValueError(
                 f"Plugin archive SHA-256 mismatch: expected {norm_expected[:16]}..., got {sha256[:16]}..."
             )
+        max_uncompressed = max(1, int(MAX_UNCOMPRESSED_BYTES))
+        max_member_bytes = min(max(1, int(MAX_ARCHIVE_MEMBER_BYTES)), max_uncompressed)
+        max_manifest_bytes = min(max(1, int(MAX_MANIFEST_BYTES)), max_member_bytes)
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             infos = [info for info in zf.infolist() if info.filename and not info.filename.startswith("__MACOSX/")]
             if not infos:
                 raise ValueError("Empty plugin archive")
-            names: list[str] = []
             file_count = 0
             declared_uncompressed = 0
+            root_manifests: list[zipfile.ZipInfo] = []
+            top_manifests: list[zipfile.ZipInfo] = []
             for info in infos:
                 _safe_rel_path(info.filename)
                 ext_mode = (info.external_attr >> 16) & 0o170000
                 if stat.S_ISLNK(ext_mode):
                     raise ValueError(f"Symlink entries are not allowed in plugin archives: {info.filename}")
-                names.append(info.filename)
                 if not info.filename.endswith("/"):
                     file_count += 1
                     if file_count > MAX_ARCHIVE_FILES:
                         raise ValueError(f"Plugin archive exceeds maximum file count ({MAX_ARCHIVE_FILES})")
                     declared_uncompressed += max(0, int(info.file_size))
-                    if declared_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                    if declared_uncompressed > max_uncompressed:
                         raise ValueError(
-                            f"Plugin archive exceeds maximum uncompressed size ({MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)"
+                            f"Plugin archive exceeds maximum uncompressed size ({max_uncompressed // (1024 * 1024)} MB)"
                         )
+                    if info.filename == "manifest.json":
+                        root_manifests.append(info)
+                    elif info.filename.endswith("/manifest.json") and info.filename.count("/") == 1:
+                        top_manifests.append(info)
 
             # Locate manifest.json at archive root or inside a single top-level directory
             strip_prefix = ""
-            if "manifest.json" in names:
-                manifest_raw = zf.read("manifest.json")
+            if root_manifests:
+                if len(root_manifests) > 1:
+                    raise ValueError("Plugin archive contains duplicate manifest.json entries")
+                manifest_info = root_manifests[0]
             else:
-                top_candidates = [n for n in names if n.endswith("/manifest.json") and n.count("/") == 1]
-                if not top_candidates:
+                if not top_manifests:
                     raise ValueError("Archive does not contain a root manifest.json")
-                strip_prefix = top_candidates[0].rsplit("manifest.json", 1)[0]
-                manifest_raw = zf.read(top_candidates[0])
+                if len(top_manifests) > 1:
+                    raise ValueError("Plugin archive contains duplicate manifest.json entries")
+                manifest_info = top_manifests[0]
+                strip_prefix = manifest_info.filename.rsplit("manifest.json", 1)[0]
+
+            manifest_raw = self._read_zip_member_bounded(
+                zf,
+                manifest_info,
+                max_bytes=max_manifest_bytes,
+                label="manifest.json",
+            )
 
             manifest = ConnectorManifest.model_validate(json.loads(manifest_raw.decode("utf-8")))
             self._ensure_dirs()
@@ -2966,6 +3043,7 @@ class PluginManager:
                     stage = Path(tmp) / manifest.id
                     stage.mkdir(parents=True, exist_ok=True)
                     extracted_bytes = 0
+                    seen_rel_paths: set[Path] = set()
                     for info in infos:
                         name = info.filename
                         if strip_prefix:
@@ -2977,17 +3055,30 @@ class PluginManager:
                         if not rel_str or rel_str.endswith("/"):
                             continue
                         rel = _safe_rel_path(rel_str)
+                        if rel in seen_rel_paths:
+                            raise ValueError(f"Plugin archive contains duplicate member path: {rel.as_posix()}")
+                        seen_rel_paths.add(rel)
+                        member_cap = max_manifest_bytes if rel == Path("manifest.json") else max_member_bytes
                         dst = stage / rel
                         dst.parent.mkdir(parents=True, exist_ok=True)
+                        member_bytes = 0
                         with zf.open(info, "r") as src_fh, dst.open("wb") as dst_fh:
                             while True:
-                                chunk = src_fh.read(65536)
+                                remaining_total = max_uncompressed - extracted_bytes
+                                remaining_member = member_cap - member_bytes
+                                to_read = min(_ZIP_READ_CHUNK_BYTES, min(remaining_total, remaining_member) + 1)
+                                chunk = src_fh.read(to_read)
                                 if not chunk:
                                     break
+                                member_bytes += len(chunk)
                                 extracted_bytes += len(chunk)
-                                if extracted_bytes > MAX_UNCOMPRESSED_BYTES:
+                                if member_bytes > member_cap:
                                     raise ValueError(
-                                        f"Plugin archive exceeds maximum uncompressed size ({MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)"
+                                        f"Plugin member '{rel.as_posix()}' exceeds maximum uncompressed size ({member_cap} bytes)"
+                                    )
+                                if extracted_bytes > max_uncompressed:
+                                    raise ValueError(
+                                        f"Plugin archive exceeds maximum uncompressed size ({max_uncompressed // (1024 * 1024)} MB)"
                                     )
                                 dst_fh.write(chunk)
                         unix_mode = (info.external_attr >> 16) & 0o777
@@ -3185,7 +3276,7 @@ class PluginManager:
             return self.install_from_local_dir(local_p, origin=str(local_p))
         if local_p.is_file() and local_p.suffix.lower() in {".rmplugin", ".zip"}:
             return self.install_from_zip_bytes(
-                local_p.read_bytes(),
+                self._read_local_archive_bounded(local_p, max_bytes=MAX_UPLOAD_BYTES),
                 origin=str(local_p),
                 expected_sha256=norm_expected,
             )
@@ -3863,7 +3954,10 @@ def main() -> None:
     else:
         resp_cm = urllib.request.urlopen(req, timeout=10)
     with resp_cm as resp:
-        ingest = json.loads(resp.read().decode("utf-8"))
+        raw_resp = resp.read({_SCAFFOLD_HTTP_MAX_RESPONSE_BYTES + 1})
+        if len(raw_resp) > {_SCAFFOLD_HTTP_MAX_RESPONSE_BYTES}:
+            raise ValueError("Hub response exceeds maximum size")
+        ingest = json.loads(raw_resp.decode("utf-8"))
     summary = {{
         "plugin_id": "{manifest.id}",
         "source_namespace": "{manifest.source_namespace}",
