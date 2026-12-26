@@ -346,11 +346,28 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+async function _chFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  const response = opts ? await fetch(url, opts) : await fetch(url);
+  if (!response || !response.ok) {
+    let body = null;
+    try { if (response && typeof response.json === "function") body = await response.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? String(body.detail || body.error || body.message)
+      : "";
+    const err = new Error(detail ? `HTTP ${response ? response.status : 0}: ${detail}` : `HTTP ${response ? response.status : 0}`);
+    err.status = response ? Number(response.status || 0) : 0;
+    err.detail = detail;
+    throw err;
+  }
+  return response.json();
+}
+
 // Never replace the last usable view with a service error or a malformed response.
 async function _loadChannelData(url, listKey) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("channel request failed");
-  const data = await response.json();
+  const data = await _chFetchJson(url);
   if (!Array.isArray(data?.[listKey])) throw new Error("invalid channel response");
   return data;
 }
@@ -359,9 +376,11 @@ let _channelStatusSeq = 0;
 
 async function loadChannels() {
   const seq = ++_channelStatusSeq;
+  const sharedSeq = typeof _nextReqSeq === "function" ? _nextReqSeq("channels") : null;
   try {
     const data = await _loadChannelData("/api/channels/status", "channels");
     if (seq !== _channelStatusSeq) return;
+    if (sharedSeq !== null && typeof _isLatestReqSeq === "function" && !_isLatestReqSeq("channels", sharedSeq)) return;
     STATE.channels = data;
   } catch (_) {
     if (seq === _channelStatusSeq) showToast("数据源状态刷新失败，请稍后重试");
@@ -394,10 +413,16 @@ function autoSelectFirstPluginSession(source) {
 }
 
 let _imPreviewReqSeq = 0;
+let _imPreviewAbortCtrl = null;
 
 async function openPluginSession(sessionId) {
   if (!sessionId) return;
   const reqSeq = ++_imPreviewReqSeq;
+  if (_imPreviewAbortCtrl) {
+    try { _imPreviewAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _imPreviewAbortCtrl = ctrl;
   const switching = STATE.previewSessionId !== sessionId;
   STATE.previewSessionId = sessionId;
   if (switching) STATE.previewMessages = [];
@@ -415,9 +440,18 @@ async function openPluginSession(sessionId) {
   try {
     const qs = new URLSearchParams({ limit: "40" });
     if (STATE.selectedChannel) qs.set("source", STATE.selectedChannel);
-    const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?` + qs.toString()).then(r => r.json());
+    const res = await _chFetchJson(
+      `/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?` + qs.toString(),
+      ctrl ? { signal: ctrl.signal } : {},
+    );
     if (reqSeq === _imPreviewReqSeq && STATE.previewSessionId === sessionId) {
-      STATE.previewMessages = res.items || [];
+      STATE.previewMessages = Array.isArray(res && res.items) ? res.items : [];
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    console.error(err);
+    if (reqSeq === _imPreviewReqSeq && STATE.previewSessionId === sessionId && typeof showToast === "function") {
+      showToast("加载会话消息失败，请稍后重试");
     }
   } finally {
     if (reqSeq === _imPreviewReqSeq && STATE.previewSessionId === sessionId) {
@@ -2085,6 +2119,11 @@ async function savePluginDynamicConfig(pluginId) {
 
 async function previewChatSession(sessionId) {
   if (STATE.previewSessionId === sessionId) {
+    _imPreviewReqSeq += 1;
+    if (_imPreviewAbortCtrl) {
+      try { _imPreviewAbortCtrl.abort(); } catch (_) {}
+      _imPreviewAbortCtrl = null;
+    }
     STATE.previewSessionId = null;
     STATE.previewMessages = [];
     if (STATE.mergeSessionId === sessionId) STATE.mergeSessionId = null;
@@ -2094,12 +2133,30 @@ async function previewChatSession(sessionId) {
   if (STATE.mergeSessionId && STATE.mergeSessionId !== sessionId) {
     STATE.mergeSessionId = null;
   }
-  const qs = new URLSearchParams({ limit: "25" });
-  if (STATE.selectedChannel) qs.set("source", STATE.selectedChannel);
-  const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?` + qs.toString()).then(r => r.json());
-  STATE.previewSessionId = sessionId;
-  STATE.previewMessages = res.items || [];
-  renderChannels();
+  const reqSeq = ++_imPreviewReqSeq;
+  if (_imPreviewAbortCtrl) {
+    try { _imPreviewAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _imPreviewAbortCtrl = ctrl;
+  try {
+    const qs = new URLSearchParams({ limit: "25" });
+    if (STATE.selectedChannel) qs.set("source", STATE.selectedChannel);
+    const res = await _chFetchJson(
+      `/api/channels/chat/session/${encodeURIComponent(sessionId)}/messages?` + qs.toString(),
+      ctrl ? { signal: ctrl.signal } : {},
+    );
+    if (reqSeq !== _imPreviewReqSeq) return;
+    STATE.previewSessionId = sessionId;
+    STATE.previewMessages = Array.isArray(res && res.items) ? res.items : [];
+    renderChannels();
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    console.error(err);
+    if (reqSeq === _imPreviewReqSeq && typeof showToast === "function") {
+      showToast("加载会话预览失败，请稍后重试");
+    }
+  }
 }
 
 async function deleteChatSession(sessionId, sessionName) {
@@ -2108,14 +2165,23 @@ async function deleteChatSession(sessionId, sessionName) {
     renderChannels();
   }
   if (!confirm(`确定删除会话「${sessionName}」的所有已导入消息并撤回放行？`)) return;
-  const qs = STATE.selectedChannel ? `?source=${encodeURIComponent(STATE.selectedChannel)}` : "";
-  const res = await fetch(`/api/channels/chat/session/${encodeURIComponent(sessionId)}${qs}`, { method: "DELETE" }).then(r => r.json());
-  if (STATE.previewSessionId === sessionId) {
-    STATE.previewSessionId = null;
-    STATE.previewMessages = [];
+  try {
+    const qs = STATE.selectedChannel ? `?source=${encodeURIComponent(STATE.selectedChannel)}` : "";
+    const res = await _chFetchJson(
+      `/api/channels/chat/session/${encodeURIComponent(sessionId)}${qs}`,
+      { method: "DELETE", maxRetries: 1 },
+    );
+    if (STATE.previewSessionId === sessionId) {
+      _imPreviewReqSeq += 1;
+      STATE.previewSessionId = null;
+      STATE.previewMessages = [];
+    }
+    await loadChannels();
+    showToast(`已删除「${sessionName}」共 ${res.deleted_messages || 0} 条消息`);
+  } catch (err) {
+    console.error(err);
+    showToast("删除会话失败：" + String((err && (err.detail || err.message)) || "请稍后重试"));
   }
-  await loadChannels();
-  showToast(`已删除「${sessionName}」共 ${res.deleted_messages || 0} 条消息`);
 }
 
 function toggleMergeChatSession(sessionId) {
@@ -2127,23 +2193,30 @@ async function confirmMergeChatSession(sourceSessionId, selectId, displayInputId
   const targetSessionId = document.getElementById(selectId)?.value;
   const displayName = document.getElementById(displayInputId)?.value?.trim() || null;
   if (!targetSessionId || targetSessionId === sourceSessionId) return;
-  const res = await fetch("/api/channels/chat/merge", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      source_session_id: sourceSessionId,
-      target_session_id: targetSessionId,
-      display_name: displayName,
-      source: STATE.selectedChannel || null,
-    }),
-  }).then(r => r.json());
-  STATE.mergeSessionId = null;
-  if (STATE.previewSessionId === sourceSessionId) {
-    STATE.previewSessionId = null;
-    STATE.previewMessages = [];
+  try {
+    const res = await _chFetchJson("/api/channels/chat/merge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source_session_id: sourceSessionId,
+        target_session_id: targetSessionId,
+        display_name: displayName,
+        source: STATE.selectedChannel || null,
+      }),
+      maxRetries: 1,
+    });
+    STATE.mergeSessionId = null;
+    if (STATE.previewSessionId === sourceSessionId) {
+      _imPreviewReqSeq += 1;
+      STATE.previewSessionId = null;
+      STATE.previewMessages = [];
+    }
+    await loadChannels();
+    showToast(`已合并 ${res.moved_messages || 0} 条消息（去重 ${res.deduped_messages || 0} 条），后续将自动归入「${res.display_name || targetSessionId}」`);
+  } catch (err) {
+    console.error(err);
+    showToast("合并会话失败：" + String((err && (err.detail || err.message)) || "请稍后重试"));
   }
-  await loadChannels();
-  showToast(`已合并 ${res.moved_messages || 0} 条消息（去重 ${res.deduped_messages || 0} 条），后续将自动归入「${res.display_name || targetSessionId}」`);
 }
 
 const _PRIV_TIER_RANK = { local_only: 0, redacted: 1, shareable: 2 };

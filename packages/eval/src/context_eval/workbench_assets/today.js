@@ -505,6 +505,10 @@ const DREAM_CTRL_STATE = {
   saving: false,
   triggering: false,
   pollTimer: null,
+  pollStartedAt: 0,
+  pollTicks: 0,
+  pollInFlight: false,
+  pollVisHandler: null,
   lifecycle: null,
   lifecycleLoading: false,
   showLifecycle: false,
@@ -590,20 +594,56 @@ async function promoteDreamLifecycleMemory(memoryId, promote) {
   }
 }
 
+const _DREAM_POLL_INTERVAL_MS = 3000;
+const _DREAM_POLL_MAX_TICKS = 60;
+const _DREAM_POLL_MAX_MS = 10 * 60 * 1000;
+
 function _stopDreamPoll() {
   if (DREAM_CTRL_STATE.pollTimer) {
     clearInterval(DREAM_CTRL_STATE.pollTimer);
     DREAM_CTRL_STATE.pollTimer = null;
   }
+  DREAM_CTRL_STATE.pollInFlight = false;
+  DREAM_CTRL_STATE.pollTicks = 0;
+  DREAM_CTRL_STATE.pollStartedAt = 0;
+  if (DREAM_CTRL_STATE.pollVisHandler && typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", DREAM_CTRL_STATE.pollVisHandler);
+    DREAM_CTRL_STATE.pollVisHandler = null;
+  }
 }
 
-function _startDreamPoll() {
+function _startDreamPoll(opts) {
   if (DREAM_CTRL_STATE.pollTimer) return;
-  DREAM_CTRL_STATE.pollTimer = setInterval(async () => {
+  const o = (opts && typeof opts === "object") ? opts : {};
+  const intervalMs = Number.isFinite(o.intervalMs) && o.intervalMs > 0 ? o.intervalMs : _DREAM_POLL_INTERVAL_MS;
+  const maxTicks = Number.isFinite(o.maxTicks) && o.maxTicks > 0 ? Math.floor(o.maxTicks) : _DREAM_POLL_MAX_TICKS;
+  const maxMs = Number.isFinite(o.maxMs) && o.maxMs > 0 ? o.maxMs : _DREAM_POLL_MAX_MS;
+
+  DREAM_CTRL_STATE.pollStartedAt = Date.now();
+  DREAM_CTRL_STATE.pollTicks = 0;
+  DREAM_CTRL_STATE.pollInFlight = false;
+
+  const tick = async () => {
+    if (!DREAM_CTRL_STATE.pollTimer) return;
+    const elapsed = Date.now() - DREAM_CTRL_STATE.pollStartedAt;
+    if (elapsed >= maxMs || DREAM_CTRL_STATE.pollTicks >= maxTicks) {
+      _stopDreamPoll();
+      DREAM_CTRL_STATE.triggering = false;
+      renderDreamStatusSlot();
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (DREAM_CTRL_STATE.pollInFlight) return;
+    DREAM_CTRL_STATE.pollInFlight = true;
+    DREAM_CTRL_STATE.pollTicks += 1;
     try {
-      const res = await fetch("/api/v1/dream/config");
-      if (!res.ok) return;
-      const d = await res.json();
+      const d = typeof fetchJsonChecked === "function"
+        ? await fetchJsonChecked("/api/v1/dream/config", { maxRetries: 1 })
+        : await fetch("/api/v1/dream/config").then((res) => {
+            if (!res || !res.ok) throw new Error("dream poll failed");
+            return res.json();
+          });
+      if (!DREAM_CTRL_STATE.pollTimer) return;
       DREAM_CTRL_STATE.data = d;
       if (!d.running_now) {
         _stopDreamPoll();
@@ -623,11 +663,37 @@ function _startDreamPoll() {
           typeof loadTodayPulse === "function" ? loadTodayPulse(true) : Promise.resolve(),
           refreshTimelineAndOverview(),
         ]);
+      } else if (
+        DREAM_CTRL_STATE.pollTicks >= maxTicks
+        || (Date.now() - DREAM_CTRL_STATE.pollStartedAt) >= maxMs
+      ) {
+        _stopDreamPoll();
+        DREAM_CTRL_STATE.triggering = false;
+        renderDreamStatusSlot();
       } else {
         renderDreamStatusSlot();
       }
-    } catch (_) {}
-  }, 3000);
+    } catch (_) {
+      if (
+        DREAM_CTRL_STATE.pollTicks >= maxTicks
+        || (Date.now() - DREAM_CTRL_STATE.pollStartedAt) >= maxMs
+      ) {
+        _stopDreamPoll();
+        DREAM_CTRL_STATE.triggering = false;
+        renderDreamStatusSlot();
+      }
+    } finally {
+      DREAM_CTRL_STATE.pollInFlight = false;
+    }
+  };
+
+  DREAM_CTRL_STATE.pollTimer = setInterval(() => { tick(); }, intervalMs);
+  if (typeof document !== "undefined") {
+    DREAM_CTRL_STATE.pollVisHandler = () => {
+      if (!document.hidden && DREAM_CTRL_STATE.pollTimer) tick();
+    };
+    document.addEventListener("visibilitychange", DREAM_CTRL_STATE.pollVisHandler);
+  }
 }
 
 async function loadDreamControlStatus(force) {
@@ -2925,22 +2991,91 @@ async function loadContextHealth(force) {
 function _computeTodaySourceHealthSummary(topoModel) {
   const chList = (STATE.channels && Array.isArray(STATE.channels.channels)) ? STATE.channels.channels : [];
   const realChannels = chList.filter((c) => c && c.category !== "reserved" && c.category !== "planned" && c.source !== "vault");
-  let channelFailingCount = 0;
+  const doctors = (STATE.channels && STATE.channels.doctors && typeof STATE.channels.doctors === "object")
+    ? STATE.channels.doctors
+    : {};
+  const failingSourceSet = new Set();
+  const permMissingSourceSet = new Set();
+  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "timeout", "degraded"]);
+  const badDaemonStatuses = new Set(["failed", "error", "degraded"]);
   let latestSyncMs = 0;
   let activeChCount = 0;
+
+  const classifyRunAndDaemon = (sourceKey, lastRun, daemonStatus) => {
+    if (!sourceKey) return;
+    const runStatus = String((lastRun && lastRun.status) || "").trim().toLowerCase();
+    const runNotes = (lastRun && lastRun.notes) || "";
+    const isPureIcloudWait = sourceKey === "voice"
+      && typeof _isPureICloudWaitHint === "function"
+      && _isPureICloudWaitHint(runNotes);
+    if (runStatus === "permission_denied") {
+      permMissingSourceSet.add(sourceKey);
+      return;
+    }
+    const runBad = Boolean(
+      lastRun
+      && !isPureIcloudWait
+      && (lastRun.ok === false || badRunStatuses.has(runStatus)),
+    );
+    const daemonBad = Boolean(
+      daemonStatus && badDaemonStatuses.has(String(daemonStatus.status || "").trim().toLowerCase()),
+    );
+    if (runBad || daemonBad) {
+      failingSourceSet.add(sourceKey);
+    }
+  };
+
   for (const ch of realChannels) {
+    const srcKey = String(ch.source || "").trim();
     const cnt = Number((ch.counts && ch.counts.total) || 0);
     const lastT = Number((ch.counts && ch.counts.last_t_start) || (ch.last_run && ch.last_run.finished_at) || 0);
     if (cnt > 0) activeChCount += 1;
     if (lastT > latestSyncMs) latestSyncMs = lastT;
-    const runBad = Boolean(
-      ch.last_run
-      && (ch.last_run.ok === false || ["failed", "error", "auth_required"].includes(String(ch.last_run.status || "").toLowerCase())),
-    );
-    const daemonBad = Boolean(
-      ch.daemon_status && ["failed", "error", "degraded"].includes(String(ch.daemon_status.status || "").toLowerCase()),
-    );
-    if (runBad || daemonBad) channelFailingCount += 1;
+    classifyRunAndDaemon(srcKey, ch.last_run, ch.daemon_status);
+    if (srcKey === "clipboard") {
+      const cDoc = doctors.clipcontext || {};
+      const hasArchive = Boolean(
+        cDoc.available
+        || (cDoc.snapshot && cDoc.snapshot.available)
+        || (cDoc.raw_manifest && cDoc.raw_manifest.available),
+      );
+      if (hasArchive && cDoc.producer && cDoc.producer.checked && cDoc.producer.running === false) {
+        failingSourceSet.add("clipboard");
+      }
+    }
+  }
+
+  const wDoc = doctors.window || {};
+  if (wDoc.accessibility_trusted === false || wDoc.accessibility_needs_permission === true) {
+    permMissingSourceSet.add("window");
+  }
+
+  const pluginLists = [
+    (STATE.plugins && Array.isArray(STATE.plugins.plugins)) ? STATE.plugins.plugins : [],
+    (STATE.channels && Array.isArray(STATE.channels.plugins)) ? STATE.channels.plugins : [],
+  ];
+  for (const list of pluginLists) {
+    for (const pl of list) {
+      if (!pl || pl.enabled === false) continue;
+      const srcKey = String(pl.source_namespace || pl.source || pl.id || "").trim();
+      classifyRunAndDaemon(srcKey, pl.last_run, pl.daemon_status);
+    }
+  }
+
+  const whSources = (STATE.warehouse && Array.isArray(STATE.warehouse.sources)) ? STATE.warehouse.sources : [];
+  for (const ws of whSources) {
+    if (!ws || ws.health_state !== "warn" || ws.health_kind === "icloud_waiting") continue;
+    const srcKey = String(ws.source || "").trim();
+    if (!srcKey) continue;
+    if (ws.health_kind === "permission_denied") {
+      permMissingSourceSet.add(srcKey);
+    } else {
+      failingSourceSet.add(srcKey);
+    }
+  }
+
+  for (const id of failingSourceSet) {
+    permMissingSourceSet.delete(id);
   }
 
   const healthData = (CONTEXT_HEALTH_STATE && CONTEXT_HEALTH_STATE.data) || {};
@@ -2957,9 +3092,10 @@ function _computeTodaySourceHealthSummary(topoModel) {
     || String(al.id || "").startsWith("failing")
   ));
   const hasErrorAlert = ingestionAlerts.some((al) => al.severity === "error");
-  const failingCount = Math.max(channelFailingCount, healthFailing);
+  const failingCount = Math.max(failingSourceSet.size, healthFailing);
+  const permMissingCount = permMissingSourceSet.size;
   const staleCount = staleSources.length;
-  const hasDegraded = failingCount > 0 || staleCount > 0 || ingestionAlerts.length > 0;
+  const hasDegraded = failingCount > 0 || permMissingCount > 0 || staleCount > 0 || ingestionAlerts.length > 0;
 
   let statusTagCls = "is-ok";
   let statusDotCls = "ok";
@@ -2972,6 +3108,10 @@ function _computeTodaySourceHealthSummary(topoModel) {
     statusTagCls = "is-error";
     statusDotCls = "error";
     statusLabel = failingCount > 0 ? `${fmtNum(failingCount)} 个源同步异常` : "数据源同步异常";
+  } else if (permMissingCount > 0) {
+    statusTagCls = "is-warn";
+    statusDotCls = "amber";
+    statusLabel = `${fmtNum(permMissingCount)} 个源缺少权限`;
   } else if (staleCount > 0 || ingestionAlerts.length > 0) {
     statusTagCls = "is-warn";
     statusDotCls = "amber";
@@ -2979,11 +3119,12 @@ function _computeTodaySourceHealthSummary(topoModel) {
   }
 
   const totalActive = Math.max(Number((topoModel && topoModel.activeSourceCount) || 0), activeChCount);
-  const degradedCount = Math.min(totalActive, failingCount + staleCount);
+  const degradedCount = Math.min(totalActive, failingCount + permMissingCount + staleCount);
   const healthyCount = Math.max(0, totalActive - degradedCount);
 
   return {
     failingCount,
+    permMissingCount,
     staleCount,
     staleSources,
     healthAlerts,
@@ -3045,7 +3186,7 @@ function _buildRailActionItems(topoModel) {
     });
   }
 
-  // 3. Failing connectors, stale sources & truthful healthy sources summary
+  // 3. Failing connectors, missing-permission sources, stale sources & truthful healthy sources summary
   const srcHealth = _computeTodaySourceHealthSummary(topoModel);
   if (srcHealth.failingCount > 0) {
     items.push({
@@ -3055,7 +3196,17 @@ function _buildRailActionItems(topoModel) {
       tab: "plugins",
       key: "sources-error",
     });
-  } else if (srcHealth.staleCount > 0 && !srcHealth.healthAlerts.some((al) => al && al.dimension === "ingestion")) {
+  }
+  if (srcHealth.permMissingCount > 0) {
+    items.push({
+      dotCls: "amber",
+      title: `${fmtNum(srcHealth.permMissingCount)} 个数据源缺少系统权限`,
+      sub: "前往数据源面板开启权限以恢复完整采集",
+      tab: "warehouse",
+      key: "sources-permission",
+    });
+  }
+  if (srcHealth.failingCount === 0 && srcHealth.staleCount > 0 && !srcHealth.healthAlerts.some((al) => al && al.dimension === "ingestion")) {
     items.push({
       dotCls: "amber",
       title: `${fmtNum(srcHealth.staleCount)} 个数据源长时间未更新`,
@@ -3202,6 +3353,19 @@ function renderTodayRailHtml() {
   }).join("");
 
   const recentRecalls = Array.isArray(pulse.recent_recalls) ? pulse.recent_recalls.slice(0, 3) : [];
+  const hasConnectedAgents = Boolean(
+    topo.localConnectedCount > 0
+    || topo.connectedNames.length > 0
+    || topo.remoteRunning
+    || topo.remoteActiveGrants > 0,
+  );
+  const emptyRecallsCopy = hasConnectedAgents
+    ? (topo.localPaused
+      ? "Agent 记忆注入已暂停，恢复后新的召回记录会显示在这里。"
+      : (totalRecalls > 0
+        ? "已连接 AI 助手，近期暂无新的调用记录；下次对话触发召回后会显示在这里。"
+        : "已连接 AI 助手，待发起对话后每次自动召回会记录在这里。"))
+    : "接入 AI 助手后，每次自动召回会记录在这里。";
   const recallsHtml = recentRecalls.length
     ? recentRecalls.map((item) => {
         const timeTxt = _homeCompactRelTime(item.ts_ms);
@@ -3236,7 +3400,7 @@ function renderTodayRailHtml() {
           </button>
         `;
       }).join("")
-    : `<div class="hb-rail-empty">接入 AI 助手后，每次自动召回会记录在这里。</div>`;
+    : `<div class="hb-rail-empty">${esc(emptyRecallsCopy)}</div>`;
 
   return `
     <div class="hb-rail-card" data-rail-card="status">

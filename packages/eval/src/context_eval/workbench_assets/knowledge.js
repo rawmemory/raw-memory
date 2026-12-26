@@ -345,15 +345,46 @@ async function loadKnowledgeStatusBadge() {
   } catch (_) {}
 }
 
+let _knVaultOverviewSeq = 0;
+let _knVaultOverviewAbortCtrl = null;
+let _knLoadSeq = 0;
+let _knLoadAbortCtrl = null;
+let _knDetailSeq = 0;
+let _knDetailAbortCtrl = null;
+let _knEgoSeq = 0;
+let _knEvidenceSeq = 0;
+let _knEvidenceAbortCtrl = null;
+
+async function _knFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    const err = new Error(`HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    throw err;
+  }
+  return res.json();
+}
+
 async function loadKnowledgeVaultOverview(opts) {
   const options = opts || {};
+  const seq = ++_knVaultOverviewSeq;
+  if (_knVaultOverviewAbortCtrl) {
+    try { _knVaultOverviewAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _knVaultOverviewAbortCtrl = ctrl;
   try {
     const params = new URLSearchParams();
     params.set("category", "all");
     if (KN_STATE.vaultQuery && KN_STATE.vaultQuery.trim()) params.set("q", KN_STATE.vaultQuery.trim());
-    const res = await fetch("/api/v1/knowledge/vault/overview?" + params.toString());
-    if (!res.ok) return false;
-    const data = await res.json();
+    const data = await _knFetchJson(
+      "/api/v1/knowledge/vault/overview?" + params.toString(),
+      ctrl ? { signal: ctrl.signal } : {},
+    );
+    if (seq !== _knVaultOverviewSeq) return false;
     if (!data || typeof data.configured !== "boolean") return false;
     KN_STATE.vaultAvailable = true;
     KN_STATE.vaultOverview = data;
@@ -367,7 +398,8 @@ async function loadKnowledgeVaultOverview(opts) {
       loadVaultPageFull(KN_STATE.vaultSelectedPath, { force: true });
     }
     return true;
-  } catch (_) {
+  } catch (err) {
+    if (err && err.name === "AbortError") return false;
     return false;
   }
 }
@@ -1110,14 +1142,25 @@ async function saveVaultTriggerAndContextSettings() {
 
 async function loadKnowledge(opts) {
   const options = opts || {};
+  const seq = ++_knLoadSeq;
+  if (_knLoadAbortCtrl) {
+    try { _knLoadAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _knLoadAbortCtrl = ctrl;
+  const sigOpts = ctrl ? { signal: ctrl.signal } : {};
   if (!options.silent) KN_STATE.loading = true;
   if (STATE.tab === "knowledge") renderKnowledge();
   try {
-    const [stRes, vaultOk] = await Promise.all([
-      fetch("/api/v1/knowledge/status"),
+    const [stData, vaultOk] = await Promise.all([
+      _knFetchJson("/api/v1/knowledge/status", sigOpts).catch((err) => {
+        if (err && err.name === "AbortError") throw err;
+        return null;
+      }),
       loadKnowledgeVaultOverview({ skipRender: true }),
     ]);
-    if (stRes.ok) KN_STATE.status = await stRes.json();
+    if (seq !== _knLoadSeq) return;
+    if (stData) KN_STATE.status = stData;
     if (vaultOk) {
       KN_STATE.loaded = true;
       KN_STATE.loading = false;
@@ -1134,8 +1177,12 @@ async function loadKnowledge(opts) {
     if (KN_STATE.sourceFilter) params.set("source", KN_STATE.sourceFilter);
     if (KN_STATE.strengthFilter) params.set("strength", KN_STATE.strengthFilter);
 
-    const listRes = await fetch("/api/v1/knowledge/search?" + params.toString());
-    if (listRes.ok) KN_STATE.listData = await listRes.json();
+    const listData = await _knFetchJson("/api/v1/knowledge/search?" + params.toString(), sigOpts).catch((err) => {
+      if (err && err.name === "AbortError") throw err;
+      return null;
+    });
+    if (seq !== _knLoadSeq) return;
+    if (listData) KN_STATE.listData = listData;
     KN_STATE.loaded = true;
     KN_STATE.loading = false;
 
@@ -1153,9 +1200,11 @@ async function loadKnowledge(opts) {
       await loadKnowledgeCardDetail(KN_STATE.selectedCardId, { force: Boolean(options.forceDetail) });
     } else {
       await loadKnowledgeCandidates();
+      if (seq !== _knLoadSeq) return;
       if (STATE.tab === "knowledge") renderKnowledge();
     }
   } catch (err) {
+    if ((err && err.name === "AbortError") || seq !== _knLoadSeq) return;
     KN_STATE.loading = false;
     if (STATE.tab === "knowledge") renderKnowledge();
     showToast("加载知识页失败：" + String((err && err.message) || err));
@@ -1185,20 +1234,31 @@ async function loadKnowledgePrivateChannels(force) {
 async function loadKnowledgeCardDetail(cardId, opts) {
   if (!cardId) return;
   const options = opts || {};
+  const seq = ++_knDetailSeq;
+  if (_knDetailAbortCtrl) {
+    try { _knDetailAbortCtrl.abort(); } catch (_) {}
+    _knDetailAbortCtrl = null;
+  }
   if (!options.force && KN_STATE.cardCache[cardId]) {
     KN_STATE.selectedCardId = cardId;
     const cached = KN_STATE.cardCache[cardId];
     KN_STATE.noteDraft = cached.user_note || "";
+    KN_STATE.syncToAiDraft = Boolean(cached.synced_to_ai);
     if (KN_STATE.diagramView === "ego" && !KN_STATE.egoCache[cardId]) {
       await loadKnowledgeEgo(cardId);
+      if (seq !== _knDetailSeq) return;
     }
     if (STATE.tab === "knowledge") renderKnowledge();
     return;
   }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _knDetailAbortCtrl = ctrl;
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}`);
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await _knFetchJson(
+      `/api/v1/knowledge/cards/${encodeURIComponent(cardId)}`,
+      ctrl ? { signal: ctrl.signal } : {},
+    );
+    if (seq !== _knDetailSeq) return;
     if (data && data.card) {
       KN_STATE.cardCache[cardId] = data.card;
       KN_STATE.selectedCardId = cardId;
@@ -1206,38 +1266,50 @@ async function loadKnowledgeCardDetail(cardId, opts) {
       KN_STATE.syncToAiDraft = Boolean(data.card.synced_to_ai);
       if (KN_STATE.diagramView === "ego") {
         await loadKnowledgeEgo(cardId, { force: true });
+        if (seq !== _knDetailSeq) return;
       }
     }
-  } catch (_) {}
-  if (STATE.tab === "knowledge") renderKnowledge();
+  } catch (err) {
+    if ((err && err.name === "AbortError") || seq !== _knDetailSeq) return;
+  }
+  if (seq === _knDetailSeq && STATE.tab === "knowledge") renderKnowledge();
 }
 
 async function loadKnowledgeEgo(cardId, opts) {
   if (!cardId) return;
   if (!(opts && opts.force) && KN_STATE.egoCache[cardId]) return;
+  const seq = ++_knEgoSeq;
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/ego?max_per_side=4`);
-    if (res.ok) {
-      KN_STATE.egoCache[cardId] = await res.json();
-    }
+    const data = await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/ego?max_per_side=4`);
+    if (seq !== _knEgoSeq) return;
+    KN_STATE.egoCache[cardId] = data;
   } catch (_) {}
 }
 
 async function loadKnowledgeEvidence(cardId, itemId) {
   const key = `${cardId}:${itemId}`;
+  const seq = ++_knEvidenceSeq;
+  if (_knEvidenceAbortCtrl) {
+    try { _knEvidenceAbortCtrl.abort(); } catch (_) {}
+    _knEvidenceAbortCtrl = null;
+  }
   KN_STATE.selectedItemId = itemId;
   KN_STATE.inspectorMode = "evidence";
   if (STATE.tab === "knowledge") renderKnowledge();
   if (KN_STATE.evidenceCache[key]) return;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _knEvidenceAbortCtrl = ctrl;
   try {
-    const res = await fetch(
+    const data = await _knFetchJson(
       `/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/evidence/${encodeURIComponent(itemId)}`,
+      ctrl ? { signal: ctrl.signal } : {},
     );
-    if (res.ok) {
-      KN_STATE.evidenceCache[key] = await res.json();
-      if (STATE.tab === "knowledge") renderKnowledge();
-    }
-  } catch (_) {}
+    if (seq !== _knEvidenceSeq) return;
+    KN_STATE.evidenceCache[key] = data;
+    if (KN_STATE.selectedItemId === itemId && STATE.tab === "knowledge") renderKnowledge();
+  } catch (err) {
+    if ((err && err.name === "AbortError") || seq !== _knEvidenceSeq) return;
+  }
 }
 
 async function openKnowledgeForSession(sessionId) {
