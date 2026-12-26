@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
+import time as time_mod
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
@@ -15,11 +19,12 @@ from .agent_catalog import is_vault_lookup
 from .agent_pause import paused as paused
 from .blob_store import BlobStore
 from .context_stream import RawContext, _eligible, event_stamp, public_id
-from .evidence_visibility import ordinary_source, raw_scope_sql
+from .evidence_visibility import has_raw_blob_col, ordinary_source, raw_scope_sql
 from .markdown_sync import estimate_text_tokens
 from .models import now_ms
 from .privacy import is_outbound_identifier, redact_sensitive_text
 from .store import HubStore, HubStoreError
+from .tokenizer import index_tokens
 from .work_lifecycle import delivery_stage, normalize_work_lifecycle
 
 MAX_BRIEF_ITEMS = 12
@@ -35,6 +40,203 @@ _BRIEF_ID_FIELDS = frozenset({
     "id", "evidence_id", "evidence_ids", "decision_id", "overlaps", "newer_id", "older_id", "src_id", "dst_id",
 })
 _HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s]+")
+_ASCII_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_BRIEF_CACHE_TTL_MS = 5_000
+_BRIEF_CACHE_MAX_ENTRIES = 16
+_SUPERCEDE_FTS_UNFILTERED_CAP = 257
+
+
+@dataclass(frozen=True)
+class _BriefPinCacheEntry:
+    fingerprint: tuple[Any, ...]
+    as_of_ms: int
+    mono_at: float
+    expires_at_ms: int
+    pins: frozenset[tuple[str, str]]
+
+
+_BRIEF_PIN_CACHE_LOCK = threading.Lock()
+_BRIEF_PIN_CACHE: OrderedDict[tuple[Any, ...], _BriefPinCacheEntry] = OrderedDict()
+
+
+def _has_index(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.Error:
+        return False
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.Error:
+        return False
+
+
+def _file_version_sig(
+    path: Path,
+    *,
+    head_start: int = 0,
+    head_len: int = 0,
+    include_inode_mtime: bool = True,
+    treat_empty_as_absent: bool = False,
+) -> tuple[Any, ...] | None:
+    try:
+        st = path.stat()
+        if treat_empty_as_absent and st.st_size == 0:
+            return None
+        head = b""
+        if head_len > 0 and st.st_size >= head_start + head_len:
+            with path.open("rb") as fh:
+                fh.seek(head_start)
+                head = fh.read(head_len)
+        if include_inode_mtime:
+            return (st.st_ino, st.st_size, st.st_mtime_ns, head)
+        return (st.st_size, head)
+    except OSError:
+        return None
+
+
+def _memory_dir_version_sig(data_dir: Path) -> tuple[Any, ...] | None:
+    mem_dir = data_dir / "memory"
+    if mem_dir.is_symlink() or not mem_dir.is_dir():
+        return None
+    parts: list[Any] = [
+        _file_version_sig(mem_dir / "MEMORY.md"),
+        _file_version_sig(mem_dir / ".raw-memory-manifest.json"),
+    ]
+    dec_dir = mem_dir / "decisions"
+    if dec_dir.is_dir() and not dec_dir.is_symlink():
+        try:
+            st_dir = dec_dir.stat()
+            entries = sorted(
+                (p.name, p.stat().st_mtime_ns, p.stat().st_size)
+                for p in dec_dir.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix == ".md"
+            )
+            parts.append((st_dir.st_mtime_ns, tuple(entries)))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def _brief_snapshot_fingerprint(store: HubStore, conn: sqlite3.Connection) -> tuple[Any, ...]:
+    """Build a lightweight read-only version token that changes on any DB or config mutation."""
+    sv = conn.execute("PRAGMA schema_version").fetchone()[0]
+    dv = conn.execute("PRAGMA data_version").fetchone()[0]
+    if store.in_memory:
+        return ("mem", id(conn), sv, dv, conn.total_changes)
+    db_path = Path(store.db_path)
+    data_dir = Path(store.data_dir).expanduser()
+    return (
+        "file",
+        sv,
+        dv,
+        conn.total_changes,
+        # Bytes 24..44 cover the SQLite file change counter + schema cookie.
+        _file_version_sig(db_path, head_start=24, head_len=20, include_inode_mtime=True),
+        # An empty 0-byte `-wal` is recreated with a fresh inode/mtime across clean opens.
+        _file_version_sig(
+            Path(f"{db_path}-wal"),
+            head_start=0,
+            head_len=32,
+            include_inode_mtime=True,
+            treat_empty_as_absent=True,
+        ),
+        # WAL-index header bytes 0..48 change on every WAL commit (`iChange`, `mxFrame`, checksums);
+        # omit inode/mtime because ephemeral `-shm` can be recreated across read-only opens.
+        _file_version_sig(
+            Path(f"{db_path}-shm"), head_start=0, head_len=48, include_inode_mtime=False
+        ),
+        _file_version_sig(data_dir / "entity_registry.json"),
+        _file_version_sig(data_dir / "project_aliases.json"),
+        _memory_dir_version_sig(data_dir),
+    )
+
+
+def _brief_cache_key(
+    store: HubStore,
+    scope: str | None,
+    clamped_minutes: int,
+    budget: int,
+    q: str,
+    cloud: bool,
+    transport: bool,
+    text_pins: TextPins,
+) -> tuple[Any, ...]:
+    store_key = f"mem:{id(store)}" if store.in_memory else str(Path(store.db_path).resolve())
+    return (store_key, scope, clamped_minutes, budget, q, bool(cloud), bool(transport), text_pins)
+
+
+def _extract_brief_pins(result: dict[str, Any]) -> frozenset[tuple[str, str]]:
+    pins: set[tuple[str, str]] = set()
+    for item in result.get("items") or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("stamp"), str):
+            pins.add((item["id"], item["stamp"]))
+    for b in result.get("browser_context") or []:
+        if isinstance(b, dict) and isinstance(b.get("evidence_id"), str) and isinstance(b.get("stamp"), str):
+            pins.add((b["evidence_id"], b["stamp"]))
+    return frozenset(pins)
+
+
+def _store_brief_pins(
+    key: tuple[Any, ...],
+    fingerprint: tuple[Any, ...],
+    as_of_ms: int,
+    expires_at_ms: int,
+    pins: frozenset[tuple[str, str]],
+) -> None:
+    entry = _BriefPinCacheEntry(
+        fingerprint=fingerprint,
+        as_of_ms=as_of_ms,
+        mono_at=time_mod.monotonic(),
+        expires_at_ms=expires_at_ms,
+        pins=pins,
+    )
+    with _BRIEF_PIN_CACHE_LOCK:
+        _BRIEF_PIN_CACHE[key] = entry
+        _BRIEF_PIN_CACHE.move_to_end(key)
+        while len(_BRIEF_PIN_CACHE) > _BRIEF_CACHE_MAX_ENTRIES:
+            _BRIEF_PIN_CACHE.popitem(last=False)
+
+
+def _lookup_brief_pins(
+    key: tuple[Any, ...],
+    fingerprint: tuple[Any, ...],
+    now: int,
+) -> frozenset[tuple[str, str]] | None:
+    mono_now = time_mod.monotonic()
+    with _BRIEF_PIN_CACHE_LOCK:
+        entry = _BRIEF_PIN_CACHE.get(key)
+        if entry is None:
+            return None
+        if (
+            entry.fingerprint != fingerprint
+            or now < entry.as_of_ms
+            or now >= entry.expires_at_ms
+            or (mono_now - entry.mono_at) >= (_BRIEF_CACHE_TTL_MS / 1000.0)
+        ):
+            _BRIEF_PIN_CACHE.pop(key, None)
+            return None
+        _BRIEF_PIN_CACHE.move_to_end(key)
+        return entry.pins
+
+
+def clear_brief_pin_cache() -> None:
+    with _BRIEF_PIN_CACHE_LOCK:
+        _BRIEF_PIN_CACHE.clear()
 
 
 def compact_json(data: Any) -> str:
@@ -497,6 +699,43 @@ def _blobs_for_conn(conn: sqlite3.Connection) -> BlobStore | None:
     return None
 
 
+def _project_fts_terms(project: str) -> str:
+    clean = project.strip()
+    if not clean:
+        return ""
+    if _ASCII_SLUG_RE.fullmatch(clean):
+        return f'"{clean.lower()}"'
+    toks = [t for t in index_tokens(clean).split() if t]
+    if not toks:
+        return ""
+    # Prefer multi-char tokens (bigrams / words) when available to stay tight without over-constraining.
+    preferred = list(dict.fromkeys(t for t in toks if len(t) >= 2)) or list(dict.fromkeys(toks))
+    return " AND ".join(f'"{t}"' for t in preferred[:8])
+
+
+def _row_indexed_in_raw_fts(conn: sqlite3.Connection, raw_id: str, ticket_match: str) -> bool:
+    if not _has_table(conn, "raw_fts"):
+        return False
+    if _has_table(conn, "raw_fts_rowids"):
+        return (
+            conn.execute(
+                "SELECT 1 FROM raw_fts_rowids WHERE raw_id=? AND tbl='raw_fts' LIMIT 1",
+                (raw_id,),
+            ).fetchone()
+            is not None
+        )
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM raw_fts WHERE raw_fts MATCH ? AND raw_id=? LIMIT 1",
+                (ticket_match, raw_id),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return False
+
+
 def _superseded_ticket(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -514,6 +753,73 @@ def _superseded_ticket(
     if len(tickets) != 1 or not row["project"]:
         return True
     ticket = next(iter(tickets))
+    project = str(row["project"])
+    ticket_match = f'"{ticket.lower()}"'
+    has_blob = has_raw_blob_col(conn)
+    blob_col = ", r.body_blob_sha256" if has_blob else ""
+
+    if _row_indexed_in_raw_fts(conn, str(row["id"]), ticket_match):
+        try:
+            fts_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT raw_id FROM raw_fts WHERE raw_fts MATCH ? LIMIT ?",
+                    (ticket_match, _SUPERCEDE_FTS_UNFILTERED_CAP),
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError:
+            fts_ids = []
+        else:
+            if not fts_ids:
+                return False
+            if len(fts_ids) < _SUPERCEDE_FTS_UNFILTERED_CAP:
+                candidates = conn.execute(
+                    f"""SELECT r.id, r.title, r.body_text{blob_col}
+                        FROM json_each(?) x
+                        CROSS JOIN raw_events r ON r.id = x.value
+                        WHERE r.project = ? AND r.id <> ? AND r.t_start BETWEEN ? AND ?
+                          AND r.actor = 'self'
+                          AND r.source NOT IN ('browser','window','clipboard','location','voice')""",
+                    (compact_json(fts_ids), project, row["id"], row["t_start"], now),
+                ).fetchall()
+            else:
+                proj_terms = _project_fts_terms(project)
+                narrow_match = f"{ticket_match} AND {proj_terms}" if proj_terms else ticket_match
+                candidates = conn.execute(
+                    f"""SELECT DISTINCT r.id, r.title, r.body_text{blob_col}
+                        FROM raw_fts f
+                        CROSS JOIN raw_events r ON r.id = f.raw_id
+                        WHERE f.raw_fts MATCH ?
+                          AND r.project = ? AND r.id <> ? AND r.t_start BETWEEN ? AND ?
+                          AND r.actor = 'self'
+                          AND r.source NOT IN ('browser','window','clipboard','location','voice')""",
+                    (narrow_match, project, row["id"], row["t_start"], now),
+                ).fetchall()
+            blob_store: BlobStore | None = blobs
+            blob_store_loaded = blobs is not None
+            for cand in candidates:
+                if ticket in ticket_refs(str(cand["title"] or "").upper()):
+                    return True
+                if ticket in ticket_refs(str(cand["body_text"] or "").upper()):
+                    return True
+                if not has_blob:
+                    continue
+                sha = str(cand["body_blob_sha256"] or "").strip()
+                if not sha:
+                    continue
+                if not blob_store_loaded:
+                    blob_store = _blobs_for_conn(conn)
+                    blob_store_loaded = True
+                if blob_store is None:
+                    return True
+                resolved = blob_store.verify_blob_text(sha)
+                if resolved is None:
+                    return True
+                if ticket in ticket_refs(resolved.upper()):
+                    return True
+            return False
+
+    # Fallback when `raw_fts` is unavailable (e.g. legacy or synthetic non-FTS DB).
     # Only validated [A-Z0-9-] reaches GLOB. Use the same token boundaries
     # as extraction so an update to JOB-120 cannot suppress JOB-12.
     pattern = f"*[^A-Za-z0-9]{ticket}[^A-Za-z0-9]*"
@@ -522,14 +828,16 @@ def _superseded_ticket(
            AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
            AND ((' ' || upper(title) || ' ') GLOB ? OR (' ' || upper(body_text) || ' ') GLOB ?)
            LIMIT 1""",
-        (row["project"], row["id"], row["t_start"], now, pattern, pattern),
+        (project, row["id"], row["t_start"], now, pattern, pattern),
     ).fetchone():
         return True
+    if not has_blob:
+        return False
     blob_rows = conn.execute(
         """SELECT body_blob_sha256 FROM raw_events WHERE project=? AND id<>? AND t_start BETWEEN ? AND ?
            AND actor='self' AND source NOT IN ('browser','window','clipboard','location','voice')
            AND NULLIF(body_blob_sha256,'') IS NOT NULL""",
-        (row["project"], row["id"], row["t_start"], now),
+        (project, row["id"], row["t_start"], now),
     ).fetchall()
     if not blob_rows:
         return False
@@ -564,6 +872,23 @@ def _signals(
     )
     seen, items = set(), []
     stream = RawContext(store)
+    has_session_idx = _has_index(conn, "idx_raw_source_session")
+    # Unary `+` on `device_id` and `t_start` keeps SQLite on `idx_raw_source_session`
+    # instead of scanning the entire 7-day `ai_chat` window via `idx_raw_device_interval`.
+    later_sql = (
+        """SELECT 1 FROM raw_events
+           WHERE source='ai_chat'
+             AND json_extract(event_json,'$.context.session_id')=?
+             AND json_valid(event_json)
+             AND connector=? AND +device_id IS ? AND id<>? AND +t_start>=?
+           LIMIT 1"""
+        if has_session_idx
+        else """SELECT 1 FROM raw_events
+                WHERE source='ai_chat' AND json_valid(event_json)
+                  AND json_extract(event_json,'$.context.session_id')=?
+                  AND connector=? AND device_id IS ? AND id<>? AND t_start>=?
+                LIMIT 1"""
+    )
     for r in rows:
         try:
             payload = json.loads(r["event_json"] or "{}")
@@ -583,10 +908,7 @@ def _signals(
         # A change of project or a correction with the same timestamp must
         # never revive a prior request. Ambiguous ordering is withheld.
         later = conn.execute(
-            """SELECT 1 FROM raw_events
-               WHERE source='ai_chat' AND json_valid(event_json)
-                 AND json_extract(event_json,'$.context.session_id')=?
-                 AND connector=? AND device_id IS ? AND id<>? AND t_start>=? LIMIT 1""",
+            later_sql,
             (ctx["session_id"], r["connector"], r["device_id"], r["id"], r["t_start"]),
         ).fetchone()
         if later:
@@ -705,11 +1027,13 @@ def build_brief(
     if len(q) > 240 or is_vault_lookup(q):
         raise HubStoreError("Invalid brief filter")
     scope = store.project_resolver.resolve_scope(project)
+    clamped_minutes = max(15, min(minutes, 10080))
     now = now_ms()
     with store.read_snapshot() as conn:
+        snapshot_fp = _brief_snapshot_fingerprint(store, conn)
         schedule, work, intervals = _live(store, conn, now, scope, cloud, q)
         decisions = _decisions(store, conn, now, scope, cloud, q)
-        signals = _signals(store, conn, now, scope, max(15, min(minutes, 10080)), cloud, q)
+        signals = _signals(store, conn, now, scope, clamped_minutes, cloud, q)
         relations_data = _relations(store, scope, cloud, q)
         browser_items = _browser_objects(store, conn, now, scope, q)
     items: list[dict] = []
@@ -800,27 +1124,61 @@ def build_brief(
             break
     if paused(store.data_dir):
         return {"paused": True, "items": []}
+    expiries = [now + _BRIEF_CACHE_TTL_MS]
+    for item in items:
+        span = intervals.get(item["id"])
+        if span and span[1] > now:
+            expiries.append(span[1])
+    _store_brief_pins(
+        _brief_cache_key(store, scope, clamped_minutes, budget, q, cloud, transport, text_pins),
+        snapshot_fp,
+        now,
+        min(expiries),
+        _extract_brief_pins(result),
+    )
     return result
 
 
 def read_citation(
     store: HubStore, raw_id: str, stamp: str, *, offset: int = 0, project: str | None = None,
-    max_tokens: int = 2000, transport: bool = False, text_pins: TextPins = (),
+    minutes: int = 240, max_tokens: int = 2000, query: str | None = None,
+    cloud: bool = False, transport: bool = False, text_pins: TextPins = (),
 ) -> dict[str, Any]:
     """Recheck the same projection and edition in one snapshot, including on continuation."""
-    with store.read_snapshot():
-        current = build_brief(
-            store, project=project, max_tokens=max_tokens, transport=transport, text_pins=text_pins,
-        )
-        matched = any(
-            item["id"] == raw_id and item["stamp"] == stamp for item in current["items"]
-        ) or any(
-            b.get("evidence_id") == raw_id and b.get("stamp") == stamp
-            for b in (current.get("browser_context") or [])
-        )
-        if current.get("paused") or not matched:
+    if project is not None and not project.strip():
+        raise HubStoreError("Empty project filter")
+    q = (query or "").strip().casefold()
+    if len(q) > 240 or is_vault_lookup(q):
+        raise HubStoreError("Invalid brief filter")
+    scope = store.project_resolver.resolve_scope(project)
+    clamped_minutes = max(15, min(minutes, 10080))
+    budget = min(4000, max(200, max_tokens))
+    with store.read_snapshot() as conn:
+        if paused(store.data_dir):
             raise HubStoreError("Brief changed", 409)
-        event = RawContext(store).expand(raw_id, stamp=stamp, offset=offset)
+        now = now_ms()
+        snapshot_fp = _brief_snapshot_fingerprint(store, conn)
+        cache_key = _brief_cache_key(
+            store, scope, clamped_minutes, budget, q, cloud, transport, text_pins
+        )
+        pins = _lookup_brief_pins(cache_key, snapshot_fp, now)
+        if pins is None:
+            current = build_brief(
+                store,
+                project=project,
+                minutes=minutes,
+                max_tokens=max_tokens,
+                query=query,
+                cloud=cloud,
+                transport=transport,
+                text_pins=text_pins,
+            )
+            if current.get("paused"):
+                raise HubStoreError("Brief changed", 409)
+            pins = _extract_brief_pins(current)
+        if (raw_id, stamp) not in pins:
+            raise HubStoreError("Brief changed", 409)
+        event = RawContext(store).expand(raw_id, stamp=stamp, offset=offset, shareable_only=cloud)
         if event.get("gap") or paused(store.data_dir):
             raise HubStoreError("Evidence unavailable", 409)
         return {
