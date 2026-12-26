@@ -70,7 +70,7 @@ RM_BIN="$RM_DATA/runtime/bin"
   setup="$(mktemp -d)" || exit 1
   trap 'rm -rf "$setup"' EXIT
   installer="$setup/install-beta.sh"
-  expected_sha256="4857da99757fd2a01a2afaabb775646404c8194b12a578d9f5bc5d86d4be380b"
+  expected_sha256="e1e6f674f3cabb61eeb4cdafe4c84dd7daa7f47cb183ef37a6cbcb0d5ad9e3c0"
   curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 90 \
     -o "$installer" https://rawmemory.app/install || exit 1
   actual="$(shasum -a 256 < "$installer")" || exit 1

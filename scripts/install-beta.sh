@@ -111,7 +111,8 @@ usage() {
 Raw Memory Core Beta Installer (v0.5.0-beta.10)
 
 Options:
-  --tag <tag>           Select assets (online dependencies are pinned to v0.5.0-beta.10)
+  --tag <tag>           Select release assets (default: v0.5.0-beta.10)
+                        Use the matching installer or --wheelhouse for other dependency versions.
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
   --wheelhouse <dir>    Use only local dependency wheels with --local-dir (requires uv and Python 3.12)
