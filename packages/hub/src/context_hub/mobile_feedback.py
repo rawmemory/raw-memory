@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,34 @@ def _remember(store: HubStore, path: Path, data: dict[str, Any], digest: str) ->
     return "remember_duplicates_skipped" if prior is not None else "remembered"
 
 
+def _markdown_card_revision(card: Any) -> int:
+    return int(
+        hashlib.sha256(
+            f"{card.id}|{card.updated_at}|{card.title}|{card.body}".encode(
+                "utf-8", errors="ignore"
+            )
+        ).hexdigest()[:8],
+        16,
+    )
+
+
+def _is_permanent_request_rejection(store: HubStore, exc: HubStoreError) -> bool:
+    """Return True for deterministic per-request 400/403 content or policy rejections."""
+    if store.read_only or exc.status not in (400, 403):
+        return False
+    msg = str(exc).lower()
+    return not ("symlink" in msg or "read-only" in msg or "read only" in msg)
+
+
+def _quarantine_or_record(report: dict[str, Any], folder: str, path: Path) -> None:
+    try:
+        archive_request(path, failed=True)
+        report["quarantined_malformed"] += 1
+    except (HubStoreError, OSError) as exc:
+        report["ok"] = False
+        report["errors"].append(f"{folder}:{type(exc).__name__}")
+
+
 def _ack(store: HubStore, path: Path, data: dict[str, Any]) -> str:
     key = request_id(path, data, "ack_id")
     mid = data.get("memory_id")
@@ -112,6 +141,7 @@ def _ack(store: HubStore, path: Path, data: dict[str, Any]) -> str:
     version = data["target_version"]
     if not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version) or not sent:
         raise ValueError("Invalid commitment version")
+    from .evidence_visibility import has_private_evidence
     from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore, _is_expired_date
     from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
@@ -123,61 +153,103 @@ def _ack(store: HubStore, path: Path, data: dict[str, Any]) -> str:
                 card = ms.get_card(mid)
             except ValueError:
                 card = None
+            ev_ids = (
+                [str(e).strip() for e in card.evidence_ids if str(e).strip()]
+                if card is not None
+                else []
+            )
             if (
-                card is not None
-                and not card.rel_path.startswith(f"{ARCHIVE_DIR}/")
-                and card.status == "active"
-                and card.kind == "commitment"
-                and not _is_expired_date(card.expires_at)
-                and card.evidence_ids
+                card is None
+                or card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                or card.status != "active"
+                or card.kind != "commitment"
+                or str(card.privacy_tier or "").strip().lower() == "local_only"
+                or _is_expired_date(card.expires_at)
+                or not ev_ids
+                or has_private_evidence(conn, ev_ids)
             ):
-                rev_int = int(
-                    hashlib.sha256(
-                        f"{card.id}|{card.updated_at}|{card.title}|{card.body}".encode(
-                            "utf-8", errors="ignore"
-                        )
-                    ).hexdigest()[:8],
-                    16,
-                )
-                card_dict = {
-                    "id": card.id,
-                    "title": card.title,
-                    "body": card.body or card.summary,
-                    "kind": card.kind,
-                    "project": card.project,
-                    "tags": list(card.tags),
-                    "evidence_ids": list(card.evidence_ids),
-                    "revision": rev_int,
-                }
-                current = commitment_versions(conn, [card_dict])[card.id]
-                if version != current.target_version or (sent, key) <= (
-                    current.applied_at_ms,
-                    current.applied_ack_id,
-                ):
-                    return "commitments_ignored"
-                if not conn.execute(
-                    "INSERT OR IGNORE INTO mobile_receipts VALUES ('ack_id',?,?,?)", (key, sent, mid)
-                ).rowcount:
-                    return "commitments_ignored"
-                new_tags = [t for t in card.tags if str(t).lower() != "completed"]
-                if completed:
-                    new_tags.append("completed")
-                ms.update_card(card.rel_path, tags=new_tags, reindex=True)
-                conn.execute(
-                    "INSERT OR REPLACE INTO mobile_receipts VALUES ('ack',?,?,?)", (mid, sent, key)
-                )
+                return "commitments_ignored"
+            rev_int = _markdown_card_revision(card)
+            card_dict = {
+                "id": card.id,
+                "title": card.title,
+                "body": card.body or card.summary,
+                "kind": card.kind,
+                "project": card.project,
+                "tags": list(card.tags),
+                "evidence_ids": ev_ids,
+                "revision": rev_int,
+            }
+            current = commitment_versions(conn, [card_dict]).get(card.id)
+            if current is None:
+                return "commitments_ignored"
+            if version != current.target_version or (sent, key) <= (
+                current.applied_at_ms,
+                current.applied_ack_id,
+            ):
+                return "commitments_ignored"
+            if not conn.execute(
+                "INSERT OR IGNORE INTO mobile_receipts VALUES ('ack_id',?,?,?)", (key, sent, mid)
+            ).rowcount:
+                return "commitments_ignored"
+            new_tags = [t for t in card.tags if str(t).lower() != "completed"]
+            if completed:
+                if len(new_tags) >= 12:
+                    new_tags = new_tags[:11]
+                new_tags.append("completed")
+            updated_card = ms.upsert_card(
+                title=card.title,
+                body=card.body or card.summary,
+                kind=card.kind,
+                scope=card.scope,
+                project=card.project,
+                status=card.status,
+                as_of=card.as_of or None,
+                expires_at=card.expires_at,
+                summary=card.summary or None,
+                tags=new_tags,
+                author=card.author or "owner",
+                evidence_ids=ev_ids,
+                privacy_tier=card.privacy_tier or "shareable",
+                preload_in_toc=card.preload_in_toc,
+                card_id=card.id,
+                rel_path=card.rel_path,
+                expected_sha256=card.sha256 or None,
+                reindex=True,
+            )
+            new_rev_int = _markdown_card_revision(updated_card)
+            conn.execute(
+                "INSERT OR REPLACE INTO mobile_receipts VALUES ('ack',?,?,?)", (mid, sent, key)
+            )
+            md_head_payload = json.dumps(
+                {
+                    "base_revision": current.base_revision,
+                    "last_revision": new_rev_int,
+                    "target_version": version,
+                },
+                separators=(",", ":"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO mobile_receipts VALUES ('md_head',?,?,?)",
+                (mid, sent, md_head_payload),
+            )
+            # Mirror into mobile_commitment_heads only when a parent SQLite memories row exists
+            # (mobile_commitment_heads.memory_id has REFERENCES memories(id) ON DELETE CASCADE).
+            if conn.execute("SELECT 1 FROM memories WHERE id=?", (mid,)).fetchone():
                 conn.execute(
                     "INSERT OR REPLACE INTO mobile_commitment_heads VALUES (?,?,?,?)",
-                    (mid, current.base_revision, rev_int, version),
+                    (mid, current.base_revision, new_rev_int, version),
                 )
-                return "commitments_acked"
+            return "commitments_acked"
         active = store._active_memory_sql(conn)
         row = conn.execute(
             f"SELECT * FROM memories WHERE id=? AND kind='commitment' AND {active}", (mid,)
         ).fetchone()
         if not row:
             return "commitments_ignored"
-        current = commitment_versions(conn, [store._memory_dict(conn, row)])[mid]
+        current = commitment_versions(conn, [store._memory_dict(conn, row)]).get(mid)
+        if current is None:
+            return "commitments_ignored"
         if version != current.target_version or (sent, key) <= (
             current.applied_at_ms,
             current.applied_ack_id,
@@ -273,10 +345,18 @@ def process_mobile_feedback_queues(store: HubStore, bridge_dir: Path | str) -> d
                     archive_request(path, failed=True)
                 elif outcome != "privacy_pending_segment":
                     archive_request(path)
-            except (HubStoreError, OSError) as exc:
+            except HubStoreError as exc:
+                if _is_permanent_request_rejection(store, exc):
+                    _quarantine_or_record(report, folder, path)
+                else:
+                    report["ok"] = False
+                    report["errors"].append(f"{folder}:{type(exc).__name__}")
+            except (OSError, sqlite3.Error) as exc:
                 report["ok"] = False
                 report["errors"].append(f"{folder}:{type(exc).__name__}")
             except (ValueError, TypeError, OverflowError, RecursionError):
-                archive_request(path, failed=True)
-                report["quarantined_malformed"] += 1
+                _quarantine_or_record(report, folder, path)
+            except Exception as exc:
+                report["ok"] = False
+                report["errors"].append(f"{folder}:{type(exc).__name__}")
     return report
