@@ -118,14 +118,17 @@ from .models import (
     strictest_tier,
 )
 from .privacy import (
+    API_KEY_PATTERNS,
     DEFAULT_CHANNEL_POLICIES,
     HARD_SECRET_PII_TAGS,
     PRIVATE_BROWSER_KINDS,
     detect_secrets,
+    extract_high_confidence_api_keys,
     privacy_is_locked,
     redact_sensitive_text,
     resolve_privacy_tier,
     sanitize_browser_source_id,
+    sanitize_origin_path_url,
     sanitize_raw_event_urls,
 )
 from .project_resolver import (
@@ -200,6 +203,7 @@ _SECRET_PII_TAGS: tuple[str, ...] = (
     "xai_key",
     "slack_token",
 )
+_API_KEY_PII_TAGS: frozenset[str] = frozenset(tag for tag, _ in API_KEY_PATTERNS)
 _SECRET_PII_TAGS_SQL = " OR ".join(
     f"INSTR(LOWER(COALESCE(json_extract(event_json, '$.privacy.pii_tags'), '')), '{tag}') > 0"
     for tag in _SECRET_PII_TAGS
@@ -893,12 +897,16 @@ class HubStore:
         in_memory: bool = False,
         read_only: bool = False,
         local_device_aliases: Iterable[str] | None = None,
+        on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = None,
     ):
         if in_memory and read_only:
             raise ValueError("Cannot combine in_memory=True and read_only=True")
         self.data_dir = Path(data_dir)
         self.in_memory = in_memory
         self.read_only = read_only
+        self._on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = (
+            on_secret_detected
+        )
         self._local_device_aliases: frozenset[str] | None = (
             frozenset(str(a).strip() for a in local_device_aliases if str(a or "").strip())
             if local_device_aliases is not None
@@ -965,6 +973,13 @@ class HubStore:
     def resolve_device_id_aliases(self, device_id: str | None) -> list[str]:
         """Resolve local equivalent `device_id`s for cross-channel joins while isolating remote devices."""
         return equivalent_device_ids(device_id, local_aliases=self._local_device_aliases)
+
+    def set_secret_detector_hook(
+        self,
+        callback: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None,
+    ) -> None:
+        """Register or clear a RAM-only callback notified when ingest detects high-confidence API keys."""
+        self._on_secret_detected = callback
 
     def close(self) -> None:
         if self._read_snapshot.conn is not None and self._read_snapshot.conn is not self._mem_conn:
@@ -1755,6 +1770,133 @@ class HubStore:
         winner = conn.execute("SELECT * FROM raw_events WHERE id=?", (winner["id"],)).fetchone()
         return winner, True
 
+    @staticmethod
+    def _collect_secret_scan_text(event: dict[str, Any]) -> str:
+        content = event.get("content") or {}
+        context = event.get("context") or {}
+        parts = [
+            str(content.get("text") or ""),
+            str(content.get("summary") or ""),
+            str(content.get("title") or ""),
+        ]
+        src = event.get("source")
+        if src == "browser":
+            parts.append(str(content.get("note") or ""))
+            parts.append(str(context.get("search_query") or ""))
+        elif src == "window":
+            parts.append(str(context.get("window_title") or ""))
+            parts.append(str(context.get("document_path") or ""))
+            parts.append(str(context.get("document_name") or ""))
+        for ex in content.get("excerpts") or []:
+            if isinstance(ex, dict) and ex.get("text"):
+                parts.append(str(ex["text"]))
+            if src == "browser" and isinstance(ex, dict) and ex.get("context"):
+                parts.append(str(ex["context"]))
+        return "\n".join(parts)
+
+    @staticmethod
+    def _build_safe_secret_event_meta(
+        event: dict[str, Any],
+        secret_tags: list[str],
+        raw_secret_values: list[str],
+    ) -> dict[str, Any]:
+        """Construct strictly secret-free event metadata for RAM-only secret intake hooks."""
+        content = event.get("content") or {}
+        context = event.get("context") or {}
+        prov = event.get("provenance") or {}
+        privacy = event.get("privacy") or {}
+
+        def _clean_text(val: Any, *, max_len: int = 200) -> str | None:
+            raw = str(val or "").strip()
+            if not raw:
+                return None
+            redacted, _ = redact_sensitive_text(raw)
+            for secret_val in raw_secret_values:
+                if secret_val and secret_val in redacted:
+                    redacted = redacted.replace(secret_val, "[REDACTED]")
+            redacted = redacted.strip()[:max_len]
+            return redacted or None
+
+        clean_url: str | None = None
+        for url_cand in (
+            content.get("source_url"),
+            content.get("url_norm"),
+            content.get("url"),
+            context.get("source_url"),
+            context.get("url_norm"),
+            context.get("url"),
+            prov.get("locator"),
+        ):
+            if isinstance(url_cand, str) and url_cand.strip().lower().startswith(("http://", "https://")):
+                sanitized = sanitize_origin_path_url(url_cand)
+                if sanitized and not any(sv and sv in sanitized for sv in raw_secret_values):
+                    clean_url = sanitized
+                    break
+
+        raw_app = (
+            context.get("app_bundle")
+            or context.get("app_name")
+            or context.get("application")
+            or context.get("source_app")
+            or context.get("provider")
+            or context.get("browser")
+            or event.get("source")
+        )
+        raw_title = (
+            context.get("window_title")
+            or content.get("title")
+            or context.get("session_title")
+        )
+        return {
+            "event_id": str(event.get("id") or ""),
+            "source": str(event.get("source") or ""),
+            "connector": str(prov.get("connector") or ""),
+            "kind": str(event.get("kind") or ""),
+            "source_id": _clean_text(prov.get("source_id"), max_len=240),
+            "t_start": int(event.get("t_start") or 0),
+            "t_observed": int(event.get("t_observed") or 0),
+            "device_id": _clean_text(event.get("device_id"), max_len=120),
+            "project": _clean_text(event.get("project"), max_len=120),
+            "privacy_tier": str(privacy.get("tier") or "local_only"),
+            "privacy_locked": bool(privacy.get("locked")),
+            "secret_tags": [str(t) for t in secret_tags],
+            "source_url": clean_url,
+            "source_app": _clean_text(raw_app, max_len=160),
+            "source_window_title": _clean_text(raw_title, max_len=200),
+            "concealed": bool(context.get("concealed", False)),
+            "vault_blind_copy": bool(context.get("vault_blind_copy", False)),
+        }
+
+    @classmethod
+    def _dispatch_secret_detected_hook(
+        cls,
+        hook: Callable[[list[dict[str, str]], dict[str, Any]], Any],
+        event: dict[str, Any],
+        secret_tags: list[str],
+    ) -> None:
+        """Extract high-confidence API keys strictly in RAM, notify hook safely, and scrub immediately."""
+        combined_text = ""
+        candidates: list[dict[str, str]] = []
+        raw_values: list[str] = []
+        try:
+            combined_text = cls._collect_secret_scan_text(event)
+            candidates = extract_high_confidence_api_keys(combined_text)
+            if not candidates:
+                return
+            raw_values = [str(c.get("value") or "") for c in candidates if c.get("value")]
+            event_meta = cls._build_safe_secret_event_meta(event, secret_tags, raw_values)
+            hook(candidates, event_meta)
+        except Exception:  # noqa: BLE001
+            # Fail-closed security invariant: never disrupt ingest and never log raw secret values.
+            pass
+        finally:
+            for cand in candidates:
+                if isinstance(cand, dict) and "value" in cand:
+                    cand["value"] = ""
+            candidates.clear()
+            raw_values.clear()
+            combined_text = ""
+
     def ingest_event(
         self,
         raw_in: RawEventIn | dict[str, Any],
@@ -1762,6 +1904,48 @@ class HubStore:
         write_l0: bool = True,
         sync_md: bool = False,
         _defer_generated_links: bool = False,
+    ) -> dict[str, Any]:
+        secret_hook = self._on_secret_detected
+        secret_capture: list[tuple[dict[str, Any], list[str]]] | None = (
+            []
+            if (secret_hook is not None and (write_l0 or not _defer_generated_links))
+            else None
+        )
+        try:
+            res = self._ingest_event_impl(
+                raw_in,
+                write_l0=write_l0,
+                sync_md=sync_md,
+                _defer_generated_links=_defer_generated_links,
+                _secret_capture=secret_capture,
+            )
+            if (
+                secret_hook is not None
+                and secret_capture
+                and res.get("status") in {"created", "updated"}
+            ):
+                ev_ref, detected_tags = secret_capture[-1]
+                persisted_id = (
+                    res["event"].get("id")
+                    if isinstance(res.get("event"), dict)
+                    else None
+                )
+                if persisted_id:
+                    ev_ref["id"] = str(persisted_id)
+                self._dispatch_secret_detected_hook(secret_hook, ev_ref, detected_tags)
+            return res
+        finally:
+            if secret_capture is not None:
+                secret_capture.clear()
+
+    def _ingest_event_impl(
+        self,
+        raw_in: RawEventIn | dict[str, Any],
+        *,
+        write_l0: bool = True,
+        sync_md: bool = False,
+        _defer_generated_links: bool = False,
+        _secret_capture: list[tuple[dict[str, Any], list[str]]] | None = None,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
         if model.source == "browser" and write_l0:
@@ -1926,6 +2110,15 @@ class HubStore:
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
             if privacy_is_locked(privacy):
                 event["privacy"]["locked"] = True
+            if (
+                _secret_capture is not None
+                and tier == "local_only"
+                and bool(event["privacy"].get("locked"))
+                and event.get("source") != "vault"
+            ):
+                api_key_tags = [t for t in pii_tags if str(t).casefold() in _API_KEY_PII_TAGS]
+                if api_key_tags:
+                    _secret_capture.append((event, api_key_tags))
 
             prov = event["provenance"]
             # A full rebuild defers this check until all daily records, withdrawals
