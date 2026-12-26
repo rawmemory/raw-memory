@@ -57,7 +57,7 @@ def _snapshot(root):
 
 @pytest.mark.parametrize("markdown", [False, True], ids=["legacy", "markdown"])
 @pytest.mark.parametrize("channel", ["cli", "lite", "compact", "full"])
-@pytest.mark.parametrize("timing", ["paused", "waiting", "error", "admitted"])
+@pytest.mark.parametrize("timing", ["paused", "waiting", "error", "busy", "admitted"])
 def test_remember_pause_at_writer(tmp_path, monkeypatch, markdown, channel, timing):
     root = tmp_path / "library"
     with closing(HubStore(root, initialize_memory=markdown)) as store:
@@ -89,9 +89,11 @@ def test_remember_pause_at_writer(tmp_path, monkeypatch, markdown, channel, timi
             response = send()
         elif timing == "waiting":
             response = _while_blocked(root, monkeypatch, send)
-        elif timing == "error":
+        elif timing in {"error", "busy"}:
             def reject(*args, **kwargs):
                 _pause(root)
+                if timing == "busy":
+                    raise sqlite3.OperationalError("AsterMeadow locked")
                 raise HubStoreError("AsterMeadow rejected", 403)
 
             if markdown:
@@ -164,6 +166,21 @@ def test_rest_memory_admission_and_owner(tmp_path, monkeypatch, markdown):
             )
 
         before = _snapshot(root)
+        for failure in (HubStoreError("AsterMeadow rejected", 403), sqlite3.OperationalError("database is locked")):
+            def reject(*args, exc=failure, **kwargs):
+                _pause(root)
+                raise exc
+
+            with monkeypatch.context() as local:
+                if markdown:
+                    local.setattr("context_hub.md_memory_bridge.remember_to_markdown", reject)
+                else:
+                    local.setattr(HubStore, "save_manual_memory", reject)
+                masked = save("agent")
+            assert masked.status_code == 423
+            assert masked.json() == {"detail": "Agent access is paused"}
+            (root / PAUSE_SNAPSHOT_FILENAME).unlink()
+
         waiting = _while_blocked(root, monkeypatch, lambda: save("agent"))
         for denied in (waiting, save("agent")):
             assert denied.status_code == 423

@@ -1080,6 +1080,14 @@ def create_app(
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         guard_agent_write(role)
+        try:
+            return _write_memory(body, role)
+        except (HubStoreError, sqlite3.OperationalError):
+            # A newly paused agent must not receive details from a failed write.
+            guard_agent_write(role)
+            raise
+
+    def _write_memory(body: MemoryCurationIn, role: str) -> dict[str, Any]:
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
 
         if is_markdown_memory_active(data_dir):

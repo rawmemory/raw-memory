@@ -11,6 +11,7 @@ import json
 import os
 import re
 import select
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -2012,10 +2013,12 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     check_agent_pause=True,
                     allow_local_only=False,
                 )
-        except HubStoreError as exc:
+        except (HubStoreError, sqlite3.OperationalError) as exc:
             if is_agent_injection_paused(root):
                 _emit_remember_paused(args)
                 return 0
+            if not isinstance(exc, HubStoreError):
+                raise
             safe_err = redact_sensitive_text(str(exc))[0]
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:
@@ -2262,8 +2265,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0 if result.get("ok") else 1
 
     if args.command == "migrate-markdown-first":
-        import sqlite3
-
         from .md_memory import migrate_sqlite_to_markdown_memory
         from .memory_layout import memory_root_dir
 
@@ -2336,8 +2337,6 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "slim-index":
-        import sqlite3
-
         is_dry = not bool(args.yes)
         data_dir = Path(args.data_dir).expanduser()
         try:
