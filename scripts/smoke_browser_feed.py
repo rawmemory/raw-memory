@@ -145,8 +145,11 @@ def main():
         }""")
         for key, control in ((7, "like"), (1, "save"), (2, "like"), (3, "save"), (4, "like"), (5, "save")):
             button = page.locator(f'[data-id="{key}"] .{control}')
-            button.click()
             if key in (1, 7):
+                # Both trusted clicks share one stability check. A short delay
+                # keeps their timestamps distinct within the rapid reversal.
+                button.dblclick(delay=30)
+            else:
                 button.click()
         assert page.evaluate("scrollY") == 0
         count = sum(map(len, EXPECTED.values()))
