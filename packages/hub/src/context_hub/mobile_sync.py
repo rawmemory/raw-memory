@@ -174,6 +174,21 @@ def _manifest_stat_for_freshness(path: Path) -> os.stat_result | None:
     return info
 
 
+def _safe_error_payload(exc: Exception) -> dict[str, Any]:
+    """Return a sanitized error envelope without leaking paths, SQL, secrets, or PII."""
+    payload: dict[str, Any] = {"ok": False, "error": type(exc).__name__}
+    if isinstance(exc, HubStoreError):
+        raw_status = getattr(exc, "status", None)
+        payload["status"] = (
+            raw_status
+            if isinstance(raw_status, int)
+            and not isinstance(raw_status, bool)
+            and 100 <= raw_status <= 599
+            else None
+        )
+    return payload
+
+
 def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str, Any] | None:
     """Service tasks every collector tick. Refresh snapshots on writes or at least every 5 min."""
     lock = DreamRunLock(
@@ -236,7 +251,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             except (OSError, HubStoreError, sqlite3.Error, ValueError) as exc:
                 if not feedback["privacy_downgraded"]:
                     raise
-                response = {"ok": False, "error": type(exc).__name__}
+                response = _safe_error_payload(exc)
             report["tasks"] = response
             report["ok"] = feedback["ok"] and response["ok"]
             force_export |= bool(response.get("withdrawn") or response.get("completed"))
@@ -268,7 +283,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
         RuntimeError,
         KeyError,
     ) as exc:
-        return {"ok": False, "error": type(exc).__name__}
+        return _safe_error_payload(exc)
     finally:
         if lock.acquired:
             lock.release()

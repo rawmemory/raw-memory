@@ -20,7 +20,9 @@ and adjudicate Raw Memory:
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -33,6 +35,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from context_hub.atomic_io import atomic_write_json
+from context_hub.diagnostics_log import normalize_api_path, scrub_diagnostic_text
 from context_hub.models import now_ms
 from context_hub.store import HubStore
 from context_hub.tokenizer import fts_match_query
@@ -64,6 +67,8 @@ try:
     from .workbench_connect import build_connect_router
 except ImportError:
     build_connect_router = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 VerdictType = Literal[
     "accurate",
@@ -296,6 +301,25 @@ def create_workbench_app(
             for err in exc.errors()
         ]
         return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _sqlite_operational_error_handler(
+        request: Request, exc: sqlite3.OperationalError
+    ) -> JSONResponse:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "database_busy", "retryable": True},
+                headers={"Retry-After": "2"},
+            )
+        logger.error(
+            "Unhandled sqlite3.OperationalError on %s %s: %s",
+            request.method,
+            normalize_api_path(request.url.path),
+            scrub_diagnostic_text(str(exc), max_len=240),
+        )
+        return JSONResponse(status_code=500, content={"detail": "database_error"})
 
     app.state.plugin_mgr = plugin_mgr
     app.state.knowledge_store = knowledge_store
