@@ -1257,6 +1257,53 @@ def test_bench_personal_scaffold_v2_cli_0600_readonly_zero_pii_and_git_refusal(
     for xid in ("V2-23", "V2-24", "V2-25", "V2-26", "V2-27"):
         assert slots[xid]["eval_tier"] == "cross_channel"
         assert slots[xid]["min_distinct_sources"] == 2
+    # V2-23 MUST populate real multi-source `relation_entities` (from backfill_relations_incremental),
+    # exporting ONLY entity_type/sources/evidence_ids/distinct_sources (NEVER raw entity_key!).
+    assert slots["V2-23"]["scaffold_status"] == "draft_ready"
+    assert len(slots["V2-23"].get("evidence_ids") or []) >= 2
+    assert slots["V2-23"]["anchor_meta"]["entity_type"] in ("work_item", "project", "repo", "topic", "document", "person")
+    assert slots["V2-23"]["anchor_meta"]["distinct_sources"] >= 2
+    assert "entity_key" not in slots["V2-23"]["anchor_meta"]
+    assert "NEB-701" not in draft_text
+    assert "NEB-701" not in stdout
+
+    # Verify SQLite EXPLAIN QUERY PLAN for `_sample_shareable_rows` uses idx_raw_source_time (no temp B-tree sort!)
+    ro_plan = HubStore(hub_dir, read_only=True)
+    try:
+        with ro_plan._tx(False) as conn:
+            plan_rows = conn.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT id, source, kind, actor, project, privacy_tier, body_text, title, t_start
+                   FROM raw_events
+                   WHERE source = ? AND +deleted = 0 AND +privacy_tier = 'shareable'
+                   ORDER BY t_start DESC
+                   LIMIT 120""",
+                ("ai_chat",),
+            ).fetchall()
+            plan_text = " ".join(str(r["detail"]) for r in plan_rows)
+            assert "idx_raw_source_time" in plan_text
+            assert "TEMP B-TREE" not in plan_text.upper()
+
+            rel_plan_rows = conn.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT re.entity_type, re.entity_key, COUNT(DISTINCT r.source) AS src_cnt
+                   FROM relation_entities re
+                   JOIN raw_events r ON r.id = re.event_id
+                   WHERE re.entity_type = ?
+                     AND r.deleted = 0
+                     AND r.privacy_tier = 'shareable'
+                     AND lower(r.source) != 'vault'
+                   GROUP BY re.entity_key
+                   HAVING COUNT(DISTINCT r.source) >= 2
+                   LIMIT 12""",
+                ("work_item",),
+            ).fetchall()
+            rel_plan_text = " ".join(str(r["detail"]) for r in rel_plan_rows)
+            assert "idx_rel_entities_lookup" in rel_plan_text
+            assert "TEMP B-TREE FOR GROUP BY" not in rel_plan_text.upper()
+            assert "TEMP B-TREE FOR ORDER BY" not in rel_plan_text.upper()
+    finally:
+        ro_plan.close()
     for aid in ("V2-32", "V2-33", "V2-34"):
         assert slots[aid]["eval_tier"] == "abstention"
         assert "calendar.local" in slots[aid]["forbid_sources"]

@@ -1765,7 +1765,7 @@ def _query_visible_channels(conn: Any) -> tuple[dict[str, int], dict[str, int], 
         hit = conn.execute(
             """SELECT 1 FROM (
                    SELECT kind FROM raw_events
-                   WHERE source = ? AND deleted = 0 AND privacy_tier = 'shareable'
+                   WHERE source = ? AND +deleted = 0 AND +privacy_tier = 'shareable'
                    ORDER BY t_start DESC
                    LIMIT 20
                )
@@ -3900,41 +3900,51 @@ def _sample_shareable_rows(
     exclude_ids: set[str] | None = None,
     min_t_start: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample strictly `deleted=0` shareable rows for given source(s), returning anonymized candidates."""
+    """Sample strictly `deleted=0` shareable rows using index-backed `idx_raw_source_time` scans."""
     if not sources:
         return []
-    ph = ",".join("?" for _ in sources)
-    clauses = [
-        f"source IN ({ph})",
-        "deleted = 0",
-        "privacy_tier = 'shareable'",
-    ]
-    params: list[Any] = list(sources)
-    if actor:
-        clauses.append("actor = ?")
-        params.append(actor)
-    if min_t_start is not None:
-        clauses.append("t_start >= ?")
-        params.append(int(min_t_start))
-    fetch_lim = max(limit * 8, 40)
-    rows = conn.execute(
-        f"""SELECT id, source, kind, actor, project, privacy_tier, body_text, title, t_start
-            FROM raw_events
-            WHERE {' AND '.join(clauses)}
-            ORDER BY CASE WHEN length(COALESCE(body_text, '')) >= ? THEN 0 ELSE 1 END,
-                     t_start DESC,
-                     length(COALESCE(body_text, '')) DESC
-            LIMIT ?""",
-        [*params, int(min_chars), fetch_lim],
-    ).fetchall()
+    per_src_lim = max(int(limit) * 20, 120)
+    raw_rows: list[Any] = []
+    for src in sources:
+        # Unary `+` suppresses SQLite from preferring 2-col `idx_raw_privacy_time` over
+        # `idx_raw_source_time(source, t_start DESC)` on rare channels like `calendar.local`.
+        clauses = [
+            "source = ?",
+            "+deleted = 0",
+            "+privacy_tier = 'shareable'",
+        ]
+        params: list[Any] = [str(src)]
+        if actor:
+            clauses.append("actor = ?")
+            params.append(actor)
+        if min_t_start is not None:
+            clauses.append("t_start >= ?")
+            params.append(int(min_t_start))
+        raw_rows.extend(
+            conn.execute(
+                f"""SELECT id, source, kind, actor, project, privacy_tier, body_text, title, t_start
+                    FROM raw_events
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY t_start DESC
+                    LIMIT ?""",
+                [*params, per_src_lim],
+            ).fetchall()
+        )
 
     excluded = exclude_ids or set()
-    picked: list[dict[str, Any]] = []
-    fallback: list[dict[str, Any]] = []
-    for row in rows:
+    # Prefer rich rows (`>= min_chars`) and preferred language in Python without defeating SQLite indexes.
+    tier_buckets: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] = (
+        [],
+        [],
+        [],
+        [],
+    )
+    seen_ids: set[str] = set()
+    for row in raw_rows:
         eid = str(row["id"])
-        if eid in excluded:
+        if eid in excluded or eid in seen_ids:
             continue
+        seen_ids.add(eid)
         if not is_outbound_identifier("id", eid) and (
             detect_outbound_sensitive(eid) or detect_secrets(eid)
         ):
@@ -3947,20 +3957,41 @@ def _sample_shareable_rows(
         if require_clean and has_sens:
             continue
         meta = _row_anonymized_meta(row, has_outbound_sensitive=has_sens)
+        char_len = len(body)
         item = {
             "id": eid,
             "source": str(row["source"] or ""),
             "meta": meta,
-            "char_len": len(body),
+            "char_len": char_len,
+            "t_start": int(row["t_start"] or 0),
         }
-        if prefer_lang and meta["lang_profile"] != prefer_lang:
-            fallback.append(item)
+        is_rich = char_len >= int(min_chars)
+        lang_ok = (not prefer_lang) or (meta["lang_profile"] == prefer_lang)
+        if is_rich and lang_ok:
+            tier_buckets[0].append(item)
+        elif is_rich:
+            tier_buckets[1].append(item)
+        elif lang_ok:
+            tier_buckets[2].append(item)
         else:
-            picked.append(item)
+            tier_buckets[3].append(item)
+
+    picked: list[dict[str, Any]] = []
+    for bucket in tier_buckets:
         if len(picked) >= limit:
             break
-    if len(picked) < limit:
-        picked.extend(fallback[: limit - len(picked)])
+        bucket.sort(key=lambda x: (x["t_start"], x["char_len"]), reverse=True)
+        for item in bucket:
+            picked.append(
+                {
+                    "id": item["id"],
+                    "source": item["source"],
+                    "meta": item["meta"],
+                    "char_len": item["char_len"],
+                }
+            )
+            if len(picked) >= limit:
+                break
     return picked[:limit]
 
 
@@ -3970,23 +4001,25 @@ def _sample_cross_channel_anchors(
     preferred_source_pairs: tuple[tuple[str, str], ...] = (),
     limit: int = 4,
 ) -> list[dict[str, Any]]:
-    """Sample shareable multi-source `event_anchors` spans (zero raw text exported)."""
+    """Sample shareable multi-source `event_anchors` spans via streaming index scan (zero raw text exported)."""
     if not _sqlite_table_exists(conn, "event_anchors"):
         return []
-    rows = conn.execute(
-        """SELECT ea.anchor,
-                  COUNT(DISTINCT r.source) AS src_cnt,
-                  GROUP_CONCAT(DISTINCT r.source) AS srcs
-           FROM event_anchors ea
-           JOIN raw_events r ON r.id = ea.event_id
-           WHERE r.deleted = 0
-             AND r.privacy_tier = 'shareable'
-             AND lower(r.source) != 'vault'
-           GROUP BY ea.anchor
-           HAVING COUNT(DISTINCT r.source) >= 2
-           ORDER BY src_cnt DESC, COUNT(*) DESC
-           LIMIT 40"""
-    ).fetchall()
+    rows = list(
+        conn.execute(
+            """SELECT ea.anchor,
+                      COUNT(DISTINCT r.source) AS src_cnt,
+                      GROUP_CONCAT(DISTINCT r.source) AS srcs
+               FROM event_anchors ea
+               JOIN raw_events r ON r.id = ea.event_id
+               WHERE r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               GROUP BY ea.anchor
+               HAVING COUNT(DISTINCT r.source) >= 2
+               LIMIT 60"""
+        ).fetchall()
+    )
+    rows.sort(key=lambda r: int(r["src_cnt"] or 0), reverse=True)
     out: list[dict[str, Any]] = []
     used_ev: set[str] = set()
     for row in rows:
@@ -4015,8 +4048,13 @@ def _sample_cross_channel_anchors(
         ).fetchall()
         chosen_by_src: dict[str, Any] = {}
         for er in ev_rows:
+            eid = str(er["id"])
+            if not is_outbound_identifier("id", eid) and (
+                detect_outbound_sensitive(eid) or detect_secrets(eid)
+            ):
+                continue
             s = str(er["source"] or "")
-            if s not in chosen_by_src and str(er["id"]) not in used_ev:
+            if s not in chosen_by_src and eid not in used_ev:
                 chosen_by_src[s] = er
         if len(chosen_by_src) >= 2:
             evs = list(chosen_by_src.values())[:3]
@@ -4035,55 +4073,95 @@ def _sample_cross_channel_anchors(
 
 
 def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list[dict[str, Any]]:
-    """Sample multi-source `relation_entities` (distinct sources >= 2) without exporting names."""
-    if not (
-        _sqlite_table_exists(conn, "relation_entities")
-        and _sqlite_table_exists(conn, "relation_edges")
-    ):
+    """Sample multi-source `relation_entities` (distinct sources >= 2) via `idx_rel_entities_lookup`.
+
+    Never exports `entity_key` — only `entity_type`, `sources`, `evidence_ids`, and `distinct_sources`.
+    """
+    if not _sqlite_table_exists(conn, "relation_entities"):
         return []
     ent_cols = _sqlite_table_columns(conn, "relation_entities")
-    edge_cols = _sqlite_table_columns(conn, "relation_edges")
-    if not {"id", "entity_type"}.issubset(ent_cols) or not {"entity_id", "raw_id"}.issubset(edge_cols):
+    if not {"event_id", "entity_type", "entity_key"}.issubset(ent_cols):
         return []
-    rows = conn.execute(
-        """SELECT re.id, re.entity_type,
-                  COUNT(DISTINCT r.source) AS src_cnt,
-                  GROUP_CONCAT(DISTINCT r.source) AS srcs
-           FROM relation_entities re
-           JOIN relation_edges ed ON ed.entity_id = re.id
-           JOIN raw_events r ON r.id = ed.raw_id
-           WHERE r.deleted = 0
-             AND r.privacy_tier = 'shareable'
-             AND lower(r.source) != 'vault'
-           GROUP BY re.id, re.entity_type
-           HAVING COUNT(DISTINCT r.source) >= 2
-           ORDER BY src_cnt DESC, COUNT(*) DESC
-           LIMIT ?""",
-        (max(1, int(limit) * 3),),
-    ).fetchall()
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        ent_id = str(row["id"])
-        ev_rows = conn.execute(
-            """SELECT r.id, r.source
-               FROM relation_edges ed
-               JOIN raw_events r ON r.id = ed.raw_id
-               WHERE ed.entity_id = ?
+
+    cand_rows: list[Any] = []
+    seen_keys: set[tuple[str, str]] = set()
+    preferred_types = ("work_item", "project", "repo", "topic", "document", "person")
+    for etype in preferred_types:
+        if len(cand_rows) >= max(limit * 4, 16):
+            break
+        batch = conn.execute(
+            """SELECT re.entity_type, re.entity_key,
+                      COUNT(DISTINCT r.source) AS src_cnt
+               FROM relation_entities re
+               JOIN raw_events r ON r.id = re.event_id
+               WHERE re.entity_type = ?
                  AND r.deleted = 0
                  AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               GROUP BY re.entity_key
+               HAVING COUNT(DISTINCT r.source) >= 2
+               LIMIT 12""",
+            (etype,),
+        ).fetchall()
+        for row in batch:
+            k = (str(row["entity_type"] or ""), str(row["entity_key"] or ""))
+            if k not in seen_keys:
+                seen_keys.add(k)
+                cand_rows.append(row)
+
+    if len(cand_rows) < limit:
+        extra = conn.execute(
+            """SELECT re.entity_type, re.entity_key,
+                      COUNT(DISTINCT r.source) AS src_cnt
+               FROM relation_entities re
+               JOIN raw_events r ON r.id = re.event_id
+               WHERE r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               GROUP BY re.entity_type, re.entity_key
+               HAVING COUNT(DISTINCT r.source) >= 2
+               LIMIT 24"""
+        ).fetchall()
+        for row in extra:
+            k = (str(row["entity_type"] or ""), str(row["entity_key"] or ""))
+            if k not in seen_keys:
+                seen_keys.add(k)
+                cand_rows.append(row)
+
+    cand_rows.sort(key=lambda r: int(r["src_cnt"] or 0), reverse=True)
+    out: list[dict[str, Any]] = []
+    for row in cand_rows:
+        etype = str(row["entity_type"] or "")
+        ekey = str(row["entity_key"] or "")
+        if not etype or not ekey or detect_secrets(ekey) or detect_outbound_sensitive(ekey):
+            continue
+        ev_rows = conn.execute(
+            """SELECT r.id, r.source
+               FROM relation_entities re
+               JOIN raw_events r ON r.id = re.event_id
+               WHERE re.entity_type = ?
+                 AND re.entity_key = ?
+                 AND r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
                ORDER BY r.t_start DESC
-               LIMIT 10""",
-            (ent_id,),
+               LIMIT 20""",
+            (etype, ekey),
         ).fetchall()
         by_src: dict[str, str] = {}
         for er in ev_rows:
+            eid = str(er["id"])
+            if not is_outbound_identifier("id", eid) and (
+                detect_outbound_sensitive(eid) or detect_secrets(eid)
+            ):
+                continue
             s = str(er["source"] or "")
             if s and s not in by_src:
-                by_src[s] = str(er["id"])
+                by_src[s] = eid
         if len(by_src) >= 2:
             out.append(
                 {
-                    "entity_type": str(row["entity_type"] or ""),
+                    "entity_type": etype,
                     "sources": sorted(by_src.keys()),
                     "evidence_ids": list(by_src.values())[:3],
                     "distinct_sources": len(by_src),
@@ -4270,7 +4348,7 @@ def scaffold_personal_bench_v2(
             vault_row = conn.execute(
                 """SELECT id, source, kind, project, privacy_tier, body_text
                    FROM raw_events
-                   WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted'
+                   WHERE source = 'vault' AND +deleted = 0 AND +privacy_tier = 'redacted'
                    ORDER BY t_start DESC LIMIT 1"""
             ).fetchone()
             lo_probe_row = conn.execute(
@@ -4301,7 +4379,7 @@ def scaffold_personal_bench_v2(
                 conn.execute(
                     """SELECT COUNT(DISTINCT project) FROM raw_events
                        WHERE deleted = 0 AND privacy_tier = 'shareable'
-                         AND project IS NOT NULL AND trim(project) != ''"""
+                         AND project IS NOT NULL AND project != ''"""
                 ).fetchone()[0]
             )
 
