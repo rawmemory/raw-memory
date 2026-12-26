@@ -228,9 +228,9 @@ function threadStamp(path: object[], row: Target, session: string, doubao: boole
 
 export function projectTimes(rows: Target[], session: string) {
   const host = rows[0]?.el.ownerDocument.location.hostname;
-  if (host === 'www.kimi.com' || host === 'kimi.com') return kimiTimes(rows, session);
+  if (host === 'www.kimi.com' || host === 'kimi.com' || host === 'kimi.moonshot.cn') return kimiTimes(rows, session);
   const doubao = host === 'www.doubao.com' || host === 'doubao.com';
-  const qwen = host === 'www.qianwen.com' || host === 'qianwen.com';
+  const qwen = host === 'www.qianwen.com' || host === 'qianwen.com' || host === 'tongyi.aliyun.com' || host === 'chat.qwen.ai';
   const locate = committedPath();
   const read = renderTimes(session);
   const projection: [number,number][] = [];

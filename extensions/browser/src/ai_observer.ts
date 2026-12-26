@@ -161,6 +161,7 @@ export function monitorAiPage() {
   const paused = new Set<string>();
   let stable = new StableTurns(paused);
   let timer: number | undefined;
+  let routeTimer: number | undefined;
   let due = 0;
   let lastUrl = '';
   let generation = 0;
@@ -168,6 +169,36 @@ export function monitorAiPage() {
   let waitingForClass = true;
   let state = 'disabled';
   let count = 0;
+  let lastCheck = Date.now();
+  const stopRouteTimer = () => {
+    if (routeTimer !== undefined) {
+      window.clearInterval(routeTimer);
+      routeTimer = undefined;
+    }
+  };
+  const syncRouteTimer = () => {
+    if (!gate || document.hidden) {
+      stopRouteTimer();
+      return;
+    }
+    if (routeTimer !== undefined) return;
+    routeTimer = window.setInterval(() => {
+      if (!gate || document.hidden) {
+        stopRouteTimer();
+        return;
+      }
+      if (location.href !== lastUrl) {
+        if (!sameThread(lastUrl, location.href)) {
+          count = 0;
+          state = 'waiting';
+        }
+        schedule(0);
+      } else if (Date.now() - lastCheck >= 30000) {
+        lastCheck = Date.now();
+        schedule(0);
+      }
+    }, 900);
+  };
   const schedule = (delay: number) => {
     if (!gate) return;
     const at = Date.now() + delay;
@@ -249,6 +280,7 @@ export function monitorAiPage() {
     observer.disconnect();
     window.clearTimeout(timer);
     timer = undefined;
+    stopRouteTimer();
     state = 'disabled';
     count = 0;
     waitingForClass = true;
@@ -287,28 +319,34 @@ export function monitorAiPage() {
         'data-accepted-prompt-id','data-user-message-bubble','data-chatgpt-assistant-response',
         'data-final-response','data-response-body','data-talvt-turn-state','src','srcset'],
     });
+    syncRouteTimer();
     schedule(150);
   }
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.context_hub_settings_v1) void configure();
   });
-  // Check the route cheaply, without continuously reparsing a long, idle
-  // transcript. A rare rescan catches changes which only affect CSS classes.
-  let lastCheck = Date.now();
-  window.setInterval(() => {
-    if (!gate) return;
-    if (location.href !== lastUrl) {
-      if (!sameThread(lastUrl, location.href)) {
-        count = 0;
-        state = 'waiting';
-      }
-      schedule(0);
-    } else if (!document.hidden && Date.now() - lastCheck >= 30000) {
-      lastCheck = Date.now();
-      schedule(0);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopRouteTimer();
+      return;
     }
-  }, 900);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedule(0); });
+    if (!gate) return;
+    lastCheck = Date.now();
+    syncRouteTimer();
+    if (location.href !== lastUrl && !sameThread(lastUrl, location.href)) {
+      count = 0;
+      state = 'waiting';
+    }
+    schedule(0);
+  });
+  window.addEventListener('pagehide', () => {
+    generation++;
+    gate = false;
+    observer.disconnect();
+    window.clearTimeout(timer);
+    timer = undefined;
+    stopRouteTimer();
+  });
   window.addEventListener('pageshow', event => { if (!gate || event.persisted) void configure(); });
   void configure();
   return () => ({state, count});

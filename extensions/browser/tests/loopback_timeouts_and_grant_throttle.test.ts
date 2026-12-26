@@ -184,7 +184,13 @@ describe('Wave 3O-3: Bounded AbortSignal.timeout on all 7 loopback fetch sites',
       }),
     );
 
-    const res = await env.dispatchMessage({ type: 'GET_RELATED', url: 'https://docs.example.org/spec' });
+    const tabSender: chrome.runtime.MessageSender = {
+      id: 'test-ext-id',
+      frameId: 0,
+      url: 'https://docs.example.org/spec',
+      tab: { id: 12, windowId: 1, active: true, incognito: false, url: 'https://docs.example.org/spec' } as chrome.tabs.Tab,
+    };
+    const res = await env.dispatchMessage({ type: 'GET_RELATED', url: 'https://docs.example.org/spec' }, tabSender);
     expect(res).toEqual({ items: [], hubOnline: false });
     expect(seenSignals).toHaveLength(1);
     expect(seenSignals[0]?.aborted).toBe(true);

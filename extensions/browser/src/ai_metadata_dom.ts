@@ -10,14 +10,17 @@ export interface Target {
   role?: 'user' | 'assistant';
 }
 
+const chatgptOrigins = new Set(['https://chatgpt.com', 'https://chat.openai.com']);
+
 const threadSites: Record<string,string> = {
   'https://www.doubao.com':'doubao', 'https://doubao.com':'doubao',
-  'https://www.kimi.com':'kimi', 'https://kimi.com':'kimi',
+  'https://www.kimi.com':'kimi', 'https://kimi.com':'kimi', 'https://kimi.moonshot.cn':'kimi',
   'https://www.qianwen.com':'qwen', 'https://qianwen.com':'qwen',
+  'https://tongyi.aliyun.com':'qwen', 'https://chat.qwen.ai':'qwen',
 };
 
 export function metadataOrigin(origin: string) {
-  return origin === 'https://chatgpt.com' || Object.hasOwn(threadSites, origin);
+  return chatgptOrigins.has(origin) || Object.hasOwn(threadSites, origin);
 }
 
 const thread = /^\/(?:g\/g-[\w-]{1,180}\/)?c\/([\w-]{1,160})\/?$/;
@@ -36,7 +39,8 @@ export function context(doc: Document, kind: Kind): string | undefined {
   if (kind === 'o' && threadSites[u.origin] !== 'doubao') return;
   if (threadSites[u.origin]) {
     if (kind === 's' || u.hash || (threadSites[u.origin] === 'kimi' && !activeKimiSession(doc, doc.URL))) return;
-    const session = /^\/chat\/([\w-]{1,160})\/?$/.exec(u.pathname)?.[1];
+    const pattern = u.origin === 'https://chat.qwen.ai' ? /^\/c\/([\w-]{1,160})\/?$/ : /^\/chat\/([\w-]{1,160})\/?$/;
+    const session = pattern.exec(u.pathname)?.[1];
     if (session && !/^(?:new|share|history|settings|workbench|incognito|private|temp|temporary|login)$/i.test(session)) return session;
     return;
   }
@@ -117,7 +121,7 @@ export function targets(doc: Document, kind: Kind): Target[] {
     let url: URL;
     try { url=new URL(el.getAttribute('href')!, doc.URL); } catch { continue; }
     const id = thread.exec(url.pathname)?.[1];
-    if (!id || url.origin !== 'https://chatgpt.com' || url.username || url.password || url.search || url.hash) continue;
+    if (!id || url.origin !== doc.location.origin || url.username || url.password || url.search || url.hash) continue;
     const row = el.closest('[data-sidebar-archive-chatgpt-id],[data-conversation-id]');
     const claim = row?.getAttribute('data-sidebar-archive-chatgpt-id') || row?.getAttribute('data-conversation-id');
     if (!claim || claim === id) result.push({el, id});

@@ -276,7 +276,7 @@ function setNativeControlValue(
     if (el.selectedIndex < 0 || el.value !== targetValue) {
       return false;
     }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   }
@@ -288,9 +288,50 @@ function setNativeControlValue(
   } else {
     el.value = value;
   }
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return true;
+}
+
+const MAX_SHADOW_DEPTH = 8;
+
+function getComposedParentElement(el: Element): Element | null {
+  if (el.parentElement) return el.parentElement;
+  const parent = el.parentNode;
+  if (parent && parent.nodeType === 11 && 'host' in parent) {
+    const host = (parent as ShadowRoot).host;
+    if (host instanceof Element) return host;
+  }
+  return null;
+}
+
+function collectDomTree(
+  root: Document | ShadowRoot,
+  doc: Document,
+  controls: Element[],
+  roots: Array<Document | ShadowRoot>,
+  visitedRoots: Set<Node>,
+  depth: number,
+): void {
+  if (depth > MAX_SHADOW_DEPTH || visitedRoots.has(root)) return;
+  visitedRoots.add(root);
+  roots.push(root);
+  for (const el of Array.from(root.querySelectorAll('*'))) {
+    if (el.ownerDocument !== doc) continue;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      controls.push(el);
+    }
+    let shadow: ShadowRoot | null = null;
+    try {
+      shadow = el.shadowRoot;
+    } catch {
+      shadow = null;
+    }
+    if (shadow && shadow.nodeType === 11 && shadow.host === el && depth < MAX_SHADOW_DEPTH) {
+      collectDomTree(shadow, doc, controls, roots, visitedRoots, depth + 1);
+    }
+  }
 }
 
 function isFillableElement(el: Element): el is HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
@@ -319,8 +360,14 @@ function isFillableElement(el: Element): el is HTMLInputElement | HTMLTextAreaEl
   const doc = el.ownerDocument;
   const win = doc?.defaultView;
   let hasFixedAncestor = false;
+  let prev: Element | null = null;
   let cur: Element | null = el;
+  const visitedAncestors = new Set<Element>();
   while (cur) {
+    if (visitedAncestors.has(cur)) {
+      return false;
+    }
+    visitedAncestors.add(cur);
     if (
       cur.hasAttribute('hidden') ||
       cur.hasAttribute('inert') ||
@@ -330,7 +377,7 @@ function isFillableElement(el: Element): el is HTMLInputElement | HTMLTextAreaEl
     }
     if (cur.tagName.toLowerCase() === 'details' && !cur.hasAttribute('open')) {
       const directSummary = Array.from(cur.children).find((c) => c.tagName.toLowerCase() === 'summary');
-      if (!directSummary || !directSummary.contains(el)) {
+      if (!directSummary || !prev || (prev !== directSummary && !directSummary.contains(prev))) {
         return false;
       }
     }
@@ -357,7 +404,8 @@ function isFillableElement(el: Element): el is HTMLInputElement | HTMLTextAreaEl
       if (computedCheck.hidden) return false;
       if (computedCheck.isFixed) hasFixedAncestor = true;
     }
-    cur = cur.parentElement;
+    prev = cur;
+    cur = getComposedParentElement(cur);
   }
 
   if (typeof el.getBoundingClientRect === 'function') {
@@ -465,8 +513,12 @@ function collectAssociatedLabelText(
   if (parentLabel) {
     pushNode(parentLabel);
   }
+  const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : doc;
+  const queryRoot: Document | ShadowRoot =
+    rootNode && 'querySelectorAll' in rootNode ? (rootNode as Document | ShadowRoot) : doc;
+
   if (el.id) {
-    for (const lbl of Array.from(doc.querySelectorAll('label[for]'))) {
+    for (const lbl of Array.from(queryRoot.querySelectorAll('label[for]'))) {
       if (lbl.getAttribute('for') === el.id) {
         pushNode(lbl);
       }
@@ -475,7 +527,12 @@ function collectAssociatedLabelText(
   const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
   if (labelledBy) {
     for (const refId of labelledBy.split(/\s+/)) {
-      if (refId) pushNode(doc.getElementById(refId));
+      if (!refId) continue;
+      const refEl =
+        'getElementById' in queryRoot && typeof queryRoot.getElementById === 'function'
+          ? queryRoot.getElementById(refId)
+          : null;
+      pushNode(refEl);
     }
   }
   return texts.join(' ');
@@ -512,7 +569,10 @@ export function fillFieldsInDocument(
     expanded.expiry = `${m}/${y}`;
   }
 
-  const allControls = Array.from(doc.querySelectorAll('input, textarea, select')).filter(isFillableElement);
+  const rawControls: Element[] = [];
+  const searchableRoots: Array<Document | ShadowRoot> = [];
+  collectDomTree(doc, doc, rawControls, searchableRoots, new Set<Node>(), 0);
+  const allControls = rawControls.filter(isFillableElement);
   const used = new Set<Element>();
 
   const orderedEntries = Object.entries(expanded).sort(([a], [b]) => {
@@ -540,9 +600,13 @@ export function fillFieldsInDocument(
     const explicitSel = selectorMap[fieldKey];
     if (explicitSel) {
       try {
-        const cand = doc.querySelector(explicitSel);
-        if (cand && isFillableElement(cand) && !used.has(cand)) {
-          target = cand;
+        for (const root of searchableRoots) {
+          const cand = root.querySelector(explicitSel);
+          if (!cand) continue;
+          if (isFillableElement(cand) && isCompatibleControlForField(fieldKey, cand) && !used.has(cand)) {
+            target = cand;
+          }
+          break;
         }
       } catch {
         // Invalid selector falls through to semantic matching
