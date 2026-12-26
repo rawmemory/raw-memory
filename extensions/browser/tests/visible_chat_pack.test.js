@@ -26,13 +26,13 @@ it('only adds a manual file reader to a staged desktop copy, without expanding o
     expect(() => validateManifest(output, [...files, ...extra])).not.toThrow();
     expect(() => validateManifest({ ...output, description: 'x'.repeat(133) }, [...files, ...extra])).toThrow();
     expect(extra).toEqual(['visible-content.js', 'visible-popup.js']);
-    expect(files).toHaveLength(9);
+    expect(files).toHaveLength(10);
     expect(output.permissions).toEqual(desktop.permissions);
     expect(output.host_permissions).toEqual(desktop.host_permissions);
     expect(output.incognito).toEqual('not_allowed');
-    expect(output.content_scripts).toHaveLength(2);
+    expect(output.content_scripts).toHaveLength(desktop.content_scripts.length + 1);
     expect(output.content_scripts[0]).toEqual(desktop.content_scripts[0]);
-    const chat = output.content_scripts[1];
+    const chat = output.content_scripts.at(-1);
     expect(chat.js).toEqual([extra[0]]);
     expect(chat.all_frames).toBeUndefined();
     expect(chat.matches.every(o => /^https:\/\/[a-z0-9.-]+\/\*$/.test(o))).toBe(true);

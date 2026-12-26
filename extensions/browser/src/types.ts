@@ -141,6 +141,8 @@ export interface ExtensionSettings {
   trackObjects?: boolean;
   trackFeed?: boolean;
   trackLinks?: boolean;
+  aiSites?: string[];
+  aiImages?: boolean;
   browserLabel?: string;
   readerSession?: string;
   readerDisclosure?: number;
@@ -158,6 +160,8 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   trackObjects: false,
   trackFeed: true,
   trackLinks: true,
+  aiSites: [],
+  aiImages: false,
   recordActivity: false,
   minDwellMs: 30_000,
   blockedDomains: [],
@@ -206,8 +210,9 @@ export function parseSettings(value: unknown): ExtensionSettings | null {
   if (value === undefined) return { ...DEFAULT_SETTINGS };
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const next = { ...DEFAULT_SETTINGS, ...value } as ExtensionSettings;
-  if (![next.enabled, next.sidebarEnabled, next.recordActivity, next.trackReading, next.trackFeed, next.trackLinks, next.trackObjects]
+  if (![next.enabled, next.sidebarEnabled, next.recordActivity, next.trackReading, next.trackFeed, next.trackLinks, next.trackObjects, next.aiImages]
           .every(v => typeof v === 'boolean') ||
+      !Array.isArray(next.aiSites) || !next.aiSites.every(v => typeof v === 'string') ||
       !Array.isArray(next.blockedDomains) || !next.blockedDomains.every(v => typeof v === 'string') ||
       (!__READER_STORE__ && typeof next.vaultExtensionToken !== 'string') ||
       ![next.ownerToken, next.browserLabel, next.hubUrl].every(v => typeof v === 'string') ||

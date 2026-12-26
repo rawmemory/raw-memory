@@ -897,7 +897,7 @@ function _bindChannelsEvents(host) {
       STATE.showChatConfig = false;
       renderChannels();
       if (browser) host.querySelector('[data-ch-action="open-config"]')?.focus();
-    } else if (["ai-sources", "ai-import", "ai-compare"].includes(act)) {
+    } else if (["ai-sources", "ai-import", "ai-compare", "ai-approve", "ai-revoke"].includes(act)) {
       _aiSourceAction(act);
     } else if (act === "ai-list-page") {
       loadAIChatSessions(Number(btn.dataset.offset));
@@ -4705,6 +4705,7 @@ function _aiCoverageReport(data) {
 }
 
 function _aiWebPanel() {
+  const id = STATE.aiApprovedId || "";
   const busy = STATE.aiSourceBusy ? "disabled" : "";
   return `
     <div class="detail-head ch-dhead">
@@ -4716,6 +4717,17 @@ function _aiWebPanel() {
     </div>
     <div class="detail-scroll">
       <div class="ch-import">
+        <section class="md-surface-card ch-import-form">
+          <strong>浏览器扩展配对</strong>
+          <p class="ch-import-hint">粘贴浏览器扩展设置中的 32 位 ID（仅小写字母 a–p），授权其写入本机 AI 对话。该授权不包含读取权限或 Vault 凭证。</p>
+          <label for="aiExtensionId" class="ch-import-hint">扩展 ID · ${id ? "已允许写入" : "尚未连接"}</label>
+          <input type="text" id="aiExtensionId" class="mono" style="display:block;width:100%;padding:8px 10px;box-sizing:border-box;background:var(--md-sys-color-surface-container);color:inherit;border:1px solid var(--md-sys-color-outline-variant);border-radius:8px" value="${esc(id)}" maxlength="32" spellcheck="false" autocomplete="off" placeholder="粘贴扩展设置中显示的 32 位 ID" ${busy}>
+          <div class="ch-import-actions">
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="ai-approve" ${busy}>${id ? "更新授权" : "允许此扩展写入"}</button>
+            ${id ? `<button type="button" class="ch-ghost-btn" data-ch-action="ai-revoke" ${busy}>撤销授权</button>` : ""}
+          </div>
+          <p class="ch-import-hint">撤销后立即停止接收扩展写入。</p>
+        </section>
         <section class="md-surface-card ch-import-form">
           <strong>选择一个对话文件</strong>
           <p class="ch-import-hint">支持官方导出的 JSON 或 ZIP，以及手动保存的对话 JSON。最大 128 MiB。</p>
@@ -4762,22 +4774,43 @@ async function _aiSourceAction(action) {
   if (action === "ai-sources") {
     STATE.aiShowSources = !STATE.aiShowSources;
     STATE.showChatConfig = false;
-    renderChannels();
-    return;
+    if (!STATE.aiShowSources || STATE.aiSourceBusy) {
+      renderChannels();
+      return;
+    }
   }
   if (STATE.aiSourceBusy) return;
   const compare = action === "ai-compare";
-  if (action !== "ai-import" && !compare) return;
-  const input = document.getElementById("aiArchiveFile");
-  const file = input?.files?.[0];
-  if (!file || !file.size || file.size > 128 * 1024 * 1024) { showToast("请选择不超过 128 MiB 的 JSON 或 ZIP 文件"); return; }
-  const opts = {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file};
+  const upload = action === "ai-import" || compare;
+  const extAction = action === "ai-approve" || action === "ai-revoke";
+  if (!upload && !extAction && action !== "ai-sources") return;
+  const input = upload ? document.getElementById("aiArchiveFile") : null;
+  let opts;
+  if (upload) {
+    const file = input?.files?.[0];
+    if (!file || !file.size || file.size > 128 * 1024 * 1024) { showToast("请选择不超过 128 MiB 的 JSON 或 ZIP 文件"); return; }
+    opts = {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: file};
+  } else if (extAction) {
+    const id = action === "ai-revoke" ? "" : (document.getElementById("aiExtensionId")?.value || "").trim();
+    if (action !== "ai-revoke" && !/^[a-p]{32}$/.test(id)) {
+      if (typeof showToast === "function") showToast("请核对扩展设置中的 32 位 ID");
+      STATE.aiSourceNotice = "扩展 ID 须为 32 位小写字母（a–p）。";
+      renderChannels();
+      return;
+    }
+    opts = {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({extension_id: id})};
+  }
   STATE.aiSourceBusy = true;
-  STATE.aiCoverage = null;
-  STATE.aiSourceNotice = "正在本机解析并核对历史消息…";
+  if (upload) STATE.aiCoverage = null;
+  STATE.aiSourceNotice = upload
+    ? "正在本机解析并核对历史消息…"
+    : extAction
+      ? (action === "ai-revoke" ? "正在撤销扩展授权…" : "正在保存扩展授权…")
+      : "";
   renderChannels();
   try {
-    const response = await fetch(root + (compare ? "archive/coverage" : "archive"), opts);
+    const endpoint = compare ? "archive/coverage" : upload ? "archive" : "extension";
+    const response = await fetch(root + endpoint, opts);
     if (!response.ok) {
       if (compare) {
         STATE.aiSourceNotice = response.status === 422
@@ -4785,11 +4818,17 @@ async function _aiSourceAction(action) {
           : "核对失败，未导入任何记录。请检查本机服务后重试。";
         return;
       }
-      STATE.aiSourceNotice = ({
-        403: "当前设置不允许导入。请检查来源域名和本机访问权限。",
-        423: "采集已暂停，恢复后可重新选择文件导入。",
-        422: "没有找到可导入的对话。请检查官方导出文件或手动保存的 JSON。独立清单仅供核对。",
-      })[response.status] || "导入未完成。可用同一文件重试，已保存的消息会去重。";
+      if (upload) {
+        STATE.aiSourceNotice = ({
+          403: "当前设置不允许导入。请检查来源域名和本机访问权限。",
+          423: "采集已暂停，恢复后可重新选择文件导入。",
+          422: "没有找到可导入的对话。请检查官方导出文件或手动保存的 JSON。独立清单仅供核对。",
+        })[response.status] || "导入未完成。可用同一文件重试，已保存的消息会去重。";
+        return;
+      }
+      STATE.aiSourceNotice = response.status === 400
+        ? "扩展 ID 无效，请核对 32 位小写字母（a–p）。"
+        : "无法确认扩展授权，请检查本机服务后重试。";
       return;
     }
     const data = await response.json();
@@ -4799,7 +4838,7 @@ async function _aiSourceAction(action) {
       STATE.aiSourceNotice = data.reference_type === "archive"
         ? "已完成只读核对。需要补入记录时，请另点「导入到本机」。"
         : "已完成只读核对。独立清单不会写入本机对话库。";
-    } else {
+    } else if (upload) {
       const warnings = Object.entries(data.warnings || {}).map(([key,n]) => (_aiWarnings[key] || key) + " " + n);
       STATE.aiSourceNotice = [
         (data.providers || []).map(_providerDisplayName).join("、") + " · " + data.sessions + " 个会话",
@@ -4807,6 +4846,13 @@ async function _aiSourceAction(action) {
         "已删除跳过 " + (data.deleted_skipped || 0), "冲突 " + (data.conflicts || 0), ...warnings
       ].join(" · ");
       await loadAIChatSessions().catch(() => { STATE.aiSourceNotice += " · 请刷新会话列表"; });
+    } else {
+      STATE.aiApprovedId = typeof data.extension_id === "string" ? data.extension_id : "";
+      if (extAction) {
+        STATE.aiSourceNotice = STATE.aiApprovedId
+          ? "扩展授权已保存，仅允许写入本机 AI 对话。"
+          : "已撤销扩展写入权限。";
+      }
     }
   } catch {
     STATE.aiSourceNotice = "本机服务无响应，请检查连接后重试。";

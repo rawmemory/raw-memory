@@ -1006,24 +1006,43 @@ final class EngineManager {
         }
     }
 
-    private func terminateProcessGracefully(_ proc: Process) {
-        guard proc.isRunning else { return }
-        proc.terminate()
-        let deadline = Date().addingTimeInterval(1.5)
-        while proc.isRunning && Date() < deadline {
+    private func terminateProcessesGracefully(
+        _ procs: [Process],
+        gracefulTimeout: TimeInterval = 1.5,
+        killTimeout: TimeInterval = 0.5
+    ) {
+        let running = procs.filter { $0.isRunning }
+        guard !running.isEmpty else { return }
+        // Signal SIGTERM upfront to every owned child in parallel so collector and workbench
+        // shut down concurrently within a single bounded wait loop (~1.5s vs 4.2s sequential).
+        for proc in running where proc.isRunning {
+            proc.terminate()
+        }
+        let termDeadline = ProcessInfo.processInfo.systemUptime + max(0.1, gracefulTimeout)
+        while running.contains(where: { $0.isRunning }) && ProcessInfo.processInfo.systemUptime < termDeadline {
             Thread.sleep(forTimeInterval: 0.05)
         }
-        if proc.isRunning {
-            kill(proc.processIdentifier, SIGKILL)
-            let killDeadline = Date().addingTimeInterval(0.6)
-            while proc.isRunning && Date() < killDeadline {
+        let survivors = running.filter { $0.isRunning }
+        if !survivors.isEmpty {
+            for proc in survivors {
+                let pid = proc.processIdentifier
+                if pid > 0 && proc.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }
+            let killDeadline = ProcessInfo.processInfo.systemUptime + max(0.1, killTimeout)
+            while survivors.contains(where: { $0.isRunning }) && ProcessInfo.processInfo.systemUptime < killDeadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }
     }
 
+    private func terminateProcessGracefully(_ proc: Process) {
+        terminateProcessesGracefully([proc])
+    }
+
     func stopOwnedProcesses() {
-        let procs: (collector: Process?, workbench: Process?) = processStateLock.withLock {
+        let owned: [Process] = processStateLock.withLock {
             isShuttingDown = true
             collectorsStartTask?.cancel()
             collectorsStartTask = nil
@@ -1031,24 +1050,24 @@ final class EngineManager {
             workbenchRespawnTask = nil
             collectorRespawnTask?.cancel()
             collectorRespawnTask = nil
-            let cp = collectorProcess
-            let wp = workbenchProcess
-            if let cp, cp.processIdentifier > 0 {
-                intentionalStopPids.insert(cp.processIdentifier)
+            var procs: [Process] = []
+            if let cp = collectorProcess {
+                if cp.processIdentifier > 0 {
+                    intentionalStopPids.insert(cp.processIdentifier)
+                }
+                procs.append(cp)
+                collectorProcess = nil
             }
-            if let wp, wp.processIdentifier > 0 {
-                intentionalStopPids.insert(wp.processIdentifier)
+            if let wp = workbenchProcess {
+                if wp.processIdentifier > 0 {
+                    intentionalStopPids.insert(wp.processIdentifier)
+                }
+                procs.append(wp)
+                workbenchProcess = nil
             }
-            collectorProcess = nil
-            workbenchProcess = nil
-            return (cp, wp)
+            return procs
         }
-        if let p = procs.collector {
-            terminateProcessGracefully(p)
-        }
-        if let p = procs.workbench {
-            terminateProcessGracefully(p)
-        }
+        terminateProcessesGracefully(owned)
     }
 
     func fetchChannelCounts() async -> ChannelCountsSummary? {

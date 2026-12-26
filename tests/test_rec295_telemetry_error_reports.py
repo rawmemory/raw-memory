@@ -13,7 +13,6 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -457,7 +456,39 @@ def test_batch_cap_daily_cap_payload_16k_cap_and_silent_backoff(tmp_path: Path) 
         assert len(failing_srv.errors) == 1
 
 
-def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path, monkeypatch) -> None:
+_VOLATILE_TELEMETRY_METADATA_KEYS = frozenset({
+    "install_id",
+    "signature",
+    "ts",
+    "ts_ms",
+    "first_seen_ts",
+    "last_seen_ts",
+    "last_sent_at_ms",
+    "last_error_sent_at_ms",
+    "day",
+    "install_cohort_day",
+    "last_sent_day",
+})
+
+
+def _strip_volatile_telemetry_metadata(obj: Any) -> Any:
+    """Recursively remove volatile timestamp/hash/UUID metadata keys before short-digit substring checks."""
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _VOLATILE_TELEMETRY_METADATA_KEYS:
+                continue
+            if k in {"preview_json", "error_preview_json"} and isinstance(v, str) and v.strip():
+                cleaned[k] = _strip_volatile_telemetry_metadata(json.loads(v))
+            else:
+                cleaned[k] = _strip_volatile_telemetry_metadata(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_strip_volatile_telemetry_metadata(item) for item in obj]
+    return obj
+
+
+def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub_adversarial"
     hub_dir.mkdir()
     # Explicitly turn ON local_verbose=True! Outbound error telemetry MUST STILL scrub 100%!
@@ -466,31 +497,34 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path, 
     (hub_dir / "plugins" / "my_private_im_plugin").mkdir(parents=True)
 
     diag = DiagnosticsLogger(hub_dir, component="workbench")
-    diag.emit(
-        "http_exception",
-        severity="error",
-        detail=(
-            "RuntimeError reading /Users/alice/Documents/diary.md /home/bob/key.txt C:\\Users\\carol\\id.txt "
-            "owner=alice.private@example.com sk-proj-secret1234567890abcdef ghp_1234567890abcdefghij "
-            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk12345 "
-            "password=SuperSecret99 password=\"MyTopSecret99\" secret='PrivateValue123' "
-            '{"password": "JsonPassword77", "api_key": "raw-key-value-abc", "token": "JsonTok88", "query": "my private diary"} '
-            "cvv=842 ip=203.0.113.42 https://private.corp.example/doc?tok=xyz "
-            'query="my private salary negotiation notes" '
-            '"This is a very long personal memory diary sentence that must never leave the device at all"'
-        ),
-        extra={
-            "path": "/api/v1/memory/mem_9999",
-            "raw_path": "/api/v1/memory/mem_9999?q=my_medical_diagnosis",
-            "q_params": {"q": "my_medical_diagnosis"},
-            "status": 500,
-            "exc": "RuntimeError",
-            "frames": [
-                "/Users/alice/code/plugins/my_private_im_plugin/sync.py:88:pull",
-                "context_eval/workbench.py:102:handle",
-            ],
-        },
-    )
+    # Emit twice so count=2 deterministically places this rich adversarial record inside
+    # `error_preview.errors` (top-2 slice) regardless of 1-second timestamp boundaries.
+    for _ in range(2):
+        diag.emit(
+            "http_exception",
+            severity="error",
+            detail=(
+                "RuntimeError reading /Users/alice/Documents/diary.md /home/bob/key.txt C:\\Users\\carol\\id.txt "
+                "owner=alice.private@example.com sk-proj-secret1234567890abcdef ghp_1234567890abcdefghij "
+                "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk12345 "
+                "password=SuperSecret99 password=\"MyTopSecret99\" secret='PrivateValue123' cvv=842 "
+                '{"password": "JsonPassword77", "api_key": "raw-key-value-abc", "token": "JsonTok88", "query": "my private diary"} '
+                "ip=203.0.113.42 https://private.corp.example/doc?tok=xyz "
+                'query="my private salary negotiation notes" '
+                '"This is a very long personal memory diary sentence that must never leave the device at all"'
+            ),
+            extra={
+                "path": "/api/v1/memory/mem_9999",
+                "raw_path": "/api/v1/memory/mem_9999?q=my_medical_diagnosis",
+                "q_params": {"q": "my_medical_diagnosis"},
+                "status": 500,
+                "exc": "RuntimeError",
+                "frames": [
+                    "/Users/alice/code/plugins/my_private_im_plugin/sync.py:88:pull",
+                    "context_eval/workbench.py:102:handle",
+                ],
+            },
+        )
     # Vault error with sensitive fields
     diag.emit(
         "http_5xx",
@@ -519,24 +553,20 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path, 
         },
     )
 
-    # Both complete JSON documents are scanned for a three-digit secret.
-    # Keep that assertion meaningful even when an unrelated UUID or epoch
-    # millisecond value would contain the same digits. Patch this module only.
-    install_id = uuid.UUID("11111111-1111-4111-8111-111111111111")
-    monkeypatch.setattr(tel_mod, "uuid", SimpleNamespace(UUID=uuid.UUID, uuid4=lambda: install_id))
-    monkeypatch.setattr(tel_mod, "time", SimpleNamespace(time=lambda: 1_800_000_000.0, monotonic=time.monotonic))
     update_telemetry_config(hub_dir, enabled=True)
     with _MockTelemetryEdgeServer() as srv:
         assert maybe_send_error_telemetry(hub_dir, non_blocking=False, endpoint_url=srv.errors_url) is True
         assert len(srv.errors) == 1
-        dumped = json.dumps(srv.errors[0], ensure_ascii=False)
+        outbound_obj = srv.errors[0]
+        dumped = json.dumps(outbound_obj, ensure_ascii=False)
 
     # Also inspect GET /api/v1/telemetry/status?preview=1
     client = TestClient(create_workbench_app(hub_dir, enable_plugin_scheduler=False))
-    status_dumped = json.dumps(
-        client.get("/api/v1/telemetry/status?preview=1", headers={"Origin": "http://127.0.0.1:8765"}).json(),
-        ensure_ascii=False,
-    )
+    status_obj = client.get(
+        "/api/v1/telemetry/status?preview=1",
+        headers={"Origin": "http://127.0.0.1:8765"},
+    ).json()
+    status_dumped = json.dumps(status_obj, ensure_ascii=False)
 
     forbidden_literals = (
         "/Users/alice",
@@ -553,7 +583,7 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path, 
         "raw-key-value-abc",
         "JsonTok88",
         "my private diary",
-        "842",
+        "cvv=842",
         "203.0.113.42",
         "private.corp.example",
         "raw_path",
@@ -566,9 +596,24 @@ def test_adversarial_privacy_redaction_even_under_local_verbose(tmp_path: Path, 
         "vrec_deadbeef",
         "my_private_im_plugin",
     )
-    for blob_name, blob in (("outbound_error_payload", dumped), ("status_preview", status_dumped)):
+    for blob_name, blob, raw_obj in (
+        ("outbound_error_payload", dumped, outbound_obj),
+        ("status_preview", status_dumped, status_obj),
+    ):
         for secret in forbidden_literals:
             assert secret not in blob, f"Privacy leak in {blob_name}: found forbidden literal {secret!r}"
+        # Strip volatile timestamp/hash/UUID metadata before scanning for the 3-digit CVV
+        # so random UUIDs, epoch-ms timestamps, or SHA-256 signatures containing "842" never flake.
+        stable_blob = json.dumps(_strip_volatile_telemetry_metadata(raw_obj), ensure_ascii=False)
+        assert "842" not in stable_blob, f"Privacy leak in {blob_name}: found raw CVV digits '842'"
+
+    # Explicitly verify the redacted CVV marker is present in both outbound and preview surfaces
+    assert any("cvv=<REDACTED>" in str(err.get("message") or "") for err in outbound_obj["errors"])
+    assert any(
+        "cvv=<REDACTED>" in str(err.get("message") or "")
+        for err in status_obj["error_preview"]["errors"]
+    )
+    assert "cvv=<REDACTED>" in status_obj["error_preview_json"]
 
     # Verify benign JS/JSON syntax prose (`unexpected token: EOF`) is preserved intact while secrets are redacted
     from context_eval.telemetry import scrub_error_telemetry_text

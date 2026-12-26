@@ -4,11 +4,12 @@
  * batches whenever Context Hub v2 is reachable on localhost.
  */
 
+import { storeQueue } from './queue_storage';
 import type { BrowserRawEvent } from './types';
 
 export interface KeyValueStorage {
   get(key: string): Promise<unknown>;
-  set(key: string, value: unknown): Promise<void>;
+  set(key: string, value: unknown, bytes?: number): Promise<void>;
 }
 
 export const SPOOL_STORAGE_KEY = 'context_hub_event_spool_v1';
@@ -206,12 +207,27 @@ export class EventSpool {
     const bytes = 2 + lengths.reduce((a, b) => a + b, 0);
     const trimmed = filtered.length > this.maxItems || bytes > this.maxBytes
       ? trimOverflow(filtered, lengths, this.maxItems, this.maxBytes) : filtered;
+    const storedBytes = trimmed === filtered ? bytes : encoder.encode(JSON.stringify(trimmed)).length;
+    try {
+      await this.storage.set(SPOOL_STORAGE_KEY, trimmed, storedBytes);
+    } catch (error) {
+      // The previous queue is intact. Surface only new items that were not retained.
+      await this.recordLoss(events.length);
+      throw error;
+    }
     lost += filtered.length - trimmed.length;
-    if (lost) await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + lost);
-    await this.storage.set(SPOOL_STORAGE_KEY, trimmed);
+    if (lost) await this.recordLoss(lost);
     // Compute under the write lock, before a drain or withdrawal. Matching
     // just the source ID could acknowledge a different revision.
     return { queued: trimmed.length, retained: trimmed.filter(item => incoming.has(item)).length };
+  }
+
+  private async recordLoss(count: number) {
+    try {
+      await this.storage.set(SPOOL_STORAGE_KEY + '_lost', await this.lost() + count);
+    } catch {
+      // A full store may reject the counter too. Never change an actual write receipt.
+    }
   }
 
   removeBySourceId(sourceId: string): Promise<boolean> {
@@ -371,7 +387,8 @@ export function chromeLocalStorageAdapter(): KeyValueStorage {
       const obj = await chrome.storage.local.get(key);
       return obj[key];
     },
-    async set(key: string, value: unknown): Promise<void> {
+    async set(key: string, value: unknown, bytes?: number): Promise<void> {
+      if (!__READER_STORE__ && bytes !== undefined) return storeQueue(key, value, bytes);
       await chrome.storage.local.set({ [key]: value });
     },
   };
