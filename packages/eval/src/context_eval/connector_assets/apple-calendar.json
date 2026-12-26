@@ -1,0 +1,23 @@
+{
+  "author": "BENZEMA216 (Community)",
+  "consumption_mode": "live_state",
+  "default_device_bound": true,
+  "default_privacy": "shareable",
+  "default_ttl_hours": 336,
+  "icon": "calendar",
+  "id": "rawmemory-connector-apple-calendar",
+  "license": "MIT",
+  "max_body_chars": 120000,
+  "platforms": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "rate_cap_per_sync": 10000,
+  "schema_version": 2,
+  "source_namespace": "calendar.local",
+  "ui_views": [
+    "raw_stream"
+  ],
+  "version": "0.3.2"
+}
