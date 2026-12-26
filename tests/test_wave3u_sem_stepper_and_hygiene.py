@@ -18,7 +18,9 @@ import json
 import os
 import sqlite3
 import struct
+import sys
 import time
+import types
 from collections import namedtuple
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -163,6 +165,21 @@ def test_is_local_semantic_model_ready_offline_probe_and_zero_dir_creation(
     model = semantic.MULTILINGUAL_EMBED_MODEL
     monkeypatch.setattr(semantic, "_MODEL_CACHE", {})
     monkeypatch.setattr(semantic, "semantic_available", lambda: True)
+
+    class _FakeTextEmbedding:
+        @staticmethod
+        def list_supported_models() -> list[dict[str, Any]]:
+            return [
+                {
+                    "model": model,
+                    "model_file": "model_optimized.onnx",
+                    "sources": {"hf": "Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q"},
+                }
+            ]
+
+    monkeypatch.setitem(
+        sys.modules, "fastembed", types.SimpleNamespace(TextEmbedding=_FakeTextEmbedding)
+    )
 
     # 1. Absent cache dir -> returns False and MUST NOT create the directory!
     missing_cache = tmp_path / "does_not_exist_cache"
