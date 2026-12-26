@@ -48,6 +48,7 @@ from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import (
     episode_scope_sql,
     evidence_sql,
+    has_raw_blob_col,
     hide_withheld_successors,
     raw_scope_sql,
     visible_profiles,
@@ -113,6 +114,29 @@ def _normalize_privacy(privacy: str) -> Literal["all", "agent", "local_only"]:
     if privacy == "local_only":
         return "local_only"
     return "all"
+
+
+def _agent_raw_scope_sql(
+    conn: sqlite3.Connection,
+    alias: str = "",
+    *,
+    at_ms: int,
+    has_blob_col: bool | None = None,
+) -> str:
+    """Agent-visible raw_events scope: shareable/redacted, non-vault, non-expired, voice-approved."""
+    if alias and not alias.isidentifier():
+        raise ValueError("Invalid SQL alias")
+    p = f"{alias}." if alias else ""
+    use_blob = has_raw_blob_col(conn) if has_blob_col is None else has_blob_col
+    voice_pred = (
+        f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier,{p}body_blob_sha256)"
+        if use_blob
+        else f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier)"
+    )
+    return (
+        f"({raw_scope_sql(alias, at_ms=at_ms)} "
+        f"AND ({p}source != 'voice' OR {voice_pred} >= 1))"
+    )
 
 # Pure static built-in source labels — zero plugin/collector/process probes inside `/api/memory/*`.
 _SOURCE_LABELS: dict[str, str] = {
@@ -600,32 +624,144 @@ def _build_exchange_window(
     return turns
 
 
+_SIBLING_COLS_SQL = (
+    "r.id, r.source, r.connector, r.actor, r.t_start, "
+    "r.privacy_tier, r.title, "
+    "substr(r.body_text, 1, 360) AS body_preview, "
+    "json_extract(r.event_json, '$.context.session_id') AS session_id, "
+    "json_extract(r.event_json, '$.context.role') AS turn_role"
+)
+_SIBLING_EQ_TIE_CAP = 64
+_SIBLING_UNANCHORED_EP_CAP = 160
+
+
 def _fetch_episode_siblings_batched(
     conn: sqlite3.Connection,
     episode_ids: list[str],
     *,
     enforce_agent_privacy: bool,
+    now: int | None = None,
+    anchors: list[tuple[str, str, int, str]] | None = None,
+    context_window: int = 3,
 ) -> dict[str, list[sqlite3.Row]]:
-    if not episode_ids:
+    """Fetch bounded `±k` episode neighbors via `idx_raw_episode_time` (zero full-episode scans)."""
+    if not episode_ids and not anchors:
         return {}
-    priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
-    rows = _batched_fetch(
-        conn,
-        f"""SELECT ee.episode_id AS ep_id,
-                   r.id, r.source, r.connector, r.actor, r.t_start,
-                   r.privacy_tier, r.title,
-                   substr(r.body_text, 1, 360) AS body_preview,
-                   json_extract(r.event_json, '$.context.session_id') AS session_id,
-                   json_extract(r.event_json, '$.context.role') AS turn_role
-            FROM episode_events ee
-            JOIN raw_events r ON r.id = ee.raw_id
-            WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {priv_sql}
-            ORDER BY ee.episode_id, r.t_start ASC, r.id ASC""",
-        episode_ids,
+    eff_now = now_ms() if now is None else int(now)
+    priv_sql = (
+        "AND " + _agent_raw_scope_sql(conn, "r", at_ms=eff_now)
+        if enforce_agent_privacy
+        else ""
     )
+    grouped_by_id: dict[str, dict[str, sqlite3.Row]] = defaultdict(dict)
+
+    if anchors:
+        k = max(1, int(context_window))
+        fetch_k = k + 4
+        seen_anchors: set[tuple[str, str, int, str]] = set()
+        for ep_id, raw_id, t_anchor, sess_id in anchors:
+            if not ep_id:
+                continue
+            key = (ep_id, raw_id, int(t_anchor), sess_id)
+            if key in seen_anchors:
+                continue
+            seen_anchors.add(key)
+
+            sess_sql = (
+                "AND json_extract(r.event_json, '$.context.session_id') = ?"
+                if sess_id
+                else ""
+            )
+            sess_params: list[Any] = [sess_id] if sess_id else []
+
+            prev_rows = conn.execute(
+                f"""SELECT ? AS ep_id, {_SIBLING_COLS_SQL}
+                    FROM raw_events r
+                    WHERE r.episode_id = ? AND r.t_start < ? AND r.deleted = 0 {priv_sql} {sess_sql}
+                    ORDER BY r.t_start DESC
+                    LIMIT ?""",
+                [ep_id, ep_id, int(t_anchor), *sess_params, fetch_k],
+            ).fetchall()
+            eq_rows = conn.execute(
+                f"""SELECT ? AS ep_id, {_SIBLING_COLS_SQL}
+                    FROM raw_events r
+                    WHERE r.episode_id = ? AND r.t_start = ? AND r.deleted = 0 {priv_sql} {sess_sql}
+                    LIMIT ?""",
+                [ep_id, ep_id, int(t_anchor), *sess_params, _SIBLING_EQ_TIE_CAP],
+            ).fetchall()
+            next_rows = conn.execute(
+                f"""SELECT ? AS ep_id, {_SIBLING_COLS_SQL}
+                    FROM raw_events r
+                    WHERE r.episode_id = ? AND r.t_start > ? AND r.deleted = 0 {priv_sql} {sess_sql}
+                    ORDER BY r.t_start ASC
+                    LIMIT ?""",
+                [ep_id, ep_id, int(t_anchor), *sess_params, fetch_k],
+            ).fetchall()
+
+            anchor_found = any(str(r["id"]) == raw_id for r in eq_rows)
+            if not anchor_found:
+                # Fallback for curated cross-references stored in episode_events with differing r.episode_id.
+                prev_rows = conn.execute(
+                    f"""SELECT ee.episode_id AS ep_id, {_SIBLING_COLS_SQL}
+                        FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id = ? AND r.t_start < ? AND r.deleted = 0 {priv_sql} {sess_sql}
+                        ORDER BY r.t_start DESC, r.id DESC
+                        LIMIT ?""",
+                    [ep_id, int(t_anchor), *sess_params, fetch_k],
+                ).fetchall()
+                eq_rows = conn.execute(
+                    f"""SELECT ee.episode_id AS ep_id, {_SIBLING_COLS_SQL}
+                        FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id = ? AND r.t_start = ? AND r.deleted = 0 {priv_sql} {sess_sql}
+                        ORDER BY r.id ASC
+                        LIMIT ?""",
+                    [ep_id, int(t_anchor), *sess_params, _SIBLING_EQ_TIE_CAP],
+                ).fetchall()
+                next_rows = conn.execute(
+                    f"""SELECT ee.episode_id AS ep_id, {_SIBLING_COLS_SQL}
+                        FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id = ? AND r.t_start > ? AND r.deleted = 0 {priv_sql} {sess_sql}
+                        ORDER BY r.t_start ASC, r.id ASC
+                        LIMIT ?""",
+                    [ep_id, int(t_anchor), *sess_params, fetch_k],
+                ).fetchall()
+
+            bucket = grouped_by_id[ep_id]
+            for r in (*prev_rows, *eq_rows, *next_rows):
+                bucket[str(r["id"])] = r
+    else:
+        row_cap = max(_SIBLING_UNANCHORED_EP_CAP, max(1, int(context_window)) * 20)
+        for ep_id in dict.fromkeys(ep for ep in episode_ids if ep):
+            rows = conn.execute(
+                f"""SELECT ? AS ep_id, {_SIBLING_COLS_SQL}
+                    FROM raw_events r
+                    WHERE r.episode_id = ? AND r.deleted = 0 {priv_sql}
+                    ORDER BY r.t_start ASC
+                    LIMIT ?""",
+                (ep_id, ep_id, row_cap),
+            ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    f"""SELECT ee.episode_id AS ep_id, {_SIBLING_COLS_SQL}
+                        FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id = ? AND r.deleted = 0 {priv_sql}
+                        ORDER BY r.t_start ASC, r.id ASC
+                        LIMIT ?""",
+                    (ep_id, row_cap),
+                ).fetchall()
+            bucket = grouped_by_id[ep_id]
+            for r in rows:
+                bucket[str(r["id"])] = r
+
     grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
-    for r in rows:
-        grouped[str(r["ep_id"])].append(r)
+    for ep_id, by_id in grouped_by_id.items():
+        grouped[ep_id] = sorted(
+            by_id.values(), key=lambda r: (int(r["t_start"] or 0), str(r["id"]))
+        )
     return grouped
 
 
@@ -694,10 +830,16 @@ def _atlas_projection(cols: set[str], *, decision: bool, metadata_only: bool) ->
 
 
 def _atlas_source_facets(
-    conn: sqlite3.Connection, memory_ids: list[str], decision_ids: list[str], *, agent: bool
+    conn: sqlite3.Connection,
+    memory_ids: list[str],
+    decision_ids: list[str],
+    *,
+    agent: bool,
+    now: int | None = None,
 ) -> dict[str, int]:
     """Count each matching artifact once per source, independent of the requested page."""
-    visibility = "AND " + raw_scope_sql("r") if agent else ""
+    eff_now = now_ms() if now is None else int(now)
+    visibility = "AND " + _agent_raw_scope_sql(conn, "r", at_ms=eff_now) if agent else ""
     counts: dict[str, int] = {}
     for family, ids in (("memory", memory_ids), ("decision", decision_ids)):
         if not ids:
@@ -1014,8 +1156,14 @@ def _build_supersession_chain(
     *,
     enforce_agent_privacy: bool,
     redact_preview: bool,
+    now: int | None = None,
 ) -> list[dict[str, Any]]:
-    priv_sql = f"AND privacy_tier != 'local_only' AND {evidence_sql('decision')}" if enforce_agent_privacy else ""
+    eff_now = now_ms() if now is None else int(now)
+    priv_sql = (
+        f"AND privacy_tier != 'local_only' AND {evidence_sql('decision', at_ms=eff_now)}"
+        if enforce_agent_privacy
+        else ""
+    )
     target_id = str(target_row["id"])
     visited: set[str] = {target_id}
 
@@ -1272,8 +1420,14 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 dec_rows_all, decision=True, kept=kept_dec_id_set, matching=all_cd_ids, payloads=cand_decs
             )
 
-            ev_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
-            ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
+            ev_priv_sql = (
+                "AND " + _agent_raw_scope_sql(conn, "r", at_ms=now)
+                if enforce_agent_privacy
+                else ""
+            )
+            ep_priv_sql = (
+                "AND " + episode_scope_sql(at_ms=now) if enforce_agent_privacy else ""
+            )
 
             def _fetch_page_evidence_and_episodes(
                 page_m_ids: list[str], page_d_ids: list[str]
@@ -1437,7 +1591,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                             if did in kept_dec_id_set:
                                 raw_to_owners[str(sr["raw_id"])].add(("decision", did))
                     by_source = _atlas_source_facets(
-                        conn, all_cm_ids, all_cd_ids, agent=enforce_agent_privacy
+                        conn, all_cm_ids, all_cd_ids, agent=enforce_agent_privacy, now=now
                     )
                     seen_sources.update(by_source)
 
@@ -2039,7 +2193,7 @@ def _provenance_for_artifact(
     now: int,
 ) -> dict[str, Any]:
     if target_kind == "memory":
-        clause = " AND " + evidence_sql("memory") if enforce_agent_privacy else ""
+        clause = " AND " + evidence_sql("memory", at_ms=now) if enforce_agent_privacy else ""
         row = conn.execute(f"SELECT * FROM memories WHERE id = ?{clause}", (target_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Memory not found")
@@ -2050,7 +2204,7 @@ def _provenance_for_artifact(
         ev_table, owner_col = "memory_evidence", "memory_id"
         row_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     else:
-        clause = " AND " + evidence_sql("decision") if enforce_agent_privacy else ""
+        clause = " AND " + evidence_sql("decision", at_ms=now) if enforce_agent_privacy else ""
         row = conn.execute(f"SELECT * FROM decisions WHERE id = ?{clause}", (target_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Decision not found")
@@ -2061,7 +2215,11 @@ def _provenance_for_artifact(
         ev_table, owner_col = "decision_evidence", "decision_id"
         row_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
-    priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
+    priv_sql = (
+        "AND " + _agent_raw_scope_sql(conn, "r", at_ms=now)
+        if enforce_agent_privacy
+        else ""
+    )
     all_ev_rows = conn.execute(
         f"""SELECT r.id AS raw_id, r.id, r.source, r.connector, r.kind,
                    r.t_start, r.t_end, r.actor, r.project, r.episode_id,
@@ -2115,7 +2273,7 @@ def _provenance_for_artifact(
             all_ep_ids_ordered.append(ep_id)
 
     # Fetch episode metadata (guarding against local_only episodes under Agent privacy)
-    ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
+    ep_priv_sql = "AND " + episode_scope_sql(at_ms=now) if enforce_agent_privacy else ""
     ep_rows = _batched_fetch(
         conn,
         f"""SELECT id, title, summary, overview, project, primary_source,
@@ -2131,17 +2289,32 @@ def _provenance_for_artifact(
         else all_ep_ids_ordered
     )
 
-    # Fetch bounded sibling turns in a single batched query for ±context_window
+    # Fetch bounded sibling turns via idx_raw_episode_time for ±context_window
     displayed_ep_ids = list(
         dict.fromkeys(
             ep_id for r in ev_rows if (ep_id := raw_primary_ep.get(str(r["raw_id"])))
         )
     )
+    ep_anchors = [
+        (
+            ep_id,
+            str(r["raw_id"]),
+            int(r["t_start"] or 0),
+            str(r["session_id"] or "").strip(),
+        )
+        for r in ev_rows
+        if (ep_id := raw_primary_ep.get(str(r["raw_id"])))
+    ]
     ep_siblings_map = (
         _fetch_episode_siblings_batched(
-            conn, displayed_ep_ids, enforce_agent_privacy=enforce_agent_privacy
+            conn,
+            displayed_ep_ids,
+            enforce_agent_privacy=enforce_agent_privacy,
+            now=now,
+            anchors=ep_anchors,
+            context_window=context_window,
         )
-        if context_window > 0 and displayed_ep_ids
+        if context_window > 0 and ep_anchors
         else {}
     )
 
@@ -2182,8 +2355,8 @@ def _provenance_for_artifact(
             conn,
             f"""SELECT DISTINCT me.memory_id AS sib_id, ee.episode_id
                 FROM episode_events ee
-                JOIN raw_events r ON r.id = ee.raw_id
-                JOIN memory_evidence me ON me.raw_id = ee.raw_id
+                CROSS JOIN memory_evidence me ON me.raw_id = ee.raw_id
+                CROSS JOIN raw_events r ON r.id = ee.raw_id
                 WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {priv_sql}""",
             visible_ep_ids,
         ):
@@ -2198,8 +2371,8 @@ def _provenance_for_artifact(
             conn,
             f"""SELECT DISTINCT de.decision_id AS sib_id, ee.episode_id
                 FROM episode_events ee
-                JOIN raw_events r ON r.id = ee.raw_id
-                JOIN decision_evidence de ON de.raw_id = ee.raw_id
+                CROSS JOIN decision_evidence de ON de.raw_id = ee.raw_id
+                CROSS JOIN raw_events r ON r.id = ee.raw_id
                 WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {priv_sql}""",
             visible_ep_ids,
         ):
@@ -2219,7 +2392,7 @@ def _provenance_for_artifact(
 
     if cand_mem_ids:
         mem_priv_sql = (
-            f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory')}"
+            f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory', at_ms=now)}"
             if enforce_agent_privacy else ""
         )
         sib_mem_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
@@ -2269,7 +2442,11 @@ def _provenance_for_artifact(
             )
 
     if cand_dec_ids:
-        dec_priv_sql = f"AND privacy_tier != 'local_only' AND {evidence_sql('decision')}" if enforce_agent_privacy else ""
+        dec_priv_sql = (
+            f"AND privacy_tier != 'local_only' AND {evidence_sql('decision', at_ms=now)}"
+            if enforce_agent_privacy
+            else ""
+        )
         for dr in _batched_fetch(
             conn,
             f"SELECT * FROM decisions WHERE id IN ({{ph}}) AND status != 'retracted' {dec_priv_sql}",
@@ -2443,6 +2620,7 @@ def _provenance_for_artifact(
             row,
             enforce_agent_privacy=enforce_agent_privacy,
             redact_preview=redact_preview,
+            now=now,
         )
         supersedes_ids = [
             c["id"] for c in supersession_chain if c["superseded_by"] == target_id
@@ -2505,7 +2683,7 @@ def _provenance_for_raw(
                    {_VOICE_VERIFY_COLS_SQL}
             FROM raw_events r
             WHERE r.id = ? AND r.deleted = 0"""
-        + (" AND " + raw_scope_sql("r") if enforce_agent_privacy else ""),
+        + (" AND " + _agent_raw_scope_sql(conn, "r", at_ms=now) if enforce_agent_privacy else ""),
         (target_id,),
     ).fetchone()
     if raw_row is None:
@@ -2525,7 +2703,7 @@ def _provenance_for_raw(
 
     episode_out: dict[str, Any] | None = None
     if ep_id:
-        ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
+        ep_priv_sql = "AND " + episode_scope_sql(at_ms=now) if enforce_agent_privacy else ""
         ep_row = conn.execute(
             f"""SELECT id, title, summary, overview, project, primary_source,
                        t_start, t_end, status, privacy_tier, curated_by
@@ -2553,7 +2731,19 @@ def _provenance_for_raw(
 
     ep_siblings_map = (
         _fetch_episode_siblings_batched(
-            conn, [ep_id], enforce_agent_privacy=enforce_agent_privacy
+            conn,
+            [ep_id],
+            enforce_agent_privacy=enforce_agent_privacy,
+            now=now,
+            anchors=[
+                (
+                    ep_id,
+                    target_id,
+                    int(raw_row["t_start"] or 0),
+                    str(raw_row["session_id"] or "").strip(),
+                )
+            ],
+            context_window=context_window,
         )
         if context_window > 0 and ep_id
         else {}
@@ -2567,7 +2757,7 @@ def _provenance_for_raw(
 
     # Reverse provenance via idx_mem_ev_raw and idx_dec_ev_raw
     mem_priv_sql = (
-        f"AND m.privacy_tier != 'local_only' AND m.needs_review = 0 AND {evidence_sql('memory', 'm')}"
+        f"AND m.privacy_tier != 'local_only' AND m.needs_review = 0 AND {evidence_sql('memory', 'm', at_ms=now)}"
         if enforce_agent_privacy else ""
     )
     m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
@@ -2612,7 +2802,11 @@ def _provenance_for_raw(
             }
         )
 
-    dec_priv_sql = f"AND d.privacy_tier != 'local_only' AND {evidence_sql('decision', 'd')}" if enforce_agent_privacy else ""
+    dec_priv_sql = (
+        f"AND d.privacy_tier != 'local_only' AND {evidence_sql('decision', 'd', at_ms=now)}"
+        if enforce_agent_privacy
+        else ""
+    )
     derived_dec_rows = conn.execute(
         f"""SELECT d.*
             FROM decision_evidence de
@@ -2673,7 +2867,11 @@ def _provenance_for_raw(
             for lr in link_rows
         )
     )
-    peer_priv_sql = "AND " + raw_scope_sql() if enforce_agent_privacy else ""
+    peer_priv_sql = (
+        "AND " + _agent_raw_scope_sql(conn, "", at_ms=now)
+        if enforce_agent_privacy
+        else ""
+    )
     peer_rows = _batched_fetch(
         conn,
         f"""SELECT id, source, title, substr(body_text, 1, 200) AS snippet, t_start, privacy_tier
@@ -3011,6 +3209,7 @@ def _fetch_episode_meta_for_raws(
     raw_rows: dict[str, sqlite3.Row],
     *,
     enforce_agent_privacy: bool,
+    now: int | None = None,
 ) -> tuple[dict[str, str | None], dict[str, sqlite3.Row]]:
     """Map each raw_id -> primary episode_id (masked if suppressed) and fetch allowed episode rows."""
     raw_ids = sorted(raw_rows.keys())
@@ -3039,7 +3238,8 @@ def _fetch_episode_meta_for_raws(
             seen_eps.add(ep)
             cand_eps.append(ep)
 
-    ep_priv_sql = "AND " + episode_scope_sql() if enforce_agent_privacy else ""
+    eff_now = now_ms() if now is None else int(now)
+    ep_priv_sql = "AND " + episode_scope_sql(at_ms=eff_now) if enforce_agent_privacy else ""
     ep_rows = _batched_fetch(
         conn,
         f"""SELECT id, title, summary, project, primary_source, t_start, t_end, status, privacy_tier
@@ -3120,6 +3320,7 @@ def _fetch_graph_l1_links(
     raw_ids: list[str],
     enforce_agent_privacy: bool,
     redact_preview: bool,
+    now: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, sqlite3.Row]]:
     """Fetch bounded top `_GRAPH_MAX_L1_LINKS` L1 links incident to `raw_ids` via indexed queries."""
     if not raw_ids:
@@ -3148,12 +3349,17 @@ def _fetch_graph_l1_links(
         key=lambda r: (-float(r["confidence"] or 0.0), -int(r["created_at"] or 0), str(r["id"])),
     )
 
-    # Batch-validate endpoint raw_events so deleted or local_only peers NEVER leak
+    # Batch-validate endpoint raw_events so deleted, expired, suppressed voice, or local_only peers NEVER leak
     endpoint_ids = sorted(
         {str(lr["src_id"]) for lr in sorted_links[: _GRAPH_MAX_L1_LINKS * 4]}
         | {str(lr["dst_id"]) for lr in sorted_links[: _GRAPH_MAX_L1_LINKS * 4]}
     )
-    priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
+    eff_now = now_ms() if now is None else int(now)
+    priv_sql = (
+        "AND " + _agent_raw_scope_sql(conn, "r", at_ms=eff_now)
+        if enforce_agent_privacy
+        else ""
+    )
     ep_raw_rows = _batched_fetch(
         conn,
         f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id IN ({{ph}}) AND r.deleted = 0 {priv_sql}",
@@ -3291,7 +3497,11 @@ def _build_flow_graph(
     d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
 
     query_tokens = [tok for tok in q.strip().casefold().split() if tok]
-    ev_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
+    ev_priv_sql = (
+        "AND " + _agent_raw_scope_sql(conn, "r", at_ms=now)
+        if enforce_agent_privacy
+        else ""
+    )
     max_flow_arts = min(_GRAPH_FLOW_MAX_ARTIFACTS, node_budget)
     page = select_flow_page(
         conn,
@@ -3347,7 +3557,7 @@ def _build_flow_graph(
         raw_row_map[rid] = r
 
     public_ep_map, ep_meta_map = _fetch_episode_meta_for_raws(
-        conn, raw_row_map, enforce_agent_privacy=enforce_agent_privacy
+        conn, raw_row_map, enforce_agent_privacy=enforce_agent_privacy, now=now
     )
 
     # Shared-evidence degree map across kept artifacts
@@ -3649,6 +3859,7 @@ def _build_flow_graph(
             raw_ids=sorted(kept_raw_ids),
             enforce_agent_privacy=enforce_agent_privacy,
             redact_preview=redact_preview,
+            now=now,
         )
         # Include any new peer raw node if within node_budget; otherwise keep links between existing nodes
         new_peer_ids = sorted(
@@ -3664,6 +3875,7 @@ def _build_flow_graph(
                 conn,
                 {pid: valid_peer_raws[pid] for pid in new_peer_ids},
                 enforce_agent_privacy=enforce_agent_privacy,
+                now=now,
             )
             for pid in new_peer_ids:
                 if len(nodes_by_id) >= node_budget:
@@ -3697,8 +3909,10 @@ def _resolve_ego_focus(
     *,
     privacy: Literal["all", "agent", "local_only"],
     enforce_agent_privacy: bool,
+    now: int | None = None,
 ) -> tuple[Literal["memory", "decision", "raw", "episode"], sqlite3.Row]:
     """Locate `focus_id` across L3/L2/L0 via PK lookup and enforce privacy visibility."""
+    eff_now = now_ms() if now is None else int(now)
     if focus_id.startswith("mem_"):
         order: tuple[Literal["memory", "decision", "raw", "episode"], ...] = (
             "memory",
@@ -3717,7 +3931,7 @@ def _resolve_ego_focus(
 
     for kind in order:
         if kind == "memory":
-            clause = " AND " + evidence_sql("memory") if enforce_agent_privacy else ""
+            clause = " AND " + evidence_sql("memory", at_ms=eff_now) if enforce_agent_privacy else ""
             row = conn.execute(f"SELECT * FROM memories WHERE id = ?{clause}", (focus_id,)).fetchone()
             if row is None:
                 continue
@@ -3727,7 +3941,7 @@ def _resolve_ego_focus(
                 raise HTTPException(status_code=404, detail="Focus target not found")
             return "memory", row
         if kind == "decision":
-            clause = " AND " + evidence_sql("decision") if enforce_agent_privacy else ""
+            clause = " AND " + evidence_sql("decision", at_ms=eff_now) if enforce_agent_privacy else ""
             row = conn.execute(f"SELECT * FROM decisions WHERE id = ?{clause}", (focus_id,)).fetchone()
             if row is None:
                 continue
@@ -3739,7 +3953,8 @@ def _resolve_ego_focus(
         if kind == "episode":
             row = conn.execute(
                 "SELECT id, title, summary, project, primary_source, t_start, t_end, status, privacy_tier "
-                "FROM episodes WHERE id = ?" + (" AND " + episode_scope_sql() if enforce_agent_privacy else ""),
+                "FROM episodes WHERE id = ?"
+                + (" AND " + episode_scope_sql(at_ms=eff_now) if enforce_agent_privacy else ""),
                 (focus_id,),
             ).fetchone()
             if row is None:
@@ -3751,7 +3966,7 @@ def _resolve_ego_focus(
             return "episode", row
         row = conn.execute(
             f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id = ? AND r.deleted = 0"
-            + (" AND " + raw_scope_sql("r") if enforce_agent_privacy else ""),
+            + (" AND " + _agent_raw_scope_sql(conn, "r", at_ms=eff_now) if enforce_agent_privacy else ""),
             (focus_id,),
         ).fetchone()
         if row is None:
@@ -3786,6 +4001,7 @@ def _build_ego_graph(
         focus_id,
         privacy=privacy,
         enforce_agent_privacy=enforce_agent_privacy,
+        now=now,
     )
     m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
     d_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)").fetchall()}
@@ -3805,14 +4021,18 @@ def _build_ego_graph(
         nodes_by_id[nid] = node
         return True
 
-    raw_priv_sql = "AND " + raw_scope_sql("r") if enforce_agent_privacy else ""
+    raw_priv_sql = (
+        "AND " + _agent_raw_scope_sql(conn, "r", at_ms=now)
+        if enforce_agent_privacy
+        else ""
+    )
     mem_priv_sql = (
-        f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory')}"
+        f"AND privacy_tier != 'local_only' AND needs_review = 0 AND {evidence_sql('memory', at_ms=now)}"
         if enforce_agent_privacy
         else ("AND privacy_tier = 'local_only'" if privacy == "local_only" else "")
     )
     dec_priv_sql = (
-        f"AND privacy_tier != 'local_only' AND {evidence_sql('decision')}"
+        f"AND privacy_tier != 'local_only' AND {evidence_sql('decision', at_ms=now)}"
         if enforce_agent_privacy
         else ("AND privacy_tier = 'local_only'" if privacy == "local_only" else "")
     )
@@ -3833,7 +4053,7 @@ def _build_ego_graph(
         ).fetchall()
         raw_map = {str(r["id"]): r for r in ev_rows}
         public_ep_map, ep_meta_map = _fetch_episode_meta_for_raws(
-            conn, raw_map, enforce_agent_privacy=enforce_agent_privacy
+            conn, raw_map, enforce_agent_privacy=enforce_agent_privacy, now=now
         )
         visible_ep_ids = list(dict.fromkeys(ep for ep in public_ep_map.values() if ep))
 
@@ -3858,6 +4078,7 @@ def _build_ego_graph(
                 focus_row,
                 enforce_agent_privacy=enforce_agent_privacy,
                 redact_preview=redact_preview,
+                now=now,
             )
             supersedes_ids = [c["id"] for c in chain_nodes if c["superseded_by"] == focus_id]
             f_item, _ = _serialize_decision_item(
@@ -4007,8 +4228,8 @@ def _build_ego_graph(
                 conn,
                 f"""SELECT DISTINCT me.memory_id AS sib_id, ee.episode_id
                     FROM episode_events ee
-                    JOIN raw_events r ON r.id = ee.raw_id
-                    JOIN memory_evidence me ON me.raw_id = ee.raw_id
+                    CROSS JOIN memory_evidence me ON me.raw_id = ee.raw_id
+                    CROSS JOIN raw_events r ON r.id = ee.raw_id
                     WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {raw_priv_sql}""",
                 visible_ep_ids,
             ):
@@ -4019,8 +4240,8 @@ def _build_ego_graph(
                 conn,
                 f"""SELECT DISTINCT de.decision_id AS sib_id, ee.episode_id
                     FROM episode_events ee
-                    JOIN raw_events r ON r.id = ee.raw_id
-                    JOIN decision_evidence de ON de.raw_id = ee.raw_id
+                    CROSS JOIN decision_evidence de ON de.raw_id = ee.raw_id
+                    CROSS JOIN raw_events r ON r.id = ee.raw_id
                     WHERE ee.episode_id IN ({{ph}}) AND r.deleted = 0 {raw_priv_sql}""",
                 visible_ep_ids,
             ):
@@ -4229,6 +4450,7 @@ def _build_ego_graph(
                 raw_ids=kept_backing_raws,
                 enforce_agent_privacy=enforce_agent_privacy,
                 redact_preview=redact_preview,
+                now=now,
             )
             new_peers = sorted(
                 {
@@ -4243,6 +4465,7 @@ def _build_ego_graph(
                     conn,
                     {pid: valid_peer_raws[pid] for pid in new_peers},
                     enforce_agent_privacy=enforce_agent_privacy,
+                    now=now,
                 )
                 for pid in new_peers:
                     _try_add_node(
@@ -4258,7 +4481,7 @@ def _build_ego_graph(
     elif focus_kind == "raw":
         raw_map = {focus_id: focus_row}
         public_ep_map, ep_meta_map = _fetch_episode_meta_for_raws(
-            conn, raw_map, enforce_agent_privacy=enforce_agent_privacy
+            conn, raw_map, enforce_agent_privacy=enforce_agent_privacy, now=now
         )
         pub_ep = public_ep_map.get(focus_id)
         # Focus raw node in column 2
@@ -4404,6 +4627,7 @@ def _build_ego_graph(
                 raw_ids=[focus_id],
                 enforce_agent_privacy=enforce_agent_privacy,
                 redact_preview=redact_preview,
+                now=now,
             )
             peer_ids = sorted(
                 {
@@ -4418,6 +4642,7 @@ def _build_ego_graph(
                     conn,
                     {pid: valid_peer_raws[pid] for pid in peer_ids},
                     enforce_agent_privacy=enforce_agent_privacy,
+                    now=now,
                 )
                 for pid in peer_ids:
                     _try_add_node(
@@ -4432,53 +4657,106 @@ def _build_ego_graph(
 
     else:
         # focus_kind == "episode": clean 3-column flow 0=focus episode -> 1=raw events -> 2=derived artifacts
-        ep_ev_rows = conn.execute(
-            f"""SELECT {_RAW_GRAPH_COLS_SQL}
-                FROM episode_events ee
-                JOIN raw_events r ON r.id = ee.raw_id
-                WHERE ee.episode_id = ? AND r.deleted = 0 {raw_priv_sql}
-                ORDER BY r.t_start ASC, r.id ASC""",
-            (focus_id,),
-        ).fetchall()
-        ep_raw_ids = [str(r["id"]) for r in ep_ev_rows]
-        ep_raw_map = {str(r["id"]): r for r in ep_ev_rows}
-
+        # Find cited raw events first via covering index joins (never hydrate 20k+ uncited rows).
         raw_to_mems: dict[str, list[str]] = defaultdict(list)
         raw_to_decs: dict[str, list[str]] = defaultdict(list)
-        if ep_raw_ids:
-            for r in _batched_fetch(
-                conn,
-                "SELECT memory_id, raw_id FROM memory_evidence WHERE raw_id IN ({ph})",
-                ep_raw_ids,
-            ):
-                raw_to_mems[str(r["raw_id"])].append(str(r["memory_id"]))
-            for r in _batched_fetch(
-                conn,
-                "SELECT decision_id, raw_id FROM decision_evidence WHERE raw_id IN ({ph})",
-                ep_raw_ids,
-            ):
-                raw_to_decs[str(r["raw_id"])].append(str(r["decision_id"]))
+        for r in conn.execute(
+            f"""SELECT me.memory_id, me.raw_id
+                FROM episode_events ee
+                CROSS JOIN memory_evidence me ON me.raw_id = ee.raw_id
+                CROSS JOIN raw_events r ON r.id = ee.raw_id
+                WHERE ee.episode_id = ? AND r.deleted = 0 {raw_priv_sql}""",
+            (focus_id,),
+        ).fetchall():
+            raw_to_mems[str(r["raw_id"])].append(str(r["memory_id"]))
+        for r in conn.execute(
+            f"""SELECT de.decision_id, de.raw_id
+                FROM episode_events ee
+                CROSS JOIN decision_evidence de ON de.raw_id = ee.raw_id
+                CROSS JOIN raw_events r ON r.id = ee.raw_id
+                WHERE ee.episode_id = ? AND r.deleted = 0 {raw_priv_sql}""",
+            (focus_id,),
+        ).fetchall():
+            raw_to_decs[str(r["raw_id"])].append(str(r["decision_id"]))
 
         # Prioritize raw events that actually ground >=1 memory/decision
         cited_raw_ids = sorted(
-            [rid for rid in ep_raw_ids if raw_to_mems.get(rid) or raw_to_decs.get(rid)],
+            set(raw_to_mems.keys()) | set(raw_to_decs.keys()),
             key=lambda rid: (-(len(raw_to_mems.get(rid, [])) + len(raw_to_decs.get(rid, []))), rid),
         )
-        uncited_raw_ids = [rid for rid in ep_raw_ids if rid not in set(cited_raw_ids)]
+        all_m_ids = sorted({mid for mids in raw_to_mems.values() for mid in mids})
+        all_d_ids = sorted({did for dids in raw_to_decs.values() for did in dids})
+        raw_cap = (
+            max(1, (node_budget - 1) // 2)
+            if (all_m_ids or all_d_ids)
+            else max(1, node_budget - 1)
+        )
+
+        ep_raw_map: dict[str, sqlite3.Row] = {}
+        if cited_raw_ids:
+            selected_raws = cited_raw_ids[:raw_cap]
+            if len(cited_raw_ids) > raw_cap:
+                truncated = True
+            ep_raw_map = {
+                str(r["id"]): r
+                for r in _batched_fetch(
+                    conn,
+                    f"SELECT {_RAW_GRAPH_COLS_SQL} FROM raw_events r WHERE r.id IN ({{ph}}) AND r.deleted = 0 {raw_priv_sql}",
+                    selected_raws,
+                )
+            }
+            selected_raws = [rid for rid in selected_raws if rid in ep_raw_map]
+            ep_ev_count = len(cited_raw_ids)
+        else:
+            # Bounded window via idx_raw_episode_time (zero full-episode load, zero TEMP B-TREE)
+            uncited_limit = raw_cap + 1
+            uncited_rows = conn.execute(
+                f"""SELECT {_RAW_GRAPH_COLS_SQL}
+                    FROM raw_events r
+                    WHERE r.episode_id = ? AND r.deleted = 0 {raw_priv_sql}
+                    ORDER BY r.t_start ASC
+                    LIMIT ?""",
+                (focus_id, uncited_limit),
+            ).fetchall()
+            if not uncited_rows:
+                uncited_rows = conn.execute(
+                    f"""SELECT {_RAW_GRAPH_COLS_SQL}
+                        FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id = ? AND r.deleted = 0 {raw_priv_sql}
+                        ORDER BY r.t_start ASC, r.id ASC
+                        LIMIT ?""",
+                    (focus_id, uncited_limit),
+                ).fetchall()
+            has_more_uncited = len(uncited_rows) > raw_cap
+            if has_more_uncited:
+                truncated = True
+            kept_uncited = sorted(
+                uncited_rows[:raw_cap], key=lambda r: (int(r["t_start"] or 0), str(r["id"]))
+            )
+            ep_raw_map = {str(r["id"]): r for r in kept_uncited}
+            selected_raws = [str(r["id"]) for r in kept_uncited]
+            if has_more_uncited and not enforce_agent_privacy:
+                ep_ev_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM episode_events WHERE episode_id = ?",
+                        (focus_id,),
+                    ).fetchone()[0]
+                )
+            else:
+                ep_ev_count = len(selected_raws)
 
         _try_add_node(
             _graph_node_episode(
                 focus_row,
                 column=0,
-                ev_count=len(cited_raw_ids) or len(ep_raw_ids),
+                ev_count=ep_ev_count,
                 redact_preview=redact_preview,
                 is_focus=True,
             )
         )
 
         # Fetch derived artifacts first so we can keep both cited raws and derived artifacts balanced
-        all_m_ids = sorted({mid for mids in raw_to_mems.values() for mid in mids})
-        all_d_ids = sorted({did for dids in raw_to_decs.values() for did in dids})
         m_rows_map = {
             str(r["id"]): r
             for r in _batched_fetch(
@@ -4492,12 +4770,8 @@ def _build_ego_graph(
             )
         }
 
-        # Add cited raws (or top uncited turns if episode has no derived artifacts yet)
-        selected_raws = cited_raw_ids if cited_raw_ids else uncited_raw_ids[: max(1, node_budget - 1)]
-        if len(cited_raw_ids) == 0 and len(uncited_raw_ids) > len(selected_raws):
-            truncated = True
+        # Add cited raws (or bounded uncited turns if episode has no derived artifacts yet)
         kept_ep_raws: set[str] = set()
-        raw_cap = max(1, (node_budget - 1) // 2) if (all_m_ids or all_d_ids) else (node_budget - 1)
         for rid in selected_raws:
             if len(kept_ep_raws) >= raw_cap:
                 truncated = True
@@ -4624,6 +4898,7 @@ def _build_ego_graph(
                 raw_ids=sorted(kept_ep_raws),
                 enforce_agent_privacy=enforce_agent_privacy,
                 redact_preview=redact_preview,
+                now=now,
             )
             new_peers = sorted(
                 {
@@ -4638,6 +4913,7 @@ def _build_ego_graph(
                     conn,
                     {pid: valid_peer_raws[pid] for pid in new_peers},
                     enforce_agent_privacy=enforce_agent_privacy,
+                    now=now,
                 )
                 for pid in new_peers:
                     _try_add_node(
