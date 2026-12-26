@@ -127,6 +127,26 @@ audit and owner trial. Its temporary cursor is valid only for the current run.
 
 Verify with `uv run pytest tests/test_context_stream.py tests/test_context_audit.py tests/test_raw_rebuild.py tests/test_hub_v2_api_mcp.py`.
 
+### Standalone macOS first launch (REC-301)
+
+The [native installer contract](../../native/RawMemoryApp/README.md) separates
+the embedded engine, the ad hoc preview and the regular external-engine app.
+In standalone mode, check the mounted volume and both loopback address families
+before setup. An existing service stays untouched. Only a healthy live child
+with matching PID, service, host mode and data directory may serve the WebView,
+collectors or approval watcher. Revoke access when the child exits.
+
+The welcome sample is disposable. Only explicit opt-in enables collectors
+and the desktop `--enable-collector-probes` flag for the current run.
+Channel status, forced refresh, the warehouse and voice inventory must skip
+source diagnostics without that flag. A window doctor can invoke System Events.
+Passive native status requests must also avoid permission probes.
+
+Run `uv run pytest tests/test_desktop_setup.py tests/test_standalone_release.py tests/test_r2_audit_native_release.py`
+and the relocated DMG check documented above. The native installation check
+requires a fresh private HOME and a kernel-assigned loopback port. It never
+launches the normal GUI or accesses the user's Keychain.
+
 ### Local session host (REC-310)
 
 The neutral `context_hub/session_host.py` protocol accepts only server-resolved

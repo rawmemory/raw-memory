@@ -139,8 +139,9 @@ def run_manual_workbench(argv: list[str]) -> int:
     """Run Workbench with plugin/knowledge schedulers, warmup and update checks disabled."""
     parser = argparse.ArgumentParser(prog="desktop_setup workbench")
     parser.add_argument("--data-dir", type=Path, default=None)
-    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--host", choices=("127.0.0.1",), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--enable-collector-probes", action="store_true")
     parser.add_argument("--results-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -159,6 +160,7 @@ def run_manual_workbench(argv: list[str]) -> int:
         data_dir,
         results_dir=args.results_dir,
         enable_plugin_scheduler=False,
+        allow_collector_probes=args.enable_collector_probes,
     )
     sys.stdout.write(
         f"Raw Memory Workbench running at http://{args.host}:{args.port} (data={data_dir})\n"

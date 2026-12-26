@@ -89,7 +89,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         if let route = pendingRoute, !route.isEmpty {
             context.coordinator.queuedRoute = route
         }
-        webView.load(Self.freshRequest(for: url))
+        if state.engine.canContactWorkbench {
+            webView.load(Self.freshRequest(for: url))
+        }
         return webView
     }
 
@@ -98,6 +100,10 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        guard state.engine.canContactWorkbench else {
+            webView.stopLoading()
+            return
+        }
         context.coordinator.onOpenPermissions = onOpenPermissions
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
@@ -114,6 +120,9 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "windowDrag")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "nativeAction")
     }
@@ -134,10 +143,11 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
         /// Strictly validate that a URL belongs to the configured local Workbench origin.
         private func isTrustedWorkbenchURL(_ candidate: URL?) -> Bool {
-            guard let u = candidate,
+            guard state.engine.canContactWorkbench, let u = candidate,
                   let scheme = u.scheme?.lowercased(), scheme == "http",
                   let host = u.host?.lowercased(), (host == "127.0.0.1" || host == "localhost")
             else { return false }
+            if EngineManager.isStandalone && host != "127.0.0.1" { return false }
             let actualPort = u.port ?? 80
             return actualPort == state.engine.port
         }
@@ -204,6 +214,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
 
         @MainActor
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard state.engine.canContactWorkbench else { return }
             let detail = "WKWebView WebContent process terminated unexpectedly"
             CrashAndFeedbackManager.shared.recordEvent(
                 event: "webview_process_terminated",
@@ -233,6 +244,10 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
+            guard state.engine.canContactWorkbench else {
+                decisionHandler(.cancel)
+                return
+            }
             let targetURL = navigationAction.request.url
             if navigationAction.targetFrame?.isMainFrame == true || navigationAction.targetFrame == nil {
                 if isTrustedWorkbenchURL(targetURL) {
@@ -670,7 +685,8 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if isSafeExternalURL(navigationAction.request.url), let target = navigationAction.request.url {
+            if state.engine.canContactWorkbench, isSafeExternalURL(navigationAction.request.url),
+               let target = navigationAction.request.url {
                 NSWorkspace.shared.open(target)
             }
             return nil
@@ -690,9 +706,14 @@ struct WorkbenchWindowView: View {
         URL(string: "http://127.0.0.1:\(state.engine.port)/?native=1") ?? state.engine.baseURL
     }
 
+    private var canDisplayWorkbench: Bool {
+        if EngineManager.isStandalone { return state.engineOnline && state.engine.canContactWorkbench }
+        return state.engineOnline || hasMountedWebView
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
-            if state.engineOnline || hasMountedWebView {
+            if canDisplayWorkbench {
                 WorkbenchWebViewRepresentable(
                     url: nativeURL,
                     reloadToken: reloadToken,
@@ -708,7 +729,14 @@ struct WorkbenchWindowView: View {
                 .onAppear { hasMountedWebView = true }
             }
 
-            if !state.engineOnline && !hasMountedWebView {
+            if EngineManager.isStandalone && !canDisplayWorkbench {
+                StandaloneLaunchView(
+                    port: state.engine.port, busy: state.standalonePortBusy,
+                    missingRuntime: state.engine.runtimeBin("python3.12") == nil,
+                    restarting: state.isRestartingEngine,
+                    onRetry: state.restartEngineNow
+                )
+            } else if !state.engineOnline && !hasMountedWebView {
                 VStack(spacing: 14) {
                     ProgressView()
                         .controlSize(.regular)

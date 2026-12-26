@@ -325,6 +325,7 @@ def test_bundle_must_contain_matching_engine_and_native_version(release, tmp_pat
     release.check_bundle(app, TAG)
     for changes in (
         dict(CFBundleVersion="5008"),
+        dict(CFBundleVersion="5010"),
         dict(CFBundleShortVersionString="0.4.0"),
         dict(RawMemoryEmbeddedEngine=False),
         dict(CFBundleIdentifier="app.rawmemory.desktop.preview"),
@@ -336,6 +337,26 @@ def test_bundle_must_contain_matching_engine_and_native_version(release, tmp_pat
     metadata.write_text("Name: context-instrumentality\nVersion: 0.5.0b8\n")
     with pytest.raises(RuntimeError, match="Stale"):
         release.check_bundle(app, TAG)
+
+
+@pytest.mark.parametrize("bundle,protocol", [
+    ("app.rawmemory.desktop.preview", None),
+    ("app.rawmemory.desktop.standalone", 2),
+    ("app.rawmemory.desktop", 1),
+])
+def test_unknown_native_protocol_never_falls_through_to_gui(release, tmp_path, monkeypatch, bundle, protocol):
+    verifier = importlib.import_module("verify_standalone")
+    app = tmp_path / release.APP
+    (app / "Contents").mkdir(parents=True)
+    info = {"CFBundleIdentifier": bundle, "RawMemoryEmbeddedEngine": True}
+    if protocol is not None:
+        info["RawMemoryInstallationCheck"] = protocol
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    monkeypatch.setattr(
+        verifier.subprocess, "run", lambda *a, **kw: pytest.fail("An incompatible app must never launch")
+    )
+    with pytest.raises(RuntimeError, match="isolated native"):
+        verifier.check_native(app)
 
 
 def test_receipt_requires_byte_identical_public_asset(release, tmp_path, monkeypatch):
