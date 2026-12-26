@@ -41,11 +41,11 @@ MANUAL = f"{QUERY} receipt location"
 COMBINED = f"{QUERY} signoff checklist"
 
 
-def _rollout(directory, number, at, text):
+def _rollout(directory, number, at, text, *, identified=True):
     session = f"c0ffeeaa-1111-2222-3333-{number:012d}"
     path = directory / f"rollout-{session}.jsonl"
     messages = [
-        ("session_meta", {"id": session}),
+        ("session_meta", {"id": session, **({"source": "cli"} if identified else {})}),
         ("event_msg", {"type": "user_message", "message": text}),
         ("event_msg", {"type": "agent_message", "message": "I will check the review procedure."}),
     ]
@@ -143,10 +143,13 @@ def library(tmp_path, monkeypatch):
         yield data, client, agent, cli, server
 
 
-def _capture(data, client, agent, cli):
+def _capture(data, client, agent, cli, *, identified=True):
     now = int(time.time() * 1000)
     at = now - 30 * 60_000
-    files = (_rollout(data.parent, 1, at, ORIGINAL), _rollout(data.parent, 2, at - 3_600_000, SECOND))
+    files = (
+        _rollout(data.parent, 1, at, ORIGINAL, identified=identified),
+        _rollout(data.parent, 2, at - 3_600_000, SECOND),
+    )
     args = ("import-chat", "--source", "codex", "--project", PROJECT, *files)
     assert cli(*args, collector=True)["created"] == 4
     duplicate = cli(*args, collector=True)
@@ -160,6 +163,8 @@ def _capture(data, client, agent, cli):
     assert len(all_events) == 5
     by_body = {e["content"]["text"]: e for e in all_events}
     first, second = by_body[ORIGINAL], by_body[SECOND]
+    assert first["actor"] == ("self" if identified else "unknown")
+    assert second["actor"] == "self"
     assert first["t_start"] == at + 1 and first["project"] == second["project"] == PROJECT
     assert first["context"]["session_id"] != second["context"]["session_id"]
     assert first["episode_id"] != second["episode_id"]
@@ -302,3 +307,17 @@ async def _exercise(library):
 
 def test_capture_to_agent_then_withdrawal(library):
     asyncio.run(asyncio.wait_for(_exercise(library), timeout=90))
+
+
+def test_unidentified_session_is_archived_without_attributing_a_decision(library):
+    """Identical words without a trusted session source cannot establish adoption."""
+    data, client, agent, cli, _ = library
+    first, *_ = _capture(data, client, agent, cli, identified=False)
+    with _model(first) as endpoint:
+        cli("dream", "config", "--openai-base-url", endpoint, "--openai-model", "acceptance")
+        run = cli("dream", "run", "--runner", "openai_compat", "--trigger", "scheduled", "--force")
+        assert run["status"] == "succeeded"
+        assert run["run"]["decisions_added"] == run["run"]["memories_added"] == 0
+    pack = cli("recall", QUERY, "--project", PROJECT, "--budget", "2500", "--json")
+    assert DECISION not in str(pack) and AUTO not in str(pack)
+    assert ORIGINAL in client.get(f"/api/v2/events/{first['id']}", headers=agent).text

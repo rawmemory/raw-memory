@@ -32,7 +32,8 @@ def test_knowledge_briefs_do_not_appear_in_process_arguments(kind, read_only):
     assert all(secret not in arg for arg in argv)
     if kind == "agy":
         assert "--no-server" in argv and "--disable-slash-commands" in argv
-        assert ("--sandbox" in argv) == read_only
+        assert "--sandbox" in argv
+        assert argv[argv.index("--mode") + 1] == ("plan" if read_only else "accept-edits")
 
 
 def test_headless_invocation_isolated_from_shared_server_and_personal_integrations(tmp_path, monkeypatch):
