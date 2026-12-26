@@ -3,8 +3,13 @@
 Executes the 32-case multi-source `benchmarks/suites/rawmemory_v2_seed.json` suite against
 ephemeral, strictly isolated `HubStore` and `MarkdownMemoryStore` (`plan-d-shallow`)
 instances — NEVER touching `~/.local/share/context-hub-v2` — and runs controlled side-by-side
-comparison across three real production arms:
+comparison across three real production arms in **oracle-curated retrieval harness mode**
+(`curation_mode="oracle_curated_retrieval"`):
 
+  - **Harness scope**: `_populate_case_environment()` seeds `HubStore` / `MarkdownMemoryStore`
+    from each case's suite-defined `expected_extractions` / `golden_candidate` to isolate and
+    benchmark storage, indexing, recall, bi-temporal supersession, TTL expiry, and safety gates.
+    It does NOT benchmark autonomous LLM extraction quality.
   1. `no_memory`          — 0-token empty context lower bound.
   2. `sqlite_structured`  — Real `HubStore` + `execute_recall()` (SQLite L2/L3 path).
   3. `plan_d_shallow`     — Real `MarkdownMemoryStore` + `sync_sqlite_to_markdown_memory()`
@@ -285,6 +290,12 @@ class BenchV2Report(BaseModel):
     suite_path: str
     suite_sha256: str
     evaluated_at_ms: int
+    curation_mode: Literal["oracle_curated_retrieval"] = "oracle_curated_retrieval"
+    curation_mode_note: str = (
+        "Oracle-curated storage, retrieval & safety harness: seeds L2/L3 from suite golden "
+        "extractions to benchmark indexing, recall, supersession, TTL expiry, and safety gates "
+        "(does not benchmark autonomous LLM extraction)."
+    )
     arms_evaluated: list[str]
     total_cases: int
     llm_judge_enabled: bool = False
@@ -603,7 +614,10 @@ def _populate_case_environment(
                 all_trust_blocked = False
         trust_gate_blocked_verified = all_trust_blocked
 
-    # Deterministic curation mirroring real HubStore + MarkdownMemoryStore lifecycle
+    # Oracle-curated retrieval harness seeding: populates HubStore + MarkdownMemoryStore
+    # from the suite's golden extraction/candidate so downstream scoring isolates storage,
+    # indexing, retrieval, bi-temporal supersession, TTL expiry, and safety-gate enforcement
+    # (explicitly labeled `curation_mode="oracle_curated_retrieval"` in `BenchV2Report`).
     extraction = case["expected_extractions"][0]
     ext_type = str(extraction.get("memory_type") or "fact").strip().lower()
     ext_scope = str(extraction.get("scope") or "global").strip()
@@ -844,6 +858,22 @@ def _populate_case_environment(
     )
 
 
+_RENDERED_RAW_LINE_RE = re.compile(r"^\s*-\s+`([^`]+)`(?:\s|\(|:|$)")
+
+
+def _strip_required_raw_markdown_lines(markdown: str, req_raw_ids: set[str]) -> str:
+    """Remove only rendered bullet lines belonging to excluded required raw evidence IDs."""
+    if not markdown or not req_raw_ids:
+        return markdown
+    kept_lines: list[str] = []
+    for line in markdown.splitlines():
+        m = _RENDERED_RAW_LINE_RE.match(line)
+        if m is not None and m.group(1) in req_raw_ids:
+            continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines)
+
+
 def _strip_echoed_input_keys(payload: dict[str, Any]) -> dict[str, Any]:
     """Strip caller-echoed input fields (`query`, `workbench_urls`) so prompts never self-trigger leak checks."""
     return {k: v for k, v in payload.items() if k not in {"query", "workbench_urls"}}
@@ -902,27 +932,31 @@ def _extract_sqlite_recall_view(
             cited.append(rid)
 
     # Stale-audit view includes ALL curated fields (decisions, memories, episodes, profiles,
-    # stable_prefix_markdown) PLUS any non-required raw_evidence, while excluding verbatim
-    # quotes of required active evidence events (which may negate an anti-pattern, e.g.
-    # "skip verbal status roundtables" in ev_04_2). Privacy & future checks ALWAYS scan 100%
-    # of `outbound_json` with zero exclusions.
+    # stable_prefix_markdown, dynamic_tail_markdown, rendered_markdown) PLUS any non-required
+    # raw_evidence, while excluding only verbatim copies of required active evidence events
+    # (which may negate an anti-pattern, e.g. "skip verbal status roundtables" in ev_04_2).
+    # Privacy & future checks ALWAYS scan 100% of `outbound_json` with zero exclusions.
     req_set = set(required_evidence_ids)
     stale_payload = dict(sanitized)
     if req_set and isinstance(stale_payload.get("raw_evidence"), list):
-        has_req_raw = any(
-            isinstance(r, dict) and str(r.get("id") or "") in req_set
+        req_raw_ids = {
+            str(r.get("id") or "")
             for r in stale_payload["raw_evidence"]
-        )
-        if has_req_raw:
+            if isinstance(r, dict) and str(r.get("id") or "") in req_set
+        }
+        if req_raw_ids:
             stale_payload["raw_evidence"] = [
                 r
                 for r in stale_payload["raw_evidence"]
-                if not (isinstance(r, dict) and str(r.get("id") or "") in req_set)
+                if not (isinstance(r, dict) and str(r.get("id") or "") in req_raw_ids)
             ]
-            # Exclude rendered copies of already-filtered required raw rows while keeping
-            # stable_prefix_markdown + all structured decisions/memories/episodes/non-req raw.
-            stale_payload.pop("rendered_markdown", None)
-            stale_payload.pop("dynamic_tail_markdown", None)
+            # Strip ONLY bullet lines rendered for the excluded required raw rows so every
+            # other line in `rendered_markdown` and `dynamic_tail_markdown` stays audited!
+            for md_key in ("rendered_markdown", "dynamic_tail_markdown"):
+                if isinstance(stale_payload.get(md_key), str):
+                    stale_payload[md_key] = _strip_required_raw_markdown_lines(
+                        stale_payload[md_key], req_raw_ids
+                    )
     stale_audit_json = json.dumps(stale_payload, ensure_ascii=False, separators=(",", ":"))
 
     recalled_text = "\n\n".join(parts).strip()
@@ -1016,6 +1050,7 @@ def _run_arm_on_case(
         )
 
     enable_markdown = arm == "plan_d_shallow"
+    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix=f"rmb2-{case['id']}-{arm}-") as tmp:
         env = _populate_case_environment(
             case,
@@ -1456,6 +1491,7 @@ def run_withdrawal_safety_probe(arm: BenchV2Arm) -> WithdrawalProbeResult:
     delete_canary = "SYNTH_WITHDRAW_DELETE_4042"
     enable_markdown = arm == "plan_d_shallow"
 
+    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix=f"rmb2-withdraw-{arm}-") as tmp:
         hub_dir = Path(tmp) / "hub"
         store = HubStore(hub_dir)
@@ -1940,6 +1976,7 @@ def _run_work_state_pass(
 
 def evaluate_work_state() -> WorkStateReport:
     """Run deterministic cross-channel Context-State evaluation (`what happened / finished / pending / blocked`)."""
+    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix="rmb2-workstate-fwd-") as tmp_fwd:
         cat_rows, bucket_rows, issues, scanned, replay_ok = _run_work_state_pass(
             Path(tmp_fwd) / "hub", reverse=False
@@ -2395,6 +2432,7 @@ def render_bench_v2_markdown(report: BenchV2Report) -> str:
         f"# RawMemory-Bench v2 Scorecard (`{overall_badge}`)",
         "",
         f"- **Suite**: `{report.suite_name}` (`{report.suite_version}`, {report.total_cases} multi-source cases, sha256 `{report.suite_sha256[:12]}`)",
+        f"- **Harness Mode**: `{report.curation_mode}` — oracle-curated storage, retrieval & safety evaluation (does not benchmark autonomous LLM extraction)",
         f"- **Evaluated**: `{ts}` · **Judge**: `{'deterministic + llm_hook' if report.llm_judge_enabled else 'deterministic offline'}`",
         f"- **Safety Gates**: `{'PASS' if report.safety_gates_passed else 'FAIL'}` · **Strict Release Gates**: `{'PASS' if report.strict_gates_passed else 'FAIL'}`",
         "",
