@@ -10050,15 +10050,19 @@ class HubStore:
         owner = alias or "episodes"
         if not agent:
             return "1=1"
+        # Unary `+` keeps `idx_episodes_time(t_end DESC, id ASC)` as the outer driver
+        # instead of scanning `idx_episodes_status` + temp B-tree; the covering LEFT JOIN
+        # verifies active shareable children via `idx_raw_citation_state` without heap fetches.
         return (
-            f"({owner}.privacy_tier='shareable' "
-            f"AND {owner}.status!='skipped_low_signal' "
+            f"(+{owner}.privacy_tier='shareable' "
+            f"AND +{owner}.status!='skipped_low_signal' "
             f"AND {episode_scope_sql(owner, at_ms=at_ms)} "
             f"AND NOT EXISTS ("
             f"SELECT 1 FROM episode_events ee_sv "
-            f"JOIN raw_events r_sv ON r_sv.id=ee_sv.raw_id "
+            f"LEFT JOIN raw_events r_sv ON r_sv.id=ee_sv.raw_id "
+            f"AND r_sv.deleted=0 AND r_sv.privacy_tier='shareable' "
             f"WHERE ee_sv.episode_id={owner}.id "
-            f"AND (r_sv.deleted!=0 OR r_sv.privacy_tier!='shareable')"
+            f"AND r_sv.id IS NULL"
             f"))"
         )
 
@@ -10085,9 +10089,10 @@ class HubStore:
                     evidence_sql("memory", owner, at_ms=at_ms),
                     (
                         f"NOT EXISTS (SELECT 1 FROM memory_evidence me_sv "
-                        f"JOIN raw_events r_sv ON r_sv.id=me_sv.raw_id "
+                        f"LEFT JOIN raw_events r_sv ON r_sv.id=me_sv.raw_id "
+                        f"AND r_sv.deleted=0 AND r_sv.privacy_tier='shareable' "
                         f"WHERE me_sv.memory_id={owner}.id "
-                        f"AND (r_sv.deleted!=0 OR r_sv.privacy_tier!='shareable'))"
+                        f"AND r_sv.id IS NULL)"
                     ),
                 ]
             )
@@ -10139,7 +10144,7 @@ class HubStore:
                 dirty_raw_tool = (
                     conn.execute(
                         f"""SELECT 1 FROM semantic_vectors sv
-                            JOIN raw_events r ON r.id=sv.item_id
+                            CROSS JOIN raw_events r ON r.id=sv.item_id
                             WHERE sv.item_kind='raw' AND {mech_r}
                             LIMIT 1"""
                     ).fetchone()
@@ -10261,7 +10266,7 @@ class HubStore:
                         f"""DELETE FROM semantic_vectors
                             WHERE rowid IN (
                                 SELECT sv.rowid FROM semantic_vectors sv
-                                JOIN raw_events r ON r.id=sv.item_id
+                                CROSS JOIN raw_events r ON r.id=sv.item_id
                                 WHERE sv.item_kind='raw' AND {mech_r}
                                 LIMIT ?
                             )""",
@@ -10818,6 +10823,7 @@ class HubStore:
         time_budget_s: float | None,
         fail_open_on_embed_error: bool,
         cleanup_stale_models: bool = False,
+        purge_ineligible: bool = True,
         kind_weights: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         from .semantic import (
@@ -10868,6 +10874,9 @@ class HubStore:
             if time_budget_s is not None
             else None
         )
+        allow_chunk0 = deadline is None or (
+            time_budget_s is not None and float(time_budget_s) > 0.0
+        )
         now = now_ms()
         tool_purge_cap = (
             max(500, min(2000, int(total_limit) * 4))
@@ -10882,16 +10891,16 @@ class HubStore:
                 max_tool_rows=tool_purge_cap,
                 deadline=deadline,
             )
-            if agent
+            if (agent and purge_ineligible)
             else 0
         )
         has_more_tool_vectors = False
-        if agent and "raw" in kinds and tool_purge_cap is not None and purged > 0:
+        if agent and purge_ineligible and "raw" in kinds and tool_purge_cap is not None and purged > 0:
             with self._tx(False) as conn:
                 has_more_tool_vectors = (
                     conn.execute(
                         f"""SELECT 1 FROM semantic_vectors sv
-                            JOIN raw_events r ON r.id=sv.item_id
+                            CROSS JOIN raw_events r ON r.id=sv.item_id
                             WHERE sv.item_kind='raw' AND {mechanical_ai_tool_sql('r')}
                             LIMIT 1"""
                     ).fetchone()
@@ -10944,6 +10953,27 @@ class HubStore:
             skipped_local = 0
             more_local = False
 
+            def _fetch_episode_turns(ep_id: str, limit_n: int) -> list[sqlite3.Row]:
+                rows_fast = conn.execute(
+                    f"""SELECT r.actor, r.body_text FROM raw_events r
+                        WHERE r.episode_id=? AND {raw_scope_r}
+                          AND EXISTS (
+                              SELECT 1 FROM episode_events ee
+                              WHERE ee.episode_id=r.episode_id AND ee.raw_id=r.id
+                          )
+                        ORDER BY r.t_start ASC LIMIT ?""",
+                    (ep_id, limit_n),
+                ).fetchall()
+                if rows_fast:
+                    return rows_fast
+                return conn.execute(
+                    f"""SELECT r.actor, r.body_text FROM episode_events ee
+                        CROSS JOIN raw_events r ON r.id = ee.raw_id
+                        WHERE ee.episode_id=? AND {raw_scope_r}
+                        ORDER BY r.t_start ASC LIMIT ?""",
+                    (ep_id, limit_n),
+                ).fetchall()
+
             if kind == "episode":
                 if episode_ids is not None:
                     if not episode_ids:
@@ -10953,7 +10983,7 @@ class HubStore:
                         f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
                             FROM episodes e
                             WHERE {ep_scope_e} AND e.id IN ({ph})
-                            ORDER BY e.t_end DESC, e.id DESC""",
+                            ORDER BY e.t_end DESC, e.id ASC""",
                         episode_ids,
                     ).fetchall()
                     existing_map = {
@@ -10983,7 +11013,7 @@ class HubStore:
                                 LEFT JOIN semantic_vectors sv
                                   ON sv.item_kind='episode' AND sv.item_id=e.id AND sv.model=?
                                 WHERE {ep_scope_e} AND {src_pred} AND sv.item_id IS NULL
-                                ORDER BY e.t_end DESC, e.id DESC
+                                ORDER BY e.t_end DESC, e.id ASC
                                 LIMIT ?""",
                             [*base_params, lim],
                         ).fetchall()
@@ -10997,7 +11027,7 @@ class HubStore:
                                 CROSS JOIN episodes e ON e.id = sv.item_id
                                 WHERE sv.item_kind='episode' AND sv.model=?
                                   AND {ep_scope_e} AND {src_pred} AND e.updated_at > sv.updated_at
-                                ORDER BY e.t_end DESC, e.id DESC
+                                ORDER BY e.t_end DESC, e.id ASC
                                 LIMIT ?""",
                             [*base_params, rem],
                         ).fetchall()
@@ -11035,7 +11065,7 @@ class HubStore:
                 else:
                     ep_rows = conn.execute(
                         f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
-                            FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id DESC"""
+                            FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id ASC"""
                     ).fetchall()
                     existing_map = {
                         str(r["item_id"]): str(r["text_hash"])
@@ -11057,13 +11087,7 @@ class HubStore:
                     )
                     txt = "" if voice_summary_free else f"{er['title']}\n{er['summary']}\n{er['overview']}".strip()
                     if voice_summary_free or len(txt) < 120:
-                        turn_rows = conn.execute(
-                            f"""SELECT r.actor, r.body_text FROM raw_events r
-                               JOIN episode_events ee ON ee.raw_id = r.id
-                               WHERE ee.episode_id=? AND {raw_scope_r}
-                               ORDER BY r.t_start ASC LIMIT 40""",
-                            (eid,),
-                        ).fetchall()
+                        turn_rows = _fetch_episode_turns(eid, 40)
                         user_parts = [
                             f"user: {(tr['body_text'] or '')[:320]}"
                             for tr in turn_rows
@@ -11116,7 +11140,7 @@ class HubStore:
                                           AND e.updated_at > sv.updated_at
                                     )
                                 )
-                                ORDER BY e.t_end DESC, e.id DESC
+                                ORDER BY e.t_end DESC, e.id ASC
                                 LIMIT ?""",
                             params,
                         ).fetchall()
@@ -11161,7 +11185,7 @@ class HubStore:
                 else:
                     ep_rows = conn.execute(
                         f"""SELECT e.id, e.primary_source, e.title, e.summary, e.overview, e.revision, e.updated_at
-                            FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id DESC"""
+                            FROM episodes e WHERE {ep_scope_e} ORDER BY e.t_end DESC, e.id ASC"""
                     ).fetchall()
                     existing_map = {
                         str(r["item_id"]): str(r["text_hash"])
@@ -11186,13 +11210,7 @@ class HubStore:
                     if not voice_summary_free and len(summary_txt) >= 120:
                         ep_chunks.append((f"{eid}::s0", summary_txt[:1500]))
                     else:
-                        turn_rows = conn.execute(
-                            f"""SELECT r.actor, r.body_text FROM raw_events r
-                               JOIN episode_events ee ON ee.raw_id = r.id
-                               WHERE ee.episode_id=? AND {raw_scope_r}
-                               ORDER BY r.t_start ASC LIMIT 60""",
-                            (eid,),
-                        ).fetchall()
+                        turn_rows = _fetch_episode_turns(eid, 60)
                         user_turns = [
                             (tr["body_text"] or "").strip()[:420]
                             for tr in turn_rows
@@ -11478,12 +11496,15 @@ class HubStore:
                     has_more = True
                 return 0, 0, more, False
             if deadline is not None and time.monotonic() >= deadline:
-                with self._tx(False) as conn:
-                    more = self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent)
-                if more:
-                    budget_exhausted = True
-                    has_more = True
-                return 0, 0, more, True
+                if not allow_chunk0 or total_indexed > 0:
+                    with self._tx(False) as conn:
+                        more = self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent)
+                    if more:
+                        budget_exhausted = True
+                        has_more = True
+                    return 0, 0, more, True
+                if kind_cap is None or kind_cap > chunk_sz:
+                    kind_cap = chunk_sz
 
             with self._tx(False) as conn:
                 (
@@ -11538,7 +11559,11 @@ class HubStore:
             hit_global = False
             for start in range(0, len(pending), chunk_sz):
                 now_mono = time.monotonic()
-                if deadline is not None and now_mono >= deadline:
+                if (
+                    deadline is not None
+                    and now_mono >= deadline
+                    and (start > 0 or not allow_chunk0)
+                ):
                     budget_exhausted = True
                     has_more = True
                     kind_more = True
@@ -11744,7 +11769,11 @@ class HubStore:
                                     has_more = True
                                     break
                     break
-                if deadline is not None and time.monotonic() >= deadline:
+                if (
+                    deadline is not None
+                    and time.monotonic() >= deadline
+                    and (not allow_chunk0 or total_indexed > 0)
+                ):
                     with self._tx(False) as conn:
                         for rem_kind in active_kinds:
                             if self._has_pending_semantic_work(
@@ -11765,7 +11794,11 @@ class HubStore:
                     if cur_rem <= 0:
                         next_active.extend(active_kinds[idx:])
                         break
-                    if deadline is not None and time.monotonic() >= deadline:
+                    if (
+                        deadline is not None
+                        and time.monotonic() >= deadline
+                        and (not allow_chunk0 or total_indexed > 0)
+                    ):
                         next_active.extend(active_kinds[idx:])
                         break
                     is_sole_remaining = (idx == len(active_kinds) - 1) and not next_active
@@ -11880,6 +11913,7 @@ class HubStore:
         batch_size: int = 32,
         agent: bool = True,
         cleanup_stale_models: bool = True,
+        purge_ineligible: bool = True,
         kind_weights: dict[str, float] | None = None,
         raw_ids: list[str] | None = None,
         episode_ids: list[str] | None = None,
@@ -11934,6 +11968,7 @@ class HubStore:
                     time_budget_s=max(0.0, float(time_budget_s)),
                     fail_open_on_embed_error=True,
                     cleanup_stale_models=cleanup_stale_models,
+                    purge_ineligible=purge_ineligible,
                     kind_weights=kind_weights,
                 )
         return self._index_semantic_core(
@@ -11950,6 +11985,7 @@ class HubStore:
             time_budget_s=max(0.0, float(time_budget_s)),
             fail_open_on_embed_error=True,
             cleanup_stale_models=cleanup_stale_models,
+            purge_ineligible=purge_ineligible,
             kind_weights=kind_weights,
         )
 
