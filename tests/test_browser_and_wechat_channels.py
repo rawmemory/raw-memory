@@ -1041,15 +1041,22 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
     assert ev_id in tl_person["items"][0]["evidence_ids"]
 
     # 3. Inline annotation: reclassify memory, set ephemeral expiry, toggle privacy, update tags & note
+    blocked = client.post(
+        "/api/timeline/memory/annotate",
+        json={"artifact_type": "memory", "target_id": pref_id, "expected_sha256": r_pref.json()["sha256"],
+              "privacy_tier": "local_only"},
+    )
+    assert blocked.status_code == 403
     r_ann = client.post(
         "/api/timeline/memory/annotate",
         json={
             "artifact_type": "memory",
             "target_id": pref_id,
+            "expected_sha256": r_pref.json()["sha256"],
             "kind": "commitment",
             "scope": "ephemeral",
             "expires_in_days": 7,
-            "privacy_tier": "local_only",
+            "privacy_tier": "redacted",
             "tags": ["高优", "验收"],
             "note": "本周优先落实交互细节",
         },
@@ -1059,7 +1066,7 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
     assert len(tl_com["items"]) == 1
     item_com = tl_com["items"][0]
     assert item_com["id"] == pref_id
-    assert item_com["effective_scope"]["privacy_tier"] == "local_only"
+    assert item_com["effective_scope"]["privacy_tier"] == "redacted"
     assert item_com["effective_scope"]["scope_type"] == "ephemeral"
     assert item_com["tags"] == ["高优", "验收"]
     assert item_com["feedback"]["note"] == "本周优先落实交互细节"
@@ -1070,6 +1077,7 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
         json={
             "artifact_type": "decision",
             "target_id": dec_id,
+            "expected_sha256": r_dec.json()["sha256"],
             "body": "采用方案 B 三栏布局，并直接在今日时间流卡片上支持行内标注与反馈。",
             "note": "补充标注反馈闭环",
         },
@@ -1082,7 +1090,8 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
     # 5. Closed-loop feedback: over_extrapolated -> needs_review, noise -> hidden, restore -> active again
     r_over = client.post(
         "/api/timeline/memory/feedback",
-        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "over_extrapolated", "note": "步骤漏了签名校验"},
+        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "over_extrapolated",
+              "expected_sha256": r_wf.json()["sha256"], "note": "步骤漏了签名校验"},
     )
     assert r_over.status_code == 200
     assert r_over.json()["action_applied"] == "quarantined_needs_review"
@@ -1091,14 +1100,16 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
 
     r_ok = client.post(
         "/api/timeline/memory/feedback",
-        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "accurate"},
+        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "accurate",
+              "expected_sha256": r_over.json()["sha256"]},
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["action_applied"] == "verified"
 
     r_noise = client.post(
         "/api/timeline/memory/feedback",
-        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "noise", "note": "测试噪点"},
+        json={"artifact_type": "memory", "target_id": wf_id, "verdict": "noise", "note": "测试噪点",
+              "expected_sha256": r_ok.json()["sha256"]},
     )
     assert r_noise.status_code == 200
     assert r_noise.json()["action_applied"] == "deleted"
@@ -1109,7 +1120,7 @@ def test_timeline_memory_types_annotation_and_closed_loop_feedback(tmp_path: Pat
 
     r_rest = client.post(
         "/api/timeline/memory/restore",
-        json={"artifact_type": "memory", "target_id": wf_id},
+        json={"artifact_type": "memory", "target_id": wf_id, "expected_sha256": r_noise.json()["sha256"]},
     )
     assert r_rest.status_code == 200
     tl_wf_back = client.get("/api/timeline/memory?range=today&kind=workflow").json()

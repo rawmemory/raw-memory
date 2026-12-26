@@ -831,7 +831,7 @@ def test_plugin_v2_privacy_toggle_rules_seed_and_conformance(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 # 9. source_event_promote, chat_distill_commit & session policy atomic sync
 # ---------------------------------------------------------------------------
-def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path) -> None:
+def test_promote_and_distill_need_explicit_raw_grant_before_expand(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub_prom"
     store = HubStore(hub_dir)
     ts = now_ms() - 30_000
@@ -862,7 +862,7 @@ def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path)
 
     client = TestClient(create_workbench_app(hub_dir))
 
-    # 1. source_event_promote with promote_evidence=True upgrades backing raw event -> expand_evidence succeeds!
+    # 1. Saving a card never changes a source grant, even on a legacy client request.
     r_p = client.post(
         "/api/channels/source/event/promote",
         json={
@@ -876,14 +876,19 @@ def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path)
             "promote_evidence": True,
         },
     )
+    assert r_p.status_code == 403
+    grant = client.post("/api/channels/source/event/privacy", json={"event_id": ev_prom, "tier": "shareable"})
+    assert grant.status_code == 200
+    r_p = client.post("/api/channels/source/event/promote", json=json.loads(r_p.request.content))
     assert r_p.status_code == 200
     assert r_p.json()["privacy_tier"] == "shareable"
     mem_id_1 = r_p.json()["id"]
     expanded_1 = execute_expand(store, item_id=mem_id_1, kind="memory", level="raw")
     assert expanded_1["record"]["id"] == mem_id_1
-    assert expanded_1["record"]["evidence"][0]["id"] == ev_prom
+    assert expanded_1["evidence_ids"] == [ev_prom]
+    assert expanded_1["evidence"][0]["record"]["id"] == ev_prom
 
-    # 2. chat_distill_commit creating shareable memory from local_only evidence upgrades evidence -> ZERO 404 on expand!
+    # 2. Chat distillation requires the same explicit grant, then expansion follows the card citation.
     r_d = client.post(
         "/api/channels/chat/distill",
         json={
@@ -900,11 +905,16 @@ def test_promote_and_distill_upgrade_evidence_without_expand_404(tmp_path: Path)
             ]
         },
     )
+    assert r_d.status_code == 403
+    grant = client.post("/api/channels/source/event/privacy", json={"event_id": ev_dist, "tier": "shareable"})
+    assert grant.status_code == 200
+    r_d = client.post("/api/channels/chat/distill", json=json.loads(r_d.request.content))
     assert r_d.status_code == 200
     dec_id = r_d.json()["created"][0]["id"]
     expanded_2 = execute_expand(store, item_id=dec_id, kind="decision", level="raw")
     assert expanded_2["record"]["id"] == dec_id
-    assert expanded_2["record"]["evidence"][0]["id"] == ev_dist
+    assert expanded_2["evidence_ids"] == [ev_dist]
+    assert expanded_2["evidence"][0]["record"]["id"] == ev_dist
 
     # 3. Session revoke via chat/allowlist routes through update_raw_privacy and cleans entity_edges
     r_rev = client.post(

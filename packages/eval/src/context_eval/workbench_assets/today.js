@@ -1556,6 +1556,11 @@ function findTimelineItem(id) {
   return list.find(x => x.id === id) || null;
 }
 
+function timelineVersion(id) {
+  const item = findTimelineItem(id);
+  return item && item.sha256 ? { expected_sha256: item.sha256 } : {};
+}
+
 function setTimelineRange(r) {
   STATE.timelineRange = r;
   loadTimeline();
@@ -1610,6 +1615,7 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
       body: JSON.stringify({
         artifact_type: artifactType,
         target_id: id,
+        ...timelineVersion(id),
         verdict,
         note,
         apply_action: true,
@@ -1648,6 +1654,7 @@ async function quickTogglePrivacy(id, artifactType, currentTier) {
       body: JSON.stringify({
         artifact_type: artifactType,
         target_id: id,
+        ...timelineVersion(id),
         privacy_tier: nextTier,
       }),
     });
@@ -1676,6 +1683,7 @@ async function saveCardAnnotation(id, artifactType) {
   const payload = {
     artifact_type: artifactType,
     target_id: id,
+    ...timelineVersion(id),
     title: title || undefined,
     body: body || undefined,
     scope: scope || undefined,
@@ -1802,7 +1810,7 @@ async function restoreTimelineItem(id, artifactType) {
     const res = await fetch("/api/timeline/memory/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artifact_type: artifactType, target_id: id }),
+      body: JSON.stringify({ artifact_type: artifactType, target_id: id, ...timelineVersion(id) }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "恢复失败");
@@ -1822,6 +1830,7 @@ const TODAY_PULSE_STATE = {
   filterUserChosen: false,
   feedLimit: 15,
   editingRowKey: "",
+  editingSha256: "",
   editDraft: "",
   editPreviewMode: "edit",
   expandedBodyKeys: {},
@@ -2392,6 +2401,7 @@ function _homeHumanTitle(rawTitle, body) {
 function _homeVisibilityText(privacy, topoModel, project) {
   if (privacy === "local_only") return "已排除（历史）";
   if (topoModel && topoModel.localPaused) return "已暂停对 Agent 生效";
+  if (privacy === "redacted") return "仅脱敏内容可用";
   const names = (topoModel && Array.isArray(topoModel.connectedNames)) ? topoModel.connectedNames : [];
   if (names.length > 0) {
     const shown = names.slice(0, 2).join(" · ");
@@ -2442,10 +2452,11 @@ function _collectHomeFeedState() {
         ? String(it.evidence_previews[0].source)
         : "";
       const primarySource = String(it.primary_source || previewSrc || "").trim();
-      const privacy = (it.privacy === "local_only" || it.privacy_tier === "local_only") ? "local_only" : "shareable";
+      const privacy = it.privacy_tier || it.privacy || "shareable";
       const row = {
         rowKey: `diff:${diffId}`,
         source: "diff",
+        sha256: it.sha256,
         diffId,
         memoryId: memId,
         artifactType,
@@ -2513,7 +2524,7 @@ function _collectHomeFeedState() {
     const artifactType = m.target_type === "decision" || m.kind === "decision" ? "decision" : "memory";
     const rawKind = String(m.kind || (artifactType === "decision" ? "decision" : "fact")).toLowerCase();
     const procedural = Boolean(m.procedural || rawKind === "procedure" || rawKind === "procedural");
-    const privacy = (m.privacy === "local_only" || m.privacy_tier === "local_only") ? "local_only" : "shareable";
+    const privacy = m.privacy_tier || m.privacy || "shareable";
 
     const existingUnread = unreadByMemId.get(memId);
     if (existingUnread) {
@@ -2527,6 +2538,7 @@ function _collectHomeFeedState() {
       if (!existingUnread.primarySource && m.primary_source) existingUnread.primarySource = String(m.primary_source);
       if (m.privacy || m.privacy_tier) existingUnread.privacy = privacy;
       if (m.revision != null) existingUnread.revision = Number(m.revision) || null;
+      if (m.sha256) existingUnread.sha256 = m.sha256;
       continue;
     }
 
@@ -2550,6 +2562,7 @@ function _collectHomeFeedState() {
       body: cleanBody,
       rawBody,
       revision: m.revision != null ? (Number(m.revision) || null) : null,
+      sha256: m.sha256,
       privacy,
       project: String(m.project || "").trim(),
       primarySource: String(m.primary_source || (isManualOnly ? "notes.manual" : "")).trim(),
@@ -2609,7 +2622,8 @@ function _collectHomeFeedState() {
         body: cleanBody,
         rawBody,
         revision: it.revision != null ? (Number(it.revision) || null) : null,
-        privacy: it.privacy_tier === "local_only" ? "local_only" : "shareable",
+        sha256: it.sha256,
+        privacy: it.privacy_tier || "shareable",
         project: String(it.project || "").trim(),
         primarySource: String(it.primary_source || "").trim(),
         isManualOnly: false,
@@ -3378,6 +3392,7 @@ function renderTodayRailHtml() {
 
   // ---- Card 2: AI Recall Dashboard + Recent Agent Recalls ----
   const totalRecalls = Number(rec.total_recalls || 0);
+  const usageAvailable = rec.total_recalls !== null;
   const activeMemories = Number(rec.active_memories || 0);
   const newThisWeek = Number(rec.new_this_week_memories || 0);
   const usedWeek = Number(rec.used_this_week_memories ?? rec.used_this_week ?? 0);
@@ -3493,16 +3508,16 @@ function renderTodayRailHtml() {
     <div class="hb-rail-card" data-rail-card="recall">
       <div class="hb-rail-sec">
         <div class="hb-rail-head">
-          <span class="hb-rail-title">AI 召回看板</span>
+          <span class="hb-rail-title">${usageAvailable ? "AI 召回看板" : "生效中的记忆"}</span>
           ${weekBadgeHtml}
         </div>
         <div class="hb-kpi-row">
           <div class="hb-kpi-main">
             <div class="hb-kpi-val">
-              <span class="hb-kpi-num tnum">${fmtNum(totalRecalls)}</span>
-              <span class="hb-kpi-unit">次</span>
+              <span class="hb-kpi-num tnum">${fmtNum(usageAvailable ? totalRecalls : activeMemories)}</span>
+              <span class="hb-kpi-unit">${usageAvailable ? "次" : "条"}</span>
             </div>
-            <div class="hb-kpi-sub tnum">${fmtNum(activeMemories)} 条生效 · 连续 ${fmtNum(streakDays)} 天</div>
+            <div class="hb-kpi-sub tnum">${usageAvailable ? fmtNum(activeMemories) + " 条生效 · " : ""}连续 ${fmtNum(streakDays)} 天</div>
           </div>
           <div class="hb-rhythm-grid" role="img" aria-label="近 7 日活跃节律">${rhythmColsHtml}</div>
         </div>
@@ -3682,6 +3697,8 @@ async function submitHomeRowAnnotation(rowKey) {
       const payload = {
         artifact_type: row.artifactType || "memory",
         target_id: row.memoryId,
+        expected_sha256: TODAY_PULSE_STATE.editingRowKey === rowKey
+          ? (TODAY_PULSE_STATE.editingSha256 || row.sha256) : row.sha256,
         append_note: true,
         note,
         trust_level: "user_direct",
@@ -3701,7 +3718,8 @@ async function submitHomeRowAnnotation(rowKey) {
         TODAY_PULSE_STATE.editDraft = note;
         await Promise.all([loadFeedMemoryDiffs(true), loadTodayPulse(true)]);
         const refreshedRows = _collectHomeRecentRows();
-        const stillPresent = refreshedRows.some((r) => r.rowKey === rowKey);
+        const stillPresent = refreshedRows.find((r) => r.rowKey === rowKey);
+        TODAY_PULSE_STATE.editingSha256 = (stillPresent && stillPresent.sha256) || "";
         if (!stillPresent) {
           TODAY_PULSE_STATE.editingRowKey = "";
           showToast("原条目已被新版取代或移除，请在新版本上重新补充批注");
@@ -3740,6 +3758,7 @@ async function toggleHomeRowPrivacy(rowKey) {
       body: JSON.stringify({
         artifact_type: row.artifactType || "memory",
         target_id: row.memoryId,
+        expected_sha256: row.sha256,
         privacy_tier: nextTier,
       }),
     });
@@ -3759,12 +3778,13 @@ async function toggleHomeRowPrivacy(rowKey) {
   }
 }
 
-async function restoreForgottenHomeRow(memoryId, artifactType, diffId) {
+async function restoreForgottenHomeRow(memoryId, artifactType, diffId, archivedSha256) {
   if (!memoryId && !diffId) return;
   try {
     const payload = {
       artifact_type: artifactType || "memory",
       target_id: memoryId || "",
+      expected_sha256: archivedSha256,
     };
     if (diffId) payload.diff_id = String(diffId);
     const res = await fetch("/api/timeline/memory/restore", {
@@ -3797,6 +3817,8 @@ async function forgetHomeRow(rowKey) {
   TODAY_PULSE_STATE.openMenuKey = "";
   renderTodayFeedSlot();
   try {
+    let archivedSha256;
+    let canUndo = true;
     if (row.source === "diff") {
       const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
         method: "POST",
@@ -3805,6 +3827,8 @@ async function forgetHomeRow(rowKey) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "操作失败");
+      archivedSha256 = data.sha256;
+      canUndo = data.action_taken !== "already_reverted";
     } else {
       const res = await fetch("/api/timeline/memory/feedback", {
         method: "POST",
@@ -3812,6 +3836,7 @@ async function forgetHomeRow(rowKey) {
         body: JSON.stringify({
           artifact_type: row.artifactType || "memory",
           target_id: row.memoryId,
+          expected_sha256: row.sha256,
           verdict: "noise",
           note: "",
           apply_action: true,
@@ -3819,6 +3844,7 @@ async function forgetHomeRow(rowKey) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "操作失败");
+      archivedSha256 = data.sha256;
     }
     if (TODAY_PULSE_STATE.editingRowKey === rowKey) {
       TODAY_PULSE_STATE.editingRowKey = "";
@@ -3832,10 +3858,10 @@ async function forgetHomeRow(rowKey) {
     }
     const toastMsg = row.source === "diff" ? "已忘掉" : "已归档";
     const diffIdForRestore = row.source === "diff" ? (row.diffId || "") : "";
-    if (row.memoryId) {
+    if (row.memoryId && canUndo) {
       showToast(toastMsg, {
         actionLabel: "撤销",
-        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType, diffIdForRestore),
+        onAction: () => restoreForgottenHomeRow(row.memoryId, row.artifactType, diffIdForRestore, archivedSha256),
       });
     } else {
       showToast(toastMsg);
@@ -4236,6 +4262,7 @@ function _bindTodayActions(host) {
         const row = _collectHomeRecentRows().find((r) => r.rowKey === rk);
         TODAY_PULSE_STATE.openMenuKey = "";
         TODAY_PULSE_STATE.editingRowKey = rk;
+        TODAY_PULSE_STATE.editingSha256 = (row && row.sha256) || "";
         TODAY_PULSE_STATE.editDraft = (row && row.note) || "";
         TODAY_PULSE_STATE.editPreviewMode = "edit";
         renderTodayFeedSlot();

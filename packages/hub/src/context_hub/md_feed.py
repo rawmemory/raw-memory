@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from .evidence_visibility import has_private_evidence
-from .md_memory import MarkdownConflictError
+from .md_memory import MarkdownCard, MarkdownConflictError
 from .models import now_ms
 
 
@@ -30,6 +30,37 @@ def resolve(row: Any, cards: dict[str, Any]) -> dict[str, Any] | None:
         joined_decision_privacy=card.privacy_tier, joined_decision_project=card.project,
     )
     return item
+
+
+def archived_version(conn: Any, draft: Any, target_id: str, pointer: str) -> MarkdownCard:
+    backup_id, _, sha = pointer.partition("/")
+    before = draft.ms.get_card(backup_id) if backup_id and sha else None
+    if (
+        not before or before.id != backup_id or before.sha256 != sha or before.status != "archived"
+        or not before.rel_path.startswith("archive/") or before.kind in {"project", "user_profile", "decision"}
+        or before.superseded_by != target_id or not before.available()
+        or (before.evidence_ids and has_private_evidence(conn, before.evidence_ids))
+    ):
+        raise MarkdownConflictError("This earlier version is missing or no longer available")
+    return before
+
+
+def _contents(card: MarkdownCard) -> dict[str, Any]:
+    return {
+        "title": card.title, "body": card.body, "kind": card.kind, "scope": card.scope,
+        "project": card.project, "as_of": card.as_of, "tags": card.tags, "summary": card.summary,
+        "valid_at_ms": card.valid_at_ms, "expires_at": card.expires_at, "expires_at_ms": card.expires_at_ms,
+        "evidence_ids": card.evidence_ids, "privacy_tier": card.privacy_tier,
+        "preload_in_toc": card.preload_in_toc, "reindex": False,
+    }
+
+
+def replace_version(draft: Any, card: MarkdownCard, source: MarkdownCard) -> MarkdownCard:
+    if card.kind == "decision" or source.project != card.project:
+        raise MarkdownConflictError("Cannot replace this version across projects or decision chains")
+    return draft.ms.upsert_card(
+        **_contents(source), card_id=card.id, author="owner", expected_sha256=card.sha256,
+    )
 
 
 def action(store: Any, key: str, *, annotation: str | None = None) -> dict[str, Any]:
@@ -60,34 +91,30 @@ def action(store: Any, key: str, *, annotation: str | None = None) -> dict[str, 
             return store._dream_diff_dict(conn, item, primary_sources={})
         if row["change_type"] == "added":
             is_decision = card.kind == "decision"
-            draft.ms.archive_card(
+            changed = draft.ms.archive_card(
                 card.id, status="retracted" if is_decision else "archived",
                 expected_sha256=card.sha256, reindex=False,
             )
+            pointer = changed.sha256
             result = "retracted_added_decision" if is_decision else "deleted_added_memory"
         elif row["change_type"] == "updated":
-            backup_id, _, sha = row["before_snapshot"].partition("/")
-            before = draft.ms.get_card(backup_id) if backup_id and sha else None
-            if (
-                not before or before.sha256 != sha or before.status != "archived"
-                or before.superseded_by != card.id or not before.available()
-                or (before.evidence_ids and has_private_evidence(conn, before.evidence_ids))
-            ):
-                raise MarkdownConflictError("This earlier version is missing or no longer available")
-            draft.ms.upsert_card(
-                card_id=card.id, title=before.title, body=before.body, kind=before.kind,
-                scope=before.scope, project=before.project, as_of=before.as_of,
-                tags=before.tags, summary=before.summary, author="owner",
-                expires_at=before.expires_at, expires_at_ms=before.expires_at_ms,
-                evidence_ids=before.evidence_ids, privacy_tier=before.privacy_tier,
-                preload_in_toc=before.preload_in_toc, expected_sha256=card.sha256, reindex=False,
+            before = archived_version(conn, draft, card.id, row["before_snapshot"])
+            # Undo must survive a restart without ever copying the newer body into SQL.
+            newer = draft.ms.upsert_card(
+                **_contents(card), author=card.author, superseded_by=card.id, status="archived",
             )
+            draft.changed.append(newer.rel_path)
+            changed = replace_version(draft, card, before)
+            pointer = f"{changed.sha256}/{newer.id}/{newer.sha256}"
             result = "restored_previous_memory_body"
         else:
             raise MarkdownConflictError("This change cannot be reverted")
-        draft.changed.append(card.rel_path)
-        conn.execute("UPDATE dream_diffs SET status='reverted', reverted_at=? WHERE id=?", (now, key))
+        draft.changed.append(changed.rel_path)
+        conn.execute(
+            "UPDATE dream_diffs SET status='reverted', reverted_at=?, after_snapshot=? WHERE id=?",
+            (now, pointer, key),
+        )
         return {
-            "ok": True, "action_taken": result,
+            "ok": True, "action_taken": result, "sha256": changed.sha256,
             "diff": {"id": key, "status": "reverted", "reverted_at": now, "target_id": card.id},
         }

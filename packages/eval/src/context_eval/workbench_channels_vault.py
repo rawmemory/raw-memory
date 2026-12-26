@@ -71,7 +71,11 @@ from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
 from context_hub.evidence_visibility import has_private_evidence
 from context_hub.md_memory import ARCHIVE_DIR, MarkdownMemoryStore
-from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
+from context_hub.md_memory_bridge import (
+    _filter_l0_visible_cards,
+    is_markdown_memory_active,
+    memory_root_dir,
+)
 from context_hub.models import (
     CurationBatchIn,
     DecisionCurationIn,
@@ -84,12 +88,7 @@ from context_hub.models import (
     new_ulid,
     now_ms,
 )
-from context_hub.privacy import (
-    HARD_SECRET_PII_TAGS,
-    detect_secrets,
-    privacy_is_locked,
-    sanitize_http_url,
-)
+from context_hub.privacy import sanitize_http_url
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import (
@@ -104,6 +103,7 @@ from context_vault import (
     render_preview_bytes,
 )
 
+from . import workbench_owner_memory as owner_memory
 from .agent_connect import (
     get_agents_connect_status,
     install_agent_mcp,
@@ -127,11 +127,7 @@ from .plugin_manager import (
 )
 from .telemetry import maybe_send_daily_telemetry, maybe_send_error_telemetry
 from .workbench_decision_versions import restore_version
-from .workbench_md_memory import (
-    md_card_timestamp_ms,
-    md_memory_dir_signature,
-    mirror_to_markdown_store,
-)
+from .workbench_md_memory import md_card_timestamp_ms, md_memory_dir_signature
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
@@ -793,6 +789,7 @@ class TimelineFeedbackIn(BaseModel):
     ]
     note: str = Field(default="", max_length=2000)
     apply_action: bool = True
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class TimelineAnnotateIn(BaseModel):
@@ -819,6 +816,7 @@ class TimelineAnnotateIn(BaseModel):
     needs_review: bool | None = None
     note: str | None = Field(default=None, max_length=2000)
     expected_revision: int | None = Field(default=None, ge=1)
+    expected_sha256: str | None = Field(default=None, max_length=128)
     append_note: bool = False
 
 
@@ -826,6 +824,7 @@ class TimelineRestoreIn(BaseModel):
     artifact_type: Literal["decision", "memory", "episode"]
     target_id: str = Field(..., min_length=1, max_length=256)
     diff_id: str | None = Field(default=None, max_length=256)
+    expected_sha256: str | None = Field(default=None, max_length=128)
 
 
 class TimelineCreateIn(BaseModel):
@@ -1296,8 +1295,9 @@ def _count_active_markdown_cards(data_dir: Path | None) -> int | None:
         return None
     with contextlib.suppress(ValueError, OSError):
         ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-        return len(ms.list_cards(include_archived=False, include_expired=False))
-    return None
+        cards = _filter_l0_visible_cards(data_dir, ms.list_cards(include_archived=False, include_expired=False))
+        return sum(c.kind not in {"project", "user_profile"} for c in cards)
+    return 0
 
 
 def _warehouse_metrics_snapshot(
@@ -2921,25 +2921,6 @@ class _DarwinLibProcSampler:
 
 
 _VALID_PRIVACY_TIERS = frozenset({"local_only", "redacted", "shareable"})
-
-
-def _raw_row_has_secret_lock(row: Any, *, include_individual: bool = False) -> bool:
-    """Always enforce the credential firewall. Broad source grants also respect per-item limits."""
-    try:
-        payload = json.loads(row["event_json"])
-        privacy = payload.get("privacy") or {}
-        if include_individual and privacy_is_locked(privacy):
-            return True
-        if any(str(t).casefold() in HARD_SECRET_PII_TAGS for t in privacy.get("pii_tags") or []):
-            return True
-    except (TypeError, ValueError, KeyError, AttributeError):
-        return True
-    row_cols = set(row.keys())
-    text_parts = [
-        str(row["title"] or "") if "title" in row_cols else "",
-        str(row["body_text"] or "") if "body_text" in row_cols else "",
-    ]
-    return bool(detect_secrets("\n".join(text_parts)))
 
 
 def build_channels_and_vault_router(
@@ -4600,7 +4581,7 @@ def build_channels_and_vault_router(
                 ctx = payload.get("context") or {}
                 if str(ctx.get("session_id") or "") != session_id:
                     continue
-                if new_tier != "local_only" and _raw_row_has_secret_lock(r):
+                if new_tier != "local_only" and owner_memory.raw_row_has_secret_lock(r):
                     continue
                 matched_ids.append(str(r["id"]))
                 if r["episode_id"]:
@@ -7683,12 +7664,7 @@ def build_channels_and_vault_router(
 
             # Scope merge strictly within the same source namespace; dedupe only near-simultaneous
             # identical captures (<=60s) and never tombstone messages referenced as memory/decision evidence.
-            referenced_ids: set[str] = set()
-            for tbl in ("memory_evidence", "decision_evidence"):
-                with contextlib.suppress(sqlite3.Error):
-                    referenced_ids.update(
-                        str(x[0]) for x in conn.execute(f"SELECT raw_id FROM {tbl}").fetchall()
-                    )
+            referenced_ids = owner_memory.cited_ids(store, conn)
 
             existing_target_times: dict[tuple[str, str], list[int]] = {}
             for r in conn.execute(
@@ -8080,14 +8056,7 @@ def build_channels_and_vault_router(
         kind_ranks = {"message": 3, "visible_message": 2, "notification_message": 1}
 
         with store._tx(False) as conn:
-            cited_ids: set[str] = {
-                str(r[0])
-                for r in conn.execute(
-                    """SELECT raw_id FROM memory_evidence
-                       UNION
-                       SELECT raw_id FROM decision_evidence"""
-                ).fetchall()
-            }
+            cited_ids = owner_memory.cited_ids(store, conn)
             clauses = [
                 "deleted = 0",
                 "kind IN ('message', 'visible_message', 'notification_message')",
@@ -8220,7 +8189,10 @@ def build_channels_and_vault_router(
         deleted_count = 0
         if to_delete and not body.dry_run:
             ids = [rid for rid, _, _ in to_delete]
-            del_res = store.delete_raw_batch(ids)
+            with store.batch_write(), store._tx(False) as conn:
+                if owner_memory.cited_ids(store, conn).intersection(ids):
+                    raise HTTPException(409, "部分消息刚被记忆引用，请刷新后再去重。")
+                del_res = store.delete_raw_batch(ids)
             deleted_count = int(del_res["deleted"])
             _invalidate_doctors()
 
@@ -8264,25 +8236,19 @@ def build_channels_and_vault_router(
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
-            cited_ids: set[str] = {
-                str(r[0])
-                for r in conn.execute(
-                    """SELECT raw_id FROM memory_evidence
-                       UNION
-                       SELECT raw_id FROM decision_evidence"""
-                ).fetchall()
-            }
+            cited_ids = owner_memory.cited_ids(store, conn)
             source_clean = (source or "").strip() or None
             session_id_clean = (session_id or "").strip() or None
             clauses = [
                 "deleted = 0",
                 "t_start >= ?",
+                "(valid_until IS NULL OR valid_until > ?)",
                 f"kind NOT IN {_CONNECTOR_FEED_KINDS_SQL}",
                 "json_extract(event_json, '$.context.session_id') IS NOT NULL",
                 "json_extract(event_json, '$.context.session_id') != ''",
                 "json_extract(event_json, '$.context.article_id') IS NULL",
             ]
-            params: list[Any] = [since_ms]
+            params: list[Any] = [since_ms, now_ms()]
             if source_clean:
                 clauses.append("source = ?")
                 params.append(source_clean)
@@ -8295,7 +8261,7 @@ def build_channels_and_vault_router(
                 params.append(session_id_clean)
 
             rows = conn.execute(
-                f"""SELECT id, source, kind, t_start, actor, project, privacy_tier, body_text, event_json
+                f"""SELECT id, source, kind, t_start, actor, project, privacy_tier, title, body_text, event_json
                     FROM raw_events
                     WHERE {' AND '.join(clauses)}
                     ORDER BY t_start DESC
@@ -8352,6 +8318,7 @@ def build_channels_and_vault_router(
             conn.close()
 
         seen_norm: set[str] = set()
+        file_library = owner_memory.active(store)
         candidates: list[dict[str, Any]] = []
         by_kind: dict[str, int] = {}
 
@@ -8378,6 +8345,7 @@ def build_channels_and_vault_router(
             actor_disp = "我" if actor.lower() == "self" else actor
             proj = str(pmap.get(sid) or r["project"] or "").strip() or None
             tier = str(r["privacy_tier"] or "local_only")
+            restricted = owner_memory.raw_row_has_secret_lock(r, include_individual=True)
             is_group = bool(ctx.get("is_group"))
 
             clean_body_text = _CHAT_DEDUP_PREFIX_RE.sub("", raw_text).strip()
@@ -8402,6 +8370,7 @@ def build_channels_and_vault_router(
                     "is_group": is_group,
                     "project": proj,
                     "privacy_tier": tier,
+                    "can_distill": not restricted and (tier != "local_only" or not file_library),
                     "scope": "project" if proj else "global",
                     "t_start": int(r["t_start"] or 0),
                 }
@@ -8411,6 +8380,7 @@ def build_channels_and_vault_router(
         return {
             "source": source,
             "session_id": session_id,
+            "storage": "markdown" if file_library else "legacy",
             "days": capped_days,
             "scanned_messages": len(rows),
             "pending_episodes": pending_ep,
@@ -8421,29 +8391,27 @@ def build_channels_and_vault_router(
     @router.post("/api/channels/chat/distill")
     def chat_distill_commit(body: ChatDistillIn) -> dict[str, Any]:
         """Commit owner-reviewed chat candidates into evidence-grounded L3 Memories & Decisions."""
+        if owner_memory.active(store):
+            with owner_memory.write(store) as (conn, draft):
+                results = [owner_memory.create(store, conn, draft, item) for item in body.items]
+                count = owner_memory.mark_curated(conn, results) if body.mark_episodes_curated else 0
+            for result in results:
+                _owner_receipt(result, "accurate", "由连接器对话高信号提炼沉淀")
+            return {"ok": True, "created_count": len(results), "created": results, "curated_episodes": count}
         now = now_ms()
         created: list[dict[str, Any]] = []
         all_ev_ids: set[str] = set()
         touched_projects: set[str | None] = set()
 
-        # Pre-validate that every item references at least one real non-deleted raw event
+        # Validate every citation before making any changes in a pre-migration library.
         validated_items: list[tuple[ChatDistillItemIn, list[str]]] = []
         with store._tx(False) as conn:
             for item in body.items:
-                req_ids = list(dict.fromkeys(e.strip() for e in item.evidence_ids if e and e.strip()))
-                if not req_ids:
-                    raise HTTPException(status_code=400, detail="Every distilled item must cite at least one raw evidence_id")
-                ph = ",".join("?" for _ in req_ids)
-                found = [
-                    str(r[0])
-                    for r in conn.execute(
-                        f"SELECT id FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
-                        req_ids,
-                    ).fetchall()
-                ]
-                if not found:
-                    raise HTTPException(status_code=400, detail=f"No active raw evidence found for item: {item.title}")
-                validated_items.append((item, found))
+                req_ids = list(dict.fromkeys(e.strip() for e in item.evidence_ids))
+                if not item.title.strip() or not item.body.strip():
+                    raise HTTPException(400, "标题和正文不能为空。")
+                tier = owner_memory.legacy_tier(conn, req_ids, item.privacy_tier)
+                validated_items.append((item.model_copy(update={"privacy_tier": tier}), req_ids))
 
         for item, ev_ids in validated_items:
             title = item.title.strip()
@@ -8465,32 +8433,6 @@ def build_channels_and_vault_router(
                 if item.expires_in_days and item.expires_in_days > 0
                 else (now + 7 * 86_400_000 if eff_scope == "ephemeral" else None)
             )
-
-            # When owner distills local_only evidence into a shareable/redacted memory or decision,
-            # upgrade the backing evidence atomically via update_raw_privacy (respecting raw secret firewall)
-            # so entity_edges, raw_chunks_fts, and expand_evidence stay 100% consistent (zero 404s).
-            privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
-            if privacy_rank.get(item.privacy_tier, 0) > 0:
-                ph_ev = ",".join("?" for _ in ev_ids)
-                with store._tx(False) as conn:
-                    ev_rows = conn.execute(
-                        f"SELECT id, title, body_text, privacy_tier, event_json FROM raw_events WHERE deleted = 0 AND id IN ({ph_ev})",
-                        ev_ids,
-                    ).fetchall()
-                to_upgrade = [
-                    str(r["id"])
-                    for r in ev_rows
-                    if privacy_rank.get(str(r["privacy_tier"] or "local_only"), 0)
-                    < privacy_rank.get(item.privacy_tier, 0)
-                    and not _raw_row_has_secret_lock(r)
-                ]
-                if to_upgrade:
-                    with store.batch_write():
-                        for eid in to_upgrade:
-                            store.update_raw_privacy(eid, item.privacy_tier)
-                    _invalidate_known_sessions_cache(clear_global=True)
-                    _invalidate_ai_chat_cache(root / "hub.sqlite3")
-                    _invalidate_connector_feeds_cache(root / "hub.sqlite3")
 
             if item.target_type == "decision":
                 dec_proj = proj or "unassigned"
@@ -8565,20 +8507,6 @@ def build_channels_and_vault_router(
                     )
                 artifact_type = "memory"
 
-            md_card = mirror_to_markdown_store(
-                store,
-                root,
-                card_id=created_id,
-                title=title,
-                body=body_text,
-                kind="decision" if artifact_type == "decision" else item.target_type,
-                project=proj,
-                privacy_tier=item.privacy_tier,
-                tags=clean_tags,
-                evidence_ids=ev_ids,
-                expires_at_ms=expires_at,
-                author="owner",
-            )
             _append_timeline_adjudication(
                 target_kind=artifact_type,
                 target_id=created_id,
@@ -8595,9 +8523,6 @@ def build_channels_and_vault_router(
                 "privacy_tier": item.privacy_tier,
                 "evidence_ids": ev_ids,
             }
-            if md_card is not None:
-                created_item["md_card_id"] = md_card["id"]
-                created_item["md_rel_path"] = md_card["rel_path"]
             created.append(created_item)
             all_ev_ids.update(ev_ids)
             touched_projects.add(proj)
@@ -10001,6 +9926,13 @@ def build_channels_and_vault_router(
             "verdict_label": _VERDICT_LABELS.get(verdict, verdict),
         }
 
+    def _owner_receipt(result: dict[str, Any], verdict: str, note: str) -> dict[str, Any]:
+        # Record the identifier only after publication. The card owns the text.
+        return _append_timeline_adjudication(
+            target_kind=result["artifact_type"], target_id=result["id"],
+            verdict=verdict, note=note, project=result["project"],
+        )
+
     def _format_feedback_record(rec: dict[str, Any] | None) -> dict[str, Any] | None:
         if not rec:
             return None
@@ -10171,21 +10103,18 @@ def build_channels_and_vault_router(
         dismissed_count = 0
         try:
             proj_filter = (project or "").strip() or None
-            md_active = is_markdown_memory_active(root)
+            md_active = owner_memory.active(store)
             md_store: MarkdownMemoryStore | None = None
             md_all_cards: list[Any] = []
             if md_active:
                 try:
                     md_store = MarkdownMemoryStore(memory_root_dir(root))
-                    md_all_cards = md_store.list_cards(
-                        status=None,
-                        include_archived=True,
-                        include_expired=True,
+                    md_all_cards = _filter_l0_visible_cards(
+                        root, md_store.list_cards(status=None, include_archived=True, include_expired=True), conn=conn,
                     )
-                except (ValueError, OSError):
-                    md_active = False
-                    md_store = None
-                    md_all_cards = []
+                    md_entries = md_store.load_manifest()["entries"]
+                except (ValueError, OSError) as exc:
+                    raise HTTPException(503, "无法读取记忆库，请检查目录和权限。") from exc
 
             # Summary counters across all Memory artifacts
             ep_curated = int(conn.execute("SELECT COUNT(*) FROM episodes WHERE status = 'curated'").fetchone()[0])
@@ -10215,7 +10144,10 @@ def build_channels_and_vault_router(
                 "episode_pending": ep_today if range == "today" else ep_pending,
             }
             if md_active and md_store is not None:
-                md_active_cards = md_store.list_cards(include_archived=False, include_expired=False)
+                md_active_cards = [
+                    c for c in md_all_cards if c.status == "active" and c.available()
+                    and not c.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                ]
                 dec_active = sum(1 for c in md_active_cards if c.kind == "decision")
                 mem_active = sum(1 for c in md_active_cards if c.kind != "decision")
                 kind_counts["decision"] = dec_active
@@ -10357,7 +10289,7 @@ def build_channels_and_vault_router(
                         "retracted",
                         "superseded",
                     }
-                    is_expired = bool(c.expires_at and c.expires_at[:10] < today_iso)
+                    is_expired = not c.available(today=today_iso)
                     is_dismissed = (
                         is_archived
                         or is_expired
@@ -10373,9 +10305,14 @@ def build_channels_and_vault_router(
                     in_window = since_ms == 0 or ts >= since_ms
                     mk = "decision" if is_dec else str(c.kind or "fact")
                     meta = _MEM_KIND_META.get(mk, {"label": mk, "tone": "slate"})
+                    entry = md_entries.get(c.rel_path, {})
                     item_dict: dict[str, Any] = {
                         "id": c.id,
                         "rel_path": c.rel_path,
+                        "sha256": c.sha256,
+                        "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+                        "privacy_tier": c.privacy_tier,
+                        "project": c.project,
                         "artifact_type": art_type,
                         "memory_kind": mk,
                         "bucket": "period_distilled" if in_window else "evergreen",
@@ -10411,6 +10348,8 @@ def build_channels_and_vault_router(
                             project=c.project,
                             privacy_tier=c.privacy_tier or "shareable",
                             status=c.status,
+                            valid_at=c.valid_at_ms,
+                            expires_at=c.expires_at_ms,
                             trust_level="user_direct" if c.author == "owner" else "curated_verified",
                             curated_by=c.author,
                         ),
@@ -10744,6 +10683,12 @@ def build_channels_and_vault_router(
     @router.post("/api/timeline/memory/feedback")
     def timeline_memory_feedback(payload: TimelineFeedbackIn) -> Any:
         """Record owner feedback on a timeline artifact and immediately apply closed-loop Hub updates."""
+        if payload.artifact_type != "episode" and owner_memory.active(store):
+            changed = owner_memory.feedback(store, payload)
+            return {
+                "ok": True, **changed, "target_id": payload.target_id,
+                "feedback": _owner_receipt(changed, payload.verdict, payload.note),
+            }
         now = now_ms()
         proj: str | None = None
         snapshot = ""
@@ -10846,6 +10791,11 @@ def build_channels_and_vault_router(
 
         if payload.append_note and not (payload.note and payload.note.strip()):
             raise HTTPException(status_code=400, detail="批注内容不能为空")
+        if owner_memory.active(store):
+            changed = owner_memory.annotate(store, payload)
+            note = (payload.note or "").strip()
+            receipt = _owner_receipt(changed, "annotated", note) if note else None
+            return {"ok": True, **changed, "feedback": receipt}
 
         if payload.artifact_type == "memory":
             with store._tx(True) as conn:
@@ -11054,6 +11004,12 @@ def build_channels_and_vault_router(
     @router.post("/api/timeline/memory/restore")
     def timeline_memory_restore(payload: TimelineRestoreIn) -> Any:
         """Restore a retracted decision, soft-deleted memory, or skipped episode back into the timeline."""
+        if payload.artifact_type != "episode" and owner_memory.active(store):
+            restored = owner_memory.restore(store, payload)
+            return {
+                "ok": True, **restored, "target_id": payload.target_id,
+                "feedback": _owner_receipt(restored, "accurate", "已从隐藏列表恢复"),
+            }
         now = now_ms()
         proj: str | None = None
         snapshot = ""
@@ -11132,6 +11088,14 @@ def build_channels_and_vault_router(
     @router.post("/api/timeline/memory/create")
     def timeline_memory_create(payload: TimelineCreateIn) -> dict[str, Any]:
         """Promote an Episode into a typed L2 Memory/Decision, or manually capture a new Memory."""
+        if owner_memory.active(store):
+            with owner_memory.write(store) as (conn, draft):
+                saved = owner_memory.create(store, conn, draft, payload)
+            note = payload.note.strip() or ("由今日情景片段沉淀" if payload.source_episode_id else "手动录入")
+            return {
+                "ok": True, **saved, "source_episode_id": payload.source_episode_id,
+                "feedback": _owner_receipt(saved, "accurate", note),
+            }
         now = now_ms()
         title = payload.title.strip()
         body = payload.body.strip()
@@ -11152,17 +11116,10 @@ def build_channels_and_vault_router(
 
         # Gather real evidence IDs from source episode, or ingest an L0 manual provenance event
         ev_ids: list[str] = []
-        if payload.source_episode_id:
+        requested = payload.privacy_tier
+        if payload.source_episode_id is not None:
             with store._tx(False) as conn:
-                ev_rows = conn.execute(
-                    """SELECT ee.raw_id
-                       FROM episode_events ee
-                       JOIN raw_events r ON r.id = ee.raw_id
-                       WHERE ee.episode_id = ? AND r.deleted = 0
-                       ORDER BY r.t_start DESC LIMIT 24""",
-                    (payload.source_episode_id,),
-                ).fetchall()
-                ev_ids = [str(r["raw_id"]) for r in ev_rows]
+                ev_ids, _, requested = owner_memory.episode_evidence(conn, payload.source_episode_id, requested)
 
         if not ev_ids:
             raw_in = RawEventIn(
@@ -11181,6 +11138,10 @@ def build_channels_and_vault_router(
             ingested = store.ingest_event(raw_in)
             ev_obj = ingested.get("event") if isinstance(ingested, dict) else {}
             ev_ids = [str(ev_obj["id"])]
+
+        with store._tx(False) as conn:
+            tier = owner_memory.legacy_tier(conn, ev_ids, requested)
+        payload = payload.model_copy(update={"privacy_tier": tier})
 
         if payload.target_type == "decision":
             dec_proj = proj or "unassigned"
@@ -11252,20 +11213,6 @@ def build_channels_and_vault_router(
                     (now, payload.source_episode_id),
                 )
 
-        md_card = mirror_to_markdown_store(
-            store,
-            root,
-            card_id=created_id,
-            title=title,
-            body=body,
-            kind="decision" if artifact_type == "decision" else payload.target_type,
-            project=proj,
-            privacy_tier=payload.privacy_tier,
-            tags=clean_tags,
-            evidence_ids=ev_ids,
-            expires_at_ms=expires_at,
-            author="owner",
-        )
         _safe_sync_markdown(proj)
 
         fb = _append_timeline_adjudication(
@@ -11284,9 +11231,6 @@ def build_channels_and_vault_router(
             "source_episode_id": payload.source_episode_id,
             "feedback": fb,
         }
-        if md_card is not None:
-            res_payload["md_card_id"] = md_card["id"]
-            res_payload["md_rel_path"] = md_card["rel_path"]
         return res_payload
 
     @router.get("/api/command/search")
@@ -11295,7 +11239,7 @@ def build_channels_and_vault_router(
         query = q.strip()
         capped = max(1, min(limit, 40))
         db_path = root / "hub.sqlite3"
-        md_active = is_markdown_memory_active(root)
+        md_active = owner_memory.active(store)
         if not db_path.is_file() and not md_active:
             return {"query": query, "items": []}
 
@@ -11311,7 +11255,7 @@ def build_channels_and_vault_router(
                         key=lambda c: (md_card_timestamp_ms(c, ms.root), c.id),
                         reverse=True,
                     )[:12]
-                for c in md_cards:
+                for c in _filter_l0_visible_cards(root, md_cards):
                     is_dec = c.kind == "decision"
                     out.append(
                         {
@@ -11904,7 +11848,12 @@ def build_channels_and_vault_router(
     # ---------------- Universal Non-IM Connector Raw-Stream Reader APIs ----------------
     @router.post("/api/channels/source/event/privacy")
     def source_event_privacy(body: SourceEventPrivacyIn) -> dict[str, Any]:
-        updated = store.update_raw_privacy(body.event_id, body.tier)
+        try:
+            updated = store.update_raw_privacy(body.event_id, body.tier)
+        except HubStoreError as exc:
+            if exc.status == 403:
+                raise HTTPException(403, "这条原文受隐私保护，只能保留在本机。") from exc
+            raise HTTPException(exc.status, "原文不可用，请刷新渠道记录后重试。") from exc
         if not updated:
             raise HTTPException(status_code=404, detail="Event not found")
         _invalidate_known_sessions_cache(clear_global=True)
@@ -11916,6 +11865,11 @@ def build_channels_and_vault_router(
     @router.post("/api/channels/source/event/promote")
     def source_event_promote(body: SourceEventPromoteIn) -> dict[str, Any]:
         """Promote any raw connector event (note, calendar meeting, task, PR, email) into L3 Memory/Decision."""
+        if owner_memory.active(store):
+            with owner_memory.write(store) as (conn, draft):
+                saved = owner_memory.create(store, conn, draft, body)
+            _owner_receipt(saved, "accurate", "由连接器记录一键沉淀")
+            return {"ok": True, **saved}
         now = now_ms()
         with store._tx(False) as conn:
             row = conn.execute(
@@ -11928,24 +11882,8 @@ def build_channels_and_vault_router(
         text = body.body.strip()
         if not title or not text:
             raise HTTPException(status_code=400, detail="Title and body are required")
-        # Never silently escalate a local_only/redacted raw event unless owner explicitly opts in
-        # with `promote_evidence=True` (and even then, never bypass the raw secret firewall).
-        privacy_rank = {"local_only": 0, "redacted": 1, "shareable": 2}
-        raw_tier = str(row["privacy_tier"] or "local_only")
-        req_tier = str(body.privacy_tier or "local_only")
-        if (
-            body.promote_evidence
-            and privacy_rank.get(req_tier, 0) > privacy_rank.get(raw_tier, 0)
-            and not _raw_row_has_secret_lock(row)
-        ):
-            store.update_raw_privacy(body.event_id, req_tier)  # type: ignore[arg-type]
-            raw_tier = req_tier
-            _invalidate_known_sessions_cache(clear_global=True)
-            _invalidate_ai_chat_cache(root / "hub.sqlite3")
-            _invalidate_connector_feeds_cache(root / "hub.sqlite3")
-        effective_tier = (
-            raw_tier if privacy_rank.get(raw_tier, 0) <= privacy_rank.get(req_tier, 0) else req_tier
-        )
+        with store._tx(False) as conn:
+            effective_tier = owner_memory.legacy_tier(conn, [body.event_id], body.privacy_tier)
         proj = (body.project or "").strip() or (str(row["project"]).strip() if row["project"] else None)
         if proj == "unassigned":
             proj = None
@@ -12026,20 +11964,6 @@ def build_channels_and_vault_router(
                 )
             artifact_type = "memory"
 
-        md_card = mirror_to_markdown_store(
-            store,
-            root,
-            card_id=created_id,
-            title=title,
-            body=text,
-            kind="decision" if artifact_type == "decision" else body.target_type,
-            project=proj,
-            privacy_tier=effective_tier,
-            tags=clean_tags,
-            evidence_ids=ev_ids,
-            expires_at_ms=(now + 7 * 86_400_000) if (artifact_type != "decision" and eff_scope == "ephemeral") else None,
-            author="owner",
-        )
         _append_timeline_adjudication(
             target_kind=artifact_type,
             target_id=created_id,
@@ -12056,9 +11980,6 @@ def build_channels_and_vault_router(
             "memory_kind": body.target_type,
             "privacy_tier": effective_tier,
         }
-        if md_card is not None:
-            res_out["md_card_id"] = md_card["id"]
-            res_out["md_rel_path"] = md_card["rel_path"]
         return res_out
 
     @router.delete("/api/channels/source/event/{event_id}")
@@ -13106,7 +13027,7 @@ def build_channels_and_vault_router(
                     str(r["id"])
                     for r in rows
                     if body.privacy_tier == "local_only"
-                    or not _raw_row_has_secret_lock(
+                    or not owner_memory.raw_row_has_secret_lock(
                         r, include_individual=r["privacy_tier"] != "shareable",
                     )
                 ]

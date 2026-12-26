@@ -33,7 +33,11 @@ from context_hub.dream_runner import (
 )
 from context_hub.mcp_server import default_data_dir
 from context_hub.md_memory import MarkdownMemoryStore
-from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
+from context_hub.md_memory_bridge import (
+    _filter_l0_visible_cards,
+    is_markdown_memory_active,
+    memory_root_dir,
+)
 from context_hub.remote_mcp import audit_file_path, read_remote_audit
 from context_hub.store import HubStore, HubStoreError
 
@@ -208,6 +212,7 @@ def compute_today_pulse(
     data_dir: Path | None = None,
     links_total_override: int | None = None,
     md_cards_override: list[tuple[Any, int]] | None = None,
+    _md_deadlines: list[int] | None = None,
     rhythm_override: dict[str, Any] | None = None,
     _rhythm_meta_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -242,16 +247,29 @@ def compute_today_pulse(
     md_recent_feed: list[dict[str, Any]] = []
 
     if md_active and data_dir is not None:
+        ms = MarkdownMemoryStore(memory_root_dir(data_dir))
+        entries = ms.load_manifest()["entries"]
         if md_cards_override is not None:
             card_entries = list(md_cards_override)
         else:
-            ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-            md_cards = ms.list_cards(include_archived=False, include_expired=False)
+            md_cards = ms.list_cards(status="active", include_expired=True)
             card_entries = sorted(
                 ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards),
                 key=lambda pair: (pair[1], pair[0].id),
                 reverse=True,
             )
+        # Reusing parsed files must never reuse a grant or extend a validity window.
+        if _md_deadlines is not None:
+            _md_deadlines.extend(
+                deadline for c, _ in card_entries for deadline in (c.expires_at_ms, c.valid_at_ms)
+                if deadline and deadline > now_ts_ms
+            )
+        visible = _filter_l0_visible_cards(
+            data_dir, [c for c, _ in card_entries if c.kind not in {"project", "user_profile"}
+                       and c.status == "active" and c.available()], conn=conn,
+        )
+        times = {c.rel_path: ts for c, ts in card_entries}
+        card_entries = [(c, times[c.rel_path]) for c in visible]
         all_ev_ids = sorted({eid for c, _ in card_entries for eid in c.evidence_ids})
         ev_source_by_id: dict[str, str] = {}
         if all_ev_ids and "raw_events" in tables:
@@ -259,9 +277,11 @@ def compute_today_pulse(
                 chunk = all_ev_ids[idx : idx + 400]
                 ph = ",".join("?" for _ in chunk)
                 for er in conn.execute(
-                    f"SELECT id, source FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
+                    f"SELECT id, source, valid_until FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
                     chunk,
                 ).fetchall():
+                    if _md_deadlines is not None and er["valid_until"] is not None:
+                        _md_deadlines.append(int(er["valid_until"]))
                     if er["source"]:
                         ev_source_by_id[str(er["id"])] = str(er["source"]).strip()
 
@@ -281,26 +301,18 @@ def compute_today_pulse(
         decisions_count = len(dec_entries)
         new_this_week = sum(1 for _, ts in mem_entries if ts >= week_ago_ms)
 
-        if "memories" in tables:
-            m_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
-            if "usage_count" in m_cols:
-                u_row = conn.execute(
-                    "SELECT COALESCE(SUM(usage_count), 0) AS total_recalls FROM memories WHERE deleted = 0"
-                ).fetchone()
-                if u_row is not None:
-                    total_recalls = int(u_row["total_recalls"] or 0)
-            if "last_used_at" in m_cols:
-                w_row = conn.execute(
-                    "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND last_used_at IS NOT NULL AND last_used_at >= ?",
-                    (week_ago_ms,),
-                ).fetchone()
-                if w_row is not None:
-                    used_this_week = int(w_row[0] or 0)
+        def _version(c: Any) -> dict[str, Any]:
+            entry = entries.get(c.rel_path, {})
+            return {
+                "sha256": c.sha256, "privacy": c.privacy_tier,
+                "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+            }
 
         if mem_entries:
             top_c, top_ts = mem_entries[0]
             top_memory = {
                 "id": top_c.id,
+                **_version(top_c),
                 "rel_path": top_c.rel_path,
                 "title": top_c.title,
                 "body": (top_c.body or top_c.summary)[:240],
@@ -317,6 +329,7 @@ def compute_today_pulse(
             md_echoes.append(
                 {
                     "id": c.id,
+                    **_version(c),
                     "rel_path": c.rel_path,
                     "title": c.title,
                     "body": c.body or c.summary,
@@ -343,14 +356,13 @@ def compute_today_pulse(
                     "body": c.body or c.summary,
                     "kind": c.kind,
                     "procedural": c.kind == "workflow",
-                    "privacy": "shareable",
+                    **_version(c),
                     "verified": c.author == "owner",
                     "primary_source": primary_src,
                     "usage_count": 0,
                     "last_used_at": None,
                     "created_at": ts,
                     "updated_at": ts,
-                    "revision": 1,
                     "project": c.project,
                     "evidence_count": ev_cnt,
                     "is_manual_only": is_man,
@@ -369,7 +381,7 @@ def compute_today_pulse(
                     "procedural": c.kind == "workflow",
                     "title": c.title,
                     "body": (c.body or c.summary)[:360],
-                    "privacy": "shareable",
+                    **_version(c),
                     "verified": c.author == "owner",
                     "project": c.project,
                     "primary_source": primary_src,
@@ -377,7 +389,6 @@ def compute_today_pulse(
                     "last_used_at": None,
                     "created_at": ts,
                     "updated_at": ts,
-                    "revision": 1,
                     "evidence_count": ev_cnt,
                     "is_manual_only": False if is_dec else is_man,
                 }
@@ -960,7 +971,8 @@ def compute_today_pulse(
 
     return {
         "recall": {
-            "total_recalls": total_recalls,
+            # Active Markdown cards do not inherit retired SQL usage counters.
+            "total_recalls": None if md_active and memories_count + decisions_count else total_recalls,
             "used_this_week": used_this_week,
             "used_this_week_memories": used_this_week,
             "new_this_week_memories": new_this_week,
@@ -1018,6 +1030,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
         "cache_data": None,
         "md_sig": None,
         "md_cards": None,
+        "md_deadline": None,
         "rhythm_inode": None,
         "rhythm_max_rowid": 0,
         "rhythm_reconciled_at": 0.0,
@@ -1392,7 +1405,11 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     dv = int(dv_row[0]) if dv_row is not None else 0
                     day_key = now_local.date().isoformat()
                     cache_key = (inode, dv, day_key, now_local.hour, audit_sig, md_sig)
-                    if not refresh and pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None:
+                    deadline = pulse_ro["md_deadline"]
+                    if (
+                        not refresh and pulse_ro["cache_key"] == cache_key and pulse_ro["cache_data"] is not None
+                        and (deadline is None or int(now_local.timestamp() * 1000) < deadline)
+                    ):
                         return pulse_ro["cache_data"]
 
                     # Reuse parsed Markdown memory cards across DB data_version bumps when `.md` files are untouched.
@@ -1402,7 +1419,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                             md_cards_cached = pulse_ro["md_cards"]
                         else:
                             ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-                            md_cards_raw = ms.list_cards(include_archived=False, include_expired=False)
+                            md_cards_raw = ms.list_cards(status="active", include_expired=True)
                             md_cards_cached = sorted(
                                 ((c, md_card_timestamp_ms(c, ms.root)) for c in md_cards_raw),
                                 key=lambda pair: (pair[1], pair[0].id),
@@ -1441,12 +1458,14 @@ def build_dream_router(store: HubStore) -> APIRouter:
                             meta_out=rhythm_meta_out,
                             force_refresh=refresh,
                         )
+                        deadlines: list[int] = []
                         data = compute_today_pulse(
                             conn,
                             now_dt=now_local,
                             data_dir=store.data_dir,
                             links_total_override=links_total_val,
                             md_cards_override=md_cards_cached,
+                            _md_deadlines=deadlines,
                             rhythm_override=rhythm_override,
                             _rhythm_meta_out=rhythm_meta_out if rhythm_override is None else None,
                         )
@@ -1463,6 +1482,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                                 conn.execute("COMMIT")
                     pulse_ro["cache_key"] = (inode, dv_snap, day_key, now_local.hour, audit_sig, md_sig)
                     pulse_ro["cache_data"] = data
+                    pulse_ro["md_deadline"] = min(deadlines, default=None)
                     return data
                 except sqlite3.Error:
                     _close_pulse_ro_locked()

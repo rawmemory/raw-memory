@@ -345,7 +345,7 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
     store = HubStore(hub_dir)
     ts = now_ms()
 
-    # 1. REC-99a: Promoting a local_only raw event MUST inherit local_only even if client asks for shareable
+    # 1. Markdown cannot accept local-only evidence, even if the client asks to promote it.
     r_local = store.ingest_event(
         RawEventIn(
             source="ai_chat",
@@ -387,8 +387,7 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
             "privacy_tier": "shareable",
         },
     )
-    assert prom_local.status_code == 200
-    assert prom_local.json()["privacy_tier"] == "local_only"
+    assert prom_local.status_code == 403
     assert store.list_memories(agent=True) == []
 
     # 2. REC-99b: Promote a shareable turn -> then revoke entire AI session -> returns 200 & cascades to memory
@@ -418,6 +417,12 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
 
     # 3. REC-100: Editing only title via /api/timeline/memory/annotate preserves project, scope, and expires_at
     exp_ts = ts + 86_400_000
+    fresh = store.ingest_event(RawEventIn(
+        source="notes.manual", kind="note", actor="self", t_start=ts,
+        content={"title": "Fresh evidence", "text": "Original body"},
+        provenance=Provenance(connector="manual", source_id="fresh-note"),
+        privacy=Privacy(tier="shareable"),
+    ))
     mem = store.save_manual_memory(
         MemoryCurationIn(
             kind="fact",
@@ -426,14 +431,15 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
             project="alpha_proj",
             scope="project",
             expires_at=exp_ts,
-            evidence_ids=[r_share["event"]["id"]],
+            evidence_ids=[fresh["event"]["id"]],
         ),
         author="owner",
         allow_local_only=True,
     )
     ann = client.post(
         "/api/timeline/memory/annotate",
-        json={"artifact_type": "memory", "target_id": mem["id"], "title": "Updated title"},
+        json={"artifact_type": "memory", "target_id": mem["id"], "title": "Updated title",
+              "expected_sha256": mem["sha256"]},
     )
     assert ann.status_code == 200
     after = next(m for m in store.list_memories(agent=False) if m["id"] == mem["id"])

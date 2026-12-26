@@ -490,7 +490,8 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
     # 3. Archive the card -> MUST disappear from ALL 5 read surfaces (including cached today pulse!)
     r_arch = client.post(
         "/api/v2/md-memory/card/archive",
-        json={"card_id_or_path": card_id, "status": "archived", "reason": "No longer used"},
+        json={"card_id_or_path": card_id, "status": "archived", "reason": "No longer used",
+              "expected_sha256": card["sha256"]},
     )
     assert r_arch.status_code == 200
 
@@ -504,7 +505,7 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
     assert client.get("/api/v1/onboarding/state").json()["summary"]["active_memories"] == 0
     assert _collect_local_value_signals(hub_dir, store)["active_memories"] == 0
 
-    # 4. Reverse write paths MUST mirror shareable items into MarkdownMemoryStore!
+    # 4. Owner actions write shareable cards directly to MarkdownMemoryStore.
     # 4a. POST /api/timeline/memory/create
     r_tl_new = client.post(
         "/api/timeline/memory/create",
@@ -557,18 +558,20 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
     assert r_dist.json()["created"][0].get("md_card_id") == r_dist.json()["created"][0]["id"]
 
     # 4d. local_only promotion MUST NOT leak into shared MarkdownMemoryStore (not even as archived stubs)
+    with store._tx(False) as conn:
+        raw_before = conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]
     r_priv = client.post(
         "/api/timeline/memory/create",
         json={
             "target_type": "manual",
             "title": "Private Local Only Secret Note",
-            "body": "Must stay strictly in SQLite local_only and never enter memory/.",
+            "body": "Never enter shared storage or silently change visibility.",
             "scope": "global",
             "privacy_tier": "local_only",
         },
     )
-    assert r_priv.status_code == 200
-    assert "md_card_id" not in r_priv.json()
+    assert r_priv.status_code == 403
+    assert "仅本机" in r_priv.json()["detail"]
 
     r_priv_prom = client.post(
         "/api/channels/source/event/promote",
@@ -576,18 +579,20 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
             "event_id": raw_id,
             "target_type": "fact",
             "title": "Local Only Promoted Event",
-            "body": "Must stay strictly in SQLite local_only even when source event is shareable.",
+            "body": "Reject even when the source event is shareable.",
             "project": "proj-alpha",
             "scope": "project",
             "privacy_tier": "local_only",
         },
     )
-    assert r_priv_prom.status_code == 200
-    assert "md_card_id" not in r_priv_prom.json()
+    assert r_priv_prom.status_code == 403
+    assert "仅本机" in r_priv_prom.json()["detail"]
+    with store._tx(False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == raw_before
+        for table in ("memories", "decisions", "memories_fts", "decisions_fts"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
-    # Cross-lane seam guard: Workbench reverse mirror + Hub sync_sqlite_to_markdown_memory
-    # MUST create exactly ONE Markdown card per promoted item (matching SQLite ID, zero *_2.md duplicates)
-    # and MUST NOT touch memory/ or memory/archive/ for local_only promotions.
+    # One card per successful action. Private submissions leave no active or archived stubs.
     md_cards = client.get("/api/v2/md-memory/cards").json()["items"]
     assert len(md_cards) == 3
     md_by_id = {c["id"]: c for c in md_cards}
@@ -604,12 +609,19 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
         "Distilled Architecture Decision",
     }
     all_disk_cards = ms.list_cards(include_archived=True)
-    all_disk_ids = {c.id for c in all_disk_cards}
-    assert r_priv.json()["id"] not in all_disk_ids
-    assert r_priv_prom.json()["id"] not in all_disk_ids
+    assert {c.id for c in all_disk_cards} == set(md_by_id) | {card_id}
 
     # 5. compute_today_pulse MUST chunk > 1000 evidence IDs across active Markdown cards (no SQLite 999-var limit crash)
-    many_ev_ids = [raw_id, *(f"ev_chunk_probe_{i:04d}" for i in range(1050))]
+    many_ev_ids = [raw_id]
+    with store.batch_write():
+        for i in range(1050):
+            raw = store.ingest_event(RawEventIn(
+                source="notes.manual", kind="note", t_start=now_ms(), actor="self",
+                content={"title": "Chunk test", "text": f"Additional note {i}"},
+                provenance=Provenance(connector="manual", source_id=f"chunk-{i}"),
+                privacy=Privacy(tier="shareable"),
+            ))
+            many_ev_ids.append(raw["event"]["id"])
     ms.upsert_card(
         title="High Evidence Volume Card",
         body="References more than 1000 evidence IDs to verify SQLite IN-clause chunking.",

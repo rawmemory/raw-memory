@@ -107,3 +107,70 @@ Object.assign(env,{renderChannels(){},renderSidebar(){},showToast(){},loadWareho
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     subprocess.run(["node", "-e", script], cwd=_ASSETS, timeout=15, check=True)
+
+
+def test_distill_review_skips_private_evidence_and_preserves_owner_edits():
+    script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const {JSDOM} = require("jsdom");
+const page = new JSDOM('<main></main>', {url:"http://localhost/"});
+const document = page.window.document;
+const items = [
+  {raw_id:'a',privacy_tier:'local_only',can_distill:false,title:'Private',raw_text:'Do not copy',session_id:'private'},
+  {raw_id:'b',scope:'global',privacy_tier:'shareable',can_distill:true,title:'Morning',raw_text:'Morning train',body:'Take the train.'},
+  {raw_id:'c',scope:'global',privacy_tier:'redacted',can_distill:true,title:'Case',raw_text:'Sensitive',body:'Carry a case.'},
+];
+const state = {distillData:{storage:'markdown',items},distillChecked:{},distillScope:'all',showChatDistill:true};
+const alerts = [], requests = [];
+let clipboard;
+const env = {window:page.window,document,STATE:state,URLSearchParams,
+  esc:x=>String(x??''),fmtNum:String,fmtTimeShort:String,showToast:(...args)=>alerts.push(args),
+  fetch:async(path,opts)=>{
+    requests.push([path,JSON.parse(opts.body)]);
+    return {ok:false,status:403,json:async()=>({detail:'Review the source'})};
+  }};
+vm.createContext(env);
+vm.runInContext(require('node:fs').readFileSync(process.argv[1],"utf8"),env);
+env.copyTextVal = text=>{clipboard=text;};
+env.renderChannels = ()=>{document.querySelector("main").innerHTML =
+  env.renderConnectorDistillDrawer({product_name:'Sample',source:'im.demo'},null);};
+(async()=>{
+  env.renderChannels();
+  assert.ok(document.querySelector('[data-ch-distill-toggle="a"]').disabled);
+  assert.ok(document.querySelector('[data-session-id="private"]'));
+  document.getElementById("dst_1_review").open=true;
+  document.getElementById("dst_1_title").value="Owner change";
+  env.distillSelectAll(true);
+  assert.deepEqual(Object.keys(state.distillChecked),['b','c']);
+  assert.equal(document.getElementById("dst_1_title").value,"Owner change");
+  assert.ok(document.getElementById("dst_1_review").open);
+  assert.equal(document.getElementById("dst_2_priv").value,'redacted');
+  env.copyDistillPromptForAgent('sample','');
+  assert.match(clipboard,/Morning train/);
+  assert.doesNotMatch(clipboard,/Do not copy|Sensitive/);
+  document.getElementById("dst_1_title").value="";
+  await env.commitDistilledMemories("im.demo");
+  assert.equal(requests.length,0);
+  assert.equal(document.activeElement.id,"dst_1_title");
+  document.getElementById("dst_1_title").value="Owner change";
+  await Promise.all([env.commitDistilledMemories("im.demo"),env.commitDistilledMemories("im.demo")]);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0][0],"/api/channels/chat/distill");
+  assert.deepEqual(requests[0][1].items.map(x=>[x.title,x.privacy_tier]),
+    [["Owner change","shareable"],["Case","redacted"]]);
+  assert.equal(alerts.at(-1)[0],"Review the source");
+  assert.ok(!document.querySelector('[data-ch-action="commit-distill"]').disabled);
+  document.querySelector("main").innerHTML='<button data-event-id="a" data-ch-action="toggle-raw-privacy"></button>';
+  env._showSourceSaveError({status:403},{detail:'Review'},"toggle-raw-privacy","a");
+  alerts.at(-1)[1].onAction();
+  assert.equal(document.activeElement.dataset.eventId,"a");
+  assert.equal(requests.length,1);
+  page.window.close();
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    subprocess.run(
+        ["node", "-e", script, str(_ASSETS / "channels.js")],
+        cwd=Path(__file__).resolve().parents[1] / "extensions" / "browser",
+        timeout=15, check=True,
+    )
