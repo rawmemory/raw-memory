@@ -297,6 +297,52 @@ def render_preview(root, page, output):
     print("PASS Workbench sources, expandable evidence and responsive rows", flush=True)
 
 
+def set_feed_capture(page, worker, enabled: bool) -> None:
+    """Toggle the feed and generic observers independently through the toolbar."""
+    from smoke_browser_popup import toolbar_popup
+
+    def expected(feed):
+        return {
+            "enabled": True,
+            "trackReading": True,
+            "trackLinks": True,
+            "trackFeed": feed,
+            "trackObjects": not feed,
+            "sidebar": False,
+            "recordActivity": False,
+            "minDwell": "30000",
+        }
+
+    with toolbar_popup(page, worker) as popup:
+        popup.wait_for("document.querySelector('#settingsBtn')?.disabled === false")
+        popup.click("#settingsBtn")
+        popup.wait_for("document.querySelector('#feedSettings').getClientRects().length > 0")
+        controls = json.dumps(list(expected(enabled)))
+        read_form = f"""Object.fromEntries({controls}.map(key => {{
+          const el = document.getElementById(key);
+          return [key, key === 'minDwell' ? el.value : el.checked];
+        }}))"""
+        # On first open these are the defaults. Reopening must reflect the prior save.
+        before = popup.evaluate(read_form)
+        assert before == expected(not enabled), before
+        popup.click("#trackObjects")
+        popup.click("#trackFeed")
+        after = popup.evaluate(read_form)
+        assert after == expected(enabled), after
+        popup.click("#saveBtn")
+        popup.wait_for("document.querySelector('#feedback').textContent !== ''")
+        receipt = popup.evaluate("document.querySelector('#feedback').textContent")
+        assert receipt == "设置已保存" and popup.evaluate(
+            "document.querySelector('#settingsView').hidden"
+        ), receipt
+        saved = worker.evaluate("""async () => {
+          const key = 'context_hub_settings_v1';
+          const s = (await chrome.storage.local.get(key))[key];
+          return [s.trackFeed, s.trackObjects, s.enabled, s.trackReading, s.trackLinks];
+        }""")
+        assert saved == [enabled, not enabled, True, True, True], saved
+
+
 def verify_routes(dist, profile):
     """Ambiguous navigation, background tabs, denied routes and idle/resume."""
     with browser_run(dist, profile, False) as (root, page, worker, origin, _):
@@ -347,33 +393,28 @@ def verify_routes(dist, profile):
         assert reactions[0]["context"]["visit_id"] != follow["from_visit"]
         print("PASS opener, idle, background, denied SPA route, resumed route", flush=True)
         # Only after exercising the passive flow, check opt-out via the packaged UI.
-        extension = worker.url.rsplit("/", 1)[0]
-        page.route(extension + "/**", lambda route: route.continue_())
-        page.goto(extension + "/popup.html")
-        page.locator("#settingsBtn").click()
-        page.locator("#feedSettings").wait_for(state="visible")
-        for key in ("enabled", "trackReading", "trackLinks", "trackFeed"):
-            assert page.locator("#" + key).is_checked(), key
-        for key in ("sidebar", "recordActivity"):
-            assert not page.locator("#" + key).is_checked(), key
-        assert page.locator("#minDwell").input_value() == "30000"
-        assert not page.locator("#trackObjects").is_checked()
-        page.locator("#trackObjects").check()
-        page.locator("#trackFeed").uncheck()
-        page.locator("#saveBtn").click()
-        page.wait_for_function("""async()=>{
-          const k='context_hub_settings_v1';
-          const s=(await chrome.storage.local.get(k))[k];
-          return s?.trackFeed===false && s.trackObjects===true && s.enabled && s.trackReading && s.trackLinks;
-        }""")
+        set_feed_capture(page, worker, False)
         page.goto(origin + "/home")
         page.wait_for_timeout(1300)
-        page.locator(".like").first.click()
+        like = page.locator(".like").first
+        like.click()
+        assert like.get_attribute("data-testid") == "unlike"
         page.wait_for_timeout(1000)
         page.goto("about:blank")
         page.wait_for_timeout(650)
         assert events(root) == rows
         print("PASS popup defaults, independent opt-out and no full-page fallback", flush=True)
+
+        # An inert tab or a lost Hub must not count as a successful opt-out.
+        set_feed_capture(page, worker, True)
+        page.goto(origin + "/home")
+        page.wait_for_timeout(1300)
+        page.locator(".like").first.click()
+        wait_for_events(root, page, lambda items: any(
+            e["kind"] == "feed_reaction" and e["context"]["reaction"] == "like"
+            and e["context"]["visit_id"] != reactions[0]["context"]["visit_id"] for e in items
+        ))
+        print("PASS fresh toolbar save and resumed feed click", flush=True)
 
 
 def offline(dist, profile):
