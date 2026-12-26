@@ -3,6 +3,30 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
+/// An expired or cleared pause stays on disk. Collectors compare the file's
+/// generation so a pause followed by a resume between polls is observable.
+enum CapturePauseFile {
+    static func activeUntil(at url: URL, now: Date = Date()) -> Date? {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ms = obj["paused_until_ms"] as? Int64 else { return nil }
+        let until = Date(timeIntervalSince1970: Double(ms) / 1000)
+        return until > now ? until : nil
+    }
+
+    static func save(until: Date?, at url: URL, now: Date = Date()) throws {
+        let payload: [String: Int64] = [
+            "paused_until_ms": until.map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0,
+            "updated_at_ms": Int64(now.timeIntervalSince1970 * 1000),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try data.write(to: url, options: .atomic)
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published private(set) var showWelcome = EngineManager.isStandalone
@@ -464,7 +488,6 @@ final class AppState: ObservableObject {
         }
         if let until = pausedUntil, until <= Date() {
             pausedUntil = nil
-            persistPrivacyPause(until: nil)
             focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "隐私暂停已结束，恢复本地采集"
         }
@@ -1019,47 +1042,29 @@ final class AppState: ObservableObject {
         if let m = minutes, m > 0 {
             let until = Date().addingTimeInterval(TimeInterval(m * 60))
             pausedUntil = until
-            persistPrivacyPause(until: until)
             focusSensor?.onPrivacyPauseChanged(paused: true)
+            do {
+                try CapturePauseFile.save(until: until, at: pauseFileURL)
+            } catch {
+                statusNote = "原生传感器已暂停。未能保存暂停设置，请检查文件权限，后台采集可能仍在运行。"
+                return
+            }
             statusNote = "已全局暂停采集 \(m) 分钟（含后台 watcher 与原生传感器）"
         } else {
+            do {
+                try CapturePauseFile.save(until: nil, at: pauseFileURL)
+            } catch {
+                statusNote = "未能保存恢复设置。请检查文件权限后重试。"
+                return
+            }
             pausedUntil = nil
-            persistPrivacyPause(until: nil)
             focusSensor?.onPrivacyPauseChanged(paused: false)
             statusNote = "已恢复本地采集"
         }
     }
 
     private func loadPersistedPrivacyPause() {
-        guard FileManager.default.fileExists(atPath: pauseFileURL.path),
-              let data = try? Data(contentsOf: pauseFileURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let untilMs = obj["paused_until_ms"] as? Int64
-        else { return }
-        let dt = Date(timeIntervalSince1970: Double(untilMs) / 1000.0)
-        if dt > Date() {
-            pausedUntil = dt
-        } else {
-            try? FileManager.default.removeItem(at: pauseFileURL)
-        }
-    }
-
-    private func persistPrivacyPause(until: Date?) {
-        if let dt = until {
-            let payload: [String: Any] = [
-                "paused_until_ms": Int64(dt.timeIntervalSince1970 * 1000.0),
-                "updated_at_ms": Int64(Date().timeIntervalSince1970 * 1000.0),
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: payload) {
-                try? FileManager.default.createDirectory(
-                    at: pauseFileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try? data.write(to: pauseFileURL, options: .atomic)
-            }
-        } else {
-            try? FileManager.default.removeItem(at: pauseFileURL)
-        }
+        pausedUntil = CapturePauseFile.activeUntil(at: pauseFileURL)
     }
 
     func launchAtLoginStatusString() -> String {
