@@ -135,10 +135,13 @@ def _trim_browser_context_to_budget(
     if kept or token_budget < 64:
         return kept
     # Single high-signal browser item (especially dense CJK) slightly over budget:
-    # clip its `snippet` to fit rather than evicting the only matching browser hit.
+    # drop optional scoring keys / clip its `snippet` to fit rather than evicting the only matching hit.
     first = dict(items[0])
+    for opt_k in ("relevance_score", "strong_match"):
+        if _json_tokens([first]) > token_budget and opt_k in first:
+            first.pop(opt_k, None)
     snip = str(first.get("snippet") or "")
-    if snip:
+    if snip and _json_tokens([first]) > token_budget:
         excess = _json_tokens([first]) - token_budget
         cur_tok = estimate_text_tokens(snip)
         target_tok = max(0, cur_tok - excess - 2)
@@ -149,6 +152,8 @@ def _trim_browser_context_to_budget(
             if nxt_t >= cur_t:
                 break
             first["snippet"] = _clip_str_to_tokens(first["snippet"], nxt_t)
+        if not first["snippet"]:
+            first.pop("snippet", None)
     return [first] if _json_tokens([first]) <= token_budget else []
 
 
@@ -695,6 +700,8 @@ def _enforce_unified_recall_budget(
     protect_md_floor: bool = False,
     protect_raw_floor: int = 0,
     protect_evidence_md: bool = False,
+    protect_browser_floor: bool = False,
+    protect_relations_floor: bool = False,
 ) -> None:
     """Guarantee total serialized recall output stays strictly within `total_budget` (single unified cap)."""
     if total_budget <= 0:
@@ -717,7 +724,8 @@ def _enforce_unified_recall_budget(
         payload.pop("procedural_memories", None)
         _deduplicate_pack_mirrors_against_rendered(payload, total_budget)
 
-    # 1. Trim optional supplemental sections first (knowledge_vault, live_context, excess browser/relations).
+    # 1. Trim optional & low-salience supplemental sections FIRST — NEVER evict core episodes,
+    # memories, decisions, raw_evidence, or rendered_markdown to protect weak supplemental blocks.
     if _over() and isinstance(payload.get("knowledge_vault"), dict):
         kv = payload["knowledge_vault"]
         while _over() and isinstance(kv.get("hits"), list) and kv["hits"]:
@@ -731,13 +739,66 @@ def _enforce_unified_recall_budget(
         while _over() and payload["live_context"]:
             payload["live_context"].pop()
 
-    # Keep top-1 browser item while trimming excess tail items first.
-    min_br = 1 if (total_budget >= 800 and isinstance(payload.get("browser_context"), list) and payload["browser_context"]) else 0
+    # Protect top-1 browser item ONLY when explicitly backed by strong query/project salience.
+    min_br = (
+        1
+        if (
+            protect_browser_floor
+            and total_budget >= 800
+            and isinstance(payload.get("browser_context"), list)
+            and payload["browser_context"]
+        )
+        else 0
+    )
     if _over() and isinstance(payload.get("browser_context"), list):
         while _over() and len(payload["browser_context"]) > min_br:
             payload["browser_context"].pop()
         if not payload["browser_context"]:
             payload.pop("browser_context", None)
+
+    # Protect top-1 relation work item ONLY when explicitly backed by strong query/project salience;
+    # otherwise drop weak cross-channel relations before touching core episodes or raw_evidence.
+    if _over() and isinstance(payload.get("cross_channel_relations"), dict):
+        ccr = payload["cross_channel_relations"]
+        min_wk = (
+            1
+            if (
+                protect_relations_floor
+                and total_budget >= 800
+                and isinstance(ccr.get("work_items"), list)
+                and ccr["work_items"]
+            )
+            else 0
+        )
+        for subkey in ("active_people", "causal_links", "temporal_supersessions", "executions", "work_items"):
+            sub = ccr.get(subkey)
+            floor = min_wk if subkey == "work_items" else 0
+            if _over() and isinstance(sub, list):
+                while _over() and len(sub) > floor:
+                    sub.pop()
+        if not any(isinstance(v, list) and v for v in ccr.values()):
+            payload.pop("cross_channel_relations", None)
+
+    # Drop unprotected (weak/low-salience) `markdown_memory` BEFORE evicting core pack evidence.
+    if _over() and not protect_md_floor and isinstance(payload.get("markdown_memory"), dict):
+        mm = payload["markdown_memory"]
+        while _over() and isinstance(mm.get("projects"), list) and mm["projects"]:
+            mm["projects"].pop()
+        if _over() and not mm.get("projects"):
+            mm.pop("projects", None)
+        if _over() and mm.get("user_profile") is not None:
+            mm.pop("user_profile", None)
+        while _over() and isinstance(mm.get("cards"), list) and mm["cards"]:
+            mm["cards"].pop()
+        if _over() and mm.get("project_readme") is not None:
+            mm.pop("project_readme", None)
+        if (
+            not mm.get("cards")
+            and not mm.get("projects")
+            and mm.get("user_profile") is None
+            and mm.get("project_readme") is None
+        ):
+            payload.pop("markdown_memory", None)
 
     # 2. Trim verbose SQLite / project-state tails BEFORE cutting into protected `markdown_memory`
     # or protected top-K `raw_evidence`.
@@ -758,16 +819,6 @@ def _enforce_unified_recall_budget(
         if _over() and isinstance(lst, list):
             while _over() and len(lst) > raw_keep:
                 lst.pop()
-
-    if _over() and isinstance(payload.get("cross_channel_relations"), dict):
-        ccr = payload["cross_channel_relations"]
-        min_wk = 1 if (total_budget >= 800 and isinstance(ccr.get("work_items"), list) and ccr["work_items"]) else 0
-        for subkey in ("active_people", "causal_links", "temporal_supersessions", "executions", "work_items"):
-            sub = ccr.get(subkey)
-            floor = min_wk if subkey == "work_items" else 0
-            if _over() and isinstance(sub, list):
-                while _over() and len(sub) > floor:
-                    sub.pop()
 
     if _over() and isinstance(payload.get("inherited_parent_context"), dict):
         ipc = payload["inherited_parent_context"]
@@ -803,8 +854,8 @@ def _enforce_unified_recall_budget(
             if key == "project_profiles" and not lst and "project_profile" in payload:
                 payload["project_profile"] = None
 
-    # 3. Trim `markdown_memory` non-core metadata & tail cards while protecting top card (`cards[0]`).
-    if _over() and isinstance(payload.get("markdown_memory"), dict):
+    # 3. Trim protected `markdown_memory` non-core metadata & tail cards while keeping top card (`cards[0]`).
+    if _over() and protect_md_floor and isinstance(payload.get("markdown_memory"), dict):
         mm = payload["markdown_memory"]
         while _over() and isinstance(mm.get("projects"), list) and mm["projects"]:
             mm["projects"].pop()
@@ -854,7 +905,7 @@ def _enforce_unified_recall_budget(
             if _over() and isinstance(sub, list):
                 while _over() and sub:
                     sub.pop()
-        if _over() and not any(v for v in ccr.values()):
+        if _over() and not any(isinstance(v, list) and v for v in ccr.values()):
             payload.pop("cross_channel_relations", None)
     for key in ("raw_evidence", "raw_hits"):
         lst = payload.get(key)
@@ -1002,6 +1053,8 @@ def execute_recall(
         protect_md_floor: bool = False,
         protect_raw_floor: int = 0,
         protect_evidence_md: bool = False,
+        protect_browser_floor: bool = False,
+        protect_relations_floor: bool = False,
     ) -> dict[str, Any]:
         if _agent_paused(store.data_dir):
             return _agent_paused_result()
@@ -1013,6 +1066,8 @@ def execute_recall(
                 protect_md_floor=protect_md_floor,
                 protect_raw_floor=protect_raw_floor,
                 protect_evidence_md=protect_evidence_md,
+                protect_browser_floor=protect_browser_floor,
+                protect_relations_floor=protect_relations_floor,
             )
         if _agent_paused(store.data_dir):
             return _agent_paused_result()
@@ -1093,6 +1148,7 @@ def execute_recall(
             res,
             enforce_budget=True,
             protect_md_floor=bool(md_pack and md_pack.get("cards")),
+            protect_relations_floor=True,
         )
 
     if sc == "recent" and not q_str and not p_str:
@@ -1147,6 +1203,12 @@ def execute_recall(
 
     rel_cand = _fetch_compact_relations(q_str or None, p_str or None, limit=10)
     browser_cand = _fetch_browser_context(q_str or None, p_str or None, limit=4)
+    rel_strong = bool(rel_cand and rel_cand.get("strong_match")) if q_str else bool(p_str and rel_cand)
+    br_strong = (
+        bool(browser_cand and any(bool(b.get("strong_match")) for b in browser_cand if isinstance(b, dict)))
+        if q_str
+        else bool(p_str and browser_cand)
+    )
 
     envelope_reserve = min(64, max(32, int(total_budget * 0.06)))
     usable_budget = max(64, total_budget - envelope_reserve)
@@ -1157,11 +1219,25 @@ def execute_recall(
         if usable_budget >= 240
         else max(0, min(int(usable_budget * 0.35), usable_budget - 64))
     )
+    md_strong = False
     md_pack: dict[str, Any] | None = None
     if md_active and md_cap > 0:
         # Fetch with a generous internal cap so `recall_markdown_memory` does not prematurely evict
         # matching cards due to uncompacted metadata/project-list overhead before wire compaction.
         raw_md = _fetch_markdown_memory(max(1600, total_budget))
+        if raw_md:
+            raw_md_cards = [c for c in (raw_md.get("cards") or []) if isinstance(c, dict)]
+            if q_str:
+                md_strong = bool(raw_md.get("strong_match")) or any(
+                    bool(c.get("strong_match")) for c in raw_md_cards
+                )
+                # When strong cards exist on a targeted query, drop weak tail cards upfront.
+                if md_strong:
+                    strong_cards = [c for c in raw_md_cards if c.get("strong_match")]
+                    if strong_cards:
+                        raw_md = {**raw_md, "cards": strong_cards}
+            else:
+                md_strong = bool(raw_md_cards)
         compacted_md = _compact_markdown_memory_for_wire(
             raw_md,
             drop_projects=bool(q_str),
@@ -1170,14 +1246,17 @@ def execute_recall(
         md_pack = _trim_markdown_memory_to_budget(
             compacted_md,
             md_cap,
-            preserve_top_card=True,
+            preserve_top_card=bool(md_strong or not q_str),
         )
     md_tokens = _json_tokens(md_pack) if md_pack else 0
-    has_md_cards = bool(md_pack and (md_pack.get("cards") or md_pack.get("project_readme")))
+    has_strong_md_cards = bool(md_strong and md_pack and md_pack.get("cards"))
 
-    rel_cand_toks = _json_tokens(rel_cand) if rel_cand else 0
-    br_cand_toks = _json_tokens(browser_cand) if browser_cand else 0
-    avail_after_md = max(0, usable_budget - md_tokens)
+    # On targeted queries, ONLY reserve upfront budget from `pack_budget` for high-salience
+    # (`strong_match`) supplemental blocks so low-relevance hits NEVER starve core evidence.
+    md_reserve = md_tokens if has_strong_md_cards else (md_tokens if (not q_str and md_pack) else 0)
+    rel_cand_toks = _json_tokens(rel_cand) if rel_strong else 0
+    br_cand_toks = _json_tokens(browser_cand) if br_strong else 0
+    avail_after_md = max(0, usable_budget - md_reserve)
     min_pack_ratio = 0.68 if (q_str and total_budget < 800) else 0.45
     min_pack_budget = min(avail_after_md, max(64, int(usable_budget * min_pack_ratio)))
     max_supp_reserve = max(0, avail_after_md - min_pack_budget)
@@ -1195,7 +1274,7 @@ def execute_recall(
         scale = max_supp_reserve / (rel_reserve + br_reserve)
         rel_reserve = int(rel_reserve * scale)
         br_reserve = int(br_reserve * scale)
-    pack_budget = max(64, usable_budget - md_tokens - rel_reserve - br_reserve)
+    pack_budget = max(64, usable_budget - md_reserve - rel_reserve - br_reserve)
 
     pack = store.get_context_pack(
         query=q_str or None,
@@ -1219,12 +1298,27 @@ def execute_recall(
 
     base_tokens = int(pack.get("approx_tokens") or 0)
     rendered_est = estimate_text_tokens(str(pack.get("rendered_markdown") or ""))
+    wire_base = _json_tokens(pack)
     consumed_base = max(base_tokens, rendered_est)
-    md_floor = min(md_tokens, max(96, int(usable_budget * 0.22))) if has_md_cards else 0
-    if md_pack and consumed_base + md_tokens > usable_budget:
-        md_target = max(md_floor, usable_budget - consumed_base)
-        md_pack = _trim_markdown_memory_to_budget(md_pack, md_target, preserve_top_card=True)
-        md_tokens = _json_tokens(md_pack) if md_pack else 0
+    md_floor = min(md_tokens, max(96, int(usable_budget * 0.22))) if has_strong_md_cards else 0
+    if md_pack:
+        if has_strong_md_cards or not q_str:
+            if consumed_base + md_tokens > usable_budget:
+                md_target = max(md_floor, usable_budget - consumed_base)
+                md_pack = _trim_markdown_memory_to_budget(
+                    md_pack, md_target, preserve_top_card=has_strong_md_cards
+                )
+                md_tokens = _json_tokens(md_pack) if md_pack else 0
+        else:
+            # Weak/marginal MD hit on a targeted query: admit ONLY into leftover wire budget
+            # without evicting core episodes/raw_evidence.
+            leftover_wire = max(0, usable_budget - wire_base)
+            md_pack = (
+                _trim_markdown_memory_to_budget(md_pack, leftover_wire, preserve_top_card=False)
+                if leftover_wire >= 48
+                else None
+            )
+            md_tokens = _json_tokens(md_pack) if md_pack else 0
     _attach_markdown_pack(pack, md_pack or {})
 
     remaining = max(0, usable_budget - consumed_base - md_tokens)
@@ -1269,11 +1363,19 @@ def execute_recall(
         return live_tokens
 
     if q_str:
-        # Targeted query: prioritize query-matched cross-channel relations & high-signal browser objects
-        # alongside live_context without exceeding the single shared `remaining` pool.
-        rel_cap = min(remaining, max(rel_reserve, remaining - br_reserve)) if br_cand_toks > 0 else remaining
-        remaining = max(0, remaining - _admit_relations(rel_cap))
-        remaining = max(0, remaining - _admit_browser(remaining))
+        # Targeted query: prioritize high-salience query-matched relations & browser objects;
+        # weak/background hits may only use leftover wire room so they never starve core evidence.
+        if rel_strong:
+            rel_cap = min(remaining, max(rel_reserve, remaining - br_reserve)) if br_cand_toks > 0 else remaining
+            remaining = max(0, remaining - _admit_relations(rel_cap))
+        elif rel_cand:
+            weak_rel_cap = max(0, min(remaining, usable_budget - _json_tokens(pack)))
+            remaining = max(0, remaining - _admit_relations(weak_rel_cap))
+        if br_strong:
+            remaining = max(0, remaining - _admit_browser(remaining))
+        elif browser_cand:
+            weak_br_cap = max(0, min(remaining, usable_budget - _json_tokens(pack)))
+            remaining = max(0, remaining - _admit_browser(weak_br_cap))
         remaining = max(0, remaining - _admit_live(remaining))
     else:
         # General auto recall: keep live_context first while protecting modest reserved slots
@@ -1294,9 +1396,11 @@ def execute_recall(
     return _finish(
         pack,
         enforce_budget=True,
-        protect_md_floor=bool(md_pack and md_pack.get("cards")),
+        protect_md_floor=bool(md_pack and md_pack.get("cards") and (md_strong or not q_str)),
         protect_raw_floor=raw_floor,
         protect_evidence_md=bool(q_str),
+        protect_browser_floor=bool(br_strong and pack.get("browser_context")),
+        protect_relations_floor=bool(rel_strong and pack.get("cross_channel_relations")),
     )
 
 

@@ -315,3 +315,51 @@ def test_deleted_vault_record_retires_receipts_without_affecting_other_records(t
     assert not store.list_raw(sources=["vault"], agent=True)
     assert not store.get_context_pack(query=query, agent=True)["raw_evidence"]
     store.close()
+
+
+def test_outbound_identifier_exempts_sha256_stamp_not_real_phone() -> None:
+    from context_eval.frozen_bench import _scan_outbound_leaks
+    from context_hub.privacy import (
+        detect_outbound_sensitive,
+        is_outbound_identifier,
+        redact_agent_payload,
+    )
+
+    # Synthetic 64-hex SHA-256 stamp whose digit substring matches cn_mobile (138xxxxxxxx)
+    stamp_with_digits = "a" * 20 + "13812345678" + "b" * 33
+    assert len(stamp_with_digits) == 64
+    assert "cn_mobile" in detect_outbound_sensitive(stamp_with_digits)
+    assert is_outbound_identifier("stamp", stamp_with_digits) is True
+    assert is_outbound_identifier("evidence_id", "ev_01ARZ3NDEKTSV4RRFFQ69G5FAV") is True
+    # Non-hash phone numbers placed into stamp or normal fields must NOT be exempted
+    assert is_outbound_identifier("stamp", "13812345678") is False
+    assert is_outbound_identifier("text", stamp_with_digits) is False
+
+    clean_payload = {
+        "items": [
+            {
+                "id": "ev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "evidence_id": "ev_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "stamp": stamp_with_digits,
+                "summary": "Safe project update with no phone number",
+            }
+        ]
+    }
+    redacted_clean = redact_agent_payload(clean_payload)
+    assert redacted_clean["items"][0]["stamp"] == stamp_with_digits
+    assert "outbound_redacted_tags" not in redacted_clean
+    assert _scan_outbound_leaks(redacted_clean) == []
+
+    # A real phone in a normal field OR a non-64-hex phone in stamp must still be caught & redacted
+    dirty_payload = {
+        "items": [
+            {
+                "stamp": "13812345678",
+                "summary": "Reach owner at 13812345678 asap",
+            }
+        ]
+    }
+    assert set(_scan_outbound_leaks(dirty_payload)) == {"items[].stamp", "items[].summary"}
+    redacted_dirty = redact_agent_payload(dirty_payload)
+    assert "13812345678" not in str(redacted_dirty)
+    assert "cn_mobile" in redacted_dirty.get("outbound_redacted_tags", [])

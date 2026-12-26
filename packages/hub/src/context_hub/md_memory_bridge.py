@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -62,6 +63,7 @@ from .models import RawEventIn, now_ms
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import normalize_project_slug
 from .speaker_review import spoken_notes, unconfirmed_words
+from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 from .voice_calendar import date_conflicts
 
 logger = logging.getLogger(__name__)
@@ -228,10 +230,334 @@ def render_markdown_hook_context(
     )
 
 
+_MD_TRACKER_RE = re.compile(r"\b([A-Za-z]{2,10}-\d{1,6})\b")
+_MD_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b")
+_MD_ZH_GLUE_PHRASES: tuple[str, ...] = (
+    "是不是", "有没有", "为什么", "怎么样", "的时候", "里面有", "告诉我",
+    "关于", "有关", "针对", "之前", "上次", "刚才", "刚刚", "最近", "请问", "帮我",
+    "记得", "说过", "说了", "说说", "提到", "提过", "写过", "看过", "读过", "聊过",
+    "问过", "做过", "里面", "什么", "怎么", "如何", "哪些", "哪个",
+)
+_MD_GENERIC_ZH = frozenset(
+    {
+        "语音", "录音", "笔记", "文档", "记录", "聊天", "对话", "消息", "网页", "页面",
+        "链接", "文章", "邮件", "会议", "日程", "日历", "记忆", "卡片", "摘要", "内容",
+        "信息", "资料", "文件", "代码", "项目", "问题", "方案", "思路", "计划", "建议",
+        "结论", "结果", "原因", "细节", "情况", "方式", "方法", "流程", "步骤", "规则",
+        "原则", "标准", "规范", "策略", "机制", "模式", "架构", "设计", "开发", "实现",
+        "功能", "系统", "产品", "工具", "平台", "服务", "接口", "版本", "更新", "进度",
+        "状态", "任务", "目标", "需求", "阶段", "结构", "配置", "设置", "测试", "评测",
+        "数据", "用户", "界面", "性能", "优化", "模型", "讨论", "反思", "思考", "总结",
+        "复盘", "整理", "分析", "研究", "调研", "对比", "选择", "决策", "决定", "看法",
+        "观点", "想法", "经验", "重点", "核心", "关键", "主要", "工作", "日常", "通用",
+        "默认", "基础", "历史", "当前", "最新", "最终", "时间", "今天", "昨天", "事情",
+        "东西", "进展",
+    }
+)
+# Keep EN generic framing words narrow so genuine technical EN queries (e.g. bench-v2)
+# preserve exact single-term content matches like "file", "services", "architecture", "middleware".
+_MD_GENERIC_EN_FRAME = frozenset(
+    {
+        "review", "check", "draft", "sign", "list", "continue", "help", "show", "find",
+        "tell", "give", "summarize", "summary", "audit", "add", "update", "status",
+        "state", "latest", "recent", "current", "today", "tomorrow", "yesterday",
+        "whether", "apply", "new", "using", "based", "should", "would", "could",
+        "ai", "ui", "pr", "ci", "os", "db", "io", "id", "ok", "vs",
+    }
+)
+_MD_PLATFORM_EN = frozenset(
+    {
+        "obsidian", "github", "gitlab", "chrome", "safari", "firefox", "browser", "vscode",
+        "cursor", "xcode", "slack", "discord", "notion",
+        "linear", "jira", "figma", "twitter", "youtube", "reddit", "google", "apple",
+        "macos", "ios", "android", "iphone", "mac", "linux", "python", "swift",
+        "typescript", "javascript", "rust", "claude", "codex", "chatgpt", "openai",
+        "gemini", "llm", "mcp", "cli",
+    }
+)
+
+
+def _md_clean_query(q_raw: str) -> str:
+    cleaned = q_raw
+    for phrase in _MD_ZH_GLUE_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned if cleaned else q_raw
+
+
+def _md_en_tokens(norm_text: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _WORD_RUN.finditer(norm_text):
+        word = match.group(0).strip(".-_")
+        if not word:
+            continue
+        tokens.add(word)
+        stem = _en_stem(word)
+        if len(stem) >= 3:
+            tokens.add(stem)
+        if any(sep in word for sep in (".", "-", "_")):
+            for sub in re.split(r"[._-]+", word):
+                if sub:
+                    tokens.add(sub)
+                    sub_stem = _en_stem(sub)
+                    if len(sub_stem) >= 3:
+                        tokens.add(sub_stem)
+    return tokens
+
+
+def _md_ascii_bounded_in(needle: str, haystack: str) -> bool:
+    if not needle or not haystack:
+        return False
+    if all(ord(ch) < 128 for ch in needle):
+        return re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+    return needle in haystack
+
+
+def _md_zh_generic_mask(val: str) -> list[bool]:
+    mask = [False] * len(val)
+    for idx in range(len(val)):
+        for span in (2, 3):
+            if idx + span <= len(val) and val[idx : idx + span] in _MD_GENERIC_ZH:
+                for pos in range(idx, idx + span):
+                    mask[pos] = True
+    return mask
+
+
+def _md_score_zh(val: str, bgs: tuple[str, ...], norm_text: str) -> float:
+    """Score one CJK unit while strictly rejecting 1-bigram partial overlap across cards."""
+    if not norm_text:
+        return 0.0
+    if val in norm_text:
+        return 1.0
+    if len(bgs) < 2:
+        return 0.0
+    hits = [bg in norm_text for bg in bgs]
+    bg_hits = sum(1 for h in hits if h)
+    # 1-bigram overlap out of a >=3-char CJK chunk is noise across 51+ cards — reject.
+    if bg_hits < 2:
+        return 0.0
+    mask = _md_zh_generic_mask(val)
+    spec_bg_hits = sum(1 for i, h in enumerate(hits) if h and not (mask[i] and mask[i + 1]))
+    if spec_bg_hits < 1:
+        return 0.0
+    max_contig = 0
+    cur_contig = 0
+    for h in hits:
+        if h:
+            cur_contig += 1
+            if cur_contig > max_contig:
+                max_contig = cur_contig
+        else:
+            cur_contig = 0
+    ratio = bg_hits / len(bgs)
+    if ratio >= 0.40 or (max_contig >= 2 and spec_bg_hits >= 2):
+        return min(1.0, ratio)
+    return 0.0
+
+
+def _md_score_en(val: str, stem: str, doc_en: set[str]) -> bool:
+    if val in doc_en or stem in doc_en:
+        return True
+    if len(stem) >= 4:
+        for tok in doc_en:
+            if (tok.startswith(stem) and len(tok) - len(stem) <= 4) or (
+                stem.startswith(tok) and len(tok) >= 4 and len(stem) - len(tok) <= 4
+            ):
+                return True
+    if "-" in val or "_" in val:
+        parts = [p for p in re.split(r"[-_]", val) if len(p) >= 2]
+        if parts and all(p in doc_en or _en_stem(p) in doc_en for p in parts):
+            return True
+    return False
+
+
+def _prepare_md_query_profile(q_raw: str, project: str | None) -> dict[str, Any]:
+    q_norm = normalize_text(q_raw).strip()
+    cleaned = _md_clean_query(q_raw)
+    raw_units = extract_salient_query_units(cleaned, project=project)
+    non_zh1 = [u for u in raw_units if u[0] != "zh1"]
+    active_units = non_zh1 if non_zh1 else raw_units
+    has_cjk = any(u[0] == "zh" for u in active_units)
+    proj_norm = normalize_text(project or "").strip()
+
+    cues: list[str] = []
+    for m in _MD_TRACKER_RE.findall(q_raw):
+        cues.append(normalize_text(m).strip())
+    for m in _MD_PR_RE.findall(q_raw):
+        cues.append(normalize_text(m).strip())
+    cues = list(dict.fromkeys(c for c in cues if c))
+
+    unit_specs: list[tuple[str, str, str | tuple[str, ...], bool, bool]] = []
+    for kind, val, aux in active_units:
+        if kind == "zh1":
+            unit_specs.append((kind, val, aux, False, False))
+        elif kind == "en":
+            assert isinstance(aux, str)
+            has_id_shape = any(ch.isdigit() for ch in val) or ("-" in val) or ("_" in val) or ("." in val)
+            # On CJK queries with an explicit project filter, don't let the already-filtered
+            # project slug alone substitute for CJK topic matching.
+            is_proj_echo = bool(has_cjk and proj_norm and val == proj_norm)
+            is_spec = (not is_proj_echo) and (
+                has_id_shape or (len(val) >= 2 and val not in _MD_GENERIC_EN_FRAME and aux not in _MD_GENERIC_EN_FRAME)
+            )
+            is_platform = (not has_id_shape) and (val in _MD_PLATFORM_EN or aux in _MD_PLATFORM_EN)
+            unit_specs.append((kind, val, aux, is_spec, is_platform))
+        else:
+            if len(val) == 2:
+                is_spec = val not in _MD_GENERIC_ZH
+            else:
+                mask = _md_zh_generic_mask(val)
+                is_spec = (val not in _MD_GENERIC_ZH) and (not all(mask))
+            unit_specs.append((kind, val, aux, is_spec, False))
+
+    return {
+        "q_norm": q_norm,
+        "has_cjk": has_cjk,
+        "cues": cues,
+        "units": unit_specs,
+        "spec_total": sum(1 for _, _, _, sp, _ in unit_specs if sp),
+        "non_platform_spec_total": sum(1 for _, _, _, sp, plat in unit_specs if sp and not plat),
+        "all_total": len(unit_specs),
+    }
+
+
+def _evaluate_md_card_salience(
+    profile: dict[str, Any],
+    card: MarkdownCard,
+    *,
+    raw_score: float | None = None,
+) -> tuple[bool, float, bool]:
+    """Return `(admitted, normalized_relevance_score, strong_match)` for a Markdown card."""
+    q_norm: str = profile["q_norm"]
+    has_cjk: bool = profile["has_cjk"]
+    cues: list[str] = profile["cues"]
+    units = profile["units"]
+    spec_total: int = profile["spec_total"]
+    non_platform_spec_total: int = profile["non_platform_spec_total"]
+    all_total: int = profile["all_total"]
+
+    prim_text = f"{card.title}\n{card.project or ''}\n{' '.join(card.tags)}"
+    sec_text = f"{card.summary}\n{card.body}"
+    prim_norm = normalize_text(prim_text)
+    sec_norm = normalize_text(sec_text)
+    all_norm = f"{prim_norm}\n{sec_norm}"
+    prim_en = _md_en_tokens(prim_norm)
+    all_en = prim_en | _md_en_tokens(sec_norm)
+
+    has_cue_any = any(_md_ascii_bounded_in(c, all_norm) for c in cues)
+    has_phrase_prim = len(q_norm) >= 2 and _md_ascii_bounded_in(q_norm, prim_norm)
+    has_phrase_any = has_phrase_prim or (len(q_norm) >= 2 and _md_ascii_bounded_in(q_norm, sec_norm))
+
+    spec_matched = 0.0
+    spec_prim_matched = 0.0
+    spec_non_platform_matched = 0.0
+    exact_en_hits = 0
+    all_matched = 0.0
+    prim_matched = 0.0
+
+    for kind, val, aux, is_spec, is_platform in units:
+        p_val = 0.0
+        a_val = 0.0
+        if kind == "en":
+            assert isinstance(aux, str)
+            if _md_score_en(val, aux, prim_en):
+                p_val = 1.0
+                a_val = 1.0
+                exact_en_hits += 1
+            elif _md_score_en(val, aux, all_en):
+                a_val = 1.0
+                exact_en_hits += 1
+        elif kind == "zh":
+            assert isinstance(aux, tuple)
+            p_r = _md_score_zh(val, aux, prim_norm)
+            a_r = _md_score_zh(val, aux, all_norm)
+            p_val = p_r
+            a_val = max(p_r, a_r)
+        else:
+            if val in prim_norm:
+                p_val = 1.0
+                a_val = 1.0
+            elif val in sec_norm:
+                a_val = 0.7
+
+        all_matched += a_val
+        prim_matched += p_val
+        if is_spec:
+            spec_matched += a_val
+            spec_prim_matched += p_val
+            if not is_platform:
+                spec_non_platform_matched += a_val
+
+    spec_cov = (spec_matched / spec_total) if spec_total > 0 else (all_matched / max(1, all_total))
+    all_cov = all_matched / max(1, all_total)
+    rs = float(raw_score or 0.0)
+
+    if has_cue_any or has_phrase_any:
+        admitted = True
+    elif has_cjk:
+        if spec_total == 1:
+            admitted = spec_matched >= 0.70
+        elif spec_total >= 2:
+            admitted = (
+                (
+                    spec_matched >= 1.25
+                    and (non_platform_spec_total == 0 or spec_non_platform_matched >= 0.70)
+                )
+                or (
+                    non_platform_spec_total == 1
+                    and spec_non_platform_matched >= 0.80
+                )
+            )
+        else:
+            admitted = all_matched >= 1.0 and all_cov >= 0.50 and prim_matched >= 0.50
+    else:
+        # Pure English query: require >=1 exact EN content unit match and reject tiny tail noise.
+        if spec_total > 0:
+            admitted = (exact_en_hits >= 1 and spec_matched >= 1.0) and (
+                rs >= 2.5 or spec_cov >= 0.20 or prim_matched >= 0.5
+            )
+        else:
+            admitted = all_matched >= 1.0 and all_cov >= 0.50
+
+    if not admitted:
+        return False, 0.0, False
+
+    raw_rel = (
+        0.45 * min(1.0, spec_cov)
+        + 0.25 * min(1.0, all_cov)
+        + 0.20 * min(1.0, prim_matched / max(1.0, min(2.0, float(spec_total or all_total or 1))))
+        + (0.35 if has_cue_any else 0.0)
+        + (0.30 if has_phrase_any else 0.0)
+    )
+    rel_score = round(min(1.0, max(0.0, raw_rel)), 3)
+
+    if has_cue_any or has_phrase_any:
+        strong_match = True
+    elif spec_total == 1:
+        strong_match = bool(spec_matched >= 0.75 and (spec_prim_matched >= 0.50 or spec_matched >= 1.0))
+    elif non_platform_spec_total == 1:
+        strong_match = bool(
+            spec_non_platform_matched >= 0.80
+            and (spec_prim_matched >= 0.50 or spec_matched >= 1.25)
+        )
+    elif spec_total >= 2:
+        strong_match = bool(
+            spec_matched >= 1.50
+            and (non_platform_spec_total == 0 or spec_non_platform_matched >= 0.75)
+            and (spec_cov >= 0.35 or spec_prim_matched >= 1.0)
+        )
+    else:
+        strong_match = bool(all_cov >= 0.75 and prim_matched >= 1.0)
+
+    return True, rel_score, strong_match
+
+
 def _card_to_recall_dict(
     card: MarkdownCard,
     *,
     score: float | None = None,
+    relevance_score: float | None = None,
+    strong_match: bool | None = None,
     max_body_chars: int = 600,
 ) -> dict[str, Any]:
     body_text = card.body or ""
@@ -259,6 +585,10 @@ def _card_to_recall_dict(
     }
     if score is not None:
         item["score"] = round(float(score), 4)
+    if relevance_score is not None:
+        item["relevance_score"] = round(float(relevance_score), 3)
+    if strong_match is not None:
+        item["strong_match"] = bool(strong_match)
     return item
 
 
@@ -384,27 +714,44 @@ def recall_markdown_memory(
         p_cards = ms.list_cards(project=p_str, kind="project")
         proj_readme_card = p_cards[0] if p_cards else None
 
-    raw_cards: list[tuple[MarkdownCard, float | None]] = []
+    raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
     if q_str:
+        md_q_profile = _prepare_md_query_profile(q_str, p_str)
         hits = ms.search(q_str, project=p_str, limit=fetch_cap, include_archived=False)
-        raw_cards = [(h.card, h.score) for h in hits]
-        if p_str and len(raw_cards) < fetch_cap:
-            seen_ids = {c.id for c, _ in raw_cards}
+        cand_hits = list(hits)
+        if p_str and len(cand_hits) < fetch_cap:
+            seen_ids = {h.card.id for h in cand_hits}
             for h in ms.search(q_str, project=None, limit=fetch_cap, include_archived=False):
                 if h.card.project is None and h.card.id not in seen_ids:
-                    raw_cards.append((h.card, h.score))
+                    cand_hits.append(h)
                     seen_ids.add(h.card.id)
-                    if len(raw_cards) >= fetch_cap:
+                    if len(cand_hits) >= fetch_cap:
                         break
+        for h in cand_hits:
+            admitted, rel_sc, is_strong = _evaluate_md_card_salience(
+                md_q_profile,
+                h.card,
+                raw_score=h.score,
+            )
+            if admitted:
+                raw_cards.append((h.card, h.score, rel_sc, is_strong))
+        raw_cards.sort(
+            key=lambda row: (
+                -(1 if row[3] else 0),
+                -float(row[2] or 0.0),
+                -float(row[1] or 0.0),
+                row[0].rel_path,
+            )
+        )
     elif p_str or scope == "project":
-        raw_cards = [(c, None) for c in ms.list_cards(project=p_str)[:fetch_cap]]
+        raw_cards = [(c, None, None, None) for c in ms.list_cards(project=p_str)[:fetch_cap]]
     else:
-        raw_cards = [(c, None) for c in ms.list_cards()[:fetch_cap]]
+        raw_cards = [(c, None, None, None) for c in ms.list_cards()[:fetch_cap]]
 
     all_project_cards = ms.list_cards(kind="project")
 
     # Single batched read-only L0 visibility/valid_until verification across all candidate cards.
-    check_pool: list[MarkdownCard] = [c for c, _ in raw_cards]
+    check_pool: list[MarkdownCard] = [c for c, _, _, _ in raw_cards]
     if user_prof_card is not None:
         check_pool.append(user_prof_card)
     if proj_readme_card is not None:
@@ -419,8 +766,8 @@ def recall_markdown_memory(
     if proj_readme_card is not None and (proj_readme_card.id, proj_readme_card.rel_path) not in allowed_keys:
         proj_readme_card = None
     raw_cards = [
-        (c, sc)
-        for c, sc in raw_cards
+        (c, sc, rel_sc, is_strong)
+        for c, sc, rel_sc, is_strong in raw_cards
         if (c.id, c.rel_path) in allowed_keys
     ][:cap]
     visible_project_cards = [
@@ -429,8 +776,14 @@ def recall_markdown_memory(
 
     used_chars = 0
     matched_cards: list[dict[str, Any]] = []
-    for card, sc_val in raw_cards:
-        d = _card_to_recall_dict(card, score=sc_val, max_body_chars=per_card_cap)
+    for card, sc_val, rel_sc, is_strong in raw_cards:
+        d = _card_to_recall_dict(
+            card,
+            score=sc_val,
+            relevance_score=rel_sc,
+            strong_match=is_strong,
+            max_body_chars=per_card_cap,
+        )
         cost = len(d["title"]) + len(d["body"]) + len(d["summary"]) + 80
         if matched_cards and used_chars + cost > char_budget:
             break
@@ -466,6 +819,13 @@ def recall_markdown_memory(
         ),
     }
 
+    if q_str:
+        payload["strong_match"] = any(bool(c.get("strong_match")) for c in payload["cards"])
+        payload["relevance_score"] = round(
+            max((float(c.get("relevance_score") or 0.0) for c in payload["cards"]), default=0.0),
+            3,
+        )
+
     def _payload_tokens() -> int:
         return estimate_text_tokens(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
@@ -491,6 +851,12 @@ def recall_markdown_memory(
             payload["cards"].pop()
     if _payload_tokens() > token_cap and payload["project_readme"] is not None:
         payload["project_readme"] = None
+    if q_str:
+        payload["strong_match"] = any(bool(c.get("strong_match")) for c in payload["cards"])
+        payload["relevance_score"] = round(
+            max((float(c.get("relevance_score") or 0.0) for c in payload["cards"]), default=0.0),
+            3,
+        )
 
     return redact_agent_payload(payload)
 

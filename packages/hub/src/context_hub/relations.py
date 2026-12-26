@@ -45,6 +45,7 @@ from .evidence_visibility import (
     withheld_project_refs,
 )
 from .models import new_ulid, now_ms
+from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 from .work_lifecycle import delivery_stage, is_production_shipment
 
 if TYPE_CHECKING:
@@ -3003,47 +3004,6 @@ def query_cross_channel_relations(
     }
 
 
-_QUERY_STOPWORDS = frozenset(
-    {
-        "the",
-        "and",
-        "for",
-        "with",
-        "from",
-        "that",
-        "this",
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "why",
-        "how",
-        "are",
-        "was",
-        "were",
-        "been",
-        "have",
-        "has",
-        "had",
-        "did",
-        "does",
-        "about",
-        "into",
-        "over",
-        "under",
-        "status",
-        "state",
-        "latest",
-        "recent",
-        "update",
-        "updates",
-        "check",
-    }
-)
-_QUERY_TOKEN_RE = re.compile(
-    r"[a-z0-9][a-z0-9_./#-]{1,}|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}"
-)
 _QUERY_TRACKER_RE = re.compile(r"\b([A-Za-z]{2,10}-\d{1,6})\b")
 _QUERY_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+)\b")
 _QUERY_ANCHOR_RE = re.compile(
@@ -3051,33 +3011,307 @@ _QUERY_ANCHOR_RE = re.compile(
 )
 _QUERY_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _QUERY_PERSON_ID_RE = re.compile(r"\b(person:[A-Za-z0-9_-]+)\b", re.I)
+_REL_ENTITY_PREFIX_RE = re.compile(
+    r"^(?:work_item|person|project|session|run|pr|issue|commit|release|doc|artifact):",
+    re.I,
+)
+_REL_ZH_GLUE_PHRASES: tuple[str, ...] = (
+    "是不是", "有没有", "为什么", "怎么样", "的时候", "里面有", "告诉我",
+    "关于", "有关", "针对", "之前", "上次", "刚才", "刚刚", "最近", "请问", "帮我",
+    "记得", "说过", "说了", "说说", "提到", "提过", "写过", "看过", "读过", "聊过",
+    "问过", "做过", "里面", "什么", "怎么", "如何", "哪些", "哪个",
+)
+_REL_GENERIC_ZH = frozenset(
+    {
+        "语音", "录音", "笔记", "文档", "记录", "聊天", "对话", "消息", "网页", "页面",
+        "链接", "文章", "邮件", "会议", "日程", "日历", "记忆", "卡片", "摘要", "内容",
+        "信息", "资料", "文件", "代码", "项目", "问题", "方案", "思路", "计划", "建议",
+        "结论", "结果", "原因", "细节", "情况", "方式", "方法", "流程", "步骤", "规则",
+        "原则", "标准", "规范", "策略", "机制", "模式", "架构", "设计", "开发", "实现",
+        "功能", "系统", "产品", "工具", "平台", "服务", "接口", "版本", "更新", "进度",
+        "状态", "任务", "目标", "需求", "阶段", "结构", "配置", "设置", "测试", "评测",
+        "数据", "用户", "界面", "性能", "优化", "模型", "讨论", "反思", "思考", "总结",
+        "复盘", "整理", "分析", "研究", "调研", "对比", "选择", "决策", "决定", "看法",
+        "观点", "想法", "经验", "重点", "核心", "关键", "主要", "工作", "日常", "通用",
+        "默认", "基础", "历史", "当前", "最新", "最终", "时间", "今天", "昨天", "事情",
+        "东西", "负责", "跟进", "推进", "进展",
+    }
+)
+_REL_GENERIC_EN = frozenset(
+    {
+        "page", "site", "web", "link", "url", "article", "doc", "docs", "note", "notes",
+        "file", "files", "chat", "voice", "audio", "meeting", "calendar", "email", "mail",
+        "message", "clipboard", "memory", "card", "cards", "project", "projects", "item",
+        "items", "task", "tasks", "issue", "issues", "status", "state", "latest", "recent",
+        "update", "updates", "check", "summary", "discuss", "discussed", "discussion",
+        "thought", "thoughts", "plan", "plans", "design", "system", "feature", "features",
+        "code", "test", "tests", "review", "help", "find", "show", "list", "context",
+        "data", "info", "detail", "details", "work", "working", "rule", "rules", "config",
+        "setting", "settings", "version", "release", "build", "deploy", "change", "changes",
+        "current", "today", "yesterday", "week", "month", "year", "user", "users", "team",
+        "app", "tool", "tools", "service", "services", "api", "model", "mode", "type",
+        "format", "output", "input", "result", "results", "error", "errors", "fix", "bug",
+        "log", "logs", "report", "spec", "guide", "readme", "history", "record", "records",
+        "session", "sessions", "agent", "agents", "person", "people", "owner", "assignee",
+        "progress", "proposed", "committed", "changed", "blocked", "closed", "released",
+        "verified", "cancelled", "canceled", "linked", "observed", "active", "ai", "ui",
+        "pr", "ci", "os", "db", "io", "id", "ok", "vs", "v1", "v2",
+    }
+)
+_REL_PLATFORM_EN = frozenset(
+    {
+        "obsidian", "github", "gitlab", "chrome", "safari", "firefox", "browser", "vscode",
+        "cursor", "xcode", "slack", "discord", "notion",
+        "linear", "jira", "figma", "twitter", "youtube", "reddit", "google", "apple",
+        "macos", "ios", "android", "iphone", "mac", "linux", "python", "swift",
+        "typescript", "javascript", "rust", "claude", "codex", "chatgpt", "openai",
+        "gemini", "llm", "mcp", "cli",
+    }
+)
 
 
-def _extract_query_tokens(query: str) -> list[str]:
-    low = query.strip().casefold()
-    if not low:
-        return []
-    tokens = [t for t in _QUERY_TOKEN_RE.findall(low) if t not in _QUERY_STOPWORDS]
-    if not tokens:
-        tokens = _QUERY_TOKEN_RE.findall(low)
-    return list(dict.fromkeys(tokens))[:12]
+def _strip_rel_key_prefix(value: str) -> str:
+    cur = value.strip()
+    for _ in range(2):
+        nxt = _REL_ENTITY_PREFIX_RE.sub("", cur, count=1)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
 
-def _text_matches_query(
-    haystack: str,
-    q_low: str,
-    tokens: list[str],
-    *,
-    literal_only: bool = False,
-) -> bool:
-    if not q_low:
-        return True
-    hay = haystack.casefold()
-    if q_low in hay:
-        return True
-    if literal_only or not tokens:
+def _rel_clean_query(q_raw: str) -> str:
+    cleaned = q_raw
+    for phrase in _REL_ZH_GLUE_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned if cleaned else q_raw
+
+
+def _rel_en_tokens(norm_text: str) -> set[str]:
+    tokens: set[str] = set()
+    for match in _WORD_RUN.finditer(norm_text):
+        word = match.group(0).strip(".-_")
+        if not word:
+            continue
+        tokens.add(word)
+        stem = _en_stem(word)
+        if len(stem) >= 3:
+            tokens.add(stem)
+        if any(sep in word for sep in (".", "-", "_")):
+            for sub in re.split(r"[._-]+", word):
+                if sub:
+                    tokens.add(sub)
+                    sub_stem = _en_stem(sub)
+                    if len(sub_stem) >= 3:
+                        tokens.add(sub_stem)
+    return tokens
+
+
+def _rel_ascii_bounded_in(needle: str, haystack: str) -> bool:
+    if not needle or not haystack:
         return False
-    return any(tok in hay for tok in tokens)
+    if all(ord(ch) < 128 for ch in needle):
+        return re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", haystack) is not None
+    return needle in haystack
+
+
+def _rel_zh_generic_mask(val: str) -> list[bool]:
+    mask = [False] * len(val)
+    for idx in range(len(val)):
+        for span in (2, 3):
+            if idx + span <= len(val) and val[idx : idx + span] in _REL_GENERIC_ZH:
+                for pos in range(idx, idx + span):
+                    mask[pos] = True
+    return mask
+
+
+def _rel_score_zh(val: str, bgs: tuple[str, ...], norm_text: str) -> float:
+    if not norm_text:
+        return 0.0
+    if val in norm_text:
+        return 1.0
+    if len(bgs) < 2:
+        return 0.0
+    hits = [bg in norm_text for bg in bgs]
+    bg_hits = sum(1 for h in hits if h)
+    if bg_hits < 2:
+        return 0.0
+    mask = _rel_zh_generic_mask(val)
+    spec_bg_hits = sum(1 for i, h in enumerate(hits) if h and not (mask[i] and mask[i + 1]))
+    if spec_bg_hits < 1:
+        return 0.0
+    max_contig = 0
+    cur_contig = 0
+    for h in hits:
+        if h:
+            cur_contig += 1
+            if cur_contig > max_contig:
+                max_contig = cur_contig
+        else:
+            cur_contig = 0
+    ratio = bg_hits / len(bgs)
+    if ratio >= 0.45 or (max_contig >= 2 and spec_bg_hits >= 2):
+        return min(1.0, ratio)
+    return 0.0
+
+
+def _rel_score_en(val: str, stem: str, doc_en: set[str]) -> bool:
+    if val in doc_en or stem in doc_en:
+        return True
+    if len(stem) >= 4:
+        for tok in doc_en:
+            if (tok.startswith(stem) and len(tok) - len(stem) <= 4) or (
+                stem.startswith(tok) and len(tok) >= 4 and len(stem) - len(tok) <= 4
+            ):
+                return True
+    if "-" in val or "_" in val:
+        parts = [p for p in re.split(r"[-_]", val) if len(p) >= 2]
+        if parts and all(p in doc_en or _en_stem(p) in doc_en for p in parts):
+            return True
+    return False
+
+
+def _prepare_rel_query_profile(q_raw: str, project: str | None) -> dict[str, Any]:
+    q_norm = normalize_text(q_raw).strip()
+    cleaned = _rel_clean_query(q_raw)
+    raw_units = extract_salient_query_units(cleaned, project=project)
+    non_zh1 = [u for u in raw_units if u[0] != "zh1"]
+    active_units = non_zh1 if non_zh1 else raw_units
+
+    unit_specs: list[tuple[str, str, str | tuple[str, ...], bool, bool]] = []
+    for kind, val, aux in active_units:
+        if kind == "zh1":
+            unit_specs.append((kind, val, aux, False, False))
+        elif kind == "en":
+            assert isinstance(aux, str)
+            has_id_shape = any(ch.isdigit() for ch in val) or ("-" in val) or ("_" in val) or ("." in val)
+            is_spec = has_id_shape or (
+                len(val) >= 2 and val not in _REL_GENERIC_EN and aux not in _REL_GENERIC_EN
+            )
+            is_platform = (not has_id_shape) and (val in _REL_PLATFORM_EN or aux in _REL_PLATFORM_EN)
+            unit_specs.append((kind, val, aux, is_spec, is_platform))
+        else:
+            if len(val) == 2:
+                is_spec = val not in _REL_GENERIC_ZH
+            else:
+                mask = _rel_zh_generic_mask(val)
+                is_spec = (val not in _REL_GENERIC_ZH) and (not all(mask))
+            unit_specs.append((kind, val, aux, is_spec, False))
+
+    return {
+        "q_norm": q_norm,
+        "units": unit_specs,
+        "spec_total": sum(1 for _, _, _, sp, _ in unit_specs if sp),
+        "non_platform_spec_total": sum(1 for _, _, _, sp, plat in unit_specs if sp and not plat),
+        "all_total": len(unit_specs),
+    }
+
+
+def _score_rel_salience(
+    profile: dict[str, Any],
+    *,
+    primary_text: str,
+    secondary_text: str = "",
+) -> tuple[bool, float, bool]:
+    """Return `(admitted, normalized_relevance_score, strong_match)` for free-text relation matching."""
+    q_norm = profile["q_norm"]
+    units = profile["units"]
+    spec_total: int = profile["spec_total"]
+    non_platform_spec_total: int = profile["non_platform_spec_total"]
+    all_total: int = profile["all_total"]
+    if not q_norm or not units:
+        return False, 0.0, False
+
+    prim_norm = normalize_text(primary_text)
+    sec_norm = normalize_text(secondary_text)
+    all_norm = f"{prim_norm}\n{sec_norm}" if sec_norm else prim_norm
+    prim_en = _rel_en_tokens(prim_norm)
+    all_en = prim_en | _rel_en_tokens(sec_norm) if sec_norm else prim_en
+
+    has_phrase_prim = len(q_norm) >= 2 and _rel_ascii_bounded_in(q_norm, prim_norm)
+    has_phrase_any = has_phrase_prim or (len(q_norm) >= 2 and _rel_ascii_bounded_in(q_norm, sec_norm))
+
+    spec_matched = 0.0
+    spec_prim_matched = 0.0
+    spec_non_platform_matched = 0.0
+    all_matched = 0.0
+    prim_matched = 0.0
+
+    for kind, val, aux, is_spec, is_platform in units:
+        p_val = 0.0
+        a_val = 0.0
+        if kind == "en":
+            assert isinstance(aux, str)
+            if _rel_score_en(val, aux, prim_en):
+                p_val = 1.0
+                a_val = 1.0
+            elif _rel_score_en(val, aux, all_en):
+                a_val = 0.85
+        elif kind == "zh":
+            assert isinstance(aux, tuple)
+            p_r = _rel_score_zh(val, aux, prim_norm)
+            a_r = _rel_score_zh(val, aux, all_norm)
+            p_val = p_r
+            a_val = max(p_r, a_r * 0.9 if p_r == 0.0 else a_r)
+        else:
+            if val in prim_norm:
+                p_val = 1.0
+                a_val = 1.0
+            elif val in sec_norm:
+                a_val = 0.7
+
+        all_matched += a_val
+        prim_matched += p_val
+        if is_spec:
+            spec_matched += a_val
+            spec_prim_matched += p_val
+            if not is_platform:
+                spec_non_platform_matched += a_val
+
+    spec_cov = (spec_matched / spec_total) if spec_total > 0 else (all_matched / max(1, all_total))
+    all_cov = all_matched / max(1, all_total)
+
+    if has_phrase_any:
+        admitted = True
+    elif spec_total == 1:
+        admitted = spec_matched >= 0.75
+    elif spec_total == 2:
+        admitted = (spec_matched >= 1.40) or (
+            non_platform_spec_total == 1 and spec_non_platform_matched >= 0.80
+        )
+    elif spec_total >= 3:
+        admitted = (
+            spec_matched >= 1.60
+            and spec_cov >= 0.40
+            and (non_platform_spec_total == 0 or spec_non_platform_matched >= 0.75)
+        )
+    else:
+        admitted = all_matched >= 1.50 and all_cov >= 0.65 and prim_matched >= 0.80
+
+    if not admitted:
+        return False, 0.0, False
+
+    raw_rel = (
+        0.50 * min(1.0, spec_cov)
+        + 0.25 * min(1.0, all_cov)
+        + 0.20 * min(1.0, prim_matched / max(1.0, min(2.0, float(spec_total or all_total or 1))))
+        + (0.30 if has_phrase_any else 0.0)
+    )
+    rel_score = round(min(1.0, max(0.0, raw_rel)), 3)
+    strong_match = bool(
+        has_phrase_any
+        or (spec_total == 1 and spec_prim_matched >= 0.75)
+        or (non_platform_spec_total == 1 and spec_prim_matched >= 0.75 and spec_non_platform_matched >= 0.80)
+        or (
+            spec_total >= 2
+            and spec_matched >= 1.50
+            and (non_platform_spec_total == 0 or spec_non_platform_matched >= 0.75)
+            and (spec_cov >= 0.50 or spec_prim_matched >= 1.0)
+        )
+        or (spec_total == 0 and all_cov >= 0.80 and prim_matched >= 1.0)
+    )
+    return True, rel_score, strong_match
 
 
 def _compact_clean(value: Any, limit: int = 96) -> str:
@@ -3108,11 +3342,15 @@ def recall_compact_relations(
 
     q_raw = (query or "").strip()
     q_low = q_raw.casefold()
-    tokens = _extract_query_tokens(q_raw)
     eff_limit = max(1, min(int(limit or 12), 25))
     resolved_project = store.project_resolver.resolve_scope(project) if project and project.strip() else None
     if project is not None and project.strip() and not resolved_project:
         return {}
+    rel_query_profile = (
+        _prepare_rel_query_profile(q_raw, resolved_project)
+        if (q_raw and not match_projected_only)
+        else None
+    )
 
     now = now_ms()
     with store.read_snapshot() as conn:
@@ -3189,7 +3427,7 @@ def recall_compact_relations(
                     matched_via_structured = True
 
             # Free-text query fallback: discover matching work_items / event_ids in relation_entities
-            if not structured_results and tokens:
+            if not structured_results and (match_projected_only or (rel_query_profile and rel_query_profile["units"])):
                 proj_sql = " AND r.project = ?" if resolved_project else ""
                 proj_args: list[Any] = [resolved_project] if resolved_project else []
                 seed_event_ids: list[str] = []
@@ -3205,22 +3443,47 @@ def recall_compact_relations(
                         LIMIT 120""",
                     (1 if match_projected_only else 0, *proj_args),
                 ).fetchall()
-                matched_wks: list[str] = []
+                matched_wks: list[tuple[float, str]] = []
+                matched_wk_seen: set[str] = set()
+                matched_seeds: list[tuple[float, str]] = []
+                matched_seed_seen: set[str] = set()
                 for cr in cand_q:
-                    hay = " ".join(
-                        [
-                            _compact_clean(cr["entity_key"], 120),
+                    clean_ek = _strip_rel_key_prefix(_compact_clean(cr["entity_key"], 120))
+                    primary_hay = " ".join(
+                        part
+                        for part in (
+                            clean_ek,
                             _compact_clean(cr["title"], 112),
                             _compact_clean(cr["project"], 64),
-                            "" if match_projected_only else _compact_clean(cr["snippet"], 240),
-                        ]
+                        )
+                        if part
                     )
-                    if _text_matches_query(hay, q_low, tokens, literal_only=match_projected_only):
-                        if cr["entity_type"] == "work_item" and cr["entity_key"] not in matched_wks:
-                            matched_wks.append(str(cr["entity_key"]))
-                        elif str(cr["event_id"]) not in seed_event_ids:
-                            seed_event_ids.append(str(cr["event_id"]))
-                for wk in matched_wks[:3]:
+                    sec_hay = "" if match_projected_only else _compact_clean(cr["snippet"], 240)
+                    if match_projected_only:
+                        cand_ok = q_low in primary_hay.casefold()
+                        cand_sc = 1.0 if cand_ok else 0.0
+                    else:
+                        assert rel_query_profile is not None
+                        cand_ok, cand_sc, _ = _score_rel_salience(
+                            rel_query_profile,
+                            primary_text=primary_hay,
+                            secondary_text=sec_hay,
+                        )
+                    if cand_ok:
+                        if cr["entity_type"] == "work_item":
+                            wk_val = str(cr["entity_key"])
+                            if wk_val not in matched_wk_seen:
+                                matched_wk_seen.add(wk_val)
+                                matched_wks.append((cand_sc, wk_val))
+                        else:
+                            eid_val = str(cr["event_id"])
+                            if eid_val not in matched_seed_seen:
+                                matched_seed_seen.add(eid_val)
+                                matched_seeds.append((cand_sc, eid_val))
+                matched_wks.sort(key=lambda p: p[0], reverse=True)
+                matched_seeds.sort(key=lambda p: p[0], reverse=True)
+                seed_event_ids = [eid for _, eid in matched_seeds]
+                for _, wk in matched_wks[:3]:
                     res = query_cross_channel_relations(
                         store,
                         project=resolved_project,
@@ -3329,17 +3592,44 @@ def recall_compact_relations(
     if agent and _agent_paused(store.data_dir):
         return {}
 
+    best_rel_score = 1.0 if matched_via_structured else 0.0
+    any_strong_match = bool(matched_via_structured)
+
     def _matches_item_query(projected_parts: list[str], evidence_ids: list[str]) -> bool:
-        if not q_low or matched_via_structured:
+        nonlocal best_rel_score, any_strong_match
+        if not q_low:
             return True
-        hay_parts = list(projected_parts)
-        if not match_projected_only:
-            for eid in evidence_ids[:4]:
-                tl = tl_by_id.get(eid)
-                if tl:
-                    hay_parts.append(_compact_clean(tl.get("title"), 112))
-                    hay_parts.append(_compact_clean(tl.get("snippet"), 200))
-        return _text_matches_query(" ".join(hay_parts), q_low, tokens, literal_only=match_projected_only)
+        if matched_via_structured:
+            return True
+        clean_prim = [
+            _strip_rel_key_prefix(p) if ":" in p else p
+            for p in projected_parts
+            if p
+        ]
+        prim_text = " ".join(clean_prim)
+        if match_projected_only:
+            matched_lit = q_low in " ".join(projected_parts).casefold()
+            if matched_lit:
+                best_rel_score = max(best_rel_score, 1.0)
+                any_strong_match = True
+            return matched_lit
+        sec_parts: list[str] = []
+        for eid in evidence_ids[:4]:
+            tl = tl_by_id.get(eid)
+            if tl:
+                sec_parts.append(_compact_clean(tl.get("title"), 112))
+                sec_parts.append(_compact_clean(tl.get("snippet"), 200))
+        assert rel_query_profile is not None
+        ok, sc, is_strong = _score_rel_salience(
+            rel_query_profile,
+            primary_text=prim_text,
+            secondary_text=" ".join(p for p in sec_parts if p),
+        )
+        if ok:
+            best_rel_score = max(best_rel_score, sc)
+            if is_strong:
+                any_strong_match = True
+        return ok
 
     # 2. Compact work items
     work_items_out: list[dict[str, Any]] = []
@@ -3362,7 +3652,7 @@ def recall_compact_relations(
             latest_title = _compact_clean(latest_hist.get("title") or "", 96)
             w_proj = allowed_raw[ev_ids[-1]]["project"] if exclude_inferred_project else w.get("project")
             w_proj_clean = _compact_clean(w_proj, 64) if w_proj else None
-            projected_parts = [wk_key, latest_title, w_proj_clean or "", latest_stage]
+            projected_parts = [wk_key, latest_title, w_proj_clean or ""]
             if not _matches_item_query(projected_parts, ev_ids):
                 continue
             seen_wk_keys.add(wk_key)
@@ -3452,7 +3742,7 @@ def recall_compact_relations(
             if not is_substantive:
                 continue
             if not _matches_item_query(
-                [sk, latest_status, stopped_at, next_step, *ex_wks, *ex_arts], ev_ids
+                [sk, stopped_at, next_step, *ex_wks, *ex_arts], ev_ids
             ):
                 continue
             seen_exec.add(sk)
@@ -3530,7 +3820,8 @@ def recall_compact_relations(
             if res_state != "resolved" and not p.get("work_items") and not matched_via_structured:
                 continue
             disp = _compact_clean(p.get("display_name") or pk, 64)
-            if not matched_has_core and not _matches_item_query([pk, disp], ev_ids):
+            person_matched = _matches_item_query([pk, disp], ev_ids)
+            if not matched_has_core and not person_matched:
                 continue
             seen_people.add(pk)
             people_out.append(
@@ -3555,4 +3846,7 @@ def recall_compact_relations(
         out["causal_links"] = causal_out
     if people_out:
         out["active_people"] = people_out
+    if out and q_low:
+        out["relevance_score"] = round(min(1.0, max(0.0, best_rel_score)), 3)
+        out["strong_match"] = bool(any_strong_match)
     return out
