@@ -9315,7 +9315,8 @@ def build_channels_and_vault_router(
 
     @router.post("/api/vault/grants/receipt")
     def vault_record_grant_receipt(body: VaultGrantReceiptIn, request: Request) -> dict[str, Any]:
-        _note_paired_extension_activity(request)
+        # Fail-closed: only allow the owner-paired browser extension Origin + X-RawMemory-Extension-Token
+        _verify_paired_extension(request)
         try:
             return broker.record_blind_grant_receipt(
                 body.grant_id,

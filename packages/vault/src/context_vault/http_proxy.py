@@ -497,37 +497,300 @@ def _expand_attachment_redaction_needles(
     return needles
 
 
+_REDACTION_MARKER = "***VAULT_REDACTED***"
+_REDACTION_MARKER_BYTES = _REDACTION_MARKER.encode("utf-8")
+_MAX_REDACTION_OVERLAP_BYTES = 4096
+
+
 def _expand_redaction_needles(
     secrets_by_var: Mapping[str, str],
-    rendered_secret_headers: Sequence[str],
+    rendered_secret_headers: Sequence[str] = (),
 ) -> list[str]:
     needles: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            needles.append(candidate)
+
     for val in secrets_by_var.values():
         if not val:
             continue
-        needles.append(val)
+        _add(val)
         if len(val) >= 4:
+            encoded = url_quote(val, safe="")
+            if encoded != val and len(encoded) >= 4:
+                _add(encoded)
             raw_bytes = val.encode("utf-8")
-            for b64 in (
-                base64.b64encode(raw_bytes).decode("ascii"),
-                base64.urlsafe_b64encode(raw_bytes).decode("ascii"),
-            ):
-                if len(b64) >= 6:
-                    needles.append(b64)
-                    stripped = b64.rstrip("=")
-                    if len(stripped) >= 6:
-                        needles.append(stripped)
+            b64_inputs: list[bytes] = [raw_bytes]
+            if len(raw_bytes) >= 6:
+                # Cover HTTP Basic Auth headers from `curl -u "$SECRET:"` and `curl -u ":$SECRET"`.
+                b64_inputs.append(raw_bytes + b":")
+                b64_inputs.append(b":" + raw_bytes)
+            for payload_bytes in b64_inputs:
+                for b64 in (
+                    base64.b64encode(payload_bytes).decode("ascii"),
+                    base64.urlsafe_b64encode(payload_bytes).decode("ascii"),
+                ):
+                    if len(b64) >= 6:
+                        _add(b64)
+                        stripped = b64.rstrip("=")
+                        if len(stripped) >= 6:
+                            _add(stripped)
+            # Cover arbitrary `username:$SECRET` Basic Auth alignments (Base64 offsets 1 & 2 modulo 3).
+            if len(raw_bytes) >= 12:
+                for offset in (1, 2):
+                    chunk_len = ((len(raw_bytes) - offset) // 3) * 3
+                    if chunk_len >= 9:
+                        core = raw_bytes[offset : offset + chunk_len]
+                        for b64 in (
+                            base64.b64encode(core).decode("ascii"),
+                            base64.urlsafe_b64encode(core).decode("ascii"),
+                        ):
+                            if len(b64) >= 12:
+                                _add(b64)
     for hval in rendered_secret_headers:
         clean = hval.strip()
         if not clean:
             continue
-        needles.append(clean)
+        _add(clean)
         parts = clean.split(" ", 1)
         if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token", "apikey"}:
             tok = parts[1].strip()
             if len(tok) >= 4:
-                needles.append(tok)
+                _add(tok)
     return needles
+
+
+def _build_redaction_variants(secrets_values: Sequence[str]) -> list[str]:
+    """Expand raw needles with URL-encoded and card-formatted variants, sorted longest-first."""
+    variants: set[str] = set()
+    for raw in secrets_values:
+        val = str(raw or "")
+        if len(val) < 4:
+            continue
+        variants.add(val)
+        encoded = url_quote(val, safe="")
+        if encoded != val and len(encoded) >= 4:
+            variants.add(encoded)
+        # Also scrub digit-only & 4-digit grouped card number variants (e.g. "4242 4242 4242 9876")
+        digits = re.sub(r"\D+", "", val)
+        if len(digits) >= 12:
+            variants.add(digits)
+            groups = [digits[i : i + 4] for i in range(0, len(digits), 4)]
+            variants.add(" ".join(groups))
+            variants.add("-".join(groups))
+    return sorted(variants, key=len, reverse=True)
+
+
+def _redaction_overlap_margin(needles: Sequence[str]) -> int:
+    """Compute bounded lookahead bytes past `cap` so secrets straddling `cap` are redacted whole."""
+    variants = _build_redaction_variants(needles)
+    if not variants:
+        return 0
+    max_utf8_len = max(len(v.encode("utf-8")) for v in variants)
+    return min(_MAX_REDACTION_OVERLAP_BYTES, max_utf8_len + 64)
+
+
+def _truncate_str_utf8_safe(text: str, max_bytes: int) -> str:
+    """Return the longest prefix of `text` whose UTF-8 encoding is `<= max_bytes`."""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    cut = max_bytes
+    while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8")
+
+
+def _find_merged_redaction_spans(
+    text: str,
+    variants: Sequence[str],
+    *,
+    limit_start: int | None,
+    allow_eof_prefix_for_long_variants: bool,
+) -> list[tuple[int, int]]:
+    if not variants or not text:
+        return []
+    search_end = len(text) if limit_start is None else min(limit_start, len(text))
+    if search_end <= 0:
+        return []
+
+    spans: list[tuple[int, int]] = []
+    for v in variants:
+        v_len = len(v)
+        last_s = -1
+        last_e = -1
+        pos = text.find(v, 0)
+        while pos != -1 and pos < search_end:
+            end = pos + v_len
+            if last_e > pos:
+                if end > last_e:
+                    last_e = end
+            else:
+                if last_s != -1:
+                    spans.append((last_s, last_e))
+                last_s = pos
+                last_e = end
+            pos = text.find(v, pos + 1)
+        if last_s != -1:
+            spans.append((last_s, last_e))
+
+        # Catch secrets longer than `_MAX_REDACTION_OVERLAP_BYTES` clipped at the lookahead EOF.
+        if allow_eof_prefix_for_long_variants and len(v.encode("utf-8")) > _MAX_REDACTION_OVERLAP_BYTES:
+            anchor = v[: min(64, v_len)]
+            pos = text.find(anchor, 0)
+            while pos != -1 and pos < search_end:
+                rem = len(text) - pos
+                if rem < v_len and text[pos:] == v[:rem]:
+                    spans.append((pos, len(text)))
+                    break
+                pos = text.find(anchor, pos + 1)
+
+    if not spans:
+        return []
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    cur_s, cur_e = spans[0]
+    for s, e in spans[1:]:
+        if s < cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            merged.append((cur_s, cur_e))
+            cur_s, cur_e = s, e
+    merged.append((cur_s, cur_e))
+    return merged
+
+
+def redact_and_truncate_bytes(
+    raw_bytes: bytes,
+    *,
+    cap: int,
+    needles: Sequence[str],
+) -> tuple[str, bool]:
+    """Redact all secret variants BEFORE bounding output to `<= cap` UTF-8 bytes.
+
+    Guarantees:
+      - Secrets straddling byte `cap` are matched across `cap + overlap_margin` and NEVER leak a prefix.
+      - Secrets starting past `cap` inside the lookahead margin NEVER shift left into returned output
+        even when earlier redactions shrink the buffer.
+      - Output NEVER exceeds `cap` UTF-8 bytes (or `cap` chars) when truncated, NEVER splits a
+        multi-byte UTF-8 codepoint, and NEVER cuts inside `***VAULT_REDACTED***`.
+    """
+    eff_cap = max(1, int(cap))
+    variants = _build_redaction_variants(needles)
+    truncated = len(raw_bytes) > eff_cap
+
+    if not truncated:
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        if not variants:
+            return decoded, False
+        spans = _find_merged_redaction_spans(
+            decoded,
+            variants,
+            limit_start=None,
+            allow_eof_prefix_for_long_variants=False,
+        )
+        if not spans:
+            return decoded, False
+        parts: list[str] = []
+        cursor = 0
+        for s, e in spans:
+            if s > cursor:
+                parts.append(decoded[cursor:s])
+            parts.append(_REDACTION_MARKER)
+            cursor = e
+        if cursor < len(decoded):
+            parts.append(decoded[cursor:])
+        redacted = "".join(parts)
+        if len(redacted.encode("utf-8")) <= eff_cap:
+            return redacted, False
+        # Redaction expansion pushed output above `eff_cap`; assemble within cap cleanly below.
+        full_text = decoded
+        head_char_limit = len(decoded)
+        truncated = True
+    else:
+        overlap_margin = (
+            min(_MAX_REDACTION_OVERLAP_BYTES, max(len(v.encode("utf-8")) for v in variants) + 64)
+            if variants
+            else 0
+        )
+        window_limit = eff_cap + overlap_margin
+        window_bytes = raw_bytes[:window_limit]
+        clipped_at_window = len(raw_bytes) >= window_limit
+
+        split_byte = eff_cap
+        # Do not split a multi-byte UTF-8 codepoint at `eff_cap`.
+        while (
+            split_byte > 0
+            and split_byte < len(raw_bytes)
+            and (raw_bytes[split_byte] & 0xC0) == 0x80
+            and (eff_cap - split_byte) < 4
+        ):
+            split_byte -= 1
+
+        head_text = window_bytes[:split_byte].decode("utf-8", errors="replace")
+        tail_text = window_bytes[split_byte:].decode("utf-8", errors="replace")
+        full_text = head_text + tail_text
+        head_char_limit = len(head_text)
+        spans = (
+            _find_merged_redaction_spans(
+                full_text,
+                variants,
+                limit_start=head_char_limit,
+                allow_eof_prefix_for_long_variants=clipped_at_window,
+            )
+            if variants
+            else []
+        )
+
+    out_parts: list[str] = []
+    out_bytes = 0
+    cursor = 0
+    for s, e in spans:
+        if s >= head_char_limit:
+            break
+        if s > cursor:
+            plain = full_text[cursor:s]
+            plain_bytes = len(plain.encode("utf-8"))
+            if out_bytes + plain_bytes <= eff_cap:
+                out_parts.append(plain)
+                out_bytes += plain_bytes
+            else:
+                piece = _truncate_str_utf8_safe(plain, eff_cap - out_bytes)
+                if piece:
+                    out_parts.append(piece)
+                    out_bytes += len(piece.encode("utf-8"))
+                cursor = head_char_limit
+                break
+        if out_bytes + len(_REDACTION_MARKER_BYTES) <= eff_cap:
+            out_parts.append(_REDACTION_MARKER)
+            out_bytes += len(_REDACTION_MARKER_BYTES)
+        else:
+            # Never emit a half-cut redaction marker at the trailing edge.
+            cursor = head_char_limit
+            break
+        cursor = e
+        if cursor >= head_char_limit:
+            break
+
+    if cursor < head_char_limit and out_bytes < eff_cap:
+        rem_plain = full_text[cursor:head_char_limit]
+        rem_bytes = len(rem_plain.encode("utf-8"))
+        if out_bytes + rem_bytes <= eff_cap:
+            out_parts.append(rem_plain)
+            out_bytes += rem_bytes
+        else:
+            piece = _truncate_str_utf8_safe(rem_plain, eff_cap - out_bytes)
+            if piece:
+                out_parts.append(piece)
+                out_bytes += len(piece.encode("utf-8"))
+
+    return "".join(out_parts), truncated
 
 
 def execute_allowlisted_http_request(
@@ -696,6 +959,8 @@ def execute_allowlisted_http_request(
     needles = _expand_redaction_needles(secrets_by_var, secret_header_values)
     if uploaded_raw_blobs:
         needles.extend(_expand_attachment_redaction_needles(uploaded_raw_blobs, cap))
+    overlap_margin = _redaction_overlap_margin(needles)
+    read_limit = cap + overlap_margin + 1
 
     pinned_ips: list[str] = []
     if transport is None:
@@ -757,7 +1022,7 @@ def execute_allowlisted_http_request(
                 status_code = int(resp.status)
                 redirect_blocked = 300 <= status_code < 400
                 raw_resp_headers = {str(k): str(v) for k, v in resp.getheaders()}
-                raw_resp_bytes = resp.read(cap + 1)
+                raw_resp_bytes = resp.read(read_limit)
                 connected_ok = True
                 break
             except (http.client.HTTPException, ssl.SSLError, OSError, TimeoutError) as exc:
@@ -771,12 +1036,11 @@ def execute_allowlisted_http_request(
             safe_err = redact_secrets(str(last_exc or "connection failed"), needles)
             raise RuntimeError(f"Controlled HTTP proxy request failed: {safe_err}") from None
 
-    truncated = len(raw_resp_bytes) > cap
-    if truncated:
-        raw_resp_bytes = raw_resp_bytes[:cap]
-
-    decoded_body = raw_resp_bytes.decode("utf-8", errors="replace")
-    redacted_body = redact_secrets(decoded_body, needles)
+    redacted_body, truncated = redact_and_truncate_bytes(
+        raw_resp_bytes,
+        cap=cap,
+        needles=needles,
+    )
     redacted_headers = {
         str(k): redact_secrets(str(v), needles)
         for k, v in raw_resp_headers.items()
