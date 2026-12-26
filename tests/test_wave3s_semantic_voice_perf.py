@@ -654,6 +654,28 @@ def test_p1_5_soft_and_interleaves_episodes_and_browser_kinds_without_consecutiv
                 write_l0=False,
                 sync_md=False,
             )
+        # Earlier substantive `page_read` fills `ep_sq_flood`'s 2nd unique slot alongside its 1 capped
+        # `search_query` so `ev_pv_same_ep` below overflows into `soft_and` (NOT a search_query!).
+        store.ingest_event(
+            _make_ev(
+                "ev_pr_same_ep",
+                source="browser",
+                kind="page_read",
+                title="QuasarMesh WalSync Probe Guide",
+                text="QuasarMesh WalSync Probe primary guide PR_SAME_EP.",
+                t_start=base - 4000,
+                episode_id="ep_sq_flood",
+                locator="https://docs.example.test/quasarmesh/walsync-guide",
+                context={
+                    "capture_method": "mv3",
+                    "content_source": "dom",
+                    "dwell_ms": 20_000,
+                    "url": "https://docs.example.test/quasarmesh/walsync-guide",
+                },
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
         # Substantive `page_visit` inside `ep_sq_flood` (episode-capped into `soft_and`, NOT a search_query!)
         pad = "Additional architecture documentation about local WAL checkpointing and indexing pipelines. " * 4
         store.ingest_event(
@@ -708,7 +730,7 @@ def test_p1_5_soft_and_interleaves_episodes_and_browser_kinds_without_consecutiv
                 dedup_candidates=True,
             )
         ids = [r["id"] for r in rows]
-        assert len(scoped_rows) == 9
+        assert len(scoped_rows) == 10
         # unique_and (2 sq) -> unique_or (1 obsidian note) -> soft_and_primary (pv_same_ep FIRST, then 1 per sq ep!)
         assert ids.index("ev_or_note") < ids.index("ev_pv_same_ep")
         # Substantive `page_visit` from `soft_and` surfaces immediately BEFORE redundant search_query clones!
