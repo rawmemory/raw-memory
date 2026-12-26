@@ -53,17 +53,22 @@ def test_selected_windows_are_citable_on_device_after_replay_but_never_exported(
         assert all(b"SyntheticSorrel" not in f.read_bytes() for f in folder.rglob("*") if f.is_file())
 
 
-def test_focus_rule_and_historical_grants_are_not_replaced(tmp_path):
+@pytest.mark.parametrize("priority", [10, 100])
+def test_focus_rule_and_historical_grants_are_not_replaced(tmp_path, priority):
     at = now_ms() - 90_000
     with closing(HubStore(tmp_path)) as store:
-        restricted = store.ingest_event(_event(at=at, legacy=True))["event"]
-        shared = store.ingest_event(_event("Editor", at=at, legacy=True))["event"]
+        # Simulate replay of two pre-upgrade records. A live delivery by an
+        # older client after the upgrade is still a new, device-bound capture.
+        restricted = store.ingest_event(_event(at=at, legacy=True), write_l0=False)["event"]
+        shared = store.ingest_event(_event("Editor", at=at, legacy=True), write_l0=False)["event"]
+        late = store.ingest_event(_event("Editor", at=at + 25_000, legacy=True))["event"]
+        assert late["privacy"]["device_bound"]
         store.ingest_event(_event(at=at))
         store.ingest_event(_event("Editor", at=at))
         assert store.get_raw(restricted["id"])["privacy"]["tier"] == "local_only"
         assert not store.get_raw(shared["id"])["privacy"].get("device_bound")
         store.upsert_privacy_rule(PrivacyRuleIn(
-            scope="source", match_value="window", default_tier="local_only", priority=10,
+            scope="source", match_value="window", default_tier="local_only", priority=priority,
         ))
         blocked = store.ingest_event(_event("TeamChat", at=at + 44_000))["event"]
         assert blocked["privacy"]["tier"] == "local_only"
