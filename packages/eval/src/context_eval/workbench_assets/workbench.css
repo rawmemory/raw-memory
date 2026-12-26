@@ -2364,13 +2364,13 @@
   .ch-import-panel form > button { justify-self: end; }
   .ch-import-panel input, .ch-import-panel textarea { width: 100%; min-width: 0; }
   .ch-import-panel textarea { resize: vertical; min-height: 104px; }
-  .ch-import-file {
+  .ch-chat-picker {
     background: var(--md-sys-color-surface-container);
     padding: 16px;
     border-radius: var(--md-sys-shape-corner-md);
   }
-  .ch-import-file input { height: auto; padding: 6px; }
-  .ch-import-file input::file-selector-button {
+  .ch-chat-picker input { height: auto; padding: 6px; }
+  .ch-chat-picker input::file-selector-button {
     background: var(--card);
     color: var(--fg);
     font: inherit;
@@ -2587,6 +2587,60 @@
   .setup-step-desc { font-size: 11.5px; color: var(--fg-2); margin-top: 3px; line-height: 1.55; }
   .market-toolbar {
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .market-toolbar .md-seg { flex-wrap: wrap; max-width: 100%; }
+  .pl-catalog-warning { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-block: 10px; font-size: 13px; color: var(--amber); }
+  .market-card .pl-detail-cue { color: var(--fg-2); flex: none; }
+  .ch-scope {
+    width: min(520px, calc(100vw - 32px));
+    max-width: none;
+    max-height: min(84vh, 780px);
+    margin: auto;
+    padding: 0;
+    color: var(--fg);
+    background: var(--md-sys-color-surface-overlay);
+    border: 1px solid var(--md-sys-color-card-border);
+    border-radius: var(--md-sys-shape-corner-xl);
+    box-shadow: var(--md-sys-elevation-3);
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
+  }
+  .ch-scope::backdrop { background: var(--md-sys-color-scrim); }
+  .ch-scope form { display: flex; flex-direction: column; max-height: inherit; }
+  .ch-scope header, .ch-scope footer { padding: 18px 22px; }
+  .ch-scope header { display: flex; align-items: flex-start; gap: 12px; }
+  .ch-scope .row-ic { width: 36px; height: 36px; flex: none; }
+  .ch-scope h2 { margin: 0 0 4px; font-size: 17px; font-weight: 650; }
+  .ch-scope p, .ch-scope small { margin: 0; font-size: 12px; line-height: 1.6; color: var(--fg-2); }
+  .ch-scope fieldset {
+    border: 0;
+    border-block: 1px solid var(--line);
+    margin: 0;
+    padding: 12px 22px;
+    overflow: auto;
+    min-width: 0;
+    min-height: 76px;
+    scroll-padding-block: 12px;
+    overscroll-behavior: contain;
+  }
+  .ch-scope label { color: var(--fg); font-size: 13px; line-height: 1.55; }
+  .ch-scope-field { padding: 8px 0; display: grid; gap: 6px; }
+  .ch-scope-field label { font-weight: 600; }
+  .ch-scope textarea, .ch-scope select { min-width: 0; width: 100%; font: inherit; font-size: 13px; }
+  .ch-scope textarea { resize: vertical; min-height: 58px; }
+  .ch-scope-choice { padding: 9px 0; display: flex; gap: 10px; cursor: pointer; align-items: start; }
+  .ch-scope-choice small { display: block; }
+  .ch-scope-choice input[type="checkbox"] {
+    width: 16px; height: 16px; margin: 2px 0 0; flex: none; cursor: pointer; accent-color: var(--fg);
+  }
+  .ch-scope [aria-invalid="true"] { border-color: var(--red); }
+  .ch-scope :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .ch-scope-actions { display: flex; justify-content: end; gap: 8px; margin-top: 14px; }
+  .ch-scope-status:not(:empty) { margin-top: 8px; font-size: 13px; line-height: 1.5; color: var(--red); }
+  @media (max-height: 460px), (max-width: 450px) {
+    .ch-scope { max-height: calc(100vh - 20px); }
+    .ch-scope header, .ch-scope footer, .ch-scope fieldset { padding: 12px 16px; }
+    .ch-scope .row-ic { display: none; }
   }
   .market-toolbar input,
   .market-toolbar select,

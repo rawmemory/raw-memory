@@ -116,6 +116,7 @@ from .agent_connect import (
 )
 from .app_update import check_app_update, dismiss_app_update
 from .bundled_connectors_router import register_bundled_connectors
+from .bundled_scope import ScopeError
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
@@ -5941,7 +5942,7 @@ def build_channels_and_vault_router(
                     with contextlib.suppress(Exception):
                         plugin_mgr.stop_daemon(pid, clear_desired=False)
                         reconciled_plugins.append(pid)
-                elif body.enabled is True and not pl.get("enabled"):
+                elif body.enabled is True and not pl.get("enabled") and not pl.get("separate_extension"):
                     with contextlib.suppress(Exception):
                         plugin_mgr.set_enabled(pid, True)
                         reconciled_plugins.append(pid)
@@ -6144,6 +6145,8 @@ def build_channels_and_vault_router(
                     "channel_id": f"plugin:{pl['id']}",
                     "plugin_id": pl["id"],
                     "is_plugin": True,
+                    "separate_extension": bool(pl.get("separate_extension")),
+                    "bundled": str(pl.get("origin") or "").startswith("bundled:"),
                     "tier": "builtin" if is_builtin_promoted else "community",
                     "builtin_official": is_builtin_promoted,
                     "legacy_plugin_reconciled": is_builtin_promoted,
@@ -6321,6 +6324,8 @@ def build_channels_and_vault_router(
             )
         for pl in status_payload.get("plugins") or []:
             psrc = str(pl.get("source_namespace") or "")
+            if pl.get("separate_extension") and not pl.get("enabled"):
+                continue
             if not psrc or psrc == "vault" or psrc in present_sources or pl.get("builtin_promoted"):
                 continue
             present_sources.add(psrc)
@@ -6331,6 +6336,8 @@ def build_channels_and_vault_router(
                     "product_name": pl.get("name") or psrc,
                     "icon": pl.get("icon") or "plug",
                     "is_plugin": True,
+                    "separate_extension": bool(pl.get("separate_extension")),
+                    "bundled": str(pl.get("origin") or "").startswith("bundled:"),
                     "builtin_official": False,
                     "enabled": bool(pl.get("enabled", False)),
                     "capture_paused": bool(pl.get("capture_paused")),
@@ -6579,6 +6586,8 @@ def build_channels_and_vault_router(
                     "product_name": ch.get("product_name") or src,
                     "icon": ch.get("icon") or src,
                     "is_plugin": bool(ch.get("is_plugin")),
+                    "separate_extension": bool(ch.get("separate_extension")),
+                    "bundled": bool(ch.get("bundled")),
                     "builtin_official": bool(ch.get("builtin_official")),
                     "enabled": enabled,
                     "category": cat,
@@ -12878,6 +12887,8 @@ def build_channels_and_vault_router(
             raise
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ScopeError as exc:
+            raise HTTPException(422, detail={"code": "invalid_scope", "field": exc.key}) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

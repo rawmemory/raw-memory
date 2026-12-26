@@ -166,6 +166,8 @@ const turn = async()=>new Promise(resolve=>setTimeout(resolve,25));
   assert.equal(requests.length,0);
   const file=new dom.window.File([new Uint8Array([255,254,1,2])],"example.txt");
   const input=host.querySelector('input[type=file]');
+  assert.ok(input.closest(".ch-chat-picker"));
+  assert.equal(input.closest(".ch-import-file"),null);
   Object.defineProperty(input,"files",{value:[file]});
   input.form.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
   await turn();

@@ -2394,6 +2394,236 @@ async function loadContextHealthForPlugins() {
   } catch (_) {}
 }
 
+// A local catalog is independent from subscribed registries and never initiates a sync.
+async function _loadBundledCatalog() {
+  const seq = _apNextSeq("bundledCatalog");
+  STATE.bundledCatalog = { loading: true, items: STATE.bundledCatalog?.items || [] };
+  let items = null;
+  try {
+    const data = await _apFetchJson("/api/plugins/bundled", { maxRetries: 0 });
+    if (Array.isArray(data?.items)) items = data.items.filter(x => x && x.id && x.source_namespace && !x.separate_extension);
+  } catch (_) {}
+  if (!_apIsLatestSeq("bundledCatalog", seq)) return;
+  STATE.bundledCatalog = { items: items || [], failed: items === null };
+  if (STATE.tab === "plugins") renderPlugins();
+}
+
+function _includeBundledSources(out, installedById, healthBySrc) {
+  const all = STATE.bundledCatalog?.items || [];
+  for (const b of all) {
+    const ns = b.source_namespace;
+    const installed = installedById[b.id];
+    const existing = out.find(c => c.source_namespace === ns && c.origin === "official");
+    if (installed && (installed.separate_extension || installed.source_namespace !== ns
+      || !String(installed.origin || "").startsWith("bundled:"))) continue;
+    if (b.conflict && out.some(c => c.source_namespace === ns && c.installed)) continue;
+    const registered = out.find(c => c.origin === "community" && c.id === b.id);
+    if (registered?.separate_extension) continue;
+    // Registry versions cannot promote an independent extension or shadow a reviewed local driver.
+    for (let i = out.length - 1; i >= 0; i--) {
+      const other = out[i];
+      if (other !== registered && other.origin === "community" && !other.installed
+        && !other.separate_extension && other.source_namespace === ns) out.splice(i, 1);
+    }
+    // Keep a single home for pre-existing modules, including their native switches.
+    if (existing) {
+      if (registered && !registered.installed) out.splice(out.indexOf(registered), 1);
+      existing.bundle = b;
+      existing.bundleInstalled = Boolean(installed);
+      existing.bundleEnabled = Boolean(installed?.enabled);
+      existing.bundlePaused = Boolean(installed?.capture_paused);
+      continue;
+    }
+    if (b.builtin && registered?.installed) continue;
+    const entry = {
+      ...(registered || {}),
+      id: b.id, source_namespace: ns, name: b.name, description: b.description, icon: b.icon,
+      version: installed?.version || b.version, author: "Raw Memory", origin: "official", tier: "bundled",
+      bundle: b, bundleInstalled: Boolean(installed), installed: Boolean(installed),
+      enabled: Boolean(installed?.enabled), capture_paused: Boolean(installed?.capture_paused),
+      counts_total: installed?.counts?.total || 0, consumption_mode: installed?.consumption_mode || _defaultConsumptionModeFor(ns),
+      health: healthBySrc[ns] || null, actions: installed?.actions || [], daemon_status: {},
+      market_sha256: "", has_update: false, download_url: "", repository: "", disclaimer: "",
+    };
+    if (registered) Object.assign(registered, entry);
+    else out.push(entry);
+  }
+}
+
+function _bundleAction(item) {
+  const b = item.bundle;
+  if (!b) return "";
+  if (item.bundleInstalled) {
+    const resume = item.tier === "builtin" && !item.bundleEnabled && item.enabled
+      ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="toggle-enabled"
+           data-enabled="1" data-resume-capture="${item.bundlePaused ? "1" : "0"}" data-plugin-id="${esc(b.id)}">恢复采集</button>` : "";
+    return `${resume}<button type="button" class="md-btn md-btn--outlined md-btn--compact"
+      data-pl-action="bundle-setup" data-plugin-id="${esc(b.id)}" aria-label="设置 ${esc(item.name)} 的采集范围">采集范围</button>`;
+  }
+  const unavailable = b.conflict ? "已有其他同源连接器" : (b.module_disabled ? "请先开启上方模块" :
+    b.installed ? "请刷新连接器状态" : (!b.available || b.default_device_bound !== true) ? "当前不可连接" : "");
+  if (unavailable) return `<span class="settings-row-s">${esc(unavailable)}</span>`;
+  return `<button type="button" class="md-btn md-btn--tonal md-btn--compact"
+    data-pl-action="bundle-setup" data-plugin-id="${esc(b.id)}" aria-label="选择 ${esc(item.name)} 的采集范围并连接">选择范围并连接</button>`;
+}
+
+function _bundleScopeField(field, index, config) {
+  const id = "bundleField" + index;
+  const value = config[field.key] ?? field.default;
+  const label = esc(field.label || field.key);
+  const desc = field.description ? `<small id="${id}Hint">${esc(field.description)}</small>` : "";
+  const attrs = `id="${id}" data-scope-key="${esc(field.key)}"${field.required ? " required" : ""}${desc ? ` aria-describedby="${id}Hint"` : ""}`;
+  if (field.type === "boolean") {
+    return `<label class="ch-scope-choice" for="${id}">
+      <input type="checkbox" ${attrs}${value === true ? " checked" : ""}><span>${label}${desc}</span>
+    </label>`;
+  }
+  const input = field.type === "select"
+    ? `<select ${attrs}>${(field.options || []).map(o => `<option value="${esc(o.value)}"${value === o.value ? " selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`
+    : `<textarea ${attrs} rows="2" spellcheck="false" placeholder="${esc(field.placeholder || "")}">${esc(Array.isArray(value) ? value.join("\n") : String(value || ""))}</textarea>`;
+  return `<div class="ch-scope-field"><label for="${id}">${label}${field.required ? "（必填）" : ""}</label>${input}${desc}</div>`;
+}
+
+function _scopeError(detail, field) {
+  if (detail?.code === "invalid_scope") {
+    if (field?.type === "string_list") return `请核对「${field.label}」。每行填写一项，目录须已存在且可读取。`;
+    return "请至少选择一项要采集的内容，并核对必需的关联选项。";
+  }
+  return ({
+    existing_config: "已保留之前的设置。请按原范围重新连接，以免覆盖已有配置。",
+    module_disabled: "请先返回连接器列表，开启对应模块。",
+    already_installed: "该连接器已安装。请刷新目录后选择「采集范围」。",
+    namespace_conflict: "已有同源连接器。请返回目录查看当前连接。",
+    connector_unavailable: "该连接器当前不可用，请检查应用版本和系统支持。",
+  })[detail?.code] || "未能确认保存结果。请刷新目录，核对当前连接状态后再试。";
+}
+
+function _openBundleSetup(trigger) {
+  if (document.getElementById("bundleSetup")) return;
+  const id = trigger.dataset.pluginId;
+  const item = _collectUnifiedConnectors().find(c => c.bundle?.id === id);
+  const b = item?.bundle;
+  const edit = Boolean(item?.bundleInstalled);
+  const schema = b?.settings_schema;
+  const installed = (STATE.plugins?.plugins || []).find(p => p.id === id);
+  if (!b || b.default_device_bound !== true || b.conflict || b.separate_extension
+      || (!edit && (!b.available || b.installed)) || edit !== Boolean(installed)
+      || !Array.isArray(schema) || !schema.length || schema.some(f => !f || f.secret || !/^[a-z][a-z0-9_]*$/.test(f.key || "")
+        || !["boolean", "select", "string_list"].includes(f.type))) {
+    showToast("连接信息已变化，请先刷新目录。");
+    return;
+  }
+  const dialog = document.createElement("dialog");
+  dialog.id = "bundleSetup";
+  dialog.className = "ch-scope";
+  dialog.setAttribute("aria-labelledby", "bundleTitle");
+  dialog.setAttribute("aria-describedby", "bundleDescription");
+  dialog.innerHTML = `
+    <form autocomplete="off">
+      <header>
+        <div class="row-ic" aria-hidden="true">${channelIconSvg(b.icon || "plug")}</div>
+        <div>
+          <h2 id="bundleTitle">${esc(b.name)} · 采集范围</h2>
+          <p id="bundleDescription">${esc(b.permission_hint || "")}${esc(b.scope_hint || "")}</p>
+        </div>
+      </header>
+      <fieldset aria-label="选择收录内容">
+        ${schema.map((field, i) => _bundleScopeField(field, i, installed?.config || {})).join("")}
+      </fieldset>
+      <footer>
+        <p>${edit ? "新范围从下次同步起生效，已有记录可单独撤回。" : "连接后按所选范围采集。"}手动连接的本机 Agent 可使用新记录。</p>
+        <div class="ch-scope-status" role="alert" aria-live="assertive"></div>
+        <div class="ch-scope-actions">
+          <button type="button" class="md-btn md-btn--outlined" data-scope-close>取消</button>
+          <button type="submit" class="md-btn md-btn--filled">${edit ? "保存范围" : "确认并连接"}</button>
+        </div>
+      </footer>
+    </form>`;
+  const form = dialog.querySelector("form");
+  const inputs = Array.from(form.querySelectorAll("[data-scope-key]"));
+  const cancel = form.querySelector("[data-scope-close]");
+  const status = form.querySelector('[role="alert"]');
+  const submit = form.querySelector('[type="submit"]');
+  const idle = submit.textContent;
+  const close = () => {
+    if (dialog.open && typeof dialog.close === "function") dialog.close();
+    dialog.remove();
+    if (trigger.isConnected) trigger.focus();
+    else document.getElementById("pluginMarketSearchInput")?.focus();
+  };
+  const busy = value => {
+    form.setAttribute("aria-busy", String(value));
+    cancel.disabled = submit.disabled = form.querySelector("fieldset").disabled = value;
+    submit.textContent = value ? "正在保存…" : idle;
+  };
+  const fail = (detail) => {
+    busy(false);
+    const index = schema.findIndex(f => f.key === detail?.field);
+    status.textContent = _scopeError(detail, schema[index]);
+    if (index !== -1) {
+      inputs[index].setAttribute("aria-invalid", "true");
+      inputs[index].focus();
+    } else submit.focus();
+  };
+  cancel.addEventListener("click", close);
+  dialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    if (!submit.disabled) close();
+  });
+  form.addEventListener("input", event => {
+    event.target.removeAttribute("aria-invalid");
+    status.textContent = "";
+  });
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const config = Object.create(null);
+    for (const [index, field] of schema.entries()) {
+      const input = inputs[index];
+      const value = field.type === "boolean" ? input.checked
+        : field.type === "select" ? input.value : input.value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+      if (field.required && field.type !== "boolean" && !value.length) {
+        fail({code: "invalid_scope", field: field.key});
+        return;
+      }
+      config[field.key] = value;
+    }
+    busy(true);
+    status.textContent = "";
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 30000) : null;
+    try {
+      const url = edit ? `/api/plugins/${encodeURIComponent(id)}/config` : `/api/plugins/bundled/${encodeURIComponent(id)}/connect`;
+      const response = await fetch(url, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(edit ? {config} : {confirm: true, config}),
+        ...(controller ? {signal: controller.signal} : {}),
+      });
+      const data = await response.json();
+      const confirmed = edit ? data.plugin_id === id :
+        data.id === id && data.source_namespace === b.source_namespace && data.enabled === true && data.installed === true;
+      if (!response.ok || data.ok !== true || !confirmed) {
+        fail(data.detail);
+        return;
+      }
+    } catch (_) {
+      fail(null);
+      return;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    close();
+    STATE.pluginMarketSelected = item.id;
+    STATE.bundledCatalog = null;
+    showToast(edit ? "已保存采集范围。" : "已连接。点「立即同步」可检查首次采集结果。");
+    await Promise.allSettled([loadPlugins(), typeof loadChannels === "function" ? loadChannels() : null]);
+  });
+  document.body.appendChild(dialog);
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  inputs[0]?.focus();
+}
+
 async function loadPlugins() {
   const seq = _apNextSeq("plugins");
   if (_pluginsAbortCtrl) {
@@ -2405,6 +2635,7 @@ async function loadPlugins() {
     const data = await _apFetchJson("/api/plugins", ctrl ? { signal: ctrl.signal } : {});
     if (!_apIsLatestSeq("plugins", seq)) return;
     STATE.plugins = data;
+    if (STATE.tab === "plugins") _loadBundledCatalog();
     renderPlugins();
     renderSidebar();
     loadContextHealthForPlugins();
@@ -2577,20 +2808,21 @@ function _collectMarketplaceItems() {
       if (!existing || _cmpSemver(cp.version, existing.version) > 0) {
         byId[cp.id] = { ...cp, _registry_name: r.name || cat.name || r.url, _registry_url: r.url };
       }
+      if (existing?.separate_extension || cp.separate_extension) byId[cp.id].separate_extension = true;
     });
   });
   return Object.values(byId);
 }
 
 const _OFFICIAL_DESC_ZH = {
-  browser: "无锁同步多浏览器历史、书签与搜索词（Chrome / Arc / Ego Lite / Edge / Safari / Firefox），配合浏览器扩展可捕获网页正文与划词摘录。",
-  ai_chat: "增量采集本机多款 AI 编程与对话客户端历史会话（Antigravity / Codex / Claude / Cursor 等），自动过滤回声噪点。",
-  clipboard: "实时同步本机剪贴板文本、代码片段、链接与图片元信息，内置密码管理器与敏感剪贴板防火墙。",
-  window: "原生 macOS 前台窗口焦点与停留时长感知，自动合并连续聚焦片段并屏蔽密码框与无痕窗口。",
-  voice: "同步 Apple Watch / iPhone 伴随录音库与本地音频收件箱，支持离线语音模型转写与逐句时间轴。",
-  "calendar.local": "基于系统原生权限只读同步 Apple 日历日程与提醒事项，随开关启停，关闭后零后台同步开销。",
-  "notes.obsidian": "统一收敛至「知识」标签页的本地 Markdown / Obsidian 只读阅读、目录浏览与星图索引（支持单库统一与双库只读挂载）。",
-  "dev.github": "基于开放标准接口与本机 gh CLI 只读同步 PR、Issue 与提交记录，零第三方逆向依赖，关闭后零后台轮询。",
+  browser: "收录已选择的浏览器历史、书签和搜索词。浏览器扩展可另外保存页面正文与摘录。",
+  ai_chat: "同步本机 AI 工具的会话，支持按项目浏览，也能手工导入导出文件。",
+  clipboard: "记录剪贴板文本、链接和图片信息。自动跳过密码管理器与敏感内容。",
+  window: "在获得系统授权后，记录前台应用、窗口标题和停留时长。",
+  voice: "同步录音库或本地收件箱中的音频，支持离线转写和按时间回听。",
+  "calendar.local": "读取已选择的日历、提醒事项或导出的日程文件。",
+  "notes.obsidian": "选择本机笔记库，在「知识」里浏览目录和 Markdown 内容。",
+  "dev.github": "使用已登录的 GitHub CLI，同步选定的提交、议题和合并请求。",
 };
 
 const _MARKET_CATEGORY_LABELS = {
@@ -2759,7 +2991,8 @@ function _collectUnifiedConnectors() {
     const base = inst || mkt;
     if (!base) return;
     const ns = (inst && inst.source_namespace) || (mkt && mkt.source_namespace) || "";
-    if (ns && builtinOfficialSources.has(ns)) return;
+    const separate = Boolean(inst?.separate_extension || mkt?.separate_extension);
+    if (ns && builtinOfficialSources.has(ns) && !separate) return;
     const hasUpdate = Boolean(inst && mkt && _cmpSemver(mkt.version, inst.version) > 0);
     const instSha = String((inst && inst.sha256) || "").trim().toLowerCase();
     const mktSha = String((mkt && mkt.sha256) || "").trim().toLowerCase();
@@ -2771,6 +3004,7 @@ function _collectUnifiedConnectors() {
       id: pid,
       origin: "community",
       tier: "community",
+      separate_extension: separate,
       name: (inst && inst.name) || (mkt && mkt.name) || pid,
       version: (inst && inst.version) || (mkt && mkt.version) || "0.1.0",
       latest_version: mkt ? mkt.version : null,
@@ -2801,6 +3035,7 @@ function _collectUnifiedConnectors() {
     });
   });
 
+  _includeBundledSources(out, installedById, healthBySrc);
   return out;
 }
 
@@ -2822,7 +3057,7 @@ async function toggleBuiltinModule(source, enabled) {
     if (typeof loadChannels === "function") await loadChannels();
     await loadPlugins();
     renderSidebar();
-    showToast(enabled ? "已开启内置官方模块" : "已关闭内置官方模块（零后台轮询开销，已从侧栏隐藏）");
+    showToast(enabled ? "模块已开放，请核对采集范围与权限。" : "模块已关闭，已有记录保留。");
   } catch (err) {
     showToast("切换失败：" + String((err && err.message) || err));
   }
@@ -2920,6 +3155,7 @@ async function uninstallPlugin(pluginId, name) {
   try {
     const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}`, { method: "DELETE" });
     if (!res.ok) throw new Error("卸载失败");
+    STATE.bundledCatalog = null;
     if (STATE.tab === "channels") STATE.selectedChannel = "browser";
     await reloadAll(false);
     showToast(`已卸载连接器「${name || pluginId}」（历史本地数据已保留）`);
@@ -3191,11 +3427,17 @@ function _bindPluginsEvents(host) {
       const nextOrigin = btn.dataset.origin || "all";
       const prevOrigin = STATE.pluginOriginFilter || "all";
       STATE.pluginOriginFilter = nextOrigin;
+      if (nextOrigin !== prevOrigin && (nextOrigin === "separate" || prevOrigin === "separate")) {
+        STATE.pluginMarketCategory = "all";
+        STATE.pluginMarketSelected = null;
+        STATE.pluginMarketQuery = "";
+      }
       if (nextOrigin === "all" && prevOrigin === "all" && ((STATE.pluginMarketCategory && STATE.pluginMarketCategory !== "all") || (STATE.pluginMarketQuery || "").trim())) {
         STATE.pluginMarketCategory = "all";
         STATE.pluginMarketQuery = "";
       } else if (nextOrigin !== prevOrigin && STATE.pluginMarketCategory && STATE.pluginMarketCategory !== "all" && !STATE.pluginCatalogLoading) {
         const matched = _collectUnifiedConnectors().filter((item) => {
+          if (item.separate_extension) return false;
           if (nextOrigin === "official" && item.origin !== "official") return false;
           if (nextOrigin === "community" && item.origin !== "community") return false;
           if (nextOrigin === "enabled" && !item.enabled) return false;
@@ -3214,7 +3456,13 @@ function _bindPluginsEvents(host) {
       STATE.pluginMarketQuery = "";
       renderPlugins();
     } else if (act === "refresh-registries") {
+      _loadBundledCatalog();
       prefetchSubscribedRegistries(true);
+    } else if (act === "bundle-setup") {
+      _openBundleSetup(btn);
+    } else if (act === "retry-bundled") {
+      _loadBundledCatalog();
+      renderPlugins();
     } else if (act === "toggle-manual") {
       STATE.pluginShowManual = !STATE.pluginShowManual;
       renderPlugins();
@@ -3261,6 +3509,11 @@ function _bindPluginsEvents(host) {
       ev.stopPropagation();
       togglePluginEnabled(btn.dataset.pluginId || "", btn.dataset.enabled === "1", btn.dataset.resumeCapture === "1");
     } else if (act === "toggle-daemon") {
+      const plugin = (STATE.plugins?.plugins || []).find(p => p.id === btn.dataset.pluginId);
+      if (btn.dataset.start === "1" && plugin?.separate_extension && !plugin.enabled) {
+        showToast("请先手动启用独立扩展。");
+        return;
+      }
       togglePluginDaemon(btn.dataset.pluginId || "", btn.dataset.start === "1");
     } else if (act === "validate-dir") {
       validatePluginDirUi();
@@ -3334,11 +3587,15 @@ function renderPlugins() {
   const regs = data.registries || [];
   const sub = STATE.pluginsSub === "author" ? "author" : "market";
   const ingestEp = data.ingest_endpoint || "http://127.0.0.1:8765/api/v2/events/batch";
-  const unified = _collectUnifiedConnectors();
-  const cntAll = unified.length;
-  const cntOfficial = unified.filter(x => x.origin === "official").length;
-  const cntCommunity = unified.filter(x => x.origin === "community").length;
-  const cntEnabled = unified.filter(x => x.enabled).length;
+  if (!STATE.bundledCatalog && sub === "market" && STATE.tab === "plugins") _loadBundledCatalog();
+  const connectors = _collectUnifiedConnectors();
+  const regular = connectors.filter(x => !x.separate_extension);
+  const separateOnly = STATE.pluginOriginFilter === "separate";
+  const unified = separateOnly ? connectors.filter(x => x.separate_extension) : regular;
+  const cntAll = regular.length;
+  const cntOfficial = regular.filter(x => x.origin === "official").length;
+  const cntCommunity = regular.filter(x => x.origin === "community").length;
+  const cntEnabled = regular.filter(x => x.enabled).length;
 
   let bodyHtml = "";
   if (sub === "market") {
@@ -3361,7 +3618,8 @@ function renderPlugins() {
       { key: "all", label: `全部 (${cntAll})` },
       { key: "official", label: `官方 (${cntOfficial})` },
       { key: "community", label: `社区 (${cntCommunity})` },
-      { key: "enabled", label: `已启用 (${cntEnabled})` },
+      { key: "enabled", label: `可用 (${cntEnabled})` },
+      { key: "separate", label: "独立扩展" },
     ];
     const cats = [
       { key: "all", label: "全部分类" },
@@ -3473,7 +3731,7 @@ function renderPlugins() {
     ` : "";
 
     if (detailItem) {
-      const isOff = detailItem.origin === "official";
+      const isOff = detailItem.origin === "official" && detailItem.tier !== "bundled";
       const ds = detailItem.daemon_status || {};
       const syncAct = (detailItem.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (detailItem.actions || [])[0] || null;
       const detailDisplayName = _formatPluginDisplayName(detailItem);
@@ -3484,10 +3742,11 @@ function renderPlugins() {
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="close-detail">← 返回连接器列表</button>
             <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
+              ${_bundleAction(detailItem)}
               ${isOff ? `
                 ${detailItem.toggleable ? `
-                  <label class="md-switch-wrap" title="一键开启或关闭该内置官方模块">
-                    <span>${detailItem.enabled ? "已开启" : "已关闭"}</span>
+                  <label class="md-switch-wrap" title="设置模块是否可用">
+                    <span>${detailItem.enabled ? "模块可用" : "模块已关闭"}</span>
                     <button type="button" class="md-switch ${detailItem.enabled ? "on" : ""}" role="switch" aria-checked="${detailItem.enabled ? "true" : "false"}" data-pl-action="toggle-builtin" data-source="${esc(detailItem.source_namespace)}" data-enabled="${detailItem.enabled ? "0" : "1"}"></button>
                   </label>
                 ` : ""}
@@ -3497,14 +3756,14 @@ function renderPlugins() {
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">连接状态与配置 →</button>
                 ` : `
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>
-                  <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>
-                `)) : `<span class="chip">已关闭 · 零后台开销</span>`}
+                  ${detailItem.bundle ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>`}
+                `)) : `<span class="chip">模块已关闭</span>`}
                 ${detailItem.enabled && detailItem.unified_into !== "knowledge" ? (() => {
                     const useNativeCal = detailItem.source_namespace === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
                     if (useNativeCal) {
                       return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-cal-native" data-plugin-id="${esc(detailItem.legacy_plugin_id || "")}">原生同步</button>`;
                     }
-                    if (detailItem.reconciled_legacy_plugin && detailItem.legacy_plugin_id && detailItem.legacy_sync_action_id) {
+                    if ((!detailItem.bundle || detailItem.bundleEnabled) && detailItem.reconciled_legacy_plugin && detailItem.legacy_plugin_id && detailItem.legacy_sync_action_id) {
                       return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.legacy_plugin_id)}" data-action-id="${esc(detailItem.legacy_sync_action_id)}" data-label="${esc(detailItem.legacy_sync_action_label || "立即同步")}">立即同步</button>`;
                     }
                     if (detailItem.collector_name) {
@@ -3520,14 +3779,14 @@ function renderPlugins() {
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? ((Array.isArray(detailItem.ui_views) && detailItem.ui_views.length > 0 && detailItem.ui_views.every(v => v === "status_only"))
                   ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">连接状态与配置 →</button>`
-                  : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>`) : ""}
+                  : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>${detailItem.bundle ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>`}`) : ""}
                 ${detailItem.enabled && syncAct ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">立即同步</button>` : ""}
-                ${ds.configured ? (ds.running
+                ${ds.configured && (!detailItem.separate_extension || detailItem.enabled || ds.running) ? (ds.running
                   ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="0">停止进程</button>`
                   : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="1">启动进程</button>`) : ""}
                 <span style="width:1px;height:18px;background:var(--md-sys-color-outline-variant);margin:0 4px;" aria-hidden="true"></span>
                 <button type="button" class="md-btn md-btn--danger md-btn--compact" data-action="uninstall-plugin" data-plugin-id="${esc(detailItem.id)}" data-plugin-name="${esc(detailDisplayName)}">卸载</button>
-              ` : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">一键安装 v${esc(detailItem.version)}</button>`)}
+              ` : detailItem.bundle ? "" : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">${detailItem.separate_extension ? "单独安装" : "一键安装"} v${esc(detailItem.version)}</button>`)}
             </div>
           </div>
           <div style="display:flex;align-items:flex-start;gap:12px;">
@@ -3535,13 +3794,15 @@ function renderPlugins() {
             <div>
               <div style="font-size:17px;font-weight:680;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <span>${esc(detailDisplayName)}</span>
-                <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
+                <span class="origin-badge ${detailItem.origin === "official" ? "first-party" : "community"}">${detailItem.separate_extension ? "独立扩展" : detailItem.origin === "official" ? "官方" : "社区"}</span>
                 <span class="chip pl-mode-chip">${esc(_consumptionModeLabel(detailItem.consumption_mode))}</span>
                 <span class="chip mono">${isOff ? "内置" : `v${esc(detailItem.version)}`}</span>
                 <span class="chip">${esc(detailItem.author)}</span>
               </div>
               <div style="font-size:13px;color:var(--fg-2);margin-top:6px;line-height:1.6;">${esc(_cleanPluginDesc(detailItem.description || ""))}</div>
-              ${detailFunnelHtml}
+                ${detailItem.bundle ? `<p class="pl-section-sub">${esc(detailItem.bundle.permission_hint || "")}${esc(detailItem.bundle.scope_hint || "")}</p>` : ""}
+                ${detailItem.separate_extension ? `<p class="pl-section-sub">请核对扩展来源、权限和使用条件。安装后需单独启用，不参与「全部同步」。</p>` : ""}
+                ${detailFunnelHtml}
             </div>
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;">
@@ -3561,12 +3822,12 @@ function renderPlugins() {
     } else {
       bodyHtml = `
         <div class="market-toolbar">
-          <div class="md-seg" role="tablist" aria-label="连接器来源">
+          <div class="md-seg" role="group" aria-label="连接器来源">
             ${originTabs.map(t => `
-              <button type="button" class="md-seg-btn ${originFlt === t.key ? "on" : ""}" data-pl-action="set-origin" data-origin="${esc(t.key)}">${t.label}</button>
+              <button type="button" class="md-seg-btn ${originFlt === t.key ? "on" : ""}" data-pl-action="set-origin" aria-pressed="${originFlt === t.key}" data-origin="${esc(t.key)}">${t.label}</button>
             `).join("")}
           </div>
-          <input id="pluginMarketSearchInput" type="text" style="flex:1;min-width:200px;height:32px;" value="${esc(STATE.pluginMarketQuery || "")}" placeholder="搜索连接器名称或说明…" />
+          <input id="pluginMarketSearchInput" aria-label="搜索当前目录中的连接器" type="text" style="flex:1;min-width:200px;height:32px;" value="${esc(STATE.pluginMarketQuery || "")}" placeholder="搜索连接器名称或说明…" />
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button type="button" class="md-btn md-btn--outlined" data-pl-action="refresh-registries">${STATE.pluginCatalogLoading ? "同步中…" : "刷新"}</button>
             <button type="button" class="md-btn ${STATE.pluginShowManual ? "md-btn--tonal" : "md-btn--outlined"}" data-pl-action="toggle-manual">管理源 / 手动安装</button>
@@ -3590,63 +3851,71 @@ function renderPlugins() {
 
         ${manualDrawerHtml}
         ${alertsHtml}
+        ${!separateOnly && STATE.bundledCatalog?.failed ? `<div class="pl-catalog-warning" role="status">
+          <span>随应用提供的连接器暂时无法读取。请检查应用版本或重试。</span>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="retry-bundled">重新读取</button>
+        </div>` : ""}
+        ${!separateOnly && STATE.bundledCatalog?.loading ? `<p class="pl-section-sub" role="status">正在读取随应用提供的连接器…</p>` : ""}
+        ${separateOnly ? `<p class="pl-section-sub">独立扩展需要自行安装和启用，不会随常规数据源同步。安装前请核对来源、权限与使用条件。</p>` : ""}
 
         ${(() => {
-          const officialItems = filtered.filter(x => x.origin === "official");
+          const officialItems = filtered.filter(x => x.origin === "official" && x.tier !== "bundled");
+          const bundledItems = filtered.filter(x => x.tier === "bundled");
           const communityItems = filtered.filter(x => x.origin === "community");
           const renderCard = (item) => {
-            const isOff = item.origin === "official";
+            const isOff = item.origin === "official" && item.tier !== "bundled";
             const ds = item.daemon_status || {};
             const hasLastRunErr = Boolean(item.installed && item.last_run && item.last_run.ok === false);
-            const cardStateCls = hasLastRunErr ? "is-warn" : (item.enabled ? "connected" : "");
+            const cardStateCls = hasLastRunErr ? "is-warn" : (item.enabled && (!isOff || item.bundleEnabled) ? "connected" : "");
             const cardBorderStyle = hasLastRunErr ? ' style="border-color:color-mix(in srgb, var(--md-sys-color-warn) 38%, var(--md-sys-color-card-border));"' : "";
             const catLbl = _MARKET_CATEGORY_LABELS[_marketCategoryFor(item)] || "扩展连接器";
             const modeLbl = _consumptionModeLabel(item.consumption_mode);
             const displayName = _formatPluginDisplayName(item);
             return `
-              <article class="agent-card market-card ${cardStateCls}" data-connector-origin="${isOff ? "official" : "community"}" data-connector-source="${esc(item.source_namespace || "")}"${cardBorderStyle}>
+              <article class="agent-card market-card ${cardStateCls}" data-connector-origin="${item.separate_extension ? "separate" : item.origin}" data-connector-source="${esc(item.source_namespace || "")}"${cardBorderStyle}>
                 <div style="cursor:pointer;" data-pl-action="select-detail" data-plugin-id="${esc(item.id)}">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                     <div style="display:flex;align-items:center;gap:7px;min-width:0;">
                       <span class="sb-ic">${channelIconSvg(item.icon || "plug")}</span>
                       <strong style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(displayName)}">${esc(displayName)}</strong>
-                      <span class="origin-badge ${isOff ? "first-party" : "community"}">${isOff ? "官方" : "社区"}</span>
-                      ${isOff ? `<span class="chip">内置</span>` : `<span class="chip pl-mode-chip">${esc(modeLbl)}</span>`}
+                      <span class="origin-badge ${item.origin === "official" ? "first-party" : "community"}">${item.separate_extension ? "独立扩展" : item.origin === "official" ? "官方" : "社区"}</span>
+                      ${item.origin === "official" ? `<span class="chip">内置</span>` : `<span class="chip pl-mode-chip">${esc(modeLbl)}</span>`}
                     </div>
                     <div style="display:flex;align-items:center;gap:6px;flex:none;">
                       ${isOff
                         ? (item.toggleable
-                            ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled ? "true" : "false"}" data-pl-action="toggle-builtin" data-source="${esc(item.source_namespace)}" data-enabled="${item.enabled ? "0" : "1"}" title="一键开启或关闭该内置官方模块"></button>`
+                            ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled ? "true" : "false"}" data-pl-action="toggle-builtin" data-source="${esc(item.source_namespace)}" data-enabled="${item.enabled ? "0" : "1"}" aria-label="开启或关闭 ${esc(item.name)}"></button>`
                             : `<span class="chip mono">内置</span>`)
                         : (item.installed
-                            ? item.capture_paused ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-enabled" data-enabled="1" data-resume-capture="1" data-plugin-id="${esc(item.id)}" aria-label="恢复 ${esc(item.name || item.id)} 的采集，已连接的本机 Agent 可使用新记录">恢复采集</button>` : `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>`
-                            : `<span class="chip mono">v${esc(item.version)}</span>`)}
+                            ? item.capture_paused ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-enabled" data-enabled="1" data-resume-capture="1" data-plugin-id="${esc(item.id)}" aria-label="恢复 ${esc(item.name || item.id)} 的采集，已连接的本机 Agent 可使用新记录">恢复采集</button>` : `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" aria-label="启用或停用 ${esc(item.name)}"></button>`
+                            : item.bundle ? "" : `<span class="chip mono">v${esc(item.version)}</span>`)}
                     </div>
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">
                     <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${!isOff && ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}${isOff && item.unified_into === "knowledge" ? " · 统一至「知识」" : ""}${(item.unified_into === "connectors" || (Array.isArray(item.ui_views) && item.ui_views.length > 0 && item.ui_views.every(v => v === "status_only"))) ? " · 工具连接器" : ""}</span>
-                    <span class="pl-detail-cue" style="flex:none;color:var(--muted);white-space:nowrap;">详情 →</span>
+                    <button type="button" class="md-btn md-btn--text md-btn--compact pl-detail-cue" data-pl-action="select-detail" data-plugin-id="${esc(item.id)}" aria-label="查看 ${esc(item.name)} 详情">详情 →</button>
                   </div>
                   <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
                   ${_renderPluginContextFunnelHtml(item)}
                   ${!isOff && item.installed && item.last_run ? _renderPluginLastRunHtml(item.last_run, true, item.source_namespace) : ""}
                 </div>
                 <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:9px;border-top:1px solid var(--md-sys-color-outline-variant);flex-wrap:wrap;">
-                  <div style="display:flex;gap:6px;align-items:center;">
+                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+                    ${_bundleAction(item)}
                     ${isOff ? (item.enabled ? (item.unified_into === "knowledge" ? `
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-knowledge">前往知识库 →</button>
                     ` : (item.unified_into === "connectors" || (Array.isArray(item.ui_views) && item.ui_views.length > 0 && item.ui_views.every(v => v === "status_only")) ? `
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">状态与配置 →</button>
                     ` : `
-                      <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>
+                      ${item.bundle ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>`}
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>
-                    `)) : `<span class="chip">已关闭 · 零后台开销</span>`) : (item.installed ? `
+                    `)) : `<span class="chip">模块已关闭</span>`) : (item.installed ? `
                       ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">升级 ↑</button>` : ""}
                       ${item.enabled ? ((Array.isArray(item.ui_views) && item.ui_views.length > 0 && item.ui_views.every(v => v === "status_only"))
                         ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">状态与配置 →</button>`
-                        : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>`) : `<span class="chip">已停用</span>`}
-                    ` : `
-                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">一键安装</button>
+                        : `${item.bundle ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>`}<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>`) : `<span class="chip">已停用</span>`}
+                    ` : item.bundle ? "" : `
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">${item.separate_extension ? "单独安装" : "一键安装"}</button>
                     `)}
                   </div>
                 </div>
@@ -3655,6 +3924,7 @@ function renderPlugins() {
           };
 
           if (!filtered.length) {
+            if (separateOnly && !hasSecondaryFilter) return `<div class="empty md-surface-card">尚未添加独立扩展。请通过「管理源 / 手动安装」选择可信来源。</div>`;
             return `<div class="empty md-surface-card"><div>${originFlt === "community" && !regs.length ? "当前尚未订阅社区连接器目录源。" : "没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。"}</div>${originFlt === "community" && !regs.length && suggestedBtnsHtml ? `<div style="display:flex;justify-content:center;margin-top:8px;">${suggestedBtnsHtml}</div>` : ""}</div>`;
           }
           const sections = [];
@@ -3663,23 +3933,34 @@ function renderPlugins() {
               <section class="pl-tier-section" data-pl-section="builtin" aria-label="内置官方模块">
                 <div class="pl-section-head">
                   <div class="pl-section-title-row">
-                    <h2 class="pl-section-title">内置官方模块（一键开关）</h2>
+                    <h2 class="pl-section-title">内置模块</h2>
                     <span class="origin-badge first-party">官方</span>
                     <span class="chip tnum">${fmtNum(officialItems.length)}</span>
                   </div>
-                  <div class="pl-section-sub">开启采集后，手动连接的本机 Agent 可使用新记录。关闭后停止后台同步，已有记录可单独撤回。</div>
+                <div class="pl-section-sub">${STATE.nativeStatus?.privacyPaused === true ? "采集已暂停。" : ""}开关表示模块是否可用。实际采集取决于系统授权和所选范围，手动连接的本机 Agent 可使用新记录。</div>
                 </div>
                 <div class="agent-grid">${officialItems.map(renderCard).join("")}</div>
               </section>
             `);
           }
+          if (bundledItems.length) {
+            sections.push(`
+              <section class="pl-tier-section" data-pl-section="bundled" aria-label="随应用提供的连接器">
+                <div class="pl-section-head">
+                  <h2 class="pl-section-title">随应用提供的连接器</h2>
+                  <div class="pl-section-sub">选择要采集的目录、仓库或账号后再连接。手动连接的本机 Agent 可使用新记录。</div>
+                </div>
+                <div class="agent-grid">${bundledItems.map(renderCard).join("")}</div>
+              </section>
+            `);
+          }
           if (communityItems.length) {
             sections.push(`
-              <section class="pl-tier-section" data-pl-section="community" aria-label="社区连接器外置隔离生态">
+              <section class="pl-tier-section" data-pl-section="${separateOnly ? "separate" : "community"}" aria-label="${separateOnly ? "独立扩展" : "社区连接器外置隔离生态"}">
                 <div class="pl-section-head">
                   <div class="pl-section-title-row">
-                    <h2 class="pl-section-title">社区连接器（外置 .rmplugin 隔离生态）</h2>
-                    <span class="origin-badge community">社区</span>
+                    <h2 class="pl-section-title">${separateOnly ? "独立扩展" : "社区连接器（外置 .rmplugin 隔离生态）"}</h2>
+                    <span class="origin-badge community">${separateOnly ? "单独安装" : "社区"}</span>
                     <span class="chip tnum">${fmtNum(communityItems.length)}</span>
                   </div>
                   <div class="pl-section-sub">社区独立维护的连接器。启用前请核对来源和采集范围，手动连接的本机 Agent 可使用新记录。</div>
@@ -3787,7 +4068,7 @@ function renderPlugins() {
     <div class="tl-head">
       <div>
         <h1 class="tl-title">连接器市场</h1>
-        <div class="tl-sub">管理官方与社区数据源，按需开启或安装扩展插件。</div>
+        <div class="tl-sub">常规连接器随应用提供，选择采集范围后即可连接。独立扩展需自行安装和启用。</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="back-warehouse">← 返回数据源</button>

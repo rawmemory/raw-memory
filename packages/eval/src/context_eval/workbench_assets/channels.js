@@ -1986,7 +1986,7 @@ function _chatImportPanel() {
       <button type="button" class="md-seg-btn" data-import-view="history" aria-pressed="false">查看与撤回</button>
     </div>
     <form data-import-pane="file">
-      <label class="ch-import-file">选择聊天导出文件
+      <label class="ch-chat-picker">选择聊天导出文件
         <span id="whChatFormats" class="settings-row-s">支持 JSON、JSONL、CSV、TXT、MD、HTML、ZIP，单个文件不超过 50 MB。</span>
         <input required aria-describedby="whChatFormats" type="file" accept=".json,.jsonl,.csv,.txt,.md,.html,.htm,.zip" />
       </label>
@@ -2023,7 +2023,7 @@ function _bindChatImport(panel) {
     const start = history.children.length;
     history.insertAdjacentHTML("beforeend", result.items.map(it => `
       <article>
-        <div><strong>${esc(it.session || "手工导入")}</strong> ${_restrictedRecordTag(it)}
+        <div><strong>${esc(it.session === "pasted_chat" ? "粘贴的聊天记录" : it.session || "手工导入")}</strong> ${_restrictedRecordTag(it)}
           <div class="settings-row-s">${esc(it.actor || "")} · ${esc(fmtTimeShort(it.t_start))}</div>
           <p>${esc(it.preview || "")}</p>
         </div>
@@ -5634,7 +5634,7 @@ function renderToolConnectorStatusPage(ch) {
   const src = String(ch.source || "");
   const isEnabled = ch.enabled !== false;
   const isPlugin = Boolean(ch.is_plugin);
-  const isOfficial = !isPlugin || Boolean(ch.builtin_official);
+  const isOfficial = !isPlugin || Boolean(ch.builtin_official || ch.bundled);
   const sameSource = STATE.rawStreamSource === src;
   const data = sameSource && STATE.rawStreamData
     ? STATE.rawStreamData
@@ -5651,7 +5651,7 @@ function renderToolConnectorStatusPage(ch) {
   const syncBtnHtml = isEnabled ? _buildSyncButtonHtml(ch, "立即同步", "filled") : "";
 
   const statusMetaHtml = _renderChannelMetaStrip([
-    ["连接状态", isEnabled ? "已启用" : "已关闭"],
+    [isPlugin ? "连接状态" : "模块状态", isEnabled ? (isPlugin ? "已启用" : "可用") : "已关闭"],
     ["已索引记录", `${fmtNum(totalCount)} 条`],
     lastTs ? ["最近活动", fmtTimeShort(lastTs)] : null,
   ]);
@@ -5760,7 +5760,7 @@ function renderToolConnectorStatusPage(ch) {
           <span class="sb-ic">${channelIconSvg(ch.icon || src || "plug")}</span>
           <span class="mid-title">${esc(channelDisplayName(ch))}</span>
           <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${isOfficial ? "官方" : "社区"}</span>
-          <span class="chip ${isEnabled ? "ok" : "ch-chip-muted"}">${isEnabled ? "工具连接器 · 已开启" : "已关闭"}</span>
+          <span class="chip ${isEnabled ? "ok" : "ch-chip-muted"}">${isEnabled ? (isPlugin ? "工具连接器 · 已启用" : "模块可用") : "已关闭"}</span>
         </div>
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-plugins-market">← 返回连接器</button>
@@ -6619,6 +6619,8 @@ function _warehouseResolveChannel(src) {
       product_name: pl.name || pl.source_namespace,
       icon: pl.icon || "plug",
       is_plugin: true,
+      separate_extension: Boolean(pl.separate_extension),
+      bundled: String(pl.origin || "").startsWith("bundled:"),
       builtin_official: Boolean(pl.builtin_promoted),
       toggleable: false,
       enabled: Boolean(pl.enabled),
@@ -6693,20 +6695,20 @@ async function _warehouseSyncOne(ch) {
 }
 
 async function syncAllWarehouseConnectors() {
-  showToast("正在同步已启用的数据源…");
+  showToast("正在同步常规数据源…");
   const sources = (STATE.warehouse && STATE.warehouse.sources) || [];
   const tasks = [];
   sources.forEach(s => {
-    if (!s.enabled) return;
+    if (!s.enabled || s.separate_extension) return;
     const ch = _warehouseResolveChannel(s.source);
-    if (!ch || (!ch.is_plugin && !ch.collector_name && ch.source !== "calendar.local")) return;
+    if (!ch || ch.enabled === false || ch.separate_extension || (!ch.is_plugin && !ch.collector_name && ch.source !== "calendar.local")) return;
     tasks.push(_warehouseSyncOne(ch).then(res => ({ source: s.source, label: _whSourceLabel(s), ...res })));
   });
   const results = await Promise.all(tasks);
   await loadWarehouse(true);
   const failed = results.filter(r => !r.ok);
   if (failed.length === 0) {
-    showToast("全部已启用数据源同步完成");
+    showToast(results.length ? "常规数据源同步完成，独立扩展需单独同步" : "没有可同步的常规数据源");
   } else if (failed.length < results.length) {
     showToast(`部分同步完成，${failed.length} 个数据源异常（如 ${failed[0].label}）`);
   } else {
@@ -7002,7 +7004,7 @@ function renderWarehouse() {
         </div>
         <div class="wh-acts">
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-chat-import">导入聊天记录</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">管理插件</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">连接数据源</button>
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>
         </div>
       </div>
@@ -7135,7 +7137,7 @@ function _bindWarehouseConfigEvents() {
         showToast(`切换失败：${data.detail || `HTTP ${r.status}`}`);
         return;
       }
-      showToast(nextEnabled ? "已开启数据源采集" : "已暂停数据源采集");
+      showToast(nextEnabled ? "模块已开放，请核对采集范围与权限。" : "模块已关闭，已有记录保留。");
       await loadWarehouse(true);
     } else if (act === "toggle-plugin") {
       const pid = btn.dataset.pluginId || "";
@@ -7670,7 +7672,7 @@ function _renderWarehouseConfigModal() {
   if (titleEl) titleEl.textContent = label;
 
   const enabled = ws ? ws.enabled : (ch ? ch.enabled !== false : true);
-  const isOfficial = ws ? (!ws.is_plugin || ws.builtin_official) : true;
+  const isOfficial = ws ? (!ws.is_plugin || ws.builtin_official || ws.bundled) : (!ch?.is_plugin || ch?.bundled || ch?.builtin_official);
   const rate = ws && ws.total > 0 ? Math.round(Number(ws.effective_rate || 0) * 100) : 0;
   const isIm = Boolean((ws && (ws.ui_views || []).includes("im_threads")) || (ch && (ch.ui_views || []).includes("im_threads")));
   const canToggleBuiltin = Boolean(ch && ch.toggleable);
@@ -7902,8 +7904,8 @@ function _renderWarehouseConfigModal() {
       <div class="wh-cfg-sec">
         <div class="settings-row">
           <div>
-            <div class="settings-row-t">后台自动增量同步</div>
-            <div class="settings-row-s">采集开启时，后台会自动同步新记录。关闭后保留已采集记录。</div>
+            <div class="settings-row-t">采集与同步</div>
+            <div class="settings-row-s">请核对系统权限与所选来源。关闭模块后保留已采集记录。</div>
           </div>
         </div>
       </div>`;
@@ -7912,16 +7914,16 @@ function _renderWarehouseConfigModal() {
   const html = `
     <div class="wh-cfg-top">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${isOfficial ? "官方" : "社区"}</span>
+        <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${ch?.separate_extension ? "独立扩展" : isOfficial ? "官方" : "社区"}</span>
         <span class="muted">${esc(ws ? ws.health_label : src === "browser" ? "本机历史" : "就绪")}</span>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         ${canToggleBuiltin ? `
-          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-builtin" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="开启或暂停采集"></button>
+          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-builtin" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="设置模块是否可用"></button>
         ` : (canTogglePlugin ? `
           ${ch.capture_paused ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-next="1" data-resume-capture="1">恢复采集</button>` : `<button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="启用或暂停连接器"></button>`}
         ` : "")}
-        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="sync-one" data-source="${esc(src)}">立即同步</button>
+        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="sync-one" data-source="${esc(src)}"${enabled ? "" : " disabled"}>立即同步</button>
       </div>
     </div>
     ${_channelAgentNotice()}
