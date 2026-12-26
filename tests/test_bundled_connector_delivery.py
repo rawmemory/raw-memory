@@ -18,6 +18,7 @@ from context_eval.bundled_connectors import connect_bundled
 from context_eval.bundled_scope import PREFIX
 from context_eval.plugin_conformance import _SandboxIngestServer
 from context_eval.plugin_manager import PluginManager
+from context_hub.store import HubStoreError
 
 pytestmark = pytest.mark.skipif(
     sys.platform not in {"linux", "darwin"}, reason="Unix only synthetic CLIs"
@@ -84,6 +85,18 @@ def _exercise(server, slug, config, *, warning=None):
     assert again["created"] == 0
     after = server.store.list_raw(sources=[result["source_namespace"]], agent=True)
     assert sorted(r["id"] for r in rows) == sorted(r["id"] for r in after)
+    if slug == "releases":
+        # A deployed release is history. Keep it for the owner without exposing
+        # it as an active release through either agent listing or direct lookup.
+        history = server.store.list_raw(sources=[result["source_namespace"]])
+        assert len(history) == 2 and len(after) == 1
+        assert "1.1" in after[0]["title"]
+        terminal, = [row for row in history if "1.0" in row["title"]]
+        assert VISIBLE in terminal["title"]
+        assert server.store.get_raw(terminal["id"])["id"] == terminal["id"]
+        with pytest.raises(HubStoreError) as refused:
+            server.store.get_raw(terminal["id"], agent=True)
+        assert refused.value.status == 404
     assert PRIVATE not in str(server.ingested_events)
     assert not server.validation_errors
 
@@ -288,12 +301,15 @@ def _write_exports(folder, marker):
     )
     (folder / "release.json").write_text(
         json.dumps(
-            {
-                "version": "1.0",
-                "project": marker,
-                "status": "deployed",
-                "published_at": now.isoformat(),
-            }
+            [
+                {
+                    "version": version,
+                    "project": marker,
+                    "status": state,
+                    "published_at": now.isoformat(),
+                }
+                for version, state in (("1.0", "deployed"), ("1.1", "in_review"))
+            ]
         )
     )
     mail = EmailMessage()
