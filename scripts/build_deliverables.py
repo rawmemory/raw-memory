@@ -227,7 +227,7 @@ def main() -> int:
             *macos_artifacts,
         ],
         "quickstart": {
-            "one_line_install": "curl -fsSL https://rawmemory.app/install-beta.sh | bash",
+            "one_line_install": "open 'https://rawmemory.app/beta#terminal'",
             "install_macos_app": f"Open dist/deliverables/{dmg_rel} and drag Raw Memory.app to /Applications",
             "install_services": "uv run raw-collectors service install",
             "check_readiness": "uv run raw-collectors readiness",

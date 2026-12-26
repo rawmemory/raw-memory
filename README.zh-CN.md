@@ -78,19 +78,16 @@
 把下面这段话粘贴给 **Claude Code、Cursor、Codex、Antigravity 或 Windsurf**，让助手安装 Raw Memory 并按当前客户端的默认方式接入。
 
 ```text
-请帮我下载、安装并初始化 Raw Memory，按 https://rawmemory.app/agent-install.md 或 https://github.com/rawmemory/raw-memory 仓库中的 docs/AGENT_INSTALL.md 操作。检查本地引擎，完成首次同步，按默认配置接入当前助手，并告诉我实际验证了哪种模式。先说明哪些模型会收到上下文，再引导我生成首批记忆、配置后续维护方式，并告诉我如何打开本地工作台。
+请按 https://rawmemory.app/agent-install.md 或 https://github.com/rawmemory/raw-memory 的 docs/AGENT_INSTALL.md 核对安装脚本。优先复用已有的 Raw Memory，缺失时再安装。先用隔离样本验证召回和原文，接入当前助手并告知实际验证结果。导入私人记录前，请与我确认来源和日期范围。生成首批记忆或开启定时整理前，说明哪些内容会发给哪个模型，等我选择。告诉我如何打开本地工作台。
 ```
 
 > 审查完整的非破坏性执行步骤：**[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
 
-### 方式 2 · 终端一行命令安装（macOS 14+ Apple Silicon）
+### 方式 2 · 在终端安装并核对校验值（macOS 14+）
 
-```bash
-curl -fsSL https://rawmemory.app/install | bash
-```
+按[安装指南的第一步](docs/AGENT_INSTALL.md)检查现有环境。首次安装会先核对脚本的 SHA-256，再安装独立的 Python 3.12 运行目录和浏览器扩展。Apple 芯片 Mac 还会把菜单栏应用放入 `~/Applications`。这个流程会跳过剪贴板伴侣、录音 Skill 和后台任务注册。
 
-- 安装器将独立的 Python 3.12 运行时放在 `~/.local/share/context-hub-v2/runtime`，同时安装 `Raw Memory.app`、`Read for Agent` 浏览器扩展和脱敏诊断工具 `rawmemory-diagnostics`，也可能注册夜间 AutoDream 任务。
-- 完整 6 步核心试用清单、手动下载包与反馈入口见 **[`rawmemory.app/beta`](https://rawmemory.app/beta)**。
+已安装命令行工具时，可用 `raw-memory upgrade --check` 查询版本。使用独立 Mac 应用时，请在[下载页](https://rawmemory.app/zh/beta)查看对应的签名版本。
 
 ---
 

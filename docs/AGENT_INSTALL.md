@@ -3,7 +3,7 @@
 > Canonical hosted copy: `https://rawmemory.app/agent-install.md`
 > Repository: `https://github.com/rawmemory/raw-memory` (MIT, local-first)
 
-You are helping the user download, install, initialize, generate their first real memories, and set up ongoing maintenance for **Raw Memory** on their local machine.
+Help the user install or reuse **Raw Memory** on their computer. Start with a sample. Importing history and maintaining it over time are optional.
 
 ## How to Talk to the User (Friendly Guide Rules)
 
@@ -30,130 +30,128 @@ sending any query. A direct local HTTP connection takes `id` for pinned evidence
 The edge uses `record_id`. Both require the matching `stamp`. Missing or unreachable
 bridges must leave the schedule unknown. Never create a tunnel as part of local setup.
 
-## Step 1 · Detect Environment & Install (Idempotent)
+## Step 1 · Reuse a working installation or verify a first install
 
-Inspect the OS, CPU architecture, and whether Raw Memory is already installed:
+Work on the intended computer. Installing the engine, connecting this assistant, importing private history, scheduling background work and upgrading are separate choices. A verified sample is a useful stopping point. Request only the network and destination access needed for the selected step. If access is denied, leave existing files alone and show [Terminal setup](https://rawmemory.app/beta#terminal) or [中文终端安装](https://rawmemory.app/zh/beta#terminal). Do not create a wrapper, retry through another process, or request blanket access. Describe the failed step without personal paths, message text or tokens.
+
+Check `uname -s`, `uname -m` and the installation the user actually uses. An app named **Raw Memory Standalone** includes its own engine. Use its sample and check the [Mac release page](https://rawmemory.app/beta) for a signed standalone update. Leave its bundle intact. An installed CLI runtime or a trusted source checkout follows the separate paths below.
+
+### Path A · Apple silicon or Intel Mac
+
+The installer writes an isolated Python runtime, local CLI links and the browser extension. On Apple silicon it also places the menu bar app under `~/Applications`. It may need GitHub or the release mirror, PyPI and a Python runtime download. This first-install command leaves the app closed and skips the clipboard companion, recording skill and new schedules. Keep any existing connections or schedules intact.
+
+Review the installer and the expected digest from the trusted release before proceeding. The digest below binds this guide to specific installer bytes. A hash from the same server alone does not authenticate a publisher. If the release and guide disagree, stop before running **any** downloaded code, including `--help`. Do not replace the expected hash with one obtained from the download. Use a trusted, matching release or wait for publication to finish.
 
 ```bash
-uname -s
-uname -m
-ls -la "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" 2>/dev/null || echo "NOT_INSTALLED"
+RM_DATA="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
+RM_BIN="$RM_DATA/runtime/bin"
+(
+  set -eu
+  umask 077
+  [ "$(uname -s)" = Darwin ] || exit 1
+  case "$(uname -m)" in arm64|x86_64) ;; *) exit 1 ;; esac
+  case "$RM_DATA" in /*) ;; *) exit 1 ;; esac
+  if [ -L "$RM_DATA/runtime" ]; then echo "Check the runtime link first" >&2; exit 1; fi
+  if [ -e "$RM_DATA/runtime" ]; then
+    "$RM_BIN/raw-memory" --version
+    exit 0
+  fi
+  unset BASH_ENV ENV RAWMEMORY_BASE_URL RAWMEMORY_FALLBACK_BASE_URL RAWMEMORY_RELEASE_TAG
+  unset RAWMEMORY_RELEASE_REPO RAWMEMORY_MV3_FILE RAWMEMORY_BIN_DIR
+  setup="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$setup"' EXIT
+  installer="$setup/install-beta.sh"
+  expected_sha256="d721a8e220e815c49e34ff23c2d7a9a5575b36cc450a436f1cb8186bcb44da57"
+  curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 90 \
+    -o "$installer" https://rawmemory.app/install || exit 1
+  actual="$(shasum -a 256 < "$installer")" || exit 1
+  if [ "${actual%% *}" != "$expected_sha256" ]; then
+    echo "Installer SHA-256 mismatch. Check the release and guide." >&2
+    exit 1
+  fi
+  bash "$installer" --no-launch --skip-clip --skip-skill \
+    --data-dir "$RM_DATA" --apps-dir "$HOME/Applications" || exit 1
+  "$RM_BIN/raw-memory" --version
+)
 ```
 
-### Path A · macOS Apple Silicon (`Darwin` + `arm64`, Recommended)
+Treat a failed version check or an inaccessible runtime as a repair issue. Never overwrite a broken installation or treat a denial as a missing directory. Keep `RM_BIN` and `RM_DATA` for subsequent commands. To check an **existing CLI** for updates, use `"$RM_BIN/raw-memory" upgrade --check`. Preview the plan with `"$RM_BIN/raw-memory" upgrade --dry-run --skip-app`. Apply only after the user has approved the release and destinations. The `--skip-app` option keeps desktop bundles untouched.
 
-Run the official inspectable installer (safe to re-run; installs isolated Python 3.12 runtime under `~/.local/share/context-hub-v2/runtime`, symlinks CLIs into `~/.local/bin`, verifies SHA-256 checksums, stages the `Read for Agent` MV3 extension, installs `Raw Memory.app`, and starts the local Workbench on `http://127.0.0.1:8765`):
+### Path B · Linux or a requested source installation
+
+Use an existing reviewed checkout and a trusted local [uv](https://docs.astral.sh/uv/getting-started/installation/). For a new checkout, obtain the expected full commit ID independently from the chosen release and set `EXPECTED_COMMIT` first. Never switch to a source build to bypass a denied install. Stop if the checkout exists, the commit differs, or the lock is stale.
 
 ```bash
-curl -fsSL https://rawmemory.app/install | bash
+RM_DATA="${CONTEXT_HUB_DATA_DIR:-$HOME/.local/share/context-hub-v2}"
+RM_BIN="$HOME/raw-memory/.venv/bin"
+(
+  set -eu
+  : "${EXPECTED_COMMIT:?Set the reviewed release commit first}"
+  [ ! -e "$HOME/raw-memory" ] && [ ! -L "$HOME/raw-memory" ] || exit 1
+  git clone https://github.com/rawmemory/raw-memory.git --no-checkout "$HOME/raw-memory"
+  cd "$HOME/raw-memory"
+  [ "$(git rev-parse --verify --end-of-options "$EXPECTED_COMMIT^{commit}")" = "$EXPECTED_COMMIT" ] || exit 1
+  git checkout --detach "$EXPECTED_COMMIT"
+  uv sync --locked
+)
 ```
 
-- Set `RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"` for all subsequent steps.
-- If the user asked to skip the clipboard companion app, append `-s -- --skip-clip`.
-- `Raw Memory.app` owns both Workbench (`:8765`) and background collectors automatically — **never ask the user to run a foreground `raw-memory-eval workbench` terminal command**. Remind the user in Step 6 / Step 9 to enable **Launch at Login (开机自动启动)** in Onboarding Step 4 or the top-right Raw Memory menu bar icon so it restarts silently after every reboot.
+## Step 2 · Verify retrieval and its source in a disposable sample
 
-### Path B · Intel Mac (`Darwin` + `x86_64`), Linux, or Source Install Fallback
-
-- **Prefer Path A on macOS Apple Silicon (`Darwin` + `arm64`)** so the user gets `Raw Memory.app`.
-- On **Intel Mac** (`Darwin` + `x86_64`), running `curl -fsSL https://rawmemory.app/install | bash` automatically installs the isolated runtime and registers persistent macOS LaunchAgents (`app.rawmemory.workbench` + `app.rawmemory.collectors`) with `RunAtLoad=true` & `KeepAlive` — no foreground terminal required.
-- If using a **source checkout** (or **Linux**):
-
-1. Ensure `uv` is installed (`command -v uv`; if missing, install from `https://docs.astral.sh/uv/`).
-2. Clone the repository only if not already present (default target: `$HOME/raw-memory`, or a path specified by the user):
-   ```bash
-   git clone https://github.com/rawmemory/raw-memory.git "$HOME/raw-memory"
-   cd "$HOME/raw-memory"
-   uv sync
-   ```
-3. **Register persistent background services (CRITICAL — do NOT tell users to manually run foreground `workbench` every day!)**:
-   - **macOS (Intel Mac or source checkout)**: Run `service install` once to install and start persistent `launchd` LaunchAgents (`app.rawmemory.workbench` + `app.rawmemory.collectors` + `app.rawmemory.dream`) that survive closing Terminal and macOS reboots (automatically skips conflicting LaunchAgents if `Raw Memory.app` is already running in `app-owned` mode):
-     ```bash
-     uv run --directory "$HOME/raw-memory" raw-collectors service install --port 8765
-     ```
-   - **Linux (`systemd --user` persistent background service)**: Install user-level systemd units so `:8765` and collectors auto-start on login without an open terminal:
-     ```bash
-     mkdir -p "$HOME/.config/systemd/user"
-     cat > "$HOME/.config/systemd/user/raw-memory-workbench.service" <<EOF
-     [Unit]
-     Description=Raw Memory Local Workbench
-     After=network.target
-
-     [Service]
-     ExecStart="$HOME/raw-memory/.venv/bin/raw-memory-eval" workbench --host 127.0.0.1 --port 8765
-     Restart=on-failure
-     RestartSec=5
-
-     [Install]
-     WantedBy=default.target
-     EOF
-     cat > "$HOME/.config/systemd/user/raw-memory-collectors.service" <<EOF
-     [Unit]
-     Description=Raw Memory Background Collectors
-     After=raw-memory-workbench.service
-
-     [Service]
-     Environment=RAW_MEMORY_WORKBENCH_URL=http://127.0.0.1:8765
-     ExecStart="$HOME/raw-memory/.venv/bin/raw-collectors" watch --collector ai_chat,browser,clipcontext,audio --interval 60
-     Restart=on-failure
-     RestartSec=10
-
-     [Install]
-     WantedBy=default.target
-     EOF
-     systemctl --user daemon-reload && systemctl --user enable --now raw-memory-workbench.service raw-memory-collectors.service
-     ```
-     *(If `systemd --user` is unavailable, e.g. inside a container, start it detached or continue with the headless CLI; never make a blocking foreground terminal command the daily workflow.)*
-4. In source-checkout Path B, replace `"$RM_BIN/raw-memory"` and the other runtime paths below with `uv run --directory "$HOME/raw-memory" raw-memory`, `uv run --directory "$HOME/raw-memory" raw-collectors` or `uv run --directory "$HOME/raw-memory" python` as appropriate.
-
----
-
-## Step 2 · Verify Engine & Local Workbench Health
-
-Run read-only status checks:
+Run this check before reading, discovering or importing personal records. It uses an empty home and a separate Hub. A successful command with zero hits does not count. Stop on failure and keep the user's own Hub untouched.
 
 ```bash
-RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
-"$RM_BIN/raw-memory" status
-"$RM_BIN/raw-collectors" doctor --collector all --since-days 7
+(
+  set -eu
+  sample="$(mktemp -d)"
+  trap 'rm -rf "$sample"' EXIT
+  export HOME="$sample" CONTEXT_HUB_DATA_DIR="$sample/hub"
+  export RAW_MEMORY_DISABLE_WARMUP=1 RAWMEMORY_UPDATE_CHECK_DISABLED=1 RAWMEMORY_TELEMETRY_DISABLED=1
+  "$RM_BIN/raw-memory" --data-dir "$sample/hub" seed-demo >/dev/null
+  "$RM_BIN/raw-memory" --data-dir "$sample/hub" recall Defuddle --json >"$sample/hit.json"
+  "$RM_BIN/raw-memory" --data-dir "$sample/hub" expand ev_demo_browser_01 \
+    --level raw --budget 400 --json >"$sample/source.json"
+  "$RM_BIN/python" - "$sample" <<'CHECK_PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+hits = json.loads((root / "hit.json").read_text()).get("raw_evidence", [])
+source = json.loads((root / "source.json").read_text()).get("record") or {}
+match = any(hit.get("id") == "ev_demo_browser_01" == source.get("id") for hit in hits)
+if not match or "url:https://github.com/kepano/defuddle" not in source.get("anchors", []):
+    sys.exit("Sample evidence missing")
+print("Sample verified: Defuddle → ev_demo_browser_01 → github.com/kepano/defuddle")
+CHECK_PY
+)
 ```
 
-Check whether the local Workbench is reachable (confirm `"status": "ok"`):
+If the user wants to connect this assistant without importing private history, skip to Step 4. Check an already-running local Workbench with `curl -q --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8765/api/v2/health`. Use its API only when you know the server belongs to this installation. A response from this port alone does not verify a client connection. For a manual local Workbench, run `RAW_MEMORY_DISABLE_WARMUP=1 "$RM_BIN/raw-memory-eval" workbench --host 127.0.0.1 --port 8765` only if requested. Keep the terminal open while using it.
+
+### Optional background operation
+
+Opening the menu bar app or starting collectors can read multiple sources. Explain the scope before enabling automatic collection. For a user who requests it, the Apple silicon menu bar app supports **Launch at Login**. On Intel Mac or a macOS source installation, review `raw-collectors service install --port 8765` and the installed version's schedule settings first. On Linux, use a reviewed `systemd --user` service only if explicitly requested. Never overwrite an existing service file. Keep the CLI usable when background operation is declined.
+
+## Step 3 · Optional import with agreed sources and dates
+
+Confirm the source and date range **before** running a collector or inspecting private history. Use the installed collector's help to check filters. If a requested provider cannot be isolated from other providers, stop and offer a narrower file import. For a one-time import, keep background collection off.
+
+If `"$RM_BIN/raw-memory" dream --help` succeeds, inspect `"$RM_BIN/raw-memory" dream config` and `"$RM_BIN/raw-memory" dream detect`. Explain the runner and data flow before sync. For manual-only maintenance, use the setting in Step 8 before collecting history.
+
+The [AI chat collector](../channels/ai-chat/README.md) supports incremental local providers and separate file imports. Choose only the authorized example and replace the lookback with the agreed range. Keep the resulting record counts local unless the user wants them shared.
 
 ```bash
-curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8765/api/v2/health
-```
-
-- **macOS Apple Silicon (`Darwin arm64`)**: If `:8765` is not up yet, wait 3 seconds or run `open -a "Raw Memory" --args --open-workbench` and re-check `http://127.0.0.1:8765/api/v2/health` (up to ~15 seconds on first cold start).
-- **Intel Mac / macOS source install**: If `:8765` is not up yet, run `"$RM_BIN/raw-collectors" service install --port 8765` (or `uv run --directory "$HOME/raw-memory" raw-collectors service install --port 8765`) and re-check `http://127.0.0.1:8765/api/v2/health` — verify it is running via background LaunchAgent so closing Terminal or rebooting never stops Workbench.
-- **Linux**: If `:8765` is not up yet, start the `systemd --user` service above (or check `systemctl --user status raw-memory-workbench.service`), and continue via the headless CLI & Python helpers if running in a headless container without systemd.
-
----
-
-## Step 3 · Safe Initial Incremental Sync
-
-If `"$RM_BIN/raw-memory" dream --help` succeeds, inspect `"$RM_BIN/raw-memory" dream config` and `"$RM_BIN/raw-memory" dream detect`. Check `config.enabled`, `runner_mode` and `active_runner`. If the user wants manual-only maintenance, apply that option in Step 8 before collecting history.
-
-The [AI chat collector](../channels/ai-chat/README.md) supports 9 incremental providers. ChatGPT and Claude Web require separate file imports. Run the sync commands for the sources the user chose.
-
-```bash
-RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 "$RM_BIN/raw-collectors" sync --collector ai_chat --since-days 30
-"$RM_BIN/raw-collectors" sync --collector browser --since-days 7 || true
+# Separate browser example, only when selected
+"$RM_BIN/raw-collectors" sync --collector browser --since-days 7
 "$RM_BIN/raw-memory" status
 ```
 
-- **Smart history widening**: If `ai_chat` emitted `0` events with `--since-days 30` **and** Step 2's `doctor` showed any local AI provider with `total_files > 0` (for example on a secondary laptop whose recent sessions are older than 30 days), run once with a wider window:
-  ```bash
-  "$RM_BIN/raw-collectors" sync --collector ai_chat --since-days 180
-  "$RM_BIN/raw-memory" status
-  ```
-- `browser` gracefully skips any browser database gated by macOS Full Disk Access without failing.
+If a sync yields zero records, report that result. Widening the range to `--since-days 180` needs specific approval. Leave unavailable permissions alone.
 
 ---
 
-## Step 4 · Auto-Connect Your Current AI Agent (Lightweight CLI Skill Default ~50 tok / Lite MCP ≤500 tok)
+## Step 4 · Connect the Selected Assistant (Lightweight CLI Skill Default ~50 tok / Lite MCP ≤500 tok)
 
-On `main`, the [11 agent integration presets](../packages/eval/src/context_eval/agent_connect.py) default to **9 CLI Skill** and **2 Lite MCP** installs. **9 support automatic MCP configuration**. DeepSeek Harness and WorkBuddy support automatic Skill installation and manual MCP configuration. Check the installed version's client list before choosing a `client_id`, as older packages may offer fewer presets.
+Check `"$RM_BIN/raw-memory" agent audit` first. Preserve an existing connection, its profile and any paused state. Ask before changing client files or enabling Compact MCP. On `main`, the [11 agent integration presets](../packages/eval/src/context_eval/agent_connect.py) default to **9 CLI Skill** and **2 Lite MCP** installs. **9 support automatic MCP configuration**. DeepSeek Harness and WorkBuddy support automatic Skill installation and manual MCP configuration. Check the installed version's client list before choosing a `client_id`, as older packages may offer fewer presets.
 
 | Host AI Client | `client_id` | Default Channel Mode |
 | :--- | :--- | :--- |
@@ -178,8 +176,8 @@ On `main`, the [11 agent integration presets](../packages/eval/src/context_eval/
 Connect with the lightweight default (`profile: "auto"` installs `cli` single skill for coding agents or `lite` 3-tool MCP for non-skill clients):
 
 ```bash
-curl -fsS http://127.0.0.1:8765/api/agents/status
-curl -fsS -X POST http://127.0.0.1:8765/api/agents/install \
+curl -q --noproxy '*' -fsS http://127.0.0.1:8765/api/agents/status
+curl -q --noproxy '*' -fsS -X POST http://127.0.0.1:8765/api/agents/install \
   -H "Content-Type: application/json" \
   -d '{"client_id":"<CLIENT_ID>","profile":"auto","install_rule":false,"install_skills":true,"install_hook":false}'
 ```
@@ -191,12 +189,13 @@ For clients with automatic MCP configuration, use `"profile":"compact"` only if 
 Invoke the exact same atomic installer directly from the isolated runtime (defaults to lightweight `mode="auto"`):
 
 ```bash
-"$HOME/.local/share/context-hub-v2/runtime/bin/python" -c '
+CONTEXT_HUB_DATA_DIR="$RM_DATA" "$RM_BIN/python" -c '
+import os
 from pathlib import Path
 from context_eval.agent_connect import install_agent_mcp
 res = install_agent_mcp(
     "<CLIENT_ID>",
-    data_dir=Path.home() / ".local/share/context-hub-v2",
+    data_dir=Path(os.environ["CONTEXT_HUB_DATA_DIR"]),
 )
 print(res)
 '
@@ -245,10 +244,9 @@ For a one-off read use `raw-memory brief --budget 1000`. See the [brief guide](c
 
 ### Option 4D · On-Demand CLI Consumption & Transparent Audit / Clean-Room Pause
 
-Agents and users can consume memory directly via CLI and audit or pause all injections at any time:
+These are independent reference examples. A sample-only setup ends without reading private history, changing existing connections, or running any pause, resume or slim command. Run only an operation the user requested.
 
 ```bash
-RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 # On-demand CLI memory loop (privacy-filtered + outbound secret redaction):
 "$RM_BIN/raw-memory" recall "<query>" --budget 600
 "$RM_BIN/raw-memory" expand "<record_id>" --level raw --budget 800
@@ -281,12 +279,15 @@ version is available, leave access paused until the client settings can be revie
 
 ## Step 5 · Verify the Installed Mode and Check AutoDream
 
-Check the audit against the selected client's installed layers. Keep any personal record text local. For CLI Skill, verify the Skill is installed and the CLI can run recall. Skip the MCP handshake for this mode.
+Check the audit against the selected client's installed layers. Keep any personal record text local. For CLI Skill, verify the Skill and repeat the isolated recall in Step 2. Skip the MCP handshake for this mode.
 
 ```bash
-RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 "$RM_BIN/raw-memory" agent audit
-"$RM_BIN/raw-memory" recall --scope recent --budget 400 > /dev/null  # CLI Skill only
+```
+
+For a sample-only test, skip the following maintenance checks and Steps 6–8. Continue to the handoff in Step 9 after any requested MCP handshake.
+
+```bash
 "$RM_BIN/raw-memory" dream-status
 if "$RM_BIN/raw-memory" dream --help >/dev/null 2>&1; then
   "$RM_BIN/raw-memory" dream detect
@@ -298,7 +299,7 @@ fi
 For an MCP install, test the actual profile. Replace `lite` with `compact` in the applicable example if that is what was installed.
 
 ```bash
-curl -fsS -X POST http://127.0.0.1:8765/api/agents/test \
+curl -q --noproxy '*' -fsS -X POST http://127.0.0.1:8765/api/agents/test \
   -H "Content-Type: application/json" \
   -d '{"profile":"lite","include_pack":false}'
 ```
@@ -306,10 +307,11 @@ curl -fsS -X POST http://127.0.0.1:8765/api/agents/test \
 If Workbench is unavailable, run the handshake directly.
 
 ```bash
-"$HOME/.local/share/context-hub-v2/runtime/bin/python" -c '
+CONTEXT_HUB_DATA_DIR="$RM_DATA" "$RM_BIN/python" -c '
+import os
 from pathlib import Path
 from context_eval.agent_connect import test_mcp_stdio_handshake
-print(test_mcp_stdio_handshake(Path.home() / ".local/share/context-hub-v2", profile="lite"))
+print(test_mcp_stdio_handshake(Path(os.environ["CONTEXT_HUB_DATA_DIR"]), profile="lite"))
 '
 ```
 
@@ -353,7 +355,6 @@ Turn synced raw history and/or onboarding answers into grounded memories so the 
 Use the runner the user agreed to. If they chose a specific runner, append `--runner "<runner>"` to both commands. The `--force` flag bypasses scheduling checks, including a disabled schedule.
 
 ```bash
-RM_BIN="$HOME/.local/share/context-hub-v2/runtime/bin"
 # Optional quick preview without invoking the model:
 "$RM_BIN/raw-memory" dream run --dry-run
 # Run the first real curation pass (idempotent, grounded in real evidence_ids):
@@ -368,10 +369,10 @@ If the runner fails, report that outcome. Use Path 7B only if the user also agre
   - Use the user's verbatim words with `raw-memory remember "<title>" --body "<fact>" --quote "<user words>"` (CLI Skill), `remember` with `quote` (Lite MCP), or `remember` with `source_quote` (Compact MCP).
   - If MCP tools require a window reload first and Workbench `:8765` is running, you can save the user's confirmed preferences immediately via the local Workbench API and rebuild `MEMORY.md`:
     ```bash
-    curl -fsS -X POST http://127.0.0.1:8765/api/timeline/memory/create \
+    curl -q --noproxy '*' -fsS -X POST http://127.0.0.1:8765/api/timeline/memory/create \
       -H "Content-Type: application/json" \
       -d '{"target_type":"fact","title":"<short title>","body":"<user confirmed preference>","scope":"global","privacy_tier":"shareable","tags":["onboarding"]}'
-    curl -fsS -X POST http://127.0.0.1:8765/api/agents/dream/reindex
+    curl -q --noproxy '*' -fsS -X POST http://127.0.0.1:8765/api/agents/dream/reindex
     ```
 - **Distill synced raw episodes via 4-Phase AutoDream**:
   - Run `"$RM_BIN/raw-memory" dream-prompt --agent "<CLIENT_ID>" --limit 15` to view the curation workflow (`status` → `rules` → `queue` → `commit` → `finish_dream`).
@@ -389,15 +390,15 @@ Apply the user's preference from Step 6:
 
 - **Nightly AutoDream with automatic runner selection** (replace `auto` with the chosen runner if the user wants to restrict provider selection)
   ```bash
-  "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream config --enable --hour 23 --minute 30 --runner auto
+  "$RM_BIN/raw-memory" dream config --enable --hour 23 --minute 30 --runner auto
   ```
 - **Or use a local Ollama / LM Studio OpenAI-compatible model (optional)**:
   ```bash
-  "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream config --enable --runner openai_compat --openai-base-url http://127.0.0.1:11434/v1 --openai-model "<MODEL_NAME>"
+  "$RM_BIN/raw-memory" dream config --enable --runner openai_compat --openai-base-url http://127.0.0.1:11434/v1 --openai-model "<MODEL_NAME>"
   ```
 - **Or keep manual-only maintenance**:
   ```bash
-  "$HOME/.local/share/context-hub-v2/runtime/bin/raw-memory" dream config --disable --runner manual
+  "$RM_BIN/raw-memory" dream config --disable --runner manual
   ```
 
 ### On All Versions (Always Available)
@@ -410,7 +411,9 @@ Check consolidation health anytime via `"$RM_BIN/raw-memory" dream-status`, and 
 
 ---
 
-## Step 9 · Invite the First "Aha!" Test & Friendly Handoff
+## Step 9 · Report what was verified
+
+For a sample-only setup, report the sample and source check, the selected client, any required reload, and whether the Workbench is running. State that private imports and scheduling were skipped. Stop there. For a requested personal setup, include only completed steps below.
 
 Finish with a crisp, welcoming handoff in the user's language:
 
@@ -421,8 +424,8 @@ Finish with a crisp, welcoming handoff in the user's language:
 3. **Workbench Quick Links & Auto-Start**:
    - Daily overview & review: `http://127.0.0.1:8765/#today`
    - Personal & project memory: `http://127.0.0.1:8765/#memory`
-   - **macOS Apple Silicon**: open from the top-right **Raw Memory** menu bar icon anytime, and turn on **Launch at Login (开机自动启动)** in Onboarding Step 4 or the menu bar so it restarts automatically after reboot (no terminal needed).
-   - **Intel Mac / Source Install**: `app.rawmemory.workbench` + `app.rawmemory.collectors` LaunchAgents keep `:8765` running silently in the background across terminal closes and reboots.
+   - **macOS Apple Silicon** — explain **Launch at Login (开机自动启动)** only if the user has chosen ongoing collection.
+   - **Intel Mac / Source Install** — mention login services only when requested and verified. Report a CLI-only setup accurately.
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
    - **Browser Reader (`Read for Agent` MV3)**: Load unpacked from `~/.local/share/context-hub-v2/extensions/browser/dist` in Chrome / Arc / Edge / Brave.

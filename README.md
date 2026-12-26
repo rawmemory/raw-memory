@@ -81,22 +81,16 @@ See the [methodology and category weights](benchmarks/README.md). The published 
 Paste this prompt into **Claude Code, Cursor, Codex, Antigravity, or Windsurf** to install Raw Memory and use the client's default integration.
 
 ```text
-Please download, install, and initialize Raw Memory for me using https://rawmemory.app/agent-install.md (or docs/AGENT_INSTALL.md in https://github.com/rawmemory/raw-memory). Verify the local engine, run the initial sync, connect this agent with its default profile, and tell me which mode you verified. Explain which model would receive context before helping me generate my first memories or set up ongoing maintenance. Show me how to open the local Workbench.
+Use https://rawmemory.app/agent-install.md or docs/AGENT_INSTALL.md in https://github.com/rawmemory/raw-memory. Verify the installer and reuse my existing Raw Memory setup if present. Test recall and its source with an isolated sample, connect this assistant and report what you verified. Ask me about sources and dates before importing private history. Before you generate my first memories or schedule curation, explain what each model receives and wait for my choice. Show me how to open the local Workbench.
 ```
 
 > Inspect the exact non-destructive step-by-step runbook: **[`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)** · **[`rawmemory.app/agent-install.md`](https://rawmemory.app/agent-install.md)**
 
-### Option 2 · One-Line Terminal Command (macOS 14+ Apple Silicon)
+### Option 2 · Verified terminal setup (macOS 14+)
 
-Install the isolated Python 3.12 runtime, `Raw Memory.app`, `Read for Agent` MV3 browser extension, companion tools, and privacy-scrubbed diagnostics in one command:
+Follow [Step 1 of the install guide](docs/AGENT_INSTALL.md). On a fresh Mac, it checks the installer SHA-256 before installing an isolated Python 3.12 runtime and the browser extension. Apple silicon Macs also receive the menu bar app in `~/Applications`. This path skips the clipboard companion, recording skill and background registration.
 
-```bash
-curl -fsSL https://rawmemory.app/install | bash
-```
-
-> - The installer places the runtime in `~/.local/share/context-hub-v2/runtime` and the app in `/Applications`. It can also register nightly AutoDream.
-> - **Interactive 6-step trial checklist & manual downloads**: **[rawmemory.app/beta](https://rawmemory.app/beta)**
-> - **Diagnostics exporter** (strictly privacy-scrubbed, zero chat/clipboard/Vault plaintext): `rawmemory-diagnostics`
+For an existing CLI, check releases with `raw-memory upgrade --check`. For Raw Memory Standalone, check for a signed standalone release on the [Mac download page](https://rawmemory.app/beta).
 
 ### From Source (macOS / Linux / Contributors)
 
