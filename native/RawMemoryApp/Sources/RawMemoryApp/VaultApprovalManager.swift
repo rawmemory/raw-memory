@@ -305,8 +305,41 @@ struct VaultConcealedField: Identifiable, Sendable {
 }
 
 enum VaultKeychainHelper {
+    enum AccessProtectionMode: String, Sendable {
+        case unknown = "unknown"
+        case accessControl = "sec_access_control"
+        case loginKeychainFallback = "login_keychain_fallback"
+    }
+
     private static let service = "app.rawmemory.vault.master"
     private static let blindDelegateService = "app.rawmemory.vault.blind_delegate"
+    private static let logger = Logger(subsystem: "app.rawmemory.desktop", category: "VaultKeychain")
+    private static let stateLock = NSLock()
+    private static var _masterProtectionMode: AccessProtectionMode = .unknown
+    private static var _lastAccessControlFallbackStatus: OSStatus?
+
+    static var masterProtectionMode: AccessProtectionMode {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _masterProtectionMode
+    }
+
+    static var usedAccessControlFallback: Bool {
+        masterProtectionMode == .loginKeychainFallback
+    }
+
+    static var lastAccessControlFallbackStatus: OSStatus? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastAccessControlFallbackStatus
+    }
+
+    private static func recordProtectionMode(_ mode: AccessProtectionMode, fallbackStatus: OSStatus?) {
+        stateLock.lock()
+        _masterProtectionMode = mode
+        _lastAccessControlFallbackStatus = fallbackStatus
+        stateLock.unlock()
+    }
 
     static func accountKey(for dataDir: URL) -> String {
         EngineManager.sha256Prefix(dataDir.standardizedFileURL.path, length: 24)
@@ -370,6 +403,22 @@ enum VaultKeychainHelper {
         return status == errSecSuccess || status == errSecInteractionNotAllowed
     }
 
+    private static func updateExistingKeychainItem(
+        service itemService: String,
+        account: String,
+        data: Data
+    ) -> OSStatus {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: itemService,
+            kSecAttrAccount as String: account,
+        ]
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+        ]
+        return SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+    }
+
     private static func addKeychainItem(
         service itemService: String,
         account: String,
@@ -378,6 +427,7 @@ enum VaultKeychainHelper {
     ) -> Bool {
         var accessErr: Unmanaged<CFError>?
         defer { _ = accessErr?.takeRetainedValue() }
+        var aclStatus: OSStatus = errSecParam
         if let accessControl = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -392,11 +442,23 @@ enum VaultKeychainHelper {
                 kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
                 kSecValueData as String: data,
             ]
-            if SecItemAdd(hardenedAttrs as CFDictionary, nil) == errSecSuccess {
+            aclStatus = SecItemAdd(hardenedAttrs as CFDictionary, nil)
+            if aclStatus == errSecSuccess {
+                if itemService == service {
+                    recordProtectionMode(.accessControl, fallbackStatus: nil)
+                }
                 return true
             }
+            if aclStatus == errSecDuplicateItem {
+                return updateExistingKeychainItem(service: itemService, account: account, data: data) == errSecSuccess
+            }
         }
-        // Clean fallback for ad-hoc / unsigned local builds without Data Protection Keychain entitlements
+        // Clean fallback for ad-hoc / unsigned or file-based login Keychain builds without Data Protection Keychain entitlements
+        if !accessFlags.isEmpty {
+            logger.notice(
+                "Keychain ACL fallback active (service=\(itemService, privacy: .public), acl_fallback=true, acl_status=\(aclStatus, privacy: .public))"
+            )
+        }
         let fallbackAttrs: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: itemService,
@@ -405,14 +467,55 @@ enum VaultKeychainHelper {
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecValueData as String: data,
         ]
-        return SecItemAdd(fallbackAttrs as CFDictionary, nil) == errSecSuccess
+        let fallbackStatus = SecItemAdd(fallbackAttrs as CFDictionary, nil)
+        if fallbackStatus == errSecSuccess {
+            if itemService == service {
+                recordProtectionMode(.loginKeychainFallback, fallbackStatus: aclStatus)
+            }
+            return true
+        }
+        if fallbackStatus == errSecDuplicateItem {
+            return updateExistingKeychainItem(service: itemService, account: account, data: data) == errSecSuccess
+        }
+        logger.error(
+            "Keychain item add failed (service=\(itemService, privacy: .public), status=\(fallbackStatus, privacy: .public))"
+        )
+        return false
+    }
+
+    private static func upsertKeychainItem(
+        service itemService: String,
+        account: String,
+        data: Data,
+        accessFlags: SecAccessControlCreateFlags
+    ) -> Bool {
+        let updateStatus = updateExistingKeychainItem(
+            service: itemService,
+            account: account,
+            data: data
+        )
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            return addKeychainItem(
+                service: itemService,
+                account: account,
+                data: data,
+                accessFlags: accessFlags
+            )
+        }
+        // Preserve existing Keychain secret on unexpected update failure instead of deleting it.
+        logger.error(
+            "Keychain atomic update failed; existing item preserved (service=\(itemService, privacy: .public), status=\(updateStatus, privacy: .public))"
+        )
+        return false
     }
 
     @discardableResult
     static func savePassphrase(_ passphrase: String, account: String) -> Bool {
         guard let data = passphrase.data(using: .utf8), !data.isEmpty else { return false }
-        deletePassphrase(account: account)
-        return addKeychainItem(
+        return upsertKeychainItem(
             service: service,
             account: account,
             data: data,
@@ -427,13 +530,13 @@ enum VaultKeychainHelper {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+        recordProtectionMode(.unknown, fallbackStatus: nil)
     }
 
     @discardableResult
     static func saveBlindDelegatePassphrase(_ passphrase: String, account: String) -> Bool {
         guard let data = passphrase.data(using: .utf8), !data.isEmpty else { return false }
-        deleteBlindDelegatePassphrase(account: account)
-        let ok = addKeychainItem(
+        let ok = upsertKeychainItem(
             service: blindDelegateService,
             account: account,
             data: data,
@@ -582,8 +685,16 @@ final class VaultApprovalCoordinator: ObservableObject {
     private static let initialReconnectBackoffNs: UInt64 = 2_000_000_000
     private static let maxReconnectBackoffNs: UInt64 = 5_000_000_000
 
+    private static func makeLongPollSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 36.0
+        cfg.timeoutIntervalForResource = 40.0
+        return URLSession(configuration: cfg)
+    }
+
     private let engine: EngineManager
-    private let longPollSession: URLSession
+    private var longPollSession: URLSession?
     private var watchTask: Task<Void, Never>?
     private var watchTaskToken: UUID?
     private var refreshPendingTask: Task<Void, Never>?
@@ -610,14 +721,32 @@ final class VaultApprovalCoordinator: ObservableObject {
 
     init(engine: EngineManager) {
         self.engine = engine
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 36.0
-        cfg.timeoutIntervalForResource = 40.0
-        self.longPollSession = URLSession(configuration: cfg)
+        self.longPollSession = Self.makeLongPollSession()
         let acct = VaultKeychainHelper.accountKey(for: engine.dataDir)
         self.hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: acct)
         self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
+    }
+
+    private func activeLongPollSession() -> URLSession {
+        if let session = longPollSession {
+            return session
+        }
+        let session = Self.makeLongPollSession()
+        longPollSession = session
+        return session
+    }
+
+    private func refreshKeychainStateOffMainActor() async {
+        let acct = keychainAccount
+        let snapshot = await Task.detached(priority: .utility) {
+            (
+                hasMaster: VaultKeychainHelper.hasStoredPassphrase(account: acct),
+                hasBlindDelegate: VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
+            )
+        }.value
+        guard !Task.isCancelled else { return }
+        self.hasKeychainPassphrase = snapshot.hasMaster
+        self.blindDelegateEnabledInKeychain = snapshot.hasBlindDelegate
     }
 
     private func updateWatcherState(status: String, watching: Bool, reason: String) {
@@ -650,6 +779,9 @@ final class VaultApprovalCoordinator: ObservableObject {
             return
         }
         watchTask?.cancel()
+        if longPollSession == nil {
+            longPollSession = Self.makeLongPollSession()
+        }
         let token = UUID()
         watchTaskToken = token
         consecutivePollFailures = 0
@@ -665,6 +797,8 @@ final class VaultApprovalCoordinator: ObservableObject {
                     self.updateWatcherState(status: nextStatus, watching: false, reason: "loop_exit")
                 }
             }
+            await self.refreshKeychainStateOffMainActor()
+            guard !Task.isCancelled, !self.isSleeping, self.watchTaskToken == token else { return }
             await self.autoArmBlindDelegateIfConfigured(force: true)
             guard !Task.isCancelled, !self.isSleeping, self.watchTaskToken == token else { return }
             await self.runWatchLoop(taskToken: token)
@@ -677,6 +811,8 @@ final class VaultApprovalCoordinator: ObservableObject {
         watchTask = nil
         refreshPendingTask?.cancel()
         refreshPendingTask = nil
+        longPollSession?.invalidateAndCancel()
+        longPollSession = nil
         updateWatcherState(status: "stopped", watching: false, reason: "stop")
         dismissBriefHud()
         dismissPanel()
@@ -690,6 +826,8 @@ final class VaultApprovalCoordinator: ObservableObject {
             watchTask = nil
             refreshPendingTask?.cancel()
             refreshPendingTask = nil
+            longPollSession?.invalidateAndCancel()
+            longPollSession = nil
             updateWatcherState(status: "sleeping", watching: false, reason: "system_sleep")
         } else {
             start()
@@ -699,7 +837,19 @@ final class VaultApprovalCoordinator: ObservableObject {
     @discardableResult
     func saveMasterPassphraseToKeychain(_ passphrase: String, alsoEnableBlindDelegate: Bool = true) -> Bool {
         let ok = VaultKeychainHelper.savePassphrase(passphrase, account: keychainAccount)
-        hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        if ok {
+            hasKeychainPassphrase = true
+            if VaultKeychainHelper.usedAccessControlFallback {
+                let statusText = VaultKeychainHelper.lastAccessControlFallbackStatus.map(String.init) ?? "unknown"
+                engine.appendDiagnosticLog(
+                    "vault_watcher.log",
+                    tag: "VaultKeychain",
+                    message: "master_keychain_acl_fallback=true acl_status=\(statusText)"
+                )
+            }
+        } else {
+            hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        }
         if !alsoEnableBlindDelegate {
             VaultKeychainHelper.setBlindDelegateOptedOut(true, account: keychainAccount)
             return ok
@@ -716,8 +866,10 @@ final class VaultApprovalCoordinator: ObservableObject {
                 guard let mode = await self.fetchBlindApprovalMode(), mode != "touch_id" else {
                     return
                 }
-                _ = VaultKeychainHelper.saveBlindDelegatePassphrase(passphrase, account: acct)
-                self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
+                let savedDelegate = VaultKeychainHelper.saveBlindDelegatePassphrase(passphrase, account: acct)
+                self.blindDelegateEnabledInKeychain = savedDelegate
+                    ? true
+                    : VaultKeychainHelper.isBlindDelegateEnabled(account: acct)
                 self.userFullLocked = false
                 self.serverDisarmedByOwner = false
                 self.autoArmAuthRejected = false
@@ -734,7 +886,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         VaultKeychainHelper.deletePassphrase(account: keychainAccount)
         VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
         VaultKeychainHelper.setBlindDelegateOptedOut(false, account: keychainAccount)
-        hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        hasKeychainPassphrase = false
         blindDelegateEnabledInKeychain = false
         autoArmAuthRejected = false
     }
@@ -743,7 +895,9 @@ final class VaultApprovalCoordinator: ObservableObject {
     /// NEVER unlocks plaintext Vault UI (`unlock_ui: false`), NEVER auto-arms when `blind_approval_mode == "touch_id"`,
     /// and strictly respects explicit owner full-lock/disarm.
     func autoArmBlindDelegateIfConfigured(force: Bool = false) async {
-        blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
+        if force {
+            await refreshKeychainStateOffMainActor()
+        }
         guard blindDelegateEnabledInKeychain,
               !userFullLocked,
               !serverDisarmedByOwner,
@@ -759,8 +913,11 @@ final class VaultApprovalCoordinator: ObservableObject {
             return
         }
         guard !userFullLocked, !serverDisarmedByOwner, !autoArmAuthRejected else { return }
-        guard let pw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount)
-        else { return }
+        let acct = keychainAccount
+        let pw = await Task.detached(priority: .utility) {
+            VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: acct)
+        }.value
+        guard let pw, !pw.isEmpty else { return }
         let res = await postBlindDelegateArm(passphrase: pw)
         if res.ok {
             blindDelegateArmed = true
@@ -793,7 +950,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["passphrase": pw])
         do {
-            let (data, resp) = try await longPollSession.data(for: req)
+            let (data, resp) = try await activeLongPollSession().data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if code == 200 {
@@ -870,7 +1027,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["passphrase": pw])
             do {
-                let (_, resp) = try await longPollSession.data(for: req)
+                let (_, resp) = try await activeLongPollSession().data(for: req)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
                 if code == 200 {
                     blindDelegateArmed = false
@@ -891,7 +1048,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["full_lock": fullLock])
         do {
-            let (_, resp) = try await longPollSession.data(for: req)
+            let (_, resp) = try await activeLongPollSession().data(for: req)
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
             if ok {
                 vaultUnlocked = false
@@ -931,8 +1088,6 @@ final class VaultApprovalCoordinator: ObservableObject {
                     self.serverDisarmedByOwner = false
                 }
                 self.pendingRequests = res.pending
-                self.hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
-                self.blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
                 if !res.blindDelegateArmed && !userFullLocked && !self.serverDisarmedByOwner && !res.blindDelegateDisarmedByOwner && !autoArmAuthRejected && blindDelegateEnabledInKeychain {
                     await self.autoArmBlindDelegateIfConfigured()
                     guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
@@ -1057,7 +1212,9 @@ final class VaultApprovalCoordinator: ObservableObject {
     func showApprovalPanel() {
         pendingFocusRestoreWorkItem?.cancel()
         pendingFocusRestoreWorkItem = nil
-        hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
+        Task { @MainActor [weak self] in
+            await self?.refreshKeychainStateOffMainActor()
+        }
         errorMessage = ""
         if pendingRequests.isEmpty && approvedGrantFields.isEmpty {
             refreshPendingNow()
@@ -1266,8 +1423,9 @@ final class VaultApprovalCoordinator: ObservableObject {
         }
 
         if saveToKeychain && !manualPassphrase.isEmpty {
-            _ = VaultKeychainHelper.savePassphrase(pw, account: keychainAccount)
-            hasKeychainPassphrase = true
+            if VaultKeychainHelper.savePassphrase(pw, account: keychainAccount) {
+                hasKeychainPassphrase = true
+            }
         }
 
         pendingRequests.removeAll { $0.id == req.id }
@@ -1472,7 +1630,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     private func fetchBlindApprovalMode() async -> String? {
         let url = engine.baseURL.appendingPathComponent("api/vault/status")
         do {
-            let (data, resp) = try await longPollSession.data(from: url)
+            let (data, resp) = try await activeLongPollSession().data(from: url)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["initialized"] as? Bool) == true
@@ -1501,7 +1659,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             "unlock_ui": false,
         ])
         do {
-            let (data, resp) = try await longPollSession.data(for: req)
+            let (data, resp) = try await activeLongPollSession().data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
             if code == 200 {
                 return (true, code, "")
@@ -1531,9 +1689,9 @@ final class VaultApprovalCoordinator: ObservableObject {
             URLQueryItem(name: "since_seq", value: "\(sinceSeq)"),
             URLQueryItem(name: "timeout_seconds", value: "\(timeoutSeconds)"),
         ]
-        guard let url = comps.url else { return nil }
+        guard let url = comps.url, let session = longPollSession else { return nil }
         do {
-            let (data, resp) = try await longPollSession.data(from: url)
+            let (data, resp) = try await session.data(from: url)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return nil }
@@ -1616,7 +1774,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         if let attIds = approvedAttachmentIds { body["approved_attachment_ids"] = attIds }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, resp) = try await longPollSession.data(for: req)
+            let (data, resp) = try await activeLongPollSession().data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if code == 200 {
@@ -1646,7 +1804,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["passphrase": passphrase])
         do {
-            let (data, resp) = try await longPollSession.data(for: req)
+            let (data, resp) = try await activeLongPollSession().data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let fieldsDict = obj["fields"] as? [String: Any]
