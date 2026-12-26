@@ -21279,57 +21279,60 @@ class HubStore:
                     )
                     episodes_updated += 1
 
-            # 3. Reconcile decisions.project
-            dec_filter = ("WHERE privacy_tier!='local_only' AND lower(coalesce(curated_by,'')) "
-                          "NOT IN ('owner','manual')") if curation_only else ""
-            for dec in conn.execute(f"SELECT id, project, topic, statement FROM decisions {dec_filter}").fetchall():
-                old_d = dec["project"]
-                new_d = self.project_resolver.apply_alias(old_d) or old_d
-                if new_d != old_d:
-                    conn.execute(
-                        "UPDATE decisions SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
-                        (new_d, now, dec["id"]),
-                    )
-                    conn.execute("DELETE FROM decisions_fts WHERE decision_id = ?", (dec["id"],))
-                    conn.execute(
-                        "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
-                        (dec["id"], index_tokens(f"{new_d}\n{dec['topic']}\n{dec['statement']}")),
-                    )
-                    decisions_updated += 1
+            # Markdown project scope is part of the user's document. SQL alias
+            # reconciliation must never rewrite it or touch retired L3 tables.
+            if not self.markdown_authority:
+                # 3. Reconcile decisions.project
+                dec_filter = ("WHERE privacy_tier!='local_only' AND lower(coalesce(curated_by,'')) "
+                              "NOT IN ('owner','manual')") if curation_only else ""
+                for dec in conn.execute(f"SELECT id, project, topic, statement FROM decisions {dec_filter}").fetchall():
+                    old_d = dec["project"]
+                    new_d = self.project_resolver.apply_alias(old_d) or old_d
+                    if new_d != old_d:
+                        conn.execute(
+                            "UPDATE decisions SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+                            (new_d, now, dec["id"]),
+                        )
+                        conn.execute("DELETE FROM decisions_fts WHERE decision_id = ?", (dec["id"],))
+                        conn.execute(
+                            "INSERT INTO decisions_fts(decision_id, tokens) VALUES (?, ?)",
+                            (dec["id"], index_tokens(f"{new_d}\n{dec['topic']}\n{dec['statement']}")),
+                        )
+                        decisions_updated += 1
 
-            # 4. Reconcile memories.project
-            mem_filter = ("AND privacy_tier!='local_only' AND coalesce(manual_edited,0)=0 AND "
-                          "coalesce(origin,'curated')!='manual'") if curation_only else ""
-            for mem in conn.execute(
-                f"SELECT id, project, title, body, tags_json, needs_review FROM memories WHERE deleted = 0 {mem_filter}"
-            ).fetchall():
-                old_m = mem["project"]
-                if not old_m:
-                    continue
-                new_m = self.project_resolver.apply_alias(old_m) or old_m
-                if new_m != old_m:
-                    conn.execute(
-                        "UPDATE memories SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
-                        (new_m, now, mem["id"]),
-                    )
-                    try:
-                        tags = json.loads(mem["tags_json"] or "[]")
-                    except ValueError:
-                        tags = []
-                    conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mem["id"],))
-                    if mem["needs_review"]:
-                        memories_updated += 1
+                # 4. Reconcile memories.project
+                mem_filter = ("AND privacy_tier!='local_only' AND coalesce(manual_edited,0)=0 AND "
+                              "coalesce(origin,'curated')!='manual'") if curation_only else ""
+                for mem in conn.execute(
+                    f"SELECT id, project, title, body, tags_json, needs_review FROM memories WHERE deleted = 0 {mem_filter}"
+                ).fetchall():
+                    old_m = mem["project"]
+                    if not old_m:
                         continue
-                    conn.execute(
-                        "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
-                        (
-                            mem["id"],
-                            index_tokens(
-                                f"{mem['title']}\n{mem['body']}\n{new_m}\n{' '.join(str(t) for t in tags)}"
+                    new_m = self.project_resolver.apply_alias(old_m) or old_m
+                    if new_m != old_m:
+                        conn.execute(
+                            "UPDATE memories SET project = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+                            (new_m, now, mem["id"]),
+                        )
+                        try:
+                            tags = json.loads(mem["tags_json"] or "[]")
+                        except ValueError:
+                            tags = []
+                        conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mem["id"],))
+                        if mem["needs_review"]:
+                            memories_updated += 1
+                            continue
+                        conn.execute(
+                            "INSERT INTO memories_fts(memory_id, tokens) VALUES (?, ?)",
+                            (
+                                mem["id"],
+                                index_tokens(
+                                    f"{mem['title']}\n{mem['body']}\n{new_m}\n{' '.join(str(t) for t in tags)}"
+                                ),
                             ),
-                        ),
-                    )
-                    memories_updated += 1
+                        )
+                        memories_updated += 1
 
             after_projects = conn.execute(
                 "SELECT COUNT(DISTINCT project) FROM raw_events "
