@@ -237,3 +237,48 @@ def test_per_field_support_and_unanswered_extra_topics():
     assert results("北帆的体验票、入口标识和彩排时间呢？") == {"a", "b", "c"}
     assert not results("北帆项目目前进度如何？请关注水文、土温和施肥计划。")
     assert results("北帆邮件进展如何？") == {"a", "d"}
+
+
+@pytest.mark.parametrize("name,sibling", [("Blue Notes", "Blue Notes West"), ("云雀笔记", "云雀笔记北区")])
+def test_live_recall_keeps_exact_calendar_and_drops_neighbour_after_withdrawal(tmp_path, name, sibling):
+    store = HubStore(tmp_path)
+    try:
+        stamp = now_ms()
+        for i, label in enumerate((name, sibling)):
+            heading = f"{label} · meeting"
+            store.ingest_event(
+                RawEventIn(
+                    id=f"ev_meeting_{i}",
+                    t_start=stamp - 60_000,
+                    t_end=stamp + 600_000,
+                    valid_until=stamp + 1_200_000,
+                    actor="self",
+                    source="calendar.local",
+                    kind="calendar_event",
+                    context={"status": "confirmed", "consumption_mode": "live_state"},
+                    content={"title": heading, "text": f"{heading}\nRoom {i}"},
+                    provenance={"connector": "rawmemory-connector-apple-calendar", "source_id": str(i)},
+                    privacy={"tier": "shareable"},
+                ),
+                sync_md=False,
+            )
+
+        def recall(query):
+            return execute_recall(store, query=query, max_tokens=4000)
+
+        assert {r["title"] for r in store.get_live_working_context()} == {
+            f"{name} · meeting",
+            f"{sibling} · meeting",
+        }
+        before = recall(f"{name} latest status")
+        assert [r["title"] for r in before["live_context"]] == [f"{name} · meeting"]
+        assert sibling not in str(before)
+        assert store.delete_raw("ev_meeting_0")["deleted"]
+        assert [r["title"] for r in store.get_live_working_context()] == [f"{sibling} · meeting"]
+        for query in (name, f"{name} 进展如何？"):
+            after = recall(query)
+            assert not after["raw_evidence"]
+            assert not after["live_context"]
+            assert sibling not in str(after)
+    finally:
+        store.close()
