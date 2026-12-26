@@ -30,6 +30,7 @@ import time
 import tomllib
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,12 @@ import yaml
 
 from context_hub import aggregate_changes
 from context_hub.agent_pause import read_pause_snapshot
-from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
+from context_hub.atomic_io import (
+    atomic_write_json,
+    backup_corrupt_file,
+    exclusive_file_lock,
+    read_json_dict_safe,
+)
 from context_hub.cli import PAUSE_SNAPSHOT_FILENAME, _render_hook_context_output
 from context_hub.curation_rules import (
     build_always_on_rule_markdown,
@@ -2272,6 +2278,21 @@ def _shared_rule_peers_needing_rule(
     return needing
 
 
+def _serialized_client_change(fn):
+    """Serialize restore-point updates with client edits across CLI and Workbench."""
+    @wraps(fn)
+    def change(*args, **kwargs):
+        root = Path(kwargs["data_dir"] if "data_dir" in kwargs else args[0]).expanduser()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = root / ".agent-settings.lock"
+        if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+            raise ValueError("Invalid agent settings lock")
+        with exclusive_file_lock(lock):
+            return fn(*args, **kwargs)
+    return change
+
+
+@_serialized_client_change
 def install_agent_mcp(
     client_id: str,
     *,
@@ -2420,6 +2441,7 @@ def install_agent_mcp(
     }
 
 
+@_serialized_client_change
 def uninstall_agent_mcp(
     client_id: str,
     *,
@@ -2435,8 +2457,20 @@ def uninstall_agent_mcp(
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
 
+    state = get_agent_pause_state(data_dir)
+    _require_recoverable(state)
     _check_skill_targets(spec, home, data_dir)
     removed_layers: list[str] = []
+    # Pausing removes the integrations from disk but saves them for resume.
+    # Explicitly disconnecting still revokes that saved grant, even when
+    # there is no longer a live file to uninstall.
+    if state["paused"]:
+        snapshot = read_pause_snapshot(data_dir)
+        if snapshot is None or not snapshot["paused"] or not _restorable_snapshot(snapshot):
+            raise ValueError("Agent pause snapshot changed. Check the current settings before disconnecting.")
+        if snapshot["clients"].pop(spec.id, None) is not None:
+            atomic_write_json(_pause_snapshot_path(data_dir), snapshot, mode=0o600)
+            removed_layers.append("paused_connection")
     if _uninstall_mcp_config(spec, home_dir=home):
         removed_layers.append("mcp")
 
@@ -2473,6 +2507,7 @@ def uninstall_agent_mcp(
     }
 
 
+@_serialized_client_change
 def set_agent_client_layers(
     client_id: str,
     *,
@@ -2561,6 +2596,7 @@ def set_agent_client_layers(
     }
 
 
+@_serialized_client_change
 def slim_down_agent_client(
     client_id: str,
     *,
@@ -2692,6 +2728,7 @@ def slim_down_all_agents(
     }
 
 
+@_serialized_client_change
 def pause_all_agent_injections(
     data_dir: Path,
     *,
@@ -2798,6 +2835,7 @@ def pause_all_agent_injections(
     }
 
 
+@_serialized_client_change
 def resume_all_agent_injections(
     data_dir: Path,
     *,

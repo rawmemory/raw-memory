@@ -300,7 +300,7 @@ async function toggleCleanRoomPause() {
       showToast(cnt > 0 ? `已恢复 ${cnt} 个客户端的记忆接入` : "已恢复记忆接入");
     } else {
       const freed = Number(data.freed_tokens || 0);
-      showToast(`已暂停向 Agent 提供记忆${freed ? `（释放 ~${fmtNum(freed)} tokens）` : ""}，后台采集与自动整理不受影响`);
+      showToast(`已暂停向 Agent 提供记忆${freed ? `（释放 ~${fmtNum(freed)} tokens）` : ""}。采集设置不变`);
     }
   } catch (err) {
     showToast("切换暂停状态失败：" + String(err.message || err));
@@ -940,7 +940,9 @@ async function uninstallAgentClient(clientId, name) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "断开失败");
     await loadAgents(true);
-    showToast(`已从 ${name} 清理 Raw Memory 接入层（原文件已保留备份）`);
+    showToast(data.removed_layers?.includes("paused_connection")
+      ? `已断开 ${name}。恢复其他助手时不会重新连接它。`
+      : `已断开 ${name}。已发送的内容仍在原对话中。`);
   } catch (err) {
     showToast("断开失败：" + String(err.message || err));
   }
@@ -2162,7 +2164,7 @@ function renderAgents() {
     </div>
   ` : isLocalPaused ? `
     <div class="chub-paused-banner" role="status">
-      <span>已暂停本机记忆读取。采集与整理继续运行，已发送的内容仍在原对话中。云端授权需单独管理。</span>
+      <span>已暂停本机助手读取和整理。采集设置不变。现在断开的助手不会随其他助手一起恢复。云端授权需单独管理。</span>
       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="toggle-clean-room" ${chub.hygieneBusy ? "disabled" : ""}>${chub.hygieneBusy ? "恢复中…" : "恢复记忆接入"}</button>
     </div>
   ` : "";
@@ -2256,7 +2258,7 @@ function renderAgents() {
         const needsUp = typeof c.needs_upgrade === "boolean" ? c.needs_upgrade : _needsClientUpgrade(c);
         const isDetailOpen = Boolean(detailOpenMap[c.id]);
         const isLegacy = Boolean(c.token_bill && c.token_bill.is_legacy_4layer);
-        const isClientPaused = isLocalPaused;
+        const isClientPaused = isLocalPaused && Boolean(c.paused || c.connected);
         const modeBadge = _formatChannelModeBadge(c, isLocalPaused);
         const detectPill = isDetected
           ? `<span class="chip chub-detect-chip">已安装</span>`
@@ -2275,13 +2277,15 @@ function renderAgents() {
             ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">升级配置</button>`
             : "");
         const btnHtml = isClientPaused
-          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" disabled title="当前已暂停提供记忆，请先点击上方「恢复记忆接入」">已暂停</button>`
+          ? (needsRecovery
+            ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" disabled>已暂停</button>`
+            : `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="断开 ${esc(c.name)}，恢复接入时保持断开" ${chub.hygieneBusy ? "disabled" : ""}>断开</button>`)
           : (c.connected
             ? `
               ${primaryConnectedAct}
               <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ag-action="uninstall-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">断开</button>
             `
-            : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${isLocalPaused ? "disabled" : ""}>${isLocalPaused ? "已暂停" : "一键接入"}</button>`);
+            : `<button type="button" class="md-btn ${isDetected ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ag-action="install-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" ${isLocalPaused ? "disabled" : ""}>${isLocalPaused ? "未接入" : "一键接入"}</button>`);
         const hasDetail = Boolean(c.connected || c.config_path || c.layers);
         return `
           <article class="agent-card ${c.connected ? "connected" : ""}" data-client-id="${esc(c.id)}">
