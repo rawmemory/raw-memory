@@ -1290,6 +1290,14 @@ class PluginManager:
         if isinstance(loaded, dict):
             existing = loaded
         merged = {**existing, **updates}
+        if any(
+            action.command == ["python3", "{plugin_dir}/scripts/bundled_sync.py"]
+            for action in manifest.actions
+        ):
+            # Generic settings edits must obey the same scope as first-time setup.
+            from .bundled_scope import PREFIX, normalize_scope
+
+            merged = normalize_scope(manifest.id.removeprefix(PREFIX), merged, self.root)
         atomic_write_json(cfg_path, merged, mode=0o600)
         return merged
 
