@@ -15,9 +15,11 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import os
 import stat
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -45,6 +47,7 @@ from ..runtime import (
     open_readonly_sqlite,
 )
 from .asr import (
+    DEFAULT_MODEL_IDLE_UNLOAD_SECONDS,
     ASRResult,
     AudioTranscriber,
     SenseVoiceASR,
@@ -542,6 +545,9 @@ class AudioCollector:
     DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS = 7
     DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC = 12
     DEFAULT_ICLOUD_KEEP_LOCAL_DAYS = 3
+    # 1 immediate next-tick retry for transient glitches, then 5m -> 30m -> 2h -> terminal skip.
+    DEFAULT_ASR_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.0, 300.0, 1800.0, 7200.0)
+    DEFAULT_ASR_IDLE_UNLOAD_SECONDS: float = DEFAULT_MODEL_IDLE_UNLOAD_SECONDS
 
     def __init__(
         self,
@@ -563,6 +569,9 @@ class AudioCollector:
         config_path: Path | None = None,
         download_requester: Callable[[list[Path], Path], int] | None = None,
         evict_requester: Callable[[list[Path], Path], int] | None = None,
+        asr_retry_backoff_seconds: tuple[float, ...] | None = None,
+        asr_idle_unload_seconds: float | None = None,
+        time_fn: Callable[[], float] | None = None,
     ):
         self.paths = paths or discover_audio_paths()
         self._transcriber = transcriber
@@ -570,6 +579,15 @@ class AudioCollector:
         self.upgrade_apple_transcripts = upgrade_apple_transcripts
         self.max_segments_per_sync = max(1, max_segments_per_sync)
         self.max_transcribe_per_sync = self._resolve_max_transcribe(max_transcribe_per_sync)
+        self.asr_retry_backoff_seconds: tuple[float, ...] = (
+            tuple(max(0.0, float(s)) for s in asr_retry_backoff_seconds)
+            if asr_retry_backoff_seconds is not None
+            else self.DEFAULT_ASR_RETRY_BACKOFF_SECONDS
+        )
+        self.asr_idle_unload_seconds: float = self._resolve_asr_idle_unload_seconds(
+            asr_idle_unload_seconds
+        )
+        self._time_fn: Callable[[], float] = time_fn or time.time
         self._data_dir = Path(data_dir).expanduser() if data_dir is not None else None
         self._explicit_config_path = (
             Path(config_path).expanduser() if config_path is not None else None
@@ -1080,6 +1098,183 @@ class AudioCollector:
         return {"files_requested": total_files, "segments_requested": total_segments}
 
     @classmethod
+    def _resolve_asr_idle_unload_seconds(cls, explicit: float | None) -> float:
+        if explicit is not None:
+            return max(0.0, float(explicit))
+        raw_env = os.environ.get("CONTEXT_AUDIO_ASR_IDLE_UNLOAD_SECONDS")
+        if raw_env is not None and raw_env.strip():
+            try:
+                val = float(raw_env.strip())
+                if math.isfinite(val):
+                    return max(0.0, val)
+            except ValueError:
+                pass
+        return cls.DEFAULT_ASR_IDLE_UNLOAD_SECONDS
+
+    @staticmethod
+    def _audio_file_signature(audio_file: Path | None) -> list[int] | None:
+        if audio_file is None:
+            return None
+        info = local_file_stat(audio_file)
+        if info is None:
+            return None
+        return [info.st_ino, info.st_size, info.st_mtime_ns]
+
+    @staticmethod
+    def _asr_retry_cp_key(source_key: str) -> str:
+        return f"asr-retry:{source_key}"
+
+    @staticmethod
+    def _normalize_retry_entry(
+        entry: dict[str, Any] | None,
+        audio_sig: list[int] | None,
+    ) -> dict[str, Any]:
+        if not isinstance(entry, dict) or not audio_sig:
+            return {}
+        if entry.get("audio_sig") != audio_sig:
+            # File size/mtime/inode changed: reset failure state so repaired/replaced files retry.
+            return {}
+        return entry
+
+    def _get_asr_retry_state(
+        self,
+        checkpoints: CheckpointBackend,
+        known: dict[str, dict[str, Any]] | None,
+        source_key: str,
+        audio_sig: list[int] | None,
+    ) -> dict[str, Any]:
+        retry_key = self._asr_retry_cp_key(source_key)
+        cp = known.get(retry_key) if known is not None else checkpoints.get(self.name, retry_key)
+        cursor = (cp or {}).get("cursor")
+        return self._normalize_retry_entry(cursor if isinstance(cursor, dict) else None, audio_sig)
+
+    @staticmethod
+    def _is_asr_retry_blocked(retry_state: dict[str, Any], now_s: float) -> tuple[bool, bool]:
+        """Return ``(should_skip, is_terminal_skip)`` for an active ASR failure state."""
+        if not retry_state:
+            return False, False
+        if retry_state.get("asr_terminal_skip") is True:
+            return True, True
+        next_retry = retry_state.get("asr_next_retry_at")
+        if (
+            isinstance(next_retry, (int, float))
+            and not isinstance(next_retry, bool)
+            and math.isfinite(float(next_retry))
+            and now_s < float(next_retry)
+        ):
+            return True, False
+        return False, False
+
+    def _compute_next_asr_failure_state(
+        self,
+        prior_state: dict[str, Any],
+        recording_id: str,
+        audio_sig: list[int] | None,
+        exc: BaseException,
+        now_s: float,
+    ) -> dict[str, Any]:
+        prev_count = int(prior_state.get("asr_fail_count") or 0) if prior_state else 0
+        fail_count = prev_count + 1
+        err_name = type(exc).__name__[:64]
+        schedule = self.asr_retry_backoff_seconds
+        if fail_count > len(schedule):
+            return {
+                "recording_id": recording_id,
+                "asr_fail_count": fail_count,
+                "asr_next_retry_at": None,
+                "asr_last_error": err_name,
+                "asr_terminal_skip": True,
+                "audio_sig": audio_sig,
+            }
+        delay_s = float(schedule[fail_count - 1])
+        return {
+            "recording_id": recording_id,
+            "asr_fail_count": fail_count,
+            "asr_next_retry_at": round(now_s + delay_s, 3),
+            "asr_last_error": err_name,
+            "asr_terminal_skip": False,
+            "audio_sig": audio_sig,
+        }
+
+    def _record_asr_failure(
+        self,
+        checkpoints: CheckpointBackend,
+        known: dict[str, dict[str, Any]] | None,
+        source_key: str,
+        recording_id: str,
+        audio_sig: list[int] | None,
+        exc: BaseException,
+        now_s: float,
+    ) -> dict[str, Any]:
+        prior = self._get_asr_retry_state(checkpoints, known, source_key, audio_sig)
+        updated = self._compute_next_asr_failure_state(prior, recording_id, audio_sig, exc, now_s)
+        retry_key = self._asr_retry_cp_key(source_key)
+        self._put_checkpoint(checkpoints, known, retry_key, cursor=updated)
+        return updated
+
+    def _clear_asr_failure(
+        self,
+        checkpoints: CheckpointBackend,
+        known: dict[str, dict[str, Any]] | None,
+        source_key: str,
+        recording_id: str,
+        audio_sig: list[int] | None,
+    ) -> None:
+        retry_key = self._asr_retry_cp_key(source_key)
+        existing = known.get(retry_key) if known is not None else checkpoints.get(self.name, retry_key)
+        cursor = (existing or {}).get("cursor") if isinstance(existing, dict) else None
+        if isinstance(cursor, dict) and int(cursor.get("asr_fail_count") or 0) > 0:
+            self._put_checkpoint(
+                checkpoints,
+                known,
+                retry_key,
+                cursor={
+                    "recording_id": recording_id,
+                    "asr_fail_count": 0,
+                    "asr_next_retry_at": None,
+                    "asr_last_error": None,
+                    "asr_terminal_skip": False,
+                    "audio_sig": audio_sig,
+                },
+            )
+
+    @staticmethod
+    def _batch_delivery_accepted(receipt: Any, expected: int) -> tuple[bool, bool]:
+        """Return ``(durably_accepted, l0_committed)`` for a sink ``emit_batch`` receipt.
+
+        A batch is durably accepted ONLY when ``SyncReport.complete(receipt, expected)``
+        passes, ``failed == 0``, and ``acked + spooled >= expected``.
+        ``l0_committed`` is True only when ``spooled == 0`` and ``acked >= expected``.
+        """
+        if expected <= 0:
+            return True, True
+        if not SyncReport.complete(receipt, expected):
+            return False, False
+        failed = receipt.get("failed", 0) or 0
+        if type(failed) is not int or failed != 0:
+            return False, False
+        spooled = int(receipt.get("spooled", 0))
+        acked = (
+            int(receipt.get("created", 0))
+            + int(receipt.get("updated", 0))
+            + int(receipt.get("existing", 0))
+            + int(receipt.get("deleted_skipped", 0))
+        )
+        durably_accepted = (acked + spooled) >= expected and failed == 0
+        l0_committed = durably_accepted and spooled == 0 and acked >= expected
+        return durably_accepted, l0_committed
+
+    def unload_idle_models(self, idle_s: float | None = None) -> bool:
+        """Unload idle ONNX ASR/VAD/speaker weights from the active transcriber when idle."""
+        if self._transcriber is None:
+            return False
+        fn = getattr(self._transcriber, "unload_idle_models", None)
+        if not callable(fn):
+            return False
+        eff_idle = self.asr_idle_unload_seconds if idle_s is None else float(idle_s)
+        return bool(fn(idle_s=eff_idle))
+
+    @classmethod
     def _resolve_max_transcribe(cls, explicit: int | None) -> int | None:
         if explicit is not None:
             return None if explicit <= 0 else int(explicit)
@@ -1198,6 +1393,12 @@ class AudioCollector:
         cursor = dict((cp or {}).get("cursor") or {})
         processed: dict[str, str] = dict(cursor.get("processed") or {})
         revisions: dict[str, str] = dict(cursor.get("revisions") or {})
+        asr_failures: dict[str, dict[str, Any]] = {
+            str(k): dict(v)
+            for k, v in dict(cursor.get("asr_failures") or {}).items()
+            if isinstance(v, dict)
+        }
+        now_s = float(self._time_fn())
 
         fresh_before = self._library_db_freshness(db_path)
         transcriber_sig = f"asr:{transcriber.engine_name}" if transcriber is not None else "none"
@@ -1205,6 +1406,7 @@ class AudioCollector:
             cp
             and fresh_before is not None
             and cursor.get("all_handled") is True
+            and not asr_failures
             and cursor.get("transcriber_sig") == transcriber_sig
             and cursor.get("upgrade_apple_transcripts") is bool(self.upgrade_apple_transcripts)
             and int(cp.get("inode") or 0) == fresh_before[0]
@@ -1229,6 +1431,8 @@ class AudioCollector:
             ).fetchall()
 
         events: list[RawEventIn] = []
+        pending_processed: dict[str, str] = {}
+        pending_revisions: dict[str, str] = {}
         handled_this_pass = 0
         all_handled = True
         for row in rows:
@@ -1294,38 +1498,61 @@ class AudioCollector:
             asr_succeeded = False
 
             if want_sensevoice and transcriber is not None and audio_file is not None:
-                if (
-                    self.max_transcribe_per_sync is not None
-                    and stats["asr_transcribed"] >= self.max_transcribe_per_sync
-                ):
-                    stats["asr_deferred"] += 1
+                audio_sig = self._audio_file_signature(audio_file)
+                retry_state = self._normalize_retry_entry(asr_failures.get(rid), audio_sig)
+                if not retry_state and rid in asr_failures:
+                    asr_failures.pop(rid, None)
+                backoff_skip, is_terminal = self._is_asr_retry_blocked(retry_state, now_s)
+                if backoff_skip:
+                    stat_key = "asr_terminal_skipped" if is_terminal else "asr_backoff_skipped"
+                    stats[stat_key] = stats.get(stat_key, 0) + 1
                     all_handled = False
-                    continue
-                try:
-                    asr_res: ASRResult = transcriber.transcribe_file(audio_file)
-                    stats["asr_transcribed"] += 1
-                    asr_succeeded = True
-                    text = asr_res.text
-                    spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
-                    engine = asr_res.engine
-                    locale = asr_res.locale
-                    speech_s = asr_res.speech_seconds
-                    estimated_snr = getattr(asr_res, "snr_db", None)
-                except Exception as exc:  # noqa: BLE001
-                    report.skipped_errors += 1
-                    report.errors.append(f"library-asr: {type(exc).__name__}")
-                    # Fall back to Apple transcript if available rather than losing the segment
-                    if apple_text:
-                        text = apple_text
-                        engine = str(
-                            (existing_tr or {}).get("engine") or "apple-speech-transcriber"
-                        )
-                        locale = str((existing_tr or {}).get("locale") or "zh-CN")
-                        all_handled = False
-                    else:
-                        # Do not permanently checkpoint failed ASR without a fallback transcript
+                    if not apple_text or (prior_sig and revisions.get(rid) == revision):
+                        continue
+                    text = apple_text
+                    engine = str(
+                        (existing_tr or {}).get("engine") or "apple-speech-transcriber"
+                    )
+                    locale = str((existing_tr or {}).get("locale") or "zh-CN")
+                else:
+                    asr_attempts = stats["asr_transcribed"] + stats.get("asr_failed", 0)
+                    if (
+                        self.max_transcribe_per_sync is not None
+                        and asr_attempts >= self.max_transcribe_per_sync
+                    ):
+                        stats["asr_deferred"] += 1
                         all_handled = False
                         continue
+                    try:
+                        asr_res: ASRResult = transcriber.transcribe_file(audio_file)
+                        stats["asr_transcribed"] += 1
+                        asr_succeeded = True
+                        asr_failures.pop(rid, None)
+                        text = asr_res.text
+                        spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
+                        engine = asr_res.engine
+                        locale = asr_res.locale
+                        speech_s = asr_res.speech_seconds
+                        estimated_snr = getattr(asr_res, "snr_db", None)
+                    except Exception as exc:  # noqa: BLE001
+                        stats["asr_failed"] = stats.get("asr_failed", 0) + 1
+                        report.skipped_errors += 1
+                        report.errors.append(f"library-asr: {type(exc).__name__}")
+                        asr_failures[rid] = self._compute_next_asr_failure_state(
+                            retry_state, rid, audio_sig, exc, now_s
+                        )
+                        # Fall back to Apple transcript if available rather than losing the segment
+                        if apple_text:
+                            text = apple_text
+                            engine = str(
+                                (existing_tr or {}).get("engine") or "apple-speech-transcriber"
+                            )
+                            locale = str((existing_tr or {}).get("locale") or "zh-CN")
+                            all_handled = False
+                        else:
+                            # Do not permanently checkpoint failed ASR without a fallback transcript
+                            all_handled = False
+                            continue
             elif apple_text:
                 text = apple_text
                 engine = str((existing_tr or {}).get("engine") or "apple-speech-transcriber")
@@ -1357,8 +1584,6 @@ class AudioCollector:
                 continue
             handled_this_pass += 1
             new_sig = f"asr:{engine}" if asr_succeeded else f"existing:{engine}"
-            processed[rid] = new_sig
-            revisions[rid] = revision
             if new_sig != desired_sig:
                 all_handled = False
 
@@ -1373,8 +1598,12 @@ class AudioCollector:
                 asr_succeeded = False
             if not text.strip():
                 # Pure silence — checkpointed so we don't waste CPU re-running ASR
+                processed[rid] = new_sig
+                revisions[rid] = revision
                 continue
 
+            pending_processed[rid] = new_sig
+            pending_revisions[rid] = revision
             events.append(
                 _build_voice_event(
                     recording_id=rid,
@@ -1397,7 +1626,16 @@ class AudioCollector:
 
         if events:
             res = sink.emit_batch(self.name, events)
-            report.record_batch(res, len(events))
+            batch_accepted, _ = self._batch_delivery_accepted(res, len(events))
+            if not batch_accepted:
+                report.status = "degraded"
+                report.skipped_errors += 1
+                report.errors.append("library: incomplete batch receipt")
+                all_handled = False
+            else:
+                report.record_batch(res, len(events))
+                processed.update(pending_processed)
+                revisions.update(pending_revisions)
         elif handled_this_pass == 0:
             report.sources_unchanged += 1
 
@@ -1410,23 +1648,27 @@ class AudioCollector:
         wal_size_out = fresh_before[4] if fresh_before is not None else 0
         wal_mtime_out = fresh_before[5] if fresh_before is not None else 0
 
+        lib_cursor: dict[str, Any] = {
+            "processed": processed,
+            "revisions": revisions,
+            "total_known": len(rows),
+            "wal_ino": wal_ino_out,
+            "wal_size": wal_size_out,
+            "wal_mtime_ns": wal_mtime_out,
+            "transcriber_sig": transcriber_sig,
+            "upgrade_apple_transcripts": bool(self.upgrade_apple_transcripts),
+            "all_handled": all_handled,
+        }
+        if asr_failures:
+            lib_cursor["asr_failures"] = asr_failures
+
         checkpoints.put(
             self.name,
             source_key,
             inode=fresh_before[0] if fresh_before is not None else st.st_ino,
             file_size=fresh_before[1] if fresh_before is not None else st.st_size,
             mtime_ns=fresh_before[2] if fresh_before is not None else st.st_mtime_ns,
-            cursor={
-                "processed": processed,
-                "revisions": revisions,
-                "total_known": len(rows),
-                "wal_ino": wal_ino_out,
-                "wal_size": wal_size_out,
-                "wal_mtime_ns": wal_mtime_out,
-                "transcriber_sig": transcriber_sig,
-                "upgrade_apple_transcripts": bool(self.upgrade_apple_transcripts),
-                "all_handled": all_handled,
-            },
+            cursor=lib_cursor,
         )
         report.watermark = f"library_processed={len(processed)}/{len(rows)}"
 
@@ -1635,32 +1877,51 @@ class AudioCollector:
                         stats["skipped_no_asr"] += 1
                         continue
                 elif needs_asr and transcriber is not None and audio_file is not None:
-                    if (
-                        self.max_transcribe_per_sync is not None
-                        and stats["asr_transcribed"] >= self.max_transcribe_per_sync
-                    ):
-                        stats["asr_deferred"] += 1
-                        continue
-                    try:
-                        asr_res = transcriber.transcribe_file(audio_file)
-                        stats["asr_transcribed"] += 1
-                        ran_asr = True
-                        # Keep an existing draft if the optional upgrade is empty.
-                        if not text or asr_res.text.strip():
-                            text = asr_res.text
-                            spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
-                            engine = asr_res.engine
-                            locale = asr_res.locale
-                            speech_s = asr_res.speech_seconds
-                            estimated_snr = getattr(asr_res, "snr_db", None)
-                        if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
-                            manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
-                    except Exception as exc:  # noqa: BLE001
-                        report.skipped_errors += 1
-                        report.errors.append(f"inbox-asr: {type(exc).__name__}")
-                        if not text or prior_upgraded:
-                            # ASR failed without fallback transcript (or would downgrade an existing ASR upgrade)
+                    now_s = float(self._time_fn())
+                    audio_sig = self._audio_file_signature(audio_file)
+                    retry_state = self._get_asr_retry_state(
+                        checkpoints, known, source_key, audio_sig
+                    )
+                    backoff_skip, is_terminal = self._is_asr_retry_blocked(retry_state, now_s)
+                    if backoff_skip:
+                        stat_key = "asr_terminal_skipped" if is_terminal else "asr_backoff_skipped"
+                        stats[stat_key] = stats.get(stat_key, 0) + 1
+                        if not text or prior_upgraded or (complete and previous == assets):
+                            report.sources_unchanged += 1
                             continue
+                    else:
+                        asr_attempts = stats["asr_transcribed"] + stats.get("asr_failed", 0)
+                        if (
+                            self.max_transcribe_per_sync is not None
+                            and asr_attempts >= self.max_transcribe_per_sync
+                        ):
+                            stats["asr_deferred"] += 1
+                            continue
+                        try:
+                            asr_res = transcriber.transcribe_file(audio_file)
+                            stats["asr_transcribed"] += 1
+                            ran_asr = True
+                            self._clear_asr_failure(checkpoints, known, source_key, rid, audio_sig)
+                            # Keep an existing draft if the optional upgrade is empty.
+                            if not text or asr_res.text.strip():
+                                text = asr_res.text
+                                spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
+                                engine = asr_res.engine
+                                locale = asr_res.locale
+                                speech_s = asr_res.speech_seconds
+                                estimated_snr = getattr(asr_res, "snr_db", None)
+                            if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
+                                manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
+                        except Exception as exc:  # noqa: BLE001
+                            stats["asr_failed"] = stats.get("asr_failed", 0) + 1
+                            report.skipped_errors += 1
+                            report.errors.append(f"inbox-asr: {type(exc).__name__}")
+                            self._record_asr_failure(
+                                checkpoints, known, source_key, rid, audio_sig, exc, now_s
+                            )
+                            if not text or prior_upgraded or (complete and previous == assets):
+                                # ASR failed without fallback transcript (or would downgrade an existing ASR upgrade)
+                                continue
 
                 # Never downgrade an already-completed SenseVoice/ASR upgrade back to an Apple draft
                 # when audio is removed/evicted, sidecar mtime shifts, or ASR is unavailable.
@@ -1731,11 +1992,20 @@ class AudioCollector:
 
         ready = [(ev, cp) for staged, ev, cp in pending if staged.ready(sink, report, stats)]
         events = [ev for ev, _ in ready if ev is not None]
+        batch_accepted = True
         if events:
             res = sink.emit_batch(self.name, events)
-            report.record_batch(res, len(events))
-        # Failed sends must never consume the retry cursor.
-        for _, checkpoint in ready:
+            batch_accepted, _ = self._batch_delivery_accepted(res, len(events))
+            if not batch_accepted:
+                report.status = "degraded"
+                report.skipped_errors += 1
+                report.errors.append("inbox: incomplete batch receipt")
+            else:
+                report.record_batch(res, len(events))
+        # Failed or partially-acknowledged sends must never write terminal checkpoints.
+        for ev, checkpoint in ready:
+            if ev is not None and not batch_accepted:
+                continue
             cp_kwargs = dict(checkpoint)
             cp_key = cp_kwargs.pop("source_key")
             self._put_checkpoint(checkpoints, known, cp_key, **cp_kwargs)
@@ -2048,31 +2318,58 @@ class AudioCollector:
                         stats["skipped_no_asr"] += 1
                         continue
                 elif needs_asr and transcriber is not None and audio_file is not None:
-                    if (
-                        self.max_transcribe_per_sync is not None
-                        and stats["asr_transcribed"] >= self.max_transcribe_per_sync
-                    ):
-                        stats["asr_deferred"] += 1
-                        continue
-                    try:
-                        asr_res = transcriber.transcribe_file(audio_file)
-                        stats["asr_transcribed"] += 1
-                        ran_asr = True
-                        # Keep an existing draft if the optional upgrade is empty.
-                        if not text or asr_res.text.strip():
-                            text = asr_res.text
-                            spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
-                            engine = asr_res.engine
-                            locale = asr_res.locale
-                            speech_s = asr_res.speech_seconds
-                            estimated_snr = getattr(asr_res, "snr_db", None)
-                        if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
-                            manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
-                    except Exception as exc:  # noqa: BLE001
-                        report.skipped_errors += 1
-                        report.errors.append(f"icloud-asr: {type(exc).__name__}")
-                        if not text or prior_upgraded:
+                    now_s = float(self._time_fn())
+                    audio_sig = self._audio_file_signature(audio_file)
+                    retry_state = self._get_asr_retry_state(
+                        checkpoints, known, source_key, audio_sig
+                    )
+                    backoff_skip, is_terminal = self._is_asr_retry_blocked(retry_state, now_s)
+                    same_prior_draft = bool(
+                        cp
+                        and prior_cursor.get("has_transcript") is True
+                        and prior_cursor.get("assets") == assets
+                        and int(cp.get("inode") or 0) == st.st_ino
+                        and int(cp.get("file_size") or 0) == st.st_size
+                        and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+                    )
+                    if backoff_skip:
+                        stat_key = "asr_terminal_skipped" if is_terminal else "asr_backoff_skipped"
+                        stats[stat_key] = stats.get(stat_key, 0) + 1
+                        if not text or prior_upgraded or same_prior_draft:
+                            report.sources_unchanged += 1
                             continue
+                    else:
+                        asr_attempts = stats["asr_transcribed"] + stats.get("asr_failed", 0)
+                        if (
+                            self.max_transcribe_per_sync is not None
+                            and asr_attempts >= self.max_transcribe_per_sync
+                        ):
+                            stats["asr_deferred"] += 1
+                            continue
+                        try:
+                            asr_res = transcriber.transcribe_file(audio_file)
+                            stats["asr_transcribed"] += 1
+                            ran_asr = True
+                            self._clear_asr_failure(checkpoints, known, source_key, rid, audio_sig)
+                            # Keep an existing draft if the optional upgrade is empty.
+                            if not text or asr_res.text.strip():
+                                text = asr_res.text
+                                spans_out = [sp.to_dict(t_start) for sp in asr_res.spans]
+                                engine = asr_res.engine
+                                locale = asr_res.locale
+                                speech_s = asr_res.speech_seconds
+                                estimated_snr = getattr(asr_res, "snr_db", None)
+                            if not manifest.get("endedAt") and asr_res.audio_seconds > 0:
+                                manifest["endedAt"] = t_start + round(asr_res.audio_seconds * 1000)
+                        except Exception as exc:  # noqa: BLE001
+                            stats["asr_failed"] = stats.get("asr_failed", 0) + 1
+                            report.skipped_errors += 1
+                            report.errors.append(f"icloud-asr: {type(exc).__name__}")
+                            self._record_asr_failure(
+                                checkpoints, known, source_key, rid, audio_sig, exc, now_s
+                            )
+                            if not text or prior_upgraded or same_prior_draft:
+                                continue
 
                 # Never downgrade an already-completed SenseVoice/ASR upgrade back to an Apple draft
                 # when audio is evicted (Optimize Mac Storage / Remove Download / async brctl evict),
@@ -2216,17 +2513,16 @@ class AudioCollector:
         ])
         winner_events = [w["event"] for w in winners]
         l0_committed = False
+        batch_accepted = True
         if winner_events:
             res = sink.emit_batch(self.name, winner_events)
+            batch_accepted, l0_committed = self._batch_delivery_accepted(res, len(winner_events))
+            if not batch_accepted:
+                report.status = "degraded"
+                report.skipped_errors += 1
+                report.errors.append("icloud: incomplete batch receipt")
+                return
             report.record_batch(res, len(winner_events))
-            spooled = int(res.get("spooled", 0))
-            acked = (
-                int(res.get("created", 0))
-                + int(res.get("updated", 0))
-                + int(res.get("existing", 0))
-                + int(res.get("deleted_skipped", 0))
-            )
-            l0_committed = spooled == 0 and acked >= len(winner_events)
 
         # Record superseded overlap segments in checkpoints so they never re-trigger duplicates
         for dup in superseded:
@@ -2308,55 +2604,67 @@ class AudioCollector:
         stats = {
             "skipped_no_asr": 0,
             "asr_transcribed": 0,
+            "asr_failed": 0,
             "asr_deferred": 0,
+            "asr_backoff_skipped": 0,
+            "asr_terminal_skipped": 0,
             "dedup_skipped": 0,
             "silence_skipped": 0,
         }
 
-        if self.paths.library_dir and (self.paths.library_dir / "library.sqlite3").is_file():
-            found_any = True
-            self._sync_library_sqlite(
-                self.paths.library_dir, sink, checkpoints, report, transcriber, stats
-            )
-
-        known_loaded = False
-        shared_known: dict[str, dict[str, Any]] | None = None
-
-        def _load_known() -> dict[str, dict[str, Any]] | None:
-            nonlocal known_loaded, shared_known
-            if not known_loaded:
-                known_loaded = True
-                get_all = getattr(checkpoints, "get_all", None)
-                if callable(get_all):
-                    shared_known = dict(get_all(self.name))
-            return shared_known
-
-        if self.paths.inbox_dir and self.paths.inbox_dir.is_dir():
-            found_any = True
-            self._sync_inbox_dir(
-                self.paths.inbox_dir,
-                sink,
-                checkpoints,
-                report,
-                transcriber,
-                stats,
-                known_loader=_load_known,
-            )
-
-        icloud_policy = self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
-        for icloud_dir in self.paths.icloud_recordings_dirs:
-            if icloud_dir.is_dir() and not icloud_dir.is_symlink():
+        try:
+            if self.paths.library_dir and (self.paths.library_dir / "library.sqlite3").is_file():
                 found_any = True
-                self._sync_icloud_recordings_dir(
-                    icloud_dir,
+                self._sync_library_sqlite(
+                    self.paths.library_dir, sink, checkpoints, report, transcriber, stats
+                )
+
+            known_loaded = False
+            shared_known: dict[str, dict[str, Any]] | None = None
+
+            def _load_known() -> dict[str, dict[str, Any]] | None:
+                nonlocal known_loaded, shared_known
+                if not known_loaded:
+                    known_loaded = True
+                    get_all = getattr(checkpoints, "get_all", None)
+                    if callable(get_all):
+                        shared_known = dict(get_all(self.name))
+                return shared_known
+
+            if self.paths.inbox_dir and self.paths.inbox_dir.is_dir():
+                found_any = True
+                self._sync_inbox_dir(
+                    self.paths.inbox_dir,
                     sink,
                     checkpoints,
                     report,
                     transcriber,
                     stats,
-                    policy=icloud_policy,
                     known_loader=_load_known,
                 )
+
+            icloud_policy = self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
+            for icloud_dir in self.paths.icloud_recordings_dirs:
+                if icloud_dir.is_dir() and not icloud_dir.is_symlink():
+                    found_any = True
+                    self._sync_icloud_recordings_dir(
+                        icloud_dir,
+                        sink,
+                        checkpoints,
+                        report,
+                        transcriber,
+                        stats,
+                        policy=icloud_policy,
+                        known_loader=_load_known,
+                    )
+        finally:
+            if (
+                stats["asr_transcribed"] == 0
+                and stats["asr_failed"] == 0
+                and self.asr_idle_unload_seconds > 0
+            ):
+                with suppress(Exception):
+                    self.unload_idle_models()
 
         if not found_any:
             report.status = "idle"
@@ -2370,6 +2678,10 @@ class AudioCollector:
                 extras.append(f"skipped_no_asr={stats['skipped_no_asr']}")
             if stats["asr_deferred"] > 0:
                 extras.append(f"asr_deferred={stats['asr_deferred']}")
+            if stats["asr_backoff_skipped"] > 0:
+                extras.append(f"asr_backoff_skipped={stats['asr_backoff_skipped']}")
+            if stats["asr_terminal_skipped"] > 0:
+                extras.append(f"asr_terminal_skipped={stats['asr_terminal_skipped']}")
             if stats["dedup_skipped"] > 0:
                 extras.append(f"dedup_skipped={stats['dedup_skipped']}")
             if stats["silence_skipped"] > 0:

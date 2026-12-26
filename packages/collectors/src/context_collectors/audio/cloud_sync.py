@@ -21,9 +21,12 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -32,6 +35,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,6 +49,305 @@ PACKET_SUFFIX = ".ctxaudio.zip"
 DEFAULT_AAC_BITRATE = 48_000  # ~360 KB/min, ~31x smaller than 11.25 MB/min 48kHz Float32 CAF
 _MAX_PACKET_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_PACKET_AUDIO_BYTES = 128 * 1024 * 1024  # 128 MiB
+_MAX_CLOUD_PACKET_BYTES = _MAX_PACKET_AUDIO_BYTES + _MAX_PACKET_MANIFEST_BYTES + 2 * 1024 * 1024
+_MAX_WEBDAV_XML_BYTES = 2 * 1024 * 1024  # 2 MiB
+_MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB
+_MAX_CONTROL_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
+_READ_CHUNK_BYTES = 64 * 1024
+_MAX_SEEN_ENTRIES = 5_000
+
+_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_XML_FORBIDDEN_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_FORBIDDEN_DECL_BYTES_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_ALIBABA_METADATA_IP = ipaddress.ip_address("100.100.100.200")
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+        "instance-data",
+    }
+)
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+_NO_CROSS_ORIGIN_REDIRECT_METHODS = frozenset({"PUT", "POST", "MKCOL", "PROPFIND", "DELETE"})
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, effective_port
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower()
+    if not h:
+        return False
+    if h in {"localhost", "localhost."}:
+        return True
+    if "%" in h:
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    return isinstance(ip, ipaddress.IPv6Address) and bool(
+        ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback
+    )
+
+
+def _is_unsafe_non_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        isinstance(ip_obj, ipaddress.IPv6Address)
+        and ip_obj.ipv4_mapped is not None
+        and (_is_unsafe_non_loopback_ip(ip_obj.ipv4_mapped) or ip_obj.ipv4_mapped.is_loopback)
+    ):
+        return True
+    if (
+        ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    return isinstance(ip_obj, ipaddress.IPv4Address) and (
+        ip_obj in _CGNAT_NET or ip_obj == _ALIBABA_METADATA_IP
+    )
+
+
+def _is_google_drive_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return (
+        h == "www.googleapis.com"
+        or h.endswith(".googleapis.com")
+        or h.endswith(".googleusercontent.com")
+    )
+
+
+def _validate_cloud_url(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    allowed_hosts: Callable[[str], bool] | None = None,
+    resolve_dns: bool = False,
+) -> str:
+    """Validate cloud sync URLs against scheme downgrade, userinfo injection, and SSRF targets."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("Cloud URL must be a non-empty string")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("Cloud URL contains whitespace or control characters")
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported cloud URL scheme: {scheme or 'none'}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Cloud URL must not contain userinfo credentials")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or "%" in host:
+        raise ValueError("Cloud URL has invalid host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Cloud URL has invalid port") from exc
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        raise ValueError(f"Blocked metadata/internal cloud host: {host}")
+
+    is_loopback = _is_loopback_host(host)
+    if is_loopback:
+        if not allow_loopback:
+            raise ValueError(f"Loopback cloud URL not permitted: {host}")
+    else:
+        if host.endswith(".localhost"):
+            raise ValueError(f"Blocked localhost subdomain: {host}")
+        if scheme != "https":
+            raise ValueError("Remote cloud URLs must use https://")
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None:
+            if literal_ip.is_loopback or _is_unsafe_non_loopback_ip(literal_ip):
+                raise ValueError(f"Blocked private/link-local/reserved cloud IP: {host}")
+        elif resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+            except OSError:
+                infos = []
+            for info in infos:
+                addr = info[4][0]
+                try:
+                    resolved_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+                except ValueError:
+                    continue
+                if resolved_ip.is_loopback or _is_unsafe_non_loopback_ip(resolved_ip):
+                    raise ValueError(f"Blocked cloud host resolving to private/loopback IP: {host}")
+
+    if allowed_hosts is not None and not allowed_hosts(host):
+        raise ValueError(f"Untrusted cloud host: {host}")
+    return url
+
+
+class _SafeCloudRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler preventing scheme downgrade, SSRF, and cross-origin auth leaks."""
+
+    max_redirections = 5
+
+    def __init__(
+        self,
+        *,
+        allow_loopback: bool = False,
+        allowed_hosts: Callable[[str], bool] | None = None,
+        refuse_cross_origin_methods: frozenset[str] = _NO_CROSS_ORIGIN_REDIRECT_METHODS,
+    ) -> None:
+        super().__init__()
+        self._allow_loopback = bool(allow_loopback)
+        self._allowed_hosts = allowed_hosts
+        self._refuse_cross_origin_methods = refuse_cross_origin_methods
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        src_origin = _url_origin(req.full_url)
+        dst_origin = _url_origin(resolved)
+        if (
+            src_origin is not None
+            and src_origin[0] == "https"
+            and (dst_origin is None or dst_origin[0] != "https")
+        ):
+            raise ValueError("Blocked HTTPS-to-HTTP redirect downgrade")
+        # Only permit loopback redirect targets when the original request was ALREADY loopback.
+        dest_allow_loopback = bool(
+            self._allow_loopback and src_origin is not None and _is_loopback_host(src_origin[1])
+        )
+        _validate_cloud_url(
+            resolved,
+            allow_loopback=dest_allow_loopback,
+            allowed_hosts=self._allowed_hosts,
+            resolve_dns=True,
+        )
+        cross_origin = src_origin != dst_origin
+        if cross_origin and req.get_method().upper() in self._refuse_cross_origin_methods:
+            raise ValueError(
+                f"Blocked cross-origin redirect for {req.get_method().upper()} request"
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None and cross_origin:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_map.keys()):
+                    if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                        hdr_map.pop(key, None)
+        return new_req
+
+
+def _read_response_bounded(resp: Any, *, max_bytes: int) -> bytes:
+    """Stream an HTTP response body with a hard byte cap before allocating RAM."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        raw_cl = headers.get("Content-Length")
+        if raw_cl:
+            try:
+                if int(raw_cl) > max_bytes:
+                    raise ValueError(f"Response exceeds maximum allowed size ({max_bytes} bytes)")
+            except ValueError as exc:
+                if "exceeds maximum allowed size" in str(exc):
+                    raise
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(_READ_CHUNK_BYTES, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Response stream exceeded maximum allowed size ({max_bytes} bytes)")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_webdav_xml_safe(raw: bytes, *, max_bytes: int = _MAX_WEBDAV_XML_BYTES) -> ET.Element:
+    """Parse untrusted WebDAV XML with a hard byte cap and strict DTD/entity rejection."""
+    if len(raw) > max_bytes:
+        raise ValueError(f"WebDAV XML response exceeds maximum allowed size ({max_bytes} bytes)")
+    if _XML_FORBIDDEN_DECL_BYTES_RE.search(raw):
+        raise ValueError("WebDAV XML DOCTYPE/ENTITY declarations are forbidden")
+    decoded = ""
+    for bom, enc in (
+        (b"\x00\x00\xfe\xff", "utf-32-be"),
+        (b"\xff\xfe\x00\x00", "utf-32-le"),
+        (b"\xfe\xff", "utf-16-be"),
+        (b"\xff\xfe", "utf-16-le"),
+    ):
+        if raw.startswith(bom):
+            decoded = raw.decode(enc, errors="replace")
+            break
+    if not decoded:
+        decoded = raw.decode("utf-8", errors="replace")
+    if _XML_FORBIDDEN_DECL_RE.search(decoded):
+        raise ValueError("WebDAV XML DOCTYPE/ENTITY declarations are forbidden")
+
+    def _forbid_xml_entity(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("WebDAV XML DTD/ENTITY constructs are forbidden")
+
+    parser = ET.XMLParser()
+    expat = getattr(parser, "parser", None)
+    if expat is not None:
+        expat.StartDoctypeDeclHandler = _forbid_xml_entity
+        expat.EntityDeclHandler = _forbid_xml_entity
+        expat.UnparsedEntityDeclHandler = _forbid_xml_entity
+        expat.NotationDeclHandler = _forbid_xml_entity
+        expat.ExternalEntityRefHandler = _forbid_xml_entity
+    parser.feed(raw)
+    return parser.close()
+
+
+def _validate_drive_id(value: str, *, field_name: str = "folder_id") -> str:
+    cleaned = value.strip() if isinstance(value, str) else ""
+    if not _DRIVE_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid Google Drive {field_name}: must match ^[A-Za-z0-9_-]{{1,128}}$")
+    return cleaned
+
+
+def _touch_lru(mapping: dict[str, str], key: str, value: str, *, max_entries: int = _MAX_SEEN_ENTRIES) -> None:
+    mapping.pop(key, None)
+    mapping[key] = value
+    if max_entries > 0 and len(mapping) > max_entries:
+        overflow = len(mapping) - max_entries
+        for stale_key in list(mapping.keys())[:overflow]:
+            mapping.pop(stale_key, None)
+
+
+def _trim_lru(mapping: dict[str, str], *, max_entries: int = _MAX_SEEN_ENTRIES) -> dict[str, str]:
+    if max_entries <= 0 or len(mapping) <= max_entries:
+        return mapping
+    overflow = len(mapping) - max_entries
+    for stale_key in list(mapping.keys())[:overflow]:
+        mapping.pop(stale_key, None)
+    return mapping
 
 
 def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
@@ -301,18 +604,27 @@ class WebDAVAudioTransport:
         password: str,
         use_system_proxy: bool = False,
         timeout: float = 30.0,
+        allow_loopback: bool = True,
+        max_download_bytes: int = _MAX_CLOUD_PACKET_BYTES,
+        max_seen_entries: int = _MAX_SEEN_ENTRIES,
     ):
-        self.base_url = base_url.rstrip("/") + "/"
+        validated = _validate_cloud_url(base_url, allow_loopback=allow_loopback)
+        origin = _url_origin(validated)
+        self._is_loopback_base = bool(origin is not None and _is_loopback_host(origin[1]))
+        self.base_url = validated.rstrip("/") + "/"
         self.username = username
         self.password = password
         self.timeout = timeout
+        self.max_download_bytes = max(1, int(max_download_bytes))
+        self.max_seen_entries = max(1, int(max_seen_entries))
         auth = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
         self._auth_header = f"Basic {auth}"
-        self._opener = (
-            urllib.request.build_opener()
-            if use_system_proxy
-            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        )
+        handlers: list[Any] = [
+            _SafeCloudRedirectHandler(allow_loopback=self._is_loopback_base),
+        ]
+        if not use_system_proxy or self._is_loopback_base:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def _request(
         self,
@@ -321,11 +633,27 @@ class WebDAVAudioTransport:
         *,
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, bytes, dict[str, str]]:
+        validated_url = _validate_cloud_url(
+            url,
+            allow_loopback=self._is_loopback_base,
+            resolve_dns=True,
+        )
+        m_upper = method.upper()
+        if max_bytes is not None:
+            limit = int(max_bytes)
+        elif m_upper == "PROPFIND":
+            limit = _MAX_WEBDAV_XML_BYTES
+        elif m_upper in {"MKCOL", "PUT", "DELETE", "HEAD"}:
+            limit = _MAX_CONTROL_RESPONSE_BYTES
+        else:
+            limit = self.max_download_bytes
         req_headers = {"Authorization": self._auth_header, **(headers or {})}
-        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        req = urllib.request.Request(validated_url, data=data, headers=req_headers, method=method)
         with self._opener.open(req, timeout=self.timeout) as resp:
-            return resp.status, resp.read(), dict(resp.headers.items())
+            body = _read_response_bounded(resp, max_bytes=limit)
+            return resp.status, body, dict(resp.headers.items())
 
     def ensure_collection(self) -> None:
         try:
@@ -337,6 +665,10 @@ class WebDAVAudioTransport:
 
     def upload_packet(self, packet_path: Path) -> str:
         """Single-request atomic PUT upload to WebDAV (e.g. Nutstore)."""
+        if packet_path.stat().st_size > self.max_download_bytes:
+            raise ValueError(
+                f"Packet size exceeds maximum allowed size ({self.max_download_bytes} bytes)"
+            )
         target = urllib.parse.urljoin(self.base_url, urllib.parse.quote(packet_path.name))
         status, _, headers = self._request(
             "PUT",
@@ -362,7 +694,7 @@ class WebDAVAudioTransport:
             data=body,
             headers={"Depth": "1", "Content-Type": "application/xml; charset=utf-8"},
         )
-        root = ET.fromstring(raw)
+        root = _parse_webdav_xml_safe(raw, max_bytes=_MAX_WEBDAV_XML_BYTES)
         ns = {"d": "DAV:"}
         items: list[dict[str, str]] = []
         for resp in root.findall("d:response", ns):
@@ -370,7 +702,14 @@ class WebDAVAudioTransport:
             if href_el is None or not href_el.text:
                 continue
             name = urllib.parse.unquote(href_el.text.rstrip("/").rsplit("/", 1)[-1])
-            if not name.endswith(PACKET_SUFFIX):
+            if (
+                not name.endswith(PACKET_SUFFIX)
+                or name.startswith(".")
+                or "/" in name
+                or "\\" in name
+                or ".." in name
+                or any(ord(ch) < 32 for ch in name)
+            ):
                 continue
             etag = (resp.findtext(".//d:getetag", default="", namespaces=ns) or "").strip('"')
             size = resp.findtext(".//d:getcontentlength", default="0", namespaces=ns) or "0"
@@ -387,7 +726,10 @@ class WebDAVAudioTransport:
         report = CloudPullReport(provider="webdav")
         cp_key = f"webdav:{self.base_url}"
         prior = (checkpoints.get("audio_cloud", cp_key) if checkpoints else None) or {}
-        seen_etags: dict[str, str] = dict((prior.get("cursor") or {}).get("etags") or {})
+        seen_etags: dict[str, str] = _trim_lru(
+            dict((prior.get("cursor") or {}).get("etags") or {}),
+            max_entries=self.max_seen_entries,
+        )
 
         try:
             remote = self.list_remote_packets()
@@ -400,17 +742,23 @@ class WebDAVAudioTransport:
             name = entry["name"]
             sig = entry["etag"] or f"size:{entry['size']}"
             if seen_etags.get(name) == sig:
+                _touch_lru(seen_etags, name, sig, max_entries=self.max_seen_entries)
                 report.skipped_existing += 1
                 continue
             url = urllib.parse.urljoin(self.base_url, urllib.parse.quote(name))
             try:
                 _, raw, _ = self._request("GET", url)
+                if len(raw) > self.max_download_bytes:
+                    raise ValueError(
+                        f"Packet response exceeds maximum allowed size ({self.max_download_bytes} bytes)"
+                    )
                 unpack_audio_packet(raw, inbox_dir)
-                seen_etags[name] = sig
+                _touch_lru(seen_etags, name, sig, max_entries=self.max_seen_entries)
                 report.downloaded += 1
             except Exception as exc:  # noqa: BLE001
                 report.errors.append(f"{name}: {exc}")
 
+        _trim_lru(seen_etags, max_entries=self.max_seen_entries)
         if checkpoints is not None:
             checkpoints.put("audio_cloud", cp_key, cursor={"etags": seen_etags})
         report.cursor = f"etags={len(seen_etags)}"
@@ -433,12 +781,25 @@ class GoogleDriveAudioTransport:
         folder_id: str,
         *,
         timeout: float = 30.0,
+        max_download_bytes: int = _MAX_CLOUD_PACKET_BYTES,
+        max_seen_entries: int = _MAX_SEEN_ENTRIES,
     ):
-        self.access_token = access_token.strip()
-        self.folder_id = folder_id.strip()
+        cleaned_token = access_token.strip()
+        if any(ch in cleaned_token for ch in ("\r", "\n", "\x00")):
+            raise ValueError("Invalid Google Drive access_token")
+        self.access_token = cleaned_token
+        self.folder_id = _validate_drive_id(folder_id, field_name="folder_id")
         self.timeout = timeout
-        # Respect system HTTPS_PROXY / ALL_PROXY (e.g. Clash Verge 127.0.0.1:7897)
-        self._opener = urllib.request.build_opener()
+        self.max_download_bytes = max(1, int(max_download_bytes))
+        self.max_seen_entries = max(1, int(max_seen_entries))
+        # Respect system HTTPS_PROXY / ALL_PROXY (e.g. Clash Verge 127.0.0.1:7897) while enforcing
+        # strict HTTPS-only Google-host redirect validation and cross-origin auth header stripping.
+        self._opener = urllib.request.build_opener(
+            _SafeCloudRedirectHandler(
+                allow_loopback=False,
+                allowed_hosts=_is_google_drive_host,
+            )
+        )
 
     def _request(
         self,
@@ -447,19 +808,37 @@ class GoogleDriveAudioTransport:
         *,
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
+        validated_url = _validate_cloud_url(
+            url,
+            allow_loopback=False,
+            allowed_hosts=_is_google_drive_host,
+            resolve_dns=True,
+        )
+        if max_bytes is not None:
+            limit = int(max_bytes)
+        elif "alt=media" in validated_url:
+            limit = self.max_download_bytes
+        else:
+            limit = _MAX_JSON_RESPONSE_BYTES
         req_headers = {"Authorization": f"Bearer {self.access_token}", **(headers or {})}
-        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        req = urllib.request.Request(validated_url, data=data, headers=req_headers, method=method)
         with self._opener.open(req, timeout=self.timeout) as resp:
-            return resp.read()
+            return _read_response_bounded(resp, max_bytes=limit)
 
     def upload_packet_multipart(self, packet_path: Path) -> dict[str, Any]:
         """Upload `.ctxaudio.zip` in ONE single multipart HTTP request (vs 10+ legacy calls)."""
+        folder_id = _validate_drive_id(self.folder_id, field_name="folder_id")
+        if packet_path.stat().st_size > self.max_download_bytes:
+            raise ValueError(
+                f"Packet size exceeds maximum allowed size ({self.max_download_bytes} bytes)"
+            )
         boundary = f"ctxhub-{hashlib.sha256(packet_path.name.encode()).hexdigest()[:16]}"
         meta = json.dumps(
             {
                 "name": packet_path.name,
-                "parents": [self.folder_id],
+                "parents": [folder_id],
                 "mimeType": "application/zip",
                 "appProperties": {"ctxAudioPacket": "v2"},
             }
@@ -489,7 +868,8 @@ class GoogleDriveAudioTransport:
     def _list_folder_files(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         page_token: str | None = None
-        q = f"'{self.folder_id}' in parents and trashed=false"
+        folder_id = _validate_drive_id(self.folder_id, field_name="folder_id")
+        q = f"'{folder_id}' in parents and trashed=false"
         fields = "nextPageToken,files(id,name,size,sha256Checksum,mimeType,parents,trashed)"
         while True:
             params = {"q": q, "pageSize": "100", "fields": fields, "spaces": "drive"}
@@ -538,11 +918,15 @@ class GoogleDriveAudioTransport:
         """Incrementally pull new `.ctxaudio.zip` packets from Google Drive into `inbox_dir`."""
         t0 = time.perf_counter()
         report = CloudPullReport(provider="google_drive")
-        cp_key = f"gdrive:{self.folder_id}"
+        folder_id = _validate_drive_id(self.folder_id, field_name="folder_id")
+        cp_key = f"gdrive:{folder_id}"
         prior = (checkpoints.get("audio_cloud", cp_key) if checkpoints else None) or {}
         prior_cursor = dict(prior.get("cursor") or {})
         change_token: str | None = prior_cursor.get("change_token")
-        seen_ids: dict[str, str] = dict(prior_cursor.get("seen_ids") or {})
+        seen_ids: dict[str, str] = _trim_lru(
+            dict(prior_cursor.get("seen_ids") or {}),
+            max_entries=self.max_seen_entries,
+        )
 
         try:
             if change_token:
@@ -563,21 +947,28 @@ class GoogleDriveAudioTransport:
                 continue
             checksum = str(f.get("sha256Checksum") or f.get("size") or "")
             if seen_ids.get(fid) == checksum:
+                _touch_lru(seen_ids, fid, checksum, max_entries=self.max_seen_entries)
                 report.skipped_existing += 1
                 continue
             try:
-                raw = self._request("GET", f"{self.DRIVE_API}/files/{fid}?alt=media")
+                safe_fid = _validate_drive_id(fid, field_name="file_id")
+                raw = self._request("GET", f"{self.DRIVE_API}/files/{safe_fid}?alt=media")
+                if len(raw) > self.max_download_bytes:
+                    raise ValueError(
+                        f"Drive packet exceeds maximum allowed size ({self.max_download_bytes} bytes)"
+                    )
                 if f.get("sha256Checksum"):
                     actual = hashlib.sha256(raw).hexdigest().lower()
                     if actual != str(f["sha256Checksum"]).strip().lower():
                         raise ValueError("Google Drive sha256Checksum mismatch")
                 unpack_audio_packet(raw, inbox_dir)
-                seen_ids[fid] = checksum
+                _touch_lru(seen_ids, safe_fid, checksum, max_entries=self.max_seen_entries)
                 report.downloaded += 1
             except Exception as exc:  # noqa: BLE001
                 had_error = True
                 report.errors.append(f"{name}: {exc}")
 
+        _trim_lru(seen_ids, max_entries=self.max_seen_entries)
         # Never advance change_token past failed files — retain prior token so failed files retry,
         # while persisting seen_ids for files that succeeded.
         saved_token = change_token if had_error else next_token
@@ -602,11 +993,10 @@ def probe_cloud_endpoints() -> list[dict[str, Any]]:
     ]
     results: list[dict[str, Any]] = []
     for name, url, use_proxy, method in targets:
-        opener = (
-            urllib.request.build_opener()
-            if use_proxy
-            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        )
+        handlers: list[Any] = [_SafeCloudRedirectHandler(allow_loopback=False)]
+        if not use_proxy:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         t0 = time.perf_counter()
         try:
             req = urllib.request.Request(url, method=method)
