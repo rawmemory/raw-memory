@@ -159,6 +159,40 @@ if [[ ! -f "${ENTITLEMENTS_PATH}" ]]; then
 fi
 plutil -lint "${ENTITLEMENTS_PATH}" >/dev/null
 
+# Sign nested Mach-O binaries and nested code bundles deepest-first (inside-out)
+# without propagating top-level TCC entitlements to helper code (replaces deprecated --deep).
+sign_nested_code_inside_out() {
+  local bundle_contents="$1"
+  local main_exec="$2"
+  local sign_id="$3"
+  local sign_mode="$4"
+
+  local nested_bin=""
+  local magic=""
+  while IFS= read -r -d '' nested_bin; do
+    [[ "${nested_bin}" == "${main_exec}" ]] && continue
+    magic="$(LC_ALL=C od -An -tx1 -N4 "${nested_bin}" 2>/dev/null | tr -d ' \n')"
+    case "${magic}" in
+      cffaedfe|feedfacf|cefaedfe|feedface|cafebabe|bebafeca|cafebabf|bfbafeca)
+        if [[ "${sign_mode}" == "release" ]]; then
+          codesign --force --timestamp --options runtime --sign "${sign_id}" "${nested_bin}"
+        else
+          codesign --force --sign "${sign_id}" "${nested_bin}"
+        fi
+        ;;
+    esac
+  done < <(find "${bundle_contents}" -depth -type f ! -type l -print0)
+
+  local nested_bundle=""
+  while IFS= read -r -d '' nested_bundle; do
+    if [[ "${sign_mode}" == "release" ]]; then
+      codesign --force --timestamp --options runtime --sign "${sign_id}" "${nested_bundle}"
+    else
+      codesign --force --sign "${sign_id}" "${nested_bundle}"
+    fi
+  done < <(find "${bundle_contents}" -depth \( -name "*.xpc" -o -name "*.appex" -o -name "*.framework" -o -name "*.app" \) -type d ! -type l -print0)
+}
+
 # Code signing: default to ad-hoc "-" unless SIGN_IDENTITY is explicitly set by release tooling
 IDENTITY="${SIGN_IDENTITY:--}"
 if [[ "${STANDALONE}" -eq 1 ]]; then
@@ -168,10 +202,12 @@ if [[ "${STANDALONE}" -eq 1 ]]; then
   codesign --force --entitlements "${ENTITLEMENTS_PATH}" --sign - "${APP_BUNDLE}"
 elif [[ -n "${IDENTITY}" && "${IDENTITY}" != "-" ]]; then
   echo "[RawMemoryApp] Signing with identity: ${IDENTITY}"
-  codesign --force --deep --options runtime --entitlements "${ENTITLEMENTS_PATH}" --sign "${IDENTITY}" "${APP_BUNDLE}"
+  sign_nested_code_inside_out "${CONTENTS}" "${MACOS_DIR}/${EXECUTABLE_NAME}" "${IDENTITY}" "release"
+  codesign --force --timestamp --options runtime --entitlements "${ENTITLEMENTS_PATH}" --sign "${IDENTITY}" "${APP_BUNDLE}"
 else
   echo "[RawMemoryApp] Signing ad-hoc (-)"
-  codesign --force --deep --entitlements "${ENTITLEMENTS_PATH}" --sign - "${APP_BUNDLE}"
+  sign_nested_code_inside_out "${CONTENTS}" "${MACOS_DIR}/${EXECUTABLE_NAME}" "-" "adhoc"
+  codesign --force --entitlements "${ENTITLEMENTS_PATH}" --sign - "${APP_BUNDLE}"
 fi
 
 codesign --verify --deep --strict "${APP_BUNDLE}"

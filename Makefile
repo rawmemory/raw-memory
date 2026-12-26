@@ -105,9 +105,60 @@ app-install:
 	  echo "[app-install] ERROR: orphaned Raw Memory runtime process(es) still alive: $$(echo $$LEFTOVER)" >&2; \
 	  exit 1; \
 	fi
-	rm -rf "/Applications/Raw Memory.app"
-	cp -R "dist/deliverables/macos-app/Raw Memory.app" "/Applications/Raw Memory.app"
-	touch "/Applications/Raw Memory.app"
+	@set -eu; \
+	APPS_DIR="$${RAW_MEMORY_APPS_DIR:-/Applications}"; \
+	SRC_APP="dist/deliverables/macos-app/Raw Memory.app"; \
+	DST_APP="$$APPS_DIR/Raw Memory.app"; \
+	STAGE_APP="$$APPS_DIR/.Raw Memory.app.staging.$$$$"; \
+	PREV_APP="$$APPS_DIR/.Raw Memory.app.prev.$$$$"; \
+	HAD_PREV=0; \
+	cleanup_swap() { \
+	  if [ "$$HAD_PREV" -eq 1 ] && [ -e "$$PREV_APP" ] && [ ! -e "$$DST_APP" ]; then \
+	    mv "$$PREV_APP" "$$DST_APP" 2>/dev/null || echo "[app-install] CRITICAL: rollback from $$PREV_APP failed" >&2; \
+	  fi; \
+	  rm -rf "$$STAGE_APP"; \
+	}; \
+	if [ -L "$$STAGE_APP" ] || [ -L "$$PREV_APP" ]; then \
+	  echo "[app-install] ERROR: refusing to operate on symlink staging path" >&2; \
+	  exit 1; \
+	fi; \
+	rm -rf "$$STAGE_APP" "$$PREV_APP"; \
+	trap cleanup_swap EXIT INT TERM; \
+	if [ ! -d "$$SRC_APP" ] || [ -L "$$SRC_APP" ]; then \
+	  echo "[app-install] ERROR: built bundle missing or symlink: $$SRC_APP" >&2; \
+	  exit 1; \
+	fi; \
+	if [ -L "$$DST_APP" ]; then \
+	  echo "[app-install] ERROR: refusing to replace symlink at $$DST_APP" >&2; \
+	  exit 1; \
+	fi; \
+	cp -RP "$$SRC_APP" "$$STAGE_APP"; \
+	if [ ! -f "$$STAGE_APP/Contents/Info.plist" ] || ! plutil -lint "$$STAGE_APP/Contents/Info.plist" >/dev/null 2>&1; then \
+	  echo "[app-install] ERROR: staged Info.plist missing or invalid; leaving existing app untouched" >&2; \
+	  exit 1; \
+	fi; \
+	if ! codesign --verify --deep --strict "$$STAGE_APP"; then \
+	  echo "[app-install] ERROR: staged bundle failed codesign verification; leaving existing app untouched" >&2; \
+	  exit 1; \
+	fi; \
+	if [ -e "$$DST_APP" ]; then \
+	  mv "$$DST_APP" "$$PREV_APP"; \
+	  HAD_PREV=1; \
+	fi; \
+	if ! mv "$$STAGE_APP" "$$DST_APP"; then \
+	  echo "[app-install] ERROR: atomic swap into $$DST_APP failed; rolling back previous app..." >&2; \
+	  exit 1; \
+	fi; \
+	PREV_TO_CLEAN=""; \
+	if [ "$$HAD_PREV" -eq 1 ]; then \
+	  PREV_TO_CLEAN="$$PREV_APP"; \
+	fi; \
+	HAD_PREV=0; \
+	trap - EXIT INT TERM; \
+	if [ -n "$$PREV_TO_CLEAN" ]; then \
+	  rm -rf "$$PREV_TO_CLEAN"; \
+	fi; \
+	touch "$$DST_APP"
 	@i=0; while [ "$$i" -lt 3 ]; do \
 	  if open -a "/Applications/Raw Memory.app"; then \
 	    exit 0; \
