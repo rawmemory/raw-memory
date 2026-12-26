@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -236,6 +237,94 @@ class _BackgroundCurationDispatcher:
 
     def close(self) -> None:
         self._reap_if_done()
+
+
+class _RelationsBackfillTicker:
+    """Bounded background maintenance step that drains historical cross-channel relations.
+
+    Runs inside `raw-collectors watch` ticks only while `relation_backfill_state.completed == 0`,
+    caching `completed == 1` in-memory to avoid any recurring DB traffic once caught up.
+    Strictly yields on `agent_pause`, `privacy_pause`, `read_only`, and SQLite lock contention.
+    """
+
+    def __init__(
+        self,
+        store: HubStore,
+        *,
+        limit: int = 400,
+        time_budget_s: float = 0.4,
+        backfill_fn: Callable[..., dict[str, Any]] | None = None,
+        pause_check: Callable[[], bool] | None = None,
+    ) -> None:
+        self._store = store
+        self._limit = max(1, int(limit))
+        self._time_budget_s = max(0.05, float(time_budget_s))
+        self._backfill_fn = backfill_fn
+        self._pause_check = pause_check
+        self._completed_cached = False
+
+    def _is_paused(self) -> bool:
+        if self._pause_check is not None:
+            try:
+                return bool(self._pause_check())
+            except Exception:
+                return True
+        try:
+            from context_hub.agent_pause import paused as agent_paused
+
+            data_dir = self._store.data_dir
+            return bool(agent_paused(data_dir) or is_privacy_paused(data_dir))
+        except Exception:
+            return True
+
+    def _read_completed_state(self) -> bool | None:
+        """Fast read-only check of `relation_backfill_state.completed`; returns None when SQLite is locked."""
+        try:
+            with self._store._tx(False) as conn:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='relation_backfill_state' LIMIT 1"
+                ).fetchone()
+                if has_tbl is None:
+                    return False
+                row = conn.execute(
+                    "SELECT completed FROM relation_backfill_state WHERE id = 1"
+                ).fetchone()
+                return bool(row is not None and int(row["completed"] or 0) == 1)
+        except sqlite3.OperationalError:
+            return None
+
+    def maybe_step(self) -> dict[str, Any]:
+        if self._completed_cached:
+            return {"ok": True, "skipped": "completed", "completed": True, "processed": 0}
+        if getattr(self._store, "read_only", False):
+            return {"ok": False, "skipped": "read_only", "completed": False, "processed": 0}
+        if self._is_paused():
+            return {"ok": True, "skipped": "paused", "completed": False, "processed": 0}
+
+        completed_state = self._read_completed_state()
+        if completed_state is True:
+            self._completed_cached = True
+            return {"ok": True, "skipped": "completed", "completed": True, "processed": 0}
+        if completed_state is None:
+            return {"ok": False, "skipped": "locked", "completed": False, "processed": 0}
+
+        bf_fn = self._backfill_fn
+        if bf_fn is None:
+            from context_hub.relations import backfill_relations_incremental
+
+            bf_fn = backfill_relations_incremental
+
+        try:
+            res = bf_fn(self._store, limit=self._limit, time_budget_s=self._time_budget_s)
+        except sqlite3.OperationalError:
+            return {"ok": False, "skipped": "locked", "completed": False, "processed": 0}
+        except Exception:
+            return {"ok": False, "skipped": "error", "completed": False, "processed": 0}
+
+        if isinstance(res, dict) and res.get("ok") and res.get("completed"):
+            self._completed_cached = True
+        return res if isinstance(res, dict) else {"ok": False, "skipped": "invalid_result", "completed": False, "processed": 0}
 
 
 def _build_collectors(
@@ -764,8 +853,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "check-chat":
-        import sqlite3
-
         from .ai_chat.coverage import check_file
 
         if args.hub_url or args.workbench_url or args.token:
@@ -898,6 +985,11 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(sink, DirectHubSink) and args.max_ticks is None
             else None
         )
+        relations_backfill = (
+            _RelationsBackfillTicker(sink.store, limit=400, time_budget_s=0.4)
+            if isinstance(sink, DirectHubSink)
+            else None
+        )
 
         def _on_tick(reports: list[Any]) -> None:
             log_tick(reports)
@@ -905,6 +997,8 @@ def main(argv: list[str] | None = None) -> int:
                 from context_hub.mobile_sync import sync_if_enabled
 
                 log_mobile_sync(sync_if_enabled(sink.store))
+                if relations_backfill is not None:
+                    relations_backfill.maybe_step()
                 if curation_dispatcher is not None:
                     curation_dispatcher.maybe_dispatch()
 
