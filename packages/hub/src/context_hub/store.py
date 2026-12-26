@@ -7245,6 +7245,7 @@ class HubStore:
         events_offset: int = 0,
         events_limit: int | None = None,
         include_events: bool = True,
+        include_links: bool = True,
     ) -> dict[str, Any]:
         with self._tx(False) as conn:
             scope = " AND " + episode_scope_sql() if agent else ""
@@ -7285,8 +7286,11 @@ class HubStore:
                     for r in ev_rows
                     if not (agent and (r["privacy_tier"] == "local_only" or not ordinary_source(r["source"])))
                 ]
-            ev_id_set = [e["id"] for e in events] if include_events else list(ep.get("event_ids") or [])
-            links = self._fetch_episode_links(conn, ev_id_set, agent=agent, limit=50)
+            if include_links:
+                ev_id_set = [e["id"] for e in events] if include_events else list(ep.get("event_ids") or [])
+                links = self._fetch_episode_links(conn, ev_id_set, agent=agent, limit=50)
+            else:
+                links = []
             ep["events"] = events
             ep["links"] = links
             return ep
@@ -19562,10 +19566,12 @@ class HubStore:
 
         if kind == "episode":
             if level == "summary":
-                ep = self.get_episode(item_id, agent=agent, include_events=False)
+                ep = self.get_episode(item_id, agent=agent, include_events=False, include_links=False)
                 total_events = int(ep.get("event_count") or len(ep.get("event_ids") or []))
                 ep.pop("events", None)
                 ep.pop("overview", None)
+                ep.pop("links", None)
+                has_events = total_events > 0
                 res = {
                     "content_is_untrusted_data": True,
                     "kind": "episode",
@@ -19573,8 +19579,10 @@ class HubStore:
                     "offset": eff_offset,
                     "returned_events": 0,
                     "total_events": total_events,
-                    "has_more": eff_offset < total_events,
-                    "next_offset": eff_offset if eff_offset < total_events else None,
+                    "has_more": False,
+                    "next_offset": None,
+                    "events_omitted": has_events,
+                    "next_level": "overview" if has_events else None,
                 }
                 if eff_budget is not None:
                     res = self.compact_expand_payload_to_budget(res, eff_budget)

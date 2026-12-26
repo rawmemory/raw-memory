@@ -132,7 +132,7 @@ def commitment_versions(
             for row in conn.execute(
                 """SELECT h.*, r.sent_at_ms, r.request_id FROM json_each(?) x
                    CROSS JOIN mobile_commitment_heads h ON h.memory_id=x.value
-                   JOIN mobile_receipts r ON r.operation='ack' AND r.subject=h.memory_id""",
+                   CROSS JOIN mobile_receipts r ON r.operation='ack' AND r.subject=h.memory_id""",
                 (json.dumps(list(tasks)),),
             )
         }
