@@ -67,6 +67,35 @@ if (__READER_STORE__) {
 
 const ACTIVE_TAB_OFFLINE_COOLDOWN_MS = 12_000;
 const ACTIVE_TAB_FETCH_TIMEOUT_MS = 1_500;
+const RELATED_FETCH_TIMEOUT_MS = 5_000;
+const VAULT_GRANTS_OFFLINE_COOLDOWN_MS = 12_000;
+const VAULT_GRANTS_FETCH_TIMEOUT_MS = 3_000;
+const VAULT_PAIR_STATUS_TIMEOUT_MS = 3_000;
+const VAULT_PAIR_START_TIMEOUT_MS = 4_000;
+const VAULT_REDEEM_FETCH_TIMEOUT_MS = 5_000;
+
+function loopbackTimeoutSignal(ms: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
+
+export interface BlindFillPollOptions {
+  bypassCooldown?: boolean;
+  nowMs?: number;
+}
+
+export interface BlindFillPollResult {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  hasPending?: boolean;
+  pairingRequired?: boolean;
+  boundOrigin?: string;
+  filledFields?: string[];
+  skippedFields?: string[];
+  error?: string;
+}
 
 let signalRevision = 0;
 let signalsHydrated = false;
@@ -77,6 +106,8 @@ let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
 let lastActiveTabReportKey = '';
 let lastActiveTabReportAt = 0;
 let activeTabOfflineUntil = 0;
+let vaultGrantsOfflineUntil = 0;
+const pendingBlindFillInFlight = /* @__PURE__ */ new Map<string, Promise<BlindFillPollResult>>();
 
 export function resetActiveTabStateForTest(): void {
   lastActiveTabReportKey = '';
@@ -84,6 +115,11 @@ export function resetActiveTabStateForTest(): void {
   activeTabOfflineUntil = 0;
   windowFocused = true;
   lastFocusedWindowId = null;
+}
+
+export function resetVaultGrantPollStateForTest(): void {
+  vaultGrantsOfflineUntil = 0;
+  pendingBlindFillInFlight.clear();
 }
 
 function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, string> {
@@ -107,6 +143,7 @@ async function tryClaimPendingPair(): Promise<{ ok: boolean; status: string; err
   const res = await pairingStore.claim({
     onPaired: async (token) => {
       await saveSettings({ vaultExtensionToken: token });
+      vaultGrantsOfflineUntil = 0;
     },
   });
   if (res.status !== 'pending' && res.status !== 'offline') {
@@ -280,14 +317,10 @@ export async function reportActiveTabToHub(
     return { ok: false, skipped: true, reason: 'blocked_or_invalid' };
   }
   const endpoints = hubEndpoints(settings.hubUrl, true);
-  const timeoutSignal =
-    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? () => AbortSignal.timeout(ACTIVE_TAB_FETCH_TIMEOUT_MS)
-      : () => undefined;
   for (const base of endpoints) {
     if (!isLocalHubUrl(base)) continue;
     try {
-      const signal = timeoutSignal();
+      const signal = loopbackTimeoutSignal(ACTIVE_TAB_FETCH_TIMEOUT_MS);
       const resp = await fetchFn(`${base}/api/v2/browser/active-tab`, {
         method: 'POST', redirect: 'error', credentials: 'omit',
         headers: vaultExtensionHeaders(settings),
@@ -809,11 +842,13 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
   try {
     const norm = canonicalizeUrl(url);
     const endpoint = `${activeUrl}/api/v2/related?url=${encodeURIComponent(norm)}&limit=10`;
+    const signal = loopbackTimeoutSignal(RELATED_FETCH_TIMEOUT_MS);
     const resp = await fetch(endpoint, {
       method: 'GET',
       redirect: 'error',
       credentials: 'omit',
       headers: authHeaders(settings),
+      ...(signal ? { signal } : {}),
     });
     if (!resp.ok) {
       return { items: [], hubOnline: false };
@@ -1101,105 +1136,132 @@ export async function pollAndApplyPendingBlindFill(
   tabId: number,
   tabUrl: string,
   selectorMap: Record<string, string> = {},
-): Promise<{
-  ok: boolean;
-  hasPending?: boolean;
-  pairingRequired?: boolean;
-  boundOrigin?: string;
-  filledFields?: string[];
-  skippedFields?: string[];
-  error?: string;
-}> {
+  opts: BlindFillPollOptions = {},
+): Promise<BlindFillPollResult> {
   const currentOrigin = extractHttpOrigin(tabUrl);
   if (!currentOrigin) {
     return { ok: false, error: 'Blind fill only supports http/https pages' };
   }
-  let settings = await loadSettings();
-  if (!(settings.vaultExtensionToken || '').trim()) {
-    const claimed = await tryClaimPendingPair();
-    if (claimed.status === 'paired') {
-      settings = await loadSettings();
-    }
+  const inFlightKey = `${tabId}|${currentOrigin}`;
+  const existing = pendingBlindFillInFlight.get(inFlightKey);
+  if (existing) {
+    return existing;
   }
-  if (!(settings.vaultExtensionToken || '').trim()) {
+  const nowVal = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  if (!opts.bypassCooldown && nowVal < vaultGrantsOfflineUntil) {
     return {
       ok: false,
-      pairingRequired: true,
-      error: '请先在插件弹窗点击「授权自动填表」完成一次绑定',
+      skipped: true,
+      reason: 'offline_cooldown',
+      error: 'Local Raw Memory Workbench (:8765) is unreachable',
     };
   }
-  const preTab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!preTab?.url || !preTab.active || preTab.pendingUrl || preTab.incognito || extractHttpOrigin(preTab.url) !== currentOrigin) {
-    return { ok: false, error: 'Target tab navigated or became unavailable before blind fill' };
-  }
-  const endpoints = hubEndpoints(settings.hubUrl);
-  let activeBase = '';
-  interface PulledBlindGrantResponse {
-    ok?: boolean;
-    has_pending?: boolean;
-    grant_id?: string;
-    bound_origin?: string;
-    fields?: Record<string, unknown>;
-    detail?: string;
-  }
-  let pulled: PulledBlindGrantResponse | null = null;
-  for (const base of endpoints) {
-    if (!isLocalHubUrl(base)) continue;
-    try {
-      const resp = await fetch(`${base}/api/vault/grants/pull`, {
-        method: 'POST', redirect: 'error', credentials: 'omit',
-        headers: vaultExtensionHeaders(settings),
-        body: JSON.stringify({ current_origin: currentOrigin, actor: 'mv3_blind_fill' }),
-      });
-      if (resp.ok) {
-        activeBase = base;
-        pulled = (await resp.json().catch(() => ({}))) as PulledBlindGrantResponse;
-        break;
+  let task!: Promise<BlindFillPollResult>;
+  task = Promise.resolve()
+    .then(async (): Promise<BlindFillPollResult> => {
+      let settings = await loadSettings();
+      if (!(settings.vaultExtensionToken || '').trim()) {
+        const claimed = await tryClaimPendingPair();
+        if (claimed.status === 'paired') {
+          settings = await loadSettings();
+        }
       }
-      if (resp.status === 403) {
-        const errData = (await resp.json().catch(() => ({}))) as { detail?: string };
+      if (!(settings.vaultExtensionToken || '').trim()) {
         return {
           ok: false,
           pairingRequired: true,
-          error: errData.detail || '插件尚未绑定或授权已失效，请重新点击「授权自动填表」',
+          error: '请先在插件弹窗点击「授权自动填表」完成一次绑定',
         };
       }
-    } catch {
-      // Try next local endpoint
-    }
-  }
-  if (!pulled) {
-    return { ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' };
-  }
-  if (!pulled.has_pending || !pulled.fields) {
-    return { ok: true, hasPending: false, boundOrigin: currentOrigin };
-  }
-  const fillRes = await sendBoundFill(tabId, tabUrl, pulled.bound_origin, pulled.fields, selectorMap);
-  if (!fillRes.ok) {
-    return { ok: false, error: fillRes.error };
-  }
-  const filledFields = fillRes.filledFields || [];
-  const skippedFields = fillRes.skippedFields || [];
-  if (pulled.grant_id && activeBase && isLocalHubUrl(activeBase)) {
-    void fetch(`${activeBase}/api/vault/grants/receipt`, {
-      method: 'POST', redirect: 'error', credentials: 'omit',
-      headers: vaultExtensionHeaders(settings),
-      body: JSON.stringify({
-        grant_id: pulled.grant_id,
-        bound_origin: pulled.bound_origin,
-        filled_fields: filledFields,
-        skipped_fields: skippedFields,
-        actor: 'mv3_blind_fill',
-      }),
-    }).catch(() => {});
-  }
-  return {
-    ok: true,
-    hasPending: true,
-    boundOrigin: pulled.bound_origin,
-    filledFields,
-    skippedFields,
-  };
+      const preTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!preTab?.url || !preTab.active || preTab.pendingUrl || preTab.incognito || extractHttpOrigin(preTab.url) !== currentOrigin) {
+        return { ok: false, error: 'Target tab navigated or became unavailable before blind fill' };
+      }
+      const endpoints = hubEndpoints(settings.hubUrl);
+      let activeBase = '';
+      interface PulledBlindGrantResponse {
+        ok?: boolean;
+        has_pending?: boolean;
+        grant_id?: string;
+        bound_origin?: string;
+        fields?: Record<string, unknown>;
+        detail?: string;
+      }
+      let pulled: PulledBlindGrantResponse | null = null;
+      for (const base of endpoints) {
+        if (!isLocalHubUrl(base)) continue;
+        try {
+          const signal = loopbackTimeoutSignal(VAULT_GRANTS_FETCH_TIMEOUT_MS);
+          const resp = await fetch(`${base}/api/vault/grants/pull`, {
+            method: 'POST', redirect: 'error', credentials: 'omit',
+            headers: vaultExtensionHeaders(settings),
+            body: JSON.stringify({ current_origin: currentOrigin, actor: 'mv3_blind_fill' }),
+            ...(signal ? { signal } : {}),
+          });
+          if (resp.ok) {
+            vaultGrantsOfflineUntil = 0;
+            activeBase = base;
+            pulled = (await resp.json().catch(() => ({}))) as PulledBlindGrantResponse;
+            break;
+          }
+          if (resp.status === 403) {
+            const failureNow = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+            vaultGrantsOfflineUntil = failureNow + VAULT_GRANTS_OFFLINE_COOLDOWN_MS;
+            const errData = (await resp.json().catch(() => ({}))) as { detail?: string };
+            return {
+              ok: false,
+              pairingRequired: true,
+              error: errData.detail || '插件尚未绑定或授权已失效，请重新点击「授权自动填表」',
+            };
+          }
+        } catch {
+          // Try next local endpoint
+        }
+      }
+      if (!pulled) {
+        const failureNow = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+        vaultGrantsOfflineUntil = failureNow + VAULT_GRANTS_OFFLINE_COOLDOWN_MS;
+        return { ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' };
+      }
+      if (!pulled.has_pending || !pulled.fields) {
+        return { ok: true, hasPending: false, boundOrigin: currentOrigin };
+      }
+      const fillRes = await sendBoundFill(tabId, tabUrl, pulled.bound_origin, pulled.fields, selectorMap);
+      if (!fillRes.ok) {
+        return { ok: false, error: fillRes.error };
+      }
+      const filledFields = fillRes.filledFields || [];
+      const skippedFields = fillRes.skippedFields || [];
+      if (pulled.grant_id && activeBase && isLocalHubUrl(activeBase)) {
+        const receiptSignal = loopbackTimeoutSignal(VAULT_GRANTS_FETCH_TIMEOUT_MS);
+        void fetch(`${activeBase}/api/vault/grants/receipt`, {
+          method: 'POST', redirect: 'error', credentials: 'omit',
+          headers: vaultExtensionHeaders(settings),
+          body: JSON.stringify({
+            grant_id: pulled.grant_id,
+            bound_origin: pulled.bound_origin,
+            filled_fields: filledFields,
+            skipped_fields: skippedFields,
+            actor: 'mv3_blind_fill',
+          }),
+          ...(receiptSignal ? { signal: receiptSignal } : {}),
+        }).catch(() => {});
+      }
+      return {
+        ok: true,
+        hasPending: true,
+        boundOrigin: pulled.bound_origin,
+        filledFields,
+        skippedFields,
+      };
+    })
+    .finally(() => {
+      if (pendingBlindFillInFlight.get(inFlightKey) === task) {
+        pendingBlindFillInFlight.delete(inFlightKey);
+      }
+    });
+  pendingBlindFillInFlight.set(inFlightKey, task);
+  return task;
 }
 
 if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
@@ -1222,12 +1284,17 @@ if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated
     if (changeInfo.status !== 'complete') {
       return;
     }
-    if (extractHttpOrigin(tab.url)) {
-      void loadSettings().then((s) => {
-        if ((s.vaultExtensionToken || '').trim()) {
-          void pollAndApplyPendingBlindFill(tabId, tab.url!);
-        }
-      });
+    const tabUrl = tab.url;
+    const tabOrigin = extractHttpOrigin(tabUrl);
+    if (tabOrigin && Date.now() >= vaultGrantsOfflineUntil && !pendingBlindFillInFlight.has(`${tabId}|${tabOrigin}`)) {
+      void loadSettings()
+        .then((s) => {
+          if ((s.vaultExtensionToken || '').trim()) {
+            return pollAndApplyPendingBlindFill(tabId, tabUrl);
+          }
+          return undefined;
+        })
+        .catch(() => {});
     }
   });
 }
@@ -1334,6 +1401,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         return;
       }
       case 'SAVE_CONFIG': {
+        if (!__READER_STORE__ && msg.patch && typeof msg.patch === 'object'
+            && ('vaultExtensionToken' in msg.patch || 'hubUrl' in msg.patch)) {
+          vaultGrantsOfflineUntil = 0;
+        }
         const settings = await saveSettings(msg.patch || {});
         sendResponse({ settings });
         return;
@@ -1519,6 +1590,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
+      vaultGrantsOfflineUntil = 0;
       await tryClaimPendingPair();
       const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
       const endpoints = hubEndpoints(settings.hubUrl);
@@ -1532,10 +1604,12 @@ export async function desktopMessage(
       for (const base of endpoints) {
         if (!isLocalHubUrl(base)) continue;
         try {
+          const signal = loopbackTimeoutSignal(VAULT_PAIR_STATUS_TIMEOUT_MS);
           const resp = await fetch(`${base}/api/vault/extension/pair/status`, {
             method: 'POST', redirect: 'error', credentials: 'omit',
             headers: vaultExtensionHeaders(settings),
             body: '{}',
+            ...(signal ? { signal } : {}),
           });
           if (resp.ok) {
             pairInfo = (await resp.json().catch(() => ({}))) as PairStatusResp;
@@ -1557,6 +1631,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
+      vaultGrantsOfflineUntil = 0;
       const existingPending = await pairingStore.load();
       if (existingPending) {
         const claimed = await tryClaimPendingPair();
@@ -1585,10 +1660,12 @@ export async function desktopMessage(
       for (const base of endpoints) {
         if (!isLocalHubUrl(base)) continue;
         try {
+          const signal = loopbackTimeoutSignal(VAULT_PAIR_START_TIMEOUT_MS);
           const resp = await fetch(`${base}/api/vault/extension/pair/start`, {
             method: 'POST', redirect: 'error', credentials: 'omit',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ label: 'Read for Agent' }),
+            ...(signal ? { signal } : {}),
           });
           if (resp.ok) {
             const data = (await resp.json().catch(() => ({}))) as { pair_id?: string; approve_url?: string };
@@ -1626,6 +1703,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
+      vaultGrantsOfflineUntil = 0;
       const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : undefined;
       if (targetTabId === undefined) {
         sendResponse({ ok: false, error: 'No active tab to blind-fill' });
@@ -1638,7 +1716,7 @@ export async function desktopMessage(
       }
       const selMap = msg.selectorMap && typeof msg.selectorMap === 'object'
         ? msg.selectorMap as Record<string, string> : {};
-      const res = await pollAndApplyPendingBlindFill(targetTabId, tab.url, selMap);
+      const res = await pollAndApplyPendingBlindFill(targetTabId, tab.url, selMap, { bypassCooldown: true });
       sendResponse(res);
       return;
     }
@@ -1647,6 +1725,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
+      vaultGrantsOfflineUntil = 0;
       const token = String(msg.grantToken || '').trim();
       if (!token) {
         sendResponse({ ok: false, error: 'grantToken is required' });
@@ -1673,6 +1752,7 @@ export async function desktopMessage(
       for (const base of endpoints) {
         if (!isLocalHubUrl(base)) continue;
         try {
+          const signal = loopbackTimeoutSignal(VAULT_REDEEM_FETCH_TIMEOUT_MS);
           const resp = await fetch(`${base}/api/vault/grants/redeem`, {
             method: 'POST', redirect: 'error', credentials: 'omit',
             headers: vaultExtensionHeaders(settings),
@@ -1681,6 +1761,7 @@ export async function desktopMessage(
               current_origin: currentOrigin,
               actor: 'mv3_blind_fill',
             }),
+            ...(signal ? { signal } : {}),
           });
           const data = (await resp.json().catch(() => ({}))) as {
             ok?: boolean;

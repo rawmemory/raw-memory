@@ -12,6 +12,13 @@ import type { KeyValueStorage } from './spool';
 import { isLocalHubUrl, isSafeLocalHubPageUrl } from './types';
 
 export const PENDING_PAIR_STORAGE_KEY = 'context_hub_vault_pending_pair_v1';
+export const VAULT_PAIR_CLAIM_TIMEOUT_MS = 3_000;
+
+function timeoutSignal(ms: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
 
 export interface PendingPairState {
   pairId: string;
@@ -105,10 +112,12 @@ export class VaultPairingStore {
 
     const doFetch = opts.fetchFn ?? fetch;
     try {
+      const signal = timeoutSignal(VAULT_PAIR_CLAIM_TIMEOUT_MS);
       const resp = await doFetch(`${state.baseUrl}/api/vault/extension/pair/claim`, {
         method: 'POST', redirect: 'error', credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pair_id: state.pairId }),
+        ...(signal ? { signal } : {}),
       });
       const data = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
