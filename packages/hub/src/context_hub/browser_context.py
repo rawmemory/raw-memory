@@ -20,7 +20,7 @@ from .browser_evidence import browser_evidence, digest
 from .browser_ingest import OBJECT_KINDS, observation_only
 from .browser_quality import preview
 from .models import now_ms
-from .privacy import redact_sensitive_text
+from .privacy import redact_sensitive_text, scrub_inline_urls
 from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
 
 _VIEW = ("object_view", "feed_view")
@@ -1038,10 +1038,35 @@ def _score_browser_item_salience(
     return True, rel_score, strong_match
 
 
+_ENCODED_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
 def _clean_agent_text(value: Any, max_len: int) -> str:
     safe = re.sub(r"/(?:Users|home)/[^/\s]+", "/<home>", str(value or ""))
     text = " ".join(redact_sensitive_text(safe)[0].split())
     return text if len(text) <= max_len else text[: max_len - 1].rstrip() + "…"
+
+
+def _clean_agent_domain(value: Any, max_len: int = 96) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    cleaned = " ".join(redact_sensitive_text(raw)[0].split())
+    return cleaned[:max_len]
+
+
+def _clean_agent_url(value: Any, max_len: int = 320) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    scrubbed = scrub_inline_urls(raw)
+    scrubbed = _ENCODED_EMAIL_RE.sub("[REDACTED:email]", scrubbed)
+    scrubbed = re.sub(r"/(?:Users|home)/[^/\s]+", "/<home>", scrubbed)
+    cleaned = " ".join(redact_sensitive_text(scrubbed)[0].split())
+    return cleaned[:max_len]
 
 
 def _has_blob_column(conn: sqlite3.Connection) -> bool:
@@ -1332,8 +1357,8 @@ def recall_high_signal_objects(
         if clean_snippet == clean_title:
             clean_snippet = ""
         clean_project = _clean_agent_text(best["project"], 64) if best["project"] else None
-        domain = str(best["domain"] or "").strip()[:96]
-        safe_url = str(best["url"] or "").strip()[:320]
+        domain = _clean_agent_domain(best["domain"], 96)
+        safe_url = _clean_agent_url(best["url"], 320)
         clean_author = _clean_agent_text(best["author"], 64) if best["author"] else ""
 
         rel_score = 0.0

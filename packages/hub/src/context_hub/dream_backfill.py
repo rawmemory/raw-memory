@@ -490,7 +490,6 @@ def _merge_needs_review_evidence(
         ).fetchone()
         if row is None or int(row["deleted"] or 0) != 0 or int(row["needs_review"] or 0) != 1:
             continue
-        merged_cards += 1
         unique_evs = list(dict.fromkeys(str(e).strip() for e in raw_list if str(e).strip()))
         if not unique_evs:
             continue
@@ -521,6 +520,7 @@ def _merge_needs_review_evidence(
                 "UPDATE memories SET revision = revision + 1, updated_at = ? WHERE id = ?",
                 (now_t, mem_id),
             )
+            merged_cards += 1
     return merged_cards
 
 
