@@ -7370,7 +7370,7 @@ def build_channels_and_vault_router(
         visits: dict[str, dict[str, Any]] = {}
         if rows:
             with store._tx(False) as conn:
-                derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+                derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows], store=store)
                 visits = owner_visit_details(conn, rows)
         items = []
         for r in rows:
@@ -7595,7 +7595,7 @@ def build_channels_and_vault_router(
                        ORDER BY t_start DESC LIMIT ?""",
                     (session_id, capped),
                 ).fetchall()
-            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows], store=store)
             for r in rows:
                 ctx = (json.loads(r["event_json"] or "{}")).get("context") or {}
                 rid = str(r["id"])
@@ -12305,7 +12305,7 @@ def build_channels_and_vault_router(
                 win_start = min(max(0, offset), max(0, len(parsed_rows) - 1))
                 sliced_rows = parsed_rows[win_start:win_start + capped]
             derived_map = fetch_derived_artifact_counts(
-                conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows]
+                conn, [str(r["id"]) for _, _, r, _, _ in sliced_rows], store=store
             )
         finally:
             conn.close()
@@ -12381,7 +12381,7 @@ def build_channels_and_vault_router(
         except Exception as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         with store._tx(False) as conn:
-            dc = fetch_derived_artifact_counts(conn, [event_id]).get(event_id)
+            dc = fetch_derived_artifact_counts(conn, [event_id], store=store).get(event_id)
         return {
             "ok": True,
             **page,
@@ -12801,7 +12801,7 @@ def build_channels_and_vault_router(
                         rows = [focus_row, *rows[: max(0, capped - 1)]]
                     else:
                         rows = [focus_row, *rows]
-            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows])
+            derived_map = fetch_derived_artifact_counts(conn, [str(r["id"]) for r in rows], store=store)
             visits = {}
             if source == "browser" and privacy == "all":
                 pages = []

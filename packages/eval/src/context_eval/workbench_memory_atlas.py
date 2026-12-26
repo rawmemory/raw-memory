@@ -40,8 +40,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
 from context_hub.curation_safety import PROPOSAL_SQL
@@ -60,6 +61,7 @@ from context_hub.tokenizer import index_tokens
 
 from .workbench_decision_versions import restore_version
 from .workbench_flow import select_flow_page
+from .workbench_owner_memory import active as markdown_active
 from .workbench_owner_memory import legacy_write
 from .workbench_profile_review import register_profile_review
 from .workbench_proposal_review import register_proposal_review
@@ -221,7 +223,7 @@ def _parse_tags_json(raw: Any) -> list[str]:
     return [str(t).strip() for t in _parse_json_list(raw) if str(t).strip()]
 
 
-def _row_val(row: sqlite3.Row, keys: set[str], col: str, default: Any = None) -> Any:
+def _row_val(row: sqlite3.Row | dict[str, Any], keys: set[str], col: str, default: Any = None) -> Any:
     if col not in keys:
         return default
     val = row[col]
@@ -336,6 +338,8 @@ def _batched_fetch(
 def fetch_derived_artifact_counts(
     conn: sqlite3.Connection,
     raw_ids: list[str],
+    *,
+    store: HubStore | None = None,
 ) -> dict[str, dict[str, int]]:
     """Batch-count active derived memories & non-retracted decisions per `raw_id`.
 
@@ -346,6 +350,12 @@ def fetch_derived_artifact_counts(
     uniq_ids = list(dict.fromkeys(str(rid) for rid in raw_ids if rid))
     if not uniq_ids:
         return {}
+
+    from .workbench_md_atlas import markdown_counts
+
+    current = markdown_counts(store, conn, uniq_ids)
+    if current is not None:
+        return current
 
     mem_counts: dict[str, int] = {}
     dec_counts: dict[str, int] = {}
@@ -382,6 +392,8 @@ def fetch_derived_artifact_counts(
                 "derived_memory_count": mc,
                 "derived_decision_count": dc,
             }
+    if store is not None and markdown_active(store):
+        return {}
     return out
 
 
@@ -767,7 +779,7 @@ def _clear_dismiss_adjudication_if_needed(
 
 
 def _serialize_memory_item(
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
     m_keys: set[str],
     *,
     now: int,
@@ -905,7 +917,7 @@ def _serialize_memory_item(
 
 
 def _serialize_decision_item(
-    row: sqlite3.Row,
+    row: sqlite3.Row | dict[str, Any],
     d_keys: set[str],
     *,
     now: int,
@@ -1080,11 +1092,50 @@ def _build_supersession_chain(
     return chain
 
 
+def _require_legacy(store: HubStore) -> None:
+    if markdown_active(store):
+        raise HTTPException(409, "记忆库已切换，请刷新后重新核对。")
+
+
+@contextlib.contextmanager
+def _legacy_read(store: HubStore):
+    with store._tx(False) as conn:
+        _require_legacy(store)
+        yield conn
+        _require_legacy(store)
+
+
 def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
     """Create the Memory Atlas & Deep Provenance APIRouter."""
-    router = APIRouter(tags=["memory-atlas"])
-    register_profile_review(router, store)
-    register_proposal_review(router, store)
+    from .workbench_md_atlas import markdown_view
+
+    class OwnerRoute(APIRoute):
+        legacy_only = False
+
+        def get_route_handler(self):
+            handle = super().get_route_handler()
+
+            async def checked(request: Request):
+                # The SQL review snapshots and confirmation tokens expire at cutover.
+                started = markdown_active(store)
+                if self.legacy_only and started:
+                    raise HTTPException(409, "记忆库已切换，请刷新后重新核对。")
+                response = await handle(request)
+                if started != markdown_active(store):
+                    raise HTTPException(409, "记忆库已切换，请刷新后重新核对。")
+                response.headers["Cache-Control"] = "no-store"
+                return response
+
+            return checked
+
+    class LegacyReviewRoute(OwnerRoute):
+        legacy_only = True
+
+    router = APIRouter(tags=["memory-atlas"], route_class=OwnerRoute)
+    reviews = APIRouter(route_class=LegacyReviewRoute)
+    register_profile_review(reviews, store)
+    register_proposal_review(reviews, store)
+    router.include_router(reviews)
     root_path = Path(root).expanduser()
 
     # IMPORTANT (LESSONS.md L3): Static `/api/memory/atlas` and `/api/memory/graph` MUST be registered BEFORE `/api/memory/provenance/{target_id}`.
@@ -1108,9 +1159,15 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
         kind_filter = (kind or "").strip().lower() or None
         source_filter = (source or "").strip() or None
         query_tokens = [tok for tok in q.strip().casefold().split() if tok]
+        if markdown_active(store):
+            with markdown_view(
+                store, norm_privacy, redact_preview, t0,
+                project=proj_filter, kind=kind_filter, source=source_filter, q=q,
+            ) as view:
+                return view.atlas(limit, offset)
         adjs = _load_adjudications(root_path)
 
-        with store._tx(False) as conn:
+        with _legacy_read(store) as conn:
             user_profile, project_profiles = _load_profiles(
                 conn,
                 now=now,
@@ -1804,6 +1861,14 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
         enforce_agent_privacy = norm_privacy == "agent" or bool(redact_preview)
         node_budget = max(1, min(int(max_nodes), _GRAPH_MAX_NODES_HARD_CAP))
         clean_focus = (focus_id or "").strip() or None
+        if markdown_active(store):
+            if mode == "ego" and not clean_focus:
+                raise HTTPException(400, "focus_id is required when mode='ego'")
+            with markdown_view(
+                store, norm_privacy, redact_preview, t0,
+                project=(project or "").strip() or None, kind=(kind or "").strip().lower() or None, q=q,
+            ) as view:
+                return view.graph(mode, clean_focus, node_budget)
         adjs = _load_adjudications(root_path)
 
         if mode == "ego":
@@ -1811,7 +1876,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                 raise HTTPException(status_code=400, detail="focus_id is required when mode='ego'")
             if norm_privacy == "local_only" and redact_preview:
                 raise HTTPException(status_code=404, detail="Focus target not found")
-            with store._tx(False) as conn:
+            with _legacy_read(store) as conn:
                 return _build_ego_graph(
                     conn,
                     focus_id=clean_focus,
@@ -1828,7 +1893,7 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
                     now=now,
                 )
 
-        with store._tx(False) as conn:
+        with _legacy_read(store) as conn:
             return _build_flow_graph(
                 conn,
                 focus_id=clean_focus,
@@ -1868,9 +1933,14 @@ def build_memory_atlas_router(*, store: HubStore, root: Path) -> APIRouter:
             )
             raise HTTPException(status_code=404, detail=detail)
         enforce_agent_privacy = norm_privacy == "agent" or bool(redact_preview)
+        if markdown_active(store):
+            with markdown_view(
+                store, norm_privacy, redact_preview, t0, raw_target=target_id if target_kind == "raw" else None,
+            ) as view:
+                return view.provenance(target_kind, target_id, evidence_limit)
         adjs = _load_adjudications(root_path)
 
-        with store._tx(False) as conn:
+        with _legacy_read(store) as conn:
             if target_kind == "raw":
                 return _provenance_for_raw(
                     conn,
