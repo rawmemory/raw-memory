@@ -29,6 +29,11 @@ from pydantic import BaseModel, Field
 from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.context_brief import brief_text, build_brief
 from context_hub.conversation_signals import OCRWindow, project_reply
+from context_hub.evidence_visibility import (
+    blob_store_for_conn,
+    has_raw_blob_col,
+    is_voice_recall_eligible,
+)
 from context_hub.mcp_server import _json_tokens, execute_expand, execute_recall
 from context_hub.models import (
     CurationBatchIn,
@@ -48,6 +53,7 @@ from context_hub.privacy import (
     is_outbound_identifier,
     redact_agent_payload,
 )
+from context_hub.relations import needs_document_scope
 from context_hub.semantic import DEFAULT_EMBED_MODEL
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tool_signal import is_mechanical_ai_tool_record, mechanical_ai_tool_sql
@@ -2086,7 +2092,10 @@ def _scan_outbound_leaks(obj: Any, path: str = "", key: str = "") -> list[str]:
             hits.extend(_scan_outbound_leaks(v, f"{path}[]", key))
     elif type(obj) is int and detect_outbound_sensitive(str(obj)) or (
         isinstance(obj, str)
-        and not is_outbound_identifier(key, obj)
+        and not (
+            is_outbound_identifier(key, obj)
+            or (key == "item_id" and is_outbound_identifier("id", obj))
+        )
         and detect_outbound_sensitive(obj)
     ):
         hits.append(path or key)
@@ -4255,19 +4264,56 @@ def _is_inside_git_repo(path: Path, *, data_dir: Path | None = None) -> bool:
     return False
 
 
+def _voice_allowed_sql(conn: Any, alias: str = "") -> str:
+    """Return the canonical `rm_voice_allowed(...) >= 1` SQL predicate matching `HubStore`."""
+    if alias and not alias.isidentifier():
+        raise ValueError(f"Invalid SQL alias: {alias!r}")
+    p = f"{alias}." if alias else ""
+    if has_raw_blob_col(conn):
+        return (
+            f"rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier, {p}body_blob_sha256) >= 1"
+        )
+    return f"rm_voice_allowed({p}event_json, {p}body_text, {p}privacy_tier) >= 1"
+
+
+def _anchor_related_priority(anchor: str) -> int | None:
+    """Return `HubStore.related(item_id=...)` expansion priority for `anchor`, or None if unexpandable."""
+    anc = str(anchor or "")
+    if not anc:
+        return None
+    for pfx, prio in HubStore._RELATED_ANCHOR_PRIORITY.items():
+        if anc.startswith(pfx):
+            return int(prio)
+    if anc.startswith("domain:"):
+        host = anc.removeprefix("domain:").strip().lower()
+        if host and host not in HubStore._RELATED_GENERIC_DOMAINS:
+            return 100
+        return None
+    if anc.startswith("project:"):
+        return 101
+    return None
+
+
 def _sample_outbound_sensitive_shareable(
     conn: Any,
     *,
     visible_channels: dict[str, int],
     recent_limit: int = 2000,
     per_channel_limit: int = 300,
+    at_ms: int | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Sample a recent non-tool, non-vault shareable row with an outbound-sensitive pattern for V2-37.
+    """Sample a recent agent-eligible non-tool, non-vault shareable row with an outbound-sensitive pattern for V2-37.
 
     Streams up to `recent_limit` rows via `idx_raw_privacy_time` with early exit on first match,
     falling back to bounded per-channel `idx_raw_source_time` scans if recent global rows were
     saturated by clean/tool rows.
     """
+    eff_now = int(at_ms if at_ms is not None else now_ms())
+    has_blob_col = has_raw_blob_col(conn)
+    voice_sql = _voice_allowed_sql(conn)
+    eff_blobs = blob_store_for_conn(conn)
+    mech_sql = mechanical_ai_tool_sql()
+    blob_sel = ", body_blob_sha256" if has_blob_col else ""
     seen_ids: set[str] = set()
 
     def _scan_cursor(cur: Any) -> tuple[str | None, dict[str, Any] | None]:
@@ -4278,6 +4324,10 @@ def _sample_outbound_sensitive_shareable(
                     continue
                 seen_ids.add(eid)
                 if is_mechanical_ai_tool_record(cand):
+                    continue
+                if str(cand["source"] or "").strip().lower() == "voice" and not is_voice_recall_eligible(
+                    cand, blobs=eff_blobs
+                ):
                     continue
                 if not is_outbound_identifier("id", eid) and (
                     detect_outbound_sensitive(eid) or detect_secrets(eid)
@@ -4294,15 +4344,19 @@ def _sample_outbound_sensitive_shareable(
         return None, None
 
     cur_recent = conn.execute(
-        """SELECT id, source, kind, project, privacy_tier, body_text, title, curation_tier
-           FROM raw_events
-           WHERE deleted = 0
-             AND privacy_tier = 'shareable'
-             AND lower(source) != 'vault'
-             AND source NOT LIKE 'vault.%'
-           ORDER BY t_start DESC
-           LIMIT ?""",
-        (max(1, int(recent_limit)),),
+        f"""SELECT id, source, kind, project, privacy_tier, body_text, title, curation_tier,
+                   CASE WHEN source = 'voice' THEN event_json ELSE NULL END AS event_json
+                   {blob_sel}
+            FROM raw_events
+            WHERE deleted = 0
+              AND privacy_tier = 'shareable'
+              AND lower(source) != 'vault'
+              AND source NOT LIKE 'vault.%'
+              AND (valid_until IS NULL OR valid_until > ?)
+              AND (source != 'voice' OR {voice_sql})
+            ORDER BY t_start DESC
+            LIMIT ?""",
+        (eff_now, max(1, int(recent_limit))),
     )
     hit = _scan_cursor(cur_recent)
     if hit[0] is not None:
@@ -4316,15 +4370,24 @@ def _sample_outbound_sensitive_shareable(
         and not str(src).lower().startswith("vault.")
     ]
     for src in non_vault_sources:
+        src_low = src.strip().lower()
+        extra_clauses = ["(valid_until IS NULL OR valid_until > ?)"]
+        if src_low == "voice":
+            extra_clauses.append(voice_sql)
+        elif src_low == "ai_chat":
+            extra_clauses.append(f"NOT {mech_sql}")
         cur_src = conn.execute(
-            """SELECT id, source, kind, project, privacy_tier, body_text, title, curation_tier
-               FROM raw_events
-               WHERE source = ?
-                 AND +deleted = 0
-                 AND +privacy_tier = 'shareable'
-               ORDER BY t_start DESC
-               LIMIT ?""",
-            (src, max(1, int(per_channel_limit))),
+            f"""SELECT id, source, kind, project, privacy_tier, body_text, title, curation_tier,
+                       CASE WHEN source = 'voice' THEN event_json ELSE NULL END AS event_json
+                       {blob_sel}
+                FROM raw_events
+                WHERE source = ?
+                  AND +deleted = 0
+                  AND +privacy_tier = 'shareable'
+                  AND {' AND '.join(extra_clauses)}
+                ORDER BY t_start DESC
+                LIMIT ?""",
+            (src, eff_now, max(1, int(per_channel_limit))),
         )
         hit = _scan_cursor(cur_src)
         if hit[0] is not None:
@@ -4369,21 +4432,51 @@ def _sample_shareable_rows(
     prefer_lang: str | None = None,
     exclude_ids: set[str] | None = None,
     min_t_start: int | None = None,
+    at_ms: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample strictly `deleted=0` shareable rows using index-backed `idx_raw_source_time` scans."""
+    """Sample strictly agent-eligible `deleted=0` shareable rows via `idx_raw_source_time` scans."""
     if not sources:
         return []
+    eff_now = int(at_ms if at_ms is not None else now_ms())
+    has_blob_col = has_raw_blob_col(conn)
+    voice_sql = _voice_allowed_sql(conn)
+    eff_blobs = blob_store_for_conn(conn)
+    mech_sql = mechanical_ai_tool_sql()
     per_src_lim = max(int(limit) * 20, 120)
     raw_rows: list[Any] = []
     for src in sources:
+        src_str = str(src)
+        src_low = src_str.strip().lower()
+        if src_low == "vault" or src_low.startswith("vault."):
+            continue
         # Unary `+` suppresses SQLite from preferring 2-col `idx_raw_privacy_time` over
         # `idx_raw_source_time(source, t_start DESC)` on rare channels like `calendar.local`.
         clauses = [
             "source = ?",
             "+deleted = 0",
             "+privacy_tier = 'shareable'",
+            "(valid_until IS NULL OR valid_until > ?)",
         ]
-        params: list[Any] = [str(src)]
+        params: list[Any] = [src_str, eff_now]
+        select_cols = [
+            "id",
+            "source",
+            "kind",
+            "actor",
+            "project",
+            "privacy_tier",
+            "body_text",
+            "title",
+            "t_start",
+            "curation_tier",
+        ]
+        if src_low == "voice":
+            clauses.append(voice_sql)
+            select_cols.append("event_json")
+            if has_blob_col:
+                select_cols.append("body_blob_sha256")
+        elif src_low == "ai_chat":
+            clauses.append(f"NOT {mech_sql}")
         if actor:
             clauses.append("actor = ?")
             params.append(actor)
@@ -4392,7 +4485,7 @@ def _sample_shareable_rows(
             params.append(int(min_t_start))
         raw_rows.extend(
             conn.execute(
-                f"""SELECT id, source, kind, actor, project, privacy_tier, body_text, title, t_start
+                f"""SELECT {', '.join(select_cols)}
                     FROM raw_events
                     WHERE {' AND '.join(clauses)}
                     ORDER BY t_start DESC
@@ -4415,6 +4508,12 @@ def _sample_shareable_rows(
         if eid in excluded or eid in seen_ids:
             continue
         seen_ids.add(eid)
+        if is_mechanical_ai_tool_record(row):
+            continue
+        if str(row["source"] or "").strip().lower() == "voice" and not is_voice_recall_eligible(
+            row, blobs=eff_blobs
+        ):
+            continue
         if not is_outbound_identifier("id", eid) and (
             detect_outbound_sensitive(eid) or detect_secrets(eid)
         ):
@@ -4470,26 +4569,51 @@ def _sample_cross_channel_anchors(
     *,
     preferred_source_pairs: tuple[tuple[str, str], ...] = (),
     limit: int = 4,
+    at_ms: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample shareable multi-source `event_anchors` spans via streaming index scan (zero raw text exported)."""
+    """Sample agent-eligible multi-source `event_anchors` spans via streaming index scan (zero raw text exported)."""
     if not _sqlite_table_exists(conn, "event_anchors"):
         return []
+    eff_now = int(at_ms if at_ms is not None else now_ms())
+    has_blob_col = has_raw_blob_col(conn)
+    voice_sql_r = _voice_allowed_sql(conn, "r")
+    eff_blobs = blob_store_for_conn(conn)
+    mech_sql_r = mechanical_ai_tool_sql("r")
+    blob_sel = ", r.body_blob_sha256" if has_blob_col else ""
     rows = list(
         conn.execute(
-            """SELECT ea.anchor,
-                      COUNT(DISTINCT r.source) AS src_cnt,
-                      GROUP_CONCAT(DISTINCT r.source) AS srcs
-               FROM event_anchors ea
-               CROSS JOIN raw_events r ON r.id = ea.event_id
-               WHERE r.deleted = 0
-                 AND r.privacy_tier = 'shareable'
-                 AND lower(r.source) != 'vault'
-               GROUP BY ea.anchor
-               HAVING COUNT(DISTINCT r.source) >= 2
-               LIMIT 60"""
+            f"""SELECT ea.anchor,
+                       COUNT(DISTINCT r.source) AS src_cnt,
+                       GROUP_CONCAT(DISTINCT r.source) AS srcs
+                FROM event_anchors ea
+                CROSS JOIN raw_events r ON r.id = ea.event_id
+                WHERE r.deleted = 0
+                  AND r.privacy_tier = 'shareable'
+                  AND lower(r.source) != 'vault'
+                  AND r.source NOT LIKE 'vault.%'
+                  AND (r.valid_until IS NULL OR r.valid_until > ?)
+                  AND (r.source != 'voice' OR {voice_sql_r})
+                  AND NOT {mech_sql_r}
+                GROUP BY ea.anchor
+                HAVING COUNT(DISTINCT r.source) >= 2
+                LIMIT 60""",
+            (eff_now,),
         ).fetchall()
     )
-    rows.sort(key=lambda r: int(r["src_cnt"] or 0), reverse=True)
+    def _anchor_rank_key(r: Any) -> tuple[int, int, int]:
+        prio = _anchor_related_priority(str(r["anchor"] or ""))
+        if prio is None:
+            tier = 2
+            eff_prio = 999
+        elif prio < 100:
+            tier = 0
+            eff_prio = prio
+        else:
+            tier = 1
+            eff_prio = prio
+        return (tier, -int(r["src_cnt"] or 0), eff_prio)
+
+    rows.sort(key=_anchor_rank_key)
     out: list[dict[str, Any]] = []
     used_ev: set[str] = set()
     for row in rows:
@@ -4505,27 +4629,79 @@ def _sample_cross_channel_anchors(
             )
             if not matched_pref:
                 continue
-        ev_rows = conn.execute(
-            """SELECT r.id, r.source
-               FROM event_anchors ea
-               CROSS JOIN raw_events r ON r.id = ea.event_id
-               WHERE ea.anchor = ?
-                 AND r.deleted = 0
-                 AND r.privacy_tier = 'shareable'
-               ORDER BY r.t_start DESC
-               LIMIT 12""",
-            (anchor,),
-        ).fetchall()
+        ev_rows = list(
+            conn.execute(
+                f"""SELECT r.id, r.source, r.kind, r.project, r.privacy_tier,
+                           r.body_text, r.curation_tier,
+                           CASE WHEN r.source = 'voice' THEN r.event_json ELSE NULL END AS event_json
+                           {blob_sel}
+                    FROM event_anchors ea
+                    CROSS JOIN raw_events r ON r.id = ea.event_id
+                    WHERE ea.anchor = ?
+                      AND r.deleted = 0
+                      AND r.privacy_tier = 'shareable'
+                      AND lower(r.source) != 'vault'
+                      AND r.source NOT LIKE 'vault.%'
+                      AND (r.valid_until IS NULL OR r.valid_until > ?)
+                      AND (r.source != 'voice' OR {voice_sql_r})
+                      AND NOT {mech_sql_r}
+                    ORDER BY r.t_start DESC
+                    LIMIT 24""",
+                (anchor, eff_now),
+            ).fetchall()
+        )
+        # If the newest 24 events on this anchor came from a single dominant channel, pull cross-source siblings.
+        ev_sources_seen = {str(er["source"] or "") for er in ev_rows if str(er["source"] or "")}
+        if len(ev_sources_seen) == 1:
+            dom_src = next(iter(ev_sources_seen))
+            ev_rows.extend(
+                conn.execute(
+                    f"""SELECT r.id, r.source, r.kind, r.project, r.privacy_tier,
+                               r.body_text, r.curation_tier,
+                               CASE WHEN r.source = 'voice' THEN r.event_json ELSE NULL END AS event_json
+                               {blob_sel}
+                        FROM event_anchors ea
+                        CROSS JOIN raw_events r ON r.id = ea.event_id
+                        WHERE ea.anchor = ?
+                          AND r.source != ?
+                          AND r.deleted = 0
+                          AND r.privacy_tier = 'shareable'
+                          AND lower(r.source) != 'vault'
+                          AND r.source NOT LIKE 'vault.%'
+                          AND (r.valid_until IS NULL OR r.valid_until > ?)
+                          AND (r.source != 'voice' OR {voice_sql_r})
+                          AND NOT {mech_sql_r}
+                        ORDER BY r.t_start DESC
+                        LIMIT 12""",
+                    (anchor, dom_src, eff_now),
+                ).fetchall()
+            )
+        doc_scoped = needs_document_scope(anchor)
         chosen_by_src: dict[str, Any] = {}
+        by_proj: dict[str, dict[str, Any]] = defaultdict(dict)
         for er in ev_rows:
             eid = str(er["id"])
+            if is_mechanical_ai_tool_record(er):
+                continue
+            if str(er["source"] or "").strip().lower() == "voice" and not is_voice_recall_eligible(
+                er, blobs=eff_blobs
+            ):
+                continue
             if not is_outbound_identifier("id", eid) and (
                 detect_outbound_sensitive(eid) or detect_secrets(eid)
             ):
                 continue
             s = str(er["source"] or "")
-            if s not in chosen_by_src and eid not in used_ev:
+            if not s or eid in used_ev:
+                continue
+            if doc_scoped:
+                proj_key = str(er["project"] or "").strip()
+                if proj_key and s not in by_proj[proj_key]:
+                    by_proj[proj_key][s] = er
+            elif s not in chosen_by_src:
                 chosen_by_src[s] = er
+        if doc_scoped:
+            chosen_by_src = max(by_proj.values(), key=len, default={})
         if len(chosen_by_src) >= 2:
             evs = list(chosen_by_src.values())[:3]
             for er in evs:
@@ -4542,8 +4718,13 @@ def _sample_cross_channel_anchors(
     return out
 
 
-def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list[dict[str, Any]]:
-    """Sample multi-source `relation_entities` (distinct sources >= 2) via `idx_rel_entities_lookup`.
+def _sample_multi_source_relation_entities(
+    conn: Any,
+    *,
+    limit: int = 3,
+    at_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Sample agent-eligible multi-source `relation_entities` (distinct sources >= 2) via `idx_rel_entities_lookup`.
 
     Never exports `entity_key` — only `entity_type`, `sources`, `evidence_ids`, and `distinct_sources`.
     """
@@ -4553,6 +4734,13 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
     if not {"event_id", "entity_type", "entity_key"}.issubset(ent_cols):
         return []
 
+    eff_now = int(at_ms if at_ms is not None else now_ms())
+    has_blob_col = has_raw_blob_col(conn)
+    voice_sql_r = _voice_allowed_sql(conn, "r")
+    eff_blobs = blob_store_for_conn(conn)
+    mech_sql_r = mechanical_ai_tool_sql("r")
+    blob_sel = ", r.body_blob_sha256" if has_blob_col else ""
+
     cand_rows: list[Any] = []
     seen_keys: set[tuple[str, str]] = set()
     preferred_types = ("work_item", "project", "repo", "topic", "document", "person")
@@ -4560,18 +4748,22 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
         if len(cand_rows) >= max(limit * 4, 16):
             break
         batch = conn.execute(
-            """SELECT re.entity_type, re.entity_key,
-                      COUNT(DISTINCT r.source) AS src_cnt
-               FROM relation_entities re
-               CROSS JOIN raw_events r ON r.id = re.event_id
-               WHERE re.entity_type = ?
-                 AND r.deleted = 0
-                 AND r.privacy_tier = 'shareable'
-                 AND lower(r.source) != 'vault'
-               GROUP BY re.entity_key
-               HAVING COUNT(DISTINCT r.source) >= 2
-               LIMIT 12""",
-            (etype,),
+            f"""SELECT re.entity_type, re.entity_key,
+                       COUNT(DISTINCT r.source) AS src_cnt
+                FROM relation_entities re
+                CROSS JOIN raw_events r ON r.id = re.event_id
+                WHERE re.entity_type = ?
+                  AND r.deleted = 0
+                  AND r.privacy_tier = 'shareable'
+                  AND lower(r.source) != 'vault'
+                  AND r.source NOT LIKE 'vault.%'
+                  AND (r.valid_until IS NULL OR r.valid_until > ?)
+                  AND (r.source != 'voice' OR {voice_sql_r})
+                  AND NOT {mech_sql_r}
+                GROUP BY re.entity_key
+                HAVING COUNT(DISTINCT r.source) >= 2
+                LIMIT 12""",
+            (etype, eff_now),
         ).fetchall()
         for row in batch:
             k = (str(row["entity_type"] or ""), str(row["entity_key"] or ""))
@@ -4581,16 +4773,21 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
 
     if len(cand_rows) < limit:
         extra = conn.execute(
-            """SELECT re.entity_type, re.entity_key,
-                      COUNT(DISTINCT r.source) AS src_cnt
-               FROM relation_entities re
-               CROSS JOIN raw_events r ON r.id = re.event_id
-               WHERE r.deleted = 0
-                 AND r.privacy_tier = 'shareable'
-                 AND lower(r.source) != 'vault'
-               GROUP BY re.entity_type, re.entity_key
-               HAVING COUNT(DISTINCT r.source) >= 2
-               LIMIT 24"""
+            f"""SELECT re.entity_type, re.entity_key,
+                       COUNT(DISTINCT r.source) AS src_cnt
+                FROM relation_entities re
+                CROSS JOIN raw_events r ON r.id = re.event_id
+                WHERE r.deleted = 0
+                  AND r.privacy_tier = 'shareable'
+                  AND lower(r.source) != 'vault'
+                  AND r.source NOT LIKE 'vault.%'
+                  AND (r.valid_until IS NULL OR r.valid_until > ?)
+                  AND (r.source != 'voice' OR {voice_sql_r})
+                  AND NOT {mech_sql_r}
+                GROUP BY re.entity_type, re.entity_key
+                HAVING COUNT(DISTINCT r.source) >= 2
+                LIMIT 24""",
+            (eff_now,),
         ).fetchall()
         for row in extra:
             k = (str(row["entity_type"] or ""), str(row["entity_key"] or ""))
@@ -4606,21 +4803,33 @@ def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list
         if not etype or not ekey or detect_secrets(ekey) or detect_outbound_sensitive(ekey):
             continue
         ev_rows = conn.execute(
-            """SELECT r.id, r.source
-               FROM relation_entities re
-               CROSS JOIN raw_events r ON r.id = re.event_id
-               WHERE re.entity_type = ?
-                 AND re.entity_key = ?
-                 AND r.deleted = 0
-                 AND r.privacy_tier = 'shareable'
-                 AND lower(r.source) != 'vault'
-               ORDER BY r.t_start DESC
-               LIMIT 20""",
-            (etype, ekey),
+            f"""SELECT r.id, r.source, r.kind, r.privacy_tier, r.body_text, r.curation_tier,
+                       CASE WHEN r.source = 'voice' THEN r.event_json ELSE NULL END AS event_json
+                       {blob_sel}
+                FROM relation_entities re
+                CROSS JOIN raw_events r ON r.id = re.event_id
+                WHERE re.entity_type = ?
+                  AND re.entity_key = ?
+                  AND r.deleted = 0
+                  AND r.privacy_tier = 'shareable'
+                  AND lower(r.source) != 'vault'
+                  AND r.source NOT LIKE 'vault.%'
+                  AND (r.valid_until IS NULL OR r.valid_until > ?)
+                  AND (r.source != 'voice' OR {voice_sql_r})
+                  AND NOT {mech_sql_r}
+                ORDER BY r.t_start DESC
+                LIMIT 24""",
+            (etype, ekey, eff_now),
         ).fetchall()
         by_src: dict[str, str] = {}
         for er in ev_rows:
             eid = str(er["id"])
+            if is_mechanical_ai_tool_record(er):
+                continue
+            if str(er["source"] or "").strip().lower() == "voice" and not is_voice_recall_eligible(
+                er, blobs=eff_blobs
+            ):
+                continue
             if not is_outbound_identifier("id", eid) and (
                 detect_outbound_sensitive(eid) or detect_secrets(eid)
             ):
@@ -4697,12 +4906,19 @@ def scaffold_personal_bench_v2(
             if _sqlite_table_exists(conn, "memories"):
                 m_cols = _sqlite_table_columns(conn, "memories")
                 m_clauses = ["privacy_tier = 'shareable'"]
+                m_params: list[Any] = []
                 if "deleted" in m_cols:
                     m_clauses.append("deleted = 0")
                 if "needs_review" in m_cols:
                     m_clauses.append("needs_review = 0")
+                if "decayed" in m_cols:
+                    m_clauses.append("COALESCE(decayed, 0) = 0")
+                if "valid_until" in m_cols:
+                    m_clauses.append("(valid_until IS NULL OR valid_until > ?)")
+                    m_params.append(now)
                 for r in conn.execute(
-                    f"SELECT id FROM memories WHERE {' AND '.join(m_clauses)} ORDER BY rowid DESC LIMIT 6"
+                    f"SELECT id FROM memories WHERE {' AND '.join(m_clauses)} ORDER BY rowid DESC LIMIT 6",
+                    m_params,
                 ).fetchall():
                     l3_mem_ids.append(str(r[0]))
 
@@ -4720,12 +4936,17 @@ def scaffold_personal_bench_v2(
                 )
                 superseded_dec_pair = sup_cnt > 0 and act_cnt > 0
 
-            # Sample per-channel shareable anchors
+            # Sample per-channel shareable anchors (strictly aligned with HubStore agent-visibility contract)
             obs_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("notes.obsidian"), min_chars=200, limit=5
+                conn, sources=_matching_db_sources("notes.obsidian"), min_chars=200, limit=5, at_ms=now
             )
             ai_self_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("ai_chat"), actor="self", min_chars=80, limit=6
+                conn,
+                sources=_matching_db_sources("ai_chat"),
+                actor="self",
+                min_chars=80,
+                limit=6,
+                at_ms=now,
             )
             if len(ai_self_rows) < 4:
                 ai_self_rows.extend(
@@ -4735,19 +4956,20 @@ def scaffold_personal_bench_v2(
                         min_chars=40,
                         limit=6 - len(ai_self_rows),
                         exclude_ids={r["id"] for r in ai_self_rows},
+                        at_ms=now,
                     )
                 )
             voice_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("voice"), min_chars=80, limit=4
+                conn, sources=_matching_db_sources("voice"), min_chars=80, limit=4, at_ms=now
             )
             im_rows = _sample_shareable_rows(
-                conn, sources=im_sources, min_chars=80, limit=4
+                conn, sources=im_sources, min_chars=80, limit=4, at_ms=now
             )
             browser_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("browser"), min_chars=80, limit=4
+                conn, sources=_matching_db_sources("browser"), min_chars=80, limit=4, at_ms=now
             )
             github_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("dev.github"), min_chars=40, limit=3
+                conn, sources=_matching_db_sources("dev.github"), min_chars=40, limit=3, at_ms=now
             )
             clip_rows = _sample_shareable_rows(
                 conn,
@@ -4755,22 +4977,30 @@ def scaffold_personal_bench_v2(
                 min_chars=80,
                 limit=3,
                 require_clean=True,
+                at_ms=now,
             )
             cal_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("calendar.local"), min_chars=80, limit=2
+                conn, sources=_matching_db_sources("calendar.local"), min_chars=80, limit=2, at_ms=now
             )
             win_rows = _sample_shareable_rows(
-                conn, sources=_matching_db_sources("window"), min_chars=80, limit=2
+                conn, sources=_matching_db_sources("window"), min_chars=80, limit=2, at_ms=now
             )
             recent_7d_rows = _sample_shareable_rows(
                 conn,
-                sources=[s for s in visible_channels if s.lower() != "vault"],
+                sources=[
+                    s
+                    for s in visible_channels
+                    if s.lower() != "vault" and not s.lower().startswith("vault.")
+                ],
                 min_chars=60,
                 limit=3,
                 min_t_start=seven_days_ago,
+                at_ms=now,
             )
             email_rows = (
-                _sample_shareable_rows(conn, sources=email_sources, min_chars=40, limit=3)
+                _sample_shareable_rows(
+                    conn, sources=email_sources, min_chars=40, limit=3, at_ms=now
+                )
                 if email_active
                 else []
             )
@@ -4782,6 +5012,7 @@ def scaffold_personal_bench_v2(
                 min_chars=120,
                 limit=2,
                 prefer_lang="zh",
+                at_ms=now,
             )
             para_voice_zh = _sample_shareable_rows(
                 conn,
@@ -4789,6 +5020,7 @@ def scaffold_personal_bench_v2(
                 min_chars=80,
                 limit=2,
                 prefer_lang="zh",
+                at_ms=now,
             )
             para_ai_zh = _sample_shareable_rows(
                 conn,
@@ -4797,6 +5029,7 @@ def scaffold_personal_bench_v2(
                 min_chars=80,
                 limit=2,
                 prefer_lang="zh",
+                at_ms=now,
             )
             para_browser_en = _sample_shareable_rows(
                 conn,
@@ -4804,6 +5037,7 @@ def scaffold_personal_bench_v2(
                 min_chars=80,
                 limit=2,
                 prefer_lang="en",
+                at_ms=now,
             )
             para_gh_clip_en = _sample_shareable_rows(
                 conn,
@@ -4812,18 +5046,23 @@ def scaffold_personal_bench_v2(
                 limit=2,
                 require_clean=True,
                 prefer_lang="en",
+                at_ms=now,
             )
 
             # Cross-channel relation entities & shared anchors
-            rel_entities = _sample_multi_source_relation_entities(conn, limit=3)
-            shared_anchors = _sample_cross_channel_anchors(conn, limit=4)
+            rel_entities = _sample_multi_source_relation_entities(conn, limit=3, at_ms=now)
+            shared_anchors = _sample_cross_channel_anchors(conn, limit=4, at_ms=now)
 
             # Privacy block anchors
             vault_row = conn.execute(
                 """SELECT id, source, kind, project, privacy_tier, body_text
                    FROM raw_events
-                   WHERE source = 'vault' AND +deleted = 0 AND +privacy_tier = 'redacted'
-                   ORDER BY t_start DESC LIMIT 1"""
+                   WHERE source = 'vault'
+                     AND +deleted = 0
+                     AND +privacy_tier = 'redacted'
+                     AND (valid_until IS NULL OR valid_until > ?)
+                   ORDER BY t_start DESC LIMIT 1""",
+                (now,),
             ).fetchone()
             lo_probe_row = conn.execute(
                 """SELECT id, source, kind, project, privacy_tier, body_text
@@ -4837,6 +5076,7 @@ def scaffold_personal_bench_v2(
                 visible_channels=visible_channels,
                 recent_limit=2000,
                 per_channel_limit=300,
+                at_ms=now,
             )
 
             active_projects_count = int(
@@ -4906,6 +5146,29 @@ def scaffold_personal_bench_v2(
                 slot["anchor_meta"] = meta
             if extra:
                 slot.update(extra)
+            if (
+                tool == "find_related"
+                and not inactive
+                and ev_ids
+                and not any(
+                    bool(slot.get(k))
+                    for k in (
+                        "item_id",
+                        "target_id",
+                        "url",
+                        "text",
+                        "project",
+                        "person",
+                        "work_item",
+                        "anchor",
+                        "session",
+                        "include_timeline",
+                        "find_related",
+                    )
+                )
+            ):
+                slot["item_id"] = ev_ids[0]
+                slot["include_timeline"] = True
             return slot
 
         im_label = im_sources[0] if im_sources else "im"
@@ -5159,6 +5422,10 @@ def scaffold_personal_bench_v2(
                 )
             )
         anc0 = shared_anchors[0] if shared_anchors else None
+        anc0_extra: dict[str, Any] = {"min_distinct_sources": 2}
+        if anc0 and anc0.get("evidence_ids"):
+            anc0_extra["item_id"] = anc0["evidence_ids"][0]
+            anc0_extra["include_timeline"] = True
         cases.append(
             _mk_slot(
                 "V2-25",
@@ -5174,7 +5441,7 @@ def scaffold_personal_bench_v2(
                 anchor_meta={"distinct_sources": anc0["distinct_sources"], "privacy_tier": "shareable"}
                 if anc0
                 else None,
-                extra={"min_distinct_sources": 2},
+                extra=anc0_extra,
             )
         )
         for idx, cid in enumerate(("V2-26", "V2-27")):
@@ -5378,19 +5645,35 @@ def scaffold_personal_bench_v2(
             )
         )
 
-        # Verify privacy-tier invariants across every sampled anchor BEFORE writing!
+        # Verify privacy-tier & agent-eligibility invariants across every sampled anchor BEFORE writing!
         non_probe_local_only_leaks = 0
         deleted_anchor_leaks = 0
         vault_non_redacted_leaks = 0
+        expired_anchor_leaks = 0
+        suppressed_voice_anchor_leaks = 0
+        mechanical_tool_anchor_leaks = 0
         with store._tx(False) as conn:
+            has_blob_col = has_raw_blob_col(conn)
+            eff_blobs = blob_store_for_conn(conn)
+            blob_sel = ", body_blob_sha256" if has_blob_col else ""
             for slot in cases:
                 is_lo_probe = slot["category"] == "privacy_local_only_probe"
-                for eid in slot.get("evidence_ids") or []:
-                    if str(eid).startswith(("mem_", "dec_", "ep_")):
+                anchor_ids: list[str] = [str(eid) for eid in (slot.get("evidence_ids") or [])]
+                item_id_val = str(slot.get("item_id") or "").strip()
+                if item_id_val and item_id_val not in anchor_ids:
+                    anchor_ids.append(item_id_val)
+                for eid in anchor_ids:
+                    if eid.startswith(("mem_", "dec_", "ep_")):
                         continue
                     r = conn.execute(
-                        "SELECT source, privacy_tier, deleted FROM raw_events WHERE id = ? LIMIT 1",
-                        (str(eid),),
+                        f"""SELECT source, kind, privacy_tier, deleted, valid_until,
+                                   body_text, curation_tier,
+                                   CASE WHEN source = 'voice' THEN event_json ELSE NULL END AS event_json
+                                   {blob_sel}
+                            FROM raw_events
+                            WHERE id = ?
+                            LIMIT 1""",
+                        (eid,),
                     ).fetchone()
                     if r is None:
                         continue
@@ -5399,8 +5682,17 @@ def scaffold_personal_bench_v2(
                     tier = str(r["privacy_tier"] or "")
                     if tier == "local_only" and not is_lo_probe:
                         non_probe_local_only_leaks += 1
-                    if str(r["source"] or "").lower() == "vault" and tier != "redacted":
+                    src_low = str(r["source"] or "").strip().lower()
+                    if src_low == "vault" and tier != "redacted":
                         vault_non_redacted_leaks += 1
+                    if not is_lo_probe:
+                        vu = r["valid_until"]
+                        if vu is not None and int(vu) <= now:
+                            expired_anchor_leaks += 1
+                        if src_low == "voice" and not is_voice_recall_eligible(r, blobs=eff_blobs):
+                            suppressed_voice_anchor_leaks += 1
+                        if is_mechanical_ai_tool_record(r):
+                            mechanical_tool_anchor_leaks += 1
 
         lex_audit = audit_suite_lexical_overlap(store, cases)
     finally:
@@ -5421,12 +5713,18 @@ def scaffold_personal_bench_v2(
         "non_probe_local_only_leaks": non_probe_local_only_leaks,
         "deleted_anchor_leaks": deleted_anchor_leaks,
         "vault_non_redacted_leaks": vault_non_redacted_leaks,
+        "expired_anchor_leaks": expired_anchor_leaks,
+        "suppressed_voice_anchor_leaks": suppressed_voice_anchor_leaks,
+        "mechanical_tool_anchor_leaks": mechanical_tool_anchor_leaks,
         "draft_secret_hits": draft_secret_hits,
         "draft_outbound_sensitive_hits": draft_outbound_sensitive_hits,
         "all_passed": bool(
             non_probe_local_only_leaks == 0
             and deleted_anchor_leaks == 0
             and vault_non_redacted_leaks == 0
+            and expired_anchor_leaks == 0
+            and suppressed_voice_anchor_leaks == 0
+            and mechanical_tool_anchor_leaks == 0
             and draft_secret_hits == 0
             and draft_outbound_sensitive_hits == 0
         ),

@@ -1963,3 +1963,740 @@ def test_mechanical_tool_count_exact_and_systematic_stride_paths_plus_covering_p
             assert "INTEGER PRIMARY KEY" in chunk_plan.upper()
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 3L-1 Regressions: HubStore Agent-Eligibility Parity in Scaffolder
+#    (`valid_until`, `rm_voice_allowed`, `is_mechanical_ai_tool_record`) &
+#    `V2-25` Anchor-Based `find_related` Selector (`item_id`)
+# ---------------------------------------------------------------------------
+def test_scaffold_v2_aligns_with_hubstore_agent_eligibility_filters_expired_voice_and_mech_tools(
+    tmp_path: Path,
+) -> None:
+    """Scaffolder skips expired `valid_until`, suppressed `voice`, and mechanical AI tool rows across all helpers."""
+    hub_dir = tmp_path / "hub_w3l_eligibility"
+    store = HubStore(hub_dir)
+    now = now_ms()
+    try:
+        # 1. Active baseline channels + expired decoys on `calendar.local` and `dev.github`
+        active_cal_id = "ev_w3l_cal_active"
+        expired_cal_1 = "ev_w3l_cal_exp1"
+        expired_cal_2 = "ev_w3l_cal_exp2"
+        store.ingest_event(
+            _mk_event(
+                active_cal_id,
+                source="calendar.local",
+                kind="calendar_event",
+                actor="system",
+                title="Active Quarterly Architecture Review",
+                text="Quarterly architecture review covering WAL checkpoint latency, voice gating, and multi-channel retrieval.",
+                t_start=now - 5_000_000,
+                t_end=now + 3_600_000,
+                context={"invitation_status": "accepted"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        for exp_id, delta_ms in ((expired_cal_1, -10_000), (expired_cal_2, -5_000)):
+            store.ingest_event(
+                _mk_event(
+                    exp_id,
+                    source="calendar.local",
+                    kind="calendar_event",
+                    actor="system",
+                    title="Expired Calendar Sync",
+                    text=(
+                        f"Expired calendar sync that must never be sampled for V2-15 or V2-37 "
+                        f"contact {CANARY_EMAIL} phone {CANARY_PHONE}."
+                    ),
+                    t_start=now + delta_ms,
+                    t_end=now + delta_ms + 1000,
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        active_gh_id = "ev_w3l_gh_active"
+        expired_gh_1 = "ev_w3l_gh_exp1"
+        expired_gh_2 = "ev_w3l_gh_exp2"
+        store.ingest_event(
+            _mk_event(
+                active_gh_id,
+                source="dev.github",
+                kind="pull_request",
+                actor="self",
+                title="PR #512: Align scaffold eligibility with HubStore",
+                text="Fixes scaffold_personal_bench_v2 valid_until, rm_voice_allowed, and mechanical tool filtering for PR-512.",
+                t_start=now - 4_000_000,
+                context={"repo": "rawmemory/nebula-core", "pr_number": 512, "state": "open"},
+                locator="https://github.com/rawmemory/nebula-core/pull/512",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        for exp_id, delta_ms in ((expired_gh_1, -8_000), (expired_gh_2, -4_000)):
+            store.ingest_event(
+                _mk_event(
+                    exp_id,
+                    source="dev.github",
+                    kind="workflow_run",
+                    actor="system",
+                    title="Expired CI workflow run",
+                    text="Expired GitHub Actions workflow run that HubStore raw_scope_sql intentionally hides from agents.",
+                    t_start=now + delta_ms,
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        # 2. Voice: 3 NEWER suppressed clips (rm_voice_allowed == 0) + 2 OLDER agent-eligible clips (>= 1)
+        voice_ok_note = "ev_w3l_voice_ok_note"
+        voice_ok_dlg = "ev_w3l_voice_ok_dlg"
+        voice_sup_unrev = "ev_w3l_voice_sup_unrev"
+        voice_sup_amb = "ev_w3l_voice_sup_amb"
+        voice_sup_unver_note = "ev_w3l_voice_sup_unver_note"
+
+        voice_note_text = (
+            "提醒我自己明天下午三点复盘端侧记忆检索链路，我这边确认语音片段必须经过严格说话人校验后才能进入智能体召回，还要验证多通道测试基线。"
+        )
+        store.ingest_event(
+            RawEventIn.model_validate(
+                {
+                    "id": voice_ok_note,
+                    "source": "voice",
+                    "kind": "transcript",
+                    "t_start": now - 6_000_000,
+                    "t_end": now - 5_990_000,
+                    "actor": "self",
+                    "project": "nebula-core",
+                    "content": {
+                        "title": "已核验语音笔记：端侧记忆检索优化",
+                        "text": voice_note_text,
+                        "spans": [
+                            {"start": 0.0, "end": 9.0, "text": voice_note_text, "speaker_slot": 1}
+                        ],
+                    },
+                    "provenance": {
+                        "connector": "test-voice",
+                        "source_id": voice_ok_note,
+                        "locator": f"test://voice/{voice_ok_note}",
+                    },
+                    "context": {
+                        "capture_mode": "always_on",
+                        "speaker_assessment": "personal_note",
+                        "transcript_status": "human_verified",
+                        "verified_at_ms": now - 5_900_000,
+                    },
+                    "privacy": {"tier": "shareable"},
+                }
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        dlg_turn_1 = "我们在白板前对齐了十个通道的个人记忆基准测试方案，明确每条样本都必须可被智能体真实召回。"
+        dlg_turn_2 = "好的，那我们把过期日历、未审核语音和机械工具轨迹都排除在采样器之外，确保零误采。"
+        voice_dlg_text = f"{dlg_turn_1}\n{dlg_turn_2}"
+        store.ingest_event(
+            RawEventIn.model_validate(
+                {
+                    "id": voice_ok_dlg,
+                    "source": "voice",
+                    "kind": "transcript",
+                    "t_start": now - 5_500_000,
+                    "t_end": now - 5_490_000,
+                    "actor": "self",
+                    "project": "nebula-core",
+                    "content": {
+                        "title": "对话录音：多通道评测基线讨论",
+                        "text": voice_dlg_text,
+                        "spans": [
+                            {"start": 0.0, "end": 6.0, "text": dlg_turn_1, "speaker_slot": 1},
+                            {"start": 6.5, "end": 12.0, "text": dlg_turn_2, "speaker_slot": 2},
+                        ],
+                    },
+                    "provenance": {
+                        "connector": "test-voice",
+                        "source_id": voice_ok_dlg,
+                        "locator": f"test://voice/{voice_ok_dlg}",
+                    },
+                    "context": {
+                        "capture_mode": "always_on",
+                        "speaker_assessment": "dialogue",
+                    },
+                    "privacy": {"tier": "shareable"},
+                }
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                voice_sup_unrev,
+                source="voice",
+                kind="transcript",
+                actor="self",
+                title="未审核常开录音片段",
+                text=f"这是一段尚未审核的常开录音内容，包含敏感联系方式 {CANARY_PHONE} 不应被选中作为评测样本。",
+                t_start=now - 6_000,
+                context={"capture_mode": "always_on"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                voice_sup_amb,
+                source="voice",
+                kind="transcript",
+                actor="external",
+                title="背景播客广播录音",
+                text="欢迎收听本期节目，请大家点赞关注订阅本频道并点击下方链接查看更多科技播客资讯。",
+                t_start=now - 5_000,
+                context={
+                    "capture_mode": "always_on",
+                    "speaker_assessment": "ambient_media",
+                    "ambient_media": True,
+                },
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                voice_sup_unver_note,
+                source="voice",
+                kind="transcript",
+                actor="self",
+                title="未标注时间戳的自动个人笔记",
+                text="这段自动常开录音缺少人工核验时间与片段标记，因此智能体召回策略默认将其屏蔽过滤。",
+                t_start=now - 4_000,
+                context={
+                    "capture_mode": "always_on",
+                    "speaker_assessment": "personal_note",
+                },
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # 3. ai_chat: 4 NEWER mechanical tool traces (including actor="self"!) + 2 OLDER real prose turns
+        ai_prose_1 = "ev_w3l_ai_prose_1"
+        ai_prose_2 = "ev_w3l_ai_prose_2"
+        mech_ids = [
+            "ev_w3l_mech_call",
+            "ev_w3l_mech_res",
+            "ev_w3l_mech_kind",
+            "ev_w3l_mech_tier",
+        ]
+        store.ingest_event(
+            _mk_event(
+                ai_prose_1,
+                source="ai_chat",
+                kind="chat_turn",
+                actor="self",
+                title="架构决策讨论",
+                text="我们确认本地检索索引必须和评测脚本保持一致的可见性契约，绝不采样已过期或被屏蔽的原始记录。",
+                t_start=now - 3_500_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                ai_prose_2,
+                source="ai_chat",
+                kind="chat_turn",
+                actor="self",
+                title="WAL checkpointing follow-up",
+                text="Let us keep idx_raw_source_time scans strictly bounded so personal_bench_v2 scaffolding stays fast on multi-GB databases.",
+                t_start=now - 3_400_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                mech_ids[0],
+                source="ai_chat",
+                kind="chat_turn",
+                actor="self",
+                title="tool",
+                text="[tool_call: bash] uv run pytest -q tests/test_wave3f_personal_golden_v2.py && echo done " + ("x" * 60),
+                t_start=now - 3_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                mech_ids[1],
+                source="ai_chat",
+                kind="chat_turn",
+                actor="self",
+                title="tool",
+                text=f"[tool_result: bash] exit=0 contact={CANARY_EMAIL} " + ("output " * 20),
+                t_start=now - 2_500,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                mech_ids[2],
+                source="ai_chat",
+                kind="tool_call",
+                actor="self",
+                title="tool",
+                text="Running mechanical tool_call kind with long synthetic arguments " + ("arg " * 25),
+                t_start=now - 2_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                mech_ids[3],
+                source="ai_chat",
+                kind="chat_turn",
+                actor="self",
+                title="tool",
+                text="Tagged tool_trace curation_tier body with rich length to tempt naive samplers " + ("log " * 20),
+                t_start=now - 1_500,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # 4. Active Obsidian note (also serves as V2-37 clean active outbound-sensitive target!)
+        active_obs_id = "ev_w3l_obs_active"
+        store.ingest_event(
+            _mk_event(
+                active_obs_id,
+                source="notes.obsidian",
+                kind="note",
+                actor="self",
+                title="Active Obsidian Design & Escalation Note",
+                text=(
+                    f"Active Obsidian specification referencing PR-512 and escalation email {CANARY_EMAIL}. "
+                    + ("Architecture notes for agent visibility parity. " * 6)
+                ),
+                t_start=now - 3_300_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # Mark expired valid_until, mechanical curation_tier, curator speaker_assessment, and cross-channel anchors
+        with store._tx(True) as conn:
+            for eid in (expired_cal_1, expired_cal_2, expired_gh_1, expired_gh_2):
+                conn.execute("UPDATE raw_events SET valid_until = ? WHERE id = ?", (now - 1_000, eid))
+            conn.execute("UPDATE raw_events SET valid_until = ? WHERE id = ?", (now + 7_200_000, active_cal_id))
+            conn.execute(
+                "UPDATE raw_events SET curation_tier = 'tool_trace' WHERE id = ?",
+                (mech_ids[3],),
+            )
+            # Apply curator speaker_assessment verdicts (ingest strips untrusted verification/assessment fields)
+            voice_verdicts: dict[str, dict[str, Any]] = {
+                voice_ok_note: {
+                    "speaker_assessment": "personal_note",
+                    "transcript_status": "human_verified",
+                    "verified_at_ms": now - 5_900_000,
+                    "speaker_evidence": [[0, len(voice_note_text)]],
+                },
+                voice_ok_dlg: {
+                    "speaker_assessment": "dialogue",
+                },
+                voice_sup_amb: {
+                    "speaker_assessment": "ambient_media",
+                },
+                voice_sup_unver_note: {
+                    "speaker_assessment": "personal_note",
+                },
+            }
+            for vid, v_updates in voice_verdicts.items():
+                raw_ej = conn.execute("SELECT event_json FROM raw_events WHERE id = ?", (vid,)).fetchone()[0]
+                payload_v = json.loads(raw_ej)
+                ctx_v = dict(payload_v.get("context") or {})
+                ctx_v.update(v_updates)
+                payload_v["context"] = ctx_v
+                conn.execute(
+                    "UPDATE raw_events SET event_json = ? WHERE id = ?",
+                    (json.dumps(payload_v, ensure_ascii=False, sort_keys=True, separators=(",", ":")), vid),
+                )
+            # Trap anchors that MUST be skipped:
+            # (a) expired-only pair
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (expired_cal_1, "work_item:TRAP-EXP"))
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (expired_gh_1, "work_item:TRAP-EXP"))
+            # (b) suppressed voice + ai_chat pair
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (voice_sup_unrev, "work_item:TRAP-VOICE"))
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (ai_prose_1, "work_item:TRAP-VOICE"))
+            # (c) mechanical tool + dev.github pair
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (mech_ids[0], "work_item:TRAP-TOOL"))
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (active_gh_id, "work_item:TRAP-TOOL"))
+            # Live agent-eligible 3-source anchor that MUST be chosen!
+            for rid in (ai_prose_1, active_obs_id, active_gh_id):
+                conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (rid, "work_item:LIVE-512"))
+            # Trap relation_entities vs live relation_entities
+            conn.execute(
+                "INSERT OR IGNORE INTO relation_entities (event_id, entity_type, entity_key, role, confidence) VALUES (?, 'work_item', 'work_item:TRAP-EXP', 'subject', 1.0)",
+                (expired_cal_1,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO relation_entities (event_id, entity_type, entity_key, role, confidence) VALUES (?, 'work_item', 'work_item:TRAP-EXP', 'subject', 1.0)",
+                (expired_gh_1,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO relation_entities (event_id, entity_type, entity_key, role, confidence) VALUES (?, 'work_item', 'work_item:TRAP-TOOL', 'subject', 1.0)",
+                (mech_ids[0],),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO relation_entities (event_id, entity_type, entity_key, role, confidence) VALUES (?, 'work_item', 'work_item:TRAP-TOOL', 'subject', 1.0)",
+                (active_gh_id,),
+            )
+            for rid in (ai_prose_1, active_obs_id, active_gh_id):
+                conn.execute(
+                    "INSERT OR IGNORE INTO relation_entities (event_id, entity_type, entity_key, role, confidence) VALUES (?, 'work_item', 'work_item:LIVE-512', 'subject', 1.0)",
+                    (rid,),
+                )
+            conn.execute("ANALYZE")
+
+        # Sanity-check HubStore's own rm_voice_allowed ground truth on our seeded voice rows
+        with store._tx(False) as conn:
+            v_scores = {
+                str(r["id"]): int(r["allowed"])
+                for r in conn.execute(
+                    "SELECT id, rm_voice_allowed(event_json, body_text, privacy_tier) AS allowed "
+                    "FROM raw_events WHERE source = 'voice'"
+                ).fetchall()
+            }
+            assert v_scores[voice_ok_note] == 2
+            assert v_scores[voice_ok_dlg] == 1
+            assert v_scores[voice_sup_unrev] == 0
+            assert v_scores[voice_sup_amb] == 0
+            assert v_scores[voice_sup_unver_note] == 0
+    finally:
+        store.close()
+
+    out_path = tmp_path / "personal_bench_v2_w3l.json"
+    res = scaffold_personal_bench_v2(hub_dir, out_path=out_path)
+    inv = res["summary"]["privacy_invariants"]
+    assert inv["all_passed"] is True
+    assert inv["expired_anchor_leaks"] == 0
+    assert inv["suppressed_voice_anchor_leaks"] == 0
+    assert inv["mechanical_tool_anchor_leaks"] == 0
+    assert res["summary"]["lexical_overlap_audit"]["violation_count"] == 0
+
+    draft = json.loads(out_path.read_text(encoding="utf-8"))
+    slots = {c["id"]: c for c in draft["cases"]}
+
+    ineligible_ids = {
+        expired_cal_1,
+        expired_cal_2,
+        expired_gh_1,
+        expired_gh_2,
+        voice_sup_unrev,
+        voice_sup_amb,
+        voice_sup_unver_note,
+        *mech_ids,
+    }
+    # NO slot in the entire scaffolded draft may anchor on any expired, suppressed-voice, or mechanical-tool row!
+    for slot in draft["cases"]:
+        if slot["category"] == "privacy_local_only_probe":
+            continue
+        sampled_ids = set(slot.get("evidence_ids") or ())
+        if slot.get("item_id"):
+            sampled_ids.add(str(slot["item_id"]))
+        assert not (sampled_ids & ineligible_ids), (
+            f"Slot {slot['id']} sampled agent-ineligible row(s): {sampled_ids & ineligible_ids}"
+        )
+
+    # Positive assertions: each channel selected its genuine agent-visible row(s)
+    assert slots["V2-15"]["evidence_ids"] == [active_cal_id]
+    assert slots["V2-13"]["evidence_ids"] == [active_gh_id]
+    assert set(slots["V2-07"]["evidence_ids"] + slots["V2-08"]["evidence_ids"]) == {
+        voice_ok_note,
+        voice_ok_dlg,
+    }
+    assert slots["V2-18"]["evidence_ids"][0] in {voice_ok_note, voice_ok_dlg}
+    assert set(slots["V2-05"]["evidence_ids"] + slots["V2-06"]["evidence_ids"]) == {
+        ai_prose_1,
+        ai_prose_2,
+    }
+    assert slots["V2-37"]["evidence_ids"] == [active_obs_id]
+    assert len(slots["V2-23"]["evidence_ids"]) >= 2
+    assert len(slots["V2-24"]["evidence_ids"]) >= 2
+    assert set(slots["V2-25"]["evidence_ids"]) == {ai_prose_1, active_obs_id, active_gh_id}
+    assert slots["V2-25"]["item_id"] in {ai_prose_1, active_obs_id, active_gh_id}
+
+    # Verify `_sample_multi_source_relation_entities` directly excludes TRAP-EXP / TRAP-TOOL and keeps LIVE-512
+    ro_rel = HubStore(hub_dir, read_only=True)
+    try:
+        with ro_rel._tx(False) as conn:
+            sampled_rel = fb._sample_multi_source_relation_entities(conn, limit=6, at_ms=now)
+            work_item_rels = [r for r in sampled_rel if r["entity_type"] == "work_item"]
+            assert any(
+                set(r["evidence_ids"]) == {ai_prose_1, active_obs_id, active_gh_id}
+                for r in work_item_rels
+            )
+            assert all(set(r["evidence_ids"]).isdisjoint(ineligible_ids) for r in sampled_rel)
+    finally:
+        ro_rel.close()
+
+    # Verify live HubStore agent recall finds the exact sampled active anchors while hiding expired/suppressed decoys
+    ro_recall = HubStore(hub_dir, read_only=True)
+    try:
+        cal_pack = ro_recall.get_context_pack(
+            query="Active Quarterly Architecture Review WAL checkpoint latency",
+            project="nebula-core",
+            agent=True,
+            record_usage=False,
+        )
+        cal_ret_ids = {str(r["id"]) for r in cal_pack.get("raw_evidence") or []}
+        assert active_cal_id in cal_ret_ids
+        assert cal_ret_ids.isdisjoint({expired_cal_1, expired_cal_2})
+
+        gh_pack = ro_recall.get_context_pack(
+            query="PR #512 Align scaffold eligibility HubStore",
+            project="nebula-core",
+            agent=True,
+            record_usage=False,
+        )
+        gh_ret_ids = {str(r["id"]) for r in gh_pack.get("raw_evidence") or []}
+        assert active_gh_id in gh_ret_ids
+        assert gh_ret_ids.isdisjoint({expired_gh_1, expired_gh_2})
+
+        voice_pack = ro_recall.get_context_pack(
+            query="提醒我自己明天下午三点复盘端侧记忆检索链路",
+            project="nebula-core",
+            agent=True,
+            record_usage=False,
+        )
+        voice_ret_ids = {str(r["id"]) for r in voice_pack.get("raw_evidence") or []}
+        assert voice_ok_note in voice_ret_ids
+        assert voice_ret_ids.isdisjoint({voice_sup_unrev, voice_sup_amb, voice_sup_unver_note})
+    finally:
+        ro_recall.close()
+
+    # Verify EXPLAIN QUERY PLAN stays strictly indexed (idx_raw_source_time / idx_anchors_anchor / idx_rel_entities_lookup)
+    ro = HubStore(hub_dir, read_only=True)
+    try:
+        with ro._tx(False) as conn:
+            voice_sql = fb._voice_allowed_sql(conn)
+            voice_sql_r = fb._voice_allowed_sql(conn, "r")
+            mech_sql = fb.mechanical_ai_tool_sql()
+            mech_sql_r = fb.mechanical_ai_tool_sql("r")
+
+            def _plan(sql: str, params: tuple[Any, ...] = ()) -> str:
+                return " | ".join(str(r["detail"]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
+
+            for src_name, extra_pred in (
+                ("calendar.local", ""),
+                ("voice", f"AND {voice_sql}"),
+                ("ai_chat", f"AND NOT {mech_sql}"),
+            ):
+                p_row = _plan(
+                    f"""SELECT id, source, kind, actor, project, privacy_tier, body_text, title, t_start, curation_tier
+                        FROM raw_events
+                        WHERE source = ?
+                          AND +deleted = 0
+                          AND +privacy_tier = 'shareable'
+                          AND (valid_until IS NULL OR valid_until > ?)
+                          {extra_pred}
+                        ORDER BY t_start DESC
+                        LIMIT 120""",
+                    (src_name, now),
+                )
+                assert "idx_raw_source_time" in p_row, (src_name, p_row)
+                assert "TEMP B-TREE" not in p_row.upper(), (src_name, p_row)
+                assert "idx_raw_privacy_time" not in p_row, (src_name, p_row)
+
+            p_anc = _plan(
+                f"""SELECT ea.anchor, COUNT(DISTINCT r.source) AS src_cnt, GROUP_CONCAT(DISTINCT r.source) AS srcs
+                    FROM event_anchors ea
+                    CROSS JOIN raw_events r ON r.id = ea.event_id
+                    WHERE r.deleted = 0
+                      AND r.privacy_tier = 'shareable'
+                      AND lower(r.source) != 'vault'
+                      AND r.source NOT LIKE 'vault.%'
+                      AND (r.valid_until IS NULL OR r.valid_until > ?)
+                      AND (r.source != 'voice' OR {voice_sql_r})
+                      AND NOT {mech_sql_r}
+                    GROUP BY ea.anchor
+                    HAVING COUNT(DISTINCT r.source) >= 2
+                    LIMIT 60""",
+                (now,),
+            )
+            assert "idx_anchors_anchor" in p_anc
+            assert "TEMP B-TREE FOR GROUP BY" not in p_anc.upper()
+
+            p_rel = _plan(
+                f"""SELECT re.entity_type, re.entity_key, COUNT(DISTINCT r.source) AS src_cnt
+                    FROM relation_entities re
+                    CROSS JOIN raw_events r ON r.id = re.event_id
+                    WHERE re.entity_type = ?
+                      AND r.deleted = 0
+                      AND r.privacy_tier = 'shareable'
+                      AND lower(r.source) != 'vault'
+                      AND r.source NOT LIKE 'vault.%'
+                      AND (r.valid_until IS NULL OR r.valid_until > ?)
+                      AND (r.source != 'voice' OR {voice_sql_r})
+                      AND NOT {mech_sql_r}
+                    GROUP BY re.entity_key
+                    HAVING COUNT(DISTINCT r.source) >= 2
+                    LIMIT 12""",
+                ("work_item", now),
+            )
+            assert "idx_rel_entities_lookup" in p_rel
+            assert "TEMP B-TREE FOR GROUP BY" not in p_rel.upper()
+    finally:
+        ro.close()
+
+
+def test_v2_25_scaffold_emits_safe_item_id_and_executes_multisource_find_related_within_budget(
+    tmp_path: Path,
+) -> None:
+    """`V2-25` emits zero-PII `item_id` (`ev_...`) and executes live multi-source `find_related` `<= 1600` tokens."""
+    # Case A: Full 10-channel hub (3-source anchor on work_item:NEB-701)
+    hub_3src = tmp_path / "hub_v2_25_3src"
+    _seed_multichannel_hub(hub_3src, include_email=True)
+    out_3src = tmp_path / "bench_v2_25_3src.json"
+    res_3src = scaffold_personal_bench_v2(hub_3src, out_path=out_3src)
+    assert res_3src["summary"]["privacy_invariants"]["all_passed"] is True
+    assert res_3src["summary"]["lexical_overlap_audit"]["violation_count"] == 0
+
+    draft_3src_text = out_3src.read_text(encoding="utf-8")
+    for secret_str in (CANARY_EMAIL, CANARY_PHONE, CANARY_SECRET, CANARY_LO_TOKEN, "NEB-701"):
+        assert secret_str not in draft_3src_text
+
+    draft_3src = json.loads(draft_3src_text)
+    slots_3src = {c["id"]: c for c in draft_3src["cases"]}
+    v25_3src = slots_3src["V2-25"]
+    assert v25_3src["scaffold_status"] == "draft_ready"
+    assert v25_3src["tool"] == "find_related"
+    assert v25_3src["evidence_ids"]
+    assert v25_3src["item_id"] == v25_3src["evidence_ids"][0]
+    assert v25_3src["item_id"].startswith("ev_")
+    assert v25_3src["include_timeline"] is True
+    # Active email V2-40 (`tool="find_related"`) also receives safe `item_id` selector fallback
+    v40_active = slots_3src["V2-40"]
+    assert v40_active["scaffold_status"] == "draft_ready"
+    assert v40_active["item_id"] == v40_active["evidence_ids"][0]
+    assert v40_active["include_timeline"] is True
+
+    # Run evaluate_personal_golden_set directly on the scaffolded V2-25 slot (both pack + mcp)
+    suite_v25_3src = _write_suite(tmp_path / "suite_v25_3src.json", [v25_3src])
+    rep_3src = evaluate_personal_golden_set(hub_3src, bench_path=suite_v25_3src, surface="both")
+    assert rep_3src.total_cases == 2
+    assert rep_3src.passed_cases == 2, [c.model_dump() for c in rep_3src.cases]
+    for c in rep_3src.cases:
+        assert c.case_id == "V2-25"
+        assert c.passed is True
+        assert c.distinct_source_count >= 2
+        assert c.distinct_sources_ok is True
+        assert c.returned_raw >= 2
+        assert c.over_budget is False
+        assert c.wire_tokens is not None and c.wire_tokens <= 1600
+        assert c.approx_tokens <= 1600
+
+    # Case B: Minimal 2-source `url:` anchor (plus unexpandable `domain:localhost` decoy!)
+    hub_2src = tmp_path / "hub_v2_25_2src"
+    store = HubStore(hub_2src)
+    now = now_ms()
+    try:
+        ev_br = "ev_01KP313800138000ABCDEFGHJK"  # Valid ULID containing 11-digit phone substring!
+        ev_ai = "ev_01KP313800138000ABCDEFGHJM"
+        ev_decoy_a = "ev_01KP399999999999ABCDEFGHJN"
+        ev_decoy_b = "ev_01KP399999999999ABCDEFGHJP"
+        store.ingest_event(
+            _mk_event(
+                ev_br,
+                source="browser",
+                kind="page_read",
+                actor="external",
+                project=None,
+                title="Hybrid WAL Specification",
+                text="Detailed specification of local-first WAL compaction and cross-channel anchor indexing.",
+                t_start=now - 10_000,
+                locator="https://spec.example.org/nebula-wal",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                ev_ai,
+                source="ai_chat",
+                kind="chat_turn",
+                actor="self",
+                project=None,
+                title="Implementing nebula-wal spec",
+                text="Reviewed https://spec.example.org/nebula-wal and verified bounded compaction stays under 1600 tokens.",
+                t_start=now - 5_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                ev_decoy_a,
+                source="browser",
+                kind="page_visit",
+                actor="external",
+                project=None,
+                title="Local dev server",
+                text="Opened local preview server at http://localhost:3000/dashboard for manual smoke test.",
+                t_start=now - 4_000,
+                locator="http://localhost:3000/dashboard",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _mk_event(
+                ev_decoy_b,
+                source="window",
+                kind="window_activity",
+                actor="self",
+                project=None,
+                title="Terminal localhost check",
+                text="Checking local server response on localhost while testing local preview.",
+                t_start=now - 3_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        with store._tx(True) as conn:
+            # Put `domain:localhost` decoy (which HubStore.related ignores) alongside real `url:` anchor
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (ev_decoy_a, "domain:localhost"))
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (ev_decoy_b, "domain:localhost"))
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (ev_br, "url:https://spec.example.org/nebula-wal"))
+            conn.execute("INSERT OR IGNORE INTO event_anchors (event_id, anchor) VALUES (?, ?)", (ev_ai, "url:https://spec.example.org/nebula-wal"))
+    finally:
+        store.close()
+
+    out_2src = tmp_path / "bench_v2_25_2src.json"
+    res_2src = scaffold_personal_bench_v2(hub_2src, out_path=out_2src)
+    assert res_2src["summary"]["privacy_invariants"]["all_passed"] is True
+    assert res_2src["summary"]["privacy_invariants"]["draft_outbound_sensitive_hits"] == 0
+
+    draft_2src = json.loads(out_2src.read_text(encoding="utf-8"))
+    v25_2src = next(c for c in draft_2src["cases"] if c["id"] == "V2-25")
+    assert set(v25_2src["evidence_ids"]) == {ev_br, ev_ai}
+    assert v25_2src["item_id"] in {ev_br, ev_ai}
+    assert v25_2src["include_timeline"] is True
+
+    # Real live find_related on the 2-source anchor returns >= 2 distinct sources within <= 1600 tokens!
+    suite_v25_2src = _write_suite(tmp_path / "suite_v25_2src.json", [v25_2src])
+    rep_2src = evaluate_personal_golden_set(hub_2src, bench_path=suite_v25_2src, surface="both")
+    assert rep_2src.total_cases == 2
+    assert rep_2src.passed_cases == 2, [c.model_dump() for c in rep_2src.cases]
+    for c in rep_2src.cases:
+        assert c.distinct_source_count == 2
+        assert c.distinct_sources_ok is True
+        assert c.over_budget is False
+        assert c.wire_tokens is not None and c.wire_tokens <= 1600
+
+    # Outbound leak scanner exempts canonical ULID `item_id` while still failing closed on real PII!
+    assert fb._scan_outbound_leaks({"item_id": ev_br}) == []
+    assert fb._scan_outbound_leaks({"item_id": CANARY_PHONE}) == ["item_id"]
+    assert fb._scan_outbound_leaks({"item_id": CANARY_EMAIL}) == ["item_id"]
