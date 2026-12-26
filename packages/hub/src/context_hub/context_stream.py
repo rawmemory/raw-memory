@@ -26,6 +26,7 @@ from .store import HubStore, HubStoreError
 # Changing this contract invalidates activity pins and chat cursors, including
 # the inventory watermark. Ordinary conversational evidence stays addressable.
 TOOL_VIEW = "chat-tools-v1"
+AUTHORSHIP_VIEW = "chat-authorship-v2"
 TOOL_FIELDS = ("has_tool_calls", "has_tool_results", "tool_call_id", "tool_name", "tool_names")
 _TOOL_KINDS = {"tool_call", "tool_result", "tool_use", "function_call", "function_result"}
 
@@ -114,6 +115,15 @@ def event_stamp(row: sqlite3.Row) -> str:
     )
     if row["source"] == "ai_chat" and tool_activity(row["kind"], ctx):
         stamp = digest(TOOL_VIEW, stamp)
+    if row["source"] == "ai_chat" and (
+        row["actor"] == "subagent"
+        or (str(ctx.get("role") or "").strip().lower() == "user" and (
+            row["actor"] != "self" or str(ctx.get("origin") or "").strip().lower() == "unknown"
+        ))
+    ):
+        # Invalidate only prior attributions to uncertain speakers. Preserve
+        # the raw handle, original evidence and all withdrawal identities.
+        stamp = digest(AUTHORSHIP_VIEW, stamp)
     if row["source"] == "ai_chat" and row["kind"] == "chat_turn":
         # A citation offset is only valid against its original projection.
         return digest(CHAT_VIEW, stamp)
@@ -163,6 +173,7 @@ def role(row: sqlite3.Row, context: dict[str, Any], text: str | None) -> str:
         or context.get("parent_session_id")
         or origin in ("subagent", "automation", "tool", "hook", "cron", "system", "agent")
         or row["actor"] == "automation"
+        or (row["source"] == "ai_chat" and row["actor"] == "subagent")
     ):
         return "automation"
     if row["source"] == "voice":
@@ -188,7 +199,7 @@ def role(row: sqlite3.Row, context: dict[str, Any], text: str | None) -> str:
         if tool_activity(row["kind"], context):
             return "unknown"
         if wire_role == "user" and row["actor"] == "self":
-            if text is None:
+            if text is None or origin == "unknown":
                 return "unknown"
             if is_pseudo_self_turn(text)[0] or (row["title"] and is_pseudo_self_turn(str(row["title"]))[0]):
                 return "automation"
