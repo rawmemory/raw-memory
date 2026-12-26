@@ -2920,6 +2920,7 @@ async function reloadAll(announce) {
   if (STATE.tab === "todos") window.openWorkInventory?.();
   if (!STATE.timeline) safeRender(renderToday, "tab-today");
   try {
+    if (typeof fetch !== "function") return;
     const qs = STATE.project ? ("?project=" + encodeURIComponent(STATE.project)) : "";
     const chUrl = announce ? "/api/channels/status?refresh=true" : "/api/channels/status";
     const agUrl = announce ? "/api/agents/status?refresh=true" : "/api/agents/status";
