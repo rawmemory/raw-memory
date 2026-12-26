@@ -45,7 +45,87 @@ const ONBOARDING_STATE = {
   telemetryEnvDisabled: false,
 };
 
-const _OB_TEST_PROMPT = "请先查一下 Raw Memory：你记得我目前的偏好和正在推进的项目吗？";
+const FIRST_LOOKUP = {
+  zh: {
+    question: "请只读查询 Raw Memory。我最近明确做了什么决定？请核对原文，只举一例，附上日期、来源和一句原话。没有可核对的记录就直说，提醒我检查数据源和同步状态。无法连接时，请提示我检查助手接入。不要写入或修改记忆。",
+    title: "在手动接入的助手里试问一句",
+    copy: "复制只读问题",
+    copied: "已复制。请在助手的新对话里粘贴，确认后再发送。",
+    failed: "未能自动复制。请选中问题，按 ⌘C 或 Ctrl+C 复制。",
+    paused: "助手访问已暂停。恢复连接后再试。",
+    add: "去「记忆」手动添加",
+  },
+  en: {
+    question: "Search Raw Memory in read-only mode. What decision did I explicitly make recently? Verify one example against the original and include its date, source and a short quote. If nothing can be verified, say so and suggest checking my sources and sync status. If you cannot connect, ask me to check the agent connection. Do not write or change any memories.",
+    title: "Try this with an agent you connected",
+    copy: "Copy read-only question",
+    copied: "Copied. Paste into a new chat and review before sending.",
+    failed: "Copy failed. Select the question and press ⌘C or Ctrl+C.",
+    paused: "Agent access is paused. Resume the connection to try this.",
+    add: "Add manually in Memory",
+  },
+};
+let firstLookupLanguage = "";
+
+function firstLookupPaused() {
+  const local = typeof CONNECT_HUB_STATE !== "undefined" && CONNECT_HUB_STATE?.overview?.local;
+  return [STATE.agents, local, STATE.connectOverview?.local].some(s => s?.paused || s?.pause_recovery_required);
+}
+
+// Both entry points only copy a visible question. Saving uses the existing Memory editor.
+function renderFirstLookup(surface) {
+  const guide = surface === "onboarding";
+  const lang = firstLookupLanguage || (/^en(?:-|$)/i.test(STATE.lang || document.documentElement.lang) ? "en" : "zh");
+  const text = FIRST_LOOKUP[lang];
+  const paused = firstLookupPaused();
+  return `<div class="first-lookup" data-first-lookup="${surface}" lang="${lang}">
+    <div class="first-lookup-row">
+      <strong>${text.title}</strong>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-${guide ? "ob" : "tl"}-action="lookup-language"
+        lang="${lang === "zh" ? "en" : "zh"}">${lang === "zh" ? "English" : "中文"}</button>
+    </div>
+    <div class="first-lookup-question" tabindex="-1">${esc(text.question)}</div>
+    <div class="first-lookup-row">
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${guide ? 'data-ob-action="copy-test-prompt"' : 'data-tl-action="qs-copy-prompt"'} ${paused ? "disabled" : ""}>${text.copy}</button>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" ${guide ? 'data-ob-action="jump-tab" data-tab="memory"' : 'data-home-action="open-all-memories"'}>${text.add} →</button>
+    </div>
+    <div role="status" aria-live="polite">${paused ? text.paused : ""}</div>
+  </div>`;
+}
+
+function switchFirstLookupLanguage(btn) {
+  const box = btn.closest("[data-first-lookup]");
+  firstLookupLanguage = box.lang === "zh" ? "en" : "zh";
+  const surface = box.dataset.firstLookup;
+  box.outerHTML = renderFirstLookup(surface);
+  document.querySelector(`[data-first-lookup="${surface}"] button`)?.focus();
+}
+
+async function copyFirstLookup(btn) {
+  if (btn.getAttribute("aria-busy") === "true") return;
+  const box = btn.closest("[data-first-lookup]");
+  const text = FIRST_LOOKUP[box.lang];
+  const status = box.querySelector('[role="status"]');
+  if (firstLookupPaused()) {
+    status.textContent = text.paused;
+    return;
+  }
+  btn.setAttribute("aria-busy", "true");
+  status.textContent = "";
+  try {
+    await navigator.clipboard.writeText(text.question);
+    status.textContent = text.copied;
+  } catch (_) {
+    status.textContent = text.failed;
+    if (box.isConnected && (box.contains(document.activeElement) || document.activeElement === document.body)) {
+      const question = box.querySelector(".first-lookup-question");
+      question.focus();
+      window.getSelection()?.selectAllChildren(question);
+    }
+  } finally {
+    btn.removeAttribute("aria-busy");
+  }
+}
 
 const _OB_STEPS_META = [
   { n: 1, label: "认识 Raw Memory" },
@@ -775,9 +855,9 @@ function _bindOnboardingEvents(host) {
       } else if (act === "run-first-extract") {
         _obRunFirstExtraction();
       } else if (act === "copy-test-prompt") {
-        if (typeof _skcCopyText === "function") {
-          _skcCopyText(_OB_TEST_PROMPT, "已复制测试句 · 直接粘贴到你连接的 AI 里试试看");
-        }
+        copyFirstLookup(btn);
+      } else if (act === "lookup-language") {
+        switchFirstLookupLanguage(btn);
       } else if (act === "set-telemetry-choice") {
         if (!ONBOARDING_STATE.telemetryEnvDisabled && !ONBOARDING_STATE.telemetrySaving) {
           ONBOARDING_STATE.telemetryChanged = true;
@@ -1047,14 +1127,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
           <span class="ob-ready-badge" aria-hidden="true">✓</span>
           <div>
             <strong class="ob-ready-title">还没有可提取的记录</strong>
-            <p class="ob-ready-desc">选好数据源后，试着在对话里说一句常用偏好。同步记录后再回来整理，就能查看它的出处。</p>
-          </div>
-        </div>
-        <div class="ob-prompt-box">
-          <div class="ob-prompt-meta">有了记录后，可以问已接入的助手</div>
-          <div class="ob-prompt-row">
-            <span class="ob-prompt-text">${esc(_OB_TEST_PROMPT)}</span>
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ob-action="copy-test-prompt">一键复制测试句</button>
+            <p class="ob-ready-desc">选择有权使用的数据源，确认记录已同步后再试。也可以先跳过。</p>
           </div>
         </div>
         ${ai.loaded ? `<div class="ob-ready-foot">
@@ -1071,7 +1144,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
           <span class="ob-ready-badge" aria-hidden="true">✓</span>
           <div>
             <strong class="ob-ready-title">你的个人记忆库已就绪</strong>
-            <p class="ob-ready-desc">本机已有 ${fmtNum(Number(sum.active_memories || 0) + Number(sum.active_decisions || 0))} 条活跃记忆与决策，已接入的 AI 助手可随时按需读取。</p>
+            <p class="ob-ready-desc">本机已有 ${fmtNum(Number(sum.active_memories || 0) + Number(sum.active_decisions || 0))} 条活跃记忆与决策。手动连接的本机助手可检索允许的记录。</p>
           </div>
         </div>
       </div>
@@ -1176,13 +1249,13 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="rescan-agent-memories">查找可导入的记忆</button>
       </div>` : ""}
       ${previewHtml}
+      ${renderFirstLookup("onboarding")}
       ${autostartHtml}
       ${telemetryHtml}
     `,
     footHtml: `
       <div style="display:flex;gap:8px;align-items:center;">
         <button type="button" class="md-btn md-btn--outlined" data-ob-action="go-step" data-step="3">← 上一步</button>
-        ${!isBlankEnvironment ? `<button type="button" class="md-btn md-btn--outlined" data-ob-action="copy-test-prompt">复制测试句</button>` : ""}
       </div>
       <button type="button" class="md-btn ${finishBtnClass}" data-ob-action="finish" ${ONBOARDING_STATE.telemetrySaving ? "disabled" : ""}>${ONBOARDING_STATE.telemetrySaving ? "正在保存…" : finishBtnLabel}</button>
     `,

@@ -548,8 +548,84 @@ async function runScenario(opts) {
     await tick(50);
   }
   if (opts.clickCopyPrompt && hasTestPromptBtn) {
-    obEl.querySelector('[data-ob-action="copy-test-prompt"]').click();
-    await tick(20);
+    const assert = require('node:assert/strict');
+    const requests = [], tabs = [];
+    w.fetch = async (url) => { requests.push(String(url)); return { ok: false }; };
+    w.switchTab = tab => tabs.push(tab);
+    const doc = w.document;
+    const question = host => host.querySelector('.first-lookup-question').textContent;
+    const status = host => host.querySelector('.first-lookup [role=status]').textContent;
+    const copy = () => obEl.querySelector('[data-ob-action="copy-test-prompt"]');
+    const lang = () => obEl.querySelector('[data-ob-action="lookup-language"]');
+    const zh = question(obEl);
+    assert.equal(obEl.querySelectorAll('.first-lookup').length, 1);
+    assert.equal(copiedTexts.length, 0);
+    copy().focus();
+    copy().click();
+    copy().click(); // Ignore duplicate activation while the clipboard promise is pending.
+    await tick(0);
+    assert.deepEqual(copiedTexts, [zh]);
+    assert.match(status(obEl), /已复制.*确认后再发送/);
+    assert.equal(doc.activeElement, copy());
+    lang().click();
+    assert.equal(doc.activeElement, lang());
+    assert.equal(status(obEl), '');
+    const en = question(obEl);
+    copy().click();
+    await tick(0);
+    assert.deepEqual(copiedTexts, [zh, en]);
+    assert.match(status(obEl), /Copied.*before sending/);
+    lang().click();
+    w.navigator.clipboard.writeText = async () => { throw Error('Denied'); };
+    copy().click();
+    await tick(0);
+    assert.match(status(obEl), /未能自动复制/);
+    assert.equal(w.getSelection().toString(), zh);
+    const state = w.eval('STATE');
+    state.agents.paused = true;
+    copy().click();
+    assert.match(status(obEl), /已暂停/);
+    w.renderOnboardingOverlay();
+    assert.equal(copy().disabled, true);
+    state.agents.paused = false;
+    obEl.querySelector('.first-lookup [data-tab=memory]').click();
+    assert.deepEqual(tabs, ['memory']);
+    assert.equal(w.eval('ONBOARDING_STATE.returnStep'), 4);
+
+    // Reuse the actual Today event delegation. An unsuccessful install cannot show success
+    // on behalf of a different, already connected client.
+    const home = doc.getElementById('tab-today');
+    w.localStorage.removeItem('rawmemory_quickstart_dismissed_v1');
+    w._bindTodayActions(home);
+    w.renderToday = () => { home.innerHTML = w.renderQuickStartCard(); };
+    w.installAgentClient = async () => {};
+    state.agents = { connected_count: 0, clients: [] };
+    w.renderToday();
+    assert.equal(home.querySelector('.qs-badge-req').textContent, '可选');
+    assert.equal(home.querySelector('.first-lookup'), null);
+    state.agents = { connected_count: 1, clients: [{ id: 'first', connected: true }] };
+    await w.quickStartInstallAgent('second', 'Second');
+    assert.equal(home.querySelector('.first-lookup'), null);
+    w.installAgentClient = async id => state.agents.clients.push({id, connected: true});
+    await w.quickStartInstallAgent('second', 'Second');
+    assert.equal(question(home), zh);
+    const todayCopy = home.querySelector('[data-tl-action="qs-copy-prompt"]');
+    let finish;
+    w.navigator.clipboard.writeText = t => new Promise(resolve => { finish = resolve; assert.equal(t, zh); });
+    todayCopy.click();
+    home.querySelector('[data-tl-action="lookup-language"]').click();
+    finish();
+    await tick(0);
+    assert.equal(question(home), en);
+    assert.equal(status(home), ''); // A late copy completion belongs to the previous language.
+    home.querySelector('.first-lookup [data-home-action="open-all-memories"]').click();
+    w.eval('CONNECT_HUB_STATE.tab = "remote"');
+    home.querySelector('[data-home-action="chub-open-agents"]').click();
+    assert.equal(w.eval('CONNECT_HUB_STATE.tab'), 'local');
+    assert.deepEqual(tabs, ['memory', 'memory', 'agents']);
+    state.agents.pause_recovery_required = true;
+    assert.equal(w.renderQuickStartCard(), '');
+    assert.deepEqual(requests, []);
   }
   w.closeOnboardingOverlay(false);
   dom.window.close();
@@ -692,8 +768,13 @@ async function runScenario(opts) {
     assert blk["hasReadyCard"] is True
     assert blk["hasDiscoverErrorCard"] is False
     assert blk["hasTestPromptBtn"] is True
-    assert len(blk["copiedTexts"]) == 1
-    assert "Raw Memory" in blk["copiedTexts"][0]
+    zh, en = blk["copiedTexts"]
+    assert all(x in zh for x in ("只读查询 Raw Memory", "核对原文", "日期、来源和一句原话", "数据源和同步状态", "无法连接", "不要写入"))
+    assert all(x in en for x in ("read-only", "original", "date, source", "sync status", "cannot connect", "Do not write"))
+    guide = (repo_root / "docs" / "AGENT_INSTALL.md").read_text(encoding="utf-8")
+    assert zh in guide and en in guide
+    assert "记住" not in zh and "remember" not in en.lower()
+    assert "Remember that I prefer concise replies" not in guide
 
     # Step 4 Discovery Error surfaces retry card instead of falsely claiming machine is blank
     derr = out["discoverErrorScenario"]

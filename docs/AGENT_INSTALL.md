@@ -409,7 +409,7 @@ Apply the user's preference from Step 6:
 
 Check consolidation health anytime via `"$RM_BIN/raw-memory" dream-status`, and explain the **3 effortless ongoing habits** to the user in plain language:
 
-1. **In everyday chats**: Just say *"remember this / 记住"* for lasting habits or decisions, or *"what did we decide last time / 上次我们怎么定的"* — your Agent recalls and updates memory automatically.
+1. **In everyday chats**, ask *"what did we decide last time / 上次我们怎么定的"* to look something up. To save a real preference or decision, explicitly ask a write-enabled agent to *"remember this / 记住"*.
 2. **30-second daily review (`Today` / `今天`)**: Glance at newly remembered items in `Raw Memory.app` (`http://127.0.0.1:8765/`), approve with 1 click, or edit/forget anything inline.
 3. **Zero clutter over time**: Newer decisions cleanly supersede outdated ones, and you can say **"整理一下我的记忆 / consolidate my memory"** anytime to prune duplicates and keep `MEMORY.md` under 200 lines.
 
@@ -422,9 +422,10 @@ For a sample-only setup, report the sample and source check, the selected client
 Finish with a crisp, welcoming handoff in the user's language:
 
 1. **Confirm the installed mode.** For CLI Skill, refresh skills or open a new session if needed. For Lite MCP (3 tools) or Compact MCP (7 tools), reload the client if necessary and confirm the expected tools are visible. Report any pending check.
-2. **2 Fun First Questions to Try Immediately**:
-   - *"What projects have I been focusing on recently, and what habits should you keep in mind?"* / *"我最近主要在忙哪些项目？你平时和我协作要注意哪些习惯？"*
-   - *"Remember that I prefer concise replies and always verify changes with tests."* / *"记住：以后回复尽量简洁直接，改完代码前都要先跑测试验证。"*
+2. **Offer one optional read-only question in the user's language.** Let the user paste it into a new chat with the agent they connected. Never send it for them or invent a preference to save.
+   - *"请只读查询 Raw Memory。我最近明确做了什么决定？请核对原文，只举一例，附上日期、来源和一句原话。没有可核对的记录就直说，提醒我检查数据源和同步状态。无法连接时，请提示我检查助手接入。不要写入或修改记忆。"*
+   - *"Search Raw Memory in read-only mode. What decision did I explicitly make recently? Verify one example against the original and include its date, source and a short quote. If nothing can be verified, say so and suggest checking my sources and sync status. If you cannot connect, ask me to check the agent connection. Do not write or change any memories."*
+   - The copy button does not submit the question. To save a real preference yourself, open Workbench → 记忆 (Memory) → 记一条.
 3. **Workbench Quick Links & Auto-Start**:
    - Daily overview & review: `http://127.0.0.1:8765/#today`
    - Personal & project memory: `http://127.0.0.1:8765/#memory`

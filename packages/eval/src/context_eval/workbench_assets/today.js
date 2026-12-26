@@ -1,6 +1,5 @@
 // ==================== First-Run 2-Step Quick Start Card ====================
 const QUICKSTART_DISMISS_KEY = "rawmemory_quickstart_dismissed_v1";
-const QUICKSTART_SAMPLE_PROMPT = "请帮我记住：以后回复尽量简洁直接，优先使用我当前项目已有的技术栈。";
 
 function isQuickStartDismissed() {
   try {
@@ -24,31 +23,17 @@ async function quickStartInstallAgent(clientId, name) {
   renderToday();
   try {
     await installAgentClient(clientId, name);
-    STATE.quickStartJustConnected = true;
+    const clients = STATE.agents?.clients;
+    STATE.quickStartJustConnected = Array.isArray(clients) && clients.some(c => c.id === clientId && c.connected);
   } finally {
     STATE.quickStartBusyId = null;
     renderToday();
   }
 }
 
-async function copyQuickStartPrompt() {
-  try {
-    await navigator.clipboard.writeText(QUICKSTART_SAMPLE_PROMPT);
-    showToast("已复制测试句 · 直接粘贴到你的 AI 对话里试试看");
-  } catch (_) {
-    showToast("请手动选中下方测试句复制");
-  }
-}
-
 function _isQuickStartVisible() {
-  if (isQuickStartDismissed()) return false;
+  if (isQuickStartDismissed() || firstLookupPaused()) return false;
   const ag = STATE.agents;
-  const connectPaused = Boolean(
-    (ag && ag.paused)
-    || (typeof CONNECT_HUB_STATE !== "undefined" && CONNECT_HUB_STATE && CONNECT_HUB_STATE.overview && CONNECT_HUB_STATE.overview.local && CONNECT_HUB_STATE.overview.local.paused)
-    || (STATE.connectOverview && STATE.connectOverview.local && STATE.connectOverview.local.paused)
-  );
-  if (connectPaused) return false;
   const connectedCount = (ag && ag.connected_count) || 0;
   const justConnected = Boolean(STATE.quickStartJustConnected && connectedCount > 0);
   if (!ag || (connectedCount > 0 && !justConnected)) return false;
@@ -77,10 +62,10 @@ function renderQuickStartCard() {
           ${displayClients.map(c => {
             const busy = STATE.quickStartBusyId === c.id;
             const metaText = c.connected
-              ? "已接入 · 重启客户端即可使用"
+              ? "请在新对话中验证"
               : (c.installed ? "本机已检测到" : "支持一键写入配置");
             const actionBtn = c.connected
-              ? `<span class="chip ok">✓ 已接入</span>`
+              ? `<span class="chip ok">✓ 已配置</span>`
               : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" ${busy ? "disabled" : ""} data-tl-action="qs-install" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">${busy ? "接入中…" : "一键接入"}</button>`;
             return `
               <div class="qs-client-row ${c.connected ? "connected" : ""}">
@@ -97,20 +82,10 @@ function renderQuickStartCard() {
 
   const handshakeBanner = hs
     ? `<div class="mem-fb-note ${hs.ok ? "ok" : "bad"}" style="margin-top:0;">
-         <strong>${hs.ok ? "✓ MCP 握手通过" : "✕ MCP 握手异常"}</strong>
+         <strong>${hs.ok ? "✓ 上次本机 MCP 握手通过" : "✕ 上次本机 MCP 握手异常"}</strong>
          ${hs.ok
            ? `<span>· ${fmtNum(hs.tool_count || 0)} 个工具就绪 · ${hs.latency_ms} ms</span>`
            : `<span>· ${esc(hs.error || "")}</span> <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="margin-left:auto;" data-tl-action="qs-report">一键上报</button>`}
-       </div>`
-    : "";
-
-  const promptBoxHtml = connectedCount > 0
-    ? `<div class="qs-prompt-box">
-         <span><strong>试试看：</strong>在刚接入的 AI 里发送「<code>${esc(QUICKSTART_SAMPLE_PROMPT)}</code>」</span>
-         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-copy-prompt">复制测试句</button>
-           <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${STATE.agentsTesting ? "disabled" : ""} data-tl-action="qs-test-handshake">${STATE.agentsTesting ? "测试中…" : "⚡ 测试握手"}</button>
-         </div>
        </div>`
     : "";
 
@@ -122,9 +97,9 @@ function renderQuickStartCard() {
             <span class="dot ok"></span>
             <span>本地引擎运行中 · 云端助手可能将检索片段发给模型服务商</span>
           </div>
-          <div class="qs-title">${connectedCount > 0 ? "本机助手已连接" : "选择要连接的本机助手"}</div>
+          <div class="qs-title">${connectedCount > 0 ? "本机助手已配置" : "选择要连接的本机助手"}</div>
           <div class="qs-sub">${connectedCount > 0
-            ? "按提示重启助手后，可在新对话里查找记录并核对原文。发送下方示例会请求保存一条偏好。"
+            ? "按提示重启助手，在新对话里粘贴下方问题。复制不会自动发送。"
             : "开启采集不会自动接入助手。手动连接后，助手可检索符合条件的新记录。"}</div>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-tl-action="qs-dismiss">${connectedCount > 0 ? "完成，进入工作台" : "稍后再说"}</button>
@@ -134,11 +109,11 @@ function renderQuickStartCard() {
         <div class="qs-step-head">
           <span class="qs-num ${connectedCount > 0 ? "ok" : ""}">${connectedCount > 0 ? "✓" : "1"}</span>
           <span class="qs-step-title">连上你常用的 AI 客户端</span>
-          <span class="qs-badge-req">${connectedCount > 0 ? `已连 ${connectedCount} 个` : "唯一必做 · 10 秒"}</span>
-          <button type="button" class="md-btn md-btn--text md-btn--compact" style="margin-left:auto;" data-tl-action="qs-open-agents">手动配置 / 查看详情 →</button>
+          <span class="qs-badge-req">${connectedCount > 0 ? `已配置 ${connectedCount} 个` : "可选"}</span>
+          <button type="button" class="md-btn md-btn--text md-btn--compact" style="margin-left:auto;" data-home-action="chub-open-agents" data-chub-tab="local">${connectedCount > 0 ? "查看连接与测试" : "手动配置 / 查看详情"} →</button>
         </div>
         ${clientsHtml}
-        ${promptBoxHtml}
+        ${connectedCount > 0 ? renderFirstLookup("today") : ""}
         ${handshakeBanner}
       </div>
 
@@ -4362,13 +4337,11 @@ function _bindTodayActions(host) {
       const errMsg = (STATE.agentsTest && STATE.agentsTest.handshake && STATE.agentsTest.handshake.error) || "未知错误";
       openFeedbackModal({ category: "bug", prefill: "新手引导 MCP 握手异常：" + errMsg });
     } else if (act === "qs-copy-prompt") {
-      copyQuickStartPrompt();
-    } else if (act === "qs-test-handshake") {
-      runAgentHandshakeTest();
+      copyFirstLookup(btn);
+    } else if (act === "lookup-language") {
+      switchFirstLookupLanguage(btn);
     } else if (act === "qs-dismiss") {
       dismissQuickStart();
-    } else if (act === "qs-open-agents") {
-      switchTab("agents");
     } else if (act === "qs-open-channel") {
       switchTab("channels", btn.dataset.channel || "");
     } else if (act === "qs-open-market") {
