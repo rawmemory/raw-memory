@@ -1,6 +1,9 @@
 // ==================== View 2: Vault (Simple Per-Item Direct-Use vs Confirm-Required Controls) ====================
 let _VAULT_OWNER_TOKEN = "";
 let _VAULT_POLL_TIMER = null;
+let _VAULT_POLL_IN_FLIGHT = false;
+let _VAULT_POLL_VIS_HANDLER = null;
+let _vaultLoadLocalSeq = 0;
 let _VAULT_AUDIT_ROWS = null;
 let _VAULT_AUDIT_SHOW_PREVIEW = false;
 let _VAULT_EDITING_REC = null;
@@ -43,6 +46,29 @@ const _VAULT_DEFAULT_PRESETS_BY_TYPE = {
 };
 
 const _VAULT_ACCEPT_FILES = "image/jpeg,image/png,image/webp,image/heic,image/heif,application/pdf";
+
+function _clearVaultOwnerToken() {
+  _VAULT_OWNER_TOKEN = "";
+}
+
+async function _vaultFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  const res = await fetch(url, opts);
+  if (!res || !res.ok) {
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? String(body.detail || body.error || body.message)
+      : "";
+    const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${detail}` : `HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}
 
 function _vaultOwnerHeaders() {
   const h = { "Content-Type": "application/json" };
@@ -154,34 +180,49 @@ function _stopVaultPoll() {
     clearInterval(_VAULT_POLL_TIMER);
     _VAULT_POLL_TIMER = null;
   }
+  _VAULT_POLL_IN_FLIGHT = false;
+  if (_VAULT_POLL_VIS_HANDLER && typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", _VAULT_POLL_VIS_HANDLER);
+    _VAULT_POLL_VIS_HANDLER = null;
+  }
 }
 
 function _ensureVaultPoll() {
   if (_VAULT_POLL_TIMER) return;
-  _VAULT_POLL_TIMER = setInterval(async () => {
+  const tick = async () => {
     if (STATE.tab !== "vault") {
       _stopVaultPoll();
       return;
     }
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (_VAULT_POLL_IN_FLIGHT) return;
+    _VAULT_POLL_IN_FLIGHT = true;
     try {
+      const reqOpts = { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" };
       const [r, pairSt, apiKeyRes] = await Promise.all([
-        fetch("/api/vault/requests?status=pending&limit=20", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(x => x.json()),
-        fetch("/api/vault/extension/pair/status", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(x => x.json()).catch(() => null),
-        fetch("/api/vault/api-key/proposals", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(x => x.json()).catch(() => null),
+        _vaultFetchJson("/api/vault/requests?status=pending&limit=20", reqOpts),
+        _vaultFetchJson("/api/vault/extension/pair/status", reqOpts).catch(() => null),
+        _vaultFetchJson("/api/vault/api-key/proposals", reqOpts).catch(() => null),
       ]);
-      if (!STATE.vault) return;
+      if (!STATE.vault || STATE.tab !== "vault") return;
+      if (!r || !Array.isArray(r.requests)) return;
       const prevIds = (STATE.vault.pending_requests || []).map(x => x.id).join(",");
-      const nextList = r.requests || [];
+      const nextList = r.requests;
       const nextIds = nextList.map(x => x.id).join(",");
-      const prevPairs = ((STATE.vault.extension_pairing && STATE.vault.extension_pairing.pending) || []).map(x => x.pair_id).join(",");
-      const nextPairs = ((pairSt && pairSt.pending) || []).map(x => x.pair_id).join(",");
-      const prevProps = (STATE.vault.api_key_proposals || []).map(x => `${x.proposal_id}:${x.dedup_status}`).join(",");
-      const nextPropList = (apiKeyRes && Array.isArray(apiKeyRes.proposals)) ? apiKeyRes.proposals : (STATE.vault.api_key_proposals || []);
+      const curPairList = (STATE.vault.extension_pairing && Array.isArray(STATE.vault.extension_pairing.pending))
+        ? STATE.vault.extension_pairing.pending
+        : [];
+      const nextPairList = (pairSt && Array.isArray(pairSt.pending)) ? pairSt.pending : curPairList;
+      const prevPairs = curPairList.map(x => x.pair_id).join(",");
+      const nextPairs = nextPairList.map(x => x.pair_id).join(",");
+      const curPropList = Array.isArray(STATE.vault.api_key_proposals) ? STATE.vault.api_key_proposals : [];
+      const nextPropList = (apiKeyRes && Array.isArray(apiKeyRes.proposals)) ? apiKeyRes.proposals : curPropList;
+      const prevProps = curPropList.map(x => `${x.proposal_id}:${x.dedup_status}`).join(",");
       const nextProps = nextPropList.map(x => `${x.proposal_id}:${x.dedup_status}`).join(",");
       if (prevIds !== nextIds || prevPairs !== nextPairs || prevProps !== nextProps) {
         STATE.vault.pending_requests = nextList;
         STATE.vault.pending_requests_count = nextList.length;
-        if (pairSt) STATE.vault.extension_pairing = pairSt;
+        if (pairSt && Array.isArray(pairSt.pending)) STATE.vault.extension_pairing = pairSt;
         if (apiKeyRes && Array.isArray(apiKeyRes.proposals)) {
           STATE.vault.api_key_proposals = nextPropList;
         }
@@ -189,28 +230,51 @@ function _ensureVaultPoll() {
         if (STATE.vault.unlocked && !_needsVaultOwnerReauth(STATE.vault)) await loadAutofillPreview();
       }
     } catch (_) {
-      // Quiet poll failure
+      // Quiet poll failure: preserve last-good STATE.vault and pending_requests.
+    } finally {
+      _VAULT_POLL_IN_FLIGHT = false;
     }
-  }, 4500);
+  };
+  _VAULT_POLL_TIMER = setInterval(() => { tick(); }, 4500);
+  if (typeof document !== "undefined") {
+    _VAULT_POLL_VIS_HANDLER = () => {
+      if (!document.hidden && STATE.tab === "vault") tick();
+    };
+    document.addEventListener("visibilitychange", _VAULT_POLL_VIS_HANDLER);
+  }
 }
 
 async function loadVault() {
-  const [statusData] = await Promise.all([
-    fetch("/api/vault/status", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }).then(r => r.json()),
-    _refreshVaultNativeCaps(),
-  ]);
-  if (statusData && statusData.owner_session_valid === false) {
-    _VAULT_OWNER_TOKEN = "";
+  const seq = typeof _nextReqSeq === "function" ? _nextReqSeq("vault") : ++_vaultLoadLocalSeq;
+  try {
+    const [statusData] = await Promise.all([
+      _vaultFetchJson("/api/vault/status", { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" }),
+      _refreshVaultNativeCaps(),
+    ]);
+    const isLatest = typeof _isLatestReqSeq === "function" ? _isLatestReqSeq("vault", seq) : (seq === _vaultLoadLocalSeq);
+    if (!isLatest) return;
+    if (!statusData || typeof statusData !== "object") return;
+    if (statusData.owner_session_valid === false) {
+      _VAULT_OWNER_TOKEN = "";
+    }
+    STATE.vault = statusData;
+    if (!STATE.vault || !STATE.vault.unlocked || _needsVaultOwnerReauth(STATE.vault)) {
+      _VAULT_DISCOVERY_STATE = null;
+      _vaultDiscoverySeq += 1;
+    }
+    if (typeof renderNav === "function") renderNav();
+    renderVault();
+    if (STATE.vault.unlocked && !_needsVaultOwnerReauth(STATE.vault)) await loadAutofillPreview();
+    if (STATE.tab === "vault") _ensureVaultPoll();
+  } catch (err) {
+    console.error(err);
+    if (STATE.tab === "vault") {
+      if (typeof showToast === "function") {
+        showToast("资料库状态暂时繁忙，已保留当前视图，请稍后重试");
+      }
+      _ensureVaultPoll();
+    }
   }
-  STATE.vault = statusData;
-  if (!STATE.vault || !STATE.vault.unlocked || _needsVaultOwnerReauth(STATE.vault)) {
-    _VAULT_DISCOVERY_STATE = null;
-    _vaultDiscoverySeq += 1;
-  }
-  if (typeof renderNav === "function") renderNav();
-  renderVault();
-  if (STATE.vault.unlocked && !_needsVaultOwnerReauth(STATE.vault)) await loadAutofillPreview();
-  if (STATE.tab === "vault") _ensureVaultPoll();
 }
 
 function _vaultLockIconSvg(directUse, size = 14) {
@@ -2320,15 +2384,54 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
             const st = r ? r.status : 0;
             throw new Error(st === 403 ? "当前窗口未通过主人身份验证，请重新解锁后查看。" : `无法加载预览（HTTP ${st || "网络错误"}）`);
           }
+          const respCt = (typeof _getResponseHeader === "function" ? _getResponseHeader(r, "Content-Type") : (r.headers && typeof r.headers.get === "function" ? String(r.headers.get("content-type") || "") : ""))
+            .split(";")[0]
+            .trim()
+            .toLowerCase();
+          if (respCt && respCt !== "application/pdf") {
+            throw new Error(`该附件类型为 ${respCt}（非 PDF），为保障安全已禁止内嵌预览，请点击上方「下载原件」在本地查看。`);
+          }
           return r.blob();
         })
-        .then(blob => {
+        .then(async blob => {
           if (!blob || previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault) || modal.classList.contains("hidden")) return;
-          const objUrl = _createTrackedObjectUrl(blob);
-          if (!objUrl) return;
+          const blobType = String(blob.type || "").split(";")[0].trim().toLowerCase();
+          if (blobType !== "application/pdf") {
+            throw new Error(`该附件类型为 ${blobType || "未知类型"}（非 PDF），为保障安全已禁止内嵌预览，请点击上方「下载原件」在本地查看。`);
+          }
+          if (typeof blob.size === "number") {
+            if (blob.size < 5) {
+              throw new Error("附件内容不是有效的 PDF 文档，已禁止内嵌预览，请下载原件查看。");
+            }
+            if (typeof blob.slice === "function") {
+              const head = blob.slice(0, 5);
+              if (head && typeof head.arrayBuffer === "function") {
+                const bytes = new Uint8Array(await head.arrayBuffer());
+                if (
+                  bytes.length < 5
+                  || bytes[0] !== 0x25
+                  || bytes[1] !== 0x50
+                  || bytes[2] !== 0x44
+                  || bytes[3] !== 0x46
+                  || bytes[4] !== 0x2d
+                ) {
+                  throw new Error("附件文件头校验未通过 PDF 格式，已禁止内嵌预览，请下载原件查看。");
+                }
+              }
+            }
+          }
+          if (previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault) || modal.classList.contains("hidden")) return;
+          const safeBlob = (typeof Blob === "function" && blob instanceof Blob)
+            ? new Blob([blob], { type: "application/pdf" })
+            : blob;
+          const objUrl = _createTrackedObjectUrl(safeBlob);
+          if (!objUrl || !/^blob:/i.test(objUrl)) return;
           if (_vaultModalBlobUrl && _vaultModalBlobUrl !== objUrl) _revokeTrackedObjectUrl(_vaultModalBlobUrl);
           _vaultModalBlobUrl = objUrl;
-          body.innerHTML = `<iframe id="previewModalFrame" src="${esc(objUrl)}" title="${esc(filename)}"></iframe>`;
+          // Note: `sandbox` is intentionally omitted here because Chromium/WebKit disable built-in PDF
+          // viewers inside sandboxed iframes; safety is enforced above via strict `application/pdf`
+          // Content-Type + `%PDF-` magic-byte verification and explicit typed Blob re-wrapping.
+          body.innerHTML = `<iframe id="previewModalFrame" src="${esc(objUrl)}" title="${esc(filename)}" referrerpolicy="no-referrer"></iframe>`;
         })
         .catch((err) => {
           if (previewSeq !== _vaultPreviewSeq || epoch !== _vaultUrlEpoch || modal.classList.contains("hidden")) return;
@@ -2652,13 +2755,18 @@ async function loadVaultAudit() {
   STATE.showVaultForm = false;
   _VAULT_EDITING_REC = null;
   _VAULT_AUDIT_SHOW_PREVIEW = false;
-  const r = await fetch("/api/vault/audit?limit=40", {
-    headers: _vaultOwnerAuthHeaders(),
-    credentials: "same-origin",
-  }).then(x => x.json());
-  _VAULT_AUDIT_ROWS = r.audit || [];
-  renderVault();
-  if (STATE.vault?.unlocked) await loadAutofillPreview();
+  try {
+    const r = await _vaultFetchJson("/api/vault/audit?limit=40", {
+      headers: _vaultOwnerAuthHeaders(),
+      credentials: "same-origin",
+    });
+    _VAULT_AUDIT_ROWS = Array.isArray(r && r.audit) ? r.audit : [];
+    renderVault();
+    if (STATE.vault?.unlocked) await loadAutofillPreview();
+  } catch (err) {
+    console.error(err);
+    showToast("加载审计日志失败：" + _localizeVaultError(err && (err.detail || err.message)));
+  }
 }
 
 function _lookupSubjectFieldEntries(subjectId, fieldKey) {
@@ -3344,10 +3452,16 @@ async function dismissVaultApiKeyProposal(proposalId) {
 }
 
 async function syncVaultReceipts() {
-  const res = await fetch("/api/vault/sync-receipts", {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-  }).then(r => r.json());
-  showToast(`已同步脱敏索引 · 新增 ${res.created || 0} 条，已有 ${res.existing || 0} 条`);
+  try {
+    const res = await _vaultFetchJson("/api/vault/sync-receipts", {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      maxRetries: 1,
+    });
+    showToast(`已同步脱敏索引 · 新增 ${res.created || 0} 条，已有 ${res.existing || 0} 条`);
+  } catch (err) {
+    console.error(err);
+    showToast("同步脱敏索引失败：" + _localizeVaultError(err && (err.detail || err.message)));
+  }
 }
