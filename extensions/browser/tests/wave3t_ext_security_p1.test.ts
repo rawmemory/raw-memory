@@ -573,12 +573,13 @@ describe('P1-3: Content-Script Message Boundary (GET_RELATED, REVOKE_EVENT, isPr
     );
   });
 
-  it('hardens isPrivilegedDesktopSender against falsy sender.id, foreign IDs, missing/non-popup URLs, and strips tokens', async () => {
+  it('hardens isPrivilegedDesktopSender against falsy sender.id, foreign IDs, missing/non-popup URLs, and blocks GET_STATUS', async () => {
     const { env } = await setupBackgroundEnv({
       ownerToken: 'owner_secret_tok',
       vaultExtensionToken: 'vault_secret_tok',
     });
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
 
     const untrustedSenders: chrome.runtime.MessageSender[] = [
       {},
@@ -598,6 +599,7 @@ describe('P1-3: Content-Script Message Boundary (GET_RELATED, REVOKE_EVENT, isPr
 
     for (const badSender of untrustedSenders) {
       for (const msg of [
+        { type: 'GET_STATUS' },
         { type: 'SAVE_CONFIG', patch: { enabled: false } },
         { type: 'BLOCK_DOMAIN', domain: 'docs.example' },
         { type: 'FLUSH_SPOOL' },
@@ -607,10 +609,8 @@ describe('P1-3: Content-Script Message Boundary (GET_RELATED, REVOKE_EVENT, isPr
       ]) {
         expect(await env.dispatchMessage(msg, badSender)).toEqual({ ok: false, error: 'forbidden' });
       }
-      const status = await env.dispatchMessage({ type: 'GET_STATUS' }, badSender);
-      expect((status.settings as Record<string, unknown>).ownerToken).toBe('');
-      expect((status.settings as Record<string, unknown>).vaultExtensionToken).toBe('');
     }
+    expect(fetchSpy).not.toHaveBeenCalled();
 
     // Genuine extension popup sender succeeds and retains settings
     const popupSender: chrome.runtime.MessageSender = {

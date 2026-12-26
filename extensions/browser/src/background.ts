@@ -73,6 +73,12 @@ const VAULT_GRANTS_FETCH_TIMEOUT_MS = 3_000;
 const VAULT_PAIR_STATUS_TIMEOUT_MS = 3_000;
 const VAULT_PAIR_START_TIMEOUT_MS = 4_000;
 const VAULT_REDEEM_FETCH_TIMEOUT_MS = 5_000;
+export const PAIR_CLAIM_POLL_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000] as const;
+export const PAIR_CLAIM_POLL_MAX_ATTEMPTS = 12;
+export const PAIR_CLAIM_POLL_MAX_DURATION_MS = 180_000;
+export const VAULT_NAV_ORIGIN_COOLDOWN_MS = 8_000;
+export const VAULT_NAV_GLOBAL_COOLDOWN_MS = 2_000;
+const MAX_VAULT_NAV_COOLDOWN_ORIGINS = 128;
 
 function loopbackTimeoutSignal(ms: number): AbortSignal | undefined {
   return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
@@ -82,6 +88,7 @@ function loopbackTimeoutSignal(ms: number): AbortSignal | undefined {
 
 export interface BlindFillPollOptions {
   bypassCooldown?: boolean;
+  navigationTriggered?: boolean;
   nowMs?: number;
 }
 
@@ -103,11 +110,79 @@ let windowFocused = false;
 let lastFocusedWindowId: number | null = null;
 let userActive = false;
 let pairClaimTimer: ReturnType<typeof setTimeout> | null = null;
+let pairClaimPollAttempt = 0;
+let pairClaimPollStartedAt = 0;
+let pairClaimPollGeneration = 0;
 let lastActiveTabReportKey = '';
 let lastActiveTabReportAt = 0;
 let activeTabOfflineUntil = 0;
 let vaultGrantsOfflineUntil = 0;
+let vaultNavGlobalCooldownUntil = 0;
+const vaultNavOriginCooldownUntil = /* @__PURE__ */ new Map<string, number>();
 const pendingBlindFillInFlight = /* @__PURE__ */ new Map<string, Promise<BlindFillPollResult>>();
+
+function setVaultNavOriginCooldown(origin: string, untilMs: number, nowMs: number): void {
+  vaultNavOriginCooldownUntil.delete(origin);
+  if (vaultNavOriginCooldownUntil.size >= MAX_VAULT_NAV_COOLDOWN_ORIGINS) {
+    for (const [key, exp] of vaultNavOriginCooldownUntil) {
+      if (exp <= nowMs) vaultNavOriginCooldownUntil.delete(key);
+    }
+  }
+  while (vaultNavOriginCooldownUntil.size >= MAX_VAULT_NAV_COOLDOWN_ORIGINS) {
+    const oldest = vaultNavOriginCooldownUntil.keys().next().value;
+    if (oldest === undefined) break;
+    vaultNavOriginCooldownUntil.delete(oldest);
+  }
+  vaultNavOriginCooldownUntil.set(origin, untilMs);
+}
+
+function getVaultNavCooldownReason(
+  origin: string,
+  nowMs: number,
+): 'nav_origin_cooldown' | 'nav_global_cooldown' | null {
+  const originUntil = vaultNavOriginCooldownUntil.get(origin);
+  if (originUntil !== undefined) {
+    if (nowMs < originUntil) return 'nav_origin_cooldown';
+    vaultNavOriginCooldownUntil.delete(origin);
+  }
+  if (nowMs < vaultNavGlobalCooldownUntil) {
+    return 'nav_global_cooldown';
+  }
+  return null;
+}
+
+export function clearVaultNavPullCooldown(origin?: string): void {
+  vaultNavGlobalCooldownUntil = 0;
+  if (origin) {
+    vaultNavOriginCooldownUntil.delete(origin);
+  } else {
+    vaultNavOriginCooldownUntil.clear();
+  }
+}
+
+function resetAllVaultGrantCooldowns(): void {
+  vaultGrantsOfflineUntil = 0;
+  vaultNavGlobalCooldownUntil = 0;
+  vaultNavOriginCooldownUntil.clear();
+}
+
+function isWorkbenchHubOrigin(origin: string, configuredHubUrl?: string): boolean {
+  if (!origin) return false;
+  if (
+    origin === 'http://127.0.0.1:8765' ||
+    origin === 'http://localhost:8765' ||
+    origin === 'http://[::1]:8765' ||
+    origin === 'http://127.0.0.1:8741' ||
+    origin === 'http://localhost:8741' ||
+    origin === 'http://[::1]:8741'
+  ) {
+    return true;
+  }
+  if (configuredHubUrl) {
+    return hubEndpoints(configuredHubUrl).includes(origin);
+  }
+  return false;
+}
 
 export function resetActiveTabStateForTest(): void {
   lastActiveTabReportKey = '';
@@ -118,8 +193,23 @@ export function resetActiveTabStateForTest(): void {
 }
 
 export function resetVaultGrantPollStateForTest(): void {
-  vaultGrantsOfflineUntil = 0;
+  resetAllVaultGrantCooldowns();
   pendingBlindFillInFlight.clear();
+  if (pairClaimTimer) {
+    clearTimeout(pairClaimTimer);
+    pairClaimTimer = null;
+  }
+  pairClaimPollAttempt = 0;
+  pairClaimPollStartedAt = 0;
+  pairClaimPollGeneration += 1;
+}
+
+export function getPairClaimPollStateForTest(): { active: boolean; attempts: number; startedAt: number } {
+  return {
+    active: pairClaimTimer !== null,
+    attempts: pairClaimPollAttempt,
+    startedAt: pairClaimPollStartedAt,
+  };
 }
 
 function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, string> {
@@ -132,6 +222,9 @@ function vaultExtensionHeaders(settings: ExtensionSettings): Record<string, stri
 }
 
 async function clearPairClaimPoll(): Promise<void> {
+  pairClaimPollGeneration += 1;
+  pairClaimPollAttempt = 0;
+  pairClaimPollStartedAt = 0;
   if (pairClaimTimer) {
     clearTimeout(pairClaimTimer);
     pairClaimTimer = null;
@@ -143,7 +236,7 @@ async function tryClaimPendingPair(): Promise<{ ok: boolean; status: string; err
   const res = await pairingStore.claim({
     onPaired: async (token) => {
       await saveSettings({ vaultExtensionToken: token });
-      vaultGrantsOfflineUntil = 0;
+      resetAllVaultGrantCooldowns();
     },
   });
   if (res.status !== 'pending' && res.status !== 'offline') {
@@ -152,29 +245,61 @@ async function tryClaimPendingPair(): Promise<{ ok: boolean; status: string; err
   return res;
 }
 
-async function schedulePairClaimPoll(): Promise<void> {
+async function schedulePairClaimPoll(opts: { reset?: boolean; nowMs?: number } = {}): Promise<void> {
   if (pairClaimTimer) {
     clearTimeout(pairClaimTimer);
     pairClaimTimer = null;
   }
-  const pending = await pairingStore.load();
+  const now = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  if (opts.reset) {
+    pairClaimPollGeneration += 1;
+    pairClaimPollAttempt = 0;
+    pairClaimPollStartedAt = now;
+  } else if (pairClaimPollStartedAt === 0) {
+    pairClaimPollStartedAt = now;
+  }
+  const gen = pairClaimPollGeneration;
+  const pending = await pairingStore.load(now);
+  if (gen !== pairClaimPollGeneration) {
+    return;
+  }
   if (!pending) {
+    pairClaimPollAttempt = 0;
+    pairClaimPollStartedAt = 0;
     await chrome.alarms.clear(PAIR_CLAIM_ALARM).catch(() => {});
     return;
   }
   const existingAlarm = await chrome.alarms.get(PAIR_CLAIM_ALARM).catch(() => null);
+  if (gen !== pairClaimPollGeneration) {
+    return;
+  }
   if (!existingAlarm) {
     chrome.alarms.create(PAIR_CLAIM_ALARM, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
   }
+  const checkNow = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const elapsedMs = Math.max(0, checkNow - pairClaimPollStartedAt);
+  const delayMs = PAIR_CLAIM_POLL_BACKOFF_MS[Math.min(pairClaimPollAttempt, PAIR_CLAIM_POLL_BACKOFF_MS.length - 1)];
+  if (
+    pairClaimPollAttempt >= PAIR_CLAIM_POLL_MAX_ATTEMPTS ||
+    elapsedMs >= PAIR_CLAIM_POLL_MAX_DURATION_MS ||
+    elapsedMs + delayMs > PAIR_CLAIM_POLL_MAX_DURATION_MS
+  ) {
+    // Hard retry/duration cap reached: stop keeping the MV3 worker awake with setTimeout;
+    // PAIR_CLAIM_ALARM and explicit user re-clicks handle pairing recovery thereafter.
+    return;
+  }
+  pairClaimPollAttempt += 1;
   pairClaimTimer = setTimeout(() => {
     pairClaimTimer = null;
+    if (gen !== pairClaimPollGeneration) return;
     void (async () => {
       const res = await tryClaimPendingPair();
+      if (gen !== pairClaimPollGeneration) return;
       if (res.status === 'pending' || res.status === 'offline') {
         await schedulePairClaimPoll();
       }
-    })();
-  }, 2000);
+    })().catch(() => {});
+  }, delayMs);
 }
 
 async function ensureAlarm(): Promise<void> {
@@ -1000,6 +1125,7 @@ if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
 }
 
 export async function handleWindowFocusChanged(windowId: number): Promise<void> {
+  const wasFocused = windowFocused;
   const revision = ++signalRevision;
   if (windowId === chrome.windows.WINDOW_ID_NONE) {
     windowFocused = false;
@@ -1028,6 +1154,10 @@ export async function handleWindowFocusChanged(windowId: number): Promise<void> 
   );
   windowFocused = eligibleWindow;
   lastFocusedWindowId = eligibleWindow ? windowId : null;
+  if (!__READER_STORE__ && !wasFocused && eligibleWindow) {
+    // User may have returned from Raw Memory.app / Touch ID vault approval sheet.
+    clearVaultNavPullCooldown();
+  }
   if (idleState !== null && idleState !== undefined) {
     userActive = idleState === 'active';
     signalsHydrated = true;
@@ -1055,7 +1185,13 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
       if (!__READER_STORE__ && windowFocused &&
           (lastFocusedWindowId === null || activeInfo.windowId === lastFocusedWindowId)) {
         const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
-        if (tab) await reportChromeTabIfEligible(tab, { force: true });
+        if (tab) {
+          const tabOrigin = extractHttpOrigin(tab.url);
+          if (tabOrigin && isWorkbenchHubOrigin(tabOrigin)) {
+            clearVaultNavPullCooldown();
+          }
+          await reportChromeTabIfEligible(tab, { force: true });
+        }
       }
     })();
   });
@@ -1176,6 +1312,18 @@ export async function pollAndApplyPendingBlindFill(
       error: 'Local Raw Memory Workbench (:8765) is unreachable',
     };
   }
+  if (opts.navigationTriggered && !opts.bypassCooldown) {
+    const navCooldownReason = getVaultNavCooldownReason(currentOrigin, nowVal);
+    if (navCooldownReason) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: navCooldownReason,
+        hasPending: false,
+        boundOrigin: currentOrigin,
+      };
+    }
+  }
   let task!: Promise<BlindFillPollResult>;
   task = Promise.resolve()
     .then(async (): Promise<BlindFillPollResult> => {
@@ -1202,6 +1350,9 @@ export async function pollAndApplyPendingBlindFill(
       interface PulledBlindGrantResponse {
         ok?: boolean;
         has_pending?: boolean;
+        has_pending_grants?: boolean;
+        pending_count?: number;
+        pending_grants_count?: number;
         grant_id?: string;
         bound_origin?: string;
         fields?: Record<string, unknown>;
@@ -1243,9 +1394,22 @@ export async function pollAndApplyPendingBlindFill(
         vaultGrantsOfflineUntil = failureNow + VAULT_GRANTS_OFFLINE_COOLDOWN_MS;
         return { ok: false, error: 'Local Raw Memory Workbench (:8765) is unreachable' };
       }
+      const hubSignalsPending =
+        Boolean(pulled.has_pending) ||
+        pulled.has_pending_grants === true ||
+        (typeof pulled.pending_count === 'number' && pulled.pending_count > 0) ||
+        (typeof pulled.pending_grants_count === 'number' && pulled.pending_grants_count > 0);
       if (!pulled.has_pending || !pulled.fields) {
+        if (hubSignalsPending) {
+          clearVaultNavPullCooldown();
+        } else {
+          const doneNow = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+          setVaultNavOriginCooldown(currentOrigin, doneNow + VAULT_NAV_ORIGIN_COOLDOWN_MS, doneNow);
+          vaultNavGlobalCooldownUntil = doneNow + VAULT_NAV_GLOBAL_COOLDOWN_MS;
+        }
         return { ok: true, hasPending: false, boundOrigin: currentOrigin };
       }
+      clearVaultNavPullCooldown();
       const fillRes = await sendBoundFill(tabId, tabUrl, pulled.bound_origin, pulled.fields, selectorMap);
       if (!fillRes.ok) {
         return { ok: false, error: fillRes.error };
@@ -1310,11 +1474,27 @@ if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated
     }
     const tabUrl = tab.url;
     const tabOrigin = extractHttpOrigin(tabUrl);
-    if (tabOrigin && Date.now() >= vaultGrantsOfflineUntil && !pendingBlindFillInFlight.has(`${tabId}|${tabOrigin}`)) {
+    if (!tabOrigin) {
+      return;
+    }
+    if (isWorkbenchHubOrigin(tabOrigin)) {
+      clearVaultNavPullCooldown();
+      return;
+    }
+    const nowVal = Date.now();
+    if (
+      nowVal >= vaultGrantsOfflineUntil &&
+      !getVaultNavCooldownReason(tabOrigin, nowVal) &&
+      !pendingBlindFillInFlight.has(`${tabId}|${tabOrigin}`)
+    ) {
       void loadSettings()
         .then((s) => {
+          if (isWorkbenchHubOrigin(tabOrigin, s.hubUrl)) {
+            clearVaultNavPullCooldown();
+            return undefined;
+          }
           if ((s.vaultExtensionToken || '').trim()) {
-            return pollAndApplyPendingBlindFill(tabId, tabUrl);
+            return pollAndApplyPendingBlindFill(tabId, tabUrl, {}, { navigationTriggered: true });
           }
           return undefined;
         })
@@ -1419,7 +1599,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         sendResponse({ ok: false, reason: 'disabled' });
         return;
       }
-    } else if (!isPrivilegedDesktopSender(sender) && ['SAVE_CONFIG', 'BLOCK_DOMAIN', 'FLUSH_SPOOL'].includes(msg?.type)) {
+    } else if (!isPrivilegedDesktopSender(sender) && ['GET_STATUS', 'SAVE_CONFIG', 'BLOCK_DOMAIN', 'FLUSH_SPOOL'].includes(msg?.type)) {
       sendResponse({ ok: false, error: 'forbidden' });
       return;
     }
@@ -1466,7 +1646,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       case 'SAVE_CONFIG': {
         if (!__READER_STORE__ && msg.patch && typeof msg.patch === 'object'
             && ('vaultExtensionToken' in msg.patch || 'hubUrl' in msg.patch)) {
-          vaultGrantsOfflineUntil = 0;
+          resetAllVaultGrantCooldowns();
         }
         const settings = await saveSettings(msg.patch || {});
         sendResponse({ settings });
@@ -1602,14 +1782,15 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         return;
       }
       case 'GET_STATUS': {
+        if (!__READER_STORE__ && !isPrivilegedDesktopSender(sender)) {
+          sendResponse({ ok: false, error: 'forbidden' });
+          return;
+        }
         const settings = granted ?? await loadSettings();
         const [activeHubUrl, queued] = await Promise.all([
           resolveActiveHubUrl(settings),
           spool.list(),
         ]);
-        const safeSettings = !__READER_STORE__ && !isPrivilegedDesktopSender(sender)
-          ? { ...settings, ownerToken: '', vaultExtensionToken: '' }
-          : settings;
         sendResponse({
           online: activeHubUrl !== null,
           activeHubUrl: activeHubUrl || settings.hubUrl,
@@ -1617,7 +1798,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           heldCount: queued.filter(event => !allowed(settings, event)).length,
           ...(!__READER_STORE__ ? { aiQueue: await aiQueueStatus() } : {}),
           lostCount: await spool.lost(),
-          settings: safeSettings,
+          settings,
         });
         return;
       }
@@ -1706,7 +1887,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
-      vaultGrantsOfflineUntil = 0;
+      resetAllVaultGrantCooldowns();
       await tryClaimPendingPair();
       const [settings, pendingPair] = await Promise.all([loadSettings(), pairingStore.load()]);
       const endpoints = hubEndpoints(settings.hubUrl);
@@ -1747,7 +1928,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
-      vaultGrantsOfflineUntil = 0;
+      resetAllVaultGrantCooldowns();
       const existingPending = await pairingStore.load();
       if (existingPending) {
         const claimed = await tryClaimPendingPair();
@@ -1759,7 +1940,7 @@ export async function desktopMessage(
           if (!isSafeLocalHubPageUrl(existingPending.approveUrl)) {
             await pairingStore.clear();
           } else {
-            await schedulePairClaimPoll();
+            await schedulePairClaimPoll({ reset: true });
             await chrome.tabs.create({ url: existingPending.approveUrl }).catch(() => {});
             sendResponse({
               ok: true,
@@ -1809,7 +1990,7 @@ export async function desktopMessage(
         approveUrl,
         expiresAt: Date.now() + 300_000,
       });
-      await schedulePairClaimPoll();
+      await schedulePairClaimPoll({ reset: true });
       await chrome.tabs.create({ url: approveUrl }).catch(() => {});
       sendResponse({ ok: true, pairId: started.pair_id, approveUrl });
       return;
@@ -1819,7 +2000,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
-      vaultGrantsOfflineUntil = 0;
+      resetAllVaultGrantCooldowns();
       const targetTabId = typeof msg.tabId === 'number' ? msg.tabId : undefined;
       if (targetTabId === undefined) {
         sendResponse({ ok: false, error: 'No active tab to blind-fill' });
@@ -1841,7 +2022,7 @@ export async function desktopMessage(
         sendResponse({ ok: false, error: 'forbidden' });
         return;
       }
-      vaultGrantsOfflineUntil = 0;
+      resetAllVaultGrantCooldowns();
       const token = String(msg.grantToken || '').trim();
       if (!token) {
         sendResponse({ ok: false, error: 'grantToken is required' });

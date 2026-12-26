@@ -600,13 +600,18 @@ export function fillFieldsInDocument(
     const explicitSel = selectorMap[fieldKey];
     if (explicitSel) {
       try {
-        for (const root of searchableRoots) {
-          const cand = root.querySelector(explicitSel);
-          if (!cand) continue;
-          if (isFillableElement(cand) && isCompatibleControlForField(fieldKey, cand) && !used.has(cand)) {
-            target = cand;
+        outer: for (const root of searchableRoots) {
+          for (const cand of Array.from(root.querySelectorAll(explicitSel))) {
+            if (
+              cand.ownerDocument === doc &&
+              isFillableElement(cand) &&
+              isCompatibleControlForField(fieldKey, cand) &&
+              !used.has(cand)
+            ) {
+              target = cand;
+              break outer;
+            }
           }
-          break;
         }
       } catch {
         // Invalid selector falls through to semantic matching

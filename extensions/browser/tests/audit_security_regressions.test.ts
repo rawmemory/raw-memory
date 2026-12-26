@@ -462,9 +462,10 @@ describe('P1-9: Loopback hubUrl enforcement, redirect/credentials guards, deskto
     expect((env.localStore.context_hub_settings_v1 as Record<string, unknown>).hubUrl).toBe(DEFAULT_SETTINGS.hubUrl);
   });
 
-  it('rejects sender.tab on privileged desktop messages and strips tokens from GET_STATUS for tab senders', async () => {
+  it('rejects sender.tab on privileged desktop messages including GET_STATUS without probing loopback', async () => {
     const { env } = await setupBackgroundEnv({ ownerToken: 'owner_secret_xyz', vaultExtensionToken: 'vault_secret_xyz' });
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"ok":true}', { status: 200 })));
+    const fetchSpy = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
 
     const tabSender: chrome.runtime.MessageSender = {
       id: 'test-ext-id',
@@ -473,6 +474,7 @@ describe('P1-9: Loopback hubUrl enforcement, redirect/credentials guards, deskto
     };
 
     for (const msg of [
+      { type: 'GET_STATUS' },
       { type: 'SAVE_CONFIG', patch: { enabled: false } },
       { type: 'BLOCK_DOMAIN', domain: 'docs.example' },
       { type: 'FLUSH_SPOOL' },
@@ -484,15 +486,13 @@ describe('P1-9: Loopback hubUrl enforcement, redirect/credentials guards, deskto
       const res = await env.dispatchMessage(msg, tabSender);
       expect(res).toEqual({ ok: false, error: 'forbidden' });
     }
+    // Tab sender MUST NOT trigger loopback hub probes via GET_STATUS
+    expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Tab sender calling GET_STATUS gets stripped tokens
-    const tabStatus = await env.dispatchMessage({ type: 'GET_STATUS' }, tabSender);
-    expect((tabStatus.settings as Record<string, unknown>).ownerToken).toBe('');
-    expect((tabStatus.settings as Record<string, unknown>).vaultExtensionToken).toBe('');
-
-    // Extension popup calling GET_STATUS retains settings
+    // Extension popup calling GET_STATUS retains settings and probes hub normally
     const popupStatus = await env.dispatchMessage({ type: 'GET_STATUS' });
     expect((popupStatus.settings as Record<string, unknown>).ownerToken).toBe('owner_secret_xyz');
+    expect(fetchSpy).toHaveBeenCalled();
   });
 
   it('enforces redirect:error, credentials:omit, and loopback-only URLs across VaultPairingStore, VAULT_PAIR_START approve_url, fetchRelated and active-tab telemetry', async () => {
