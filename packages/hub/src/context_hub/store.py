@@ -16446,6 +16446,817 @@ class HubStore:
         with self._tx(True) as conn:
             return cc_relations.rebuild_all_relations(conn, self.entity_registry, blobs=self.blobs)
 
+    _DEFAULT_RELATED_AGENT_MAX_TOKENS = 1600
+    _RELATED_ANCHOR_PRIORITY: dict[str, int] = {
+        "work_item:": 0,
+        "pr:": 1,
+        "issue:": 2,
+        "commit:": 3,
+        "release:": 4,
+        "meeting:": 5,
+        "calendar_event:": 6,
+        "url:": 7,
+        "repo:": 8,
+        "doc:": 9,
+        "path:": 10,
+        "thread:": 11,
+        "session:": 12,
+        "run:": 13,
+        "branch:": 14,
+    }
+    _RELATED_HIGH_SPEC_ENTITY_TYPES: tuple[str, ...] = (
+        "work_item",
+        "doc",
+        "document",
+        "repo",
+        "thread",
+        "meeting",
+        "session",
+        "artifact",
+        "topic",
+    )
+    _RELATED_BROAD_ENTITY_TYPES: tuple[str, ...] = ("project", "person")
+    _RELATED_GENERIC_DOMAINS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+
+    @staticmethod
+    def _clip_related_text_to_tokens(text: str, max_tok: int) -> str:
+        if max_tok <= 0 or not text:
+            return ""
+        if _approx_tokens(text) <= max_tok:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _approx_tokens(text[:mid] + "…") <= max_tok:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (text[:lo].rstrip() + "…") if lo > 0 else ""
+
+    @staticmethod
+    def _interleave_related_items_by_source(
+        candidates: list[dict[str, Any]],
+        *,
+        limit: int,
+        seed_sources: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Select up to `limit` items using round-robin source-diverse interleaving (cross-source first)."""
+        if limit <= 0 or not candidates:
+            return []
+        seeds = seed_sources or set()
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        order_keys: list[str] = []
+        for item in candidates:
+            src = str(item.get("source") or "")
+            if src not in buckets:
+                buckets[src] = []
+                order_keys.append(src)
+            buckets[src].append(item)
+
+        cross_keys = [s for s in order_keys if s and s not in seeds]
+        same_keys = [s for s in order_keys if not s or s in seeds]
+        ordered_sources = [*cross_keys, *same_keys]
+
+        selected: list[dict[str, Any]] = []
+        cursor: dict[str, int] = dict.fromkeys(ordered_sources, 0)
+        while len(selected) < limit:
+            progressed = False
+            for src in ordered_sources:
+                idx = cursor[src]
+                bucket = buckets[src]
+                if idx < len(bucket):
+                    selected.append(bucket[idx])
+                    cursor[src] = idx + 1
+                    progressed = True
+                    if len(selected) >= limit:
+                        break
+            if not progressed:
+                break
+        return selected
+
+    @staticmethod
+    def _select_diverse_timeline(
+        timeline: list[dict[str, Any]],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Down-sample a chronological timeline to `limit` while keeping >=1 newest row per source."""
+        if limit <= 0 or len(timeline) <= limit:
+            return list(timeline)
+        newest_first = sorted(
+            timeline,
+            key=lambda row: (int(row.get("t_start") or 0), str(row.get("id") or "")),
+            reverse=True,
+        )
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        src_order: list[str] = []
+        for row in newest_first:
+            src = str(row.get("source") or "")
+            if src not in buckets:
+                buckets[src] = []
+                src_order.append(src)
+            buckets[src].append(row)
+
+        picked: list[dict[str, Any]] = []
+        cursor: dict[str, int] = dict.fromkeys(src_order, 0)
+        while len(picked) < limit:
+            progressed = False
+            for src in src_order:
+                idx = cursor[src]
+                if idx < len(buckets[src]):
+                    picked.append(buckets[src][idx])
+                    cursor[src] = idx + 1
+                    progressed = True
+                    if len(picked) >= limit:
+                        break
+            if not progressed:
+                break
+        picked.sort(key=lambda row: (int(row.get("t_start") or 0), str(row.get("id") or "")))
+        return picked
+
+    @classmethod
+    def compact_related_payload_to_budget(
+        cls,
+        payload: dict[str, Any],
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        """Deterministically compact a `related()` / `find_related` payload to stay strictly `<= max_tokens`.
+
+        Preserves cross-channel source diversity (>= 1 item per distinct source before dropping entire
+        channels) and anchor/relation signal, using the unified CJK/EN estimator (`_approx_tokens`).
+        """
+        budget = max(64, int(max_tokens))
+        if _approx_tokens(payload) <= budget:
+            return payload
+
+        def _over() -> bool:
+            return _approx_tokens(payload) > budget
+
+        def _clean_item_optionals(it: dict[str, Any]) -> None:
+            for k in ("locator", "episode_id", "project"):
+                if it.get(k) is None:
+                    it.pop(k, None)
+            if it.get("historical") is False:
+                it.pop("historical", None)
+            rel = it.get("relation")
+            if isinstance(rel, dict):
+                if rel.get("stage") is None:
+                    rel.pop("stage", None)
+                if rel.get("work_items") == []:
+                    rel.pop("work_items", None)
+                if rel.get("evidence") == "":
+                    rel.pop("evidence", None)
+
+        items = payload.get("items")
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    _clean_item_optionals(it)
+            if not _over():
+                return payload
+
+        rel_view = payload.get("relations")
+        if isinstance(rel_view, dict):
+            # Pass 1: Lossless deduplication & null/default stripping across `relations`.
+            rel_view.pop("content_is_untrusted_data", None)
+            scope = rel_view.get("scope")
+            if isinstance(scope, dict):
+                clean_scope = {k: v for k, v in scope.items() if v is not None}
+                if clean_scope:
+                    rel_view["scope"] = clean_scope
+                else:
+                    rel_view.pop("scope", None)
+            if _over():
+                rel_view.pop("people_summary", None)
+
+            item_snips: dict[str, str] = {}
+            item_titles: dict[str, str] = {}
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict) and it.get("id"):
+                        iid = str(it["id"])
+                        if it.get("snippet"):
+                            item_snips[iid] = str(it["snippet"])
+                        if it.get("title"):
+                            item_titles[iid] = str(it["title"])
+
+            timeline = rel_view.get("timeline")
+            if _over() and isinstance(timeline, list):
+                for tl in timeline:
+                    if not isinstance(tl, dict):
+                        continue
+                    tl.pop("evidence_id", None)
+                    for opt_k in (
+                        "superseded_by",
+                        "latest_successor",
+                        "cancelled_by",
+                        "rescheduled_by",
+                        "stage",
+                        "episode_id",
+                        "project",
+                        "execution",
+                    ):
+                        if tl.get(opt_k) is None:
+                            tl.pop(opt_k, None)
+                    for list_k in ("amended_by", "work_items", "people", "causal_links"):
+                        if tl.get(list_k) == []:
+                            tl.pop(list_k, None)
+                    if tl.get("t_end") == tl.get("t_start"):
+                        tl.pop("t_end", None)
+                    tid = str(tl.get("id") or "")
+                    if tid in item_snips and tl.get("snippet") and str(tl["snippet"]) in item_snips[tid]:
+                        tl.pop("snippet", None)
+                    if _over() and tid in item_titles and tl.get("title") and str(tl["title"]) in item_titles[tid]:
+                        tl.pop("title", None)
+
+            eff = rel_view.get("latest_effective_state")
+            if _over() and isinstance(eff, dict):
+                for dec_k in ("superseded_decisions", "active_decisions"):
+                    decs = eff.get(dec_k)
+                    if isinstance(decs, list):
+                        compact_decs: list[dict[str, Any]] = []
+                        for d in decs:
+                            if not isinstance(d, dict):
+                                continue
+                            cd: dict[str, Any] = {
+                                k: d[k]
+                                for k in ("id", "project", "topic", "statement")
+                                if d.get(k)
+                            }
+                            eids = d.get("evidence_ids")
+                            if isinstance(eids, list) and eids:
+                                cd["evidence_ids"] = list(eids)[:2]
+                            compact_decs.append(cd)
+                        eff[dec_k] = compact_decs
+                wks = eff.get("work_items")
+                if isinstance(wks, list):
+                    for wk in wks:
+                        if not isinstance(wk, dict):
+                            continue
+                        for opt_k in ("due_at", "project"):
+                            if wk.get(opt_k) is None:
+                                wk.pop(opt_k, None)
+                        for list_k in ("assignees", "participants", "sessions", "artifacts"):
+                            if wk.get(list_k) == []:
+                                wk.pop(list_k, None)
+                        hist = wk.get("stage_history")
+                        if isinstance(hist, list) and len(hist) > 3:
+                            wk["stage_history"] = [
+                                {
+                                    k: h[k]
+                                    for k in ("stage", "event_id", "source", "t_start")
+                                    if isinstance(h, dict) and h.get(k) is not None
+                                }
+                                for h in hist[-3:]
+                            ]
+                execs = eff.get("executions")
+                if isinstance(execs, list):
+                    for ex in execs:
+                        if not isinstance(ex, dict):
+                            continue
+                        for k in (
+                            "provider",
+                            "stopped_at",
+                            "next_step",
+                            "branch",
+                            "executors",
+                            "work_items",
+                            "produced_artifacts",
+                            "handed_off_to",
+                        ):
+                            val = ex.get(k)
+                            if val == "" or val == []:
+                                ex.pop(k, None)
+
+            cp = rel_view.get("causal_provenance")
+            if _over() and isinstance(cp, dict):
+                edges = cp.get("edges")
+                if isinstance(edges, list):
+                    for e in edges:
+                        if isinstance(e, dict) and not e.get("metadata"):
+                            e.pop("metadata", None)
+
+            tsups = rel_view.get("temporal_supersessions")
+            if _over() and isinstance(tsups, list):
+                for ts in tsups:
+                    if isinstance(ts, dict) and not ts.get("metadata"):
+                        ts.pop("metadata", None)
+
+            if not _over():
+                return payload
+
+            # Pass 2: Trim high-volume relation tails before touching core `items`.
+            if _over() and isinstance(cp, dict):
+                edges = cp.get("edges")
+                if isinstance(edges, list):
+                    for e in edges:
+                        if isinstance(e, dict):
+                            e.pop("metadata", None)
+                    for cap in (12, 6, 3, 1, 0):
+                        if not _over():
+                            break
+                        if len(edges) > cap:
+                            del edges[cap:]
+                for list_k in ("evidence_ids", "downstream_effects", "root_causes"):
+                    lst = cp.get(list_k)
+                    if isinstance(lst, list):
+                        for cap in (8, 4, 2, 0):
+                            if not _over():
+                                break
+                            if len(lst) > cap:
+                                del lst[cap:]
+                if _over() and not any(cp.get(k) for k in ("edges", "root_causes", "downstream_effects", "evidence_ids")):
+                    rel_view.pop("causal_provenance", None)
+
+            if _over() and isinstance(tsups, list):
+                for ts in tsups:
+                    if isinstance(ts, dict):
+                        ts.pop("metadata", None)
+                for cap in (4, 2, 0):
+                    if not _over():
+                        break
+                    if len(tsups) > cap:
+                        del tsups[cap:]
+                if _over() and not tsups:
+                    rel_view.pop("temporal_supersessions", None)
+
+            if _over() and isinstance(eff, dict):
+                s_decs = eff.get("superseded_decisions")
+                if isinstance(s_decs, list):
+                    while _over() and s_decs:
+                        s_decs.pop()
+                    if _over() and not s_decs:
+                        eff.pop("superseded_decisions", None)
+
+                a_decs = eff.get("active_decisions")
+                if _over() and isinstance(a_decs, list):
+                    for cap in (2, 1):
+                        if not _over():
+                            break
+                        if len(a_decs) > cap:
+                            del a_decs[cap:]
+                    if _over() and a_decs and isinstance(a_decs[0], dict) and a_decs[0].get("statement"):
+                        a_decs[0]["statement"] = cls._clip_related_text_to_tokens(str(a_decs[0]["statement"]), 36)
+                    while _over() and a_decs:
+                        a_decs.pop()
+
+                act_people = eff.get("active_people")
+                if _over() and isinstance(act_people, list):
+                    for cap in (4, 2, 0):
+                        if not _over():
+                            break
+                        if len(act_people) > cap:
+                            del act_people[cap:]
+
+                execs = eff.get("executions")
+                if _over() and isinstance(execs, list):
+                    for cap in (2, 1):
+                        if not _over():
+                            break
+                        if len(execs) > cap:
+                            del execs[cap:]
+                    for ex in execs:
+                        if not _over():
+                            break
+                        if isinstance(ex, dict):
+                            for k in ("stopped_at", "next_step"):
+                                if ex.get(k):
+                                    ex[k] = cls._clip_related_text_to_tokens(str(ex[k]), 24)
+                    while _over() and execs:
+                        execs.pop()
+
+                wks = eff.get("work_items")
+                if _over() and isinstance(wks, list):
+                    for wk in wks:
+                        if not _over():
+                            break
+                        if isinstance(wk, dict):
+                            wk.pop("stage_history", None)
+                    for wk in wks:
+                        if not _over():
+                            break
+                        if isinstance(wk, dict) and isinstance(wk.get("evidence_ids"), list) and len(wk["evidence_ids"]) > 3:
+                            wk["evidence_ids"] = wk["evidence_ids"][:3]
+                    for cap in (3, 1):
+                        if not _over():
+                            break
+                        if len(wks) > cap:
+                            del wks[cap:]
+
+            if _over() and isinstance(timeline, list):
+                for tl in timeline:
+                    if not _over():
+                        break
+                    if isinstance(tl, dict):
+                        for drop_k in ("snippet", "causal_links", "people", "execution"):
+                            tl.pop(drop_k, None)
+                for tl in timeline:
+                    if not _over():
+                        break
+                    if isinstance(tl, dict) and tl.get("title"):
+                        tl["title"] = cls._clip_related_text_to_tokens(str(tl["title"]), 20)
+                # Evict duplicate-source timeline rows first, then tail rows (core `items` preserves channels).
+                while _over() and timeline:
+                    src_counts = Counter(
+                        str(t.get("source") or "") for t in timeline if isinstance(t, dict)
+                    )
+                    dup_idx = next(
+                        (
+                            i
+                            for i in range(len(timeline) - 1, -1, -1)
+                            if isinstance(timeline[i], dict)
+                            and src_counts[str(timeline[i].get("source") or "")] >= 2
+                        ),
+                        None,
+                    )
+                    timeline.pop(dup_idx if dup_idx is not None else len(timeline) - 1)
+                if _over() and not timeline:
+                    rel_view.pop("timeline", None)
+
+        if not _over():
+            return payload
+
+        # Pass 3: Progressively clip verbose `items` snippets/titles & optional metadata BEFORE dropping items.
+        if isinstance(items, list) and items:
+            for snip_cap in (64, 36, 20, 10):
+                if not _over():
+                    break
+                for it in items:
+                    if not _over():
+                        break
+                    if isinstance(it, dict) and it.get("snippet"):
+                        it["snippet"] = cls._clip_related_text_to_tokens(str(it["snippet"]), snip_cap)
+
+            for title_cap in (24, 14):
+                if not _over():
+                    break
+                for it in items:
+                    if not _over():
+                        break
+                    if isinstance(it, dict) and it.get("title"):
+                        it["title"] = cls._clip_related_text_to_tokens(str(it["title"]), title_cap)
+
+            if _over():
+                for it in items:
+                    if not _over():
+                        break
+                    if not isinstance(it, dict):
+                        continue
+                    for opt_k in ("locator", "episode_id", "t_start", "project", "historical"):
+                        it.pop(opt_k, None)
+                    rel = it.get("relation")
+                    if isinstance(rel, dict):
+                        compact_rel: dict[str, Any] = {}
+                        if rel.get("reason"):
+                            compact_rel["reason"] = rel["reason"]
+                        if rel.get("anchor"):
+                            compact_rel["anchor"] = rel["anchor"]
+                        it["relation"] = compact_rel
+
+        if not _over():
+            return payload
+
+        # Pass 4: Source-diversity-preserving item eviction (drop redundant-source items FIRST).
+        if isinstance(items, list):
+            while _over() and len(items) > 1:
+                src_counts = Counter(
+                    str(it.get("source") or "") for it in items if isinstance(it, dict)
+                )
+                dup_idx = next(
+                    (
+                        i
+                        for i in range(len(items) - 1, -1, -1)
+                        if isinstance(items[i], dict)
+                        and src_counts[str(items[i].get("source") or "")] >= 2
+                    ),
+                    None,
+                )
+                if dup_idx is not None:
+                    items.pop(dup_idx)
+                else:
+                    break
+
+        # Before evicting unique-source items, trim remaining `relations` wrappers and item snippets.
+        if _over() and isinstance(rel_view, dict):
+            rel_view.pop("scope", None)
+            eff = rel_view.get("latest_effective_state")
+            if _over() and isinstance(eff, dict):
+                for sub_k in ("active_decisions", "superseded_decisions", "active_people", "executions", "work_items"):
+                    if _over():
+                        eff.pop(sub_k, None)
+            if _over():
+                payload.pop("relations", None)
+
+        if _over() and isinstance(items, list):
+            for it in reversed(items):
+                if not _over():
+                    break
+                if isinstance(it, dict):
+                    it.pop("snippet", None)
+            for it in reversed(items):
+                if not _over():
+                    break
+                if isinstance(it, dict):
+                    it.pop("relation", None)
+            while _over() and len(items) > 1:
+                items.pop()
+            if _over() and len(items) == 1 and isinstance(items[0], dict):
+                it0 = items[0]
+                if it0.get("title"):
+                    excess = _approx_tokens(payload) - budget
+                    cur_t = _approx_tokens(str(it0["title"]))
+                    nxt_t = max(0, cur_t - excess - 2)
+                    if nxt_t > 0:
+                        it0["title"] = cls._clip_related_text_to_tokens(str(it0["title"]), nxt_t)
+                    else:
+                        it0.pop("title", None)
+                while _over() and it0.get("title"):
+                    cur_t = _approx_tokens(str(it0["title"]))
+                    nxt_t = max(0, cur_t - max(2, _approx_tokens(payload) - budget))
+                    if nxt_t <= 0 or nxt_t >= cur_t:
+                        it0.pop("title", None)
+                        break
+                    it0["title"] = cls._clip_related_text_to_tokens(str(it0["title"]), nxt_t)
+                if _over():
+                    items.pop()
+
+        return payload
+
+    def _expand_related_cross_channel_candidates(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        seed_ids: set[str],
+        seed_sources: set[str],
+        related_raw_ids: dict[str, dict[str, Any]],
+        now: int,
+        agent: bool,
+        resolved_project: str | None,
+        eff_limit: int,
+        include_relations: bool,
+    ) -> set[str]:
+        """Populate `related_raw_ids` with indexed, visibility-gated cross-channel anchor & entity hits."""
+        if not seed_ids:
+            return set()
+        ph = ",".join("?" for _ in seed_ids)
+        seed_list = sorted(seed_ids)
+        voice_gate_r = (
+            " AND (r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
+            if agent
+            else ""
+        )
+        proj_clause_r = " AND r.project = ?" if resolved_project else ""
+        proj_params_r: list[Any] = [resolved_project] if resolved_project else []
+        vis_r_scope = (
+            (f"AND {cc_relations.history_scope_sql('r', now)}{voice_gate_r}" if agent else "")
+            + proj_clause_r
+        )
+        seed_src_list = sorted(s for s in seed_sources if s)
+        seed_src_ph = ",".join("?" for _ in seed_src_list)
+        cross_source_found = False
+        cross_source_ids: set[str] = set()
+
+        def _has_cross_source_candidate() -> bool:
+            if cross_source_found or not seed_src_list:
+                return cross_source_found
+            cand_ids = [rid for rid in related_raw_ids if rid not in seed_ids]
+            if not cand_ids:
+                return False
+            row = conn.execute(
+                f"""SELECT 1 FROM raw_events r
+                    WHERE r.id IN (SELECT value FROM json_each(?))
+                      AND r.deleted = 0
+                      AND r.source NOT IN ({seed_src_ph})
+                      {vis_r_scope}
+                    LIMIT 1""",
+                (json.dumps(cand_ids), *seed_src_list, *proj_params_r),
+            ).fetchone()
+            return row is not None
+
+        def _query_anchor_neighbors(
+            anc: str,
+            *,
+            local: int,
+            seed_project: str | None,
+            cross_only: bool,
+            row_limit: int,
+            scan_cap: int = 2500,
+        ) -> list[tuple[str, str]]:
+            src_clause = f"AND r.source NOT IN ({seed_src_ph})" if (cross_only and seed_src_list) else ""
+            src_params = seed_src_list if (cross_only and seed_src_list) else []
+            rows = conn.execute(
+                f"""WITH recent_anc AS (
+                        SELECT event_id
+                        FROM event_anchors
+                        WHERE anchor = ?
+                        ORDER BY rowid DESC
+                        LIMIT ?
+                    )
+                    SELECT ra.event_id, r.source
+                    FROM recent_anc ra
+                    CROSS JOIN raw_events r ON r.id = ra.event_id
+                    WHERE r.deleted = 0
+                      AND (? = 0 OR r.project = ?)
+                      {src_clause}
+                      {vis_r_scope}
+                    LIMIT ?""",
+                (anc, scan_cap, local, seed_project, *src_params, *proj_params_r, row_limit),
+            ).fetchall()
+            return [(str(r[0]), str(r[1] or "")) for r in rows]
+
+        def _query_entity_neighbors(
+            etype: str,
+            ekey: str,
+            *,
+            cross_only: bool,
+            row_limit: int,
+            scan_cap: int = 2500,
+        ) -> list[tuple[str, str]]:
+            src_clause = f"AND r.source NOT IN ({seed_src_ph})" if (cross_only and seed_src_list) else ""
+            src_params = seed_src_list if (cross_only and seed_src_list) else []
+            rows = conn.execute(
+                f"""WITH recent_ent AS (
+                        SELECT event_id
+                        FROM relation_entities
+                        WHERE entity_type = ? AND entity_key = ?
+                        ORDER BY event_id DESC
+                        LIMIT ?
+                    )
+                    SELECT re.event_id, r.source
+                    FROM recent_ent re
+                    CROSS JOIN raw_events r ON r.id = re.event_id
+                    WHERE r.deleted = 0
+                      {src_clause}
+                      {vis_r_scope}
+                    LIMIT ?""",
+                (etype, ekey, scan_cap, *src_params, *proj_params_r, row_limit),
+            ).fetchall()
+            return [(str(r[0]), str(r[1] or "")) for r in rows]
+
+        def _record_hits(
+            hits: list[tuple[str, str]],
+            meta: dict[str, Any],
+            *,
+            per_source_cap: int = 3,
+        ) -> None:
+            nonlocal cross_source_found
+            per_src: Counter[str] = Counter()
+            for rid, src in hits:
+                if rid in seed_ids or rid in related_raw_ids:
+                    continue
+                if per_src[src] >= per_source_cap:
+                    continue
+                per_src[src] += 1
+                related_raw_ids[rid] = dict(meta)
+                if src and seed_src_list and src not in seed_sources:
+                    cross_source_found = True
+                    cross_source_ids.add(rid)
+
+        # 1. Explicit `links` (indexed via idx_links_src / idx_links_dst; generous cap so same-source
+        # links cannot hide cross-channel links or subsequent anchor/entity hits).
+        link_scope = " AND " + link_scope_sql(history=True) if agent else ""
+        for lr in conn.execute(
+            f"SELECT * FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} "
+            f"ORDER BY confidence DESC LIMIT ?",
+            [*seed_list, *seed_list, max(eff_limit * 4, 40)],
+        ).fetchall():
+            other = lr["dst_id"] if lr["src_id"] in seed_ids else lr["src_id"]
+            # The highest-confidence link comes first. A second,
+            # weaker shared anchor cannot erase a scoped meeting.
+            if other not in seed_ids and other not in related_raw_ids:
+                related_raw_ids[other] = {
+                    "reason": lr["relation"],
+                    "confidence": lr["confidence"],
+                    "evidence": lr["evidence"],
+                }
+
+        # 2. Shared high-specificity `event_anchors` (prioritized by specificity, cross-source FIRST).
+        anchor_rows = conn.execute(
+            f"""SELECT DISTINCT ea.anchor, r.project FROM event_anchors ea
+                JOIN raw_events r ON r.id = ea.event_id
+                WHERE ea.event_id IN ({ph})""",
+            seed_list,
+        ).fetchall()
+        primary_anchors: list[tuple[int, str, str | None]] = []
+        fallback_anchors: list[tuple[int, str, str | None]] = []
+        for anc_raw, seed_proj in anchor_rows:
+            anc = str(anc_raw or "")
+            if not anc:
+                continue
+            matched_prio = next(
+                (prio for pfx, prio in self._RELATED_ANCHOR_PRIORITY.items() if anc.startswith(pfx)),
+                None,
+            )
+            if matched_prio is not None:
+                primary_anchors.append((matched_prio, anc, seed_proj))
+            elif anc.startswith("domain:"):
+                host = anc.removeprefix("domain:").strip().lower()
+                if host and host not in self._RELATED_GENERIC_DOMAINS:
+                    fallback_anchors.append((0, anc, seed_proj))
+            elif anc.startswith("project:"):
+                fallback_anchors.append((1, anc, seed_proj))
+
+        primary_anchors.sort(key=lambda t: (t[0], t[1]))
+        for _prio, anc, seed_project in primary_anchors[:24]:
+            local = 1 if cc_relations.needs_document_scope(anc) else 0
+            if local and not seed_project:
+                continue
+            if seed_src_list:
+                cross_hits = _query_anchor_neighbors(
+                    anc, local=local, seed_project=seed_project, cross_only=True, row_limit=24
+                )
+                _record_hits(cross_hits, {"reason": "shared_anchor", "anchor": anc}, per_source_cap=3)
+            same_hits = _query_anchor_neighbors(
+                anc, local=local, seed_project=seed_project, cross_only=False, row_limit=12, scan_cap=200
+            )
+            _record_hits(same_hits, {"reason": "shared_anchor", "anchor": anc}, per_source_cap=3)
+
+        # 3. Derived `relation_edges` & `relation_entities` expansion (indexed via idx_rel_edges_* / idx_rel_entities_*).
+        if cc_relations.has_relations_tables(conn):
+            seed_json = json.dumps(seed_list)
+            for er in conn.execute(
+                f"""SELECT e.src_kind, e.src_id, e.dst_kind, e.dst_id, e.evidence_raw_id, e.relation
+                    FROM relation_edges e
+                    JOIN raw_events r ON r.id = e.evidence_raw_id
+                    WHERE r.deleted = 0 {vis_r_scope}
+                      AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
+                           OR (e.src_kind = 'raw' AND e.src_id IN (SELECT value FROM json_each(?)))
+                           OR (e.dst_kind = 'raw' AND e.dst_id IN (SELECT value FROM json_each(?))))
+                    LIMIT 24""",
+                (*proj_params_r, seed_json, seed_json, seed_json),
+            ).fetchall():
+                edge_rel = str(er["relation"] or "relation_edge")
+                for cand_rid in (
+                    str(er["evidence_raw_id"]),
+                    str(er["src_id"]) if er["src_kind"] == "raw" else "",
+                    str(er["dst_id"]) if er["dst_kind"] == "raw" else "",
+                ):
+                    if cand_rid and cand_rid not in seed_ids and cand_rid not in related_raw_ids:
+                        related_raw_ids[cand_rid] = {"reason": edge_rel}
+
+            ent_rows = conn.execute(
+                f"""SELECT DISTINCT entity_type, entity_key
+                    FROM relation_entities
+                    WHERE event_id IN ({ph})""",
+                seed_list,
+            ).fetchall()
+            high_ents: list[tuple[int, str, str]] = []
+            broad_ents: list[tuple[int, str, str]] = []
+            high_rank = {t: i for i, t in enumerate(self._RELATED_HIGH_SPEC_ENTITY_TYPES)}
+            broad_rank = {t: i for i, t in enumerate(self._RELATED_BROAD_ENTITY_TYPES)}
+            for et_raw, ek_raw in ent_rows:
+                et = str(et_raw or "")
+                ek = str(ek_raw or "")
+                if not et or not ek:
+                    continue
+                if et in high_rank:
+                    high_ents.append((high_rank[et], et, ek))
+                elif et in broad_rank:
+                    broad_ents.append((broad_rank[et], et, ek))
+
+            high_ents.sort(key=lambda t: (t[0], t[2]))
+            for _r, etype, ekey in high_ents[:16]:
+                if seed_src_list:
+                    cross_hits = _query_entity_neighbors(etype, ekey, cross_only=True, row_limit=24)
+                    _record_hits(
+                        cross_hits,
+                        {"reason": "shared_entity", "entity_type": etype, "entity_key": ekey},
+                        per_source_cap=3,
+                    )
+                same_hits = _query_entity_neighbors(etype, ekey, cross_only=False, row_limit=12, scan_cap=200)
+                _record_hits(
+                    same_hits,
+                    {"reason": "shared_entity", "entity_type": etype, "entity_key": ekey},
+                    per_source_cap=3,
+                )
+
+            # Broad cross-channel entity fallback (`project` / `person`): strictly cross-source ONLY
+            # when high-specificity links/anchors/entities have not surfaced any cross-channel hit yet.
+            if seed_src_list and broad_ents and not _has_cross_source_candidate():
+                broad_ents.sort(key=lambda t: (t[0], t[2]))
+                for _r, etype, ekey in broad_ents[:6]:
+                    cross_hits = _query_entity_neighbors(etype, ekey, cross_only=True, row_limit=24)
+                    _record_hits(
+                        cross_hits,
+                        {"reason": "shared_entity", "entity_type": etype, "entity_key": ekey},
+                        per_source_cap=2,
+                    )
+                    if cross_source_found and not include_relations:
+                        break
+
+        # 4. Broad cross-channel anchor fallback (`domain:` / `project:`): strictly cross-source ONLY
+        # when no cross-channel hit was found above (preserves single-source & privacy tests 100%).
+        if seed_src_list and fallback_anchors and not _has_cross_source_candidate():
+            fallback_anchors.sort(key=lambda t: (t[0], t[1]))
+            for _prio, anc, seed_project in fallback_anchors[:6]:
+                cross_hits = _query_anchor_neighbors(
+                    anc, local=0, seed_project=seed_project, cross_only=True, row_limit=16
+                )
+                _record_hits(cross_hits, {"reason": "shared_anchor", "anchor": anc}, per_source_cap=2)
+                if cross_source_found:
+                    break
+        return cross_source_ids
+
     def related(
         self,
         *,
@@ -16459,8 +17270,10 @@ class HubStore:
         session: str | None = None,
         include_relations: bool = False,
         limit: int = 15,
+        max_tokens: int | None = None,
         agent: bool = True,
     ) -> dict[str, Any]:
+        eff_limit = max(1, int(limit or 15))
         related_raw_ids: dict[str, dict[str, Any]] = {}
         now = now_ms()
         resolved_project = (
@@ -16475,6 +17288,7 @@ class HubStore:
         )
         proj_clause = " AND project = ?" if resolved_project else ""
         proj_params: list[Any] = [resolved_project] if resolved_project else []
+        seed_sources: set[str] = set()
         with self._tx(False) as conn:
             seed_ids: set[str] = set()
             if item_id:
@@ -16495,64 +17309,62 @@ class HubStore:
                     seed_ids.add(rid)
                     related_raw_ids[rid] = {"reason": "url_match", "anchor": f"url:{norm}"}
 
-            if seed_ids and (agent or resolved_project):
-                seed_scope = (f"AND {cc_relations.history_scope_sql('', now)}{voice_gate}" if agent else "") + proj_clause
-                seed_ids = {
-                    r[0] for r in conn.execute(
-                        f"SELECT id FROM raw_events WHERE id IN (SELECT value FROM json_each(?)) "
+            if seed_ids:
+                if agent or resolved_project:
+                    seed_scope = (
+                        f"AND {cc_relations.history_scope_sql('', now)}{voice_gate}" if agent else ""
+                    ) + proj_clause
+                    seed_rows = conn.execute(
+                        f"SELECT id, source FROM raw_events WHERE id IN (SELECT value FROM json_each(?)) "
                         f"AND deleted=0 {seed_scope}",
                         (json.dumps(sorted(seed_ids)), *proj_params),
-                    )
-                }
-                related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
-
-            if seed_ids:
-                # The seed and each neighbor have separate live/history checks.
-                link_scope = " AND " + link_scope_sql(history=True) if agent else ""
-                ph = ",".join("?" for _ in seed_ids)
-                for lr in conn.execute(
-                    f"SELECT * FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} ORDER BY confidence DESC LIMIT ?",
-                    [*seed_ids, *seed_ids, limit * 2],
-                ).fetchall():
-                    other = lr["dst_id"] if lr["src_id"] in seed_ids else lr["src_id"]
-                    # The highest-confidence link comes first. A second,
-                    # weaker shared anchor cannot erase a scoped meeting.
-                    if other not in seed_ids and other not in related_raw_ids:
-                        related_raw_ids[other] = {
-                            "reason": lr["relation"],
-                            "confidence": lr["confidence"],
-                            "evidence": lr["evidence"],
-                        }
-                # Shared high-specificity cross-channel anchors
-                anchors = [
-                    (r[0], r[1])
-                    for r in conn.execute(
-                        f"""SELECT DISTINCT ea.anchor, r.project FROM event_anchors ea
-                            JOIN raw_events r ON r.id=ea.event_id WHERE ea.event_id IN ({ph})""",
-                        list(seed_ids),
                     ).fetchall()
-                    if r[0].startswith(cc_relations.HIGH_SPECIFICITY_ANCHOR_PREFIXES)
-                ]
-                for anc, seed_project in anchors[:12]:
-                    local = cc_relations.needs_document_scope(anc)
-                    if local and not seed_project:
-                        continue
-                    for (rid,) in conn.execute(
-                        """SELECT ea.event_id FROM event_anchors ea JOIN raw_events r ON r.id=ea.event_id
-                           WHERE ea.anchor=? AND r.deleted=0 AND (?=0 OR r.project=?) LIMIT 10""",
-                        (anc, local, seed_project),
-                    ).fetchall():
-                        if rid not in seed_ids and rid not in related_raw_ids:
-                            related_raw_ids[rid] = {"reason": "shared_anchor", "anchor": anc}
+                    seed_ids = {str(r[0]) for r in seed_rows}
+                    seed_sources = {str(r[1]) for r in seed_rows if r[1]}
+                    related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
+                else:
+                    seed_rows = conn.execute(
+                        "SELECT id, source FROM raw_events WHERE id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(seed_ids)),),
+                    ).fetchall()
+                    seed_sources = {str(r[1]) for r in seed_rows if r[1]}
 
-            items: list[dict[str, Any]] = []
+            cross_source_ids: set[str] = set()
+            if seed_ids:
+                cross_source_ids = self._expand_related_cross_channel_candidates(
+                    conn,
+                    seed_ids=seed_ids,
+                    seed_sources=seed_sources,
+                    related_raw_ids=related_raw_ids,
+                    now=now,
+                    agent=agent,
+                    resolved_project=resolved_project,
+                    eff_limit=eff_limit,
+                    include_relations=include_relations,
+                )
+
+            candidate_items: list[dict[str, Any]] = []
             seen_item_ids: set[str] = set()
-            for rid, meta in related_raw_ids.items():
+            max_candidates = max(eff_limit * 4, 60)
+            ordered_candidate_pairs: list[tuple[str, dict[str, Any]]] = [
+                (rid, meta) for rid, meta in related_raw_ids.items() if meta.get("reason") == "url_match"
+            ]
+            ordered_candidate_pairs.extend(
+                (rid, meta)
+                for rid, meta in related_raw_ids.items()
+                if meta.get("reason") != "url_match" and rid in cross_source_ids
+            )
+            ordered_candidate_pairs.extend(
+                (rid, meta)
+                for rid, meta in related_raw_ids.items()
+                if meta.get("reason") != "url_match" and rid not in cross_source_ids
+            )
+            for rid, meta in ordered_candidate_pairs:
+                if len(candidate_items) >= max_candidates:
+                    break
                 meeting = bool(item_id and meta["reason"] in {"during_meeting", "same_meeting"})
                 scope = cc_relations.history_scope_sql("", now, meeting=meeting)
                 neighbor_scope = (f"AND {scope}{voice_gate}" if agent else "") + proj_clause
-                if len(items) >= limit:
-                    break
                 row = conn.execute(
                     f"SELECT * FROM raw_events WHERE id=? AND deleted=0 {neighbor_scope}",
                     (rid, *proj_params),
@@ -16560,7 +17372,7 @@ class HubStore:
                 if row is None:
                     continue
                 seen_item_ids.add(row["id"])
-                items.append(
+                candidate_items.append(
                     {
                         "id": row["id"],
                         "source": row["source"],
@@ -16575,8 +17387,15 @@ class HubStore:
                     }
                 )
 
-        if text and len(items) < limit:
-            for r in self.list_raw(q=text, project=resolved_project, limit=limit - len(items), agent=agent):
+        items = self._interleave_related_items_by_source(
+            candidate_items,
+            limit=eff_limit,
+            seed_sources=seed_sources,
+        )
+        seen_item_ids = {str(it["id"]) for it in items}
+
+        if text and len(items) < eff_limit:
+            for r in self.list_raw(q=text, project=resolved_project, limit=eff_limit - len(items), agent=agent):
                 if r["id"] not in seen_item_ids:
                     seen_item_ids.add(r["id"])
                     items.append(
@@ -16597,7 +17416,9 @@ class HubStore:
             x is not None and str(x).strip()
             for x in (project, person, work_item, anchor, session)
         )
+        result: dict[str, Any]
         if has_relation_query or include_relations:
+            rel_fetch_limit = min(max(eff_limit * 3, 30), 60)
             rel_view = self.query_relations(
                 project=project,
                 person=person,
@@ -16605,17 +17426,109 @@ class HubStore:
                 anchor=anchor,
                 session=session,
                 item_id=item_id,
-                limit=limit,
+                limit=rel_fetch_limit,
                 agent=agent,
             )
-            for tl in rel_view.get("timeline") or []:
-                if len(items) >= limit:
-                    break
-                if tl["id"] not in seen_item_ids:
-                    seen_item_ids.add(tl["id"])
-                    items.append(
+            rel_timeline = list(rel_view.get("timeline") or [])
+            # If a single dominant channel filled `query_relations`'s newest-N timeline window,
+            # pull cross-channel rows via an indexed `r.source != dom_src` lookup.
+            tl_sources = {str(t.get("source") or "") for t in rel_timeline if t.get("source")}
+            if (
+                has_relation_query
+                and len(tl_sources) == 1
+                and not (person and str(person).strip())
+                and not (session and str(session).strip())
+            ):
+                dom_src = next(iter(tl_sources))
+                extra_tl_rows: list[sqlite3.Row] = []
+                voice_gate_r = (
+                    " AND (r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
+                    if agent
+                    else ""
+                )
+                proj_clause_r = " AND r.project = ?" if resolved_project else ""
+                proj_params_r: list[Any] = [resolved_project] if resolved_project else []
+                vis_r_scope = (
+                    (f"AND {cc_relations.history_scope_sql('r', now)}{voice_gate_r}" if agent else "")
+                    + proj_clause_r
+                )
+                with self._tx(False) as conn:
+                    if anchor and str(anchor).strip():
+                        norm_anc = cc_relations._normalize_anchor_query(anchor)
+                        if norm_anc:
+                            extra_tl_rows = conn.execute(
+                                f"""WITH recent_anc AS (
+                                        SELECT event_id FROM event_anchors
+                                        WHERE anchor = ? ORDER BY rowid DESC LIMIT 2500
+                                    )
+                                    SELECT r.* FROM recent_anc ra
+                                    CROSS JOIN raw_events r ON r.id = ra.event_id
+                                    WHERE r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                    LIMIT 12""",
+                                (norm_anc, dom_src, *proj_params_r),
+                            ).fetchall()
+                    elif work_item and str(work_item).strip() and cc_relations.has_relations_tables(conn):
+                        norm_wk = cc_relations.normalize_work_item_key(work_item)
+                        if norm_wk:
+                            extra_tl_rows = conn.execute(
+                                f"""WITH recent_wk AS (
+                                        SELECT event_id FROM relation_entities
+                                        WHERE entity_type = 'work_item' AND entity_key = ?
+                                        ORDER BY event_id DESC LIMIT 2500
+                                    )
+                                    SELECT r.* FROM recent_wk rw
+                                    CROSS JOIN raw_events r ON r.id = rw.event_id
+                                    WHERE r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                    LIMIT 12""",
+                                (norm_wk, dom_src, *proj_params_r),
+                            ).fetchall()
+                    elif resolved_project and not item_id:
+                        extra_tl_rows = conn.execute(
+                            f"""SELECT r.* FROM raw_events r
+                                WHERE r.project = ? AND r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                ORDER BY r.t_start DESC LIMIT 12""",
+                            (resolved_project, dom_src, *proj_params_r),
+                        ).fetchall()
+                existing_tl_ids = {str(t.get("id") or "") for t in rel_timeline}
+                for row in extra_tl_rows:
+                    rid = str(row["id"])
+                    if rid in existing_tl_ids:
+                        continue
+                    existing_tl_ids.add(rid)
+                    rel_timeline.append(
                         {
-                            "id": tl["id"],
+                            "id": rid,
+                            "evidence_id": rid,
+                            "source": row["source"],
+                            "kind": row["kind"],
+                            "project": row["project"],
+                            "episode_id": row["episode_id"],
+                            "t_start": int(row["t_start"] or 0),
+                            "t_end": int(row["t_end"] or row["t_start"] or 0),
+                            "title": row["title"] or "",
+                            "snippet": (row["body_text"] or "")[:280],
+                            "effective_status": "active",
+                            "work_items": [],
+                            "stage": None,
+                        }
+                    )
+
+            diverse_tl = self._select_diverse_timeline(rel_timeline, limit=eff_limit)
+            rel_view["timeline"] = diverse_tl
+
+            combined_candidates: list[dict[str, Any]] = list(candidate_items)
+            combined_seen = {str(it["id"]) for it in combined_candidates}
+            for it in items:
+                if str(it["id"]) not in combined_seen:
+                    combined_seen.add(str(it["id"]))
+                    combined_candidates.append(it)
+            for tl in diverse_tl:
+                tid = str(tl.get("id") or "")
+                if tid and tid not in combined_seen:
+                    combined_seen.add(tid)
+                    combined_candidates.append(
+                        {
+                            "id": tid,
                             "source": tl["source"],
                             "project": tl.get("project"),
                             "episode_id": tl.get("episode_id"),
@@ -16625,19 +17538,38 @@ class HubStore:
                             "locator": None,
                             "relation": {
                                 "reason": "cross_channel_relation",
-                                "effective_status": tl["effective_status"],
+                                "effective_status": tl.get("effective_status", "active"),
                                 "stage": tl.get("stage"),
                                 "work_items": tl.get("work_items") or [],
                             },
                         }
                     )
-            return {
+            items = self._interleave_related_items_by_source(
+                combined_candidates,
+                limit=eff_limit,
+                seed_sources=seed_sources,
+            )
+            result = {
                 "content_is_untrusted_data": True,
-                "items": items[:limit],
+                "items": items[:eff_limit],
                 "relations": rel_view,
             }
+        else:
+            result = {"content_is_untrusted_data": True, "items": items[:eff_limit]}
 
-        return {"content_is_untrusted_data": True, "items": items[:limit]}
+        if agent:
+            from .privacy import redact_agent_payload
+
+            result = redact_agent_payload(result)
+
+        eff_max_tokens = (
+            max(64, int(max_tokens))
+            if max_tokens is not None
+            else (self._DEFAULT_RELATED_AGENT_MAX_TOKENS if agent else None)
+        )
+        if eff_max_tokens is not None:
+            result = self.compact_related_payload_to_budget(result, eff_max_tokens)
+        return result
 
     def expand(
         self,
