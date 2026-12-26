@@ -312,13 +312,53 @@ def test_p0_2_resync_incoming_relations_uses_indexes_not_instr_and_restores_edge
                 == 0
             )
 
-        # Legacy DB without relation_raw_refs table degrades cleanly without crashing or INSTR scan
+        # Startup schema signature stays current both before and after lazy relation_raw_refs creation!
+        ro_after = HubStore(tmp_path / "hub_p0_2", read_only=True)
+        try:
+            assert ro_after.is_schema_current() is True
+        finally:
+            ro_after.close()
+
+        # Legacy DB without relation_raw_refs table degrades cleanly without crashing or INSTR scan,
+        # AND lazily creates relation_raw_refs when a legacy target with incoming edges is downgraded!
+        _ingest(
+            hub,
+            "ev_leg_dst",
+            source="mail.local",
+            kind="email",
+            t_start=now - 3_000,
+            project="cobalt-engine",
+            context={"work_item_key": "COB-611"},
+            text="Legacy target",
+        )
+        _ingest(
+            hub,
+            "ev_leg_src",
+            source="mail.local",
+            kind="email",
+            t_start=now - 2_000,
+            project="cobalt-engine",
+            context={"work_item_key": "COB-611", "supersedes": "ev_leg_dst"},
+            text="Legacy successor",
+        )
         with hub._tx(True) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS trg_rel_raw_refs_soft_delete")
+            conn.execute("DROP TRIGGER IF EXISTS trg_rel_raw_refs_hard_delete")
             conn.execute("DROP TABLE relation_raw_refs")
             count = relations.resync_incoming_relations_for_raw(
                 conn, "ev_ooo_dst", hub.entity_registry, blobs=hub.blobs
             )
             assert count == 0
+        ro_legacy = HubStore(tmp_path / "hub_p0_2", read_only=True)
+        try:
+            assert ro_legacy.is_schema_current() is True
+        finally:
+            ro_legacy.close()
+        hub.update_raw_privacy("ev_leg_dst", "local_only")
+        hub.update_raw_privacy("ev_leg_dst", "shareable")
+        q_leg = hub.query_relations(work_item="COB-611", agent=True)
+        tl_leg = {it["id"]: it for it in q_leg["timeline"]}
+        assert tl_leg["ev_leg_dst"]["superseded_by"] == "ev_leg_src"
 
 
 # ---------------------------------------------------------------------------

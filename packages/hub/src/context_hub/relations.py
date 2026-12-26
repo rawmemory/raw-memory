@@ -101,14 +101,6 @@ CREATE TABLE IF NOT EXISTS relation_backfill_state (
     processed_total INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0
 );
-
-CREATE TABLE IF NOT EXISTS relation_raw_refs (
-    dst_raw_id TEXT NOT NULL,
-    src_raw_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE,
-    PRIMARY KEY(dst_raw_id, src_raw_id)
-);
-CREATE INDEX IF NOT EXISTS idx_rel_raw_refs_src
-    ON relation_raw_refs(src_raw_id);
 """
 
 RELATION_DIMENSIONS = ("person", "project", "work_item", "temporal", "causal", "execution")
@@ -291,11 +283,30 @@ _TEXT_BLOCKED_RE = re.compile(
 
 def ensure_relations_schema(conn: sqlite3.Connection) -> None:
     """Create derived cross-channel relation tables and indexes idempotently without implicit COMMIT."""
-    had_raw_refs = _has_raw_refs_table(conn)
     for stmt in RELATIONS_SCHEMA_SQL.split(";"):
         sql = stmt.strip()
         if sql:
             conn.execute(sql)
+
+
+def _ensure_raw_refs_table(conn: sqlite3.Connection) -> None:
+    """Lazily create `relation_raw_refs`, its index, delete triggers, and one-time seed on write.
+
+    Kept outside `RELATIONS_SCHEMA_SQL` / `ensure_relations_schema` so existing pre-upgrade DBs
+    continue satisfying `HubStore.is_schema_current()` without forcing a startup write lock.
+    """
+    if _has_raw_refs_table(conn):
+        return
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS relation_raw_refs (
+               dst_raw_id TEXT NOT NULL,
+               src_raw_id TEXT NOT NULL REFERENCES raw_events(id) ON DELETE CASCADE,
+               PRIMARY KEY(dst_raw_id, src_raw_id)
+           )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rel_raw_refs_src ON relation_raw_refs(src_raw_id)"
+    )
     conn.execute(
         """CREATE TRIGGER IF NOT EXISTS trg_rel_raw_refs_soft_delete
            AFTER UPDATE OF deleted ON raw_events
@@ -311,14 +322,13 @@ def ensure_relations_schema(conn: sqlite3.Connection) -> None:
                DELETE FROM relation_raw_refs WHERE dst_raw_id = OLD.id OR src_raw_id = OLD.id;
            END"""
     )
-    if not had_raw_refs:
-        # One-time indexed seed from existing raw->raw relation_edges via idx_rel_edges_dst.
-        conn.execute(
-            """INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id)
-               SELECT DISTINCT dst_id, evidence_raw_id
-               FROM relation_edges
-               WHERE dst_kind = 'raw' AND dst_id != '' AND evidence_raw_id != dst_id"""
-        )
+    # One-time indexed seed from existing raw->raw relation_edges via idx_rel_edges_dst.
+    conn.execute(
+        """INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id)
+           SELECT DISTINCT dst_id, evidence_raw_id
+           FROM relation_edges
+           WHERE dst_kind = 'raw' AND dst_id != '' AND evidence_raw_id != dst_id"""
+    )
 
 
 def has_relations_tables(conn: sqlite3.Connection) -> bool:
@@ -1306,26 +1316,36 @@ def purge_relations_for_raw(conn: sqlite3.Connection, raw_ids: list[str]) -> Non
     for start in range(0, len(unique_ids), 400):
         chunk = unique_ids[start : start + 400]
         ph = ",".join("?" for _ in chunk)
-        if has_refs:
-            deleted_ids = {
-                str(r[0])
+        deleted_ids = {
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT id FROM raw_events WHERE id IN ({ph}) AND deleted = 1", chunk
+            ).fetchall()
+        }
+        live_downgraded = [rid for rid in chunk if rid not in deleted_ids]
+        if live_downgraded:
+            lph = ",".join("?" for _ in live_downgraded)
+            # Snapshot incoming edges from other shareable rows before purging `relation_edges`
+            # so a later privacy restoration can resync them via indexed lookup (zero table scan).
+            incoming_pairs = [
+                (str(r[0]), str(r[1]))
                 for r in conn.execute(
-                    f"SELECT id FROM raw_events WHERE id IN ({ph}) AND deleted = 1", chunk
-                ).fetchall()
-            }
-            live_downgraded = [rid for rid in chunk if rid not in deleted_ids]
-            if live_downgraded:
-                lph = ",".join("?" for _ in live_downgraded)
-                # Snapshot incoming edges from other shareable rows before purging `relation_edges`
-                # so a later privacy restoration can resync them via indexed lookup (zero table scan).
-                conn.execute(
-                    f"""INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id)
-                        SELECT DISTINCT dst_id, evidence_raw_id
+                    f"""SELECT DISTINCT dst_id, evidence_raw_id
                         FROM relation_edges
                         WHERE dst_kind = 'raw' AND dst_id IN ({lph})
                           AND evidence_raw_id NOT IN ({ph})""",
                     [*live_downgraded, *chunk],
+                ).fetchall()
+            ]
+            if incoming_pairs:
+                if not has_refs:
+                    _ensure_raw_refs_table(conn)
+                    has_refs = True
+                conn.executemany(
+                    "INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id) VALUES (?, ?)",
+                    incoming_pairs,
                 )
+        if has_refs:
             conn.execute(f"DELETE FROM relation_raw_refs WHERE src_raw_id IN ({ph})", chunk)
             if deleted_ids:
                 del_list = sorted(deleted_ids)
@@ -1409,15 +1429,17 @@ def sync_relations_for_raw(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             edge_rows,
         )
-        if has_refs:
-            raw_ref_pairs = sorted(
-                {(str(er[6]), raw_id) for er in edge_rows if er[5] == "raw" and er[6] and er[6] != raw_id}
+        raw_ref_pairs = sorted(
+            {(str(er[6]), raw_id) for er in edge_rows if er[5] == "raw" and er[6] and er[6] != raw_id}
+        )
+        if raw_ref_pairs:
+            if not has_refs:
+                _ensure_raw_refs_table(conn)
+                has_refs = True
+            conn.executemany(
+                "INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id) VALUES (?, ?)",
+                raw_ref_pairs,
             )
-            if raw_ref_pairs:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO relation_raw_refs(dst_raw_id, src_raw_id) VALUES (?, ?)",
-                    raw_ref_pairs,
-                )
     if remirror_curated:
         for lr in conn.execute(
             """SELECT src_id, dst_id, relation, confidence, evidence, method
