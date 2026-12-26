@@ -39,6 +39,7 @@ final class NativeFocusSensor {
     private var screenLockedObserver: NSObjectProtocol?
     private var screenUnlockedObserver: NSObjectProtocol?
     private var heartbeatTimer: Timer?
+    private var isRunning: Bool = false
     private var isSystemSleeping: Bool = false
     private var isScreenLocked: Bool = false
     private var activeAppName: String = ""
@@ -68,6 +69,7 @@ final class NativeFocusSensor {
     }
 
     private static let heartbeatIntervalSec: TimeInterval = 15.0
+    private static let heartbeatToleranceSec: TimeInterval = 3.0
     private static let idlePauseThresholdSec: TimeInterval = 30.0
     private static let idleThresholdSec: TimeInterval = 180.0
     private static let minDwellMs: Int64 = 10_000
@@ -163,6 +165,33 @@ final class NativeFocusSensor {
 
     private var isTrackingInactive: Bool {
         isPaused() || isSystemSleeping || isScreenLocked
+    }
+
+    private var shouldRunHeartbeatTimer: Bool {
+        isRunning && !isSystemSleeping && !isScreenLocked
+    }
+
+    private func suspendHeartbeatTimer() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+    }
+
+    private func syncHeartbeatTimerState() {
+        guard shouldRunHeartbeatTimer else {
+            suspendHeartbeatTimer()
+            return
+        }
+        // Prevent double-scheduling when display wake and screen unlock fire back-to-back.
+        if let existing = heartbeatTimer, existing.isValid {
+            return
+        }
+        heartbeatTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.heartbeatIntervalSec, repeats: true) { [weak self] _ in
+            self?.handleHeartbeatTick()
+        }
+        // Allow macOS timer coalescing to batch wakeups for better energy efficiency.
+        timer.tolerance = Self.heartbeatToleranceSec
+        heartbeatTimer = timer
     }
 
     private static func nowMs() -> Int64 {
@@ -515,6 +544,7 @@ final class NativeFocusSensor {
 
     func start() {
         stop()
+        isRunning = true
         let wsCenter = NSWorkspace.shared.notificationCenter
         observer = wsCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -559,12 +589,11 @@ final class NativeFocusSensor {
         {
             handleActivation(front)
         }
-        // Poll HID idle state and focused document every 15s so AFK/overnight stretches stop cleanly
-        // at the last real input, intra-app document switches are captured off-main, and continuous
-        // active sessions still flush every 5 minutes without requiring an app switch.
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: Self.heartbeatIntervalSec, repeats: true) { [weak self] _ in
-            self?.handleHeartbeatTick()
-        }
+        // Poll HID idle state and focused document every 15s while awake and unlocked so AFK
+        // stretches stop cleanly at the last real input, intra-app document switches are captured
+        // off-main, and continuous active sessions flush every 5 minutes without an app switch.
+        // Suspended during system/display sleep or screen lock to avoid idle energy wakeups.
+        syncHeartbeatTimerState()
         drainPendingQueueAsync()
     }
 
@@ -609,6 +638,7 @@ final class NativeFocusSensor {
     func onSystemSleepChanged(sleeping: Bool) {
         if sleeping {
             isSystemSleeping = true
+            syncHeartbeatTimerState()
             let idleSec = Self.systemIdleSeconds()
             let nowMs = Self.nowMs()
             let backdated = idleSec >= 5.0
@@ -630,6 +660,7 @@ final class NativeFocusSensor {
                 // Dark wake / Power Nap while still idle: keep closed until real input returns.
                 resetActiveSessionState()
             }
+            syncHeartbeatTimerState()
             drainPendingQueueAsync()
         }
     }
@@ -638,6 +669,7 @@ final class NativeFocusSensor {
     func onScreenLockChanged(locked: Bool) {
         if locked {
             isScreenLocked = true
+            syncHeartbeatTimerState()
             let idleSec = Self.systemIdleSeconds()
             let nowMs = Self.nowMs()
             let backdated = idleSec >= 5.0
@@ -658,11 +690,13 @@ final class NativeFocusSensor {
             } else {
                 resetActiveSessionState()
             }
+            syncHeartbeatTimerState()
             drainPendingQueueAsync()
         }
     }
 
     func stop() {
+        isRunning = false
         let wsCenter = NSWorkspace.shared.notificationCenter
         if let obs = observer { wsCenter.removeObserver(obs); observer = nil }
         if let obs = sessionResignObserver { wsCenter.removeObserver(obs); sessionResignObserver = nil }
@@ -670,8 +704,7 @@ final class NativeFocusSensor {
         let distCenter = DistributedNotificationCenter.default()
         if let obs = screenLockedObserver { distCenter.removeObserver(obs); screenLockedObserver = nil }
         if let obs = screenUnlockedObserver { distCenter.removeObserver(obs); screenUnlockedObserver = nil }
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
+        suspendHeartbeatTimer()
         sessionGeneration &+= 1
         let idleSec = Self.systemIdleSeconds()
         let nowMs = Self.nowMs()

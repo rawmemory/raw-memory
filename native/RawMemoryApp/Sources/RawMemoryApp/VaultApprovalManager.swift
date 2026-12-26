@@ -316,8 +316,21 @@ enum VaultKeychainHelper {
         "rawmemory.vault.blindDelegateEnabled.\(account)"
     }
 
+    private static func blindDelegateOptOutKey(for account: String) -> String {
+        "rawmemory.vault.blindDelegateOptedOut.\(account)"
+    }
+
+    static func isBlindDelegateOptedOut(account: String) -> Bool {
+        UserDefaults.standard.bool(forKey: blindDelegateOptOutKey(for: account))
+    }
+
+    static func setBlindDelegateOptedOut(_ optedOut: Bool, account: String) {
+        UserDefaults.standard.set(optedOut, forKey: blindDelegateOptOutKey(for: account))
+    }
+
     static func isBlindDelegateEnabled(account: String) -> Bool {
-        UserDefaults.standard.bool(forKey: blindDelegateFlagKey(for: account))
+        !isBlindDelegateOptedOut(account: account)
+            && UserDefaults.standard.bool(forKey: blindDelegateFlagKey(for: account))
             && hasBlindDelegatePassphrase(account: account)
     }
 
@@ -364,6 +377,7 @@ enum VaultKeychainHelper {
         accessFlags: SecAccessControlCreateFlags
     ) -> Bool {
         var accessErr: Unmanaged<CFError>?
+        defer { _ = accessErr?.takeRetainedValue() }
         if let accessControl = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -445,7 +459,9 @@ enum VaultKeychainHelper {
     /// STRICT INVARIANT: This credential MUST ONLY be posted to `/api/vault/blind-delegate/arm`
     /// with `unlock_ui: false` (T3 non-plaintext blind use only) — NEVER to `/api/vault/unlock`.
     static func readBlindDelegatePassphraseSilently(account: String) -> String? {
-        guard UserDefaults.standard.bool(forKey: blindDelegateFlagKey(for: account)) else { return nil }
+        guard !isBlindDelegateOptedOut(account: account),
+              UserDefaults.standard.bool(forKey: blindDelegateFlagKey(for: account))
+        else { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: blindDelegateService,
@@ -684,11 +700,19 @@ final class VaultApprovalCoordinator: ObservableObject {
     func saveMasterPassphraseToKeychain(_ passphrase: String, alsoEnableBlindDelegate: Bool = true) -> Bool {
         let ok = VaultKeychainHelper.savePassphrase(passphrase, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
-        if ok && alsoEnableBlindDelegate {
+        if !alsoEnableBlindDelegate {
+            VaultKeychainHelper.setBlindDelegateOptedOut(true, account: keychainAccount)
+            return ok
+        }
+        if ok {
             let acct = keychainAccount
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // Never auto-arm blind delegate in strict `touch_id` mode (fail-closed if mode unreadable).
+                // Respect explicit owner opt-out (`disableBlindDelegate()`), and never auto-arm
+                // blind delegate in strict `touch_id` mode (fail-closed if mode unreadable).
+                guard !VaultKeychainHelper.isBlindDelegateOptedOut(account: acct) else {
+                    return
+                }
                 guard let mode = await self.fetchBlindApprovalMode(), mode != "touch_id" else {
                     return
                 }
@@ -709,6 +733,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     func clearStoredKeychainPassphrase() {
         VaultKeychainHelper.deletePassphrase(account: keychainAccount)
         VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
+        VaultKeychainHelper.setBlindDelegateOptedOut(false, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
         blindDelegateEnabledInKeychain = false
         autoArmAuthRejected = false
@@ -777,13 +802,13 @@ final class VaultApprovalCoordinator: ObservableObject {
                 serverDisarmedByOwner = false
                 autoArmAuthRejected = false
                 let armed = obj["blind_delegate_armed"] as? Bool ?? false
-                if armed {
-                    blindDelegateArmed = true
-                    if !VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount) {
-                        _ = VaultKeychainHelper.saveBlindDelegatePassphrase(pw, account: keychainAccount)
-                        blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
-                    }
-                }
+                blindDelegateArmed = armed
+                // Never silently persist an unprotected (`accessFlags: []`) blind-delegate Keychain
+                // entry on Touch ID UI unlock: `/api/vault/unlock` can return `blind_delegate_armed: true`
+                // even in strict `touch_id` mode (e.g. per-record `auto_blind`) or after explicit owner
+                // opt-out (`disableBlindDelegate()`). Persisting blind-delegate requires explicit opt-in
+                // via `enableBlindDelegate()` or `saveMasterPassphraseToKeychain(..., alsoEnableBlindDelegate: true)`.
+                blindDelegateEnabledInKeychain = VaultKeychainHelper.isBlindDelegateEnabled(account: keychainAccount)
                 let token = obj["owner_token"] as? String ?? ""
                 return (true, token, "")
             }
@@ -818,6 +843,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         guard res.ok else {
             return (false, res.error.isEmpty ? "启用安全托管失败" : res.error)
         }
+        VaultKeychainHelper.setBlindDelegateOptedOut(false, account: keychainAccount)
         _ = VaultKeychainHelper.savePassphrase(pw, account: keychainAccount)
         _ = VaultKeychainHelper.saveBlindDelegatePassphrase(pw, account: keychainAccount)
         hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
@@ -832,6 +858,7 @@ final class VaultApprovalCoordinator: ObservableObject {
     func disableBlindDelegate() async -> Bool {
         let storedDelegatePw = VaultKeychainHelper.readBlindDelegatePassphraseSilently(account: keychainAccount)
         VaultKeychainHelper.deleteBlindDelegatePassphrase(account: keychainAccount)
+        VaultKeychainHelper.setBlindDelegateOptedOut(true, account: keychainAccount)
         blindDelegateEnabledInKeychain = false
         userFullLocked = true
         serverDisarmedByOwner = true
@@ -910,6 +937,8 @@ final class VaultApprovalCoordinator: ObservableObject {
                     await self.autoArmBlindDelegateIfConfigured()
                     guard !Task.isCancelled, !isSleeping, watchTaskToken == taskToken else { break }
                 }
+                let activeIds = Set(res.pending.map(\.id))
+                seenPopupIds.formIntersection(activeIds)
                 let newIds = res.pending.map(\.id).filter { !seenPopupIds.contains($0) }
                 if !newIds.isEmpty {
                     for nid in newIds { seenPopupIds.insert(nid) }
@@ -946,10 +975,10 @@ final class VaultApprovalCoordinator: ObservableObject {
             self.blindDelegateArmed = res.blindDelegateArmed
             self.serverDisarmedByOwner = res.blindDelegateDisarmedByOwner
             self.pendingRequests = res.pending
+            let activeIds = Set(res.pending.map(\.id))
+            self.seenPopupIds.formIntersection(activeIds)
             if self.panel != nil {
-                for rid in res.pending.map(\.id) {
-                    self.seenPopupIds.insert(rid)
-                }
+                self.seenPopupIds.formUnion(activeIds)
             }
         }
     }
