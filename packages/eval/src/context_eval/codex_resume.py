@@ -305,6 +305,14 @@ class CodexResume:
                     ):
                         raise Unavailable("wrong_workspace")
                     elif kind == "response_item" and matched and active == matched:
+                        # On resume the CLI can persist a reasoning-effort change
+                        # after the user message. This record is not a tool call.
+                        reasoning = value.get("reasoning")
+                        if (value.get("type") == "configuration_update"
+                                and set(value) == {"type", "reasoning"}
+                                and isinstance(reasoning, dict) and set(reasoning) == {"effort"}
+                                and reasoning["effort"] in ("none", "minimal", "low", "medium", "high", "xhigh")):
+                            continue
                         if value.get("type") not in {"message", "reasoning", "additional_tools"}:
                             used_tool = True
                     elif kind == "event_msg":

@@ -397,7 +397,9 @@ class Handoffs:
         with self.todos.file.change() as board:
             task = get_task(board, task_id)
             a = _find(task, receipt.dispatch)
-            if a.status not in _PENDING and not (reconcile and a.status == "unknown"):
+            if a.status not in _PENDING and not (reconcile and (
+                a.status == "unknown" or (a.status == "blocked" and a.reason == "unexpected_tool" and a.accepted)
+            )):
                 return
             if (a.thread and receipt.thread and a.thread != receipt.thread) or (
                 receipt.status == "returned"
@@ -445,7 +447,10 @@ class Handoffs:
         self._require_active()
         task = get_task(self.todos.file.read(), task_id, version)
         a = _find(task, dispatch)
-        if a.status != "unknown" or _alive(a) or not a.thread:
+        # Re-evaluate the native record after parser upgrades without ever
+        # sending another request or accepting an unverified response.
+        recheck = a.status == "blocked" and a.reason == "unexpected_tool" and a.accepted
+        if (a.status != "unknown" and not recheck) or _alive(a) or not a.thread:
             raise Unavailable("no_receipt")
         with self.hub.read_snapshot() as conn:
             if len(self.todos.stream.current(a.premises, excerpt=1)) != len(a.premises):

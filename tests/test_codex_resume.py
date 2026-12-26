@@ -368,6 +368,25 @@ def test_tool_activity_or_divergent_native_artifact_never_offered_for_approval(s
     assert host.reconcile(a, DISPATCH, digest(PROMPT)) == result
 
 
+def test_reasoning_effort_update_is_metadata_but_other_operations_are_still_blocked(sample):
+    host, anchor, path, _ = sample
+    initial = path.read_text().splitlines()
+    for metadata, allowed in [
+        ({"reasoning": {"effort": "medium"}}, True),
+        ({"reasoning": {"effort": "medium"}, "command": "extra"}, False),
+        ({"reasoning": {"effort": "medium", "input": "extra"}}, False),
+        ({"reasoning": {"effort": "unsupported"}}, False),
+    ]:
+        lines = initial.copy()
+        lines.insert(-1, json.dumps({"type": "response_item", "payload": {
+            "type": "configuration_update", **metadata,
+        }}))
+        path.write_text("\n".join(lines) + "\n")
+        receipt = host.reconcile(anchor, DISPATCH, digest(PROMPT))
+        assert receipt.status == ("returned" if allowed else "blocked")
+        assert bool(receipt.artifact) == allowed
+
+
 def test_handoff_prompt_and_response_are_not_reimported_on_tail_boundary(sample):
     from context_collectors.ai_chat.parsers import parse_codex_file
 

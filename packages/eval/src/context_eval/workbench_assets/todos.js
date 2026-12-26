@@ -362,12 +362,14 @@
     if (!c.attempts.length) return "";
     return `<section class="td-section"><h3>执行记录</h3>${[...c.attempts].reverse().map(a=>{
       const unknown=a.status==="unknown", id=`data-run="${e(a.dispatch)}"`;
+      const recheck=a.status==="blocked" && a.reason==="unexpected_tool" && a.accepted && a.thread && !paused(c);
       return `<div class="td-attempt">
         <div class="td-between"><strong>${a.superseded?"历史回执 · ":""}${e(status[a.status]||"未知")}</strong><time>${date(a.updated,true)}</time></div>
         <p class="td-meta">${e(a.host)} · ${a.fresh?"新会话":"已有会话"} · ${a.accepted?"宿主已接收":"未证实接收"} · 第 ${a.version} 版</p>
         ${a.reason?`<p class="td-warning">${e(reason(a.reason))}</p>`:""}
         ${a.unavailable?'<p class="td-warning">关联依据或产物已失效。</p>':a.artifact?`<pre class="td-result">${e(a.artifact)}</pre>`:""}
         ${unknown?`<div class="td-actions">${a.thread&&!paused(c)?button("reconcile","核对回执","tonal",id):""}${button("settle","已自行核对","text",id)}</div>`:""}
+        ${recheck?button("reconcile","重新读取原会话结果","tonal",id):""}
         <details><summary>关联信息</summary><p>派发编号 ${e(a.dispatch)}<br>会话 ${e(a.thread||"尚未确认")}${a.artifact_id?`<br>产物 ${e(a.artifact_id)}`:""}</p></details>
       </div>`;
     }).join("")}</section>`;
