@@ -417,7 +417,7 @@ def create_app(
     *,
     allow_loopback_owner: bool = True,
 ) -> FastAPI:
-    store = HubStore(data_dir)
+    store = HubStore(data_dir, initialize_memory=True)
     owner_token = _load_or_create_token(data_dir, "owner")
     agent_token = _load_or_create_token(data_dir, "agent")
 

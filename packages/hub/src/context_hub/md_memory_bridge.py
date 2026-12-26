@@ -1022,6 +1022,8 @@ def remember_to_markdown(
 
     # Pre-write similarity search across active Markdown cards
     hits = ms.search(f"{clean_title} {clean_body}", project=norm_proj, limit=5)
+    with store._tx(False) as conn:
+        visible = {c.id for c in _filter_l0_visible_cards(store.data_dir, [h.card for h in hits], conn=conn)}
     similar_existing = [
         {
             "id": h.card.id,
@@ -1033,7 +1035,7 @@ def remember_to_markdown(
             "score": h.score,
         }
         for h in hits
-        if h.card.id != replace_id and h.score >= 3.0
+        if h.card.id in visible and h.card.id != replace_id and h.score >= 3.0
     ][:4]
 
     kind_map = {
@@ -1042,7 +1044,7 @@ def remember_to_markdown(
         "episode_note": "fact",
     }
     norm_kind = kind_map.get((kind or "preference").strip().lower(), (kind or "preference").strip().lower())
-    if norm_kind not in VALID_KINDS:
+    if norm_kind not in VALID_KINDS or norm_kind in {"project", "user_profile"}:
         norm_kind = "manual"
 
     conflict_hint = (
@@ -1077,7 +1079,19 @@ def remember_to_markdown(
         )
 
     auto_ev_id: str | None = None
-    with store._memory_change():
+    if not store.markdown_authority:
+        store._initialize_memory()
+    if not store.markdown_authority:
+        raise HubStoreError("Import the existing library before using Markdown", 409)
+    with store._memory_change(), store._curation_write() as (conn, draft):
+        if prev_card:
+            current = draft.target(prev_card.id, decision=prev_card.kind == "decision", sha=prev_card.sha256)
+            if current.project != norm_proj or (current.kind == "decision") != (norm_kind == "decision"):
+                raise HubStoreError("A replacement must preserve its project and card type", 409)
+            if current.evidence_ids and has_private_evidence(conn, current.evidence_ids):
+                raise HubStoreError("Previous evidence changed during replacement", 403)
+        if ev_ids and (has_private_evidence(conn, ev_ids) or store.review_sources(conn, set(ev_ids))):
+            raise HubStoreError("Evidence changed during replacement", 409)
         if not ev_ids:
             assert quote is not None
             quote_hash = hashlib.sha256(
@@ -1107,33 +1121,21 @@ def remember_to_markdown(
                     )
             ev_ids = [auto_ev_id]
 
-        try:
-            upsert_kwargs: dict[str, Any] = {
-                "title": clean_title,
-                "body": clean_body,
-                "kind": norm_kind,
-                "scope": "project" if norm_proj else "global",
-                "project": norm_proj,
-                "tags": clean_tags,
-                "author": author or "agent",
-                "evidence_ids": ev_ids,
-                "supersedes": replace_id,
-                "reindex": True,
-            }
-            if prev_card is not None and prev_card.expires_at:
-                upsert_kwargs["expires_at"] = prev_card.expires_at
-            saved = ms.upsert_card(**upsert_kwargs)
-        except ValueError as exc:
-            if auto_ev_id:
-                with contextlib.suppress(Exception):
-                    store.delete_raw(auto_ev_id)
-            raise HubStoreError(str(exc), 400) from exc
-
-    replaced_id: str | None = None
-    if replace_id:
-        old_card = ms.get_card(replace_id)
-        if old_card is not None and old_card.rel_path.startswith(f"{ARCHIVE_DIR}/"):
-            replaced_id = old_card.id
+        _, injected = store._evaluate_evidence_trust(conn, ev_ids, f"{clean_title}\n{clean_body}")
+        pending = injected or any(t.strip().casefold() == "tentative" for t in clean_tags)
+        if pending and prev_card:
+            raise HubStoreError("Unreviewed changes cannot replace a memory", 409)
+        saved = draft.ms.upsert_card(
+            title=clean_title, body=clean_body, kind=norm_kind,
+            scope="project" if norm_proj else "global", project=norm_proj,
+            tags=clean_tags, author=author or "agent", evidence_ids=ev_ids,
+            supersedes=replace_id, status="needs_review" if pending else "active",
+            expires_at=prev_card.expires_at if prev_card else None,
+            expires_at_ms=prev_card.expires_at_ms if prev_card else None,
+            reindex=False,
+        )
+        draft.changed.append(saved.rel_path)
+    replaced_id = prev_card.id if prev_card else None
 
     similar_other = [m for m in similar_existing if m["id"] != saved.id]
     return redact_agent_payload(

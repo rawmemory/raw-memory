@@ -1886,7 +1886,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
         from .privacy import redact_agent_payload
 
-        store = HubStore(root)
+        store = HubStore(root, initialize_memory=not args.dry_run)
         try:
             if is_markdown_memory_active(root):
                 if args.dry_run:
@@ -2462,7 +2462,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
             action in {"history", "triage-chats"}
             or (action == "repair-episodes" and bool(args.dry_run))
         )
-        store = HubStore(dream_data_dir, read_only=dream_read_only)
+        store = HubStore(
+            dream_data_dir, read_only=dream_read_only,
+            initialize_memory=action in {"run", "prepare", "apply"} and not getattr(args, "dry_run", False),
+        )
         try:
             if action == "prepare":
                 brief = prepare_daily_dream_brief(
@@ -2557,7 +2560,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
         finally:
             repair_store.close()
         return 0
-    store = HubStore(args.data_dir)
+    store = HubStore(args.data_dir, initialize_memory=args.command == "seed-demo")
     try:
         if args.command == "dream-status":
             print(

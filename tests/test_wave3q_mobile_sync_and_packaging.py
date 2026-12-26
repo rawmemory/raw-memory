@@ -101,6 +101,14 @@ def test_p0_1_markdown_commitment_ack_roundtrip_preserves_fields_and_revision_ch
     store = HubStore(hub_dir)
     try:
         ev_pub = _ingest_raw(store, "ev-commit-1", "Ship beta build on Friday.", project="raw-memory")
+        # Legacy SQL rows can only precede Markdown activation.
+        sql_mem = store.remember_from_agent(
+            title="Mirrored commitment",
+            body="Exists in SQLite and Markdown.",
+            kind="commitment",
+            project="raw-memory",
+            evidence_ids=[ev_pub],
+        )["memory"]
         ms = _init_md(hub_dir)
 
         clock = iter(
@@ -254,13 +262,6 @@ def test_p0_1_markdown_commitment_ack_roundtrip_preserves_fields_and_revision_ch
 
         # 6. Mirrored commitment (exists in BOTH SQLite memories and Markdown) also stores post-update
         #    revision in mobile_commitment_heads.last_revision so next export preserves applied state!
-        sql_mem = store.remember_from_agent(
-            title="Mirrored commitment",
-            body="Exists in SQLite and Markdown.",
-            kind="commitment",
-            project="raw-memory",
-            evidence_ids=[ev_pub],
-        )["memory"]
         mirrored = ms.upsert_card(
             title=sql_mem["title"],
             body=sql_mem["body"],

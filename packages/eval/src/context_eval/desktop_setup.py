@@ -81,7 +81,7 @@ def check_sample() -> bool:
             from context_hub.mcp_server import execute_recall
             from context_hub.store import HubStore
 
-            with closing(HubStore(root)) as store:
+            with closing(HubStore(root, initialize_memory=True)) as store:
                 seed_demo_data(store)
                 result = execute_recall(store, query="Defuddle", max_tokens=600)
                 return any(row["id"] == "ev_demo_browser_01" for row in result["raw_evidence"])

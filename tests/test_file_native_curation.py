@@ -208,3 +208,75 @@ def test_new_target_symlink_cannot_escape(hub, tmp_path: Path):
         path.symlink_to(outside)
     assert outside.read_text() == "Unmanaged note"
     assert not ms.list_cards()
+
+
+def test_review_is_live_and_never_falls_back_to_stale_feed_text(hub):
+    from context_hub.curation_safety import eligible_annotations
+
+    store, ms, ref = hub
+    with store.batch_write():
+        saved = store.commit_curation_batch(batch(ref))["committed"]
+        store.prune_and_reindex()
+    data = store.list_dream_diffs()
+    assert data["total_items"] == 2
+    item = next(x for x in data["batches"][0]["items"] if x["target_kind"] == "memory")
+    assert item["body"] == "Pick sunrise flights"
+    assert item["after_snapshot"] == ""
+    store.annotate_dream_diff(item["id"], "Please verify the location.")
+    assert eligible_annotations(store, 20)[0]["title"] == "Flight"
+    path = ms.root / ms.get_card(saved["memories"][0]).rel_path
+    path.write_text(path.read_text().replace("sunrise", "evening"))
+    assert not eligible_annotations(store, 20)
+    assert "sunrise" not in str(store.list_dream_diffs())
+    with pytest.raises(HubStoreError) as err:
+        store.revert_dream_diff(item["id"])
+    assert err.value.status == 409
+    assert "evening" in path.read_text()
+
+
+def test_revert_recovers_markdown_version_without_snapshot_in_sql(hub):
+    store, ms, ref = hub
+    payload = batch(ref)
+    del payload["decisions"]
+    with store.batch_write():
+        mid = store.commit_curation_batch(payload)["committed"]["memories"][0]
+        store.prune_and_reindex()
+    payload["memories"][0].update(id=mid, body="Choose the boat.")
+    with store.batch_write():
+        store.commit_curation_batch(payload)
+        store.prune_and_reindex()
+    data = store.list_dream_diffs()
+    assert data["total_items"] == 1
+    item = data["batches"][0]["items"][0]
+    assert item["body"] == "Choose the boat."
+    assert ms.get_card(mid).body == "Choose the boat."
+    result = store.revert_dream_diff(item["id"])
+    assert result["action_taken"] == "restored_previous_memory_body"
+    assert ms.get_card(mid).body == "Pick sunrise flights"
+    with store._tx(False) as conn:
+        rows = [tuple(row) for row in conn.execute("SELECT * FROM dream_diffs")]
+    assert "sunrise" not in str(rows) and "Choose the boat" not in str(rows)
+    assert store.revert_dream_diff(item["id"])["action_taken"] == "already_reverted"
+
+
+def test_product_initialization_fresh_and_legacy_boundaries(tmp_path):
+    from contextlib import closing
+
+    new = tmp_path / "fresh"
+    legacy = tmp_path / "existing"
+    with closing(HubStore(new, initialize_memory=True)) as store:
+        assert store.markdown_authority
+        assert (new / "memory" / "MEMORY.md").is_file()
+        assert not (new / "markdown").exists()
+        ref = evidence(store)
+        store.commit_curation_batch(batch(ref))
+        assert store.list_decisions(agent=True)[0]["statement"] == "Use the east gate"
+        assert store.list_memories(agent=True)[0]["body"] == "Pick sunrise flights"
+    with closing(HubStore(legacy)) as store:
+        store.commit_curation_batch(batch(evidence(store)))
+    with closing(HubStore(legacy, initialize_memory=True)) as store:
+        assert not store.markdown_authority
+        assert store.list_memories(agent=True)[0]["body"] == "Pick sunrise flights"
+        assert not (legacy / "memory").exists()
+    with closing(HubStore(legacy, initialize_memory=True, read_only=True)) as store:
+        assert not store.markdown_authority

@@ -253,7 +253,7 @@ def create_workbench_app(
 ) -> FastAPI:
     """Create the localhost-only Raw Memory Human-in-the-Loop Debug Workbench FastAPI app."""
     root = Path(data_dir).expanduser()
-    store = HubStore(root)
+    store = HubStore(root, initialize_memory=True)
     plugin_mgr = PluginManager(root)
     knowledge_router, knowledge_store, knowledge_scheduler = build_knowledge_router(
         store=store, root=root

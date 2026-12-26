@@ -992,6 +992,7 @@ class HubStore:
         *,
         in_memory: bool = False,
         read_only: bool = False,
+        initialize_memory: bool = False,
         _index_repair: bool = False,
         local_device_aliases: Iterable[str] | None = None,
         on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = None,
@@ -1033,7 +1034,7 @@ class HubStore:
         if initialize:
             from .md_memory_bridge import is_markdown_memory_active
 
-            create_markdown = not is_markdown_memory_active(self.data_dir)
+            create_markdown = not initialize_memory and not is_markdown_memory_active(self.data_dir)
         self.raw_log = RawLog(self.data_dir / "raw", create=initialize)
         self.blobs = BlobStore(self.data_dir / "blobs", create=initialize)
         self.markdown = MarkdownSync(
@@ -1061,6 +1062,23 @@ class HubStore:
             has_pending_withdrawals = self._init_disk_database()
             if has_pending_withdrawals:
                 withdrawal.flush_updates(self)
+            if initialize_memory:
+                self._initialize_memory()
+
+    def _initialize_memory(self) -> None:
+        """Initialize empty product stores. Never hide an existing legacy library."""
+        if self.markdown_authority:
+            return
+        with self._tx(True) as conn:
+            if self.markdown_authority:
+                return
+            if any(conn.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone() for name in (
+                "memories", "decisions", "project_profiles", "user_profiles",
+            )):
+                self.markdown = MarkdownSync(self.data_dir / "markdown", create=True)
+                return
+            ms = MarkdownMemoryStore(memory_root_dir(self.data_dir))
+            ms.reindex_toc()
 
     @classmethod
     def _is_schema_and_bootstrap_current(
@@ -7890,6 +7908,10 @@ class HubStore:
         agent: bool = False,
         for_index: bool = False,
     ) -> list[dict[str, Any]]:
+        if self.markdown_authority:
+            return self._md_inventory(
+                decisions=True, project=project, status=status, limit=limit, for_agent=agent or for_index,
+            )
         where = ["1=1"]
         params: list[Any] = []
         if agent or for_index:
@@ -7912,6 +7934,77 @@ class HubStore:
             if agent:
                 hide_withheld_successors(conn, items)
             return items
+
+    def _md_inventory(
+        self, *, decisions: bool, project: str | None, limit: int, for_agent: bool,
+        offset: int = 0, query: str = "", kind: str | None = None,
+        status: str | None = None, include_expired: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Expose the legacy result shape without consulting or filling legacy L3 tables."""
+        from .md_curation import protected
+        from .md_memory import _norm_project_key
+        from .md_memory_bridge import (
+            _filter_l0_visible_cards,
+            _map_sqlite_memory_kind,
+            _parse_iso_to_ms,
+        )
+
+        draft = self._batch.md_draft
+        ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+        manifest = ms.load_manifest()
+        entries = manifest["entries"]
+        wanted_project = _norm_project_key(project)
+        candidates = []
+        for c in ms._scan_all_cards(include_archived=decisions and not for_agent, manifest=manifest):
+            if (c.kind == "decision") != decisions or c.kind in {"user_profile", "project"}:
+                continue
+            if status and c.status != status:
+                continue
+            if for_agent and (c.status != "active" or c.rel_path.startswith("archive/")):
+                continue
+            if not c.available(include_expired=include_expired, include_scheduled=not for_agent):
+                continue
+            if project and _norm_project_key(c.project) != wanted_project:
+                continue
+            if kind and c.kind != _map_sqlite_memory_kind(kind):
+                continue
+            if query and query.strip().casefold() not in f"{c.title} {c.body} {' '.join(c.tags)}".casefold():
+                continue
+            candidates.append(c)
+        with self._tx(False) as conn:
+            cards = _filter_l0_visible_cards(self.data_dir, candidates, conn=conn)
+        valid_ids = {c.id for c in cards}
+        items = []
+        for c in cards:
+            entry = entries.get(c.rel_path, {})
+            updated = _parse_iso_to_ms(c.updated_at) or _parse_iso_to_ms(c.as_of) or 0
+            created = c.valid_at_ms or _parse_iso_to_ms(c.as_of) or updated
+            manual = protected(c, entry)
+            item = {
+                **c.to_dict(), "updated_at": updated, "created_at": created,
+                "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
+                "curated_by": c.author, "needs_review": c.status == "needs_review",
+                "manual_edited": manual, "origin": "manual" if manual else "curated",
+                "expires_at": c.expires_at_ms or _parse_iso_to_ms(c.expires_at),
+                "trust_level": "user_direct" if manual else "curated_verified",
+            }
+            if decisions:
+                authority = next((t for t in c.tags if t in {
+                    "assistant_suggested", "user_confirmed", "observed",
+                }), "observed")
+                item.update(
+                    topic=c.title, statement=c.body, valid_at=created, invalid_at=None, authority=authority,
+                    superseded_by=c.superseded_by if c.superseded_by in valid_ids else None,
+                )
+            else:
+                item.update(
+                    usage_count=0, last_used_at=None, decayed=False, decay_reason="", decayed_at=None,
+                    procedural=c.kind == "workflow", procedural_promoted_at=None,
+                )
+            items.append(item)
+        items.sort(key=lambda item: (item.get("valid_at", item["updated_at"]), item["id"]), reverse=True)
+        start = max(0, offset)
+        return items[start:start + max(1, min(limit, 200))]
 
     def _memory_dict(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         ev_ids = [
@@ -7985,6 +8078,11 @@ class HubStore:
         include_expired: bool = False,
         include_decayed: bool = False,
     ) -> list[dict[str, Any]]:
+        if self.markdown_authority:
+            return self._md_inventory(
+                decisions=False, project=project, limit=limit, offset=offset, kind=kind, query=q,
+                for_agent=agent or for_index, include_expired=include_expired and not (agent or for_index),
+            )
         where = ["m.deleted = 0"]
         params: list[Any] = []
         if agent or for_index:
@@ -8884,6 +8982,14 @@ class HubStore:
         that has not yet been collected into L0, passing `source_quote` writes an immutable L0
         `notes.manual` record first so every L3 memory remains strictly evidence-backed.
         """
+        if self.markdown_authority:
+            from .md_memory_bridge import remember_to_markdown
+
+            return remember_to_markdown(
+                self, title=title, body=body, kind=kind, project=project, tags=tags,
+                evidence_ids=evidence_ids, source_quote=source_quote,
+                replace_memory_id=replace_memory_id, author=author,
+            )
         clean_title = (title or "").strip()
         clean_body = (body or "").strip()
         if not clean_title or not clean_body:
@@ -12751,10 +12857,11 @@ class HubStore:
 
                 memories = [
                     {"id": c.id, "title": c.title, "body": c.body, "project": c.project,
-                     "updated_at": _parse_iso_to_ms(c.updated_at) or 0}
+                     "updated_at": _parse_iso_to_ms(c.updated_at) or 0, "rel_path": c.rel_path}
                     for c in self._markdown_cards(conn)
-                    if c.kind not in {"decision", "user_profile", "project"}
-                ][:200]
+                    if c.kind not in {"user_profile", "project"} and c.rel_path != "user/profile.md"
+                ]
+                memories.sort(key=lambda item: (item["updated_at"], item["id"]), reverse=True)
             else:
                 m_cols = self._memory_columns(conn)
                 mem_where = ["deleted=0", "needs_review=0"]
@@ -12784,6 +12891,7 @@ class HubStore:
                         "title": m["title"],
                         "project": m.get("project"),
                         "matched_phrase": rel_m.group(0),
+                        **({"rel_path": m["rel_path"], "storage": "markdown"} if m.get("rel_path") else {}),
                         "updated_at": m["updated_at"],
                     }
                 )
@@ -12804,7 +12912,7 @@ class HubStore:
             si = tok_sets[i]
             for j in range(i + 1, len(memories)):
                 mj = memories[j]
-                if (mi.get("project") or "") != (mj.get("project") or ""):
+                if mi["id"] == mj["id"] or (mi.get("project") or "") != (mj.get("project") or ""):
                     continue
                 tj = norm_titles[j]
                 sj = tok_sets[j]
@@ -13301,7 +13409,7 @@ class HubStore:
             ti, tti, si, pi = norm_titles[i], title_toks[i], body_toks[i], polarities[i]
             for j in range(i + 1, len(memories)):
                 mj = memories[j]
-                if (mi.get("project") or "") != (mj.get("project") or ""):
+                if mi["id"] == mj["id"] or (mi.get("project") or "") != (mj.get("project") or ""):
                     continue
                 tj, ttj, sj, pj = norm_titles[j], title_toks[j], body_toks[j], polarities[j]
                 union_s = si | sj
@@ -14264,6 +14372,28 @@ class HubStore:
     ) -> dict[str, Any]:
         """Return periodic Dream diff batches grouped for Opt-out Main Feed rendering."""
         where = "" if include_reverted else "WHERE d.status != 'reverted'"
+        if self.markdown_authority:
+            from .md_feed import resolve
+
+            with self._tx(False) as conn:
+                cards = {c.id: c for c in self._markdown_cards(conn)}
+                batches_by_key = {}
+                for row in conn.execute(
+                    f"SELECT d.* FROM dream_diffs d {where} ORDER BY d.created_at DESC, d.id DESC LIMIT 120"
+                ):
+                    item = resolve(row, cards)
+                    if item is None:
+                        continue
+                    key = item["dream_run_key"]
+                    if key not in batches_by_key and len(batches_by_key) >= max(1, min(limit_batches, 30)):
+                        continue
+                    packet = batches_by_key.setdefault(key, {
+                        "dream_run_key": key, "created_at": item["created_at"], "items": [],
+                    })
+                    packet["items"].append(self._dream_diff_dict(conn, item, primary_sources={}))
+                visible = list(batches_by_key.values())
+                return {"batches": visible, "total_batches": len(visible),
+                        "total_items": sum(len(b["items"]) for b in visible)}
         with self._tx(False) as conn:
             rows = conn.execute(
                 f"""SELECT d.*,
@@ -14358,6 +14488,10 @@ class HubStore:
         note = (annotation or "").strip()
         if not note:
             raise HubStoreError("Annotation text must not be empty", 400)
+        if self.markdown_authority:
+            from .md_feed import action
+
+            return action(self, diff_id, annotation=note)
         ts = now_ms()
         with self._tx(True) as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
@@ -14379,6 +14513,10 @@ class HubStore:
 
     def revert_dream_diff(self, diff_id: str) -> dict[str, Any]:
         """One-click idempotent Opt-out undo for a periodic Feed memory diff."""
+        if self.markdown_authority:
+            from .md_feed import action
+
+            return action(self, diff_id)
         ts = now_ms()
         with self._tx(False) as conn:
             row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (diff_id,)).fetchone()
@@ -14545,6 +14683,7 @@ class HubStore:
                     "target_kind": target_kind, "target_id": entry["id"],
                     "change_type": "updated" if rel in draft.before else "added",
                     "title": "Markdown", "after_snapshot": entry["sha256"],
+                    "before_snapshot": draft.previous.get(entry["id"], ""),
                     "evidence_ids": entry["evidence_ids"],
                 })
             diffs = []

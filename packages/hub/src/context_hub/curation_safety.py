@@ -161,6 +161,21 @@ def eligible_annotations(store: Any, limit: int) -> list[dict[str, Any]]:
     result = []
     maximum = max(1, min(int(limit), 50))
     with store._tx(False) as conn:
+        if store.markdown_authority:
+            from .md_feed import resolve
+
+            cards = {c.id: c for c in store._markdown_cards(conn)}
+            for row in conn.execute(
+                """SELECT * FROM dream_diffs WHERE status='annotated' AND user_annotation!=''
+                   ORDER BY annotated_at DESC, id DESC"""
+            ):
+                if item := resolve(row, cards):
+                    result.append({k: item[k] for k in (
+                        "id", "target_kind", "target_id", "change_type", "title", "user_annotation", "annotated_at",
+                    )})
+                    if len(result) >= maximum:
+                        break
+            return result
         # Keep old snapshots, live references and feedback in the same read
         # transaction. A retracted note must not starve an older eligible one.
         candidates = conn.execute(

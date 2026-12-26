@@ -97,6 +97,7 @@ class MarkdownDraft:
         self._temp = tempfile.TemporaryDirectory(prefix=".curation-", dir=self.live.root.parent)
         self.ms = MarkdownMemoryStore(self._temp.name)
         self.changed: list[str] = []
+        self.previous: dict[str, str] = {}
         self.failed = False
         try:
             with self.live._writer_lock():
@@ -186,6 +187,16 @@ class MarkdownDraft:
         tags = [t for t in item.tags if t.strip().casefold() not in {"tentative", "owner_reviewed"}]
         if pending:
             tags.insert(0, "tentative")
+        if old and old.id not in self.previous:
+            previous = self.ms.upsert_card(
+                title=old.title, body=old.body, summary=old.summary, kind=old.kind,
+                scope=old.scope, project=old.project, author=old.author,
+                tags=old.tags, as_of=old.as_of, expires_at=old.expires_at,
+                expires_at_ms=old.expires_at_ms, privacy_tier=old.privacy_tier,
+                evidence_ids=old.evidence_ids, preload_in_toc=old.preload_in_toc,
+                superseded_by=old.id, status="archived", reindex=False,
+            )
+            self.previous[old.id] = f"{previous.id}/{previous.sha256}"
         card = self.ms.upsert_card(
             title=item.title, body=item.body, kind=kind, project=project, author=author,
             evidence_ids=ids, privacy_tier=tier, card_id=item.id,

@@ -1129,6 +1129,8 @@ class MarkdownMemoryStore:
                 supersedes=eff_supersedes,
                 superseded_by=eff_superseded_by,
                 expires_at=old_card.expires_at,
+                valid_at_ms=old_card.valid_at_ms,
+                expires_at_ms=old_card.expires_at_ms,
                 summary=summary,
                 tags=eff_tags,
                 author=eff_author,
