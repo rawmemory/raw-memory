@@ -90,6 +90,7 @@ from .evidence_visibility import (
     visible_profiles,
     withheld_project_refs,
 )
+from .intake_boundary import masked_identity, protect_capture
 from .markdown_sync import (
     MEMORY_INDEX_MAX_LINES,
     MarkdownSync,
@@ -124,12 +125,10 @@ from .models import (
     strictest_tier,
 )
 from .privacy import (
-    API_KEY_PATTERNS,
     DEFAULT_CHANNEL_POLICIES,
     HARD_SECRET_PII_TAGS,
     PRIVATE_BROWSER_KINDS,
     detect_secrets,
-    extract_high_confidence_api_keys,
     privacy_is_locked,
     redact_sensitive_text,
     resolve_privacy_tier,
@@ -209,7 +208,6 @@ _SECRET_PII_TAGS: tuple[str, ...] = (
     "xai_key",
     "slack_token",
 )
-_API_KEY_PII_TAGS: frozenset[str] = frozenset(tag for tag, _ in API_KEY_PATTERNS)
 _SECRET_PII_TAGS_SQL = " OR ".join(
     f"INSTR(LOWER(COALESCE(json_extract(event_json, '$.privacy.pii_tags'), '')), '{tag}') > 0"
     for tag in _SECRET_PII_TAGS
@@ -2095,30 +2093,6 @@ class HubStore:
         return winner, True
 
     @staticmethod
-    def _collect_secret_scan_text(event: dict[str, Any]) -> str:
-        content = event.get("content") or {}
-        context = event.get("context") or {}
-        parts = [
-            str(content.get("text") or ""),
-            str(content.get("summary") or ""),
-            str(content.get("title") or ""),
-        ]
-        src = event.get("source")
-        if src == "browser":
-            parts.append(str(content.get("note") or ""))
-            parts.append(str(context.get("search_query") or ""))
-        elif src == "window":
-            parts.append(str(context.get("window_title") or ""))
-            parts.append(str(context.get("document_path") or ""))
-            parts.append(str(context.get("document_name") or ""))
-        for ex in content.get("excerpts") or []:
-            if isinstance(ex, dict) and ex.get("text"):
-                parts.append(str(ex["text"]))
-            if src == "browser" and isinstance(ex, dict) and ex.get("context"):
-                parts.append(str(ex["context"]))
-        return "\n".join(parts)
-
-    @staticmethod
     def _build_safe_secret_event_meta(
         event: dict[str, Any],
         secret_tags: list[str],
@@ -2191,36 +2165,6 @@ class HubStore:
             "vault_blind_copy": bool(context.get("vault_blind_copy", False)),
         }
 
-    @classmethod
-    def _dispatch_secret_detected_hook(
-        cls,
-        hook: Callable[[list[dict[str, str]], dict[str, Any]], Any],
-        event: dict[str, Any],
-        secret_tags: list[str],
-    ) -> None:
-        """Extract high-confidence API keys strictly in RAM, notify hook safely, and scrub immediately."""
-        combined_text = ""
-        candidates: list[dict[str, str]] = []
-        raw_values: list[str] = []
-        try:
-            combined_text = cls._collect_secret_scan_text(event)
-            candidates = extract_high_confidence_api_keys(combined_text)
-            if not candidates:
-                return
-            raw_values = [str(c.get("value") or "") for c in candidates if c.get("value")]
-            event_meta = cls._build_safe_secret_event_meta(event, secret_tags, raw_values)
-            hook(candidates, event_meta)
-        except Exception:  # noqa: BLE001
-            # Fail-closed security invariant: never disrupt ingest and never log raw secret values.
-            pass
-        finally:
-            for cand in candidates:
-                if isinstance(cand, dict) and "value" in cand:
-                    cand["value"] = ""
-            candidates.clear()
-            raw_values.clear()
-            combined_text = ""
-
     def ingest_event(
         self,
         raw_in: RawEventIn | dict[str, Any],
@@ -2230,37 +2174,33 @@ class HubStore:
         _defer_generated_links: bool = False,
     ) -> dict[str, Any]:
         secret_hook = self._on_secret_detected
-        secret_capture: list[tuple[dict[str, Any], list[str]]] | None = (
-            []
-            if (secret_hook is not None and (write_l0 or not _defer_generated_links))
-            else None
-        )
+        candidates: list[dict[str, str]] | None = [] if secret_hook and write_l0 else None
         try:
             res = self._ingest_event_impl(
                 raw_in,
                 write_l0=write_l0,
                 sync_md=sync_md,
                 _defer_generated_links=_defer_generated_links,
-                _secret_capture=secret_capture,
+                _candidates=candidates,
             )
-            if (
-                secret_hook is not None
-                and secret_capture
-                and res.get("status") in {"created", "updated"}
-            ):
-                ev_ref, detected_tags = secret_capture[-1]
-                persisted_id = (
-                    res["event"].get("id")
-                    if isinstance(res.get("event"), dict)
-                    else None
-                )
-                if persisted_id:
-                    ev_ref["id"] = str(persisted_id)
-                self._dispatch_secret_detected_hook(secret_hook, ev_ref, detected_tags)
+            event = res.get("event") or {}
+            privacy = event.get("privacy") or {}
+            if (candidates and secret_hook and res.get("status") in {"created", "updated"}
+                    and privacy.get("tier") == "local_only" and privacy_is_locked(privacy)):
+                # Only live, committed editions can trigger a RAM-only proposal.
+                # Neither a replay nor a rejected update can resurrect a secret.
+                try:
+                    tags = list(dict.fromkeys(c["tag"] for c in candidates))
+                    meta = self._build_safe_secret_event_meta(event, tags, [c["value"] for c in candidates])
+                    secret_hook(candidates, meta)
+                except Exception:  # Never log candidate data or retry delivery to the proposal broker.
+                    pass
             return res
         finally:
-            if secret_capture is not None:
-                secret_capture.clear()
+            if candidates is not None:
+                for candidate in candidates:
+                    candidate["value"] = ""
+                candidates.clear()
 
     def _ingest_event_impl(
         self,
@@ -2269,7 +2209,7 @@ class HubStore:
         write_l0: bool = True,
         sync_md: bool = False,
         _defer_generated_links: bool = False,
-        _secret_capture: list[tuple[dict[str, Any], list[str]]] | None = None,
+        _candidates: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
         if model.source == "browser" and write_l0:
@@ -2282,7 +2222,19 @@ class HubStore:
             and model.provenance.source_id.startswith("mv3:")
             and model.context.get("capture_method") == "mv3"
         )
-        event = model.model_dump(exclude_none=True)
+        event = model.model_dump(mode="json", exclude_none=True)
+        # Keep historical archive identities unchanged during replay. New events
+        # must cross the firewall before URLs, projects, anchors and blobs derive.
+        if write_l0:
+            incoming_content = event.get("content") or {}
+            blob_sha = incoming_content.get("body_blob_sha256")
+            if (blob_sha and len(_extract_title_and_body(event)[1]) <= INLINE_BODY_LIMIT
+                    and self.blobs.has_blob(str(blob_sha))):
+                # A previously stored blob can supply the actual body. Inspect
+                # it before indexing. Never rewrite the original archive blob.
+                incoming_content["text"] = self.blobs.get_text(str(blob_sha))["text"]
+                incoming_content.pop("body_blob_sha256", None)
+            protect_capture(event, _candidates)
         # Edition numbers are assigned by the local archive writer only.
         event["provenance"].get("extra", {}).pop(ARCHIVE_REVISION, None)
         now = now_ms()
@@ -2434,15 +2386,6 @@ class HubStore:
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
             if privacy_is_locked(privacy):
                 event["privacy"]["locked"] = True
-            if (
-                _secret_capture is not None
-                and tier == "local_only"
-                and bool(event["privacy"].get("locked"))
-                and event.get("source") != "vault"
-            ):
-                api_key_tags = [t for t in pii_tags if str(t).casefold() in _API_KEY_PII_TAGS]
-                if api_key_tags:
-                    _secret_capture.append((event, api_key_tags))
 
             prov = event["provenance"]
             # A full rebuild defers this check until all daily records, withdrawals
@@ -2487,9 +2430,20 @@ class HubStore:
                         raise HubStoreError("Source record was deleted", 410)
             if mv3 and existing is None:
                 browser_ingest.check_visit(conn, event)
+            if write_l0 and (model.provenance.source_id != prov["source_id"]
+                             or (model.id and model.id != event["id"])):
+                # A pre-upgrade withdrawal might name the old plain identity.
+                original_key = {"id": model.id or event["id"], "source": model.source,
+                                "provenance": {"connector": model.provenance.connector,
+                                               "source_id": model.provenance.source_id}}
+                if replay_guards.deleted(conn, original_key) or conn.execute(
+                    "SELECT 1 FROM raw_events WHERE source=? AND connector=? AND source_id=? AND deleted=1",
+                    (model.source, model.provenance.connector, model.provenance.source_id),
+                ).fetchone():
+                    raise HubStoreError("Source record was deleted", 410)
             if existing is None and replay_guards.deleted(conn, event):
                 raise HubStoreError("Source record was deleted", 410)
-            if archive_references.restricted(conn, event):
+            if (privacy_is_locked(privacy) and privacy["tier"] == "local_only") or archive_references.restricted(conn, event):
                 tier = "local_only"
                 event["privacy"].update(tier=tier, locked=True)
             if target_id := archive_references.withdrawn_target(conn, event):
@@ -4502,6 +4456,7 @@ class HubStore:
         original_source_id = source_id
         if source == "browser" and connector == "browser-mv3":
             source_id = sanitize_browser_source_id(source_id)
+        source_id = masked_identity(source_id)
         with self._tx(True) as conn:
             if source == "voice" and connector in RECORDING_TRANSPORTS:
                 # Native UUIDs are case insensitive across transports. Older stores

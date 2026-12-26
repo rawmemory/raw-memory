@@ -589,6 +589,15 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
 
 ### Clip-to-Vault API key interception & T3 intake (REC-262)
 
+- For new multi-channel events (REC-319), `context_hub/intake_boundary.py` replaces
+  recognized credentials with typed placeholders before deriving anchors, blobs,
+  SQLite indexes and the L0 log. Only live authored content can offer up to five
+  distinct API keys to the in-memory broker. No hook, a hidden source or an offline
+  collector retains the redacted context without queuing secrets. A replay never
+  proposes a key. Existing historical archives are not rewritten by this change.
+  Coverage lives in `tests/test_intake_boundary.py` and
+  `tests/test_wave3j_rec319_secret_intake.py`.
+
 - `context_hub/privacy.py` (`API_KEY_PATTERNS`, `extract_high_confidence_api_keys`) and
   `context_collectors/clipcontext.py` intercept high-confidence API keys (`sk-`, `sk-proj-`,
   `sk-ant-`, `ghp_`, `github_pat_`, `AKIA`, `AIza`, `lin_api_`, `sbp_`, Stripe `sk_live_`/`rk_live_`,

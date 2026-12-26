@@ -12,6 +12,7 @@ import sqlite3
 from typing import Any
 
 from .context_changes import digest
+from .intake_boundary import masked_identity
 from .raw_log import RawLog, native_key
 
 
@@ -124,9 +125,14 @@ def deny_replay(conn: sqlite3.Connection, event: dict[str, Any]) -> None:
     if event["source"] == "ai_chat":
         ctx = event.get("context") or {}
         remember_gap(conn, ctx.get("session_id"), event["t_start"], ctx.get("turn_index"))
+    identities = {digest(event["id"]), native(event)}
+    prov = event.get("provenance") or {}
+    if source_id := prov.get("source_id"):
+        identities.add(digest(event["source"], prov.get("connector"), masked_identity(source_id)))
+    identities.add(digest(masked_identity(event["id"])))
     conn.executemany(
         "INSERT OR IGNORE INTO replay_tombstones VALUES (?)",
-        [(digest(event["id"]),), (native(event),)],
+        [(key,) for key in identities],
     )
 
 
