@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -43,17 +44,21 @@ class RawLog:
     def _bucket_path(self, source: str, t_start_ms: int) -> Path:
         dt = datetime.datetime.fromtimestamp(max(0, t_start_ms) / 1000.0, tz=datetime.UTC)
         safe_source = source.replace("/", "_").replace("..", "_")
-        folder = self.root / f"{dt.year:04d}" / f"{dt.month:02d}" / f"{dt.day:02d}"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder = self.root
+        if folder.is_symlink():
+            raise ValueError("Symlinked raw log root is forbidden")
+        for component in (f"{dt.year:04d}", f"{dt.month:02d}", f"{dt.day:02d}"):
+            folder /= component
+            if folder.is_symlink():
+                raise ValueError("Symlinked raw bucket is forbidden")
+            folder.mkdir(exist_ok=True, mode=0o700)
         return folder / f"{safe_source}.jsonl"
 
     def append(self, event: dict[str, Any]) -> Path:
         path = self._bucket_path(event["source"], int(event["t_start"]))
         line = json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+        self._assert_safe_log_file(path, "event")
+        self._append_line_0600(path, line)
         return path
 
     def _assert_safe_log_file(self, path: Path, label: str) -> None:
@@ -64,11 +69,20 @@ class RawLog:
 
     def _append_line_0600(self, path: Path, line: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(str(path), flags, 0o600)
         try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe archive file")
+            # A crashed append must not swallow the next valid event or
+            # withdrawal by concatenating two records onto a single line.
+            if info.st_size:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    raise ValueError("Incomplete archive tail")
             os.fchmod(fd, 0o600)
             fh = os.fdopen(fd, "a", encoding="utf-8")
         except BaseException:

@@ -199,6 +199,39 @@ for committed withdrawal jobs to drain and recheck against the source before
 relying on a backup. An already-separated archive cannot prove that these
 markers were ever written. Neither the trial nor the audit upgrades the source.
 
+### Inspect archive gaps before an owner-approved repair
+
+Use the local CLI to classify all retained history. The optional `--since-ms`
+and `--until-ms` limits apply to the reported range. Duplicate detection and
+withdrawal checks still consider the full archive.
+
+```sh
+uv run python scripts/diagnose_archive_gaps.py --source-dir "$HUB_DATA_DIR"
+```
+
+This dry run prints aggregate counts only, plus a local confirmation token
+when a specific set of rows can be restored. Keep the token local. An
+`alternate_id` has a canonical owner and stays excluded even when the text
+matches. `missing` describes the remaining gaps. Check `excluded_by_reason`
+before reviewing `eligible_by_source`. These counts cannot distinguish a
+crashed writer from an interrupted import or an older backup.
+
+Only single-edition, currently shareable focus events and ordinary browser
+history visits with verified inline content qualify. Owner overrides, deleted
+or expired evidence, private data, unknown sources, older editions, conflicting
+time or identity, and residual search entries stay excluded. A pending
+withdrawal, pause or required migration blocks the write. Follow the normal
+Hub upgrade procedure separately if the schema is old, then rerun the check.
+
+Test on an isolated copy first. For a live repair get explicit owner approval
+for that plan. Use the same source and range as the reviewed dry run, with
+both `--apply` and `--confirm-plan` followed by its token. A changed plan
+requires fresh review. The operation rechecks access and archive stability
+inside one SQLite transaction. It restores missing evidence and search
+indexes, preserves original identifiers and project metadata, and leaves
+the archive, existing citations, episodes and Markdown files untouched.
+An error rolls back all rows. Run the dry check again to verify the result.
+
 ## Distinguish an answer from tool activity
 
 Use `raw-memory context exchange ID --stamp STAMP` to check one request.

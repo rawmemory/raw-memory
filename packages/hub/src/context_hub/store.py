@@ -992,11 +992,16 @@ class HubStore:
         *,
         in_memory: bool = False,
         read_only: bool = False,
+        _index_repair: bool = False,
         local_device_aliases: Iterable[str] | None = None,
         on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = None,
     ):
         if in_memory and read_only:
             raise ValueError("Cannot combine in_memory=True and read_only=True")
+        if _index_repair and (in_memory or read_only):
+            raise ValueError("Index repair requires an existing writable database")
+        self._index_repair = _index_repair
+        initialize = not read_only and not _index_repair
         self.data_dir = Path(data_dir)
         self.in_memory = in_memory
         self.read_only = read_only
@@ -1019,23 +1024,23 @@ class HubStore:
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
         self._startup_write_skipped: bool = False
-        if not in_memory and not read_only:
+        if not in_memory and initialize:
             self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "hub.sqlite3"
-        if read_only and not self.db_path.is_file():
+        if not initialize and not self.db_path.is_file():
             raise FileNotFoundError(f"Hub SQLite database not found: {self.db_path}")
         create_markdown = False
-        if not read_only:
+        if initialize:
             from .md_memory_bridge import is_markdown_memory_active
 
             create_markdown = not is_markdown_memory_active(self.data_dir)
-        self.raw_log = RawLog(self.data_dir / "raw", create=not read_only)
-        self.blobs = BlobStore(self.data_dir / "blobs", create=not read_only)
+        self.raw_log = RawLog(self.data_dir / "raw", create=initialize)
+        self.blobs = BlobStore(self.data_dir / "blobs", create=initialize)
         self.markdown = MarkdownSync(
             self.data_dir / "markdown",
             create=create_markdown,
         )
-        self.entity_registry = EntityRegistry(self.data_dir)
+        self.entity_registry = EntityRegistry(self.data_dir, read_only=not initialize)
         self.project_resolver = ProjectResolver(
             self.data_dir / "project_aliases.json",
             registry=self.entity_registry,
@@ -1052,7 +1057,7 @@ class HubStore:
             with self._tx(write=True) as conn:
                 self._seed_default_privacy_rules(conn)
             withdrawal.flush_updates(self)
-        elif not read_only:
+        elif initialize:
             has_pending_withdrawals = self._init_disk_database()
             if has_pending_withdrawals:
                 withdrawal.flush_updates(self)
@@ -1752,7 +1757,15 @@ class HubStore:
             finally:
                 conn.close()
             return
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        if self._index_repair:
+            # The owner approved an index-only repair. Do not create or
+            # migrate a database or flush unrelated withdrawal jobs.
+            conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + "?mode=rw", uri=True,
+                timeout=5.0, isolation_level=None,
+            )
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         _register_read_functions(conn, blobs=self.blobs)
         committed_write = False
@@ -1764,6 +1777,11 @@ class HubStore:
             )
             if write:
                 self._begin_with_retry(conn, budget_s=45.0)
+                if self._index_repair and (
+                    not self._is_schema_and_bootstrap_current(conn)
+                    or conn.execute("SELECT 1 FROM withdrawal_jobs LIMIT 1").fetchone()
+                ):
+                    raise HubStoreError("Index repair requires a current archive", 409)
             else:
                 conn.execute("BEGIN")
             conn.execute("PRAGMA busy_timeout=30000")
@@ -1779,7 +1797,7 @@ class HubStore:
                 conn.rollback()
             raise
         else:
-            if committed_write:
+            if committed_write and not self._index_repair:
                 self._maybe_passive_wal_checkpoint(conn)
         finally:
             conn.close()
@@ -2270,6 +2288,8 @@ class HubStore:
         _candidates: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
+        if self._index_repair and write_l0:
+            raise HubStoreError("Index repair cannot append events", 409)
         if model.source == "browser" and write_l0:
             model = browser_ingest.validate_capture(
                 sanitize_raw_event_urls(model) if model.provenance.connector == "browser-mv3" else model
@@ -2281,18 +2301,21 @@ class HubStore:
             and model.context.get("capture_method") == "mv3"
         )
         event = model.model_dump(mode="json", exclude_none=True)
-        # Keep historical archive identities unchanged during replay. New events
-        # must cross the firewall before URLs, projects, anchors and blobs derive.
-        if write_l0:
-            incoming_content = event.get("content") or {}
-            blob_sha = incoming_content.get("body_blob_sha256")
-            if (blob_sha and len(_extract_title_and_body(event)[1]) <= INLINE_BODY_LIMIT
+        if model.id is not None and (not model.id.strip() or model.id != model.id.strip()):
+            raise HubStoreError("Invalid evidence ID", 400)
+        # The immutable archive may predate the intake firewall. Protect new
+        # index rows and derived blobs on replay too, without Vault proposals.
+        incoming_content = event.get("content") or {}
+        blob_sha = incoming_content.get("body_blob_sha256")
+        if blob_sha:
+            if (len(_extract_title_and_body(event)[1]) <= INLINE_BODY_LIMIT
                     and self.blobs.has_blob(str(blob_sha))):
-                # A previously stored blob can supply the actual body. Inspect
-                # it before indexing. Never rewrite the original archive blob.
                 incoming_content["text"] = self.blobs.get_text(str(blob_sha))["text"]
-                incoming_content.pop("body_blob_sha256", None)
-            protect_capture(event, _candidates)
+            # Redaction may take a full archived body below the blob threshold.
+            # Only the protected body can decide the derived pointer.
+            incoming_content.pop("body_blob_sha256", None)
+            incoming_content.pop("body_char_len", None)
+        protect_capture(event, _candidates if write_l0 else None)
         # Edition numbers are assigned by the local archive writer only.
         event["provenance"].get("extra", {}).pop(ARCHIVE_REVISION, None)
         now = now_ms()
@@ -2380,7 +2403,10 @@ class HubStore:
                 for key in ("self_speaker_present", "verified_by", "verified_at_ms"):
                     context.pop(key, None)
         cloud_chat = event["source"] == "ai_chat" and context.get("capture_method") in {"web_dom", "archive"}
-        if cloud_chat:
+        if self._index_repair:
+            # No new project guesses from surrounding activity during repair.
+            project = event.get("project")
+        elif cloud_chat:
             if write_l0:
                 context["capture_revision"] = 1
             # The page title, body and nearby unrelated sessions are not workspace evidence.
@@ -2398,7 +2424,7 @@ class HubStore:
             # inherit project from a strongly attributed event within ±10 min on the same device.
             # Exclude scheduled `calendar.*`, `tasks.*` and ambient/spoken `voice` events whose timestamps
             # do not imply active desktop coding on whatever project happens to be open.
-            if (not cloud_chat and not observation and not project and event.get("device_id")
+            if (not self._index_repair and not cloud_chat and not observation and not project and event.get("device_id")
                     and not str(event.get("source") or "").startswith(("calendar.", "tasks."))
                     and event.get("source") != "voice"):
                 dev_ids = self.resolve_device_id_aliases(event.get("device_id"))
@@ -2501,6 +2527,18 @@ class HubStore:
                     raise HubStoreError("Source record was deleted", 410)
             if existing is None and replay_guards.deleted(conn, event):
                 raise HubStoreError("Source record was deleted", 410)
+            if self._index_repair and existing is not None:
+                raise HubStoreError("Index repair cannot replace existing evidence", 409)
+            if model.id is not None and (existing is None or existing["id"] != event["id"]):
+                # Never append a competing identity to L0 before SQLite
+                # discovers that a different source already owns this ID.
+                occupied = conn.execute(
+                    "SELECT deleted FROM raw_events WHERE id=?", (event["id"],)
+                ).fetchone()
+                if occupied is not None:
+                    if occupied["deleted"]:
+                        raise HubStoreError("Source record was deleted", 410)
+                    raise HubStoreError("Evidence ID belongs to another source", 409)
             if (privacy_is_locked(privacy) and privacy["tier"] == "local_only") or archive_references.restricted(conn, event):
                 tier = "local_only"
                 event["privacy"].update(tier=tier, locked=True)
@@ -2688,10 +2726,11 @@ class HubStore:
                     metadata_changed = old_ctx.get("visit_id") != context.get("visit_id")
                     tier = strictest_tier([existing["privacy_tier"], tier])
                     event["privacy"]["tier"] = tier
-                elif event["source"] in {"ai_chat", "calendar.local"}:
+                if event["source"] in {"ai_chat", "calendar.local"}:
                     # The same words can be re-attributed to a different person,
                     # corrected to a child turn, or moved to a new workspace.
-                    metadata_changed = (
+                    # Apply this after local-store and cloud-specific checks.
+                    attribution_changed = (
                         any(old_ctx.get(key) != context.get(key) for key in (
                             "session_id", "parent_session_id", "is_subagent", "origin",
                             "provider", "cwd", "role", "turn_index", "project_inferred",
@@ -2703,8 +2742,12 @@ class HubStore:
                         or (event.get("device_id") and event["device_id"] != existing["device_id"])
                         or event.get("actor") != existing["actor"]
                         or event["kind"] != existing["kind"]
+                        or event["t_start"] != existing["t_start"]
+                        or event["t_end"] != existing["t_end"]
+                        or any(event.get(k) != old_payload.get(k) for k in ("tz", "tz_source"))
                     )
-                    signal_changed = bool(metadata_changed)
+                    signal_changed = bool(attribution_changed)
+                    metadata_changed = metadata_changed or signal_changed
                     if metadata_changed and old_hash == content_hash:
                         tier = strictest_tier([existing["privacy_tier"], tier])
                         event["privacy"]["tier"] = tier
@@ -2979,6 +3022,8 @@ class HubStore:
 
             # Tier large payloads into content-addressed L0.5 blob store so SQLite stays compact
             if body_char_len > INLINE_BODY_LIMIT:
+                if self._index_repair:
+                    raise HubStoreError("Index repair cannot create blobs", 409)
                 body_blob_sha256, body_char_len = self.blobs.put_text(full_body)
                 stored_body = full_body[:INLINE_BODY_LIMIT]
                 content["body_blob_sha256"] = body_blob_sha256
@@ -2999,7 +3044,7 @@ class HubStore:
                 db_event, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
 
-            episode_id = None if observation else self._assign_episode(
+            episode_id = None if observation or self._index_repair else self._assign_episode(
                 conn,
                 event=event,
                 title=title,
@@ -21336,6 +21381,8 @@ class HubStore:
     def rebuild_from_l0(self) -> dict[str, Any]:
         """Replay missing evidence, tombstones, and L0 privacy overrides in one validated transaction."""
         replayed = restored = replayed_privacy_overrides = 0
+        unsafe_legacy_identities: set[str] = set()
+        withheld: set[str] = set()
         # Read both durable ledgers within the same writer boundary as replay.
         # Never implicitly commit a caller's batch using executescript.
         with self._memory_change(), self._tx(True) as conn:
@@ -21362,6 +21409,13 @@ class HubStore:
                 replayed += 1
                 if choices.skip(conn, ev):
                     continue
+                if any(masked_identity(v) != v for v in (
+                    ev["id"], model.provenance.source_id, model.provenance.connector,
+                )):
+                    # A citation cannot be silently rebound to a masked ID.
+                    # Leave the original archive intact for local owner review.
+                    unsafe_legacy_identities.add(ev["id"])
+                    continue
                 ev_obs = int(model.t_observed or model.t_start or 0)
                 if model.id:
                     replayed_observed_at[model.id] = max(
@@ -21384,7 +21438,14 @@ class HubStore:
                         d for d in needed_digests if self.blobs.verify_blob_text(d) is None
                     ]
                     if missing_digests:
+                        # An earlier replay may have installed a safe derivative
+                        # of a legacy body. Never recreate its unmasked twin.
+                        original = _extract_title_and_body(ev)[1]
+                        protect_capture(ev)
                         body = _extract_title_and_body(ev)[1]
+                        if (body != original and existing_blob_row[0] in missing_digests
+                                and existing_blob_row[0] == hashlib.sha256(original.encode()).hexdigest()):
+                            withheld.add(ev["id"])
                         candidates_body = [body]
                         redacted_body, _ = redact_sensitive_text(body)
                         if redacted_body != body:
@@ -21423,11 +21484,6 @@ class HubStore:
                 # Never let a later connector poll implicitly undo it.
                 if ov_lock is None and target_tier != "shareable":
                     ov_lock = True
-                if was_existing and int(row["updated_at"] or 0) > ov_ts:
-                    continue
-                if not was_existing and replayed_observed_at.get(rid, 0) > ov_ts:
-                    # A newer L0 revision observed after this override takes precedence (fail closed).
-                    continue
                 cur_tier = str(row["privacy_tier"] or "local_only")
                 cur_lock: bool | None = None
                 try:
@@ -21437,6 +21493,13 @@ class HubStore:
                         cur_lock = priv_obj["locked"]
                 except ValueError:
                     cur_lock = None
+                later = int(row["updated_at"] or 0) if was_existing else replayed_observed_at.get(rid, 0)
+                if later > ov_ts:
+                    # A newer observation may narrow access. A collector's clock
+                    # cannot undo an owner restriction or release a lock.
+                    if not ov_lock or strictest_tier([target_tier, cur_tier]) != target_tier:
+                        continue
+                    ov_ts = later
                 if cur_tier == target_tier and (ov_lock is None or cur_lock == ov_lock):
                     continue
                 try:
@@ -21468,7 +21531,7 @@ class HubStore:
                     )
             restored -= self._restore_daily_search_controls(conn)
             conn.execute("DROP TABLE temp.rebuild_existing")
-            indexed = self._rebuild_raw_indexes(conn)
+            indexed = self._rebuild_raw_indexes(conn, withheld)
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise sqlite3.IntegrityError("Foreign key violation during raw rebuild")
             if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -21478,6 +21541,8 @@ class HubStore:
             "restored_raw_events": restored,
             "replayed_privacy_overrides": replayed_privacy_overrides,
             "skipped_alternate_ids": len(choices.skipped),
+            "skipped_sensitive_identities": len(unsafe_legacy_identities),
+            "withheld_sensitive_indexes": len(withheld),
             "ambiguous_source_identities": choices.ambiguous,
             "restricted_source_identities": len(choices.restrict),
             "revoked_source_identities": len(choices.revoked),
@@ -22730,7 +22795,7 @@ class HubStore:
             "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
         }
 
-    def _rebuild_raw_indexes(self, conn: sqlite3.Connection) -> int:
+    def _rebuild_raw_indexes(self, conn: sqlite3.Connection, withheld: set[str]) -> int:
         # Keep raw_events and its inbound foreign keys intact, including recording aliases,
         # review queues, cross-episode memberships and links with non-generated methods.
         conn.execute("DELETE FROM raw_fts")
@@ -22754,7 +22819,21 @@ class HubStore:
             desktop_context.strip_derived(event)
             event["anchors"] = current_anchors(event.get("anchors"), row["project"])
             digest = row["body_blob_sha256"]
-            body = str(self.blobs.get_text(digest)["text"]) if digest else row["body_text"]
+            body = str(self.blobs.get_text(digest)["text"]) if digest and row["id"] not in withheld else row["body_text"]
+            if row["id"] in withheld or any(
+                value and masked_identity(value) != value for value in (row["event_json"], body, row["title"])
+            ):
+                # A pre-firewall SQLite row is existing evidence. Preserve its
+                # source but never republish it into search, edges or snippets.
+                withheld.add(row["id"])
+                privacy = event.get("privacy") or {}
+                if (row["privacy_tier"] != "local_only" or not privacy.get("locked")
+                        or "secret" not in (privacy.get("pii_tags") or [])):
+                    self._update_raw_privacy_tx(
+                        conn, row["id"], "local_only", now, lock=True,
+                        tags=["secret"], record_override=False,
+                    )
+                continue
             self._index_raw_event(
                 conn, event, title=row["title"], full_body=body, tier=row["privacy_tier"],
                 has_blob=bool(digest),

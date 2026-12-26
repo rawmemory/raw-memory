@@ -273,6 +273,15 @@ Only aggregates are returned. Neither route performs a migration or repairs
 an index. Recheck ledger stability after the last stream page too. A moving
 archive or an expiry during the scan requires a retry.
 
+`scripts/diagnose_archive_gaps.py` uses `context_hub/archive_repair.py` for a
+separate, owner-only full-history dry run. Keep repair off the HTTP and MCP
+surfaces. Bind explicit confirmation to the database, range, policy and
+eligible records. Recheck withdrawal ledgers, rules and source ownership
+under the SQLite writer lock. Restoration must never migrate a database,
+create blobs, attach episodes, rebind citations or update existing rows.
+See [archive recovery](../context-workbench.md#inspect-archive-gaps-before-an-owner-approved-repair).
+Run `uv run pytest tests/test_archive_repair.py tests/test_storage_integrity.py`.
+
 `POST /api/todos/sources/compare` is an explicit, same-origin owner action on
 the configured local data root. Share the audit lock and call the CLI's
 `capture_audit.compare_capture` for just one tracked source. In
