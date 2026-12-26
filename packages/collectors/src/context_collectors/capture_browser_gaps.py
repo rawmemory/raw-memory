@@ -76,6 +76,7 @@ class BrowserEvidence:
         prior = self.daily.get((connector, event.provenance.source_id.partition(":v")[0]))
         pages = self.native.get((connector.removesuffix("-search"), profile, "page_visit", native, stamp), ())
         if (prior and not prior[3] and prior[0] in (None, profile) and prior[4][1] == signature[1]
+                and prior[2] // 86_400_000 == stamp // 86_400_000
                 and (prior[2] != stamp or prior[1] not in (None, native))
                 and any(page[0] == signature[0] for page in pages)):
             return "legacy_day_with_page"

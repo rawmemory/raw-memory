@@ -356,11 +356,13 @@ class _BrowserCounts:
         self.by_kind = {"page_visit": _counts(), "search_query": _counts()}
         self.gap_hints = {kind: Counter(dict.fromkeys(names, 0)) for kind, names in GAP_HINTS.items()}
         self.origins = {name: _counts() for name in ("url", "keyword_search_terms", "content_annotations")}
+        self.legacy_by_source = Counter(dict.fromkeys(self.origins, 0))
         self.counts = _counts()
 
     def merge(self, other: _BrowserCounts) -> None:
         self.stats.update(other.stats)
         self.counts.update(other.counts)
+        self.legacy_by_source.update(other.legacy_by_source)
         for kind, counts in other.by_kind.items():
             self.by_kind[kind].update(counts)
             self.gap_hints[kind].update(other.gap_hints[kind])
@@ -412,6 +414,7 @@ class _BrowserCounts:
                         deleted = 1
                 weak = any((connector, p, event.kind, stamp) in times for p in (None, src.profile_ref))
                 result = _record(counts, deleted, weak)
+                hint = None
                 if result in ("time_only", "unmatched"):
                     hint = evidence.hint(event, src.profile_ref, visit, signature, minimum_ms)
                     self.gap_hints[event.kind][hint] += 1
@@ -419,6 +422,10 @@ class _BrowserCounts:
                     origin = event.context.get("search_source")
                     if origin not in origins:
                         raise ValueError("Unknown search evidence source")
+                    if hint == "legacy_day_with_page":
+                        # This is the source in today's history snapshot. It
+                        # cannot establish what was visible on the first scan.
+                        self.legacy_by_source[origin] += 1
                     stats[f"search_{origin}"] += 1
                     origins[origin]["eligible"] += 1
                     origins[origin][result] += 1
@@ -567,6 +574,7 @@ def _browser(
     return {
         "unit": "visit_evidence", "counts": dict(totals.counts), "sources": dict(stats),
         "by_kind": totals.by_kind, "by_search_source": totals.origins, "gap_hints": totals.gap_hints,
+        "legacy_day_by_current_source": dict(totals.legacy_by_source),
         **({"bookmark_snapshot": dict(bookmark_counts)} if bookmark_snapshot else {}),
     }
 

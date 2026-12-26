@@ -68,6 +68,35 @@ def _counts(raw: dict) -> dict[str, int]:
     return counts
 
 
+def _history_review(raw: dict, counts: dict, hints: dict, origins: dict) -> dict:
+    """Derived, fixed labels only. A current source comparison never authorizes replay."""
+    legacy = _numbers(raw["legacy_day_by_current_source"], tuple(origins))
+    searches = hints["search_query"]
+    if (
+        len(legacy) != len(origins)
+        or sum(legacy.values()) != searches["legacy_day_with_page"]
+        or any(legacy[k] > row["time_only"] + row["unmatched"] for k, row in origins.items())
+    ):
+        raise ValueError
+    total = counts["time_only"] + counts["unmatched"]
+    if not total:
+        return {}
+    review: dict = {"review_only": total, "automatic_replay": False}
+    if searches["legacy_day_with_page"]:
+        review["legacy_day_with_page"] = {
+            "by_current_source": legacy,
+            "observed": ["same_day_term", "page_at_visit"],
+            "unproven": ["search_at_visit", "original_search_permission", "unchanged_capture_policy"],
+        }
+    if hints["page_visit"]["possible_short_revisit"]:
+        review["possible_short_revisit"] = {"unproven": ["visit_count_at_capture"]}
+    if searches["changed_search_source"]:
+        review["changed_search_source"] = {"unproven": ["same_search_source"]}
+    if counts["time_only"]:
+        review["time_only"] = {"unproven": ["same_visit_receipt"]}
+    return {"history_review": review}
+
+
 def _projection(raw: dict, source: str, provider: str | None, start: int, end: int) -> dict:
     """Closed schema. Do not pass through paths, free text, identifiers or unknown keys."""
     if (raw.get("collector") != source or raw.get("since_ms") != start or raw.get("through_ms") != end):
@@ -105,6 +134,7 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
         if any(sum(row[k] for row in origins.values()) != kinds["search_query"][k] for k in audit._BUCKETS):
             raise ValueError
         extra["by_search_source"] = origins
+        extra.update(_history_review(raw, counts, hints, origins))
         if "bookmark_snapshot" in raw:
             current = _numbers(raw["bookmark_snapshot"], capture_bookmarks.FIELDS)
             if (len(current) != len(capture_bookmarks.FIELDS)
