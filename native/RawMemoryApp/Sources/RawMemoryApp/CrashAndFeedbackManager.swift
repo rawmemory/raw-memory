@@ -191,30 +191,226 @@ final class CrashAndFeedbackManager {
         return build.isEmpty ? short : "\(short) (\(build))"
     }
 
+    static let maxDiagnosticTailBytes: UInt64 = 64 * 1024
+
+    private static let scrubRegexes: [(NSRegularExpression, String)] = {
+        let defs: [(String, String)] = [
+            (#"/Users/[^/\s"':,;)\]]+"#, "/Users/<USER>"),
+            (#"/home/[^/\s"':,;)\]]+"#, "/home/<USER>"),
+            (#"[A-Za-z]:\\Users\\[^\\\s"':,;)\]]+"#, #"C:\Users\<USER>"#),
+            (#"(?i)((?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*["']?bearer[ \t]+)[^\s"',;}\]]+"#, "$1<REDACTED_TOKEN>"),
+            (#"(?i)((?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*["']?basic[ \t]+)[^\s"',;}\]]+"#, "$1<REDACTED_TOKEN>"),
+            (#"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
+            (#"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,})\b"#, "<REDACTED_TOKEN>"),
+            (#"(?i)(\bbearer[ \t]+)(?!(?:token|auth|header)\b)[A-Za-z0-9._~+/=-]{10,}"#, "$1<REDACTED_TOKEN>"),
+            (#"(?i)((?:["']?\b(?:password|passphrase|passcode|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|auth[_-]?token|cookie)\b["']?\s*[:=]\s*|["']\btoken\b["']\s*[:=]\s*|\btoken\s*=\s*))(?!<REDACTED(?:_TOKEN)?>)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}\]]+)"#, "$1<REDACTED>"),
+            (#"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"#, "<IP>"),
+        ]
+        return defs.compactMap { pat, rep in
+            guard let rx = try? NSRegularExpression(pattern: pat) else { return nil }
+            return (rx, rep)
+        }
+    }()
+
+    private static let pemBeginPrefixBytes: [UInt8] = Array("-----begin ".utf8)
+    private static let pemEndPrefixBytes: [UInt8] = Array("-----end ".utf8)
+    private static let pemDashesBytes: [UInt8] = Array("-----".utf8)
+    private static let pemRedactedMarkerBytes: [UInt8] = Array("<REDACTED_PRIVATE_KEY>".utf8)
+    private static let pemKeyWordBytes: [UInt8] = Array("key".utf8)
+    private static let pemPrivateWordBytes: [UInt8] = Array("private".utf8)
+    private static let pemSecretWordBytes: [UInt8] = Array("secret".utf8)
+
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+    }
+
+    private static func matchesASCIIPrefix(_ bytes: [UInt8], at index: Int, lowerPrefix: [UInt8]) -> Bool {
+        let end = index + lowerPrefix.count
+        guard end <= bytes.count else { return false }
+        for offset in 0..<lowerPrefix.count {
+            if asciiLower(bytes[index + offset]) != lowerPrefix[offset] {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func sliceContainsASCIIWord(
+        _ bytes: [UInt8],
+        start: Int,
+        end: Int,
+        lowerWord: [UInt8]
+    ) -> Bool {
+        let wordLen = lowerWord.count
+        guard end - start >= wordLen else { return false }
+        let lastStart = end - wordLen
+        var pos = start
+        while pos <= lastStart {
+            if matchesASCIIPrefix(bytes, at: pos, lowerPrefix: lowerWord) {
+                return true
+            }
+            pos += 1
+        }
+        return false
+    }
+
+    private static func isPrivateOrSecretKeyHeader(_ bytes: [UInt8], start: Int, end: Int) -> Bool {
+        guard sliceContainsASCIIWord(bytes, start: start, end: end, lowerWord: pemKeyWordBytes) else {
+            return false
+        }
+        return sliceContainsASCIIWord(bytes, start: start, end: end, lowerWord: pemPrivateWordBytes)
+            || sliceContainsASCIIWord(bytes, start: start, end: end, lowerWord: pemSecretWordBytes)
+    }
+
+    /// Scans a bounded PEM/PGP header label (at most 80 bytes, single line) immediately following
+    /// `-----BEGIN ` or `-----END `. Guaranteed O(1) time.
+    private static func scanPemMarkerLabelBytes(
+        _ bytes: [UInt8],
+        from start: Int
+    ) -> (labelEnd: Int, afterMarker: Int) {
+        let limit = min(bytes.count, start + 80)
+        var idx = start
+        while idx < limit {
+            let b = bytes[idx]
+            if b == 0x0A || b == 0x0D {
+                break
+            }
+            if b == 0x2D && matchesASCIIPrefix(bytes, at: idx, lowerPrefix: pemDashesBytes) {
+                return (idx, idx + pemDashesBytes.count)
+            }
+            idx += 1
+        }
+        return (idx, idx)
+    }
+
+    /// Pure UTF-8 single-pass O(N) redactor for multi-line, single-line (including escaped `\n`),
+    /// and truncated PEM/PGP private or secret key blocks (`-----BEGIN ... PRIVATE/SECRET KEY...`).
+    /// Zero regex backtracking and zero Foundation NSString bridging (immune to ReDoS).
+    static func redactPrivateKeyBlocks(_ input: String) -> String {
+        guard input.utf8.count >= pemBeginPrefixBytes.count else {
+            return input
+        }
+        let bytes = Array(input.utf8)
+        let n = bytes.count
+        var out: [UInt8] = []
+        var copyStart = 0
+        var i = 0
+        var modified = false
+
+        while i < n {
+            if bytes[i] == 0x2D && matchesASCIIPrefix(bytes, at: i, lowerPrefix: pemBeginPrefixBytes) {
+                let labelStart = i + pemBeginPrefixBytes.count
+                let beginScan = scanPemMarkerLabelBytes(bytes, from: labelStart)
+                if isPrivateOrSecretKeyHeader(bytes, start: labelStart, end: beginScan.labelEnd) {
+                    if !modified {
+                        out.reserveCapacity(n)
+                        modified = true
+                    }
+                    if copyStart < i {
+                        out.append(contentsOf: bytes[copyStart..<i])
+                    }
+                    out.append(contentsOf: pemRedactedMarkerBytes)
+
+                    // Scan strictly forward for a matching `-----END ... PRIVATE/SECRET KEY...` marker.
+                    var j = beginScan.afterMarker
+                    var matchedEnd: Int? = nil
+                    while j < n {
+                        if bytes[j] == 0x2D && matchesASCIIPrefix(bytes, at: j, lowerPrefix: pemEndPrefixBytes) {
+                            let endLabelStart = j + pemEndPrefixBytes.count
+                            let endScan = scanPemMarkerLabelBytes(bytes, from: endLabelStart)
+                            if isPrivateOrSecretKeyHeader(bytes, start: endLabelStart, end: endScan.labelEnd) {
+                                matchedEnd = endScan.afterMarker
+                                break
+                            }
+                            j = endLabelStart
+                            continue
+                        }
+                        j += 1
+                    }
+
+                    if let endIdx = matchedEnd {
+                        i = endIdx
+                        copyStart = endIdx
+                    } else {
+                        // Truncated PEM/PGP private key without closing END marker: redact fail-closed to end.
+                        copyStart = n
+                        i = n
+                    }
+                    continue
+                }
+                i = labelStart
+                continue
+            }
+            i += 1
+        }
+
+        guard modified else { return input }
+        if copyStart < n {
+            out.append(contentsOf: bytes[copyStart..<n])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    static func isRegularNonSymlinkFile(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Atomically opens a regular non-symlink file with `O_NOFOLLOW | O_NONBLOCK` and reads at most
+    /// the trailing `maxBytes` (default 64 KB) via `FileHandle`, dropping any split first line on seek.
+    static func readTailBounded(at url: URL, maxBytes: UInt64 = maxDiagnosticTailBytes) -> String? {
+        guard maxBytes > 0 else { return "" }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return nil
+        }
+
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? fh.close() }
+
+        let fileSize = UInt64(max(0, st.st_size))
+        if fileSize == 0 {
+            return ""
+        }
+        let startOffset: UInt64 = fileSize > maxBytes ? (fileSize - maxBytes) : 0
+        let readCount = Int(min(fileSize - startOffset, maxBytes))
+        do {
+            try fh.seek(toOffset: startOffset)
+            guard let data = try fh.read(upToCount: readCount) else { return nil }
+            if startOffset > 0, let newlineIdx = data.firstIndex(of: 0x0A) {
+                let nextIdx = data.index(after: newlineIdx)
+                return String(decoding: data[nextIdx...], as: UTF8.self)
+            }
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            return nil
+        }
+    }
+
     static func scrubText(_ input: String, maxLen: Int = 500) -> String {
         var s = input.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
+        s = redactPrivateKeyBlocks(s)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         if home.count > 3 {
             s = s.replacingOccurrences(of: home, with: "/Users/<USER>")
         }
         let user = NSUserName()
-        let patterns: [(String, String)] = [
-            (#"/Users/[^/\s"':,;)\]]+"#, "/Users/<USER>"),
-            (#"/home/[^/\s"':,;)\]]+"#, "/home/<USER>"),
-            (#"[A-Za-z]:\\Users\\[^\\\s"':,;)\]]+"#, #"C:\Users\<USER>"#),
-            (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),
-            (#"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_-]{10,})\b"#, "<REDACTED_TOKEN>"),
-            (#"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s"']+"#, "$1<REDACTED_TOKEN>"),
-            (#"(?i)(\bbearer\s+)(?!(?:token|auth|header)\b)[A-Za-z0-9._~+/=-]{10,}"#, "$1<REDACTED_TOKEN>"),
-            (#"(?i)((?:["']?\b(?:password|passphrase|passcode|secret|api[_-]?key|x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|grant[_-]?token|extension[_-]?token|auth[_-]?token|cookie)\b["']?\s*[:=]\s*|["']\btoken\b["']\s*[:=]\s*|\btoken\s*=\s*))(?!<REDACTED(?:_TOKEN)?>)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&}\]]+)"#, "$1<REDACTED>"),
-            (#"\b(?!127\.0\.0\.1\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"#, "<IP>"),
-        ]
-        for (pat, rep) in patterns {
-            if let rx = try? NSRegularExpression(pattern: pat) {
-                let range = NSRange(s.startIndex..<s.endIndex, in: s)
-                s = rx.stringByReplacingMatches(in: s, range: range, withTemplate: rep)
-            }
+        for (rx, rep) in scrubRegexes {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = rx.stringByReplacingMatches(in: s, range: range, withTemplate: rep)
         }
         if user.count >= 3, let rx = try? NSRegularExpression(pattern: "(?i)(?<![A-Za-z0-9])\(NSRegularExpression.escapedPattern(for: user))(?![A-Za-z0-9])") {
             let range = NSRange(s.startIndex..<s.endIndex, in: s)
@@ -301,14 +497,18 @@ final class CrashAndFeedbackManager {
         lock.unlock()
 
         func tailScrubbed(_ name: String, maxLines: Int = 24, maxLineLen: Int = 480) -> [String] {
-            let candidates = [
-                root.appendingPathComponent("logs").appendingPathComponent(name),
-                root.appendingPathComponent(name),
-            ]
-            guard let target = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
-                  let raw = try? String(contentsOf: target, encoding: .utf8)
+            let logsDir = root.appendingPathComponent("logs", isDirectory: true)
+            let candidates: [URL] = Self.isSymbolicLink(logsDir)
+                ? [root.appendingPathComponent(name)]
+                : [
+                    logsDir.appendingPathComponent(name),
+                    root.appendingPathComponent(name),
+                ]
+            guard let target = candidates.first(where: { Self.isRegularNonSymlinkFile($0) }),
+                  let raw = Self.readTailBounded(at: target, maxBytes: Self.maxDiagnosticTailBytes)
             else { return [] }
-            return raw.split(whereSeparator: \.isNewline)
+            let redacted = Self.redactPrivateKeyBlocks(raw)
+            return redacted.split(whereSeparator: \.isNewline)
                 .suffix(maxLines)
                 .map { Self.scrubText(String($0), maxLen: maxLineLen) }
                 .filter { !$0.isEmpty }

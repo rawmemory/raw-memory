@@ -142,6 +142,40 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             return actualPort == state.engine.port
         }
 
+        /// Strictly validate a same-origin `blob:` URL minted by the live trusted Workbench page
+        /// (`blob:http://127.0.0.1:<port>/<uuid>` or `blob:http://localhost:<port>/<uuid>`).
+        /// Rejects opaque (`blob:null/...`), external, wrong-port, host-mismatched, userinfo,
+        /// query, fragment, or non-UUID `blob:` URLs.
+        private func isTrustedWorkbenchBlobURL(_ url: URL) -> Bool {
+            guard url.scheme?.lowercased() == "blob" else { return false }
+            let raw = url.absoluteString
+            guard raw.count > 5, raw.lowercased().hasPrefix("blob:") else { return false }
+            let innerRaw = String(raw.dropFirst(5))
+            guard let comps = URLComponents(string: innerRaw),
+                  comps.user == nil,
+                  comps.password == nil,
+                  comps.query == nil,
+                  comps.fragment == nil,
+                  let innerURL = comps.url,
+                  isTrustedWorkbenchURL(innerURL)
+            else { return false }
+
+            guard let mainURL = webView?.url,
+                  isTrustedWorkbenchURL(mainURL),
+                  innerURL.host?.lowercased() == mainURL.host?.lowercased(),
+                  (innerURL.port ?? 80) == (mainURL.port ?? 80)
+            else { return false }
+
+            let path = comps.path
+            guard path.hasPrefix("/") else { return false }
+            let uuidSegment = String(path.dropFirst())
+            guard uuidSegment.count == 36,
+                  !uuidSegment.contains("/"),
+                  UUID(uuidString: uuidSegment) != nil
+            else { return false }
+            return true
+        }
+
         private func isSafeExternalURL(_ candidate: URL?) -> Bool {
             guard let u = candidate,
                   let scheme = u.scheme?.lowercased(),
@@ -255,6 +289,16 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 } else {
                     decisionHandler(.allow)
                 }
+            } else if let targetFrame = navigationAction.targetFrame,
+                      !targetFrame.isMainFrame,
+                      let blobURL = targetURL,
+                      !navigationAction.shouldPerformDownload,
+                      navigationAction.sourceFrame.isMainFrame,
+                      isTrustedWorkbenchURL(navigationAction.sourceFrame.request.url),
+                      isTrustedWorkbenchURL(webView.url),
+                      isTrustedWorkbenchBlobURL(blobURL)
+            {
+                decisionHandler(.allow)
             } else {
                 decisionHandler(.cancel)
             }
@@ -265,15 +309,33 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
         ) {
-            guard isTrustedWorkbenchURL(navigationResponse.response.url) else {
-                decisionHandler(.cancel)
+            let responseURL = navigationResponse.response.url
+            if isTrustedWorkbenchURL(responseURL) {
+                if !navigationResponse.canShowMIMEType || isAttachmentResponse(navigationResponse.response) {
+                    decisionHandler(.download)
+                } else {
+                    decisionHandler(.allow)
+                }
                 return
             }
-            if !navigationResponse.canShowMIMEType || isAttachmentResponse(navigationResponse.response) {
-                decisionHandler(.download)
-            } else {
-                decisionHandler(.allow)
+            if !navigationResponse.isForMainFrame,
+               let blobURL = responseURL,
+               isTrustedWorkbenchURL(webView.url),
+               isTrustedWorkbenchBlobURL(blobURL)
+            {
+                let mimeType = (navigationResponse.response.mimeType ?? "")
+                    .split(separator: ";", maxSplits: 1)
+                    .first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() ?? ""
+                if mimeType == "application/pdf", navigationResponse.canShowMIMEType {
+                    decisionHandler(.allow)
+                } else {
+                    decisionHandler(.cancel)
+                }
+                return
             }
+            decisionHandler(.cancel)
         }
 
         func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
