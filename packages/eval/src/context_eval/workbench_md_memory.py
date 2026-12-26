@@ -343,8 +343,19 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/v2/md-memory/status")
-    def md_memory_status(check_l0: bool = Query(default=False)) -> dict[str, Any]:
-        if _unavailable():
+    def md_memory_status(
+        check_l0: bool = Query(default=False), health_only: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        unavailable = _unavailable()
+        if health_only:
+            # Returning to the window must not lint and parse the whole library.
+            return {
+                "enabled": is_markdown_memory_active(root_path),
+                "unavailable": unavailable,
+                "root": str(memory_root_dir(root_path)),
+                **({"reason": "memory_unavailable"} if unavailable else {}),
+            }
+        if unavailable:
             return _offline_index()
         ms = _store(probe=True)
         enabled = is_markdown_memory_active(root_path)

@@ -201,6 +201,22 @@ def test_pending_hook_is_read_only_and_never_opens_sqlite(offline, monkeypatch):
     assert offline.pending()
 
 
+def test_window_focus_check_does_not_scan_cards_or_run_lint(offline, monkeypatch):
+    def health():
+        response = offline.client.get(BASE + "/status", params={"health_only": "true"})
+        assert response.status_code == 200
+        return response.json()
+
+    expected = {"enabled": True, "root": str(offline.root / "memory")}
+    assert health() == {**expected, "unavailable": True, "reason": "memory_unavailable"}
+    offline.restore()
+    with closing(HubStore(offline.root)):
+        _assert_reconciled(offline)
+    for name in ("lint", "list_cards", "_scan_all_cards"):
+        monkeypatch.setattr(MarkdownMemoryStore, name, lambda *a, **kw: pytest.fail("full scan"))
+    assert health() == {**expected, "unavailable": False}
+
+
 def test_orphan_fence_after_rollback_recovered_only_by_writable_startup(tmp_path):
     with closing(HubStore(tmp_path, initialize_memory=True)):
         pass
