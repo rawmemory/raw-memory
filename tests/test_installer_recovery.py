@@ -17,6 +17,14 @@ DMG = "RawMemory-v1.2.3-beta.4-darwin-arm64.dmg"
 TOOLS = ("raw-memory", "raw-memory-eval", "raw-collectors", "raw-vault")
 
 
+@pytest.mark.parametrize("name", ["install-beta.sh", "diagnostics.sh"])
+def test_distributed_scripts_do_not_recommend_unverified_shell_pipelines(name):
+    script = SCRIPT.with_name(name).read_text().replace("\\\n", " ")
+    assert not re.search(
+        r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:/bin/)?(?:bash|sh|zsh)\b", script
+    )
+
+
 def _make_tool(dst, body):
     dst.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
     dst.chmod(0o755)
