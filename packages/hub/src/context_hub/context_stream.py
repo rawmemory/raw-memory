@@ -87,11 +87,24 @@ def internal_id(conn: sqlite3.Connection, handle: str) -> str:
     raise HubStoreError("Evidence unavailable. Refresh the timeline.", 409)
 
 
+# Internal transient queue/lease keys in `$.context` toggled without bumping `revision`.
+# They carry no claim or authorship semantics and must not mutate `event_stamp`.
+_TRANSIENT_STAMP_CONTEXT_KEYS = frozenset(
+    {
+        "valid_until",
+        "evidence_edited_at_ms",
+        "voice_fast_path_l3_pending",
+        "voice_dialogue_l3_pending",
+    }
+)
+
+
 def event_stamp(row: sqlite3.Row) -> str:
     """Pin the claim and authorship, independent of derived episodes and polls.
 
     Access (including expiration) is always rechecked separately. A successful
-    unchanged observation is not a material edit to the text it supports.
+    unchanged observation or internal L3 queue marker toggle is not a material
+    edit to the text it supports.
     L1 can switch between inline storage and a verified content-addressed blob.
     Hash the full content, never the size or contents of its local preview.
     """
@@ -114,7 +127,7 @@ def event_stamp(row: sqlite3.Row) -> str:
         row["privacy_tier"],
         row["title"],
         row["body_blob_sha256"] or hashlib.sha256((row["body_text"] or "").encode()).hexdigest(),
-        {k: v for k, v in ctx.items() if k not in {"valid_until", "evidence_edited_at_ms"}},
+        {k: v for k, v in ctx.items() if k not in _TRANSIENT_STAMP_CONTEXT_KEYS},
         payload.get("tz"),
         payload.get("tz_source"),
     )
