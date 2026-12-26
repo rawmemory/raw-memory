@@ -139,7 +139,7 @@ from .models import (
     now_ms,
     strictest_tier,
 )
-from .overview_query import Overview, parse_overview
+from .overview_query import Overview, compact_subject, parse_overview
 from .privacy import (
     DEFAULT_CHANNEL_POLICIES,
     DEVICE_BOUND_CHANNELS,
@@ -17070,7 +17070,7 @@ class HubStore:
                     if win_start > 0
                     else body[:win_end]
                 )
-            named_title = False
+            named_match = False
             if overview:
                 # Calendar descriptions can repeat the entire (neighbouring)
                 # title. Do not let that echo defeat subject disambiguation.
@@ -17084,8 +17084,8 @@ class HubStore:
                     and score_query_salience(topic_units, title=title, body=body)[0] == 0
                 ):
                     continue
-                named_title = named_title and (
-                    not overview.topic or overview.matches_field(f"{title} {body}")
+                named_match = not overview.topic or (
+                    named_title and overview.matches_field(f"{title} {body}")
                 )
             matched_score, total_weight, coverage, exact_hits = score_query_salience(
                 units, title=title, body=body
@@ -17128,7 +17128,7 @@ class HubStore:
 
             # A direct subject match survives the later relative coverage floor,
             # even if one result happens to repeat every word of the question.
-            direct = in_and or (named_title and not is_tool and source.partition(".")[0] != "browser")
+            direct = in_and or (named_match and not is_tool and source.partition(".")[0] != "browser")
             if not direct:
                 if is_tool and targets_tool:
                     # Bilingual tool-intent queries (e.g. Chinese "终端执行了什么命令 <target>"
@@ -17290,6 +17290,7 @@ class HubStore:
         workbench_base_url: str = "http://127.0.0.1:8741",
         _debug_out: dict[str, Any] | None = None,
         _search_limit: int = 10,
+        _overview_out: list[Overview] | None = None,
     ) -> dict[str, Any]:
         """Build a token-budgeted, progressive-disclosure Memory Context Pack for an Agent.
 
@@ -17329,6 +17330,19 @@ class HubStore:
                 agent=agent,
                 max_tokens=max(max_tokens * 2, 4000),
             )
+            compact = compact_subject(query)
+            if compact and not search_meta.get("pack_candidates") and not any(
+                searched.get(key) for key in ("decisions", "memories", "episodes")
+            ):
+                # "松溪工坊近况" is a single exact FTS unit. On a miss, retry the
+                # literal subject with the same project, visibility and budget.
+                searched, search_meta = self._search_context_impl(
+                    compact,
+                    project=normalized_project,
+                    limit=eff_limit,
+                    agent=agent,
+                    max_tokens=max(max_tokens * 2, 4000),
+                )
             if _debug_out is not None:
                 _debug_out["decisions"] = list(searched.get("decisions") or [])
                 _debug_out["raw_matches"] = list(
@@ -17455,21 +17469,22 @@ class HubStore:
                 memories.append(m)
                 seen_m.add(m["id"])
 
+        if not overview and not episodes and not normalized_project:
+            recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
+            episodes = recent["episodes"]
+        if not overview and query and episodes:
+            overview = parse_overview(query, (ep.get("title") or "" for ep in episodes))
         if overview:
+            if _overview_out is not None:
+                _overview_out.append(overview)
             # Do not put a prefix neighbour back in the rendered pack through
             # Recent Episodes, including after all direct hits were withdrawn.
             episodes = [
                 ep for ep in episodes
-                if overview.accepts(str(ep.get("primary_source") or ""))
-                and not overview.different_heading(ep.get("title") or "")
-                and (
-                    overview.mentions(ep.get("title") or "")
-                    or overview.mentions(ep.get("summary") or "")
+                if overview.matches_background(
+                    ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
                 )
             ]
-        elif not episodes and not normalized_project:
-            recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
-            episodes = recent["episodes"]
 
         # Suppress redundant `notes.manual` supporting episodes whose backing events are already
         # represented by active memories/decisions in this pack (prevents 3x manual-memory echoes).

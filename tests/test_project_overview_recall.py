@@ -239,8 +239,12 @@ def test_per_field_support_and_unanswered_extra_topics():
     assert results("北帆邮件进展如何？") == {"a", "d"}
 
 
-@pytest.mark.parametrize("name,sibling", [("Blue Notes", "Blue Notes West"), ("云雀笔记", "云雀笔记北区")])
-def test_live_recall_keeps_exact_calendar_and_drops_neighbour_after_withdrawal(tmp_path, name, sibling):
+@pytest.mark.parametrize(
+    "name,sibling", [("Blue Notes", "Blue Notes West"), ("云雀笔记", "云雀笔记北区")]
+)
+def test_live_recall_keeps_exact_calendar_and_drops_neighbour_after_withdrawal(
+    tmp_path, name, sibling
+):
     store = HubStore(tmp_path)
     try:
         stamp = now_ms()
@@ -257,7 +261,10 @@ def test_live_recall_keeps_exact_calendar_and_drops_neighbour_after_withdrawal(t
                     kind="calendar_event",
                     context={"status": "confirmed", "consumption_mode": "live_state"},
                     content={"title": heading, "text": f"{heading}\nRoom {i}"},
-                    provenance={"connector": "rawmemory-connector-apple-calendar", "source_id": str(i)},
+                    provenance={
+                        "connector": "rawmemory-connector-apple-calendar",
+                        "source_id": str(i),
+                    },
                     privacy={"tier": "shareable"},
                 ),
                 sync_md=False,
@@ -282,3 +289,83 @@ def test_live_recall_keeps_exact_calendar_and_drops_neighbour_after_withdrawal(t
             assert sibling not in str(after)
     finally:
         store.close()
+
+
+def test_unspaced_progress_query_preserves_scope_and_prose_mentions(tmp_path):
+    store = HubStore(tmp_path)
+    try:
+
+        def ingest(key, title, body, project="sea", private=False):
+            store.ingest_event(
+                RawEventIn(
+                    id=f"ev_compact_{key}",
+                    t_start=now_ms() - 50_000,
+                    kind="note",
+                    source="notes.obsidian",
+                    actor="self",
+                    project=project,
+                    content={"title": title, "text": body},
+                    provenance={"connector": "fixture", "source_id": str(key)},
+                    privacy={"tier": "local_only" if private else "shareable", "locked": private},
+                ),
+                sync_md=False,
+            )
+
+        ingest(1, "白帆计划 / 样品", "蓝色材料已到。")
+        ingest(2, "白帆计划评审会", "讨论下一阶段排期。")
+        ingest(3, "本周纪要", "刚收到白帆计划的样品，周五验收。")
+        ingest(4, "白帆计划分部", "另一个团队。")
+        ingest(5, "白帆计划升级版 · 通知", "另一个款式。")
+        ingest(6, "白帆计划 / 草稿", "未公开。", private=True)
+        ingest(7, "白帆计划 / 其他", "不在这个范围。", project="land")
+        for query in ("白帆计划近况", "白帆计划最近有什么进展？", "白帆计划"):
+            bundle = execute_recall(store, query=query, project="sea", max_tokens=3000)
+            assert {r["id"] for r in bundle["raw_evidence"]} == {
+                "ev_compact_1",
+                "ev_compact_2",
+                "ev_compact_3",
+            }
+            assert "分部" not in str(bundle)
+            assert "升级版" not in str(bundle)
+        for key in (1, 2, 3):
+            assert store.delete_raw(f"ev_compact_{key}")["deleted"]
+        after = execute_recall(store, query="白帆计划近况", project="sea", max_tokens=3000)
+        assert not after["raw_evidence"]
+        assert "分部" not in str(after)
+        assert "升级版" not in str(after)
+    finally:
+        store.close()
+
+
+def test_progress_questions_keep_meeting_titles_with_a_subtopic():
+    rows = [
+        dict(id="a", title="VioletPier Design Review: signoff", source="email.local"),
+        dict(id="b", title="VioletPier Weekly Sync — Q2", source="calendar.local"),
+        dict(id="c", title="VioletPier West · samples", source="notes.obsidian"),
+        dict(id="d", title="VioletPierWest · samples", source="calendar.local"),
+    ]
+    for query in ("VioletPier", "What is the current status of VioletPier?"):
+        hits = HubStore._filter_raw_evidence_for_pack(rows, query=query)
+        assert {r["id"] for r in hits} == {"a", "b"}
+
+
+def test_project_request_does_not_reuse_a_similar_heading_for_background():
+    overview = parse_overview(
+        "What is the latest progress on Copperplate?", ["Coppertype · Kerning Pass"]
+    )
+    assert overview
+    assert not overview.matches_background("calendar.local", "Coppertype Foundry Review", "")
+
+
+@pytest.mark.parametrize(
+    "subject,titles",
+    [
+        ("Atlas", ("Atlas / spec", "Atlas Kickoff", "Atlas Follow-up: send deck")),
+        ("青松", ("青松 · 总览", "青松上线 · 灰度清单", "青松上线验收会")),
+    ],
+)
+def test_recurring_actions_are_not_sibling_projects(subject, titles):
+    rows = [dict(id=str(i), title=title, source="notes.obsidian") for i, title in enumerate(titles)]
+    rows.append(dict(id="other", title="PearlBay / review", source="email.local", snippet=subject))
+    hits = HubStore._filter_raw_evidence_for_pack(rows, query=f"{subject} 进展如何？")
+    assert {r["id"] for r in hits} == {"0", "1", "2"}

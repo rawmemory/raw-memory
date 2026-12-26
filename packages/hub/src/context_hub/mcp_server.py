@@ -19,7 +19,7 @@ from .models import (
     ProjectProfileIn,
     UserProfileIn,
 )
-from .overview_query import parse_overview
+from .overview_query import Overview, parse_overview
 from .paths import default_data_dir as default_data_dir
 from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
@@ -1405,6 +1405,7 @@ def execute_recall(
         br_reserve = int(br_reserve * scale)
     pack_budget = max(64, usable_budget - md_reserve - rel_reserve - br_reserve)
 
+    resolved: list[Overview] = []
     pack = store.get_context_pack(
         query=q_str or None,
         project=p_str or None,
@@ -1412,6 +1413,7 @@ def execute_recall(
         max_tokens=pack_budget,
         agent=True,
         workbench_base_url=wb_url,
+        _overview_out=resolved,
     )
     if p_str:
         profiles = pack.get("project_profiles") or []
@@ -1489,16 +1491,14 @@ def execute_recall(
         # Supplemental calendar items must not restore a prefix neighbour
         # discarded by the raw evidence and episode selection.
         if q_str and live_items:
-            candidates = [*live_items, *(pack.get("raw_evidence") or [])]
-            overview = parse_overview(q_str, (row.get("title") or "" for row in candidates))
+            overview = resolved[0] if resolved else parse_overview(
+                q_str, (row.get("title") or "" for row in live_items)
+            )
             if overview:
                 live_items = [
                     row for row in live_items
-                    if overview.accepts(row.get("source") or "")
-                    and not overview.different_heading(row.get("title") or "")
-                    and (
-                        overview.mentions(row.get("title") or "")
-                        or overview.mentions(row.get("snippet") or "")
+                    if overview.matches_background(
+                        row.get("source") or "", row.get("title") or "", row.get("snippet") or ""
                     )
                 ]
         trimmed_live = _trim_live_context_to_budget(live_items, rem_cap)

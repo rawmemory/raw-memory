@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -22,8 +23,9 @@ _CHANNELS = {
 }
 _SOURCE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in _CHANNELS.items()), re.ASCII)
 _STATUS = re.compile(
-    r"进展|进度|近况|现状|状态|情况|动态|怎么样|如何|到哪(?:一步|里|儿)?|整体|顺利|最新|更新|"
-    r"\b(?:status|progress(?:ing)?|updates?|going|doing|coming along|stands?|latest|"
+    r"(?:落地|交付|研发|开发)?(?:进展|进度)(?:到了)?|(?:开发|研发)?阶段|近况|现状|状态|情况|动态|"
+    r"怎么样|如何|到哪(?:一步|里|儿)?|整体|顺利|最新|更新|"
+    r"\b(?:status|progress(?:ing)?|updates?|going|doing|(?:coming|moving) along|stands?|latest|"
     r"overview|briefing|up to date|catch me up|fill me in|shaping up|where are we at|where|state|big picture|summarize|happening)\b",
     re.ASCII,
 )
@@ -72,8 +74,42 @@ def _valid(name: str) -> bool:
     )
 
 
-def _literal(name: str) -> re.Pattern[str]:
-    return re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.[a-z0-9])")
+_ACTIVITY = re.compile(
+    r"\b(?:meetings?|minutes|reviews?|sessions?|syncs?|check-ins?|agendas?|standups?|"
+    r"notes?|memos?|reports?|kick-?off|planning|launch|onboarding|follow-ups?|action items?)\b|"
+    r"评审|例会|会议|纪要|周会|日报|周报|上线|需求|测试|排期|方案|验收|待办|部署|联调|通知|计划书"
+)
+_BRANCH = re.compile(
+    r"分部|分公司|分支|[东南西北]区|(?:升级|国际|海外|移动|国内|企业|校园)版|"
+    r" (?:east|west|north|south|next|plus|pro|international)\b",
+    re.ASCII,
+)
+_COMPACT = re.compile(r"([\u3400-\u9fff]{2,4})(?:近况|进展|进度)[？?]?")
+
+
+def compact_subject(query: str) -> str:
+    """A short unspaced Chinese status question is otherwise one exact FTS term."""
+    match = _COMPACT.fullmatch(query.strip())
+    if match and _valid(match[1]) and not _CONSTRAINT.search(match[1]):
+        return match[1]
+    return ""
+
+
+def _literal(name: str, titles: list[str]) -> re.Pattern[str]:
+    # Mandarin does not use spaces as word boundaries. Repeated, longer
+    # identifiers in titles distinguish a sibling from ordinary running text.
+    suffixes = Counter()
+    for title in titles:
+        tail = title.partition(name)[2]
+        if tail and not tail.startswith(("的", "项目", "已经", "目前")):
+            suffix = re.match(r"[\u3400-\u9fff]{2}", tail)
+            if suffix and not _ACTIVITY.search(suffix[0]):
+                suffixes[suffix[0]] += 1
+    rivals = "".join("|" + re.escape(s) for s, count in suffixes.items() if count > 1)
+    return re.compile(
+        rf"(?<![a-z0-9_.-]){re.escape(name)}(?![a-z0-9_-]|\.[a-z0-9]|{_BRANCH.pattern}{rivals})",
+        re.ASCII,
+    )
 
 
 @dataclass(frozen=True)
@@ -92,10 +128,30 @@ class Overview:
 
     def different_heading(self, title: str) -> bool:
         heading = _heading(title)
-        return bool(heading and heading != self.name and heading.startswith(self.name))
+        if not heading or heading == self.name:
+            return False
+        if heading.startswith(self.name):
+            return not self.mentions(heading) or not _ACTIVITY.search(heading[len(self.name) :])
+        # A labelled record from another project should not win solely
+        # because its body cross-references the requested one.
+        marker = _FIELD.match(title)
+        return bool(
+            marker
+            and _valid(heading)
+            and _CODE.search(marker[1])
+            and not self.mentions(heading)
+            and not _ACTIVITY.search(heading)
+        )
 
     def matches_title(self, title: str) -> bool:
         return not self.different_heading(title) and self.mentions(title)
+
+    def matches_background(self, source: str, title: str, snippet: str) -> bool:
+        return (
+            self.accepts(source)
+            and not self.different_heading(title)
+            and (self.mentions(title) or self.mentions(snippet))
+        )
 
     def matches_field(self, text: str) -> bool:
         # One record can supply just one field of an enumerated request.
@@ -109,7 +165,7 @@ class Overview:
         )
 
 
-def _subject(text: str, labels: set[str]) -> str:
+def _subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
     names = {label for label in labels if label in text}
     # Prefer the longest name unless the shorter one was also requested.
     if names:
@@ -117,8 +173,26 @@ def _subject(text: str, labels: set[str]) -> str:
         if any(other != name and other in text.replace(name, " ") for other in names):
             return ""
         return name
-    # The requested heading can disappear on withdrawal. Match its exact
-    # prefix before interpreting channel nouns that may be part of the name.
+    # The target header itself can disappear after a withdrawal. Preserve
+    # both words in a name such as Blue River even if only Blue Waters remains.
+    for match in re.finditer(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", query, re.ASCII):
+        phrase = normalize_text(match[0])
+        if any(t.startswith(phrase.split()[0] + " ") for t in titles):
+            return phrase
+    front = re.match(
+        r"([\u3400-\u9fff]{2,20}?|[a-z][a-z0-9_.-]{3,})"
+        r"(?=\s*(?:的?项目|的?整体|当前|目前|最近|现在|近况|进展|进度|状态|现状|情况|latest\b|$))",
+        text,
+    )
+    if front and _valid(front[1]) and any(front[1] in t for t in titles):
+        return front[1]
+    # Retain the requested spelling when a similar, but non-identical, name
+    # is all that is left in the recent activity list.
+    for word in re.findall(r"\b[A-Z][a-z]{4,}\b", query, re.ASCII):
+        name = normalize_text(word)
+        if _valid(name) and any(t.startswith(name[:4]) for t in titles):
+            return name
+    # Match the exact prefix before interpreting channel nouns in a name.
     for label in sorted(labels, key=lambda n: (-len(n), n)):
         for n in range(len(label) - 1, 1, -1):
             prefix = label[:n]
@@ -132,9 +206,11 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
     if not 2 <= len(query) <= 300:
         return None
     text = " ".join(normalize_text(query).split()).strip(".")
-    headings = [_heading(t) for t in titles]
+    original = list(titles)
+    headings = [_heading(t) for t in original]
+    normalized = [normalize_text(t[:160]) for t in original]
     labels = {n for n in headings if _valid(n)}
-    name = _subject(text, labels)
+    name = _subject(query, text, labels, normalized)
     if not name:
         return None
     anchor = re.compile(rf"(?<![a-z0-9_.-]){re.escape(name)}(?![a-z0-9_-]|\.[a-z0-9])")
@@ -149,30 +225,24 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
     status = bool(_STATUS.search(main))
     spelling = re.search(re.escape(name), query, re.IGNORECASE)
     repeated = headings.count(name) >= 2
-    clear_name = bool(spelling and _CODE.search(spelling[0])) or (
-        not name.isascii()
-        and (
-            f"{name}项目" in text
-            or (len(name) >= 3 and (repeated or (not rest and name not in labels)))
+    rival = any(h != name and h.startswith(name) for h in labels)
+    clear_name = bool(spelling and _CODE.search(spelling[0]))
+    if not rest and len(name) >= 3:
+        clear_name |= (
+            query[0].isupper() and (rival or name not in labels or len(normalized) > 1)
+        ) or (not name.isascii() and (rival or name not in labels or len(name) >= 4))
+    if not name.isascii():
+        clear_name |= f"{name}项目" in text or (
+            repeated and (len(name) >= 3 or (bool(rest) and rival))
         )
-    )
     field_list = repeated and "、" in rest
-    if (
-        rest
-        and not name.isascii()
-        and repeated
-        and name in labels
-        and any(h != name and h.startswith(name) for h in labels)
-    ):
-        # Keep competing short names distinct for topic-specific questions too.
-        clear_name = True
     if not status and len(sources) < 2:
         # A single ordinary search word or noun in a heading isn't a project.
         # Preserve the regular stem, substring, and body-only retrieval path.
         if not clear_name and not field_list:
             return None
         if not rest:
-            return Overview(name, _literal(name), ())
+            return Overview(name, _literal(name, normalized), ())
     if _has_topic(main) or (followup and _has_topic(followup)):
         # Do not promote all the project rows for an additional topic. Keep a
         # stand-alone status question when followed by several new questions.
@@ -185,10 +255,10 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
             topic = _strip_request(_SOURCE.sub(" ", rest)).strip()
             if not topic:
                 return None
-            return Overview(name, _literal(name), (), topic)
+            return Overview(name, _literal(name, normalized), (), topic)
     if not (status or len(sources) >= 2):
         return None
-    return Overview(name, _literal(name), sources)
+    return Overview(name, _literal(name, normalized), sources)
 
 
 def _strip_request(fragment: str) -> str:
@@ -201,12 +271,12 @@ def _has_topic(fragment: str) -> bool:
 
 _REQUEST = re.compile(
     r"请问|帮我|我想|麻烦你|可以|能否|告诉我|了解|看看|一下|这个|那个|项目|这边|"
-    r"最近|目前|当前|现在|有什么|还有|哪些|什么|推进|进行得|结合|对照|相关|看下|"
+    r"最近|目前|当前|现在|有什么|还有|哪些|什么|推进|进行得|处于|结合|对照|相关|看下|"
     r"原始|原文|证据|依据|出处|来源|引用|标明|附上|参考|根据|给出|提供|列出|说明|"
     r"分别|来自|信息|内容|总结|摘要|综合|安排|关于|一并|汇总|同步|梳理|查看|简要|简单|"
     r"整理|整合|注明|标出|一份|每条|对应|同时|需要|注意|关注|变化|给我|列举|列明|列一下|"
     r"[的了和与及请用从吗呢能是啊在有查做把跟都里下中还并我给新]|"
-    r"\b(?:what['’]s|how['’]s|what|how|where|is|are|do|you|we|the|of|for|on|in|and|with|"
+    r"\b(?:what['’]s|how['’]s|what|how|where|is|are|do|does|you|we|the|of|for|on|in|and|with|"
     r"from|my|this|at|to|by|a|an|any|can|could|please|right now|now|quick|project|current|"
     r"overall|full|general|recent|show|give|me|tell|cit(?:e|ing|ations?)|original|evidence|sources?|details|"
     r"bring|walk|need|know|about|everything|should|be|aware|regarding|main|all|each|three|"

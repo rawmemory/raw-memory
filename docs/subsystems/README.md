@@ -568,11 +568,15 @@ Verify with `uv run pytest tests/test_context_flow_integrity.py tests/test_daily
 ### Project recall and memory corrections
 
 - `overview_query.py` recognizes named progress questions using headings in already
-  visible search results. A matching title can support a status request even when
-  the body does not repeat the project name. Source requests use the record's
-  channel. Explicit dates and exclusions stay on the normal search path.
-  `store.py` and `mcp_server.py` also check recent episodes and live calendar
-  items for similarly named projects, including after the original was withdrawn.
+  visible search results, including meeting titles and mentions in Chinese prose.
+  An exact name can support a progress request even when the record does not repeat
+  "status". A question about a specific topic still needs supporting evidence.
+  Explicit dates and exclusions stay on the normal search path.
+- If a short unspaced question like `松溪工坊近况` returns no results, `store.py`
+  retries the literal name under the same project, visibility and budget. It shares
+  the resolved name and requested channels with `mcp_server.py` for that request
+  so recent episodes and live events do not bring back a similarly named project
+  after withdrawal.
 - `project_resolver.py` preserves explicit filters. A project miss cannot substitute global
   recent activity. Session indexes, portable briefs and local and remote context packs
   filter dynamic focus by project. Global preferences remain available.
