@@ -2234,7 +2234,10 @@ function renderAgents() {
             ${bulkBtnLabel}
           </button>
         </div>
-        <div class="chub-local-scope-note">接入后默认按需读取：<strong>记忆 · 知识库 · Vault T1</strong>（可在各客户端「详情」中按层调整）</div>
+        <div class="chub-local-scope-note">
+          <strong>采集后，手动连接本机助手即可使用新记录。助手可能按自身设置将内容发送给模型服务。</strong>
+          <div>默认按需读取记忆 · 知识库 · Vault T1。可在各客户端的「详情」里调整范围，云端接入需单独授权。</div>
+        </div>
       ` : ""}
     </div>
   `;
