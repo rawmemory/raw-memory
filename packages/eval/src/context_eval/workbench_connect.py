@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import sqlite3
+import threading
+import time
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -45,6 +48,7 @@ from .agent_connect import (
     get_agents_connect_status,
     get_client_injection_preview,
     install_agent_mcp,
+    invalidate_agents_connect_cache,
     pause_all_agent_injections,
     resume_all_agent_injections,
     set_agent_client_layers,
@@ -197,10 +201,57 @@ class AgentMemoryImportIn(BaseModel):
     )
 
 
+_SOURCES_FULL_RECONCILE_TTL_SEC = 600.0
+_SOURCES_MAX_DELTA_ROWS = 50_000
+_KV_COUNT_TTL_SEC = 15.0
+
+
 def _call_compat(fn: Any, *args: Any, **kwargs: Any) -> Any:
     params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
     filtered = {k: v for k, v in kwargs.items() if k in params}
     return fn(*args, **filtered)
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _vault_t1_files_sig(data_dir: Path) -> tuple[Any, ...]:
+    vdir = default_vault_dir(data_dir)
+    return (
+        _stat_sig(vdir / "vault.sqlite3"),
+        _stat_sig(vdir / "vault.sqlite3-wal"),
+    )
+
+
+def _wiki_dir_sig(vroot: Path) -> tuple[Any, ...]:
+    """Fast (~0.1ms) mtime signature of the vault wiki directory tree for instant invalidation."""
+    wiki_dir = vroot / "wiki"
+    top_sig = _stat_sig(wiki_dir)
+    if top_sig is None:
+        return (_stat_sig(vroot),)
+    sub_sigs: list[tuple[str, tuple[int, int] | None]] = []
+    with contextlib.suppress(OSError):
+        for entry in sorted(wiki_dir.iterdir())[:24]:
+            if entry.is_dir() and not entry.name.startswith("."):
+                sub_sigs.append((entry.name, _stat_sig(entry)))
+    return (top_sig, tuple(sub_sigs))
+
+
+def _count_knowledge_vault_pages_fast(data_dir: Path, vroot: Path) -> int:
+    """Count Knowledge Vault wiki pages without scanning pending raw files or parsing Markdown bodies."""
+    kv_mgr = KnowledgeVaultManager(data_dir)
+    collect_fn = getattr(kv_mgr, "_collect_vault_markdown_entries", None)
+    if callable(collect_fn):
+        return len(collect_fn(vroot.resolve()))
+    kv_counts = kv_mgr.get_lightweight_counts(vroot)
+    return int(kv_counts.get("page_count") or 0)
 
 
 def _resolve_workbench_url(request: Request) -> str:
@@ -229,10 +280,25 @@ def _count_vault_t1_fields_readonly(data_dir: Path) -> int:
         return 0
 
 
-def _build_sources_summary(data_dir: Path, store: HubStore) -> dict[str, Any]:
-    stats = store.stats()
-    by_source: dict[str, int] = dict(stats.get("by_source") or {})
-    total_events = int(stats.get("raw_total") or 0)
+def _build_sources_summary(
+    data_dir: Path,
+    store: HubStore | None = None,
+    *,
+    by_source: dict[str, int] | None = None,
+    plugin_labels: dict[str, str] | None = None,
+    kv_count: int | None = None,
+    t1_count: int | None = None,
+) -> dict[str, Any]:
+    if by_source is None:
+        if store is not None:
+            stats = store.stats()
+            by_source = {str(k): int(v or 0) for k, v in (stats.get("by_source") or {}).items()}
+            total_events = int(stats.get("raw_total") or 0)
+        else:
+            by_source = {}
+            total_events = 0
+    else:
+        total_events = sum(int(v or 0) for v in by_source.values())
 
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -249,9 +315,12 @@ def _build_sources_summary(data_dir: Path, store: HubStore) -> dict[str, Any]:
         seen_ids.add(src_id)
 
     # Include any additional non-vault connector sources neutrally
-    plugin_labels: dict[str, str] = {}
-    with contextlib.suppress(Exception):
-        plugin_labels = PluginManager(data_dir).source_label_map()
+    eff_plugin_labels: dict[str, str] = {}
+    if plugin_labels is not None:
+        eff_plugin_labels = plugin_labels
+    else:
+        with contextlib.suppress(Exception):
+            eff_plugin_labels = PluginManager(data_dir).source_label_map()
     for src_id, cnt in sorted(by_source.items()):
         if src_id in seen_ids or src_id == "vault":
             continue
@@ -260,7 +329,7 @@ def _build_sources_summary(data_dir: Path, store: HubStore) -> dict[str, Any]:
             continue
         friendly_label = (
             _CONNECTOR_SOURCE_LABELS.get(src_id)
-            or plugin_labels.get(src_id)
+            or eff_plugin_labels.get(src_id)
             or src_id.replace("_", " ").replace(".", " · ")
         )
         items.append(
@@ -274,31 +343,33 @@ def _build_sources_summary(data_dir: Path, store: HubStore) -> dict[str, Any]:
         seen_ids.add(src_id)
 
     # Knowledge Vault summary
-    kv_count = 0
-    with contextlib.suppress(Exception):
-        kv_mgr = KnowledgeVaultManager(data_dir, hub_store=store)
-        cfg = kv_mgr.get_config()
-        vroot = _resolve_vault_root(cfg.get("vault_path") or "")
-        if vroot is not None:
-            kv_counts = kv_mgr.get_lightweight_counts(vroot)
-            kv_count = int(kv_counts.get("page_count") or 0)
+    if kv_count is None:
+        eff_kv_count = 0
+        with contextlib.suppress(Exception):
+            kv_mgr = KnowledgeVaultManager(data_dir, hub_store=store)
+            cfg = kv_mgr.get_config()
+            vroot = _resolve_vault_root(cfg.get("vault_path") or "")
+            if vroot is not None:
+                eff_kv_count = _count_knowledge_vault_pages_fast(data_dir, vroot)
+    else:
+        eff_kv_count = int(kv_count)
     items.append(
         {
             "id": "knowledge_vault",
             "label": "知识库",
-            "active": kv_count > 0,
-            "count": kv_count,
+            "active": eff_kv_count > 0,
+            "count": eff_kv_count,
         }
     )
 
     # Vault T1 (agent_readable) summary — strictly non-secret count
-    t1_count = _count_vault_t1_fields_readonly(data_dir)
+    eff_t1_count = _count_vault_t1_fields_readonly(data_dir) if t1_count is None else int(t1_count)
     items.append(
         {
             "id": "vault_t1",
             "label": "Vault T1 资料",
-            "active": t1_count > 0,
-            "count": t1_count,
+            "active": eff_t1_count > 0,
+            "count": eff_t1_count,
         }
     )
 
@@ -377,21 +448,295 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
     controller = get_remote_mcp_controller(root)
     router = APIRouter()
 
+    # Dedicated lock-isolated read-only SQLite connection + incremental by-source cache.
+    # Never opens a RW HubStore or calls full `store.stats()` (which scans 1.88M links + 11k blobs).
+    sources_ro: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "by_source": None,
+        "max_rowid": 0,
+        "full_reconciled_at": 0.0,
+    }
+    plugin_labels_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "sig": None,
+        "labels": {},
+    }
+    t1_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "sig": None,
+        "count": 0,
+    }
+    kv_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "cfg_sig": None,
+        "vroot_str": "",
+        "wiki_sig": None,
+        "count": 0,
+        "ts": 0.0,
+        "refreshing": False,
+    }
+
+    def _close_sources_ro_locked() -> None:
+        old = sources_ro["conn"]
+        sources_ro["conn"] = None
+        sources_ro["inode"] = None
+        sources_ro["cache_key"] = None
+        sources_ro["by_source"] = None
+        sources_ro["max_rowid"] = 0
+        sources_ro["full_reconciled_at"] = 0.0
+        if old is not None:
+            with contextlib.suppress(Exception):
+                old.close()
+
+    def _invalidate_connect_caches() -> None:
+        invalidate_agents_connect_cache()
+        with sources_ro["lock"]:
+            sources_ro["cache_key"] = None
+            sources_ro["by_source"] = None
+            sources_ro["max_rowid"] = 0
+            sources_ro["full_reconciled_at"] = 0.0
+        with plugin_labels_cache["lock"]:
+            plugin_labels_cache["sig"] = None
+        with t1_cache["lock"]:
+            t1_cache["sig"] = None
+        with kv_cache["lock"]:
+            kv_cache["ts"] = 0.0
+            kv_cache["cfg_sig"] = None
+            kv_cache["wiki_sig"] = None
+
+    def _read_by_source_ro(*, force_refresh: bool = False) -> dict[str, int]:
+        db_path = root / "hub.sqlite3"
+        with sources_ro["lock"]:
+            try:
+                st = db_path.stat()
+            except OSError:
+                _close_sources_ro_locked()
+                return {}
+
+            inode = (int(st.st_dev), int(st.st_ino))
+            for attempt in range(2):
+                try:
+                    if sources_ro["conn"] is None or sources_ro["inode"] != inode:
+                        _close_sources_ro_locked()
+                        conn = sqlite3.connect(
+                            f"file:{db_path}?mode=ro",
+                            uri=True,
+                            check_same_thread=False,
+                            timeout=1.0,
+                        )
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("PRAGMA temp_store = MEMORY")
+                        conn.execute("PRAGMA cache_size = -16000")
+                        sources_ro["conn"] = conn
+                        sources_ro["inode"] = inode
+
+                    conn = sources_ro["conn"]
+                    dv_row = conn.execute("PRAGMA data_version").fetchone()
+                    dv = int(dv_row[0]) if dv_row is not None else 0
+                    cache_key = (inode, dv)
+                    if (
+                        not force_refresh
+                        and sources_ro["cache_key"] == cache_key
+                        and isinstance(sources_ro["by_source"], dict)
+                    ):
+                        return dict(sources_ro["by_source"])
+
+                    in_tx = False
+                    snap_dv = dv
+                    now_mono = time.monotonic()
+                    try:
+                        conn.execute("BEGIN")
+                        in_tx = True
+                        dv2 = conn.execute("PRAGMA data_version").fetchone()
+                        if dv2 is not None:
+                            snap_dv = int(dv2[0])
+                        tbl = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_events'"
+                        ).fetchone()
+                        if tbl is None:
+                            by_source: dict[str, int] = {}
+                            cur_max_rowid = 0
+                            full_reconciled_at = now_mono
+                        else:
+                            max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+                            cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+                            prev_by_source = sources_ro["by_source"]
+                            prev_max_rowid = int(sources_ro["max_rowid"] or 0)
+                            prev_full_at = float(sources_ro["full_reconciled_at"] or 0.0)
+                            can_incremental = (
+                                not force_refresh
+                                and isinstance(prev_by_source, dict)
+                                and prev_max_rowid > 0
+                                and cur_max_rowid > prev_max_rowid
+                                and (cur_max_rowid - prev_max_rowid) <= _SOURCES_MAX_DELTA_ROWS
+                                and (now_mono - prev_full_at) < _SOURCES_FULL_RECONCILE_TTL_SEC
+                            )
+                            if can_incremental:
+                                by_source = dict(prev_by_source)
+                                full_reconciled_at = prev_full_at
+                                for src_val, cnt_val in conn.execute(
+                                    """SELECT source, COUNT(*)
+                                       FROM raw_events NOT INDEXED
+                                       WHERE rowid > ? AND deleted = 0
+                                       GROUP BY source""",
+                                    (prev_max_rowid,),
+                                ).fetchall():
+                                    if src_val is None:
+                                        continue
+                                    s_key = str(src_val)
+                                    by_source[s_key] = by_source.get(s_key, 0) + int(cnt_val or 0)
+                            else:
+                                by_source = {
+                                    str(r[0]): int(r[1] or 0)
+                                    for r in conn.execute(
+                                        "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source"
+                                    ).fetchall()
+                                    if r[0] is not None
+                                }
+                                full_reconciled_at = now_mono
+                    finally:
+                        if in_tx:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("COMMIT")
+
+                    sources_ro["cache_key"] = (inode, snap_dv)
+                    sources_ro["by_source"] = dict(by_source)
+                    sources_ro["max_rowid"] = cur_max_rowid
+                    sources_ro["full_reconciled_at"] = full_reconciled_at
+                    return by_source
+                except sqlite3.Error:
+                    _close_sources_ro_locked()
+                    if attempt == 1:
+                        return {}
+        return {}
+
+    def _get_plugin_labels_cached(*, force_refresh: bool = False) -> dict[str, str]:
+        pdir = root / "plugins"
+        dir_sig = _stat_sig(pdir)
+        manifest_sigs: list[tuple[str, tuple[int, int] | None]] = []
+        if dir_sig is not None:
+            with contextlib.suppress(OSError):
+                for entry in sorted(pdir.iterdir()):
+                    if entry.is_dir():
+                        msig = _stat_sig(entry / "manifest.json")
+                        if msig is not None:
+                            manifest_sigs.append((entry.name, msig))
+        sig = (dir_sig, tuple(manifest_sigs))
+        with plugin_labels_cache["lock"]:
+            if not force_refresh and plugin_labels_cache["sig"] == sig:
+                return dict(plugin_labels_cache["labels"])
+        labels: dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            labels = PluginManager(root).source_label_map()
+        with plugin_labels_cache["lock"]:
+            plugin_labels_cache["sig"] = sig
+            plugin_labels_cache["labels"] = dict(labels)
+        return labels
+
+    def _get_vault_t1_count_cached(*, force_refresh: bool = False) -> int:
+        sig = _vault_t1_files_sig(root)
+        with t1_cache["lock"]:
+            if not force_refresh and t1_cache["sig"] == sig:
+                return int(t1_cache["count"])
+        cnt = _count_vault_t1_fields_readonly(root)
+        with t1_cache["lock"]:
+            t1_cache["sig"] = sig
+            t1_cache["count"] = cnt
+        return cnt
+
+    def _get_kv_page_count_cached(*, force_refresh: bool = False) -> int:
+        cfg_path = root / "knowledge_vault_config.json"
+        cfg_sig = _stat_sig(cfg_path)
+        now_t = time.monotonic()
+
+        with kv_cache["lock"]:
+            cached_cfg_sig = kv_cache["cfg_sig"]
+            cached_vroot_str = str(kv_cache["vroot_str"] or "")
+            cached_wiki_sig = kv_cache["wiki_sig"]
+            cached_cnt = int(kv_cache["count"])
+            cached_ts = float(kv_cache["ts"])
+
+        if not force_refresh and cached_cfg_sig == cfg_sig and cached_ts > 0.0:
+            if not cached_vroot_str:
+                return 0
+            vroot_cached = Path(cached_vroot_str)
+            cur_wiki_sig = _wiki_dir_sig(vroot_cached)
+            if cur_wiki_sig == cached_wiki_sig:
+                if (now_t - cached_ts) < _KV_COUNT_TTL_SEC:
+                    return cached_cnt
+                # Stale-while-revalidate when only TTL elapsed and wiki dir mtimes match
+                should_spawn = False
+                with kv_cache["lock"]:
+                    if not kv_cache["refreshing"]:
+                        kv_cache["refreshing"] = True
+                        should_spawn = True
+                if should_spawn:
+                    def _bg_refresh(vr: Path, csig: Any, wsig: Any) -> None:
+                        try:
+                            fresh = _count_knowledge_vault_pages_fast(root, vr)
+                            with kv_cache["lock"]:
+                                if kv_cache["cfg_sig"] == csig and kv_cache["vroot_str"] == str(vr):
+                                    kv_cache["count"] = fresh
+                                    kv_cache["wiki_sig"] = wsig
+                                    kv_cache["ts"] = time.monotonic()
+                        except Exception:
+                            pass
+                        finally:
+                            with kv_cache["lock"]:
+                                kv_cache["refreshing"] = False
+
+                    threading.Thread(
+                        target=_bg_refresh,
+                        args=(vroot_cached, cfg_sig, cur_wiki_sig),
+                        name="connect-kv-count-refresh",
+                        daemon=True,
+                    ).start()
+                return cached_cnt
+
+        kv_count = 0
+        vroot_str = ""
+        wiki_sig: Any = None
+        with contextlib.suppress(Exception):
+            kv_mgr = KnowledgeVaultManager(root)
+            cfg = kv_mgr.get_config()
+            vroot = _resolve_vault_root(cfg.get("vault_path") or "")
+            if vroot is not None:
+                vroot_str = str(vroot)
+                wiki_sig = _wiki_dir_sig(vroot)
+                kv_count = _count_knowledge_vault_pages_fast(root, vroot)
+        with kv_cache["lock"]:
+            kv_cache["cfg_sig"] = cfg_sig
+            kv_cache["vroot_str"] = vroot_str
+            kv_cache["wiki_sig"] = wiki_sig
+            kv_cache["count"] = kv_count
+            kv_cache["ts"] = time.monotonic()
+        return kv_count
+
     @router.get("/api/v1/connect/overview")
-    def connect_overview(request: Request) -> dict[str, Any]:
+    def connect_overview(request: Request, refresh: bool = False) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)
-        store = HubStore(root)
-        try:
-            sources = _build_sources_summary(root, store)
-            local_raw = _call_compat(
-                get_agents_connect_status,
-                root,
-                workbench_url=wb_url,
-                home_dir=home_dir,
-                store=store,
-            )
-        finally:
-            store.close()
+        if refresh:
+            invalidate_agents_connect_cache()
+        by_source = _read_by_source_ro(force_refresh=refresh)
+        sources = _build_sources_summary(
+            root,
+            by_source=by_source,
+            plugin_labels=_get_plugin_labels_cached(force_refresh=refresh),
+            kv_count=_get_kv_page_count_cached(force_refresh=refresh),
+            t1_count=_get_vault_t1_count_cached(force_refresh=refresh),
+        )
+        local_raw = _call_compat(
+            get_agents_connect_status,
+            root,
+            workbench_url=wb_url,
+            home_dir=home_dir,
+            include_visibility=False,
+            include_dream_status=False,
+            include_snippets=False,
+        )
 
         clients = list(local_raw.get("clients") or [])
         normalized_clients: list[dict[str, Any]] = []
@@ -473,25 +818,30 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                 profile=prof,
                 workbench_url=wb_url,
             )
+            invalidate_agents_connect_cache()
             if isinstance(res, dict):
                 return {"ok": True, **res}
-        return _fallback_install_all_detected(
+        out = _fallback_install_all_detected(
             root,
             workbench_url=wb_url,
             home_dir=home_dir,
             mode=mode,
             profile=prof,
         )
+        invalidate_agents_connect_cache()
+        return out
 
     @router.post("/api/v1/connect/local/pause")
     def connect_local_pause(request: Request) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)
         try:
-            return pause_all_agent_injections(
+            res = pause_all_agent_injections(
                 root,
                 home_dir=home_dir,
                 workbench_url=wb_url,
             )
+            invalidate_agents_connect_cache()
+            return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -499,11 +849,13 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
     def connect_local_resume(request: Request) -> dict[str, Any]:
         wb_url = _resolve_workbench_url(request)
         try:
-            return resume_all_agent_injections(
+            res = resume_all_agent_injections(
                 root,
                 home_dir=home_dir,
                 workbench_url=wb_url,
             )
+            invalidate_agents_connect_cache()
+            return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -516,17 +868,20 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         req = body if body is not None else LocalSlimDownIn(all=True)
         try:
             if req.client_id and not req.all:
-                return slim_down_agent_client(
+                res = slim_down_agent_client(
                     req.client_id,
                     data_dir=root,
                     home_dir=home_dir,
                     workbench_url=wb_url,
                 )
-            return slim_down_all_agents(
-                root,
-                home_dir=home_dir,
-                workbench_url=wb_url,
-            )
+            else:
+                res = slim_down_all_agents(
+                    root,
+                    home_dir=home_dir,
+                    workbench_url=wb_url,
+                )
+            invalidate_agents_connect_cache()
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -540,7 +895,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         wb_url = _resolve_workbench_url(request)
         mcp_arg = body.mcp_profile if "mcp_profile" in body.model_fields_set else _UNSET
         try:
-            return set_agent_client_layers(
+            res = set_agent_client_layers(
                 body.client_id,
                 data_dir=root,
                 home_dir=home_dir,
@@ -550,6 +905,8 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                 skills_mode=body.skills_mode,
                 hook=body.hook,
             )
+            invalidate_agents_connect_cache()
+            return res
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -649,6 +1006,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
             payload = discover_agent_memories(store, home_dir=home_dir)
         finally:
             store.close()
+        _invalidate_connect_caches()
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.post("/api/v1/connect/agent-memories/import")
@@ -675,6 +1033,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             store.close()
+        _invalidate_connect_caches()
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     return router

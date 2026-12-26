@@ -15,7 +15,12 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import re
+import sqlite3
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +53,44 @@ from .agent_connect import (
     DEFAULT_AGENT_CLIENTS,
     _install_skills,
     get_agents_connect_status,
+    invalidate_agents_connect_cache,
 )
+from .workbench_md_memory import md_memory_dir_signature
+
+_ONBOARDING_FULL_RECONCILE_TTL_SEC = 600.0
+_ONBOARDING_MAX_DELTA_ROWS = 50_000
+
+
+def _call_compat(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _skills_and_dream_sig(data_dir: Path) -> tuple[Any, ...]:
+    sdir = data_dir / "skills"
+    sdir_sig = _stat_sig(sdir)
+    entries: list[tuple[str, tuple[int, int] | None]] = []
+    if sdir_sig is not None:
+        with contextlib.suppress(OSError):
+            for entry in sorted(sdir.iterdir()):
+                if entry.is_dir():
+                    entries.append((entry.name, _stat_sig(entry / "SKILL.md")))
+    return (
+        sdir_sig,
+        tuple(entries),
+        _stat_sig(data_dir / "dream_config.json"),
+    )
 
 ONBOARDING_STATE_FILENAME = "onboarding_state.json"
 
@@ -146,7 +188,15 @@ def _compute_synced_clients_map(
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Inspect connected local AI clients to see which Skills are currently installed & up to date."""
     try:
-        st = get_agents_connect_status(data_dir, store=store)
+        st = _call_compat(
+            get_agents_connect_status,
+            data_dir,
+            store=store,
+            include_visibility=False,
+            include_dream_status=False,
+            include_snippets=False,
+            include_token_bill=False,
+        )
     except Exception:
         return {}, []
     clients = st.get("clients") if isinstance(st.get("clients"), list) else []
@@ -181,6 +231,16 @@ def build_skills_and_onboarding_router(
     knowledge_store: Any = None,
 ) -> APIRouter:
     router = APIRouter()
+    skills_meta_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "sig": None,
+        "data": None,
+    }
+
+    def _invalidate_skills_meta_cache() -> None:
+        with skills_meta_cache["lock"]:
+            skills_meta_cache["sig"] = None
+            skills_meta_cache["data"] = None
 
     # ==================== Open Skills Library API ====================
     @router.get("/api/v1/skills")
@@ -257,6 +317,7 @@ def build_skills_and_onboarding_router(
             saved = save_skill_entry(root, slug, body.markdown, create_only=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        _invalidate_skills_meta_cache()
         return {"ok": True, "skill": saved}
 
     @router.put("/api/v1/skills/{skill_id}")
@@ -265,6 +326,7 @@ def build_skills_and_onboarding_router(
             saved = save_skill_entry(root, skill_id, body.markdown, create_only=False)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        _invalidate_skills_meta_cache()
         return {"ok": True, "skill": saved}
 
     @router.post("/api/v1/skills/{skill_id}/reset")
@@ -273,6 +335,7 @@ def build_skills_and_onboarding_router(
             entry = reset_builtin_skill(root, skill_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        _invalidate_skills_meta_cache()
         return {"ok": True, "skill": entry}
 
     @router.delete("/api/v1/skills/{skill_id}")
@@ -283,6 +346,7 @@ def build_skills_and_onboarding_router(
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if not deleted:
             raise HTTPException(status_code=404, detail="未找到该自定义 Skill")
+        _invalidate_skills_meta_cache()
         return {"ok": True, "deleted": skill_id}
 
     @router.get("/api/v1/skills/{skill_id}/download")
@@ -308,7 +372,16 @@ def build_skills_and_onboarding_router(
         """Re-write up-to-date Raw Memory SKILL.md files to every currently connected local AI client."""
         requested_slug = str(body.slug or "").strip().lower() if (body and body.slug) else ""
         home = Path.home()
-        st = get_agents_connect_status(root, home_dir=home, store=store)
+        st = _call_compat(
+            get_agents_connect_status,
+            root,
+            home_dir=home,
+            store=store,
+            include_visibility=False,
+            include_dream_status=False,
+            include_snippets=False,
+            include_token_bill=False,
+        )
         clients = st.get("clients") if isinstance(st.get("clients"), list) else []
         spec_by_id = {s.id: s for s in DEFAULT_AGENT_CLIENTS}
         synced: list[dict[str, Any]] = []
@@ -328,6 +401,9 @@ def build_skills_and_onboarding_router(
             eff_mode = "all" if raw_mode in {"all", "partial"} else "single"
             written = _install_skills(spec, home_dir=home, skills_mode=eff_mode, data_dir=root)
             synced.append({"id": cid, "name": spec.name, "mode": eff_mode, "skills": written})
+
+        if synced:
+            invalidate_agents_connect_cache()
 
         single_mode_agents = sum(1 for item in synced if item["mode"] == "single")
         all_mode_agents = sum(1 for item in synced if item["mode"] == "all")
@@ -362,45 +438,236 @@ def build_skills_and_onboarding_router(
         }
 
     # ==================== First-Run Onboarding API ====================
-    @router.get("/api/v1/onboarding/state")
-    def get_onboarding_state() -> dict[str, Any]:
-        persisted = _load_raw_onboarding_state(root)
-        active_memories = 0
-        active_decisions = 0
-        ai_chat_events = 0
-        total_events = 0
-        active_sources = 0
-        md_active = is_markdown_memory_active(root)
-        active_memories = 0
-        active_decisions = 0
-        if md_active:
-            try:
-                md_cards = MarkdownMemoryStore(memory_root_dir(root)).list_cards(
-                    include_archived=False, include_expired=False
-                )
-                active_decisions = sum(1 for c in md_cards if c.kind == "decision")
-                active_memories = sum(1 for c in md_cards if c.kind != "decision")
-            except (ValueError, OSError):
-                active_memories = 0
-                active_decisions = 0
+    # Dedicated lock-isolated RO SQLite connection + incremental raw_events source counts,
+    # md_sig-validated Markdown card counts, and stat-validated skills/dream metadata.
+    onboarding_ro: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "by_source": None,
+        "max_rowid": 0,
+        "full_reconciled_at": 0.0,
+        "mem_counts": (0, 0),
+    }
+    md_counts_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "sig": None,
+        "counts": (0, 0),
+    }
 
-        with store._tx(write=False) as conn:
-            if not md_active:
-                row_m = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()
-                active_memories = int(row_m[0]) if row_m else 0
-                row_d = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()
-                active_decisions = int(row_d[0]) if row_d else 0
-            row_e = conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()
-            total_events = int(row_e[0]) if row_e else 0
-            row_ai = conn.execute("SELECT COUNT(*) FROM raw_events WHERE source = 'ai_chat'").fetchone()
-            ai_chat_events = int(row_ai[0]) if row_ai else 0
-            row_src = conn.execute("SELECT COUNT(DISTINCT source) FROM raw_events").fetchone()
-            active_sources = int(row_src[0]) if row_src else 0
+    def _close_onboarding_ro_locked() -> None:
+        old = onboarding_ro["conn"]
+        onboarding_ro["conn"] = None
+        onboarding_ro["inode"] = None
+        onboarding_ro["cache_key"] = None
+        onboarding_ro["by_source"] = None
+        onboarding_ro["max_rowid"] = 0
+        onboarding_ro["full_reconciled_at"] = 0.0
+        if old is not None:
+            with contextlib.suppress(Exception):
+                old.close()
+
+    def _read_db_counts(
+        *, need_sql_memories: bool, force_refresh: bool = False
+    ) -> tuple[int, int, int, int, int]:
+        """Return (active_memories, active_decisions, total_events, ai_chat_events, active_sources)."""
+        if getattr(store, "in_memory", False):
+            with store._tx(write=False) as conn:
+                am = 0
+                ad = 0
+                if need_sql_memories:
+                    row_m = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()
+                    am = int(row_m[0]) if row_m else 0
+                    row_d = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()
+                    ad = int(row_d[0]) if row_d else 0
+                by_src = {
+                    r[0]: int(r[1] or 0)
+                    for r in conn.execute(
+                        "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source"
+                    ).fetchall()
+                }
+                total_ev = sum(by_src.values())
+                ai_ev = int(by_src.get("ai_chat") or 0)
+                active_src = sum(1 for k, v in by_src.items() if k is not None and v > 0)
+                return am, ad, total_ev, ai_ev, active_src
+
+        db_path = root / "hub.sqlite3"
+        with onboarding_ro["lock"]:
+            try:
+                st = db_path.stat()
+            except OSError:
+                _close_onboarding_ro_locked()
+                return 0, 0, 0, 0, 0
+
+            inode = (int(st.st_dev), int(st.st_ino))
+            for attempt in range(2):
+                try:
+                    if onboarding_ro["conn"] is None or onboarding_ro["inode"] != inode:
+                        _close_onboarding_ro_locked()
+                        conn = sqlite3.connect(
+                            f"file:{db_path}?mode=ro",
+                            uri=True,
+                            check_same_thread=False,
+                            timeout=1.0,
+                        )
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("PRAGMA temp_store = MEMORY")
+                        conn.execute("PRAGMA cache_size = -16000")
+                        onboarding_ro["conn"] = conn
+                        onboarding_ro["inode"] = inode
+
+                    conn = onboarding_ro["conn"]
+                    dv_row = conn.execute("PRAGMA data_version").fetchone()
+                    dv = int(dv_row[0]) if dv_row is not None else 0
+                    cache_key = (inode, dv, need_sql_memories)
+                    if (
+                        not force_refresh
+                        and onboarding_ro["cache_key"] == cache_key
+                        and isinstance(onboarding_ro["by_source"], dict)
+                    ):
+                        by_src = onboarding_ro["by_source"]
+                        am, ad = onboarding_ro["mem_counts"]
+                        total_ev = sum(by_src.values())
+                        ai_ev = int(by_src.get("ai_chat") or 0)
+                        active_src = sum(1 for k, v in by_src.items() if k is not None and v > 0)
+                        return am, ad, total_ev, ai_ev, active_src
+
+                    in_tx = False
+                    snap_dv = dv
+                    now_mono = time.monotonic()
+                    am = 0
+                    ad = 0
+                    try:
+                        conn.execute("BEGIN")
+                        in_tx = True
+                        dv2 = conn.execute("PRAGMA data_version").fetchone()
+                        if dv2 is not None:
+                            snap_dv = int(dv2[0])
+                        if need_sql_memories:
+                            row_m = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()
+                            am = int(row_m[0]) if row_m else 0
+                            row_d = conn.execute("SELECT COUNT(*) FROM decisions WHERE status = 'active'").fetchone()
+                            ad = int(row_d[0]) if row_d else 0
+
+                        max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+                        cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+                        prev_by_src = onboarding_ro["by_source"]
+                        prev_max_rowid = int(onboarding_ro["max_rowid"] or 0)
+                        prev_full_at = float(onboarding_ro["full_reconciled_at"] or 0.0)
+                        can_incremental = (
+                            not force_refresh
+                            and isinstance(prev_by_src, dict)
+                            and prev_max_rowid > 0
+                            and cur_max_rowid > prev_max_rowid
+                            and (cur_max_rowid - prev_max_rowid) <= _ONBOARDING_MAX_DELTA_ROWS
+                            and (now_mono - prev_full_at) < _ONBOARDING_FULL_RECONCILE_TTL_SEC
+                        )
+                        if can_incremental:
+                            by_src = dict(prev_by_src)
+                            full_reconciled_at = prev_full_at
+                            for src_val, cnt_val in conn.execute(
+                                """SELECT source, COUNT(*)
+                                   FROM raw_events NOT INDEXED
+                                   WHERE rowid > ? AND deleted = 0
+                                   GROUP BY source""",
+                                (prev_max_rowid,),
+                            ).fetchall():
+                                by_src[src_val] = by_src.get(src_val, 0) + int(cnt_val or 0)
+                        else:
+                            by_src = {
+                                r[0]: int(r[1] or 0)
+                                for r in conn.execute(
+                                    "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source"
+                                ).fetchall()
+                            }
+                            full_reconciled_at = now_mono
+                    finally:
+                        if in_tx:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("COMMIT")
+
+                    onboarding_ro["cache_key"] = (inode, snap_dv, need_sql_memories)
+                    onboarding_ro["by_source"] = by_src
+                    onboarding_ro["max_rowid"] = cur_max_rowid
+                    onboarding_ro["full_reconciled_at"] = full_reconciled_at
+                    onboarding_ro["mem_counts"] = (am, ad)
+                    total_ev = sum(by_src.values())
+                    ai_ev = int(by_src.get("ai_chat") or 0)
+                    active_src = sum(1 for k, v in by_src.items() if k is not None and v > 0)
+                    return am, ad, total_ev, ai_ev, active_src
+                except sqlite3.Error:
+                    _close_onboarding_ro_locked()
+                    if attempt == 1:
+                        return 0, 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
+
+    def _read_md_counts_cached(*, force_refresh: bool = False) -> tuple[int, int]:
+        sig = md_memory_dir_signature(root)
+        with md_counts_cache["lock"]:
+            if not force_refresh and md_counts_cache["sig"] == sig:
+                return md_counts_cache["counts"]
+        try:
+            md_cards = MarkdownMemoryStore(memory_root_dir(root)).list_cards(
+                include_archived=False, include_expired=False
+            )
+            dec_cnt = sum(1 for c in md_cards if c.kind == "decision")
+            mem_cnt = sum(1 for c in md_cards if c.kind != "decision")
+        except (ValueError, OSError):
+            mem_cnt = 0
+            dec_cnt = 0
+        with md_counts_cache["lock"]:
+            md_counts_cache["sig"] = sig
+            md_counts_cache["counts"] = (mem_cnt, dec_cnt)
+        return mem_cnt, dec_cnt
+
+    def _read_skills_meta_cached(*, force_refresh: bool = False) -> tuple[int, str, str]:
+        sig = _skills_and_dream_sig(root)
+        with skills_meta_cache["lock"]:
+            if not force_refresh and skills_meta_cache["sig"] == sig and skills_meta_cache["data"] is not None:
+                return skills_meta_cache["data"]
+        curator_sk = load_curator_skill(root)
+        skills_all = list_all_skills(root)
+        dream_cfg = load_dream_config(root)
+        data = (
+            len(skills_all),
+            str(dream_cfg.get("extraction_goal") or curator_sk.get("default_goal") or ""),
+            str((curator_sk.get("model_policy") or {}).get("default_route") or "cloud_lightweight"),
+        )
+        with skills_meta_cache["lock"]:
+            skills_meta_cache["sig"] = sig
+            skills_meta_cache["data"] = data
+        return data
+
+    @router.get("/api/v1/onboarding/state")
+    def get_onboarding_state(refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            invalidate_agents_connect_cache()
+        persisted = _load_raw_onboarding_state(root)
+        md_active = is_markdown_memory_active(root)
+
+        sql_mem, sql_dec, total_events, ai_chat_events, active_sources = _read_db_counts(
+            need_sql_memories=not md_active,
+            force_refresh=refresh,
+        )
+        if md_active:
+            active_memories, active_decisions = _read_md_counts_cached(force_refresh=refresh)
+        else:
+            active_memories = sql_mem
+            active_decisions = sql_dec
 
         connected_agents = 0
         detected_agents = 0
         try:
-            ag_st = get_agents_connect_status(root, store=store)
+            ag_st = _call_compat(
+                get_agents_connect_status,
+                root,
+                store=store,
+                include_visibility=False,
+                include_dream_status=False,
+                include_snippets=False,
+                include_token_bill=False,
+            )
             connected_agents = int(ag_st.get("connected_count") or 0)
             detected_agents = int(ag_st.get("installed_count") or 0)
         except Exception:
@@ -414,9 +681,7 @@ def build_skills_and_onboarding_router(
             except Exception:
                 vault_bound = False
 
-        curator_sk = load_curator_skill(root)
-        skills_all = list_all_skills(root)
-        dream_cfg = load_dream_config(root)
+        skills_count, curator_default_goal, curator_route = _read_skills_meta_cached(force_refresh=refresh)
 
         # Smart non-intrusive existing-user guard:
         # Never auto-pop onboarding for pre-existing users who already have active memories or connected agents,
@@ -440,9 +705,9 @@ def build_skills_and_onboarding_router(
                 "connected_agents": connected_agents,
                 "detected_agents": detected_agents,
                 "vault_bound": vault_bound,
-                "skills_count": len(skills_all),
-                "curator_default_goal": str(dream_cfg.get("extraction_goal") or curator_sk.get("default_goal") or ""),
-                "curator_route": str((curator_sk.get("model_policy") or {}).get("default_route") or "cloud_lightweight"),
+                "skills_count": skills_count,
+                "curator_default_goal": curator_default_goal,
+                "curator_route": curator_route,
             },
         }
 
