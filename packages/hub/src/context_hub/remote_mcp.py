@@ -2056,6 +2056,7 @@ def create_remote_mcp_app(
     data_dir: Path,
     *,
     public_base_url_getter: Callable[[], str] | None = None,
+    tunnel_mode_getter: Callable[[], str] | None = None,
     owner_secret: str | None = None,
     rate_limit_per_minute: int = 60,
     auth_code_ttl_seconds: int = 120,
@@ -2144,17 +2145,28 @@ def create_remote_mcp_app(
         peer = (request.client.host if request.client and request.client.host else "").strip()
         if peer and peer.lower() not in _TRUSTED_LOOPBACK_PEERS:
             return peer[:128]
-        # Trusted local loopback tunnel/proxy peer: inspect forwarded client IP headers safely.
-        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-        xff_raw = (request.headers.get("x-forwarded-for") or "").strip()
-        pub_base = (public_base_url_getter() or "").strip().lower() if public_base_url_getter else ""
-        is_cloudflare_hop = (
-            bool((request.headers.get("cf-ray") or "").strip())
-            or bool((request.headers.get("cf-visitor") or "").strip())
-            or "trycloudflare.com" in pub_base
+        # Trusted local loopback tunnel/proxy peer: derive Cloudflare trust strictly from
+        # server-side tunnel config (NEVER from attacker-controlled CF-Ray / CF-Visitor headers).
+        tunnel_mode = (
+            (tunnel_mode_getter() or "").strip().lower() if tunnel_mode_getter is not None else ""
         )
-        if cf_ip and (is_cloudflare_hop or not xff_raw):
-            return cf_ip[:128]
+        pub_base = (
+            (public_base_url_getter() or "").strip() if public_base_url_getter is not None else ""
+        )
+        pub_host = ""
+        if pub_base:
+            try:
+                pub_host = (urlsplit(pub_base).hostname or "").lower()
+            except ValueError:
+                pub_host = ""
+        is_cloudflare_configured = (
+            tunnel_mode == "cloudflared" or pub_host.endswith(".trycloudflare.com")
+        )
+        if is_cloudflare_configured:
+            cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+            if cf_ip:
+                return cf_ip[:128]
+        xff_raw = (request.headers.get("x-forwarded-for") or "").strip()
         if xff_raw:
             parts = [p.strip() for p in xff_raw.split(",") if p.strip()]
             if parts:
@@ -3334,6 +3346,10 @@ class RemoteMCPController:
         with self._lock:
             return self._public_url
 
+    def get_tunnel_mode(self) -> str:
+        with self._lock:
+            return self._tunnel_mode
+
     def _persist_state_locked(self) -> None:
         state_doc = {
             "running": self._running,
@@ -3526,6 +3542,7 @@ class RemoteMCPController:
             remote_app = create_remote_mcp_app(
                 self.data_dir,
                 public_base_url_getter=self.get_public_base_url,
+                tunnel_mode_getter=self.get_tunnel_mode,
                 rate_limit_per_minute=rate_limit_per_minute,
             )
             config = uvicorn.Config(

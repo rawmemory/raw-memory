@@ -175,31 +175,101 @@ def test_p0_r1_dcr_rate_limit_proxy_anti_spoofing_and_uri_caps(tmp_path: Path) -
     )
     assert r_spoof_xff.status_code == 429
 
-    # Rotating forged CF-Connecting-IP when behind non-Cloudflare proxy (XFF present, no CF-Ray) MUST NOT bypass
-    r_spoof_cf = client.post(
-        "/oauth/register",
-        headers={
+    # Rotating forged CF-Connecting-IP (with or without forged CF-Ray / CF-Visitor) on
+    # non-Cloudflare proxies (Tailscale Funnel / custom proxy) MUST NOT bypass rate limit!
+    for spoof_headers in (
+        {"X-Forwarded-For": "203.0.113.10", "CF-Connecting-IP": "198.51.100.88"},
+        {"X-Forwarded-For": "203.0.113.10", "CF-Ray": "forged-ray", "CF-Connecting-IP": "198.51.100.89"},
+        {
             "X-Forwarded-For": "203.0.113.10",
-            "CF-Connecting-IP": "198.51.100.88",
+            "CF-Visitor": '{"scheme":"https"}',
+            "CF-Connecting-IP": "198.51.100.90",
         },
-        json={
-            "client_name": "Spoofed CF",
-            "redirect_uris": ["https://client.example.test/cb"],
-        },
-    )
-    assert r_spoof_cf.status_code == 429
+        {"X-Real-IP": "203.0.113.10", "CF-Connecting-IP": "198.51.100.91"},
+        {"X-Real-IP": "203.0.113.10", "CF-Ray": "forged-ray", "CF-Connecting-IP": "198.51.100.92"},
+    ):
+        r_spoof_cf = client.post(
+            "/oauth/register",
+            headers=spoof_headers,
+            json={
+                "client_name": "Spoofed CF",
+                "redirect_uris": ["https://client.example.test/cb"],
+            },
+        )
+        assert r_spoof_cf.status_code == 429, f"Bypass with headers={spoof_headers}: {r_spoof_cf.status_code}"
 
-    # Distinct IP succeeds cleanly (and Cloudflare hop honors CF-Connecting-IP)
+    # Distinct IP succeeds cleanly via X-Forwarded-For
     r_other = client.post(
         "/oauth/register",
-        headers={"CF-Ray": "abc123-SJC", "CF-Connecting-IP": "198.51.100.42"},
+        headers={"X-Forwarded-For": "198.51.100.42"},
         json={
-            "client_name": "Legit CF Client",
+            "client_name": "Legit Distinct IP Client",
             "redirect_uris": [f"https://c{i}.example.test/cb" for i in range(MAX_REDIRECT_URIS)],
         },
     )
     assert r_other.status_code == 201
     assert len(r_other.json()["redirect_uris"]) == MAX_REDIRECT_URIS
+
+    # Tailscale Funnel mode MUST ignore forged CF-* headers; cloudflared / *.trycloudflare.com MUST honor CF-Connecting-IP
+    app_ts = create_remote_mcp_app(
+        tmp_path / "hub_dcr_ts",
+        public_base_url_getter=lambda: "https://my-mac.tail1234.ts.net",
+        tunnel_mode_getter=lambda: "tailscale",
+        dcr_rate_limit=2,
+    )
+    c_ts = TestClient(app_ts)
+    for idx in range(2):
+        assert (
+            c_ts.post(
+                "/oauth/register",
+                headers={"X-Forwarded-For": "203.0.113.99"},
+                json={"client_name": f"TS {idx}", "redirect_uris": ["https://client.example.test/cb"]},
+            ).status_code
+            == 201
+        )
+    for forged_cf in (
+        {"X-Forwarded-For": "203.0.113.99", "CF-Ray": "x", "CF-Connecting-IP": "198.51.100.1"},
+        {"X-Forwarded-For": "203.0.113.99", "CF-Visitor": '{"scheme":"https"}', "CF-Connecting-IP": "198.51.100.2"},
+    ):
+        assert (
+            c_ts.post(
+                "/oauth/register",
+                headers=forged_cf,
+                json={"client_name": "TS Forged CF", "redirect_uris": ["https://client.example.test/cb"]},
+            ).status_code
+            == 429
+        )
+
+    for cf_kwargs in (
+        {"tunnel_mode_getter": lambda: "cloudflared", "public_base_url_getter": lambda: "https://custom.example.test"},
+        {"public_base_url_getter": lambda: "https://demo-tunnel.trycloudflare.com"},
+    ):
+        app_cf = create_remote_mcp_app(tmp_path / f"hub_dcr_cf_{len(cf_kwargs)}", dcr_rate_limit=1, **cf_kwargs)
+        c_cf = TestClient(app_cf)
+        assert (
+            c_cf.post(
+                "/oauth/register",
+                headers={"CF-Connecting-IP": "203.0.113.50", "X-Forwarded-For": "10.0.0.1"},
+                json={"client_name": "CF A", "redirect_uris": ["https://client.example.test/cb"]},
+            ).status_code
+            == 201
+        )
+        assert (
+            c_cf.post(
+                "/oauth/register",
+                headers={"CF-Connecting-IP": "203.0.113.50", "X-Forwarded-For": "10.0.0.2"},
+                json={"client_name": "CF A2", "redirect_uris": ["https://client.example.test/cb"]},
+            ).status_code
+            == 429
+        )
+        assert (
+            c_cf.post(
+                "/oauth/register",
+                headers={"CF-Connecting-IP": "198.51.100.51", "X-Forwarded-For": "10.0.0.1"},
+                json={"client_name": "CF B", "redirect_uris": ["https://client.example.test/cb"]},
+            ).status_code
+            == 201
+        )
 
     # 2. Exceeding MAX_REDIRECT_URIS (11) or per-URI length (> 2048) or oversized grant/response types -> 400
     r_many_uris = client.post(
