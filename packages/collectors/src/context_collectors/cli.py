@@ -1085,9 +1085,13 @@ def main(argv: list[str] | None = None) -> int:
         def _on_tick(reports: list[Any]) -> None:
             log_tick(reports)
             if isinstance(sink, DirectHubSink):
-                from context_hub.mobile_sync import sync_if_enabled
+                try:
+                    from context_hub.mobile_sync import sync_if_enabled
 
-                log_mobile_sync(sync_if_enabled(sink.store))
+                    mobile_report = sync_if_enabled(sink.store)
+                except Exception as exc:
+                    mobile_report = {"ok": False, "error": type(exc).__name__}
+                log_mobile_sync(mobile_report)
                 if relations_backfill is not None:
                     relations_backfill.maybe_step()
                 if curation_dispatcher is not None:
