@@ -41,6 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from context_hub import remote_mcp as _remote_mcp_mod
 from context_hub.atomic_io import atomic_write_json
 from context_hub.diagnostics_log import normalize_api_path, scrub_diagnostic_text
 from context_hub.models import now_ms
@@ -351,11 +352,31 @@ def create_workbench_app(
         try:
             yield
         finally:
+            def _stop_remote_mcp_bounded() -> None:
+                with suppress(Exception):
+                    _remote_mcp_mod._shutdown_all_controllers()
+
+            try:
+                import threading as _threading
+
+                t = _threading.Thread(
+                    target=_stop_remote_mcp_bounded,
+                    name="rm-remote-mcp-shutdown",
+                    daemon=True,
+                )
+                t.start()
+                t.join(timeout=1.2)
+            except Exception:
+                _stop_remote_mcp_bounded()
+
             cv_router = getattr(_app.state, "ch_vault_router", None)
             if cv_router is not None and hasattr(cv_router, "shutdown_background_tasks"):
-                cv_router.shutdown_background_tasks()
-            knowledge_scheduler.stop()
-            plugin_mgr.stop_background_scheduler()
+                with suppress(Exception):
+                    cv_router.shutdown_background_tasks()
+            with suppress(Exception):
+                knowledge_scheduler.stop()
+            with suppress(Exception):
+                plugin_mgr.stop_background_scheduler()
 
     app = FastAPI(title="Raw Memory — Human-in-the-Loop Debug Workbench", lifespan=_lifespan)
 

@@ -27,6 +27,14 @@ const CSRF_COOKIE = "rm_mcp_csrf";
 const CIMD_MAX_BYTES = 64 * 1024;
 const AUTH_BODY_MAX_BYTES = 64 * 1024;
 const MCP_BODY_MAX_BYTES = 256 * 1024;
+const TOKEN_WINDOW_MS = 5 * 60 * 1000;
+const TOKEN_MAX_PER_IP = 30;
+const TOKEN_MAX_PER_CLIENT = 30;
+const MCP_WINDOW_MS = 60 * 1000;
+const MCP_MAX_PER_IP = 120;
+const MCP_MAX_PER_CLIENT = 60;
+const MCP_AUTH_FAIL_WINDOW_MS = 5 * 60 * 1000;
+const MCP_AUTH_FAIL_MAX_PER_IP = 20;
 const ALLOWED_CONSENT_ACTIONS = new Set([
   "approve",
   "deny",
@@ -115,6 +123,40 @@ function getAuthStub(env) {
 
 function getWorkspaceStub(env, userId) {
   return env.MCP_WORKSPACE.get(env.MCP_WORKSPACE.idFromName(`user:${userId}`));
+}
+
+function getRateLimitStub(env) {
+  return env.MCP_WORKSPACE.get(env.MCP_WORKSPACE.idFromName("ratelimit:global"));
+}
+
+function readPositiveIntLimit(env, key, fallback) {
+  const raw = Number(env?.[key]);
+  return Number.isInteger(raw) && raw >= 1 ? raw : fallback;
+}
+
+async function checkEdgeRateLimit(
+  env,
+  { scope, bucketKey, maxAttempts, windowMs, peek = false, recordOnly = false },
+) {
+  const rlStub = getRateLimitStub(env);
+  const resp = await rlStub.fetch("https://do.internal/ratelimit/consume", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      scope,
+      bucket_key: bucketKey || "unknown",
+      max_attempts: maxAttempts,
+      window_ms: windowMs,
+      peek,
+      record_only: recordOnly,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  const retryAfter = Number(resp.headers.get("retry-after") || data.retry_after || 1);
+  return {
+    allowed: resp.ok && data.allowed !== false,
+    retryAfter: Math.max(1, Number.isFinite(retryAfter) ? retryAfter : 1),
+  };
 }
 
 async function resolveClient(authStub, clientId, origin) {
@@ -677,6 +719,24 @@ export default {
 
     // 8. OAuth 2.1 Token Endpoint
     if (url.pathname === "/oauth/token" && request.method === "POST") {
+      const clientIp = getClientIp(request);
+      const tokenIpRate = await checkEdgeRateLimit(env, {
+        scope: "oauth_token_ip",
+        bucketKey: clientIp || "unknown",
+        maxAttempts: readPositiveIntLimit(env, "TOKEN_MAX_PER_IP", TOKEN_MAX_PER_IP),
+        windowMs: TOKEN_WINDOW_MS,
+      });
+      if (!tokenIpRate.allowed) {
+        return jsonResp(
+          {
+            error: "too_many_requests",
+            error_description: "Too many token requests from this IP. Please try again later.",
+          },
+          429,
+          { "retry-after": String(tokenIpRate.retryAfter) },
+        );
+      }
+
       const contentType = (request.headers.get("content-type") || "").toLowerCase();
       let rawBody;
       try {
@@ -715,6 +775,25 @@ export default {
           401,
           { "www-authenticate": 'Basic realm="rawmemory-mcp"' },
         );
+      }
+
+      if (cred.clientId) {
+        const tokenClientRate = await checkEdgeRateLimit(env, {
+          scope: "oauth_token_client",
+          bucketKey: cred.clientId,
+          maxAttempts: readPositiveIntLimit(env, "TOKEN_MAX_PER_CLIENT", TOKEN_MAX_PER_CLIENT),
+          windowMs: TOKEN_WINDOW_MS,
+        });
+        if (!tokenClientRate.allowed) {
+          return jsonResp(
+            {
+              error: "too_many_requests",
+              error_description: "Too many token requests for this client. Please try again later.",
+            },
+            429,
+            { "retry-after": String(tokenClientRate.retryAfter) },
+          );
+        }
       }
 
       const rawResource = (formParams.get("resource") || "").trim();
@@ -916,14 +995,62 @@ export default {
       return htmlResp("<h1>Bad Request</h1><p>Unknown action.</p>", 400);
     }
 
-    // 10. Streamable HTTP MCP Endpoint (/mcp) — enforce Bearer auth on all methods first
+    // 10. Streamable HTTP MCP Endpoint (/mcp) — enforce pre-auth rate limits + Bearer auth first
     if (url.pathname === "/mcp") {
+      const clientIp = getClientIp(request);
+      const authFailLimit = readPositiveIntLimit(
+        env,
+        "MCP_AUTH_FAIL_MAX_PER_IP",
+        MCP_AUTH_FAIL_MAX_PER_IP,
+      );
+      const authFailPeek = await checkEdgeRateLimit(env, {
+        scope: "mcp_auth_fail_ip",
+        bucketKey: clientIp || "unknown",
+        maxAttempts: authFailLimit,
+        windowMs: MCP_AUTH_FAIL_WINDOW_MS,
+        peek: true,
+      });
+      if (!authFailPeek.allowed) {
+        return jsonResp(
+          {
+            error: "too_many_requests",
+            error_description: "Too many failed authentication attempts from this IP. Please try again later.",
+          },
+          429,
+          { "retry-after": String(authFailPeek.retryAfter) },
+        );
+      }
+
+      const mcpIpRate = await checkEdgeRateLimit(env, {
+        scope: "mcp_ip",
+        bucketKey: clientIp || "unknown",
+        maxAttempts: readPositiveIntLimit(env, "MCP_MAX_PER_IP", MCP_MAX_PER_IP),
+        windowMs: MCP_WINDOW_MS,
+      });
+      if (!mcpIpRate.allowed) {
+        return jsonResp(
+          {
+            error: "too_many_requests",
+            error_description: "Too many MCP requests from this IP. Please retry later.",
+          },
+          429,
+          { "retry-after": String(mcpIpRate.retryAfter) },
+        );
+      }
+
       const authHeader = request.headers.get("authorization") || "";
       const bearer = authHeader.toLowerCase().startsWith("bearer ")
         ? authHeader.slice(7).trim()
         : "";
       const baseWwwAuth = `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="${SUPPORTED_SCOPES.join(" ")}"`;
       if (!bearer) {
+        await checkEdgeRateLimit(env, {
+          scope: "mcp_auth_fail_ip",
+          bucketKey: clientIp || "unknown",
+          maxAttempts: authFailLimit,
+          windowMs: MCP_AUTH_FAIL_WINDOW_MS,
+          recordOnly: true,
+        });
         return jsonResp(
           { error: "unauthorized", error_description: "OAuth 2.1 Bearer access token required." },
           401,
@@ -938,10 +1065,34 @@ export default {
       });
       const tokenInfo = await verifyResp.json();
       if (!verifyResp.ok || !tokenInfo.valid) {
+        await checkEdgeRateLimit(env, {
+          scope: "mcp_auth_fail_ip",
+          bucketKey: clientIp || "unknown",
+          maxAttempts: authFailLimit,
+          windowMs: MCP_AUTH_FAIL_WINDOW_MS,
+          recordOnly: true,
+        });
         return jsonResp(
           { error: "invalid_token", error_description: "Access token is invalid or expired." },
           401,
           { "www-authenticate": `${baseWwwAuth}, error="invalid_token"` },
+        );
+      }
+
+      const mcpClientRate = await checkEdgeRateLimit(env, {
+        scope: "mcp_client",
+        bucketKey: `${tokenInfo.user_id}:${tokenInfo.client_id || "default"}`,
+        maxAttempts: readPositiveIntLimit(env, "MCP_MAX_PER_CLIENT", MCP_MAX_PER_CLIENT),
+        windowMs: MCP_WINDOW_MS,
+      });
+      if (!mcpClientRate.allowed) {
+        return jsonResp(
+          {
+            error: "too_many_requests",
+            error_description: "Too many MCP requests for this client. Please retry later.",
+          },
+          429,
+          { "retry-after": String(mcpClientRate.retryAfter) },
         );
       }
 
