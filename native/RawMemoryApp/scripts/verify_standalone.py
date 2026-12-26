@@ -1,0 +1,174 @@
+"""Mount a local preview read-only and exercise its own engine in a disposable home."""
+
+import hashlib
+import http.client
+import json
+import plistlib
+import shlex
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REQUIRED_ENTITLEMENTS = (
+    "com.apple.security.personal-information.calendars",
+    "com.apple.security.automation.apple-events",
+)
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def check_workbench(bin_dir, home, env):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    data = home / ".local/share/context-hub-v2"
+    command = [
+        bin_dir / "python3.12",
+        "-IBu",
+        "-m",
+        "context_eval.desktop_setup",
+        "workbench",
+        "--port",
+        str(port),
+    ]
+    proc = subprocess.Popen(command, cwd=home, env=env, stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(150):
+            check(proc.poll() is None, "Workbench exited on startup")
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                connection.request("GET", "/api/v2/health")
+                result = json.loads(connection.getresponse().read())
+                check(result["status"] == "ok" and result["pid"] == proc.pid, "Unexpected service")
+                check(Path(result["data_dir"]).resolve() == data, "Unexpected Hub")
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.15)
+            finally:
+                connection.close()
+        else:
+            raise TimeoutError("Workbench not ready")
+        db = sqlite3.connect((data / "hub.sqlite3").as_uri() + "?mode=ro", uri=True)
+        try:
+            count = db.execute("select count(*) from raw_events").fetchone()[0]
+            check(count == 0, "Empty Workbench should have zero events")
+        finally:
+            db.close()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    check(not (home / "Library/LaunchAgents").exists(), "Unexpected launch agent")
+    print("Manual Workbench started with no raw events or LaunchAgents")
+
+
+def check_engine(app, home):
+    bin_dir = app / "Contents/Resources/runtime/bin"
+    env = {
+        "HOME": str(home),
+        "PATH": "/nonexistent",
+        "TMPDIR": str(home),
+        "RAWMEMORY_UPDATE_CHECK_DISABLED": "1",
+        "RAW_MEMORY_NATIVE_HOST": "1",
+    }
+
+    def invoke(*args, status=0):
+        result = subprocess.run(args, env=env, cwd=home, stdout=subprocess.PIPE, timeout=30)
+        check(result.returncode == status, f"Unexpected exit {result.returncode} from {args[0]}")
+        return result.stdout
+
+    setup = (bin_dir / "python3.12", "-IB", "-m", "context_eval.desktop_setup")
+    invoke(*setup, "sample")
+    check(not any(home.iterdir()), "Sample modified the user's home")
+    invoke(*setup, "connect-codex")
+    target = home / ".codex/skills/raw-memory/SKILL.md"
+    body = target.read_text()
+    invoke(*setup, "connect-codex", status=10)
+    check(target.read_text() == body, "Reconnect changed the Skill")
+    check(not (home / ".codex/config.toml").exists(), "Unexpected config write")
+    cli = bin_dir / "raw-memory"
+    audit = json.loads(invoke(cli, "agent", "audit", "--json"))
+    codex = next(c for c in audit["clients"] if c["id"] == "codex")
+    check(codex["connected"] and codex["active_layers"] == ["skills:single"], "Skill audit failed")
+    check_workbench(bin_dir, home, env)
+    invoke(cli, "seed-demo")
+    line = next(line for line in body.splitlines() if ' recall "<query>"' in line)
+    # Only exercise the newly generated example from our own build against synthetic data.
+    argv = shlex.split(line)
+    check(argv == [str(cli), "recall", "<query>", "--budget", "600"], "Unexpected Skill command")
+    argv[2] = "Defuddle"
+    result = json.loads(invoke(*argv, "--json"))
+    check(any(row["id"] == "ev_demo_browser_01" for row in result["raw_evidence"]), "No evidence")
+    invoke(bin_dir / "raw-memory-eval", "--help")
+    invoke(bin_dir / "raw-collectors", "sync", "--help")
+    invoke(bin_dir / "raw-vault", "--help")
+    print("Sample, Codex Skill, repeat connection, four CLIs and generated recall passed")
+
+
+def main():
+    dmg = Path(sys.argv[1]).resolve(strict=True)
+    with dmg.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    check(actual == Path(str(dmg) + ".sha256").read_text().split()[0], "Mismatched DMG")
+    subprocess.run(["hdiutil", "verify", dmg], stdout=subprocess.DEVNULL, check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        home = base / "home"
+        home.mkdir()
+        mount = base / "mount"
+        app = base / "本地 Mac's Applications" / "Raw Memory Preview.app"
+        mount.mkdir()
+        subprocess.run(
+            [
+                "hdiutil",
+                "attach",
+                "-readonly",
+                "-noautoopen",
+                "-nobrowse",
+                "-mountpoint",
+                mount,
+                dmg,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        try:
+            check(
+                (mount / "Applications").readlink() == Path("/Applications"), "No Applications link"
+            )
+            subprocess.run(["ditto", mount / app.name, app], check=True)
+        finally:
+            subprocess.run(["hdiutil", "detach", mount], check=True)
+        verify = ["codesign", "--verify", "--deep", "--strict", app]
+        subprocess.run(verify, check=True)
+        info = subprocess.run(["codesign", "-dvv", app], capture_output=True, check=True)
+        check(
+            b"TeamIdentifier=not set" in info.stderr and b"Signature=adhoc" in info.stderr,
+            "Preview must be ad-hoc signed",
+        )
+        ent = subprocess.run(
+            ["codesign", "-d", "--entitlements", "-", "--xml", app],
+            capture_output=True,
+            check=True,
+        )
+        plist = plistlib.loads(ent.stdout)
+        missing = [key for key in REQUIRED_ENTITLEMENTS if plist.get(key) is not True]
+        check(not missing, f"Preview missing required entitlements: {', '.join(missing)}")
+        check_engine(app, home)
+        subprocess.run(verify, check=True)
+    print("Relocation and signature verified. SHA-256", actual)
+
+
+if __name__ == "__main__":
+    main()
