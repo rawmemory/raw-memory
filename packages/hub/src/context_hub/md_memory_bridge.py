@@ -28,6 +28,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from .evidence_visibility import (
     _visible_evidence_ids,
@@ -154,6 +155,7 @@ def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
         return True
     entries = ms.load_manifest()["entries"]
     for rel in re.findall(r"^- \[[^\]]*\]\((.+?\.md)\) — ", text, flags=re.M):
+        rel = unquote(rel)
         _, path = ms._resolve_safe_rel(rel)
         if not path.is_file() or path.stat().st_mtime_ns > stamp:
             return True
@@ -857,6 +859,8 @@ def recall_markdown_memory(
 
     user_prof_card = ms.get_card("user/profile.md")
     if user_prof_card is not None:
+        user_prof_card = user_prof_card.current_focus()
+    if user_prof_card is not None:
         user_prof_card = user_prof_card.for_project(p_str)
     if user_prof_card is not None and (
         user_prof_card.status != "active" or not user_prof_card.available()
@@ -1259,7 +1263,8 @@ def _expandable_markdown_card(
             and target.available()
         )
 
-    if not available(card):
+    card = card.current_focus()
+    if card is None or not available(card):
         raise HubStoreError(
             "Markdown card is inactive, pending review, restricted or outside its validity dates",
             403,
@@ -1270,6 +1275,8 @@ def _expandable_markdown_card(
         if key:
             with contextlib.suppress(ValueError, OSError):
                 linked = ms.get_card(key)
+                if linked is not None:
+                    linked = linked.current_focus()
                 if linked and linked.project == card.project and linked.kind == card.kind and available(linked):
                     links[key] = linked
     allowed = _filter_l0_visible_cards(data_dir, [card, *links.values()], conn=conn)

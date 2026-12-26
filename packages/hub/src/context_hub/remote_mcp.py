@@ -3229,6 +3229,8 @@ def build_portable_context_brief(
             with hub._tx(False) as conn:
                 prof_card = ms.get_card("user/profile.md")
                 if prof_card is not None:
+                    prof_card = prof_card.current_focus()
+                if prof_card is not None:
                     prof_card = prof_card.for_project(norm_project)
                 if (
                     prof_card is not None
