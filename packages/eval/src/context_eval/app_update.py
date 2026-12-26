@@ -25,7 +25,7 @@ from context_hub.atomic_io import read_json_dict_safe
 
 DEFAULT_MANIFEST_URL = "https://rawmemory.app/install-assets/RELEASE_MANIFEST.json"
 DEFAULT_GITHUB_LATEST_URL = (
-    "https://api.github.com/repos/rawmemory/context-instrumentality-project/releases/latest"
+    "https://api.github.com/repos/rawmemory/raw-memory/releases/latest"
 )
 DEFAULT_RELEASE_PAGE_URL = "https://rawmemory.app/beta"
 DEFAULT_INSTALL_COMMAND = "curl -fsSL https://rawmemory.app/install | bash"
