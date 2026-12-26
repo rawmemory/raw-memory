@@ -17670,6 +17670,8 @@ class HubStore:
             )
             if overview and not normalized_project:
                 raw_snippets = [r for r in raw_snippets if not names_other_project(overview, r)]
+            if overview and overview.meetings_only:
+                raw_snippets = [r for r in raw_snippets if overview.accepts_kind(r.get("kind"))]
             if raw_snippets:
                 raw_snippets = self._filter_raw_evidence_for_pack(
                     raw_snippets,
@@ -17753,7 +17755,9 @@ class HubStore:
                 ) and (normalized_project or not names_other_project(overview, ep))
             ]
             episodes = overview.in_schedule(episodes)
-            if overview.topic:
+            if overview.topic or overview.meetings_only:
+                # Episodes carry no event kind. For dated meetings, require
+                # the same heading on a visible, in-window calendar event.
                 # Let a matching body support its heading across languages.
                 # One episode can group several tickets or even sources.
                 matched = {
@@ -17763,9 +17767,9 @@ class HubStore:
                 episodes = [
                     ep for ep in episodes
                     if (ep["id"], ep.get("primary_source"), ep.get("title")) in matched
-                    or overview.supports_topic(
+                    or (not overview.meetings_only and overview.supports_topic(
                         ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
-                    )
+                    ))
                 ]
 
         # Suppress redundant `notes.manual` supporting episodes whose backing events are already

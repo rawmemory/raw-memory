@@ -113,11 +113,10 @@ _ACTIVITY = re.compile(
     r"notes?|memos?|reports?|kick-?off|planning|launch|onboarding|follow-ups?|action items?)\b|"
     r"评审|例会|会议|纪要|周会|日报|周报|上线|需求|测试|排期|方案|验收|待办|部署|联调|通知|计划书"
 )
-_MEETING = re.compile(
-    r"\b(?:meetings?|agendas?|schedules?|syncs?|stand-?ups?|check-ins?|calls?)\b|"
-    r"会议|例会|周会|议程|行程|开会",
-    re.ASCII,
+_MEETING_KIND = re.compile(
+    r"\b(?:meetings?|syncs?|stand-?ups?|check-ins?|calls?)\b|会议|例会|周会|开会", re.ASCII,
 )
+_MEETING = re.compile(_MEETING_KIND.pattern + r"|\b(?:agendas?|schedules?)\b|议程|行程", re.ASCII)
 # The general request parser can already have removed 下 or 什么.
 _MEETING_TIME = re.compile(
     r"\b(?:upcoming|when|time|have|will|soon|scheduled)\b|接\s*下?\s*来|近期|下?次|时候|几点|时间|何时",
@@ -166,6 +165,12 @@ class Overview:
     # For a topic-specific question, the name alone is not evidence.
     topic: str = ""
     window: tuple[int, int | None] | None = None
+    meetings_only: bool = False
+
+    def accepts_kind(self, kind: str | None) -> bool:
+        # Apple reminders and Lark tasks share the calendar namespace. Their
+        # timestamps may represent creation, first sighting or a deadline.
+        return not self.meetings_only or kind == "calendar_event"
 
     def matches_time(self, start: int | None, end: int | None) -> bool:
         if self.window is None:
@@ -350,7 +355,8 @@ def _subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
 
 
 _DATE = re.compile(
-    r"\b(?:(?:next|this|last) week|tomorrow|today|yesterday|next)\b|今天|明天|昨天|[本这上下]周",
+    r"\b(?:(?:next|this|last) week|tomorrow|today|yesterday|next)\b|"
+    r"(?:今天|明天|昨天|[本这上下]周[一二三四五六日天])(?:上午|下午)?|[本这上下]周",
     re.ASCII,
 )
 
@@ -360,6 +366,10 @@ def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
         return at, None
     # Convert both local midnights separately, including 23- and 25-hour days.
     start = datetime.fromtimestamp(at / 1000).replace(hour=0, minute=0, second=0, microsecond=0)
+    half = phrase[-2:] if phrase.endswith(("上午", "下午")) else ""
+    phrase = phrase.removesuffix(half)
+    weekday = phrase[2] if len(phrase) == 3 and phrase[1] == "周" else ""
+    phrase = phrase.removesuffix(weekday)
     days = 7 if phrase.endswith(("周", "week")) else 1
     if days == 7:
         start -= timedelta(days=start.weekday())
@@ -367,7 +377,13 @@ def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
         start += timedelta(days=days)
     if phrase in ("yesterday", "昨天", "last week", "上周"):
         start -= timedelta(days=days)
-    return int(start.timestamp() * 1000), int((start + timedelta(days=days)).timestamp() * 1000)
+    if weekday:
+        start += timedelta(days="一二三四五六日".index(weekday.replace("天", "日")))
+        days = 1
+    if half == "下午":
+        start += timedelta(hours=12)
+    end = start + (timedelta(hours=12) if half else timedelta(days=days))
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
 def parse_overview(
@@ -401,8 +417,11 @@ def parse_overview(
     rest = anchor.sub(" ", text).strip()
     # Only narrow a context pack for an explicit label. Ordinary search,
     # comparisons, exclusions and general status questions keep their own scope.
-    if context_at is not None and not _CONSTRAINT.fullmatch(name) and (
-        name in labels or any(label.startswith(name) for label in labels)
+    spelling = re.search(re.escape(name), query, re.IGNORECASE)
+    if (
+        context_at is not None and not _CONSTRAINT.fullmatch(name)
+        and (not name.isascii() or (spelling and not spelling[0].islower()))
+        and any(label.startswith(name) for label in labels)
     ):
         source = _SOURCE.fullmatch(rest.strip(" ,，。.?？"))
         if source and source.lastgroup:
@@ -414,13 +433,17 @@ def parse_overview(
             if (
                 not _CONSTRAINT.search(remainder)
                 and requested <= {"calendar"}
+                # Asking for a write-up still needs notes, transcripts and mail.
+                and not re.search(r"纪要|记录|总结|摘要|汇总|\b(?:minutes|summary|transcript)\b", remainder)
                 and (requested or _MEETING.search(remainder))
             ):
                 topic = _strip_request(_SOURCE.sub(" ", _MEETING.sub(" ", remainder)))
-                if not _TOPIC.search(_MEETING_TIME.sub(" ", topic)):
+                # A leftover single character may still constrain the date or subject.
+                if not re.search(r"\w", _MEETING_TIME.sub(" ", topic)):
                     return Overview(
                         name, _literal(name, normalized), ("calendar",),
                         window=_calendar_window(when[0], context_at),
+                        meetings_only=bool(_MEETING_KIND.search(remainder)),
                     )
     if _CONSTRAINT.search(rest) or _CONSTRAINT.fullmatch(name):
         return None
@@ -428,7 +451,6 @@ def parse_overview(
     framing = _SOURCE.sub(" ", rest)
     main, _, followup = framing.partition("?")
     status = bool(_STATUS.search(main))
-    spelling = re.search(re.escape(name), query, re.IGNORECASE)
     repeated = headings.count(name) >= 2
     rival = any(h != name and h.startswith(name) for h in labels)
     clear_name = bool(spelling and _CODE.search(spelling[0]))

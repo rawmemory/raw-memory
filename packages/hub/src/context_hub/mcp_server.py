@@ -1518,7 +1518,7 @@ def execute_recall(
             if overview:
                 live_items = [
                     row for row in _without_conflicts(live_items, overview)
-                    if overview.matches_background(
+                    if overview.accepts_kind(row.get("kind")) and overview.matches_background(
                         row.get("source") or "", row.get("title") or "", row.get("snippet") or ""
                     )
                 ]
