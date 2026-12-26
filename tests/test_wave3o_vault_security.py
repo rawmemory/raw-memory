@@ -409,6 +409,51 @@ def test_w3o_blind_http_truncation_boundary_redacts_straddling_secrets_zero_pref
     assert huge_secret[:8] not in redacted_huge
     _assert_no_partial_redaction_marker(redacted_huge)
 
+    # 2F. >4096B multi-byte UTF-8 secret (3-byte CJK & 4-byte emoji) straddling `cap` across all shifts 1..19,
+    #     both with trailing bytes (> window_limit) and clipped cleanly at exact `window_limit` (cap + 4096)
+    huge_utf8 = _synth_secret("秘钥", "边界测试") * 250  # 4500 UTF-8 bytes > 4096
+    assert len(huge_utf8.encode("utf-8")) == 4500
+    huge_utf8_bytes = huge_utf8.encode("utf-8")
+    huge_utf8_needles = _expand_redaction_needles({"U": huge_utf8})
+    for shift in range(1, 20):
+        full_payload = (b"X" * (cap - shift)) + huge_utf8_bytes + (b"Y" * 100)
+        for sample in (full_payload, full_payload[: cap + 4096]):
+            red_u, tr_u = redact_and_truncate_bytes(sample, cap=cap, needles=huge_utf8_needles)
+            assert tr_u is True, f"shift={shift}: expected truncated"
+            assert len(red_u.encode("utf-8")) <= cap, f"shift={shift}: exceeded cap"
+            assert "\ufffd" not in red_u, f"shift={shift}: corrupted utf-8"
+            assert "秘" not in red_u and "钥" not in red_u, f"shift={shift}: leaked CJK prefix {red_u[-24:]!r}"
+            _assert_no_partial_redaction_marker(red_u)
+
+    huge_emoji = _synth_secret("🔐", "🗝", "🔒", "🔑") * 260  # 4160 UTF-8 bytes (4-byte codepoints)
+    assert len(huge_emoji.encode("utf-8")) == 4160
+    huge_emoji_bytes = huge_emoji.encode("utf-8")
+    huge_emoji_needles = _expand_redaction_needles({"E": huge_emoji})
+    for shift in range(1, 17):
+        epayload = (b"E" * (cap - shift)) + huge_emoji_bytes + (b"F" * 64)
+        red_e, tr_e = redact_and_truncate_bytes(epayload, cap=cap, needles=huge_emoji_needles)
+        assert tr_e is True
+        assert len(red_e.encode("utf-8")) <= cap
+        assert "\ufffd" not in red_e
+        assert "🔐" not in red_e and "🗝" not in red_e, f"emoji shift={shift}: leaked prefix"
+        _assert_no_partial_redaction_marker(red_e)
+
+    # 2G. 4093..4096B edge secrets (where trimming 1..3 trailing UTF-8 bytes at window_limit could clip end)
+    for pad_ascii in (0, 1, 2, 3):
+        edge_utf8 = ("A" * pad_ascii) + ("秘" * 1364) + "Z"  # 4093..4096 UTF-8 bytes
+        assert 4093 <= len(edge_utf8.encode("utf-8")) <= 4096
+        edge_bytes = edge_utf8.encode("utf-8")
+        edge_needles = _expand_redaction_needles({"G": edge_utf8})
+        for shift in range(1, 10):
+            # Follow directly with a 3-byte char so byte `cap + 4096` lands mid-codepoint
+            ep = (b"W" * (cap - shift)) + edge_bytes + ("中" * 40).encode("utf-8")
+            red_g, tr_g = redact_and_truncate_bytes(ep, cap=cap, needles=edge_needles)
+            assert tr_g is True
+            assert len(red_g.encode("utf-8")) <= cap
+            assert "\ufffd" not in red_g
+            assert "秘" not in red_g, f"edge_len={len(edge_bytes)} shift={shift}: leaked prefix"
+            _assert_no_partial_redaction_marker(red_g)
+
 
 # ---------------------------------------------------------------------------
 # 3. `blind_exec` Base64/URL/Basic-Auth redaction & bounded output at boundary

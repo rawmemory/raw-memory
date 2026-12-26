@@ -606,6 +606,35 @@ def _truncate_str_utf8_safe(text: str, max_bytes: int) -> str:
     return encoded[:cut].decode("utf-8")
 
 
+def _trim_incomplete_trailing_utf8(data: bytes, *, min_len: int = 0) -> bytes:
+    """Trim an incomplete trailing multi-byte UTF-8 sequence (1..3 bytes) without going below `min_len`."""
+    end = len(data)
+    floor = max(0, min_len)
+    if end <= floor:
+        return data
+    idx = end - 1
+    cont_count = 0
+    while idx >= floor and cont_count < 3 and (data[idx] & 0xC0) == 0x80:
+        idx -= 1
+        cont_count += 1
+    if idx < floor:
+        return data
+    lead = data[idx]
+    if (lead & 0x80) == 0:
+        return data
+    if (lead & 0xE0) == 0xC0:
+        expected = 2
+    elif (lead & 0xF0) == 0xE0:
+        expected = 3
+    elif (lead & 0xF8) == 0xF0:
+        expected = 4
+    else:
+        return data
+    if (end - idx) < expected:
+        return data[:idx]
+    return data
+
+
 def _find_merged_redaction_spans(
     text: str,
     variants: Sequence[str],
@@ -639,8 +668,9 @@ def _find_merged_redaction_spans(
         if last_s != -1:
             spans.append((last_s, last_e))
 
-        # Catch secrets longer than `_MAX_REDACTION_OVERLAP_BYTES` clipped at the lookahead EOF.
-        if allow_eof_prefix_for_long_variants and len(v.encode("utf-8")) > _MAX_REDACTION_OVERLAP_BYTES:
+        # Catch secrets near/above `_MAX_REDACTION_OVERLAP_BYTES` clipped at the lookahead EOF
+        # (including 4093..4096B secrets when up to 3 trailing incomplete UTF-8 bytes are trimmed).
+        if allow_eof_prefix_for_long_variants and len(v.encode("utf-8")) > _MAX_REDACTION_OVERLAP_BYTES - 4:
             anchor = v[: min(64, v_len)]
             pos = text.find(anchor, 0)
             while pos != -1 and pos < search_end:
@@ -732,6 +762,11 @@ def redact_and_truncate_bytes(
             and (eff_cap - split_byte) < 4
         ):
             split_byte -= 1
+
+        if clipped_at_window:
+            # Trim any incomplete multi-byte UTF-8 sequence cut at `window_limit` so
+            # decoding `tail_text` never appends `\ufffd` and breaks EOF prefix matching.
+            window_bytes = _trim_incomplete_trailing_utf8(window_bytes, min_len=split_byte)
 
         head_text = window_bytes[:split_byte].decode("utf-8", errors="replace")
         tail_text = window_bytes[split_byte:].decode("utf-8", errors="replace")
