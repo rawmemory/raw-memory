@@ -11,6 +11,7 @@ release version lockstep across `pyproject.toml`, `scripts/install-beta.sh`,
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -22,12 +23,17 @@ CANONICAL_REPO_SLUG = "rawmemory/raw-memory"
 RETIRED_REPO_SLUG = "rawmemory/context-instrumentality-project"
 
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+UV_LOCK_PATH = REPO_ROOT / "uv.lock"
 INSTALL_BETA_PATH = REPO_ROOT / "scripts" / "install-beta.sh"
 BUILD_DELIVERABLES_PATH = REPO_ROOT / "scripts" / "build_deliverables.py"
 RELEASE_STANDALONE_PATH = REPO_ROOT / "native" / "RawMemoryApp" / "scripts" / "release_standalone.py"
 BUILD_APP_PATH = REPO_ROOT / "native" / "RawMemoryApp" / "scripts" / "build_app.sh"
 AGENT_INSTALL_DOC_PATH = REPO_ROOT / "docs" / "AGENT_INSTALL.md"
 APP_UPDATE_PATH = REPO_ROOT / "packages" / "eval" / "src" / "context_eval" / "app_update.py"
+EXT_MANIFEST_PATH = REPO_ROOT / "extensions" / "browser" / "manifest.json"
+EXT_PACKAGE_PATH = REPO_ROOT / "extensions" / "browser" / "package.json"
+EXT_PACKAGE_LOCK_PATH = REPO_ROOT / "extensions" / "browser" / "package-lock.json"
+PLUGIN_JSON_PATH = REPO_ROOT / "plugins" / "context-hub" / "plugin.json"
 
 
 def _pep440_to_release_version(pep440: str) -> str:
@@ -150,14 +156,50 @@ def test_release_scripts_and_agent_install_doc_slug_and_version_parity() -> None
     assert RETIRED_REPO_SLUG not in deliverables_text
 
     # 3. install-beta.sh & build_app.sh version strings stay in lockstep with pyproject.toml.
+    semver_core = release_ver.split("-", 1)[0]
     installer_text = INSTALL_BETA_PATH.read_text(encoding="utf-8")
     assert f'DEFAULT_RELEASE_TAG="{expected_tag}"' in installer_text
     assert f'WHEEL_FILE="context_instrumentality-{pep440}-py3-none-any.whl"' in installer_text
     assert f'DMG_FILE="RawMemory-{expected_tag}-darwin-arm64.dmg"' in installer_text
+    assert f"Raw Memory Core Beta Installer ({expected_tag})" in installer_text
     assert f"(default: {expected_tag})" in installer_text
 
     build_app_text = BUILD_APP_PATH.read_text(encoding="utf-8")
+    assert f'VERSION="${{RAW_MEMORY_APP_VERSION:-{semver_core}}}"' in build_app_text
     assert f'DMG_VERSION="${{RAW_MEMORY_DMG_VERSION:-{release_ver}}}"' in build_app_text
+    build_num_match = re.search(r'BUILD_NUM="\$\{RAW_MEMORY_BUILD_NUM:-(\d+)\}"', build_app_text)
+    assert build_num_match is not None, "Missing RAW_MEMORY_BUILD_NUM default in build_app.sh"
+    beta_050_match = re.fullmatch(r"0\.5\.0-beta\.([1-9]\d*)", release_ver)
+    if beta_050_match is not None:
+        expected_build_num = 5000 + int(beta_050_match.group(1))
+        assert int(build_num_match.group(1)) == expected_build_num, (
+            f"build_app.sh RAW_MEMORY_BUILD_NUM default ({build_num_match.group(1)}) "
+            f"must equal {expected_build_num} for {release_ver}"
+        )
+
+    # 3b. Browser MV3 metadata, plugin manifest, and uv.lock stay in lockstep with pyproject.toml.
+    ext_manifest = json.loads(EXT_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert ext_manifest.get("version") == semver_core
+    assert ext_manifest.get("version_name") == release_ver
+
+    ext_pkg = json.loads(EXT_PACKAGE_PATH.read_text(encoding="utf-8"))
+    assert ext_pkg.get("version") == release_ver
+
+    ext_lock = json.loads(EXT_PACKAGE_LOCK_PATH.read_text(encoding="utf-8"))
+    assert ext_lock.get("version") == release_ver
+    assert ext_lock.get("packages", {}).get("", {}).get("version") == release_ver
+
+    plugin_meta = json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))
+    assert plugin_meta.get("version") == release_ver
+
+    uv_lock = tomllib.loads(UV_LOCK_PATH.read_text(encoding="utf-8"))
+    root_pkgs = [
+        pkg
+        for pkg in uv_lock.get("package", [])
+        if isinstance(pkg, dict) and pkg.get("name") == "context-instrumentality"
+    ]
+    assert len(root_pkgs) == 1, f"Expected 1 context-instrumentality entry in uv.lock, got {len(root_pkgs)}"
+    assert root_pkgs[0].get("version") == pep440
 
     # 4. docs/AGENT_INSTALL.md must point exclusively to canonical rawmemory/raw-memory.
     agent_doc_text = AGENT_INSTALL_DOC_PATH.read_text(encoding="utf-8")
