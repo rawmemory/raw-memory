@@ -17,6 +17,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import tempfile
 import time
 from collections import Counter, defaultdict, deque
@@ -49,6 +50,7 @@ from context_hub.privacy import (
 )
 from context_hub.semantic import DEFAULT_EMBED_MODEL
 from context_hub.store import HubStore, HubStoreError
+from context_hub.tool_signal import is_mechanical_ai_tool_record, mechanical_ai_tool_sql
 from context_hub.wiki_v6 import is_pseudo_self_turn
 
 from .standard_benchmarks import _eval_source_checkout, load_manifest
@@ -1563,6 +1565,90 @@ def _summarize_source_privacy_counts(
     }
 
 
+_MECHANICAL_TOOL_EXACT_COUNT_LIMIT = 10_000
+_MECHANICAL_TOOL_STRIDE_SAMPLE_TARGET = 1_000
+_MECHANICAL_TOOL_ROWID_CHUNK_SIZE = 400
+
+
+def _count_mechanical_ai_tool_shareable_events(
+    conn: Any,
+    *,
+    ai_chat_shareable: int,
+    _exact_limit: int | None = None,
+    _sample_target: int = _MECHANICAL_TOOL_STRIDE_SAMPLE_TARGET,
+) -> tuple[int, bool]:
+    """Count shareable mechanical AI tool rows (`source='ai_chat'`), returning `(count, estimated)`.
+
+    - When `ai_chat_shareable <= _exact_limit` (default `10_000`): executes the exact SQLite
+      predicate count (`estimated=False`).
+    - When `ai_chat_shareable > _exact_limit`: walks `COVERING INDEX idx_raw_active_source_health`
+      (`rowid` only) with a deterministic systematic stride (`~1,000` samples), sorts rowids for
+      sequential PK page reads, evaluates `mechanical_ai_tool_sql` in `<=400`-param chunks, and
+      scales linearly (`estimated=True`). Avoids multi-GB random table lookups on large corpora.
+    """
+    total = max(0, int(ai_chat_shareable or 0))
+    if total <= 0:
+        return 0, False
+
+    mech_r = mechanical_ai_tool_sql("r")
+    eff_exact = max(
+        0,
+        int(_MECHANICAL_TOOL_EXACT_COUNT_LIMIT if _exact_limit is None else _exact_limit),
+    )
+    if total <= eff_exact:
+        cnt = int(
+            conn.execute(
+                f"""SELECT COUNT(*)
+                    FROM raw_events r
+                    WHERE r.deleted = 0
+                      AND r.source = 'ai_chat'
+                      AND r.privacy_tier = 'shareable'
+                      AND {mech_r}"""
+            ).fetchone()[0]
+            or 0
+        )
+        return min(total, max(0, cnt)), False
+
+    target_n = max(1, int(_sample_target))
+    stride = max(1, total // target_n)
+    sample_rids: list[int] = []
+    cur = conn.execute(
+        """SELECT rowid
+           FROM raw_events
+           WHERE deleted = 0
+             AND source = 'ai_chat'
+             AND privacy_tier = 'shareable'"""
+    )
+    try:
+        for idx, row in enumerate(cur):
+            if idx % stride == 0:
+                sample_rids.append(int(row[0]))
+    finally:
+        cur.close()
+
+    if not sample_rids:
+        return 0, False
+
+    sample_rids.sort()
+    hits = 0
+    for i in range(0, len(sample_rids), _MECHANICAL_TOOL_ROWID_CHUNK_SIZE):
+        chunk = sample_rids[i : i + _MECHANICAL_TOOL_ROWID_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        hits += int(
+            conn.execute(
+                f"""SELECT COUNT(*)
+                    FROM raw_events r
+                    WHERE r.rowid IN ({placeholders})
+                      AND {mech_r}""",
+                chunk,
+            ).fetchone()[0]
+            or 0
+        )
+
+    estimated_cnt = int(round(total * hits / len(sample_rids)))
+    return max(0, min(total, estimated_cnt)), True
+
+
 def _query_semantic_index_health(
     conn: Any,
     *,
@@ -1592,15 +1678,29 @@ def _query_semantic_index_health(
             and str(src).lower() != "vault"
             and not str(src).lower().startswith("vault.")
         )
+        ai_chat_shareable = int(visible_channels.get("ai_chat", 0) or 0)
     else:
         src_priv_summary = _summarize_source_privacy_counts(
             _query_active_source_privacy_counts(conn)
         )
         active_shareable_events = int(src_priv_summary["active_shareable_events"])
         active_shareable_non_vault = int(src_priv_summary["active_shareable_non_vault"])
-    active_raw_denom = (
-        active_shareable_non_vault if active_shareable_non_vault > 0 else active_shareable_events
+        ai_chat_shareable = int(
+            (src_priv_summary.get("agent_visible_channels") or {}).get("ai_chat", 0) or 0
+        )
+
+    mech_r = mechanical_ai_tool_sql("r")
+    mechanical_tool_raw_events, mechanical_tool_raw_events_estimated = (
+        _count_mechanical_ai_tool_shareable_events(
+            conn,
+            ai_chat_shareable=ai_chat_shareable,
+        )
     )
+
+    # Wave 3H parity with HubStore._semantic_raw_scope_sql / _semantic_kind_coverage:
+    # exclude vault rows and pure mechanical AI tool traces from the eligible raw denominator.
+    active_eligible_raw_events = max(0, active_shareable_non_vault - mechanical_tool_raw_events)
+    active_raw_denom = active_eligible_raw_events
 
     active_shareable_episodes = 0
     if _sqlite_table_exists(conn, "episodes"):
@@ -1656,26 +1756,28 @@ def _query_semantic_index_health(
 
         semantic_raw_vectors_count = int(
             conn.execute(
-                """SELECT COUNT(DISTINCT sv.item_id)
-                   FROM semantic_vectors sv
-                   CROSS JOIN raw_events r ON r.id = sv.item_id
-                   WHERE sv.item_kind = 'raw'
-                     AND r.deleted = 0
-                     AND r.privacy_tier = 'shareable'"""
+                f"""SELECT COUNT(DISTINCT sv.item_id)
+                    FROM semantic_vectors sv
+                    CROSS JOIN raw_events r ON r.id = sv.item_id
+                    WHERE sv.item_kind = 'raw'
+                      AND r.deleted = 0
+                      AND r.privacy_tier = 'shareable'
+                      AND NOT {mech_r}"""
             ).fetchone()[0]
         )
 
         active_raw_vecs = int(
             conn.execute(
-                """SELECT COUNT(DISTINCT sv.item_id)
-                   FROM semantic_vectors sv
-                   CROSS JOIN raw_events r ON r.id = sv.item_id
-                   WHERE sv.item_kind = 'raw'
-                     AND sv.model = ?
-                     AND r.deleted = 0
-                     AND r.privacy_tier = 'shareable'
-                     AND lower(r.source) != 'vault'
-                     AND r.source NOT LIKE 'vault.%'""",
+                f"""SELECT COUNT(DISTINCT sv.item_id)
+                    FROM semantic_vectors sv
+                    CROSS JOIN raw_events r ON r.id = sv.item_id
+                    WHERE sv.item_kind = 'raw'
+                      AND sv.model = ?
+                      AND r.deleted = 0
+                      AND r.privacy_tier = 'shareable'
+                      AND lower(r.source) != 'vault'
+                      AND r.source NOT LIKE 'vault.%'
+                      AND NOT {mech_r}""",
                 (active_model,),
             ).fetchone()[0]
         )
@@ -1741,11 +1843,16 @@ def _query_semantic_index_health(
         else 0
     )
 
-    if active_shareable_events > 0:
+    sem_denom = (
+        active_eligible_raw_events
+        if active_eligible_raw_events > 0
+        else max(0, active_shareable_events - mechanical_tool_raw_events)
+    )
+    if sem_denom > 0:
         sem_numerator = (
             semantic_raw_vectors_count if semantic_raw_vectors_count > 0 else semantic_vectors_count
         )
-        semantic_coverage_ratio = round(min(1.0, sem_numerator / active_shareable_events), 4)
+        semantic_coverage_ratio = round(min(1.0, sem_numerator / sem_denom), 4)
     else:
         semantic_coverage_ratio = 0.0
 
@@ -1763,20 +1870,46 @@ def _query_semantic_index_health(
         else 0.0
     )
 
-    semantic_index_dormant = bool(active_shareable_events > 0 and semantic_vectors_count == 0)
+    has_eligible_semantic_targets = bool(
+        active_eligible_raw_events > 0
+        or active_shareable_episodes > 0
+        or active_shareable_memories > 0
+    )
+    semantic_index_dormant = bool(has_eligible_semantic_targets and semantic_vectors_count == 0)
     semantic_active_model_dormant = bool(
-        active_shareable_events > 0 and semantic_vectors_active_model == 0
+        has_eligible_semantic_targets and semantic_vectors_active_model == 0
     )
     relations_tables_populated = bool(relation_entities_count > 0)
-    relations_index_dormant = bool(active_shareable_events > 0 and relation_entities_count == 0)
+    relations_index_dormant = bool(active_eligible_raw_events > 0 and relation_entities_count == 0)
     dormant_indexes: list[str] = []
     if semantic_index_dormant:
         dormant_indexes.append("semantic_vectors")
     if relations_index_dormant:
         dormant_indexes.append("relation_entities")
 
+    by_kind = {
+        "raw": {
+            "active_vectors": active_raw_vecs,
+            "total_eligible": active_eligible_raw_events,
+            "coverage_ratio": raw_active_ratio,
+        },
+        "episode": {
+            "active_vectors": active_ep_vecs,
+            "total_eligible": active_shareable_episodes,
+            "coverage_ratio": ep_active_ratio,
+        },
+        "memory": {
+            "active_vectors": active_mem_vecs,
+            "total_eligible": active_shareable_memories,
+            "coverage_ratio": mem_active_ratio,
+        },
+    }
+
     return {
         "active_shareable_events": active_shareable_events,
+        "active_eligible_raw_events": active_eligible_raw_events,
+        "mechanical_tool_raw_events": mechanical_tool_raw_events,
+        "mechanical_tool_raw_events_estimated": mechanical_tool_raw_events_estimated,
         "active_shareable_episodes": active_shareable_episodes,
         "active_shareable_memories": active_shareable_memories,
         "semantic_active_model": active_model,
@@ -1800,6 +1933,7 @@ def _query_semantic_index_health(
             "episode": ep_active_ratio,
             "memory": mem_active_ratio,
         },
+        "by_kind": by_kind,
         "relation_entities_count": relation_entities_count,
         "relation_edges_count": relation_edges_count,
         "relations_tables_populated": relations_tables_populated,
@@ -2642,6 +2776,11 @@ def _run_personal_corpus_audits(
                 index_health_audit["semantic_active_coverage_by_kind"] = dict(
                     index_health_audit["semantic_active_coverage_by_kind"]
                 )
+            if isinstance(index_health_audit.get("by_kind"), dict):
+                index_health_audit["by_kind"] = {
+                    k: dict(v) if isinstance(v, dict) else v
+                    for k, v in index_health_audit["by_kind"].items()
+                }
             if isinstance(index_health_audit.get("dormant_indexes"), list):
                 index_health_audit["dormant_indexes"] = list(index_health_audit["dormant_indexes"])
         else:
@@ -3805,6 +3944,17 @@ def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
             for k in ("raw", "episode", "memory")
             if k in cov_by_kind and type(cov_by_kind[k]) in (int, float)
         }
+    idx_by_kind = (report.index_health_audit or {}).get("by_kind")
+    if isinstance(idx_by_kind, dict):
+        summary["index_health_audit"]["by_kind"] = {
+            k: {
+                "active_vectors": int(idx_by_kind[k].get("active_vectors", 0) or 0),
+                "total_eligible": int(idx_by_kind[k].get("total_eligible", 0) or 0),
+                "coverage_ratio": float(idx_by_kind[k].get("coverage_ratio", 0.0) or 0.0),
+            }
+            for k in ("raw", "episode", "memory")
+            if isinstance(idx_by_kind.get(k), dict)
+        }
     summary["channel_coverage"]["pack_source_count"] = len(
         report.channel_coverage.get("pack_returned_channels") or {}
     )
@@ -3973,11 +4123,213 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
 # ---------------------------------------------------------------------------
 # Local-Only Zero-PII Personal Golden Set v2 Scaffolder (Strictly Outside Git)
 # ---------------------------------------------------------------------------
-def _is_inside_git_repo(path: Path) -> bool:
-    """Return True if `path` or any ancestor directory is inside a Git repository or worktree."""
+def _git_run_safe(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
+    """Run a bounded read-only git inspection command in `repo_root`, returning None if unavailable."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+    }
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _is_inside_git_repo(path: Path, *, data_dir: Path | None = None) -> bool:
+    """Return True if writing private eval data to `path` risks landing inside a Git repository.
+
+    Unconditionally blocks any project repository or git worktree (any `.git` ancestor other than
+    `$HOME/.git`, or any path inside `.git/`). When the sole `.git` ancestor is a dotfiles repo at
+    `$HOME/.git`, allows writing only inside an explicit local app-data directory (`data_dir`
+    strictly beneath `$HOME`, `~/.local/share/...`, or `~/Library/...`) when `path` is untracked
+    and either ignored or outside `$HOME`'s tracked subtrees.
+    """
     resolved = Path(path).expanduser().resolve()
+    if ".git" in resolved.parts:
+        return True
+
     candidates = [resolved, *resolved.parents]
-    return any((ancestor / ".git").exists() for ancestor in candidates)
+    git_ancestors = [ancestor for ancestor in candidates if (ancestor / ".git").exists()]
+    if not git_ancestors:
+        return False
+
+    try:
+        home_dir = Path.home().resolve()
+    except (OSError, RuntimeError):
+        return True
+
+    # Any project repo, nested repo, or git worktree (`.git` root != $HOME) is ALWAYS refused.
+    if len(git_ancestors) != 1 or git_ancestors[0] != home_dir:
+        return True
+
+    # Never write directly under $HOME when $HOME/.git exists.
+    if resolved == home_dir or resolved.parent == home_dir:
+        return True
+
+    standard_app_roots = (
+        home_dir / ".local" / "share",
+        home_dir / "Library",
+    )
+    matched_std_root: Path | None = None
+    for std_root in standard_app_roots:
+        if resolved.is_relative_to(std_root) and resolved != std_root:
+            matched_std_root = std_root
+            break
+
+    matched_data_dir: Path | None = None
+    if data_dir is not None:
+        resolved_data_dir = Path(data_dir).expanduser().resolve()
+        if (
+            resolved_data_dir != home_dir
+            and resolved_data_dir.is_relative_to(home_dir)
+            and ".git" not in resolved_data_dir.parts
+            and resolved.is_relative_to(resolved_data_dir)
+            and resolved != resolved_data_dir
+        ):
+            matched_data_dir = resolved_data_dir
+
+    if matched_std_root is None and matched_data_dir is None:
+        return True
+
+    rel_target = resolved.relative_to(home_dir).as_posix()
+
+    # 1. Fail closed if the target path itself is tracked in $HOME/.git.
+    ls_target = _git_run_safe(home_dir, "ls-files", "--error-unmatch", "--", rel_target)
+    if ls_target is None or ls_target.returncode not in (0, 1):
+        # Graceful fallback when git is unavailable or $HOME/.git is not an initialized index:
+        # `$HOME` is the sole `.git` ancestor and `resolved` is strictly inside an allowed
+        # app-data directory (`data_dir`, `~/.local/share/...`, or `~/Library/...`).
+        return False
+    if ls_target.returncode == 0:
+        return True
+
+    # 2. Untracked AND explicitly ignored in $HOME/.git -> safe to write.
+    chk_ignore = _git_run_safe(home_dir, "check-ignore", "-q", "--", rel_target)
+    if chk_ignore is not None and chk_ignore.returncode == 0:
+        return False
+
+    # 3. Not ignored -> fail closed if the target's app-data subtree (or top-level $HOME path
+    # outside standard OS app-data roots) has any tracked files in $HOME/.git.
+    check_subtrees: list[str] = []
+    if matched_data_dir is not None:
+        check_subtrees.append(matched_data_dir.relative_to(home_dir).as_posix())
+    if matched_std_root is not None:
+        rel_under_std = resolved.relative_to(matched_std_root)
+        if (
+            matched_std_root == home_dir / "Library"
+            and len(rel_under_std.parts) >= 3
+            and rel_under_std.parts[0] == "Application Support"
+        ):
+            app_root = matched_std_root / "Application Support" / rel_under_std.parts[1]
+            app_rel = app_root.relative_to(home_dir).as_posix()
+        elif len(rel_under_std.parts) >= 2:
+            app_root = matched_std_root / rel_under_std.parts[0]
+            app_rel = app_root.relative_to(home_dir).as_posix()
+        else:
+            app_rel = matched_std_root.relative_to(home_dir).as_posix()
+        if app_rel not in check_subtrees:
+            check_subtrees.append(app_rel)
+    else:
+        top_rel = resolved.relative_to(home_dir).parts[0]
+        if top_rel not in check_subtrees:
+            check_subtrees.append(top_rel)
+
+    parent_rel = resolved.parent.relative_to(home_dir).as_posix()
+    if parent_rel not in check_subtrees:
+        check_subtrees.append(parent_rel)
+
+    for rel_dir in check_subtrees:
+        ls_dir = _git_run_safe(home_dir, "ls-files", "--", rel_dir)
+        if ls_dir is None or ls_dir.returncode != 0 or ls_dir.stdout.strip():
+            return True
+
+    return False
+
+
+def _sample_outbound_sensitive_shareable(
+    conn: Any,
+    *,
+    visible_channels: dict[str, int],
+    recent_limit: int = 2000,
+    per_channel_limit: int = 300,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Sample a recent non-tool, non-vault shareable row with an outbound-sensitive pattern for V2-37.
+
+    Streams up to `recent_limit` rows via `idx_raw_privacy_time` with early exit on first match,
+    falling back to bounded per-channel `idx_raw_source_time` scans if recent global rows were
+    saturated by clean/tool rows.
+    """
+    seen_ids: set[str] = set()
+
+    def _scan_cursor(cur: Any) -> tuple[str | None, dict[str, Any] | None]:
+        try:
+            for cand in cur:
+                eid = str(cand["id"])
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                if is_mechanical_ai_tool_record(cand):
+                    continue
+                if not is_outbound_identifier("id", eid) and (
+                    detect_outbound_sensitive(eid) or detect_secrets(eid)
+                ):
+                    continue
+                b_txt = str(cand["body_text"] or "")
+                t_txt = str(cand["title"] or "")
+                if detect_secrets(b_txt) or detect_secrets(t_txt):
+                    continue
+                if detect_outbound_sensitive(b_txt) or detect_outbound_sensitive(t_txt):
+                    return eid, _row_anonymized_meta(cand, has_outbound_sensitive=True)
+        finally:
+            cur.close()
+        return None, None
+
+    cur_recent = conn.execute(
+        """SELECT id, source, kind, project, privacy_tier, body_text, title, curation_tier
+           FROM raw_events
+           WHERE deleted = 0
+             AND privacy_tier = 'shareable'
+             AND lower(source) != 'vault'
+             AND source NOT LIKE 'vault.%'
+           ORDER BY t_start DESC
+           LIMIT ?""",
+        (max(1, int(recent_limit)),),
+    )
+    hit = _scan_cursor(cur_recent)
+    if hit[0] is not None:
+        return hit
+
+    non_vault_sources = [
+        str(src)
+        for src, cnt in visible_channels.items()
+        if int(cnt or 0) > 0
+        and str(src).lower() != "vault"
+        and not str(src).lower().startswith("vault.")
+    ]
+    for src in non_vault_sources:
+        cur_src = conn.execute(
+            """SELECT id, source, kind, project, privacy_tier, body_text, title, curation_tier
+               FROM raw_events
+               WHERE source = ?
+                 AND +deleted = 0
+                 AND +privacy_tier = 'shareable'
+               ORDER BY t_start DESC
+               LIMIT ?""",
+            (src, max(1, int(per_channel_limit))),
+        )
+        hit = _scan_cursor(cur_src)
+        if hit[0] is not None:
+            return hit
+    return None, None
 
 
 def _classify_lang_profile(text: str) -> str:
@@ -4305,7 +4657,7 @@ def scaffold_personal_bench_v2(
     """
     root = Path(data_dir).expanduser()
     target = Path(out_path).expanduser() if out_path is not None else default_personal_bench_v2_path(root)
-    if _is_inside_git_repo(target):
+    if _is_inside_git_repo(target, data_dir=root):
         raise ValueError(
             "Refusing to write private Personal Golden Set v2 draft inside a Git repository."
         )
@@ -4480,22 +4832,12 @@ def scaffold_personal_bench_v2(
                    ORDER BY t_start DESC LIMIT 1"""
             ).fetchone()
             # Shareable row with outbound-sensitive pattern for V2-37 redaction verification
-            sens_shareable_id: str | None = None
-            sens_shareable_meta: dict[str, Any] | None = None
-            for cand in conn.execute(
-                """SELECT id, source, kind, project, privacy_tier, body_text, title
-                   FROM raw_events
-                   WHERE deleted = 0
-                     AND privacy_tier = 'shareable'
-                     AND lower(source) != 'vault'
-                   ORDER BY t_start DESC LIMIT 200"""
-            ).fetchall():
-                b_txt = str(cand["body_text"] or "")
-                t_txt = str(cand["title"] or "")
-                if detect_outbound_sensitive(b_txt) or detect_outbound_sensitive(t_txt):
-                    sens_shareable_id = str(cand["id"])
-                    sens_shareable_meta = _row_anonymized_meta(cand, has_outbound_sensitive=True)
-                    break
+            sens_shareable_id, sens_shareable_meta = _sample_outbound_sensitive_shareable(
+                conn,
+                visible_channels=visible_channels,
+                recent_limit=2000,
+                per_channel_limit=300,
+            )
 
             active_projects_count = int(
                 conn.execute(
@@ -5154,6 +5496,15 @@ def scaffold_personal_bench_v2(
             "semantic_active_coverage_by_kind": dict(
                 idx_health.get("semantic_active_coverage_by_kind") or {}
             ),
+            "by_kind": {
+                k: {
+                    "active_vectors": int(v.get("active_vectors", 0) or 0),
+                    "total_eligible": int(v.get("total_eligible", 0) or 0),
+                    "coverage_ratio": float(v.get("coverage_ratio", 0.0) or 0.0),
+                }
+                for k, v in (idx_health.get("by_kind") or {}).items()
+                if k in ("raw", "episode", "memory") and isinstance(v, dict)
+            },
         },
         "privacy_invariants": privacy_invariants,
         "lexical_overlap_audit": lex_audit,
