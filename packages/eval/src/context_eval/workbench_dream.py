@@ -7,6 +7,7 @@ import datetime
 import math
 import os
 import platform
+import secrets
 import sqlite3
 import threading
 import time
@@ -985,7 +986,30 @@ def build_dream_router(store: HubStore) -> APIRouter:
     """Expose `/api/v1/dream/*` and `/api/v1/today/pulse` endpoints cleanly decoupled from legacy routes."""
     router = APIRouter()
     run_lock = threading.Lock()
-    state: dict[str, Any] = {"running": False, "last_result": None}
+    state: dict[str, Any] = {"running": False, "last_result": None, "request": None}
+
+    def _manual_progress() -> dict[str, Any]:
+        # One snapshot binds poll results to the click that initiated a run.
+        with run_lock:
+            return {
+                "running_now": bool(state["running"]),
+                "last_manual_result": state["last_result"],
+                "manual_request_id": state["request"],
+            }
+
+    @router.get("/api/v1/dream/manual-progress")
+    def manual_progress() -> dict[str, Any]:
+        """Poll the originating request without re-probing clients or returning model output."""
+        snapshot = _manual_progress()
+        result = snapshot.pop("last_manual_result") or {}
+        run = result.get("run") or {}
+        return {
+            **snapshot,
+            "status": result.get("status"),
+            "memories_added": int(run.get("memories_added") or 0),
+            "decisions_added": int(run.get("decisions_added") or 0),
+        }
+
     pulse_ro: dict[str, Any] = {
         "lock": threading.Lock(),
         "conn": None,
@@ -1468,8 +1492,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
             "scheduler": _scheduler_snapshot(store.data_dir, cfg),
             "latest_run": latest,
             "latest_succeeded_run": latest_ok,
-            "running_now": bool(state["running"]),
-            "last_manual_result": state["last_result"],
+            **_manual_progress(),
         }
 
     @router.get("/api/v1/dream/skill")
@@ -1517,8 +1540,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
     def get_dream_runs(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
         return {
             "runs": store.list_dream_runs(limit=limit),
-            "running_now": bool(state["running"]),
-            "last_manual_result": state["last_result"],
+            **_manual_progress(),
         }
 
     @router.post("/api/v1/dream/run-now")
@@ -1544,7 +1566,9 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     "status": "already_running",
                     "message": "AutoDream 正在整理中，请稍候片刻…",
                 }
+            request_id = secrets.token_urlsafe(16)
             state["running"] = True
+            state["request"] = request_id
             state["last_result"] = None
 
         def _worker() -> None:
@@ -1559,18 +1583,24 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     runner_override=req.runner,
                     goal=req.goal,
                 )
+            except Exception:
+                # Adapter exceptions may include sensitive material.
+                res = {"ok": False, "status": "failed", "message": "整理中断，请检查模型设置和授权范围。"}
+            with run_lock:
                 state["last_result"] = res
-            except Exception as exc:
-                state["last_result"] = {"ok": False, "status": "failed", "message": str(exc)[:300]}
-            finally:
-                with contextlib.suppress(Exception), run_lock:
-                    state["running"] = False
+                state["running"] = False
 
         t = threading.Thread(target=_worker, name="raw-memory-dream-run-now", daemon=True)
-        t.start()
+        try:
+            t.start()
+        except RuntimeError:
+            with run_lock:
+                state["running"] = False
+            raise HTTPException(503, "dream_start_failed") from None
         return {
             "ok": True,
             "accepted": True,
+            "manual_request_id": request_id,
             "status": "running",
             "message": "已启动后台记忆整理，完成后主 Feed 会自动刷新。",
         }
