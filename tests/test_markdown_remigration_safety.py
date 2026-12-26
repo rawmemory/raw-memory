@@ -249,9 +249,9 @@ def test_late_owner_publication_wins_over_in_flight_force(legacy, monkeypatch):
     # still checking its staging area. Do not displace the newly live library.
     prepared = legacy.parent / "ready"
     selected = legacy.parent / "old-export"
-    selected.mkdir()
-    (selected / "owner.txt").write_text("Existing export")
     with closing(HubStore(legacy, read_only=True)) as store:
+        assert migrate(store, output_dir=selected)["ok"]
+        (selected / "owner.txt").write_text("Existing export")
         assert migrate(store, output_dir=prepared, preserve_card_ids=True)["ok"]
         (prepared / "new-note.md").write_text("Only the later owner can see this")
         original = MarkdownMemoryStore.lint
@@ -324,3 +324,33 @@ def test_adopt_older_generated_index_when_manifest_is_temporarily_missing(legacy
         assert len(MarkdownMemoryStore(legacy / "memory").list_cards()) == 1
         (legacy / "memory").rename(legacy / "disconnected")
         assert store.markdown_authority and memory_layout.markdown_memory_unavailable(legacy)
+
+
+def test_force_does_not_move_unrelated_notes_or_another_hub(legacy):
+    notes = legacy.parent / "notes"
+    notes.mkdir()
+    (notes / "sample.md").write_text("Manual document")
+    other = legacy.parent / "other"
+    with closing(HubStore(other)) as store:
+        store.remember_from_agent(title=TITLE, body=BODY, source_quote="A separate library")
+    _cutover(other)
+    with closing(HubStore(legacy, read_only=True)) as store:
+        for target in (notes, other / "memory"):
+            before = _files(target)
+            with pytest.raises(REFUSED):
+                migrate(store, output_dir=target, force=True)
+            assert _files(target) == before
+    assert not (legacy / "backups").exists()
+
+
+def test_alias_of_hub_ancestor_cannot_turn_a_protected_path_into_an_export(legacy):
+    alias = legacy.with_name(legacy.name.upper())
+    if not alias.exists():
+        alias.symlink_to(legacy, target_is_directory=True)
+    assert alias.samefile(legacy)
+    with closing(HubStore(legacy, read_only=True)) as store:
+        for folder in ("raw", "vault", "memory", "blobs"):
+            target = alias / folder / "copy"
+            with pytest.raises(REFUSED):
+                migrate(store, output_dir=target)
+            assert not target.exists()

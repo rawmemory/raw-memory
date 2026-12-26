@@ -2272,7 +2272,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     dry_run=bool(args.dry_run),
                     force=bool(args.force),
                     preserve_card_ids=(
-                        args.output_dir is None or args.output_dir.resolve() == memory_root_dir(data_dir).resolve()
+                        args.output_dir is None
+                        or args.output_dir.expanduser().resolve() == memory_root_dir(data_dir).resolve()
                     ),
                 )
             finally:

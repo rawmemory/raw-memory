@@ -2292,11 +2292,14 @@ def _migration_location(data_dir: Path, target: Path, *, force: bool) -> tuple[b
     """Pin an empty cutover location or an independent export. Never replace authoritative files."""
     base = data_dir.resolve()
     resolved = target.resolve()
-    if target.is_symlink():
+    if target.is_symlink() or (base / "memory").is_symlink():
         raise ValueError("Symlinked migration targets are forbidden")
-    if resolved == base or resolved in base.parents:
+    if resolved.exists() and any(resolved.samefile(parent) for parent in (base, *base.parents)):
         raise ValueError("The migration target cannot contain the source library")
-    rel = resolved.relative_to(base).parts if resolved.is_relative_to(base) else ()
+    # realpath preserves the spelling of existing components on case-insensitive
+    # APFS. Compare the actual directory, including aliased ancestor names.
+    rel = next((resolved.relative_to(parent).parts for parent in resolved.parents
+                if parent.is_dir() and parent.samefile(base)), ())
     owner = resolved == base / "memory"
     if rel and rel[0].casefold() in {
         "memory", "raw", "blobs", "backups", "markdown", "vault", "dream_runs", "hub.sqlite3",
@@ -2314,6 +2317,19 @@ def _migration_location(data_dir: Path, target: Path, *, force: bool) -> tuple[b
         return owner, None
     if not target.is_dir():
         raise ValueError("The migration target is not a directory")
+    if force and any(p.name != LOCK_FILENAME for p in target.iterdir()):
+        # A mistaken --output-dir must never move an unrelated notes folder,
+        # a second Hub's live library or an export with an unreadable receipt.
+        manifest = target / MANIFEST_FILENAME
+        if (local_file_stat(manifest) is None or local_file_stat(target / "MEMORY.md") is None
+                or (target.name.casefold() == "memory" and (
+                    (target.parent / "hub.sqlite3").exists() or is_markdown_memory_active(target.parent)
+                ))):
+            raise ValueError("--force requires a prior independent Markdown export")
+        receipt, corrupt = read_json_dict_safe(manifest, backup_invalid=False)
+        if (corrupt or not receipt or receipt.get("layout") != LAYOUT_VERSION
+                or type(receipt.get("migrated_at_ms")) is not int or not isinstance(receipt.get("entries"), dict)):
+            raise ValueError("Cannot verify the previous Markdown export")
     stat_result = target.lstat()
     return owner, (stat_result.st_dev, stat_result.st_ino)
 
@@ -2727,6 +2743,14 @@ def migrate_sqlite_to_markdown_memory(
              _render_user_profile_body(user_prof, at_ms=at_ms, retain_expiry=True) if user_prof else None],
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ))
+    elif owner_target:
+        # The programmatic legacy mirror entry point still folds project cards.
+        # Detect a concurrent edit there as well as on the interactive path.
+        plan["plan_sha256"] = _sha256_text(json.dumps(
+            [counts, active_global_mems, pending_mems, project_mems, active_global_decs,
+             active_project_decs, pending_decs, archived_decs, profiles_by_slug, user_prof],
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ))
 
     if dry_run:
         return {
@@ -3019,10 +3043,16 @@ def migrate_sqlite_to_markdown_memory(
                 target_dir.rmdir()
             try:
                 stage_dir.rename(target_dir)
-            except Exception:
-                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                    with contextlib.suppress(Exception):
-                        shutil.move(str(backup_dir), str(target_dir))
+            except BaseException:
+                if backup_dir is not None:
+                    try:
+                        if target_dir.exists() or target_dir.is_symlink() or target_dir.resolve() != destination:
+                            raise FileExistsError("Export location changed during rollback")
+                        backup_dir.rename(target_dir)
+                    except OSError as exc:
+                        raise MarkdownConflictError(
+                            f"Export interrupted. Previous files preserved in {backup_dir}"
+                        ) from exc
                 raise
 
         with contextlib.ExitStack() as stack:
@@ -3039,10 +3069,9 @@ def migrate_sqlite_to_markdown_memory(
                     fence.execute("BEGIN IMMEDIATE")
                 except sqlite3.Error as exc:
                     raise MarkdownConflictError("Library busy, retry migration") from exc
-                if preserve_card_ids:
-                    fresh = migrate_sqlite_to_markdown_memory(store, dry_run=True, preserve_card_ids=True)
-                    if fresh["plan_sha256"] != plan["plan_sha256"]:
-                        raise MarkdownConflictError("Library changed during migration")
+                fresh = migrate_sqlite_to_markdown_memory(store, dry_run=True, preserve_card_ids=preserve_card_ids)
+                if fresh["plan_sha256"] != plan["plan_sha256"]:
+                    raise MarkdownConflictError("Library changed during migration")
             _verify_location()
             if owner_target:
                 stack.enter_context(publishing_markdown_owner(store.data_dir, stage=stage_dir))
