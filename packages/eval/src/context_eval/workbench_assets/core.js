@@ -1099,10 +1099,6 @@ document.addEventListener("click", (ev) => {
     if (typeof setAIProviderFilter === "function") setAIProviderFilter(el.dataset.provider || "all");
   } else if (act === "open-ai-session") {
     if (typeof openAIChatSession === "function") openAIChatSession(el.dataset.sessionId || "", false);
-  } else if (act === "toggle-ai-session-privacy") {
-    if (typeof toggleAIChatSessionPrivacy === "function") {
-      toggleAIChatSessionPrivacy(el.dataset.sessionId || "", el.dataset.tier || "local_only");
-    }
   } else if (act === "load-full-text") {
     if (typeof loadRawEventFullText === "function") loadRawEventFullText(el.dataset.eventId || "");
   } else if (act === "select-raw-item") {
@@ -2498,9 +2494,9 @@ function channelIconSvg(source) {
 }
 
 function privacyLabel(tier) {
-  if (tier === "shareable") return "Agent 可用";
-  if (tier === "redacted") return "脱敏可见";
-  return "仅本机私密";
+  if (tier === "shareable") return "本机 Agent 可用";
+  if (tier === "redacted") return "已脱敏";
+  return "旧版受限记录";
 }
 
 function fmtTimeShort(tsMs) {

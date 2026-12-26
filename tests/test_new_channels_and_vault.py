@@ -491,7 +491,7 @@ def test_workbench_channels_and_vault_endpoints(tmp_path: Path) -> None:
     assert r_ch.status_code == 200
     assert len(r_ch.json()["channels"]) >= 10
 
-    # Upload a WeFlow chat export -> defaults to local_only -> toggle allowlist -> promoted to shareable!
+    # Upload a WeFlow chat export. A stale grant cannot modify it.
     weflow = json.dumps(
         {
             "session": {"accountId": "999@chatroom", "name": "核心产品群", "isGroup": True},
@@ -509,8 +509,8 @@ def test_workbench_channels_and_vault_endpoints(tmp_path: Path) -> None:
         "/api/channels/chat/allowlist",
         json={"session_id": "999@chatroom", "allow": True, "project": "raw-memory"},
     )
-    assert r_allow.status_code == 200
-    assert r_allow.json()["updated_messages"] == 1
+    assert r_allow.status_code == 410
+    assert client.get("/api/channels/chat/session/999@chatroom/messages").json()["items"]
 
     # Vault init -> save partner record -> attach file -> autofill -> lock -> 403 enforced!
     assert client.post("/api/vault/init", json={"passphrase": "wb-secret-pass"}).status_code == 200

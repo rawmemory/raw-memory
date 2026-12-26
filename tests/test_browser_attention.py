@@ -228,8 +228,10 @@ def test_browser_workspace_renders_provenance_and_escapes_private_previews(tmp_p
     const el = w.document.createElement("div");
     el.innerHTML = html;
     assert.equal(el.querySelectorAll(".feed-row").length, 5);
-    assert.equal(el.querySelectorAll("[data-ch-action=toggle-raw-privacy]").length, 1);
-    assert.equal(el.querySelectorAll("[data-ch-action=promote-raw]").length, 1);
+    assert.equal(el.querySelectorAll("[data-ch-action=toggle-raw-privacy]").length, 0);
+    const available = payload.rows.items.filter(item => item.privacy_tier !== "local_only");
+    assert.equal(el.querySelectorAll("[data-ch-action=promote-raw]").length, available.length);
+    assert.equal(el.querySelectorAll(".ch-legacy-label").length, 5 - available.length);
     assert.equal(el.querySelectorAll("[onerror]").length, 0);
     assert.equal(el.querySelectorAll("details.browser-proof:not([open])").length, 5);
     const summaries = [...el.querySelectorAll(".browser-proof summary")].map(e=>e.textContent).join(" ");

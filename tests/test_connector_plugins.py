@@ -385,7 +385,7 @@ def test_chat_known_sessions_batch_allow_dedupe_and_distill(tmp_path: Path) -> N
                 content={"title": sname, "text": text},
                 context={"session_id": sid, "session_name": sname, "is_group": is_group},
                 provenance={"connector": "rawmemory-connector-demo", "source_id": source_id},
-                privacy={"tier": "local_only"},
+                privacy={"tier": "shareable", "device_bound": True},
             )
         )
         return str(res["event"]["id"])
@@ -508,7 +508,7 @@ def test_chat_known_sessions_batch_allow_dedupe_and_distill(tmp_path: Path) -> N
     assert id_vis_dec in alpha_ids
     assert id_vis_comm in alpha_ids
 
-    # 3. Batch allow + project binding
+    # Batch assignment has no grant side effect, the old route is retired.
     r_batch = client.post(
         "/api/channels/chat/batch-allow",
         json={
@@ -518,9 +518,12 @@ def test_chat_known_sessions_batch_allow_dedupe_and_distill(tmp_path: Path) -> N
             "project": "raw-memory",
         },
     )
+    assert r_batch.status_code == 410
+    r_batch = client.post("/api/channels/chat/project", json={
+        "session_ids": ["sess_alpha", "sess_beta"], "project": "raw-memory", "source": "im.demo",
+    })
     assert r_batch.status_code == 200
     bb = r_batch.json()
-    assert bb["ok"] is True
     assert bb["updated_sessions"] == 2
     assert bb["updated_messages"] == 6
     known_after = client.get("/api/channels/chat/sessions/known", params={"source": "im.demo"}).json()["sessions"]
@@ -699,9 +702,10 @@ with urllib.request.urlopen(req, timeout=10) as r:
     assert stream["by_kind"]["note"] == 1
     ev_id = stream["items"][0]["id"]
 
-    # Toggle privacy to shareable
-    assert client.post("/api/channels/source/event/privacy", json={"event_id": ev_id, "tier": "shareable"}).status_code == 200
-    assert client.get("/api/channels/source/notes.obsidian/events").json()["shareable"] == 1
+    # Old clients cannot unlock pre-existing records.
+    before = stream["items"][0]["privacy_tier"]
+    assert client.post("/api/channels/source/event/privacy", json={"event_id": ev_id, "tier": "shareable"}).status_code == 410
+    assert client.get("/api/channels/source/notes.obsidian/events").json()["items"][0]["privacy_tier"] == before
 
     # Promote to L3 memory
     r_prom = client.post(
@@ -717,8 +721,7 @@ with urllib.request.urlopen(req, timeout=10) as r:
             "tags": ["arch"],
         },
     )
-    assert r_prom.status_code == 200
-    assert r_prom.json()["ok"] is True
+    assert r_prom.status_code == (403 if before == "local_only" else 200)
 
     # Delete raw event cleanly
     assert client.delete(f"/api/channels/source/event/{ev_id}").status_code == 200
@@ -1595,25 +1598,17 @@ def test_workbench_plugin_action_telemetry_cache_invalidation_and_calendar_fail_
     assert ch_cal["effective_privacy"] == "shareable"
     assert ch_cal["default_privacy"] == "shareable"
 
-    # Switching plugin privacy to local_only updates plugins_state, config, UI display, and privacy_rules in lockstep
+    # Legacy plugin controls and config keys must not alter policy or grant historical access.
     r_priv_lo = client.post(
         "/api/plugins/rawmemory-connector-calendar-test/privacy",
         json={"privacy_tier": "local_only", "apply_existing": True},
     )
-    assert r_priv_lo.status_code == 200
-    assert r_priv_lo.json()["plugin"]["effective_privacy"] == "local_only"
-    assert r_priv_lo.json()["plugin"]["privacy_override"] == "local_only"
-    ch_cal2 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
-    assert ch_cal2["effective_privacy"] == "local_only"
-    assert ch_cal2["default_privacy"] == "local_only"
-    assert client.get("/api/plugins/rawmemory-connector-calendar-test/config").json()["config"]["default_privacy_tier"] == "local_only"
-
-    # Explicitly setting default_privacy_tier via /config also keeps privacy override & UI display synced
+    assert r_priv_lo.status_code == 410
     r_cfg_optin = client.post(
         "/api/plugins/rawmemory-connector-calendar-test/config",
         json={"config": {"default_privacy_tier": "shareable"}},
     )
-    assert r_cfg_optin.status_code == 200
+    assert r_cfg_optin.status_code == 410
     ch_cal3 = next(c for c in client.get("/api/channels/status").json()["channels"] if c["source"] == "calendar.local")
     assert ch_cal3["effective_privacy"] == "shareable"
     pl_cal3 = next(p for p in client.get("/api/plugins").json()["plugins"] if p["source_namespace"] == "calendar.local")

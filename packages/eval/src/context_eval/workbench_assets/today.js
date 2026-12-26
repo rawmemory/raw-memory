@@ -1571,11 +1571,6 @@ function setTimelineKind(k) {
   loadTimeline();
 }
 
-function setTimelinePrivacy(p) {
-  STATE.timelinePrivacy = p;
-  renderToday();
-}
-
 function toggleTimelineIncludeDismissed() {
   STATE.timelineIncludeDismissed = !STATE.timelineIncludeDismissed;
   loadTimeline();
@@ -1645,28 +1640,6 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
   }
 }
 
-async function quickTogglePrivacy(id, artifactType, currentTier) {
-  const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
-  try {
-    const res = await fetch("/api/timeline/memory/annotate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        artifact_type: artifactType,
-        target_id: id,
-        ...timelineVersion(id),
-        privacy_tier: nextTier,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "切换失败");
-    showToast(nextTier === "shareable" ? "已放行给 Agent 生效" : "已切为仅本机私密");
-    await refreshTimelineAndOverview();
-  } catch (err) {
-    showToast("切换边界失败：" + String(err.message || err));
-  }
-}
-
 async function saveCardAnnotation(id, artifactType) {
   const k = safeDomId(id);
   const val = (prefix) => {
@@ -1677,7 +1650,6 @@ async function saveCardAnnotation(id, artifactType) {
   const body = (val("tl_ed_body_") || "").trim();
   const scope = val("tl_ed_scope_");
   const project = (val("tl_ed_proj_") || "").trim();
-  const privacy_tier = val("tl_ed_priv_");
   const note = (val("tl_ed_note_") || "").trim();
 
   const payload = {
@@ -1688,7 +1660,6 @@ async function saveCardAnnotation(id, artifactType) {
     body: body || undefined,
     scope: scope || undefined,
     project: scope === "global" ? "" : project,
-    privacy_tier: privacy_tier || undefined,
     trust_level: "user_direct",
     needs_review: false,
     note: note || undefined,
@@ -1730,7 +1701,6 @@ async function promoteEpisodeSubmit(epId) {
   const target_type = val("tl_pr_kind_") || "fact";
   const scope = val("tl_pr_scope_") || "global";
   const project = val("tl_pr_proj_").trim();
-  const privacy_tier = val("tl_pr_priv_") || "shareable";
   const expRaw = val("tl_pr_exp_");
   const tags = val("tl_pr_tags_").split(/[,，\s]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
   if (!title || !body) {
@@ -1747,7 +1717,6 @@ async function promoteEpisodeSubmit(epId) {
         body,
         scope,
         project: scope === "global" ? null : (project || null),
-        privacy_tier,
         expires_in_days: expRaw ? Number(expRaw) : null,
         tags,
         source_episode_id: epId,
@@ -1773,7 +1742,6 @@ async function createQuickMemory() {
   const target_type = STATE.quickMemoryType || "preference";
   const scope = val("qm_scope") || "global";
   const project = val("qm_proj").trim();
-  const privacy_tier = val("qm_priv") || "shareable";
   const expRaw = val("qm_exp");
   const tags = val("qm_tags").split(/[,，\s]+/).map(s => s.replace(/^#/, "").trim()).filter(Boolean);
   if (!title || !body) {
@@ -1790,7 +1758,6 @@ async function createQuickMemory() {
         body,
         scope,
         project: scope === "global" ? null : (project || null),
-        privacy_tier,
         expires_in_days: expRaw ? Number(expRaw) : null,
         tags,
       }),
@@ -2200,7 +2167,7 @@ function _renderHomeProvenanceDrawer(row) {
         }
         if (timeTxt) metaChunks.push(`<span class="tnum">${esc(timeTxt)}</span>`);
         const metaSepHtml = metaChunks.join(`<span aria-hidden="true">·</span>`);
-        const localTag = q.privacyTier === "local_only" ? `<span class="hb-prov-priv-local">仅本机</span>` : "";
+        const localTag = q.privacyTier === "local_only" ? `<span class="hb-prov-priv-local">旧版受限记录</span>` : "";
         const qKey = `${row.rowKey}::${q.id || idx}`;
         const collapsedQuoteText = typeof stripMarkdownForPreview === "function"
           ? stripMarkdownForPreview(q.text, 220)
@@ -2399,7 +2366,7 @@ function _homeHumanTitle(rawTitle, body) {
 }
 
 function _homeVisibilityText(privacy, topoModel, project) {
-  if (privacy === "local_only") return "已排除（历史）";
+  if (privacy === "local_only") return "旧版受限记录";
   if (topoModel && topoModel.localPaused) return "已暂停对 Agent 生效";
   if (privacy === "redacted") return "仅脱敏内容可用";
   const names = (topoModel && Array.isArray(topoModel.connectedNames)) ? topoModel.connectedNames : [];
@@ -2407,8 +2374,7 @@ function _homeVisibilityText(privacy, topoModel, project) {
     const shown = names.slice(0, 2).join(" · ");
     return `对 ${shown}${names.length > 2 ? " 等" : ""} 生效`;
   }
-  if (!project) return "全局生效";
-  return "Agent 可用";
+  return "连接本机 Agent 后可用";
 }
 
 function _collectHomeFeedState() {
@@ -3743,41 +3709,6 @@ async function submitHomeRowAnnotation(rowKey) {
   }
 }
 
-async function toggleHomeRowPrivacy(rowKey) {
-  const rows = _collectHomeRecentRows();
-  const row = rows.find((r) => r.rowKey === rowKey);
-  if (!row || !row.memoryId || TODAY_PULSE_STATE.busyRowKey) return;
-  const nextTier = row.privacy === "local_only" ? "shareable" : "local_only";
-  TODAY_PULSE_STATE.busyRowKey = rowKey;
-  TODAY_PULSE_STATE.openMenuKey = "";
-  renderTodayFeedSlot();
-  try {
-    const res = await fetch("/api/timeline/memory/annotate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        artifact_type: row.artifactType || "memory",
-        target_id: row.memoryId,
-        expected_sha256: row.sha256,
-        privacy_tier: nextTier,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "切换失败");
-    showToast(nextTier === "local_only" ? "已切换为仅本机" : "已允许 AI 读取");
-    await Promise.all([
-      loadFeedMemoryDiffs(true),
-      loadTodayPulse(true),
-      typeof loadMemoryLibrary === "function" ? loadMemoryLibrary({ silent: true }) : Promise.resolve(),
-    ]);
-  } catch (err) {
-    showToast("切换可见范围失败：" + String((err && err.message) || err));
-  } finally {
-    TODAY_PULSE_STATE.busyRowKey = "";
-    renderTodayFeedSlot();
-  }
-}
-
 async function restoreForgottenHomeRow(memoryId, artifactType, diffId, archivedSha256) {
   if (!memoryId && !diffId) return;
   try {
@@ -4286,8 +4217,6 @@ function _bindTodayActions(host) {
       } else if (hAct === "save-edit") {
         TODAY_PULSE_STATE.editPreviewMode = "edit";
         submitHomeRowAnnotation(homeBtn.dataset.rowKey || "");
-      } else if (hAct === "toggle-row-privacy") {
-        toggleHomeRowPrivacy(homeBtn.dataset.rowKey || "");
       } else if (hAct === "forget-row") {
         forgetHomeRow(homeBtn.dataset.rowKey || "");
       } else if (hAct === "chub-jump-source") {
@@ -4351,8 +4280,6 @@ function _bindTodayActions(host) {
       setTimelineRange(btn.dataset.range || "today");
     } else if (act === "set-kind") {
       setTimelineKind(btn.dataset.kind || "all");
-    } else if (act === "set-privacy") {
-      setTimelinePrivacy(btn.dataset.privacy || "all");
     } else if (act === "toggle-dismissed") {
       toggleTimelineIncludeDismissed();
     } else if (act === "toggle-evergreen") {
@@ -4379,8 +4306,6 @@ function _bindTodayActions(host) {
       promoteEpisodeSubmit(btn.dataset.id || "");
     } else if (act === "restore-item") {
       restoreTimelineItem(btn.dataset.id || "", btn.dataset.artifactType || "");
-    } else if (act === "toggle-privacy") {
-      quickTogglePrivacy(btn.dataset.id || "", btn.dataset.artifactType || "", btn.dataset.privacy || "local_only");
     } else if (act === "open-channel") {
       switchTab("channels", btn.dataset.channel || "");
     }

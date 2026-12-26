@@ -145,7 +145,7 @@ env.renderChannels = ()=>{document.querySelector("main").innerHTML =
   assert.deepEqual(Object.keys(state.distillChecked),['b','c']);
   assert.equal(document.getElementById("dst_1_title").value,"Owner change");
   assert.ok(document.getElementById("dst_1_review").open);
-  assert.equal(document.getElementById("dst_2_priv").value,'redacted');
+  assert.equal(document.querySelector('select[id$="_priv"]'),null);
   env.copyDistillPromptForAgent('sample','');
   assert.match(clipboard,/Morning train/);
   assert.doesNotMatch(clipboard,/Do not copy|Sensitive/);
@@ -157,12 +157,12 @@ env.renderChannels = ()=>{document.querySelector("main").innerHTML =
   await Promise.all([env.commitDistilledMemories("im.demo"),env.commitDistilledMemories("im.demo")]);
   assert.equal(requests.length,1);
   assert.equal(requests[0][0],"/api/channels/chat/distill");
-  assert.deepEqual(requests[0][1].items.map(x=>[x.title,x.privacy_tier]),
-    [["Owner change","shareable"],["Case","redacted"]]);
+  assert.deepEqual(requests[0][1].items.map(x=>x.title),["Owner change","Case"]);
+  assert.ok(requests[0][1].items.every(x=>!("privacy_tier" in x)));
   assert.equal(alerts.at(-1)[0],"Review the source");
   assert.ok(!document.querySelector('[data-ch-action="commit-distill"]').disabled);
-  document.querySelector("main").innerHTML='<button data-event-id="a" data-ch-action="toggle-raw-privacy"></button>';
-  env._showSourceSaveError({status:403},{detail:'Review'},"toggle-raw-privacy","a");
+  document.querySelector("main").innerHTML='<article data-event-id="a"><button data-event-id="a" data-ch-action="promote-raw"></button></article>';
+  env._showSourceSaveError({status:403},{detail:'Review'},"promote-raw","a");
   alerts.at(-1)[1].onAction();
   assert.equal(document.activeElement.dataset.eventId,"a");
   assert.equal(requests.length,1);

@@ -571,7 +571,7 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
         },
     )
     assert r_priv.status_code == 403
-    assert "仅本机" in r_priv.json()["detail"]
+    assert "受保护" in r_priv.json()["detail"]
 
     r_priv_prom = client.post(
         "/api/channels/source/event/promote",
@@ -586,7 +586,7 @@ def test_p1_10_markdown_first_workbench_read_write_parity_and_no_archived_leak(t
         },
     )
     assert r_priv_prom.status_code == 403
-    assert "仅本机" in r_priv_prom.json()["detail"]
+    assert "受保护" in r_priv_prom.json()["detail"]
     with store._tx(False) as conn:
         assert conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0] == raw_before
         for table in ("memories", "decisions", "memories_fts", "decisions_fts"):

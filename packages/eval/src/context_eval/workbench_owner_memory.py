@@ -112,12 +112,12 @@ def write(store: HubStore):
 
 def _shared(tier: str | None) -> None:
     if tier == "local_only":
-        raise HTTPException(403, "仅本机可见的内容无法写进共享记忆库。请先核对原文和可见范围，或保留为本机记录。")
+        raise HTTPException(403, "这条记录受保护，无法写入记忆库。请核对原文或选择其他记录。")
 
 
 def _verified_tier(conn: sqlite3.Connection, ids: list[str]) -> str:
     if has_private_evidence(conn, ids):
-        raise HTTPException(403, "原文仅本机可见、已过期或已撤回。请到「渠道」核对原文，移除不可用的引用后重试。")
+        raise HTTPException(403, "原文属于旧版受限记录、已过期或已撤回。请到「渠道」核对原文，移除不可用的引用后重试。")
     rows = conn.execute(
         """SELECT privacy_tier, title, body_text, event_json, body_blob_sha256
            FROM raw_events WHERE id IN (SELECT value FROM json_each(?))""",
@@ -132,7 +132,7 @@ def _verified_tier(conn: sqlite3.Connection, ids: list[str]) -> str:
                 raise HTTPException(403, "原文附件暂不可用，请先在「渠道」核对原文。")
             row = {**dict(row), "body_text": full}
         if raw_row_has_secret_lock(row, include_individual=True):
-            raise HTTPException(403, "原文受到隐私保护。请保留为本机记录，或改选可用的原文。")
+            raise HTTPException(403, "原文受保护，请核对原文或选择其他记录。")
         tiers.append(row["privacy_tier"])
     return strictest_tier(tiers)
 
@@ -231,7 +231,7 @@ def create(
             source="notes.manual", kind="manual_memory_note", actor="owner", t_start=now_ms(),
             project=project, content={"title": title, "text": body, "tags": tags},
             provenance=Provenance(connector="workbench.timeline", source_id=new_ulid("man_")),
-            privacy=Privacy(tier=item.privacy_tier),
+            privacy=Privacy(tier=item.privacy_tier, device_bound=True),
         ))
         if not (raw.get("event") or {}).get("id"):
             raise HTTPException(403, "原文未能保存，请核对采集权限。")

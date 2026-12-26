@@ -114,11 +114,8 @@ function _formatLocaleLabel(raw) {
 
 function _humanizePluginConfigText(raw) {
   return String(raw || "")
-    .replace(/存入本机\s*local_only/gi, "仅留本机保存")
-    .replace(/存本机\s*local_only/gi, "仅留本机保存")
-    .replace(/默认\s*local_only/gi, "默认仅留本机")
-    .replace(/本机\s*local_only/gi, "仅留本机")
-    .replace(/\blocal_only\b/gi, "仅留本机");
+    .replace(/(?:并|，)?默认\s*`?local_only`?(?:\s*(?:保存于本机|保护隐私))?/gi, "")
+    .replace(/(?:存入?本机|默认|本机)?\s*\blocal_only\b/gi, "旧版受限记录");
 }
 
 const _CH_SVG = {
@@ -145,12 +142,8 @@ function _closeAllChannelPopovers() {
     STATE.showChatImportMenu
     || STATE.showVoiceMoreMenu
     || STATE.showImDetailMore
-    || STATE.showImFilterMenu
     || STATE.showAiProviderMenu
-    || STATE.showAiPrivacyMenu
     || STATE.showAiDetailMore
-    || STATE.showRawFilterMenu
-    || STATE.showCalPrivacyMenu
     || STATE.showClipTypeMenu
     || STATE.showClipBoardMenu
     || STATE.showClipDetailMore
@@ -159,12 +152,8 @@ function _closeAllChannelPopovers() {
   STATE.showChatImportMenu = false;
   STATE.showVoiceMoreMenu = false;
   STATE.showImDetailMore = false;
-  STATE.showImFilterMenu = false;
   STATE.showAiProviderMenu = false;
-  STATE.showAiPrivacyMenu = false;
   STATE.showAiDetailMore = false;
-  STATE.showRawFilterMenu = false;
-  STATE.showCalPrivacyMenu = false;
   STATE.showClipTypeMenu = false;
   STATE.showClipBoardMenu = false;
   STATE.showClipDetailMore = false;
@@ -181,28 +170,14 @@ function _renderChannelMetaStrip(pairs) {
   `).join("")}</div>`;
 }
 
-function _renderChannelPrivacyFilterPopover(opts) {
-  const filter = opts.filter || "all";
-  const counts = opts.counts || {};
-  const showCounts = opts.showCounts !== false;
-  const labels = {
-    all: showCounts && counts.all !== undefined ? `全部 ${fmtCompact(counts.all)}` : "全部",
-    shareable: showCounts && counts.shareable !== undefined ? `已放行 ${fmtCompact(counts.shareable)}` : "已放行",
-    local_only: showCounts && counts.local_only !== undefined ? `仅本机 ${fmtCompact(counts.local_only)}` : "仅本机",
-  };
-  const currentLbl = labels[filter] || labels.all;
-  const isFiltered = filter !== "all";
-  const srcAttr = opts.source ? ` data-source="${esc(opts.source)}"` : "";
-  return `
-    <div class="pop-wrap">
-      <button type="button" class="ch-filter-btn ${isFiltered ? "is-filtered" : ""}" data-ch-action="${esc(opts.toggleAction)}" aria-haspopup="menu" aria-expanded="${opts.isOpen ? "true" : "false"}" aria-label="按隐私边界筛选：${esc(currentLbl)}">${esc(currentLbl)}${_CH_SVG.chevDown}</button>
-      ${opts.isOpen ? `
-        <div class="pop-menu ch-filter-pop" role="menu">
-          <button type="button" role="menuitemradio" aria-checked="${filter === "all" ? "true" : "false"}" class="pop-item ${filter === "all" ? "is-selected" : ""}" data-ch-action="${esc(opts.selectAction)}" data-filter="all"${srcAttr}><span>全部</span>${showCounts && counts.all !== undefined ? `<span class="pop-item-sub mono">${fmtCompact(counts.all)}</span>` : ""}</button>
-          <button type="button" role="menuitemradio" aria-checked="${filter === "shareable" ? "true" : "false"}" class="pop-item ${filter === "shareable" ? "is-selected" : ""}" data-ch-action="${esc(opts.selectAction)}" data-filter="shareable"${srcAttr}><span>已放行</span>${showCounts && counts.shareable !== undefined ? `<span class="pop-item-sub mono">${fmtCompact(counts.shareable)}</span>` : ""}</button>
-          <button type="button" role="menuitemradio" aria-checked="${filter === "local_only" ? "true" : "false"}" class="pop-item ${filter === "local_only" ? "is-selected" : ""}" data-ch-action="${esc(opts.selectAction)}" data-filter="local_only"${srcAttr}><span>仅本机</span>${showCounts && counts.local_only !== undefined ? `<span class="pop-item-sub mono">${fmtCompact(counts.local_only)}</span>` : ""}</button>
-        </div>` : ""}
-    </div>`;
+function _restrictedRecordTag(item) {
+  return item?.privacy_tier === "local_only"
+    ? '<span class="ch-legacy-label" title="旧版受限记录不提供给 Agent，可在这里核对或撤回">旧版受限记录</span>'
+    : "";
+}
+
+function _channelAgentNotice() {
+  return '<p class="ch-agent-notice">开启采集后，手动连接的本机 Agent 可使用新记录。远程访问需单独授权。</p>';
 }
 
 const CHANNEL_ORDER = ["browser", "ai_chat", "clipboard", "window", "voice", "calendar.local", "dev.github", "vault"];
@@ -471,15 +446,10 @@ function _closeChannelCopyMenu() {
 
 function copySessionContext(sessionName) {
   if (STATE.showImDetailMore) _closeChannelCopyMenu();
-  const msgs = STATE.previewMessages || [];
+  const msgs = (STATE.previewMessages || []).filter(m => m.privacy_tier === "shareable");
   if (!msgs.length) { showToast("当前对话暂无可复制的消息"); return; }
   const lines = msgs.slice(-20).map(m => `${m.actor === "self" ? "我" : (m.actor || "对方")}: ${m.text}`);
   copyTextVal(`会话「${sessionName}」（最近 ${lines.length} 条）\n\n` + lines.join("\n"), "已复制最近对话上下文到剪贴板");
-}
-
-function setSessionFilter(f) {
-  STATE.sessionFilter = f;
-  renderChannels();
 }
 
 function buildConnectorFeedListHtml(pluginCh) {
@@ -491,8 +461,6 @@ function buildConnectorFeedListHtml(pluginCh) {
     ? (connectorFeeds.articles || [])
     : (connectorFeeds.items || []).filter(it => surf === "moments" ? it.surface === "moments" : it.surface !== "moments");
   const filteredFeeds = rawFeedList.filter(it => {
-    if (STATE.sessionFilter === "shareable" && it.privacy_tier === "local_only") return false;
-    if (STATE.sessionFilter === "local_only" && it.privacy_tier !== "local_only") return false;
     if (!q) return true;
     return `${it.title || ""} ${it.author || ""} ${it.account_name || ""} ${it.text || ""}`.toLowerCase().includes(q);
   });
@@ -503,14 +471,13 @@ function buildConnectorFeedListHtml(pluginCh) {
   }
   return filteredFeeds.map(it => {
     const on = selFeed && selFeed.id === it.id;
-    const isAllow = it.privacy_tier !== "local_only";
     const metaLine = surf === "articles"
       ? `${it.account_name || surfLabel} · ${fmtNum(it.char_count || 0)} 字${(it.chunk_count || 1) > 1 ? `（拼合 ${fmtNum(it.chunk_count || 1)} 屏）` : ""}`
       : `${it.author || it.surface_label || surfLabel}${it.time_hint ? ` · ${it.time_hint}` : ""}`;
     return `<button type="button" class="mid-item ch-mid-row ${on ? "on" : ""}" data-ch-action="select-im-feed" data-feed-id="${esc(it.id)}">
       <div class="ch-mid-row-top">
         <span class="ch-mid-title">${esc(_cleanInlineDisplayText(it.title || it.author || "内容记录"))}</span>
-        <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
+        ${_restrictedRecordTag(it)}
       </div>
       <div class="ch-mid-preview">${esc(_cleanInlineDisplayText((it.text || "").slice(0, 120)))}</div>
       <div class="ch-mid-foot">
@@ -576,15 +543,11 @@ function sessionAvatarLabel(s) {
 
 function buildConnectorMidListHtml(data, sourceFilter) {
   const alCfg = data.chat_allowlist || {};
-  const allowSet = new Set((alCfg.allow_sessions || []).map(x => String(x)));
   const pmap = alCfg.project_map || {};
   const allSessions = sourceFilter ? (data.im_sessions || []).filter(s => s.source === sourceFilter) : (data.im_sessions || []);
   const q = STATE.sessionQuery.trim().toLowerCase();
 
   const filtered = allSessions.filter(s => {
-    const allowed = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
-    if (STATE.sessionFilter === "local_only" && allowed) return false;
-    if (STATE.sessionFilter === "shareable" && !allowed) return false;
     if (q) {
       const hay = `${_cleanInlineDisplayText(s.session_name)} ${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -597,7 +560,6 @@ function buildConnectorMidListHtml(data, sourceFilter) {
   }
 
   return filtered.map(s => {
-    const allowed = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
     const isSel = STATE.batchMode
       ? Boolean((STATE.batchSelectedIds || {})[s.session_id])
       : (STATE.previewSessionId === s.session_id && !STATE.showChatConfig && !STATE.showChatPaste && !STATE.showChatDistill);
@@ -610,16 +572,14 @@ function buildConnectorMidListHtml(data, sourceFilter) {
       <button ${attrs} class="mid-item ${isSel ? "on" : ""}" data-ch-action="${STATE.batchMode ? "toggle-batch-session" : "open-im-session"}" data-session-id="${esc(s.session_id)}">
         ${STATE.batchMode
           ? `<span class="ch-batch-check ${isSel ? "is-checked" : ""}" aria-hidden="true">${isSel ? "✓" : ""}</span>`
-          : `<div class="sess-av ch-sess-av ${allowed ? "ok" : "amber"}">${sessionAvatarLabel(s)}</div>`}
+          : `<div class="sess-av ch-sess-av">${sessionAvatarLabel(s)}</div>`}
         <div class="row-who">
           <div class="ch-mid-row-top">
             <span class="ch-mid-title" title="${esc(dispName)}">${esc(dispName)}</span>
             <span class="mono" style="font-size:10.5px;color:var(--muted);flex:none;">${fmtNum(s.message_count)}</span>
           </div>
           <div class="ch-mid-foot" style="justify-content:flex-start;gap:5px;margin-top:2px;">
-            <span class="dot ${allowed ? "ok" : "amber"}"></span>
-            <span>${allowed ? "已放行" : "仅本机"}</span>
-            ${s.is_group ? `<span>· 群聊</span>` : ""}
+            <span>${s.is_group ? "群聊" : "对话"}</span>
             ${projVal ? `<span style="color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">· ${esc(projVal)}</span>` : ""}
           </div>
         </div>
@@ -651,8 +611,6 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
             ${items.map((it, idx) => {
               const blocked = it.can_distill === false;
               const isCk = !blocked && Boolean(checkedMap[it.raw_id]);
-              const tier = it.privacy_tier || "shareable";
-              const requested = it.requestedTier || tier;
               const cid = `dst_${idx}`;
               const tone = it.target_type === "decision" ? "accent" : (it.target_type === "commitment" ? "amber" : (it.target_type === "workflow" ? "violet" : "sky"));
               return `
@@ -670,12 +628,12 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
                       </select>
                     </div>
                     <details id="${cid}_review" ${it.reviewOpen ? "open" : ""}>
-                      <summary style="cursor:pointer;color:var(--fg-2);font-size:12px;">核对原消息 · ${tier === "local_only" ? "仅本机" : tier === "redacted" ? "脱敏可见" : "Agent 可读"}</summary>
+                      <summary style="cursor:pointer;color:var(--fg-2);font-size:12px;">核对原消息 ${_restrictedRecordTag(it)}</summary>
                       <div class="ch-im-body" style="margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere;">${esc(it.raw_text || it.body || "")}</div>
                     </details>
                     ${blocked ? `<div class="row" style="gap:8px;flex-wrap:wrap;">
-                      <span style="font-size:12px;color:var(--muted);">原文受保护，已跳过。保存记忆不会改变原文权限。</span>
-                      ${it.session_id ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-im-session" data-session-id="${esc(it.session_id)}">核对会话权限</button>` : ""}
+                      <span style="font-size:12px;color:var(--muted);">已跳过受保护的原文，可在会话中查看或撤回。</span>
+                      ${it.session_id ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-im-session" data-session-id="${esc(it.session_id)}">查看原会话</button>` : ""}
                     </div>` : `
                     <input id="${cid}_title" type="text" aria-label="记忆标题" maxlength="240" style="width:100%;font-size:13px;font-weight:600;" value="${esc(it.title)}" placeholder="记忆标题…" />
                     <textarea id="${cid}_body" rows="2" aria-label="记忆内容" maxlength="32000" style="width:100%;font-size:12.5px;line-height:1.5;">${esc(it.body)}</textarea>
@@ -685,11 +643,6 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
                         <option value="project" ${it.scope === "project" ? "selected" : ""}>项目内生效</option>
                         <option value="global" ${it.scope === "global" ? "selected" : ""}>全局生效</option>
                         <option value="ephemeral" ${it.scope === "ephemeral" ? "selected" : ""}>短期 7 天</option>
-                      </select>
-                      <select id="${cid}_priv" aria-label="记忆可见范围" style="height:28px;font-size:11.5px;">
-                        ${tier === "shareable" ? `<option value="shareable" ${requested === "shareable" ? "selected" : ""}>Agent 可读</option>` : ""}
-                        ${tier === "redacted" ? '<option value="redacted" selected>脱敏可见</option>' : ""}
-                        ${data.storage === "legacy" ? `<option value="local_only" ${requested === "local_only" ? "selected" : ""}>仅本机私密</option>` : ""}
                       </select>
                     </div>`}
                   </div>
@@ -744,8 +697,16 @@ function renderConnectorDistillDrawer(pluginCh, curSession) {
   `;
 }
 
+function _channelSettingsSchema(ch) {
+  // Old connector manifests still describe switches the workbench no longer writes.
+  const retired = new Set(["default_privacy_tier", "default_privacy", "privacy_mode", "privacy_tier", "default_allowed_tier", "local_only_domains",
+    "ocr_capture_all_local_only", "notif_capture_all_local_only", "articles_default_shareable",
+    "allow_sessions", "session_tiers"]);
+  return (Array.isArray(ch?.settings_schema) ? ch.settings_schema : []).filter(f => !retired.has(f.key));
+}
+
 function renderPluginSettingsDrawer(pluginCh) {
-  const schema = pluginCh.settings_schema || [];
+  const schema = _channelSettingsSchema(pluginCh);
   const cfg = pluginCh.config || {};
   const ds = pluginCh.daemon_status || {};
   const acts = pluginCh.actions || [];
@@ -815,7 +776,7 @@ function renderPluginSettingsDrawer(pluginCh) {
     <div class="detail-head">
       <div style="min-width:0;flex:1 1 280px;">
         <div style="font-size:15px;font-weight:650;">${esc(channelSidebarName(pluginCh))} · 连接器设置</div>
-        <div style="font-size:12px;color:var(--muted);margin-top:2px;">社区连接器 · 独立进程运行，与主引擎隔离</div>
+        ${_channelAgentNotice()}
       </div>
       <div style="display:flex;gap:8px;flex:none;">
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-config">← 返回视图</button>
@@ -841,7 +802,7 @@ function renderPluginSettingsDrawer(pluginCh) {
                   </div>
                 </div>
                 <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">
-                  在 Raw Memory 桌面应用中点击「同步」将直接通过系统日历权限只读采集（授权归属 <strong>Raw Memory</strong>，绝不弹出终端申请框）。数据仅保存在本机，敏感日程可随时按条目排除或撤回。下方 <code>.ics</code> 目录配置仍可继续作为跨平台导入补充。
+                  点击「同步」后，Raw Memory 会请求系统日历只读权限。可在渠道中撤回记录，也可从下方的 <code>.ics</code> 目录导入日程。
                 </div>
                 <div style="display:flex;gap:7px;flex-wrap:wrap;">
                   <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="sync-cal-native" data-plugin-id="${esc(pluginCh.plugin_id)}">同步系统日历与提醒</button>
@@ -965,20 +926,6 @@ function _bindChannelsEvents(host) {
       setRawStreamDays(btn.dataset.source || "", Number(btn.dataset.days || 0));
     } else if (act === "set-raw-kind") {
       setRawStreamKind(btn.dataset.source || "", btn.dataset.kind || "all");
-    } else if (act === "set-raw-privacy") {
-      setRawStreamPrivacy(btn.dataset.source || "", btn.dataset.privacy || btn.dataset.filter || "all");
-    } else if (act === "toggle-raw-filter-menu") {
-      ev.stopPropagation();
-      const next = !STATE.showRawFilterMenu;
-      _closeAllChannelPopovers();
-      STATE.showRawFilterMenu = next;
-      renderChannels();
-    } else if (act === "toggle-cal-privacy-menu") {
-      ev.stopPropagation();
-      const next = !STATE.showCalPrivacyMenu;
-      _closeAllChannelPopovers();
-      STATE.showCalPrivacyMenu = next;
-      renderChannels();
     } else if (act === "toggle-cal-row-more") {
       ev.stopPropagation();
       const eid = btn.dataset.eventId || "";
@@ -1026,8 +973,6 @@ function _bindChannelsEvents(host) {
     } else if (act === "promote-raw") {
       if (_closeAllChannelPopovers()) renderChannels();
       promoteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
-    } else if (act === "toggle-raw-privacy") {
-      toggleRawEventPrivacy(btn.dataset.eventId || "", btn.dataset.tier || "local_only", btn.dataset.source || "", btn);
     } else if (act === "delete-raw") {
       if (_closeAllChannelPopovers()) renderChannels();
       deleteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
@@ -1035,19 +980,13 @@ function _bindChannelsEvents(host) {
       promoteAIChatTurn(btn.dataset.turnId || "");
     } else if (act === "open-ai-knowledge") {
       if (typeof openKnowledgeForSession === "function") openKnowledgeForSession(btn.dataset.sessionId || "");
-    } else if (act === "set-ai-privacy") {
-      setAIPrivacyFilter(btn.dataset.privacy || btn.dataset.filter || "all");
+    } else if (act === "withdraw-ai-session") {
+      withdrawAIChatSession(btn.dataset.sessionId, Number(btn.dataset.turnCount));
     } else if (act === "toggle-ai-provider-menu") {
       ev.stopPropagation();
       const next = !STATE.showAiProviderMenu;
       _closeAllChannelPopovers();
       STATE.showAiProviderMenu = next;
-      renderChannels();
-    } else if (act === "toggle-ai-privacy-menu") {
-      ev.stopPropagation();
-      const next = !STATE.showAiPrivacyMenu;
-      _closeAllChannelPopovers();
-      STATE.showAiPrivacyMenu = next;
       renderChannels();
     } else if (act === "toggle-ai-detail-more") {
       ev.stopPropagation();
@@ -1156,12 +1095,6 @@ function _bindChannelsEvents(host) {
       _closeAllChannelPopovers();
       STATE.showImDetailMore = next;
       renderChannels();
-    } else if (act === "toggle-im-filter-menu") {
-      ev.stopPropagation();
-      const next = !STATE.showImFilterMenu;
-      _closeAllChannelPopovers();
-      STATE.showImFilterMenu = next;
-      renderChannels();
     } else if (act === "start-im-proj-edit") {
       STATE.showImDetailMore = false;
       STATE.editingImProjectSessionId = btn.dataset.sessionId || "";
@@ -1178,7 +1111,7 @@ function _bindChannelsEvents(host) {
       STATE.imProjectDraft = "";
       renderChannels();
     } else if (act === "save-im-proj-inline") {
-      saveImSessionProject(btn.dataset.sessionId || "", btn.dataset.allow === "1", btn.dataset.projId || "imProjInlineInput");
+      saveImSessionProject(btn.dataset.sessionId || "", btn.dataset.projId || "imProjInlineInput");
     } else if (act === "promote-im-msg") {
       promoteImMessage(btn.dataset.msgId || "");
     } else if (act === "copy-im-msg") {
@@ -1232,21 +1165,14 @@ function _bindChannelsEvents(host) {
       toggleMergeChatSession(btn.dataset.sessionId || "");
     } else if (act === "confirm-merge-im") {
       confirmMergeChatSession(btn.dataset.sessionId || "", btn.dataset.selectId || "", btn.dataset.nameId || "");
-    } else if (act === "toggle-im-allow") {
-      toggleChatAllow(btn.dataset.sessionId || "", btn.dataset.allow === "1", btn.dataset.projId || "");
     } else if (act === "promote-im-feed") {
       promoteSelectedConnectorFeed(btn.dataset.feedId || "", btn.dataset.surface || "");
-    } else if (act === "toggle-im-feed-privacy") {
-      toggleConnectorFeedPrivacy(btn.dataset.feedId || "", btn.dataset.surface || "", btn.dataset.tier || "local_only");
     } else if (act === "delete-im-feed") {
       STATE.showImDetailMore = false;
       deleteConnectorFeed(btn.dataset.feedId || "");
     } else if (act === "set-im-surface") {
       _closeAllChannelPopovers();
       setConnectorSurface(btn.dataset.surface || "chat");
-    } else if (act === "set-im-filter") {
-      STATE.showImFilterMenu = false;
-      setSessionFilter(btn.dataset.filter || "all");
     } else if (act === "toggle-batch-mode") {
       toggleBatchMode();
     } else if (act === "toggle-batch-session") {
@@ -1262,8 +1188,8 @@ function _bindChannelsEvents(host) {
       renderChannels();
     } else if (act === "batch-select") {
       batchSelectPreset(btn.dataset.source || "", btn.dataset.preset || "none");
-    } else if (act === "apply-batch-allow") {
-      applyBatchChatAllow(btn.dataset.allow === "1");
+    } else if (act === "apply-batch-project") {
+      applyBatchChatProject();
     }
   });
   host.addEventListener("input", (ev) => {
@@ -1296,7 +1222,7 @@ function _bindChannelsEvents(host) {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
-        saveImSessionProject(t.dataset.sessionId || "", t.dataset.allow === "1", "imProjInlineInput");
+        saveImSessionProject(t.dataset.sessionId || "", "imProjInlineInput");
       } else if (ev.key === "Escape") {
         ev.preventDefault();
         STATE.editingImProjectSessionId = null;
@@ -1330,8 +1256,6 @@ function _bindChannelsEvents(host) {
       setRawStreamKind("browser", t.value);
     } else if (t.id === "browserRawDays") {
       setRawStreamDays("browser", t.value);
-    } else if (t.id === "browserRawPrivacy") {
-      setRawStreamPrivacy("browser", t.value);
     } else if (t.id === "browserRawSub") {
       setRawStreamSub("browser", t.value);
     } else if (t.matches("#browserObjectFilters select")) {
@@ -1373,7 +1297,6 @@ function renderChannels() {
   const all = data.channels || [];
   const isReserved = c => c.category === "reserved" || c.category === "planned";
   const alCfg = data.chat_allowlist || {};
-  const allowSet = new Set((alCfg.allow_sessions || []).map(x => String(x)));
   const pmap = alCfg.project_map || {};
   const browserDoc = (data.doctors || {}).browser || {};
   const bCfg = data.browser_config || {};
@@ -1447,10 +1370,7 @@ function renderChannels() {
       return;
     }
     const sessions = (data.im_sessions || []).filter(s => s.source === activeCh.source);
-    const allowedCount = sessions.filter(s => allowSet.has(s.session_id) || s.privacy_tier !== "local_only").length;
-    const localCount = sessions.length - allowedCount;
     const cur = sessions.find(s => s.session_id === STATE.previewSessionId) || sessions[0] || null;
-    const curAllowed = cur ? (allowSet.has(cur.session_id) || cur.privacy_tier !== "local_only") : false;
     const curProj = cur ? (pmap[cur.session_id] || cur.project || "") : "";
     const curMid = cur ? `immerge_${cur.session_id.replace(/[^a-zA-Z0-9_-]/g, "_")}` : "";
     const curMname = cur ? `immergename_${cur.session_id.replace(/[^a-zA-Z0-9_-]/g, "_")}` : "";
@@ -1482,7 +1402,7 @@ function renderChannels() {
         <div class="detail-head">
           <div>
             <div style="font-size:15px;font-weight:650;">粘贴对话记录</div>
-            <div style="font-size:12px;color:var(--muted);margin-top:2px;">导入本地复制或导出的纯文本对话，默认仅本机私密</div>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">导入复制或导出的纯文本对话</div>
           </div>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="close-im-paste">← 返回视图</button>
         </div>
@@ -1496,10 +1416,7 @@ function renderChannels() {
                 </div>
                 <textarea id="imPasteText" rows="9" style="width:100%;" placeholder="粘贴多条带时间行的对话文本…"></textarea>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap;">
-                  <label class="md-switch-wrap" style="font-size:12px;color:var(--muted);">
-                    <button id="imPasteAllow" type="button" class="md-switch" role="switch" aria-checked="false" aria-label="导入后立即放行给 Agent" data-ch-action="toggle-plugin-bool"></button>
-                    <span>导入后立即放行给 Agent</span>
-                  </label>
+                  <span class="ch-agent-notice">导入后，手动连接的本机 Agent 可使用新记录。</span>
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-ch-action="submit-im-paste">解析并导入</button>
                 </div>
               </div>
@@ -1515,8 +1432,8 @@ function renderChannels() {
       const lastMsgTs = msgs.length ? msgs[msgs.length - 1].t_start : (cur.last_t_start || 0);
       const projPillHtml = isEditingProj
         ? `<span class="ch-proj-edit-wrap">
-            <input id="imProjInlineInput" type="text" class="ch-proj-edit-input" aria-label="会话归属项目" data-session-id="${esc(cur.session_id)}" data-allow="${curAllowed ? "1" : "0"}" value="${esc(STATE.imProjectDraft !== undefined ? STATE.imProjectDraft : curProj)}" placeholder="归属项目，如 raw-memory" />
-            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="save-im-proj-inline" data-session-id="${esc(cur.session_id)}" data-allow="${curAllowed ? "1" : "0"}" data-proj-id="imProjInlineInput">保存</button>
+            <input id="imProjInlineInput" type="text" class="ch-proj-edit-input" aria-label="会话归属项目" data-session-id="${esc(cur.session_id)}" value="${esc(STATE.imProjectDraft !== undefined ? STATE.imProjectDraft : curProj)}" placeholder="归属项目，如 raw-memory" />
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="save-im-proj-inline" data-session-id="${esc(cur.session_id)}" data-proj-id="imProjInlineInput">保存</button>
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="cancel-im-proj-edit">取消</button>
           </span>`
         : `<button type="button" class="ch-proj-pill ${curProj ? "" : "is-empty"}" data-ch-action="start-im-proj-edit" data-session-id="${esc(cur.session_id)}" data-project="${esc(curProj)}" title="点击编辑会话归属项目">${curProj ? `<span>${esc(curProj)}</span>${_CH_SVG.editPen}` : `+ 归属项目`}</button>`;
@@ -1531,17 +1448,11 @@ function renderChannels() {
             </div>
             <div class="ch-dhead-sub">
               <span>共 ${fmtNum(cur.message_count)} 条本机消息</span>
-              <span>·</span>
-              <span>${curAllowed ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
               ${lastMsgTs ? `<span>·</span><span>最近 ${esc(fmtTimeShort(lastMsgTs))}</span>` : ""}
             </div>
           </div>
           <div class="ch-dhead-r">
             <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-im-distill" data-source="${esc(activeCh.source)}" data-scope="session" data-days="14">提炼记忆</button>
-            <label class="md-switch-wrap">
-              <span>${curAllowed ? "已放行" : "仅本机"}</span>
-              <button type="button" class="md-switch ${curAllowed ? "on" : ""}" role="switch" aria-checked="${curAllowed}" data-ch-action="toggle-im-allow" data-session-id="${esc(cur.session_id)}" data-allow="${curAllowed ? "0" : "1"}" data-proj-id="${isEditingProj ? "imProjInlineInput" : ""}"></button>
-            </label>
             <div class="pop-wrap">
               <button type="button" class="ch-icon-btn ${STATE.showImDetailMore ? "is-active" : ""}" data-ch-action="toggle-im-detail-more" aria-haspopup="menu" aria-expanded="${STATE.showImDetailMore ? "true" : "false"}" aria-label="会话更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
               <div class="pop-menu ${STATE.showImDetailMore ? "" : "hidden"}" role="menu" style="right:0;min-width:168px;">
@@ -1580,10 +1491,11 @@ function renderChannels() {
                             <span class="ch-im-meta-l">
                               <span class="ch-im-who ${isSelf ? "self" : ""}">${esc(isSelf ? "我" : (m.actor || "对方"))}</span>
                               ${m.t_start ? `<span class="ch-im-ts">${esc(fmtTimeShort(m.t_start))}</span>` : ""}
-                              ${_renderDerivedMemoryBadge(m, { compact: true })}
+                            ${_restrictedRecordTag(m)}
+                            ${_renderDerivedMemoryBadge(m, { compact: true })}
                             </span>
                             <span class="ch-hover-acts">
-                              ${msgId ? `<button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-im-msg" data-msg-id="${esc(msgId)}">存为记忆</button>` : ""}
+                              ${msgId && m.privacy_tier !== "local_only" ? `<button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-im-msg" data-msg-id="${esc(msgId)}">存为记忆</button>` : ""}
                               ${msgId ? `<button type="button" class="ch-ghost-btn" data-ch-action="copy-im-msg" data-msg-id="${esc(msgId)}">复制</button>` : ""}
                             </span>
                           </div>
@@ -1618,8 +1530,6 @@ function renderChannels() {
         ? (connectorFeeds.articles || [])
         : (connectorFeeds.items || []).filter(it => surf === "moments" ? it.surface === "moments" : it.surface !== "moments");
       const filteredFeeds = rawFeedList.filter(it => {
-        if (STATE.sessionFilter === "shareable" && it.privacy_tier === "local_only") return false;
-        if (STATE.sessionFilter === "local_only" && it.privacy_tier !== "local_only") return false;
         if (!q) return true;
         return `${it.title || ""} ${it.author || ""} ${it.account_name || ""} ${it.text || ""}`.toLowerCase().includes(q);
       });
@@ -1628,8 +1538,6 @@ function renderChannels() {
 
       if (!STATE.showChatConfig && !STATE.showChatPaste && !STATE.showChatDistill) {
         if (selFeed) {
-          const isAllow = selFeed.privacy_tier !== "local_only";
-          const nextTier = isAllow ? "local_only" : "shareable";
           const fSurf = selFeed.surface || (surf === "articles" ? "articles" : "moments");
           const sLbl = surf === "articles" ? (lbls.articles || "文章阅读") : (surf === "moments" ? (lbls.moments || "动态流") : (selFeed.surface_label || lbls.other || "收藏"));
           rightHtml = `
@@ -1641,17 +1549,13 @@ function renderChannels() {
                 </div>
                 <div class="ch-dhead-sub">
                   ${surf === "articles"
-                    ? `${esc(selFeed.account_name || sLbl)} · 共 ${fmtNum(selFeed.char_count || 0)} 字（自动拼合 ${fmtNum(selFeed.chunk_count || 1)} 屏） · ${isAllow ? "已对 Agent 生效" : "仅本机私密"}`
-                    : `${esc(selFeed.author || "作者")}${selFeed.time_hint ? ` · ${esc(selFeed.time_hint)}` : ""} · ${esc(fmtTimeShort(selFeed.t_start))} · ${isAllow ? "已对 Agent 生效" : "仅本机私密"}`}
+                    ? `${esc(selFeed.account_name || sLbl)} · 共 ${fmtNum(selFeed.char_count || 0)} 字（自动拼合 ${fmtNum(selFeed.chunk_count || 1)} 屏）`
+                    : `${esc(selFeed.author || "作者")}${selFeed.time_hint ? ` · ${esc(selFeed.time_hint)}` : ""} · ${esc(fmtTimeShort(selFeed.t_start))}`}
                   ${_renderDerivedMemoryBadge(selFeed, { compact: true })}
                 </div>
               </div>
               <div class="ch-dhead-r">
-                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-im-feed" data-feed-id="${esc(selFeed.id)}" data-surface="${esc(fSurf)}">存为记忆</button>
-                <label class="md-switch-wrap">
-                  <span>${isAllow ? "已放行" : "仅本机"}</span>
-                  <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-im-feed-privacy" data-feed-id="${esc(selFeed.id)}" data-surface="${esc(fSurf)}" data-tier="${esc(nextTier)}"></button>
-                </label>
+                ${_restrictedRecordTag(selFeed) || `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-im-feed" data-feed-id="${esc(selFeed.id)}" data-surface="${esc(fSurf)}">存为记忆</button>`}
                 <div class="pop-wrap">
                   <button type="button" class="ch-icon-btn ${STATE.showImDetailMore ? "is-active" : ""}" data-ch-action="toggle-im-detail-more" aria-haspopup="menu" aria-expanded="${STATE.showImDetailMore ? "true" : "false"}" aria-label="更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
                   <div class="pop-menu ${STATE.showImDetailMore ? "" : "hidden"}" role="menu" style="right:0;min-width:144px;">
@@ -1672,15 +1576,6 @@ function renderChannels() {
         }
       }
     }
-
-    const imFilterPopoverHtml = _renderChannelPrivacyFilterPopover({
-      filter: STATE.sessionFilter || "all",
-      counts: surf === "chat" ? { all: sessions.length, shareable: allowedCount, local_only: localCount } : {},
-      showCounts: surf === "chat",
-      isOpen: Boolean(STATE.showImFilterMenu),
-      toggleAction: "toggle-im-filter-menu",
-      selectAction: "set-im-filter",
-    });
 
     patchInnerHtmlPreservingState(el, `
       <div class="split-pane">
@@ -1711,7 +1606,6 @@ function renderChannels() {
             ` : ""}
             <div class="ch-search-row">
               <input id="imSessionSearchInput" type="text" value="${esc(STATE.sessionQuery)}" placeholder="搜索会话、标题或正文…" />
-              ${imFilterPopoverHtml}
             </div>
             ${surf === "chat" && STATE.batchMode ? (() => {
               const selCount = Object.values(STATE.batchSelectedIds || {}).filter(Boolean).length;
@@ -1725,10 +1619,9 @@ function renderChannels() {
                       <button type="button" class="ch-batch-link is-muted" data-ch-action="batch-select" data-source="${esc(activeCh.source)}" data-preset="none">清空</button>
                     </div>
                   </div>
-                  <input id="batchProjectInput" type="text" style="width:100%;height:28px;font-size:11.5px;" value="${esc(STATE.batchProject || "")}" placeholder="批量绑定项目（可选，留空保持不变）" />
+                  <input id="batchProjectInput" type="text" style="width:100%;height:28px;font-size:11.5px;" value="${esc(STATE.batchProject || "")}" aria-label="批量绑定项目" placeholder="项目名称" maxlength="160" />
                   <div class="ch-batch-acts">
-                    <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${selCount ? "" : "disabled"} data-ch-action="apply-batch-allow" data-allow="1">放行给 Agent</button>
-                    <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${selCount ? "" : "disabled"} data-ch-action="apply-batch-allow" data-allow="0">锁回仅本机</button>
+                    <button type="button" class="md-btn md-btn--tonal md-btn--compact" ${selCount ? "" : "disabled"} data-ch-action="apply-batch-project">绑定项目</button>
                   </div>
                 </div>`;
             })() : ""}
@@ -1762,13 +1655,7 @@ function renderChannels() {
               </div>
               <span class="chip mono">${esc(activeCh.source)}</span>
             </div>
-            <div class="cfg-row">
-              <div>
-                <div style="font-size:13px;font-weight:560;">默认隐私边界</div>
-                <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">该来源新采入的事件默认按此策略存放</div>
-              </div>
-              <span class="chip ${activeCh.default_privacy === "local_only" ? "amber" : "ok"}">${esc(privacyLabel(activeCh.default_privacy))}</span>
-            </div>
+            ${_channelAgentNotice()}
           </div>
         </div>
       </div>
@@ -1819,7 +1706,7 @@ function browserRules(prefix) {
   };
   return {
     blocked_domains: domains("Blocked"),
-    local_only_domains: domains("LocalOnly"),
+    local_only_domains: [],
     sync_bookmarks: field("SyncBm").checked,
     sync_search_queries: field("SyncSearch").checked,
     min_dwell_ms: Number(dwell.value),
@@ -1848,7 +1735,7 @@ function _validBrowserPolicy(data) {
   const cfg = data?.config;
   const domains = list => Array.isArray(list) && list.every(d => typeof d === "string" && d.trim());
   return typeof data?.revision === "string" && data.revision.trim() && cfg && !cfg.config_error &&
-    domains(cfg.blocked_domains) && domains(cfg.local_only_domains) &&
+    domains(cfg.blocked_domains) && (cfg.local_only_domains === undefined || domains(cfg.local_only_domains)) &&
     typeof cfg.sync_bookmarks === "boolean" && typeof cfg.sync_search_queries === "boolean" &&
     Number.isInteger(cfg.min_dwell_ms) && cfg.min_dwell_ms >= 0 && cfg.min_dwell_ms <= 600000;
 }
@@ -2062,7 +1949,7 @@ async function uploadChatExport(input) {
     if (!r.ok) { showToast(`导入失败: ${res.detail || r.status}`); return; }
     const rep = res.report || {};
     await loadChannels();
-    showToast(`导入完成 · 新增 ${rep.created || 0} 条（默认仅本机保存）`);
+    showToast(`导入完成 · 新增 ${rep.created || 0} 条`);
   } finally {
     input.value = "";
   }
@@ -2072,21 +1959,17 @@ async function submitConnectorPaste() {
   const text = document.getElementById("imPasteText")?.value || "";
   const session_name = document.getElementById("imPasteName")?.value?.trim() || null;
   const project = document.getElementById("imPasteProj")?.value?.trim() || null;
-  const allowEl = document.getElementById("imPasteAllow");
-  const allow_immediately = allowEl
-    ? (allowEl.tagName === "INPUT" ? Boolean(allowEl.checked) : (allowEl.getAttribute("aria-checked") === "true" || allowEl.classList.contains("on")))
-    : false;
   if (!text.trim()) { showToast("请先粘贴聊天记录文本"); return; }
   const r = await fetch("/api/channels/chat/paste", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ text, session_name, project, allow_immediately }),
+    body: JSON.stringify({ text, session_name, project }),
   });
   const res = await r.json().catch(() => ({}));
   if (!r.ok) { showToast(res.detail || "解析失败"); return; }
   STATE.showChatPaste = false;
   await loadChannels();
-  showToast(`已导入「${res.session_name}」· 新增 ${res.created || 0} 条（${privacyLabel(res.privacy_tier)}）`);
+  showToast(`已导入「${res.session_name}」· 新增 ${res.created || 0} 条`);
 }
 
 async function savePluginDynamicConfig(pluginId) {
@@ -2175,7 +2058,7 @@ async function deleteChatSession(sessionId, sessionName) {
     STATE.showImDetailMore = false;
     renderChannels();
   }
-  if (!confirm(`确定删除会话「${sessionName}」的所有已导入消息并撤回放行？`)) return;
+  if (!confirm(`确定撤回会话「${sessionName}」的所有已导入消息？`)) return;
   try {
     const qs = STATE.selectedChannel ? `?source=${encodeURIComponent(STATE.selectedChannel)}` : "";
     const res = await _chFetchJson(
@@ -2230,64 +2113,18 @@ async function confirmMergeChatSession(sourceSessionId, selectId, displayInputId
   }
 }
 
-const _PRIV_TIER_RANK = { local_only: 0, redacted: 1, shareable: 2 };
 const _promotingImMsgIds = new Set();
 
-function _normalizePrivacyTier(raw, fallback) {
-  const s = String(raw || "").trim();
-  if (s === "local_only" || s === "redacted" || s === "shareable") return s;
-  return fallback;
-}
-
-function _resolveImSessionTier(sessionId) {
-  const alCfg = (STATE.channels || {}).chat_allowlist || {};
-  const allowSet = new Set((alCfg.allow_sessions || []).map(String));
-  const stiers = alCfg.session_tiers || {};
-  const cur = sessionsForSource(STATE.selectedChannel).find(s => s.session_id === sessionId) || null;
-  if (!cur) return "local_only";
-  const allowed = allowSet.has(cur.session_id) || cur.privacy_tier !== "local_only";
-  if (!allowed) return "local_only";
-  if (stiers[cur.session_id] === "redacted" || cur.privacy_tier === "redacted") return "redacted";
-  return "shareable";
-}
-
-async function toggleChatAllow(sessionId, allow, projInputId) {
-  const inputEl = projInputId ? document.getElementById(projInputId) : null;
-  const existingProj = (((STATE.channels || {}).chat_allowlist || {}).project_map || {})[sessionId] || null;
-  const project = inputEl ? (inputEl.value.trim() || null) : existingProj;
-  const r = await fetch("/api/channels/chat/allowlist", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      session_id: sessionId,
-      allow,
-      project,
-      tier: allow ? "shareable" : "local_only",
-      source: STATE.selectedChannel || null,
-    }),
-  });
-  if (!r.ok) { showToast("更新会话权限失败"); return; }
-  STATE.editingImProjectSessionId = null;
-  STATE.imProjectDraft = "";
-  await loadChannels();
-  showToast(allow ? "已允许 AI 读取该会话（关联片段权限已同步更新）" : "已切回仅本机私密");
-}
-
-async function saveImSessionProject(sessionId, allow, projInputId) {
+async function saveImSessionProject(sessionId, projInputId) {
   if (!sessionId) return;
   const inputEl = projInputId ? document.getElementById(projInputId) : null;
   const project = inputEl ? (inputEl.value.trim() || null) : ((STATE.imProjectDraft || "").trim() || null);
-  const currentTier = _resolveImSessionTier(sessionId);
-  const nextTier = allow ? (currentTier === "redacted" ? "redacted" : "shareable") : "local_only";
-  const r = await fetch("/api/channels/chat/allowlist", {
+  const r = await fetch("/api/channels/chat/project", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({
-      session_id: sessionId,
-      allow: Boolean(allow),
+      session_ids: [sessionId],
       project,
-      clear_project: !project,
-      tier: nextTier,
       source: STATE.selectedChannel || null,
     }),
   });
@@ -2308,14 +2145,16 @@ function _showSourceSaveError(response, payload, action, id) {
   const reason = typeof payload.detail === "string" ? payload.detail : "未能保存记忆，请核对原文";
   const target = id && response.status === 403 && Array.from(document.querySelectorAll(
     `[data-ch-action="${action}"], [data-action="${action}"]`,
-  )).find((node) => (node.dataset.sessionId || node.dataset.eventId) === id);
+  )).find((node) => (node.dataset.msgId || node.dataset.eventId || node.dataset.turnId) === id);
   if (!target) { showToast(reason); return; }
   showToast(reason, {
-    actionLabel: "核对权限",
+    actionLabel: "核对原文",
     onAction() {
-      if (!target.isConnected) { showToast("请重新打开这条原文核对权限"); return; }
-      target.focus({ preventScroll: true });
-      target.scrollIntoView?.({ block: "nearest" });
+      if (!target.isConnected) { showToast("请重新打开这条原文"); return; }
+      const record = target.closest("article, .ch-hover-row, .detail-head") || target;
+      if (!record.hasAttribute("tabindex")) record.setAttribute("tabindex", "-1");
+      record.focus({ preventScroll: true });
+      record.scrollIntoView?.({ block: "nearest" });
     },
   });
 }
@@ -2330,9 +2169,6 @@ async function promoteImMessage(msgId) {
   const cur = sessionsForSource(STATE.selectedChannel).find(s => s.session_id === STATE.previewSessionId) || null;
   const pmap = (((STATE.channels || {}).chat_allowlist || {}).project_map || {});
   const project = (cur && (pmap[cur.session_id] || cur.project)) || m.project || null;
-  const sessionTier = cur ? _resolveImSessionTier(cur.session_id) : "local_only";
-  const msgTier = _normalizePrivacyTier(m.privacy_tier, sessionTier);
-  const effectiveTier = _PRIV_TIER_RANK[sessionTier] <= _PRIV_TIER_RANK[msgTier] ? sessionTier : msgTier;
   const firstLn = rawBody.split("\n").find(l => l.trim()) || "对话记录";
   _promotingImMsgIds.add(key);
   try {
@@ -2346,21 +2182,15 @@ async function promoteImMessage(msgId) {
         body: rawBody.slice(0, 4000),
         scope: project ? "project" : "global",
         project,
-        privacy_tier: effectiveTier,
         tags: ["im-message", STATE.selectedChannel].filter(Boolean),
       }),
     });
     const res = await r.json().catch(() => ({}));
-    if (!r.ok) { _showSourceSaveError(r, res, "toggle-im-allow", cur?.session_id); return; }
+    if (!r.ok) { _showSourceSaveError(r, res, "promote-im-msg", msgId); return; }
     m.derived_count = Number(m.derived_count || 0) + 1;
     m.derived_memory_count = Number(m.derived_memory_count || 0) + 1;
     renderChannels();
-    const resTier = res.privacy_tier || effectiveTier;
-    showToast(resTier === "local_only"
-      ? "已沉淀为仅本机私密记忆（继承会话隐私边界）"
-      : (resTier === "redacted"
-        ? "已沉淀为脱敏记忆（继承会话隐私边界）"
-        : "已绑定原消息证据沉淀为正式记忆"));
+    showToast("已存为记忆，可回看原消息");
     await loadTimeline();
     if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
   } finally {
@@ -2383,13 +2213,9 @@ function toggleBatchSession(sessionId) {
 function batchSelectPreset(source, preset) {
   const data = STATE.channels || {};
   const alCfg = data.chat_allowlist || {};
-  const allowSet = new Set((alCfg.allow_sessions || []).map(x => String(x)));
   const pmap = alCfg.project_map || {};
   const q = (STATE.sessionQuery || "").trim().toLowerCase();
   const list = (data.im_sessions || []).filter(s => (!source || s.source === source)).filter(s => {
-    const allowed = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
-    if (STATE.sessionFilter === "local_only" && allowed) return false;
-    if (STATE.sessionFilter === "shareable" && !allowed) return false;
     if (q) {
       const hay = `${_cleanInlineDisplayText(s.session_name)} ${s.session_name || ""} ${pmap[s.session_id] || s.project || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -2406,17 +2232,16 @@ function batchSelectPreset(source, preset) {
   renderChannels();
 }
 
-async function applyBatchChatAllow(allow) {
+async function applyBatchChatProject() {
   const ids = Object.entries(STATE.batchSelectedIds || {}).filter(([, v]) => Boolean(v)).map(([k]) => k);
   if (!ids.length) { showToast("请先勾选至少一个会话"); return; }
   const proj = String(document.getElementById("batchProjectInput")?.value ?? STATE.batchProject ?? "").trim() || null;
-  const r = await fetch("/api/channels/chat/batch-allow", {
+  if (!proj) { showToast("请输入要绑定的项目"); document.getElementById("batchProjectInput")?.focus(); return; }
+  const r = await fetch("/api/channels/chat/project", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({
       session_ids: ids,
-      allow,
-      tier: allow ? "shareable" : "local_only",
       project: proj,
       source: STATE.selectedChannel || null,
     }),
@@ -2426,7 +2251,7 @@ async function applyBatchChatAllow(allow) {
   STATE.batchSelectedIds = {};
   STATE.batchMode = false;
   await loadChannels();
-  showToast(`${allow ? "已批量放行" : "已批量锁回本机"} ${res.updated_sessions || ids.length} 个会话（同步更新 ${fmtNum(res.updated_messages || 0)} 条消息）`);
+  showToast(`已为 ${res.updated_sessions || ids.length} 个会话绑定项目`);
 }
 
 async function runConnectorDedupe(source) {
@@ -2497,7 +2322,6 @@ function _captureDistillDrafts() {
     it.target_type = field("kind")?.value ?? it.target_type;
     it.project = field("proj")?.value ?? it.project;
     it.scope = field("scope")?.value ?? it.scope;
-    it.requestedTier = field("priv")?.value ?? it.privacy_tier;
   });
 }
 
@@ -2544,7 +2368,6 @@ async function commitDistilledMemories(source) {
     payloadItems.push({
       target_type: it.target_type || "fact", title, body, scope, project,
       evidence_ids: it.evidence_ids || [it.raw_id],
-      privacy_tier: it.requestedTier || it.privacy_tier || "local_only",
       tags: ["chat-distilled"],
     });
   }
@@ -2561,7 +2384,7 @@ async function commitDistilledMemories(source) {
     });
     const res = await r.json().catch(() => ({}));
     if (!r.ok) {
-      showToast(typeof res.detail === "string" ? res.detail : "保存失败，请核对原消息和可见范围");
+      showToast(typeof res.detail === "string" ? res.detail : "保存失败，请核对原消息");
       return;
     }
     showToast(`已保存 ${res.created_count} 条记忆，整理了 ${res.curated_episodes || 0} 个情景`);
@@ -2584,7 +2407,7 @@ function copyDistillPromptForAgent(productName, sessionName) {
   const lines = items.length
     ? items.filter(it => shareable(it) && STATE.distillChecked?.[it.raw_id]).slice(0, 20).map(it => `- [${it.kind_label}] (${it.session_name} · ${_chActorLabel(it.actor)} · evidence_id=${it.raw_id}) ${it.raw_text}`)
     : msgs.filter(shareable).slice(-25).map(m => `- (${m.actor === "self" ? "我" : (m.actor || "对方")} · evidence_id=${m.id}) ${m.text}`);
-  if (!lines.length) { showToast("请先核对原消息，只能复制已允许 Agent 读取的原文"); return; }
+  if (!lines.length) { showToast("没有可复制的原消息，请先核对所选记录"); return; }
   const header = `请帮我整理以下来自「${sessionName || productName}」的本地对话线索，提炼出真正长期有效的决策（decision）、待办承诺（commitment）、工作流（workflow）与关键事实（fact），并通过 Raw Memory MCP 写入记忆库（务必保留对应 evidence_id）：\n\n`;
   copyTextVal(header + lines.join("\n"), "已复制可供 Agent 使用的原消息和整理提示");
 }
@@ -2827,7 +2650,6 @@ async function loadAIChatSessions(offset = 0) {
     const params = new URLSearchParams({ limit: "80" });
     if (offset > 0 && !isJump) params.set("offset", String(offset));
     if (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") params.set("provider", STATE.aiProviderFilter);
-    if (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all") params.set("privacy", STATE.aiPrivacyFilter);
     if (STATE.aiQuery && STATE.aiQuery.trim()) params.set("q", STATE.aiQuery.trim());
     if (STATE.project) params.set("project", STATE.project);
     if (jumpSid) params.set("focus_session_id", jumpSid);
@@ -2920,20 +2742,11 @@ function setAIProviderFilter(prov) {
   loadAIChatSessions();
 }
 
-function setAIPrivacyFilter(priv) {
-  const closed = _closeAllChannelPopovers();
-  STATE.aiPrivacyFilter = priv;
-  STATE.aiJumpFocusEventId = null;
-  if (closed) renderChannels();
-  loadAIChatSessions();
-}
-
 function clearAIChatFilters() {
   _closeAllChannelPopovers();
   clearTimeout(_aiQTimer);
   STATE.aiQuery = "";
   STATE.aiProviderFilter = "all";
-  STATE.aiPrivacyFilter = "all";
   STATE.aiJumpFocusEventId = null;
   loadAIChatSessions();
 }
@@ -2947,16 +2760,30 @@ function setAIQuery(val) {
   _aiQTimer = setTimeout(() => loadAIChatSessions(), 200);
 }
 
-async function toggleAIChatSessionPrivacy(sessionId, nextTier) {
-  const r = await fetch("/api/channels/ai_chat/session/privacy", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ session_id: sessionId, tier: nextTier }),
-  });
-  if (!r.ok) { showToast("切换会话隐私边界失败"); return; }
-  showToast(nextTier === "local_only" ? "已将整段 AI 对话切为仅本机私密" : "已放行整段 AI 对话给 Agent");
-  await loadChannels();
-  await loadAIChatSessions();
+async function withdrawAIChatSession(sessionId, count) {
+  if (!sessionId || STATE.aiSelectedSessionId !== sessionId || !Number.isInteger(count) || count < 1) return;
+  if (!confirm(`撤回整段对话的 ${fmtNum(count)} 条记录？关联记忆将停止使用，原客户端内的对话不受影响。`)) return;
+  try {
+    const r = await fetch(`/api/channels/ai_chat/session/${encodeURIComponent(sessionId)}?expected_count=${count}`, { method: "DELETE" });
+    const result = await r.json().catch(() => ({}));
+    if (!r.ok || result.deleted !== count) {
+      showToast(typeof result.detail === "string" ? result.detail : "未能确认撤回，请刷新核对");
+      return;
+    }
+    if (STATE.aiSelectedSessionId === sessionId) {
+      ++_aiTurnReqSeq;
+      STATE.aiSelectedSessionId = null;
+      STATE.aiSessionLoading = false;
+      STATE.aiSessionTurns = [];
+      STATE.aiSessionTotalTurns = 0;
+      STATE.showAiDetailMore = false;
+    }
+    STATE.rawFullTextCache = {};
+    showToast(`已撤回 ${fmtNum(count)} 条对话记录`);
+    await Promise.all([loadAIChatSessions(), loadChannels()]);
+  } catch (_) {
+    showToast("未能确认撤回，请检查本机服务并刷新对话");
+  }
 }
 
 function _aiTurnSpeaker(turn, fallback) {
@@ -2970,8 +2797,8 @@ function _aiTurnSpeaker(turn, fallback) {
 function copyAIChatThreadForAgent(title) {
   if (STATE.showAiDetailMore) _closeChannelCopyMenu();
   if (STATE.aiSessionLoading) { showToast("对话仍在加载中，请稍候"); return; }
-  const turns = STATE.aiSessionTurns || [];
-  if (!turns.length) { showToast("当前会话暂无内容"); return; }
+  const turns = (STATE.aiSessionTurns || []).filter(t => t.privacy_tier === "shareable");
+  if (!turns.length) { showToast("本页没有可复制给 Agent 的消息"); return; }
   const totalCount = Math.max(turns.length, Number(STATE.aiSessionTotalTurns || 0));
   const slice = turns.slice(-30);
   const cache = STATE.rawFullTextCache || {};
@@ -3003,15 +2830,12 @@ async function promoteAIChatTurn(turnId) {
       body: String(t.body_text || "").slice(0, 4000),
       scope: t.project ? "project" : "global",
       project: t.project || null,
-      privacy_tier: _normalizePrivacyTier(t.privacy_tier, "local_only"),
       tags: ["ai_chat", t.provider].filter(Boolean),
     }),
   });
   const res = await r.json().catch(() => ({}));
-  if (!r.ok) { _showSourceSaveError(r, res, "toggle-ai-session-privacy", STATE.aiSelectedSessionId); return; }
-  showToast(res.privacy_tier === "local_only"
-    ? "已沉淀为仅本机私密记忆（继承原文隐私边界）"
-    : "已绑定原始证据沉淀为正式记忆");
+  if (!r.ok) { _showSourceSaveError(r, res, "promote-ai-turn", turnId); return; }
+  showToast("已存为记忆，可回看原文");
   await loadTimeline();
   if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
 }
@@ -3043,7 +2867,6 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamKind = "all";
     STATE.rawStreamSub = "all";
     STATE.rawStreamDomain = "";
-    STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
     STATE.rawStreamDays = (source === "window" || source === "browser") ? 7 : 0;
     if (source === "clipboard") {
@@ -3060,7 +2883,6 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamKind = "all";
     STATE.rawStreamSub = "all";
     STATE.rawStreamDomain = "";
-    STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
     if (source === "clipboard") {
       STATE.clipboardTab = "auto";
@@ -3077,7 +2899,6 @@ async function loadSourceRawStream(source) {
     if (STATE.rawStreamKind && STATE.rawStreamKind !== "all") params.set("kind", STATE.rawStreamKind);
     if (STATE.rawStreamSub && STATE.rawStreamSub !== "all") params.set("sub", STATE.rawStreamSub);
     if (STATE.rawStreamDomain) params.set("domain", STATE.rawStreamDomain);
-    if (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all") params.set("privacy", STATE.rawStreamPrivacy);
     if (source === "clipboard") {
       const clipTab = STATE.clipboardTab || "auto";
       if (clipTab && clipTab !== "all") params.set("saved", clipTab);
@@ -3152,14 +2973,6 @@ function toggleRawExpanded(id) {
   renderChannels();
 }
 
-function setRawStreamPrivacy(source, p) {
-  const closed = _closeAllChannelPopovers();
-  STATE.rawStreamPrivacy = p;
-  STATE.rawJumpFocusEventId = null;
-  if (closed) renderChannels();
-  loadSourceRawStream(source);
-}
-
 function setRawStreamKind(source, k) {
   const closed = _closeAllChannelPopovers();
   STATE.rawStreamKind = k;
@@ -3222,7 +3035,6 @@ function clearRawStreamFilters(source) {
   STATE.rawStreamKind = "all";
   STATE.rawStreamSub = "all";
   STATE.rawStreamDomain = "";
-  STATE.rawStreamPrivacy = "all";
   STATE.rawStreamQuery = "";
   if (src === "clipboard") STATE.clipboardBoard = "all";
   STATE.rawJumpFocusEventId = null;
@@ -3270,7 +3082,6 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, sk
   const daysAhead = Math.max(1, Math.min(180, parseInt(String(cfg.days_ahead || "14"), 10) || 14));
   const includeReminders = cfg.include_reminders !== undefined ? Boolean(cfg.include_reminders) : true;
   const includeSubscriptions = Boolean(cfg.include_subscriptions);
-  const defaultPrivacyTier = cfg.default_privacy_tier || ch.default_privacy || "local_only";
 
   // Pre-permission primer: when calendar permission is not yet granted, refresh fresh native status before opening primer
   if (!skipPrimer && promptIfNeeded && typeof hasNativeActionBridge === "function" && hasNativeActionBridge() && typeof openPermissionPrimer === "function") {
@@ -3295,7 +3106,6 @@ async function syncCalendarViaNativeEventKit(pluginId, promptIfNeeded = true, sk
     daysAhead,
     includeReminders,
     includeSubscriptions,
-    defaultPrivacyTier,
     promptIfNeeded: Boolean(promptIfNeeded),
   });
   if (res) {
@@ -3391,48 +3201,6 @@ async function verifyVoiceTranscript(eventId, { verified = true, verifiedText = 
   }
 }
 
-async function toggleRawEventPrivacy(eventId, nextTier, source, triggerBtn) {
-  const willAllow = nextTier !== "local_only";
-  const wrap = triggerBtn && triggerBtn.closest ? triggerBtn.closest(".ch-row-switch-wrap") : null;
-  const lbl = wrap ? wrap.querySelector(".ch-row-switch-lbl") : null;
-  const prevOn = triggerBtn ? triggerBtn.classList.contains("on") : !willAllow;
-  const prevTier = triggerBtn ? (triggerBtn.dataset.tier || nextTier) : nextTier;
-  const prevLblText = lbl ? lbl.textContent : "";
-  const prevTitle = wrap ? wrap.title : "";
-  if (triggerBtn) {
-    triggerBtn.classList.toggle("on", willAllow);
-    triggerBtn.setAttribute("aria-checked", willAllow ? "true" : "false");
-    triggerBtn.dataset.tier = willAllow ? "local_only" : "shareable";
-  }
-  if (lbl) lbl.textContent = willAllow ? "放行" : "仅本机";
-  if (wrap) wrap.title = willAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）";
-  let ok = false;
-  try {
-    const r = await fetch("/api/channels/source/event/privacy", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ event_id: eventId, tier: nextTier }),
-    });
-    ok = Boolean(r && r.ok);
-  } catch (_) {
-    ok = false;
-  }
-  if (!ok) {
-    if (triggerBtn) {
-      triggerBtn.classList.toggle("on", prevOn);
-      triggerBtn.setAttribute("aria-checked", prevOn ? "true" : "false");
-      triggerBtn.dataset.tier = prevTier;
-    }
-    if (lbl) lbl.textContent = prevLblText;
-    if (wrap) wrap.title = prevTitle;
-    showToast("切换可见边界失败");
-    return;
-  }
-  showToast(nextTier === "local_only" ? "已切回仅本机私密" : "已放行该条记录给 Agent");
-  await loadChannels();
-  await loadSourceRawStream(source);
-}
-
 async function deleteRawStreamEvent(eventId, source) {
   if (!confirm("确定从本地索引移除这条记录？")) return;
   const r = await fetch(`/api/channels/source/event/${encodeURIComponent(eventId)}`, { method: "DELETE" });
@@ -3457,15 +3225,12 @@ async function promoteRawStreamEvent(eventId, source) {
       body: String(it.body_text || it.title || "").slice(0, 4000),
       scope: it.project ? "project" : "global",
       project: it.project || null,
-      privacy_tier: _normalizePrivacyTier(it.privacy_tier, "local_only"),
       tags: Array.isArray(it.tags) ? it.tags.slice(0, 6) : [],
     }),
   });
   const res = await r.json().catch(() => ({}));
-  if (!r.ok) { _showSourceSaveError(r, res, "toggle-raw-privacy", it.id); return; }
-  showToast(res.privacy_tier === "local_only"
-    ? "已沉淀为仅本机私密记忆（继承原文隐私边界）"
-    : "已绑定原始证据沉淀为正式记忆（同步至记忆与决策及 MCP）");
+  if (!r.ok) { _showSourceSaveError(r, res, "promote-raw", it.id); return; }
+  showToast("已存为记忆，可回看原文");
   await loadTimeline();
   if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
 }
@@ -3474,6 +3239,7 @@ async function copyRawStreamEventForAgent(eventId) {
   const items = ((STATE.rawStreamData || {}).items || []);
   const it = items.find(x => x.id === eventId);
   if (!it) return;
+  if (it.privacy_tier !== "shareable") { showToast("这条受保护的原文不能作为 Agent 上下文复制"); return; }
   let bodyText = (STATE.rawFullTextCache || {})[eventId];
   if (bodyText === undefined) {
     if (it.body_truncated) {
@@ -3693,13 +3459,7 @@ function renderFirstPartySettingsDrawer(ch) {
             </div>
             <span class="chip accent">第一方内置</span>
           </div>
-          <div class="cfg-row">
-            <div>
-              <div style="font-size:13px;font-weight:600;">默认隐私边界</div>
-              <div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${ch.source === "ai_chat" ? "右侧为本机客户端的默认级别。网页采集与历史导入均默认仅本机可见。" : "新采集条目默认采用此级别，可在任意单条详情页一键切换"}</div>
-            </div>
-            <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${esc(privacyLabel(ch.default_privacy))}</span>
-          </div>
+          ${_channelAgentNotice()}
           <div class="cfg-row">
             <div>
               <div style="font-size:13px;font-weight:600;">数据来源标识</div>
@@ -3766,7 +3526,6 @@ function renderObsidianKnowledgeBridge(ch) {
   const total = Number(counts.total || 0);
   const shareable = Number(counts.shareable || 0);
   const isDisabled = ch && ch.enabled === false;
-  const effPriv = (ch && (ch.effective_privacy || ch.default_privacy)) || "shareable";
   return `
     <div class="conn-page">
       <div class="conn-scroll">
@@ -3797,8 +3556,7 @@ function renderObsidianKnowledgeBridge(ch) {
               </div>
               <div class="stat-cell">
                 <div class="stat-num tnum">${fmtNum(shareable)}</div>
-                <div class="stat-lbl">Agent 可见条目</div>
-                <div class="stat-sub">${esc(privacyLabel(effPriv))}</div>
+                <div class="stat-lbl">可由已连接的本机 Agent 使用</div>
               </div>
               <div class="stat-cell">
                 <div class="stat-num" style="font-size:16px;">单库 / 双库</div>
@@ -3907,7 +3665,6 @@ function renderWindowFocusWorkspace(ch) {
             <div class="stat-cell">
               <div class="stat-num">${fmtNum(stats.app_count || byApp.length)}</div>
               <div class="stat-lbl">活跃应用数</div>
-              <div class="stat-sub">已放行 ${fmtCompact(data.shareable)} · 仅本机 ${fmtCompact(data.local_only)}</div>
             </div>
           </div>
 
@@ -3929,11 +3686,9 @@ function renderWindowFocusWorkspace(ch) {
                   const isOn = activeAppFilter === app.app_name;
                   const pctW = Math.max(2, Math.round((Number(app.dwell_ms || 0) / maxAppDwell) * 100));
                   const sharePct = totalDwell > 0 ? Math.round((Number(app.dwell_ms || 0) / totalDwell) * 100) : 0;
-                  const mostlyLocal = (app.local_only_count || 0) > (app.shareable_count || 0);
                   return `
                     <button type="button" class="focus-bar-btn ${isOn ? "on" : ""}" data-action="filter-sub" data-source="window" data-sub="${esc(isOn ? "all" : app.app_name)}">
                       <span class="focus-app-lbl">
-                        <span class="dot ${mostlyLocal ? "amber" : "ok"}" title="${mostlyLocal ? "该应用默认仅本机私密" : "已放行 Agent"}"></span>
                         <span class="focus-app-name">${esc(app.app_name)}</span>
                       </span>
                       <span class="focus-track"><span class="focus-fill" style="width:${pctW}%;"></span></span>
@@ -3947,11 +3702,6 @@ function renderWindowFocusWorkspace(ch) {
           <div class="conn-toolbar">
             <div class="conn-toolbar-left">
               <input id="rawStreamSearchInput" data-source="window" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索应用名或窗口标题…" />
-              <div class="md-seg" role="tablist" aria-label="隐私边界">
-                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="window" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
-                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="window" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
-                <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="window" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-              </div>
             </div>
             <span style="font-size:11.5px;color:var(--muted);">展示最近 ${items.length} 条片段</span>
           </div>
@@ -3968,8 +3718,6 @@ function renderWindowFocusWorkspace(ch) {
                           <span class="mono">当前所列 ${g.items.length} 段 · ${esc(fmtDurationHuman(dayMs))}</span>
                         </div>
                         ${g.items.map(it => {
-                          const isAllow = it.privacy_tier !== "local_only";
-                          const nextTier = isAllow ? "local_only" : "shareable";
                           const appName = it.app_name || _shortBundle(it.app_bundle) || it.title || "应用";
                           const winTitle = ((it.context || {}).window_title || "").trim();
                           const tRange = it.t_end && it.t_end > it.t_start
@@ -3993,11 +3741,7 @@ function renderWindowFocusWorkspace(ch) {
                               <span class="mono" style="width:58px;text-align:right;font-size:11.5px;color:var(--fg-2);flex:none;">${esc(fmtDurationHuman(it.dwell_ms))}</span>
                               <div class="feed-acts">
                                 ${_renderDerivedMemoryBadge(it, { compact: true })}
-                                <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="window">存为记忆</button>
-                                <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
-                                  <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
-                                  <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="window"></button>
-                                </label>
+                                ${_restrictedRecordTag(it) || `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="window">存为记忆</button>`}
                                 <button type="button" class="md-btn md-btn--danger md-btn--compact" title="删除记录" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="window">删除</button>
                               </div>
                             </div>`;
@@ -4457,7 +4201,7 @@ function renderBrowserObjects(pane, ch) {
     : `<div class="list">${data.items.map(item => browserObjectRow(item, pane)).join("")}</div>${pane.pageError ? '<div role="alert">翻页失败，已保留当前页。请重试。</div>' : ""}${browserObjectPager(data)}`;
   return `<div class="conn-page">
     <div class="conn-head">
-      <div class="conn-toolbar-left"><span class="mid-title">浏览器</span>${browserViewSwitch(true)}<span class="chip">仅本机</span></div>
+      <div class="conn-toolbar-left"><span class="mid-title">浏览器</span>${browserViewSwitch(true)}</div>
       <div class="conn-toolbar-right">
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="browser-object-refresh">刷新</button>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">设置</button>
@@ -4534,7 +4278,6 @@ function renderBrowserWorkspace(ch) {
             <input id="rawStreamSearchInput" data-source="browser" type="search" value="${esc(STATE.rawStreamQuery || "")}" aria-label="搜索网页标题、域名或关键词" placeholder="搜索标题、域名或关键词" />
             ${selector("Kind", "记录类型", kind, choices("全部类型 · " + fmtCompact(data.total || 0), byKind, kind, _rawKindLabel))}
             ${selector("Days", "时间范围", String(STATE.rawStreamDays || 0), [["1","24 小时"],["7","近 7 天"],["30","近 30 天"],["0","全部时间"]])}
-            ${selector("Privacy", "隐私范围", STATE.rawStreamPrivacy || "all", [["all","全部范围"],["shareable","已放行 · " + fmtCompact(data.shareable || 0)],["local_only","仅本机 · " + fmtCompact(data.local_only || 0)]])}
             ${Object.keys(bySub).length > 1 || sub !== "all" ? selector("Sub", "浏览器", sub, choices("全部浏览器", bySub, sub, key => key)) : ""}
           </div>
 
@@ -4562,8 +4305,6 @@ function renderBrowserWorkspace(ch) {
                         <span class="mono">${g.items.length} 条</span>
                       </div>
                       ${g.items.map(it => {
-                        const isAllow = it.privacy_tier !== "local_only";
-                        const nextTier = isAllow ? "local_only" : "shareable";
                         const dom = it.domain || (() => { try { return it.url ? new URL(it.url).hostname : ""; } catch (_) { return ""; } })();
                         const hasRichBody = Boolean(it.body_text && it.body_text !== it.title && it.body_text !== it.url && it.kind !== "page_activity");
                         const isExp = Boolean(expMap[it.id]);
@@ -4591,12 +4332,7 @@ function renderBrowserWorkspace(ch) {
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                               ${hasRichBody ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起正文" : "阅读正文"}</button>` : ""}
                               ${it.url ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" title="复制链接" data-action="copy-url" data-url="${esc(it.url)}">复制</button>` : ""}
-                              ${["content_note", "page_activity", "reading_progress", "feed_view", "feed_reaction", "object_view", "object_action", "media_progress", "bookmark_change", "bookmark_reconcile", "link_follow"].includes(it.kind) ? '<span class="chip">仅本机</span>' : `
-                              <button type="button" class="md-btn md-btn--outlined md-btn--compact" title="存为记忆" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>
-                              <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
-                                <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
-                                <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="browser"></button>
-                              </label>`}
+                              ${_restrictedRecordTag(it) || `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="browser">存为记忆</button>`}
                               <button type="button" class="md-btn md-btn--danger md-btn--compact" title="删除记录" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="browser">删除</button>
                             </div>
                           </div>
@@ -5088,16 +4824,12 @@ function renderAIChatWorkspace(ch) {
   } else if (STATE.aiTurnError) {
     rightHtml = _aiLoadRetry("ai-turn-page", STATE.aiTurnError.offset, "对话");
   } else if (cur) {
-    const isMixed = cur.privacy_state === "mixed" || ((cur.shareable_count || 0) > 0 && (cur.local_only_count || 0) > 0);
-    const isAllow = cur.privacy_tier !== "local_only";
-    const nextTier = isAllow ? "local_only" : "shareable";
     const fullCache = STATE.rawFullTextCache || {};
     const fullLoading = STATE.rawFullTextLoading || {};
     const cleanTitle = _cleanDisplayTitle(cur.title);
 
     const renderSingleTurnArticle = (t, idx, opts) => {
       const isUser = t.role === "user";
-      const tIsLocal = t.privacy_tier === "local_only";
       const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
       const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
       const isJumpFocus = Boolean(STATE.aiJumpFocusEventId && t.id === STATE.aiJumpFocusEventId);
@@ -5112,13 +4844,13 @@ function renderAIChatWorkspace(ch) {
               <span>${esc(_aiTurnSpeaker(t, cur.provider))}</span>
               <span class="mono" style="font-weight:400;color:var(--muted);">#${Number(t.turn_index ?? idx) + 1}</span>
               <span class="mono" style="font-weight:400;color:var(--muted);">${esc(_aiTime(t.t_start, t.timestamp_status, t.manual_snapshot))}</span>
-              ${isMixed ? `<span class="chip ${tIsLocal ? "amber" : "ok"}" style="height:17px;font-size:10px;padding:0 5px;">${tIsLocal ? "仅本机" : "已放行"}</span>` : ""}
+              ${_restrictedRecordTag(t)}
               ${_renderDerivedMemoryBadge(t, { compact: true })}
             </span>
             <div class="ch-turn-r">
               ${needsFull ? `<button type="button" class="ch-ghost-btn" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
               <span class="ch-hover-acts">
-                <button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-ai-turn" data-turn-id="${esc(t.id)}">存为记忆</button>
+                ${t.privacy_tier === "local_only" ? "" : `<button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-ai-turn" data-turn-id="${esc(t.id)}">存为记忆</button>`}
                 <button type="button" class="ch-ghost-btn" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
               </span>
             </div>
@@ -5180,26 +4912,20 @@ function renderAIChatWorkspace(ch) {
             <span class="kind-pill violet">${esc(_providerDisplayName(cur.provider || "AI"))}</span>
             <span class="ch-dhead-title-txt" title="${esc(cleanTitle)}">${esc(cleanTitle)}</span>
             ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
-            ${isMixed ? `<span class="chip amber">混合边界</span>` : ""}
           </div>
           <div class="ch-dhead-sub">
             <span>共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次${cur.provider === "antigravity-cli" ? "输入" : "提问"}）</span>
             <span>·</span>
             <span>${esc(_aiTime(cur.last_t_start, cur.last_time_status, cur.last_manual_snapshot))}</span>
-            <span>·</span>
-            <span>${isMixed ? `已放行 ${fmtNum(cur.shareable_count || 0)} / 仅本机 ${fmtNum(cur.local_only_count || 0)}` : (isAllow ? "已对 Agent 生效" : "仅本机私密隔离")}</span>
           </div>
         </div>
         <div class="ch-dhead-r">
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-ai-knowledge" data-session-id="${esc(cur.session_id)}">知识图卡</button>
-          <label class="md-switch-wrap" title="${isMixed ? "混合边界（点开关统一整会话权限）" : (isAllow ? "整会话已放行给 Agent" : "仅本机私密隔离")}">
-            <span>${isMixed ? "混合" : (isAllow ? "已放行" : "仅本机")}</span>
-            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-action="toggle-ai-session-privacy" data-session-id="${esc(cur.session_id)}" data-tier="${nextTier}"></button>
-          </label>
           <div class="pop-wrap">
             <button type="button" class="ch-icon-btn ${STATE.showAiDetailMore ? "is-active" : ""}" data-ch-action="toggle-ai-detail-more" aria-haspopup="menu" aria-expanded="${STATE.showAiDetailMore ? "true" : "false"}" aria-label="会话更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
             <div class="pop-menu ${STATE.showAiDetailMore ? "" : "hidden"}" role="menu" style="right:0;min-width:168px;">
               <button type="button" role="menuitem" class="pop-item" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cleanTitle)}"><span>${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</span></button>
+              <button type="button" role="menuitem" class="pop-item md-btn--danger" data-ch-action="withdraw-ai-session" data-session-id="${esc(cur.session_id)}" data-turn-count="${Number(cur.turn_count || 0)}">撤回整段对话</button>
             </div>
           </div>
         </div>
@@ -5217,20 +4943,12 @@ function renderAIChatWorkspace(ch) {
   } else if (STATE.aiSessionLoading && !sessions.length) {
     rightHtml = `<div class="detail-scroll">${_rmSkeletonDetailHtml("正在整理 AI 对话会话… 首次按会话分组完成后即可秒级浏览")}</div>`;
   } else {
-    const hasAiFilters = Boolean((STATE.aiQuery || "").trim() || (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") || (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all"));
+    const hasAiFilters = Boolean((STATE.aiQuery || "").trim() || (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all"));
     rightHtml = hasAiFilters
-      ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配 AI 会话</strong>尝试放宽关键词、工具或隐私边界条件。<div style="margin-top:14px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-ai-filters">清空筛选条件</button></div></div></div>`
+      ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配 AI 会话</strong>尝试更换关键词或工具。<div style="margin-top:14px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-ai-filters">清空筛选条件</button></div></div></div>`
       : `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>AI 对话历史已就绪</strong>点击「同步」自动扫描本机 AI 编码助手对话并按会话分组归档。<div style="margin-top:14px;">${_buildSyncButtonHtml(ch, "立即扫描对话", "tonal")}</div></div></div>`;
   }
 
-  const aiPrivacyPopHtml = _renderChannelPrivacyFilterPopover({
-    filter: STATE.aiPrivacyFilter || "all",
-    counts: { all: sData.total_sessions || sessions.length },
-    showCounts: false,
-    isOpen: Boolean(STATE.showAiPrivacyMenu),
-    toggleAction: "toggle-ai-privacy-menu",
-    selectAction: "set-ai-privacy",
-  });
   const activeProvLabel = STATE.aiProviderFilter && STATE.aiProviderFilter !== "all"
     ? _providerDisplayName(STATE.aiProviderFilter)
     : "全部工具";
@@ -5266,12 +4984,10 @@ function renderAIChatWorkspace(ch) {
               </div>
               <div class="ch-filter-row">
                 ${aiProviderPopHtml}
-                ${aiPrivacyPopHtml}
               </div>`
             : `
               <div class="ch-search-row">
                 <input id="aiChatSearchInput" type="text" value="${esc(STATE.aiQuery || "")}" placeholder="搜索会话标题、项目或内容…" />
-                ${aiPrivacyPopHtml}
               </div>`}
         </div>
         ${_aiPager("ai-list-page", sData.offset || 0, 80, sData.matched_sessions || 0)}
@@ -5282,19 +4998,16 @@ function renderAIChatWorkspace(ch) {
             : (sessions.length
                 ? sessions.map(s => {
                     const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig && !STATE.aiShowSources;
-                    const isMixed = s.privacy_state === "mixed" || ((s.shareable_count || 0) > 0 && (s.local_only_count || 0) > 0);
-                    const isAllow = s.privacy_tier !== "local_only";
                     const rowTitle = _cleanDisplayTitle(s.title);
                     const preview = _cleanInlineDisplayText(s.preview || "");
                     return `
                       <button type="button" class="mid-item ch-mid-row ${on ? "on" : ""}" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
                         <div class="ch-mid-row-top">
                           <span class="ch-mid-title" title="${esc(rowTitle)}">${esc(rowTitle)}</span>
-                          <span class="dot ${isMixed ? "amber" : (isAllow ? "ok" : "amber")}" title="${isMixed ? "混合隐私边界" : (isAllow ? "已放行 Agent" : "仅本机私密")}"></span>
                         </div>
                         ${preview && preview !== rowTitle ? `<div class="ch-mid-preview">${esc(preview)}</div>` : ""}
                         <div class="ch-mid-foot">
-                          <span class="ch-mid-foot-l">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 条${isMixed ? " · 混合" : ""}</span>
+                          <span class="ch-mid-foot-l">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 条</span>
                           <span class="mono" style="flex:none;">${esc(_aiTime(s.last_t_start, s.last_time_status, s.last_manual_snapshot))}</span>
                         </div>
                       </button>`;
@@ -5357,7 +5070,6 @@ function renderCalendarWorkspace(ch) {
               (STATE.rawStreamQuery || "").trim()
               || (STATE.rawStreamKind && STATE.rawStreamKind !== "all")
               || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
-              || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
             );
             const calSyncReceiptHtml = isNative && lastCalSync && lastCalSync.ok ? `
               <div class="cal-sync-receipt">
@@ -5372,12 +5084,12 @@ function renderCalendarWorkspace(ch) {
                       <span class="row-ic accent" style="width:32px;height:32px;border-radius:9px;">${channelIconSvg("calendar.local")}</span>
                       <div>
                         <div style="font-size:15.5px;font-weight:660;">连接 Apple 日历与提醒事项（只读本地同步）</div>
-                        <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">只读同步本机日程与待办，绝不修改原日程；敏感日程可随时排除或撤回</div>
+                        <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">只读同步日程与待办，不会修改原日程。手动连接的本机 Agent 可使用新记录。</div>
                       </div>
                     </div>
                     <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">
                       ${isNative
-                        ? "Raw Memory 桌面端支持系统日历直接同步：点击下方按钮即可弹出归属 <strong>Raw Memory</strong> 的系统授权框，只读同步近 30 天至未来 14 天的日程与待办提醒（数据仅存本机，绝不上传云端；敏感日程可随时排除或撤回）。"
+                        ? "点击下方按钮授权 Raw Memory 只读同步近 30 天至未来 14 天的日程与待办提醒。手动连接的本机 Agent 可使用新记录。"
                         : "将标准 .ics 日历文件放入收件箱目录，或在 Raw Memory macOS 桌面应用内一键开启系统日历直接同步。"}
                     </div>
                     ${isNative ? `
@@ -5428,15 +5140,6 @@ function renderCalendarWorkspace(ch) {
                     ${Object.entries(bySub).slice(0, 6).map(([c, cnt]) => `<button type="button" class="md-chip ${STATE.rawStreamSub === c ? "on" : ""}" data-action="filter-sub" data-source="calendar.local" data-sub="${esc(c)}">${esc(c)} ${cnt}</button>`).join("")}
                   ` : ""}
                 </div>
-                ${_renderChannelPrivacyFilterPopover({
-                  filter: STATE.rawStreamPrivacy || "all",
-                  counts: { all: data.total || 0, shareable: data.shareable || 0, local_only: data.local_only || 0 },
-                  showCounts: true,
-                  isOpen: Boolean(STATE.showCalPrivacyMenu),
-                  toggleAction: "toggle-cal-privacy-menu",
-                  selectAction: "set-raw-privacy",
-                  source: "calendar.local",
-                })}
               </div>
 
               <div class="list ch-cal-list" style="margin-bottom:0;">
@@ -5446,8 +5149,6 @@ function renderCalendarWorkspace(ch) {
                     <span class="mono">${g.items.length} 项</span>
                   </div>
                   ${g.items.map(it => {
-                    const isAllow = it.privacy_tier !== "local_only";
-                    const nextTier = isAllow ? "local_only" : "shareable";
                     const ctx = it.context || {};
                     const isRem = it.kind === "reminder";
                     const hasDueDate = ctx.has_due_date !== undefined ? Boolean(ctx.has_due_date) : Boolean(it.t_start);
@@ -5475,14 +5176,10 @@ function renderCalendarWorkspace(ch) {
                         <div class="feed-acts ch-cal-acts">
                           ${_renderDerivedMemoryBadge(it, { compact: true })}
                           <div class="ch-cal-act-slot">
-                            <span class="ch-cal-priv" title="${isAllow ? "已放行给 Agent" : "仅本机私密"}">
-                              <span class="dot ${isAllow ? "ok" : "amber"}"></span>
-                              <span>${isAllow ? "已放行" : "仅本机"}</span>
-                            </span>
+                            ${_restrictedRecordTag(it)}
                             <div class="ch-hover-acts">
                               ${hasNotes ? `<button type="button" class="ch-ghost-btn ${isExp ? "is-active" : ""}" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起备注" : "备注"}</button>` : ""}
-                              <button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">存为记忆</button>
-                              <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" aria-label="${isAllow ? "已放行给 Agent，点击切回仅本机" : "仅本机私密，点击放行给 Agent"}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="calendar.local"></button>
+                              ${it.privacy_tier === "local_only" ? "" : `<button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">存为记忆</button>`}
                               <div class="pop-wrap">
                                 <button type="button" class="ch-icon-btn ch-icon-btn--sm ${isRowMenuOpen ? "is-active" : ""}" data-ch-action="toggle-cal-row-more" data-event-id="${esc(it.id)}" aria-haspopup="menu" aria-expanded="${isRowMenuOpen ? "true" : "false"}" aria-label="日程更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
                                 ${isRowMenuOpen ? `
@@ -5608,8 +5305,6 @@ function renderClipboardWorkspace(ch) {
   if (STATE.showChatConfig) {
     rightHtml = renderFirstPartySettingsDrawer(ch);
   } else if (cur) {
-    const isAllow = cur.privacy_tier !== "local_only";
-    const nextTier = isAllow ? "local_only" : "shareable";
     const isSaved = Boolean(cur.is_saved);
     const curBoards = Array.isArray(cur.shelf_boards) ? cur.shelf_boards : [];
     const fullCache = STATE.rawFullTextCache || {};
@@ -5652,18 +5347,14 @@ function renderClipboardWorkspace(ch) {
           </div>
           <div class="ch-dhead-sub">
             ${cur.app_bundle ? `<span>${esc(_shortBundle(cur.app_bundle))}</span><span>·</span>` : ""}
-            ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span><span>·</span>` : ""}
-            <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
+            ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span>` : ""}
+            ${_restrictedRecordTag(cur)}
             ${detailDerivedHtml}
           </div>
         </div>
         <div class="ch-dhead-r">
           <button type="button" class="md-btn ${isSaved ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-clip-star" data-event-id="${esc(cur.id)}" data-saved="${isSaved ? "0" : "1"}" aria-pressed="${isSaved ? "true" : "false"}">${isSaved ? "★ 已收藏" : "☆ 收藏"}</button>
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="clipboard">存为记忆</button>
-          <label class="md-switch-wrap">
-            <span>${isAllow ? "已放行" : "仅本机"}</span>
-            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(cur.id)}" data-tier="${esc(nextTier)}" data-source="clipboard"></button>
-          </label>
+          ${cur.privacy_tier === "local_only" ? "" : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="clipboard">存为记忆</button>`}
           <div class="pop-wrap">
             <button type="button" class="ch-icon-btn ${STATE.showClipDetailMore ? "is-active" : ""}" data-ch-action="toggle-clip-detail-more" aria-haspopup="menu" aria-expanded="${STATE.showClipDetailMore ? "true" : "false"}" aria-label="剪贴板条目更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
             <div class="pop-menu ${STATE.showClipDetailMore ? "" : "hidden"}" role="menu" style="right:0;min-width:156px;">
@@ -5695,14 +5386,13 @@ function renderClipboardWorkspace(ch) {
       </div>
       <div class="detail-foot">
         <span class="ch-foot-meta" title="记录编号：${esc(cur.id)}">${esc(footParts.join(" · "))}</span>
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
+        ${cur.privacy_tier === "local_only" ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>`}
       </div>
     `;
   } else {
     const hasFilters = Boolean(
       (STATE.rawStreamQuery || "").trim()
       || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
-      || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
       || (STATE.clipboardBoard && STATE.clipboardBoard !== "all")
     );
     const readiness = _channelReadinessInfo(ch);
@@ -5712,18 +5402,9 @@ function renderClipboardWorkspace(ch) {
           ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类条件。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="clipboard">清空筛选条件</button></div></div></div>`
           : (activeTab === "saved" && historyCount > 0
               ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>暂无收藏资料</strong>在 Clip for Agent 中置顶/收入看板，或在「剪贴历史」点击「☆ 收藏」即可沉淀为高价值资料。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="set-clip-tab" data-tab="history">查看剪贴历史 (${fmtCompact(historyCount)})</button></div></div></div>`
-              : `<div class="detail-scroll"><section class="md-surface-card ch-empty-card"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><strong style="font-size:15.5px;">剪贴板 ${esc(readiness.statusLabel)}</strong><span class="chip ok">默认可放行</span></div><div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(CHANNEL_DESCRIPTIONS_ZH.clipboard)}</div>${readiness.hint ? `<div style="font-size:12px;color:var(--muted);line-height:1.6;">${esc(readiness.hint)}</div>` : ""}<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">${_buildSyncButtonHtml(ch, undefined, readiness.ready ? "tonal" : "outlined")}<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">打开设置与接入指南</button></div></section></div>`));
+              : `<div class="detail-scroll"><section class="md-surface-card ch-empty-card"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><strong style="font-size:15.5px;">剪贴板 ${esc(readiness.statusLabel)}</strong></div><div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(CHANNEL_DESCRIPTIONS_ZH.clipboard)}</div>${readiness.hint ? `<div style="font-size:12px;color:var(--muted);line-height:1.6;">${esc(readiness.hint)}</div>` : ""}<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">${_buildSyncButtonHtml(ch, undefined, readiness.ready ? "tonal" : "outlined")}<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">打开设置与接入指南</button></div></section></div>`));
   }
 
-  const clipPrivacyPopHtml = _renderChannelPrivacyFilterPopover({
-    filter: STATE.rawStreamPrivacy || "all",
-    counts: { all: data.total || 0, shareable: data.shareable || 0, local_only: data.local_only || 0 },
-    showCounts: true,
-    isOpen: Boolean(STATE.showRawFilterMenu),
-    toggleAction: "toggle-raw-filter-menu",
-    selectAction: "set-raw-privacy",
-    source: "clipboard",
-  });
   const showBoardDropdown = activeTab === "saved" &&
     (boardEntries.length > 0 || (STATE.clipboardBoard && STATE.clipboardBoard !== "all"));
   const showTypeDropdown = !showBoardDropdown &&
@@ -5757,7 +5438,6 @@ function renderClipboardWorkspace(ch) {
     : (items.length
         ? items.map(it => {
             const on = cur && cur.id === it.id && !STATE.showChatConfig;
-            const isAllow = it.privacy_tier !== "local_only";
             const ctx = it.context || {};
             const rowTitle = _cleanInlineDisplayText(it.title);
             const rowBoards = Array.isArray(it.shelf_boards) ? it.shelf_boards : [];
@@ -5777,7 +5457,6 @@ function renderClipboardWorkspace(ch) {
                     <span class="ch-hover-acts">
                       <button type="button" class="ch-ghost-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>
                     </span>
-                    <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
                 </div>
                 <div class="ch-mid-preview">${esc(_cleanInlineDisplayText((it.body_text || it.url || "").slice(0, 120)))}</div>
@@ -5817,12 +5496,10 @@ function renderClipboardWorkspace(ch) {
               </div>
               <div class="ch-filter-row">
                 ${leftFacetPopHtml}
-                ${clipPrivacyPopHtml}
               </div>`
             : `
               <div class="ch-search-row">
                 <input id="rawStreamSearchInput" data-source="clipboard" type="text" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、链接或应用…" />
-                ${clipPrivacyPopHtml}
               </div>`}
         </div>
         <div class="mid-scroll">${listHtml}</div>
@@ -5848,16 +5525,13 @@ function renderToolConnectorStatusPage(ch) {
       };
   const recentItems = (data.items || []).slice(0, 5);
   const totalCount = Number(data.total || (ch.counts || {}).total || 0);
-  const shareCount = Number(data.shareable || (ch.counts || {}).shareable || 0);
   const lastTs = (recentItems[0] && recentItems[0].t_start) || ((ch.counts || {}).last_t_start || 0);
-  const isAllow = (ch.effective_privacy || ch.default_privacy || "shareable") !== "local_only";
-  const schema = Array.isArray(ch.settings_schema) ? ch.settings_schema : [];
+  const schema = _channelSettingsSchema(ch);
   const syncBtnHtml = isEnabled ? _buildSyncButtonHtml(ch, "立即同步", "filled") : "";
 
   const statusMetaHtml = _renderChannelMetaStrip([
     ["连接状态", isEnabled ? "已启用" : "已关闭"],
     ["已索引记录", `${fmtNum(totalCount)} 条`],
-    ["AI 可见", `${fmtNum(shareCount)} 条 · ${isAllow ? "允许 AI 读取" : "默认仅本机"}`],
     lastTs ? ["最近活动", fmtTimeShort(lastTs)] : null,
   ]);
 
@@ -5945,8 +5619,7 @@ function renderToolConnectorStatusPage(ch) {
                             </div>
                             <div class="ch-tool-recent-sub">
                               <span>${esc(fmtTimeShort(it.t_start))}</span>
-                              <span>·</span>
-                              <span>${it.privacy_tier === "local_only" ? "仅本机" : "AI 可读"}</span>
+                              ${_restrictedRecordTag(it)}
                               ${_renderDerivedMemoryBadge(it, { compact: true })}
                             </div>
                           </div>
@@ -6025,8 +5698,6 @@ function renderRawStreamPluginWorkspace(ch) {
   if (STATE.showChatConfig) {
     rightHtml = isPlugin ? renderPluginSettingsDrawer(ch) : renderFirstPartySettingsDrawer(ch);
   } else if (cur) {
-    const isAllow = cur.privacy_tier !== "local_only";
-    const nextTier = isAllow ? "local_only" : "shareable";
     const tags = Array.isArray(cur.tags) ? cur.tags : [];
     const kindTag = cur.source === "clipboard" && cur.clip_type
       ? `剪贴板 · ${_subFacetLabel(cur.clip_type)}`
@@ -6103,19 +5774,15 @@ function renderRawStreamPluginWorkspace(ch) {
     const detailActionsHtml = voiceMeta
       ? `
           ${voiceMeta.isVerified
-            ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`
+            ? cur.privacy_tier === "local_only" ? "" : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`
             : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="verify-voice-quick" data-event-id="${esc(cur.id)}">✓ 标记已校对</button>`}
-          <label class="md-switch-wrap">
-            <span>${isAllow ? "已放行" : "仅本机"}</span>
-            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(cur.id)}" data-tier="${esc(nextTier)}" data-source="${esc(ch.source)}"></button>
-          </label>
           <div class="pop-wrap">
             <button type="button" class="ch-icon-btn ${STATE.showVoiceMoreMenu ? "is-active" : ""}" data-ch-action="toggle-voice-more" aria-haspopup="menu" aria-expanded="${STATE.showVoiceMoreMenu ? "true" : "false"}" aria-label="更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
             <div class="pop-menu ${STATE.showVoiceMoreMenu ? "" : "hidden"}" role="menu" style="right:0;min-width:168px;">
               <button type="button" role="menuitem" class="pop-item" data-ch-action="toggle-voice-edit" data-event-id="${esc(cur.id)}">${isEditingVoice ? "收起编辑" : (voiceMeta.isVerified ? "编辑校对稿" : "校对原文")}</button>
               ${voiceMeta.isVerified
                 ? `<button type="button" role="menuitem" class="pop-item" data-ch-action="unverify-voice" data-event-id="${esc(cur.id)}">标回机器转写</button>`
-                : `<button type="button" role="menuitem" class="pop-item" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`}
+                : cur.privacy_tier === "local_only" ? "" : `<button type="button" role="menuitem" class="pop-item" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`}
               <button type="button" role="menuitem" class="pop-item" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>
               <div class="pop-sep"></div>
               <button type="button" role="menuitem" class="pop-item md-btn--danger" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">删除</button>
@@ -6124,13 +5791,9 @@ function renderRawStreamPluginWorkspace(ch) {
         `
       : `
           ${detailDerivedHtml}
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>
+          ${cur.privacy_tier === "local_only" ? "" : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`}
           ${(cur.source === "clipboard" || cur.source === "notes.obsidian") ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>` : ""}
           ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="md-btn md-btn--outlined md-btn--compact" style="text-decoration:none;">${cur.source === "dev.github" ? "在 GitHub 打开 ↗" : "打开链接 ↗"}</a>` : ""}
-          <label class="md-switch-wrap">
-            <span>${isAllow ? "已放行" : "仅本机"}</span>
-            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(cur.id)}" data-tier="${esc(nextTier)}" data-source="${esc(ch.source)}"></button>
-          </label>
           <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">删除</button>
         `;
 
@@ -6150,8 +5813,8 @@ function renderRawStreamPluginWorkspace(ch) {
           </div>
           <div class="${cur.source === "voice" ? "ch-dhead-sub" : ""}" style="${cur.source === "voice" ? "" : "font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;"}">
             ${detailActorLbl ? `<span>${esc(detailActorLbl)}</span><span>·</span>` : ""}
-            ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span><span>·</span>` : ""}
-            <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
+            ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span>` : ""}
+            ${_restrictedRecordTag(cur)}
             ${voiceMeta && detailDerivedHtml ? detailDerivedHtml : ""}
           </div>
         </div>
@@ -6199,7 +5862,7 @@ function renderRawStreamPluginWorkspace(ch) {
       </div>
       <div class="detail-foot">
         <span class="ch-foot-meta" title="记录编号：${esc(cur.id)}">${esc(footMetaParts.join(" · "))}</span>
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
+        ${cur.privacy_tier === "local_only" ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>`}
       </div>
     `;
   } else {
@@ -6207,21 +5870,20 @@ function renderRawStreamPluginWorkspace(ch) {
       (STATE.rawStreamQuery || "").trim()
       || (STATE.rawStreamKind && STATE.rawStreamKind !== "all")
       || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
-      || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
     );
     const readiness = _channelReadinessInfo(ch);
     const zhDesc = (!ch.is_plugin && CHANNEL_DESCRIPTIONS_ZH[ch.source]) || ch.description || "点击下方按钮立即拉取本地数据，或打开「设置」查看接入目录与授权说明。";
     rightHtml = rawErr
       ? `<div class="detail-scroll">${_renderRawStreamErrorHtml(ch.source, rawErr, { card: true })}</div>`
       : (hasRawFilters
-          ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类/隐私边界。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
+          ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="${esc(ch.source)}">清空筛选条件</button></div></div></div>`
           : `
       <div class="detail-scroll">
         <section class="md-surface-card ch-empty-card">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <strong style="font-size:15.5px;">${esc(channelDisplayName(ch))} ${esc(readiness.statusLabel)}</strong>
             ${!readiness.ready && !readiness.waiting ? `<span class="chip amber">待配置</span>` : ""}
-            <span class="chip ${ch.default_privacy === "local_only" ? "amber" : "ok"}">${ch.default_privacy === "local_only" ? "默认仅本机私密" : "默认可放行"}</span>
+            ${_channelAgentNotice()}
           </div>
           <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(zhDesc)}</div>
           ${readiness.hint ? `<div style="font-size:12px;color:var(--muted);line-height:1.6;">${esc(readiness.hint)}</div>` : ""}
@@ -6239,7 +5901,6 @@ function renderRawStreamPluginWorkspace(ch) {
     : (items.length
         ? items.map(it => {
             const on = cur && cur.id === it.id && !STATE.showChatConfig;
-            const isAllow = it.privacy_tier !== "local_only";
             const ctx = it.context || {};
             let leftSub = _rawKindLabel(it.kind);
             if (it.source === "clipboard") {
@@ -6268,7 +5929,6 @@ function renderRawStreamPluginWorkspace(ch) {
                 <div class="mid-item ch-mid-row ${on ? "on" : ""} ${isJumpFocus ? "is-jump-focus" : ""}" role="button" tabindex="0" data-action="select-raw-item" data-event-id="${esc(it.id)}">
                   <div class="ch-mid-row-top">
                     <span class="ch-mid-title" title="${esc(rowTitle)}">${esc(rowTitle)}</span>
-                    <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
                   <div class="ch-mid-preview">${esc(_cleanInlineDisplayText((it.body_text || it.url || "").slice(0, 120)))}</div>
                   ${rowDerivedHtml ? `<div class="ch-mid-badges">${rowDerivedHtml}</div>` : ""}
@@ -6290,7 +5950,6 @@ function renderRawStreamPluginWorkspace(ch) {
                   <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;" title="${esc(rowTitle)}">${esc(rowTitle)}</span>
                   <div style="display:flex;align-items:center;gap:5px;flex:none;">
                     ${it.source === "clipboard" ? `<button type="button" class="mid-copy-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>` : ""}
-                    <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
                 </div>
                 ${rowDerivedHtml ? `<div style="width:100%;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${rowDerivedHtml}</div>` : ""}
@@ -6322,15 +5981,6 @@ function renderRawStreamPluginWorkspace(ch) {
     : "";
 
   const isVoiceCh = ch.source === "voice";
-  const voicePrivacyPopHtml = isVoiceCh ? _renderChannelPrivacyFilterPopover({
-    filter: STATE.rawStreamPrivacy || "all",
-    counts: { all: data.total || 0, shareable: data.shareable || 0, local_only: data.local_only || 0 },
-    showCounts: true,
-    isOpen: Boolean(STATE.showRawFilterMenu),
-    toggleAction: "toggle-raw-filter-menu",
-    selectAction: "set-raw-privacy",
-    source: "voice",
-  }) : "";
 
   const midHeadHtml = isVoiceCh
     ? `
@@ -6351,7 +6001,6 @@ function renderRawStreamPluginWorkspace(ch) {
         ${voiceReadiness?.waiting && items.length ? `<div class="mid-head-status ch-cloud-chip" role="status" title="${esc(voiceReadiness.hint)}">${esc(voiceReadiness.hint)}</div>` : ""}
         <div class="ch-search-row">
           <input id="rawStreamSearchInput" data-source="voice" type="text" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索录音标题或转写正文…" />
-          ${voicePrivacyPopHtml}
         </div>
       </div>`
     : `
@@ -6374,11 +6023,6 @@ function renderRawStreamPluginWorkspace(ch) {
           </div>
         ` : ""}
         <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
-        <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-          <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
-          <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
-          <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-        </div>
         ${showKindPills ? `
           <div style="display:flex;gap:5px;flex-wrap:wrap;">
             <button type="button" class="md-chip ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="all">全类型</button>
@@ -6760,6 +6404,9 @@ function _bindWarehouseEvents(host) {
         const w = actEl.dataset.win || "auto";
         STATE.warehouseWindow = (w === "24h" || w === "7d" || w === "30d") ? w : "auto";
         renderWarehouse();
+      } else if (act === "open-local-agents") {
+        if (typeof CONNECT_HUB_STATE !== "undefined") CONNECT_HUB_STATE.tab = "local";
+        switchTab("agents");
       } else if (act === "open-plugins") {
         STATE.pluginsSub = "market";
         switchTab("plugins");
@@ -6852,6 +6499,7 @@ function _warehouseResolveChannel(src) {
       builtin_official: Boolean(pl.builtin_promoted),
       toggleable: false,
       enabled: Boolean(pl.enabled),
+      capture_paused: Boolean(pl.capture_paused),
       ui_views: Array.isArray(pl.ui_views) ? pl.ui_views : ["raw_stream"],
       settings_schema: Array.isArray(pl.settings_schema) ? pl.settings_schema : [],
       actions: Array.isArray(pl.actions) ? pl.actions : [],
@@ -7117,7 +6765,7 @@ function renderWarehouse() {
       if (span - effSpan > 0.4) {
         const filtered = Math.max(0, s.total - s.effective);
         const reasons = [];
-        if (s.local_only > 0) reasons.push(`已排除 ${_whFmtCount(s.local_only)}`);
+        if (s.local_only > 0) reasons.push(`旧版受限记录 ${_whFmtCount(s.local_only)}`);
         if (s.expired > 0) reasons.push(`已过期 ${_whFmtCount(s.expired)}`);
         if (s.filtered_short > 0) reasons.push(`短噪音 ${_whFmtCount(s.filtered_short)}`);
         const idxFlt = _whArcMeta.length;
@@ -7214,7 +6862,6 @@ function renderWarehouse() {
   const subParts = [];
   subParts.push(`本机沉淀 ${esc(_whFmtChars(totalChars))}${booksText ? `（${esc(booksText)}）` : ""}`);
   if (streakDays > 0) subParts.push(`连续 ${esc(String(streakDays))} 天`);
-  subParts.push("100% 仅存本机");
 
   const revalBadgeHtml = STATE.warehouseRevalidating
     ? `<span class="wh-revalidating-badge" aria-live="polite"><span class="wh-revalidating-dot" aria-hidden="true"></span>同步中</span>`
@@ -7235,7 +6882,10 @@ function renderWarehouse() {
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>
         </div>
       </div>
-
+      <aside class="ch-agent-strip" aria-label="采集与使用">
+        ${_channelAgentNotice()}
+        <button type="button" class="md-btn md-btn--text md-btn--compact" data-wh-action="open-local-agents">管理本机 Agent</button>
+      </aside>
       <div class="md-surface-card wh-hero-card ${_whHydratedFromSkeleton ? "is-hydrated" : ""}">
         <div class="wh-sun-grid">
           <div class="wh-viz-col">
@@ -7370,7 +7020,7 @@ function _bindWarehouseConfigEvents() {
       const r = await fetch(`/api/plugins/${encodeURIComponent(pid)}/enable`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ enabled: nextEnabled }),
+        body: JSON.stringify(nextEnabled && btn.dataset.resumeCapture === "1" ? { enabled: true, resume_capture: true } : { enabled: nextEnabled }),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) {
@@ -7384,30 +7034,30 @@ function _bindWarehouseConfigEvents() {
       const res = await _warehouseSyncOne(ch);
       await loadWarehouse(true);
       showToast(res.ok ? "同步完成" : `同步失败：${res.detail || "请检查连接器配置或权限"}`);
-    } else if (act === "toggle-im-session") {
-      const sid = btn.dataset.sessionId || "";
-      const nextAllow = btn.dataset.next === "1";
-      if (!sid) return;
-      const pmap = (((STATE.channels || {}).chat_allowlist || {}).project_map) || {};
-      const existingProj = pmap[sid] || null;
-      const r = await fetch("/api/channels/chat/allowlist", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          session_id: sid,
-          allow: nextAllow,
-          tier: nextAllow ? "shareable" : "local_only",
-          source: src || null,
-          project: existingProj,
-        }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        showToast(`更新会话权限失败：${data.detail || `HTTP ${r.status}`}`);
-        return;
+    } else if (act === "toggle-im-session" || act === "exclude-im-name") {
+      const input = modal.querySelector("#whImExcludeName");
+      const sid = act === "exclude-im-name" ? (input?.value || "").trim() : btn.dataset.sessionId;
+      const excluded = btn.dataset.next !== "1";
+      if (!sid) { input?.focus(); showToast("请填写会话完整名称或编号"); return; }
+      btn.disabled = true;
+      try {
+        const r = await fetch("/api/channels/chat/exclusion", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ session_id: sid, excluded, source: src }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : "未能更新采集范围");
+        if (act === "exclude-im-name" && input) input.value = "";
+        showToast(excluded ? "已添加排除规则，后续不再采集" : "已移除排除规则，旧版受限记录仍受保护");
+        await loadChannels();
+        await loadWarehouse(true);
+        if (STATE.warehouseConfigSource === src) _renderWarehouseConfigModal();
+      } catch (error) {
+        showToast("更新采集范围失败，" + String(error.message || error));
+      } finally {
+        if (btn.isConnected) btn.disabled = false;
       }
-      showToast(nextAllow ? "已开启该会话采集" : "已排除该会话");
-      await loadWarehouse(true);
     } else if (act === "voice-import") {
       const inp = modal.querySelector("#whVoiceUploadInput");
       if (inp) inp.click();
@@ -7721,7 +7371,7 @@ function _browserWarehousePanel(prefix = "whBr") {
             <div class="setup-step-body">点「加载已解压的扩展程序」，选中 <code>dist</code> 文件夹，再回到这里重新检测。无痕窗口不采集。</div>
           </div>
         </div>
-        <p>扩展默认在前台活动满 30 秒后尝试保存快照。点击、滚动和提交事件需要单独开启，仅本机可见。</p>
+        <p>扩展默认在前台活动满 30 秒后尝试保存快照。点击、滚动和提交事件需单独开启。</p>
       </details>
     </section>
     <section id="${prefix}Policy" class="wh-cfg-sec">
@@ -7746,16 +7396,13 @@ function _browserWarehousePanel(prefix = "whBr") {
 function _browserPolicyFields(prefix, config) {
   const action = prefix === "whBr" ? "data-wh-cfg-action" : "data-ch-action";
   return `<fieldset ${config ? "" : "disabled"}>
-    <legend>隐私与历史同步</legend>
+    <legend>采集范围与历史同步</legend>
     <div class="wh-br-domains">
-      <label>屏蔽域名
-        <input type="text" id="${prefix}Blocked" spellcheck="false" autocomplete="off" value="${esc(config?.blocked_domains.join(", ") || "")}">
-      </label>
-      <label>不对 Agent 可见域名
-        <input type="text" id="${prefix}LocalOnly" spellcheck="false" autocomplete="off" value="${esc(config?.local_only_domains.join(", ") || "")}">
+      <label>排除域名
+        <input type="text" id="${prefix}Blocked" spellcheck="false" autocomplete="off" value="${esc([...new Set([...(config?.blocked_domains || []), ...(config?.local_only_domains || [])])].join(", "))}">
       </label>
     </div>
-    <div class="settings-row-s">逗号分隔，含子域名。屏蔽域名直接丢弃，不对 Agent 可见域名仅本机存档；屏蔽优先，仅影响后续采集。</div>
+    <div class="settings-row-s">用逗号分隔。排除后不再采集这些域名及子域名，已采集的记录可以单独撤回。</div>
     <div class="wh-br-options">
       <label><input type="checkbox" id="${prefix}SyncBm" ${config?.sync_bookmarks ? "checked" : ""}>同步书签</label>
       <label><input type="checkbox" id="${prefix}SyncSearch" ${config?.sync_search_queries ? "checked" : ""}>同步搜索词</label>
@@ -7889,13 +7536,15 @@ function _renderWarehouseConfigModal() {
   const isIm = Boolean((ws && (ws.ui_views || []).includes("im_threads")) || (ch && (ch.ui_views || []).includes("im_threads")));
   const canToggleBuiltin = Boolean(ch && ch.toggleable);
   const canTogglePlugin = Boolean(!canToggleBuiltin && ch && ch.is_plugin && ch.plugin_id && !ch.builtin_official);
-  const schema = (ch && Array.isArray(ch.settings_schema)) ? ch.settings_schema : [];
+  const schema = _channelSettingsSchema(ch);
   const cfgObj = (ch && ch.config) || {};
 
   let bodySection = "";
   if (isIm) {
     const alCfg = (STATE.channels && STATE.channels.chat_allowlist) || {};
-    const allowSet = new Set((alCfg.allow_sessions || []).map(x => String(x)));
+    const exclusions = new Set([...(alCfg.exclude_sessions || []),
+      ...Object.keys(alCfg.session_tiers || {}).filter(k => alCfg.session_tiers[k] === "local_only")]);
+    const isExcluded = s => exclusions.has(s.session_id) || exclusions.has(s.session_name);
     const pmap = alCfg.project_map || {};
     const q = (STATE.warehouseImSearch || "").trim().toLowerCase();
     const sessions = ((STATE.channels && STATE.channels.im_sessions) || [])
@@ -7905,17 +7554,30 @@ function _renderWarehouseConfigModal() {
         const disp = _cleanInlineDisplayText(s.session_name) || s.display_name || s.title || s.session_id || "";
         return String(disp).toLowerCase().includes(q) || String(pmap[s.session_id] || s.project || "").toLowerCase().includes(q);
       });
-    const allowedCnt = sessions.filter(s => allowSet.has(s.session_id) || s.privacy_tier !== "local_only").length;
+    const allowedCnt = sessions.filter(s => !isExcluded(s)).length;
     bodySection = `
       <div class="wh-cfg-sec">
         <div class="wh-cfg-sec-hd">
-          <span>参与采集的会话（仅控制采集范围，不展示聊天正文）</span>
+          <span>后续采集的会话</span>
           <span class="muted">已开启 ${allowedCnt} / ${sessions.length}</span>
         </div>
-        <input id="whImSearchInput" type="text" class="wh-cfg-search" value="${esc(STATE.warehouseImSearch || "")}" placeholder="搜索联系人或群聊名称…" />
+        <p class="settings-row-s">关闭后不再采集这个会话，已有记录不变。如需撤回，请在渠道中删除原记录。</p>
+        <div class="wh-im-exclude">
+          <input id="whImExcludeName" type="text" maxlength="256" aria-label="排除会话名称或编号" placeholder="会话完整名称或编号" autocomplete="off" />
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="exclude-im-name">添加排除</button>
+        </div>
+        <p class="settings-row-s">同名会话会一并排除。要只排除一个会话，请用下方的开关。</p>
+        ${exclusions.size ? `<details class="wh-im-rules">
+          <summary>已排除 ${fmtNum(exclusions.size)} 项</summary>
+          ${[...exclusions].map(key => `<div class="wh-im-row">
+            <span>${esc(key)}</span><button type="button" class="md-btn md-btn--text md-btn--compact"
+              data-wh-cfg-action="toggle-im-session" data-session-id="${esc(key)}" data-next="1"
+              aria-label="移除排除规则 ${esc(key)}">移除</button></div>`).join("")}
+        </details>` : ""}
+        <input id="whImSearchInput" type="search" class="wh-cfg-search" aria-label="搜索联系人或群聊" value="${esc(STATE.warehouseImSearch || "")}" placeholder="搜索联系人或群聊名称…" />
         <div class="wh-im-allow-list">
           ${sessions.length ? sessions.slice(0, 60).map(s => {
-            const on = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
+            const on = !isExcluded(s);
             const sName = _cleanInlineDisplayText(s.session_name) || s.display_name || s.title || s.session_id;
             const proj = pmap[s.session_id] || s.project || "";
             const kindLbl = s.is_group ? "群聊" : "私聊";
@@ -7925,7 +7587,7 @@ function _renderWarehouseConfigModal() {
                   <div class="wh-im-name">${esc(sName)}</div>
                   <div class="wh-im-meta">${kindLbl} · ${Number(s.message_count || 0)} 条${proj ? ` · ${esc(proj)}` : ""}</div>
                 </div>
-                <button type="button" class="md-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-wh-cfg-action="toggle-im-session" data-session-id="${esc(s.session_id)}" data-next="${on ? "0" : "1"}" aria-label="切换 ${esc(sName)} 会话采集"></button>
+                ${exclusions.has(s.session_name) ? `<span class="muted">已按名称排除</span>` : `<button type="button" class="md-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-wh-cfg-action="toggle-im-session" data-session-id="${esc(s.session_id)}" data-next="${on ? "0" : "1"}" aria-label="采集 ${esc(sName)} 的后续消息"></button>`}
               </div>`;
           }).join("") : `<div class="muted" style="padding:12px 0;text-align:center;">暂无匹配的会话</div>`}
           ${sessions.length > 60 ? `<div class="muted" style="padding:8px 2px 2px;font-size:11.5px;text-align:center;">已展示前 60 个会话（共 ${sessions.length} 个），可输入关键词筛选</div>` : ""}
@@ -8102,7 +7764,7 @@ function _renderWarehouseConfigModal() {
         <div class="settings-row">
           <div>
             <div class="settings-row-t">后台自动增量同步</div>
-            <div class="settings-row-s">已索引内容全部保存在本机数据库，符合隐私边界的有效 Context 将按需供 Agent 召回。</div>
+            <div class="settings-row-s">采集开启时，后台会自动同步新记录。关闭后保留已采集记录。</div>
           </div>
         </div>
       </div>`;
@@ -8118,11 +7780,12 @@ function _renderWarehouseConfigModal() {
         ${canToggleBuiltin ? `
           <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-builtin" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="开启或暂停采集"></button>
         ` : (canTogglePlugin ? `
-          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="启用或暂停连接器"></button>
+          ${ch.capture_paused ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-next="1" data-resume-capture="1">恢复采集</button>` : `<button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="启用或暂停连接器"></button>`}
         ` : "")}
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="sync-one" data-source="${esc(src)}">立即同步</button>
       </div>
     </div>
+    ${_channelAgentNotice()}
     ${src === "browser" ? "" : `<div class="wh-cfg-kpis">
       <div class="wh-cfg-kv"><div class="wh-cfg-k">有效 Context</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.effective : 0))} 条</div></div>
       <div class="wh-cfg-kv"><div class="wh-cfg-k">原始入仓</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.total : 0))} 条</div></div>

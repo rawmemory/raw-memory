@@ -2675,7 +2675,6 @@ function _collectUnifiedConnectors() {
           builtinOfficialSources.add(src);
         }
         const mode = mod.consumption_mode || _defaultConsumptionModeFor(src);
-        const effPriv = mod.effective_privacy || mod.default_privacy || "shareable";
         out.push({
           id: `official:${src}`,
           origin: "official",
@@ -2695,9 +2694,6 @@ function _collectUnifiedConnectors() {
           disclaimer: "",
           source_namespace: src,
           icon: mod.icon || src,
-          default_privacy: mod.default_privacy || "shareable",
-          effective_privacy: effPriv,
-          privacy_override: mod.privacy_override || null,
           consumption_mode: mode,
           health: healthBySrc[src] || null,
           installed: true,
@@ -2738,9 +2734,6 @@ function _collectUnifiedConnectors() {
           disclaimer: "",
           source_namespace: ch.source,
           icon: ch.icon || ch.source,
-          default_privacy: ch.default_privacy || "shareable",
-          effective_privacy: ch.effective_privacy || ch.default_privacy || "shareable",
-          privacy_override: null,
           consumption_mode: mode,
           health: healthBySrc[ch.source] || null,
           installed: true,
@@ -2771,8 +2764,6 @@ function _collectUnifiedConnectors() {
     const instSha = String((inst && inst.sha256) || "").trim().toLowerCase();
     const mktSha = String((mkt && mkt.sha256) || "").trim().toLowerCase();
     const shaVerified = Boolean(inst && instSha && (!mktSha || instSha === mktSha));
-    const defaultPriv = (inst && inst.default_privacy) || (mkt && mkt.default_privacy) || "local_only";
-    const effPriv = (inst && (inst.effective_privacy || inst.default_privacy)) || defaultPriv;
     const mode = (inst && inst.consumption_mode && !(inst.schema_version === 1 && inst.consumption_mode === "narrative" && _defaultConsumptionModeFor(ns) !== "narrative"))
       ? inst.consumption_mode
       : ((mkt && mkt.consumption_mode) || _defaultConsumptionModeFor(ns));
@@ -2788,14 +2779,12 @@ function _collectUnifiedConnectors() {
       disclaimer: (inst && inst.disclaimer) || (mkt && mkt.disclaimer) || "",
       source_namespace: ns,
       icon: (inst && inst.icon) || (mkt && mkt.icon) || "plug",
-      default_privacy: defaultPriv,
-      effective_privacy: effPriv,
-      privacy_override: (inst && inst.privacy_override) || null,
       consumption_mode: mode,
       health: ns ? (healthBySrc[ns] || null) : null,
       ui_views: (inst && inst.ui_views) || (mkt && mkt.ui_views) || ["raw_stream"],
       installed: Boolean(inst),
       enabled: Boolean(inst && inst.enabled),
+      capture_paused: Boolean(inst && inst.capture_paused),
       counts_total: inst ? ((inst.counts || {}).total || 0) : 0,
       collector_name: null,
       has_update: hasUpdate,
@@ -2912,38 +2901,18 @@ async function installPluginFromUrl(urlOverride, expectedSha256) {
   }
 }
 
-async function togglePluginEnabled(pluginId, enabled) {
+async function togglePluginEnabled(pluginId, enabled, paused = false) {
   try {
     const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/enable`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify(enabled && paused ? { enabled, resume_capture: true } : { enabled }),
     });
-    if (!res.ok) throw new Error("更新状态失败");
+    if (!res.ok) { const data = await res.json().catch(() => ({})); throw new Error(typeof data.detail === "string" ? data.detail : "更新状态失败"); }
     await reloadAll(false);
     showToast(enabled ? "已启用该连接器" : "已停用该连接器");
   } catch (err) {
     showToast(String(err.message || err));
-  }
-}
-
-async function togglePluginPrivacy(pluginId, nextTier) {
-  const tier = nextTier === "shareable" ? "shareable" : "local_only";
-  try {
-    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/privacy`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ privacy_tier: tier, apply_existing: true }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "更新可见范围失败");
-    await reloadAll(false);
-    await loadContextHealthForPlugins();
-    const upd = Number(data.updated_events || 0);
-    const suffix = upd > 0 ? ` · 已同步更新 ${fmtNum(upd)} 条历史记录` : "";
-    showToast((tier === "shareable" ? "已允许 AI 读取该数据源" : "已设为仅本机可见") + suffix);
-  } catch (err) {
-    showToast("切换可见范围失败：" + String((err && err.message) || err));
   }
 }
 
@@ -3290,10 +3259,7 @@ function _bindPluginsEvents(host) {
       triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.namespace || "", btn);
     } else if (act === "toggle-enabled") {
       ev.stopPropagation();
-      togglePluginEnabled(btn.dataset.pluginId || "", btn.dataset.enabled === "1");
-    } else if (act === "toggle-privacy") {
-      ev.stopPropagation();
-      togglePluginPrivacy(btn.dataset.pluginId || "", btn.dataset.nextTier || "local_only");
+      togglePluginEnabled(btn.dataset.pluginId || "", btn.dataset.enabled === "1", btn.dataset.resumeCapture === "1");
     } else if (act === "toggle-daemon") {
       togglePluginDaemon(btn.dataset.pluginId || "", btn.dataset.start === "1");
     } else if (act === "validate-dir") {
@@ -3348,8 +3314,9 @@ function _cleanPluginDesc(raw) {
     .replace(/`?\bdev\.github\b`?(?:\s*数据源)?/gi, "GitHub 开发记录")
     .replace(/`?\bnotes\.obsidian\b`?(?:\s*数据源)?/gi, "Obsidian 笔记数据")
     .replace(/零硬编码\s*Token/gi, "本地授权，不存储明文密钥")
-    .replace(/`?\blocal_only\b`?/gi, "仅本机")
-    .replace(/`?\bshareable\b`?/gi, "允许 AI 读取")
+    .replace(/(?:并|，)?默认\s*`?local_only`?(?:\s*(?:保存于本机|保护隐私))?/gi, "")
+    .replace(/`?\blocal_only\b`?/gi, "旧版受限记录")
+    .replace(/`?\bshareable\b`?/gi, "本机 Agent 可用")
     .replace(/`?\bredacted\b`?/gi, "脱敏共享")
     .replace(/\s{2,}/g, " ")
     .trim();
@@ -3508,8 +3475,6 @@ function renderPlugins() {
     if (detailItem) {
       const isOff = detailItem.origin === "official";
       const ds = detailItem.daemon_status || {};
-      const detailPriv = detailItem.effective_privacy || detailItem.default_privacy || "local_only";
-      const detailShareable = detailPriv !== "local_only";
       const syncAct = (detailItem.actions || []).find(a => a.id === "sync" || a.id === "sync_now") || (detailItem.actions || [])[0] || null;
       const detailDisplayName = _formatPluginDisplayName(detailItem);
       const detailFunnelHtml = _renderPluginContextFunnelHtml(detailItem);
@@ -3549,8 +3514,8 @@ function renderPlugins() {
                   })() : ""}
               ` : (detailItem.installed ? `
                 <label class="md-switch-wrap" title="启用或停用该连接器">
-                  <span>${detailItem.enabled ? "已启用" : "已停用"}</span>
-                  <button type="button" class="md-switch ${detailItem.enabled ? "on" : ""}" role="switch" aria-checked="${detailItem.enabled ? "true" : "false"}" data-pl-action="toggle-enabled" data-plugin-id="${esc(detailItem.id)}" data-enabled="${detailItem.enabled ? "0" : "1"}"></button>
+                  <span>${detailItem.capture_paused ? "已暂停，手动恢复后本机 Agent 可使用新记录" : (detailItem.enabled ? "已启用" : "已停用")}</span>
+                  <button type="button" class="md-switch ${detailItem.enabled ? "on" : ""}" role="switch" aria-checked="${detailItem.enabled ? "true" : "false"}" data-pl-action="toggle-enabled" data-resume-capture="${detailItem.capture_paused ? "1" : "0"}" aria-label="${detailItem.capture_paused ? "恢复采集" : "启用或停用连接器"}" data-plugin-id="${esc(detailItem.id)}" data-enabled="${detailItem.enabled ? "0" : "1"}"></button>
                 </label>
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
                 ${detailItem.enabled ? ((Array.isArray(detailItem.ui_views) && detailItem.ui_views.length > 0 && detailItem.ui_views.every(v => v === "status_only"))
@@ -3631,9 +3596,6 @@ function renderPlugins() {
           const communityItems = filtered.filter(x => x.origin === "community");
           const renderCard = (item) => {
             const isOff = item.origin === "official";
-            const effPriv = item.effective_privacy || item.default_privacy || "local_only";
-            const isLocalOnly = effPriv === "local_only";
-            const isShareable = !isLocalOnly;
             const ds = item.daemon_status || {};
             const hasLastRunErr = Boolean(item.installed && item.last_run && item.last_run.ok === false);
             const cardStateCls = hasLastRunErr ? "is-warn" : (item.enabled ? "connected" : "");
@@ -3657,7 +3619,7 @@ function renderPlugins() {
                             ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled ? "true" : "false"}" data-pl-action="toggle-builtin" data-source="${esc(item.source_namespace)}" data-enabled="${item.enabled ? "0" : "1"}" title="一键开启或关闭该内置官方模块"></button>`
                             : `<span class="chip mono">内置</span>`)
                         : (item.installed
-                            ? `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>`
+                            ? item.capture_paused ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-enabled" data-enabled="1" data-resume-capture="1" data-plugin-id="${esc(item.id)}" aria-label="恢复 ${esc(item.name || item.id)} 的采集，已连接的本机 Agent 可使用新记录">恢复采集</button>` : `<button type="button" class="md-switch ${item.enabled ? "on" : ""}" role="switch" aria-checked="${item.enabled}" data-pl-action="toggle-enabled" data-plugin-id="${esc(item.id)}" data-enabled="${item.enabled ? "0" : "1"}" title="启用或停用连接器"></button>`
                             : `<span class="chip mono">v${esc(item.version)}</span>`)}
                     </div>
                   </div>
@@ -3705,7 +3667,7 @@ function renderPlugins() {
                     <span class="origin-badge first-party">官方</span>
                     <span class="chip tnum">${fmtNum(officialItems.length)}</span>
                   </div>
-                  <div class="pl-section-sub">基于系统原生接口、开放标准与本地文件直读，开箱即用、无需安装卸载；关闭后零后台同步开销。</div>
+                  <div class="pl-section-sub">开启采集后，手动连接的本机 Agent 可使用新记录。关闭后停止后台同步，已有记录可单独撤回。</div>
                 </div>
                 <div class="agent-grid">${officialItems.map(renderCard).join("")}</div>
               </section>
@@ -3720,7 +3682,7 @@ function renderPlugins() {
                     <span class="origin-badge community">社区</span>
                     <span class="chip tnum">${fmtNum(communityItems.length)}</span>
                   </div>
-                  <div class="pl-section-sub">由开源社区独立维护的外置扩展包，保持 SHA-256 完整性校验与独立进程沙箱边界，采集开关即隐私边界。</div>
+                  <div class="pl-section-sub">社区独立维护的连接器。启用前请核对来源和采集范围，手动连接的本机 Agent 可使用新记录。</div>
                 </div>
                 <div class="agent-grid">${communityItems.map(renderCard).join("")}</div>
               </section>
@@ -3744,7 +3706,7 @@ function renderPlugins() {
         content: { title: "标题", text: "正文内容", tags: ["demo"] },
         context: { path: "demo.md" },
         provenance: { connector: "my-connector-id", source_id: "note:demo.md" },
-        privacy: { tier: "local_only" }
+        privacy: { tier: "shareable", device_bound: true }
       }]
     }, null, 2);
 
@@ -3872,21 +3834,6 @@ function setConnectorSurface(surf) {
   renderChannels();
 }
 
-async function toggleConnectorFeedPrivacy(targetId, surface, nextTier) {
-  try {
-    const res = await fetch("/api/channels/chat/feed/privacy", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_id: targetId, surface, tier: nextTier }),
-    });
-    if (!res.ok) throw new Error("切换隐私状态失败");
-    showToast(nextTier === "shareable" ? "已放行给 Agent 可见" : "已切回仅本机私密");
-    await loadConnectorFeeds(STATE.selectedChannel);
-  } catch (err) {
-    showToast(String(err.message || err));
-  }
-}
-
 async function deleteConnectorFeed(targetId) {
   try {
     const res = await fetch("/api/channels/chat/feed/" + encodeURIComponent(targetId), { method: "DELETE" });
@@ -3899,26 +3846,43 @@ async function deleteConnectorFeed(targetId) {
   }
 }
 
-async function promoteConnectorFeedToMemory(title, body, targetType, privacyTier) {
+async function promoteConnectorFeedToMemory(title, body, targetType, evidenceIds) {
+  if (!evidenceIds.length || evidenceIds.some(id => !id)) {
+    showToast("原文引用不完整，请刷新后再试");
+    return;
+  }
+  if (evidenceIds.length > 32) {
+    showToast("文章超过 32 个片段，暂不能整篇存为记忆");
+    return;
+  }
+  if (body.length > 32000) {
+    showToast("文章超出 32,000 字，暂不能整篇存为记忆");
+    return;
+  }
   try {
-    const res = await fetch("/api/timeline/memory/create", {
+    const res = await fetch("/api/channels/chat/distill", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        target_type: targetType || "fact",
-        title: (title || "阅读笔记").slice(0, 180),
-        body: (body || "").slice(0, 8000),
-        scope: "global",
-        privacy_tier: privacyTier || "shareable",
-        tags: ["连接器沉淀"],
+        items: [{
+          target_type: targetType,
+          title: (title || "阅读笔记").slice(0, 180),
+          body,
+          scope: "global",
+          evidence_ids: evidenceIds,
+          tags: ["连接器沉淀"],
+        }],
+        mark_episodes_curated: false,
       }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "沉淀失败");
-    showToast("已沉淀为正式记忆并同步到「今天」时间流");
+    if (!res.ok || data.created_count !== 1) {
+      throw new Error(typeof data.detail === "string" ? data.detail : "请核对原文与引用");
+    }
+    showToast("已存为记忆，可回看原文");
     await loadTimeline();
   } catch (err) {
-    showToast("沉淀失败：" + String(err.message || err));
+    showToast("未能保存记忆，" + String(err.message || err));
   }
 }
 
@@ -3930,7 +3894,9 @@ function promoteSelectedConnectorFeed(targetId, surface) {
   const title = obj.title || obj.author || "内容笔记";
   const body = obj.text || "";
   const kind = surface === "articles" ? "episode_note" : "fact";
-  promoteConnectorFeedToMemory(title, body, kind, obj.privacy_tier === "shareable" ? "shareable" : "local_only");
+  if (obj.privacy_tier === "local_only") { showToast("原文包含旧版受限记录，请改选其他内容"); return; }
+  const refs = surface === "articles" ? (obj.event_ids || []) : [obj.id];
+  return promoteConnectorFeedToMemory(title, body, kind, refs);
 }
 
 // ==================== Global ⌘K Floating Command & Memory Palette ====================
@@ -4022,8 +3988,9 @@ function jumpCmdK(idx) {
 function copyCmdKForAgent(idx) {
   const it = STATE.cmdkItems[idx];
   if (!it) return;
+  if (it.privacy_tier !== "shareable") { showToast("受保护的原文不能作为 Agent 上下文复制"); return; }
   const text = `[${it.kind}] ${it.title}\n(${it.subtitle})\n\n${it.body}`;
-  copyTextVal(text, it.privacy_tier === "local_only" ? "已复制到剪贴板（注意：该条原属仅本机私密）" : "已复制为 Agent 可用上下文");
+  copyTextVal(text, "已复制为 Agent 可用上下文");
 }
 
 function _bindCmdKEvents(box) {
@@ -4083,7 +4050,7 @@ function renderCmdK() {
     <div class="cmdk-preview">
       <div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-          <span class="chip ${sel.privacy_tier === "shareable" ? "ok" : "amber"}">${esc(sel.group)} · ${esc(privacyLabel(sel.privacy_tier))}</span>
+          <span class="chip">${esc(sel.group)}</span>${sel.privacy_tier === "local_only" ? `<span class="chip amber">旧版受限记录</span>` : ""}
           <span class="mono" style="font-size:11px;color:var(--muted);">${esc(fmtTimeShort(sel.t_ms))}</span>
         </div>
         <div style="font-size:14px;font-weight:650;margin-bottom:8px;">${esc(selTitle)}</div>
@@ -4092,7 +4059,7 @@ function renderCmdK() {
           : `<div style="font-size:12.5px;color:var(--fg-2);line-height:1.6;white-space:pre-wrap;word-break:break-word;">${esc(selBodyStr)}</div>`}
       </div>
       <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:16px;padding-top:10px;border-top:1px solid var(--md-sys-color-outline-variant);">
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-cmdk-action="copy" data-idx="${STATE.cmdkSelectedIdx}">复制给 Agent ⌘↵</button>
+        ${sel.privacy_tier === "shareable" ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-cmdk-action="copy" data-idx="${STATE.cmdkSelectedIdx}">复制给 Agent ⌘↵</button>` : ""}
         <button type="button" class="md-btn md-btn--filled md-btn--compact" data-cmdk-action="jump" data-idx="${STATE.cmdkSelectedIdx}">前往查看 ↵</button>
       </div>
     </div>

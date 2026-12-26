@@ -420,8 +420,11 @@ def test_privacy_promote_ai_session_cascade_and_memory_annotate_guards(tmp_path:
         "/api/channels/ai_chat/session/privacy",
         json={"session_id": "ai_sess_priv", "tier": "local_only"},
     )
-    assert rev.status_code == 200
-    assert rev.json()["updated"] == 2
+    assert rev.status_code == 410
+    assert len(store.list_memories(agent=True)) == 1
+    path = "/api/channels/ai_chat/session/ai_sess_priv"
+    assert client.delete(path, params={"expected_count": 1}).status_code == 409
+    assert client.delete(path, params={"expected_count": 2}).json()["deleted"] == 2
     assert store.list_memories(agent=True) == []
 
     # 3. REC-100: Editing only title via /api/timeline/memory/annotate preserves project, scope, and expires_at
@@ -533,13 +536,16 @@ def test_im_source_isolation_merge_safety_and_vault_attachment_policy(tmp_path: 
     assert len(msgs_a["items"]) == 1
     assert msgs_a["items"][0]["id"] == a1_id
 
-    # Allowlisting im.alpha must NOT touch im.beta
+    # A stale write or an ambiguous project map may not affect a second source.
     r_al = client.post(
         "/api/channels/chat/allowlist",
         json={"session_id": "shared_room", "allow": True, "tier": "shareable", "source": "im.alpha"},
     )
-    assert r_al.status_code == 200
-    assert store.get_raw(a1_id, agent=False)["privacy"]["tier"] == "shareable"
+    assert r_al.status_code == 410
+    assert client.post("/api/channels/chat/project", json={
+        "session_ids": ["shared_room"], "source": "im.alpha", "project": "only-a",
+    }).status_code == 409
+    assert store.get_raw(a1_id, agent=False)["privacy"]["tier"] == "local_only"
     assert store.get_raw(b1_id, agent=False)["privacy"]["tier"] == "local_only"
 
     # Merging merge_src -> shared_room in im.alpha preserves a2 (100s apart + evidence-referenced) AND keeps it local_only!

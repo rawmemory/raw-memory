@@ -92,7 +92,7 @@ def test_rec276_shared_primitives_css_and_js_hygiene() -> None:
         assert token in css, f"Missing REC-276/271 CSS primitive: {token}"
 
 
-def test_rec271_chat_allowlist_clear_project_and_preserve_redacted(tmp_path: Path) -> None:
+def test_rec271_chat_project_never_unlocks_protected_history(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub"
     store = HubStore(hub_dir)
     ts = now_ms()
@@ -120,22 +120,12 @@ def test_rec271_chat_allowlist_clear_project_and_preserve_redacted(tmp_path: Pat
 
     client = TestClient(create_workbench_app(hub_dir, enable_plugin_scheduler=False))
 
-    # 1. Bind new project with redacted tier -> updates raw_events, episodes, replaces stale anchor
-    r1 = client.post(
-        "/api/channels/chat/allowlist",
-        json={
-            "session_id": "sess_1",
-            "allow": True,
-            "project": "beta-proj",
-            "clear_project": False,
-            "tier": "redacted",
-            "source": "chat.sample",
-        },
-    )
+    # Project edits cannot upgrade a restricted record.
+    change = {"session_ids": ["sess_1"], "source": "chat.sample", "project": "beta-proj"}
+    r1 = client.post("/api/channels/chat/project", json=change)
     assert r1.status_code == 200, r1.text
-    d1 = r1.json()
-    assert d1["allowlist"]["project_map"]["sess_1"] == "beta-proj"
-    assert d1["allowlist"]["session_tiers"]["sess_1"] == "redacted"
+    assert r1.json()["updated_messages"] == 1
+    assert client.get("/api/channels/status").json()["chat_allowlist"]["project_map"]["sess_1"] == "beta-proj"
     with store._tx(False) as conn:
         row = conn.execute("SELECT project, privacy_tier, event_json FROM raw_events WHERE id=?", (raw_id,)).fetchone()
         ep = conn.execute("SELECT project FROM episodes WHERE id=?", ("ep_1",)).fetchone()
@@ -146,27 +136,17 @@ def test_rec271_chat_allowlist_clear_project_and_preserve_redacted(tmp_path: Pat
             ).fetchall()
         ]
     assert row["project"] == "beta-proj"
-    assert row["privacy_tier"] == "redacted"
+    assert row["privacy_tier"] == "local_only"
+    assert json.loads(row["event_json"])["privacy"]["tier"] == "local_only"
     assert json.loads(row["event_json"])["project"] == "beta-proj"
     assert ep["project"] == "beta-proj"
     assert anchors == ["project:beta-proj"]
 
-    # 2. Clear project while keeping allow=True & tier="redacted" -> clears DB + anchors + project_map without escalating tier
-    r2 = client.post(
-        "/api/channels/chat/allowlist",
-        json={
-            "session_id": "sess_1",
-            "allow": True,
-            "project": None,
-            "clear_project": True,
-            "tier": "redacted",
-            "source": "chat.sample",
-        },
-    )
+    # Clearing is explicit. Mixed project + grant requests leave both unchanged.
+    assert client.post("/api/channels/chat/project", json={**change, "allow": True}).status_code == 422
+    r2 = client.post("/api/channels/chat/project", json={**change, "project": None})
     assert r2.status_code == 200, r2.text
-    d2 = r2.json()
-    assert "sess_1" not in d2["allowlist"]["project_map"]
-    assert d2["allowlist"]["session_tiers"]["sess_1"] == "redacted"
+    assert "sess_1" not in client.get("/api/channels/status").json()["chat_allowlist"]["project_map"]
     with store._tx(False) as conn:
         row2 = conn.execute("SELECT project, privacy_tier, event_json FROM raw_events WHERE id=?", (raw_id,)).fetchone()
         ep2 = conn.execute("SELECT project FROM episodes WHERE id=?", ("ep_1",)).fetchone()
@@ -174,7 +154,7 @@ def test_rec271_chat_allowlist_clear_project_and_preserve_redacted(tmp_path: Pat
             "SELECT anchor FROM event_anchors WHERE event_id=? AND anchor LIKE 'project:%'", (raw_id,)
         ).fetchall()
     assert row2["project"] is None
-    assert row2["privacy_tier"] == "redacted"
+    assert row2["privacy_tier"] == "local_only"
     assert "project" not in json.loads(row2["event_json"])
     assert ep2["project"] is None
     assert anchors2 == []
@@ -253,7 +233,7 @@ const dom = new JSDOM(payload.html, {
       if (u.includes('/api/channels/chat/session/sess_2/messages')) {
         return ok({
           items: [
-            { id: 'msg_r1', actor: 'Partner', text: 'Redacted partner note.', t_start: now - 8000, privacy_tier: 'shareable' },
+            { id: 'msg_r1', actor: 'Partner', text: 'Redacted partner note.', t_start: now - 8000, privacy_tier: 'redacted' },
           ],
         });
       }
@@ -264,7 +244,7 @@ const dom = new JSDOM(payload.html, {
           articles: [{ id: 'art_1', surface: 'articles', account_name: 'Digest', title: 'Design Notes', text: 'Article body text', char_count: 420, chunk_count: 2, t_start: now - 3000, privacy_tier: 'shareable' }],
         });
       }
-      if (u === '/api/channels/chat/allowlist') {
+      if (u === '/api/channels/chat/project') {
         win.__allowPosts.push(body);
         return ok({ ok: true });
       }
@@ -296,18 +276,13 @@ async function run() {
   const midHead = chTab.querySelector('.mid-head.ch-rail-head');
   const segCountInRail = midHead ? midHead.querySelectorAll('.md-seg').length : -1;
   const batchBarInitiallyHidden = !chTab.querySelector('.ch-batch-bar');
-  const hasCompactSearchRow = Boolean(midHead && midHead.querySelector('.ch-search-row #imSessionSearchInput') && midHead.querySelector('.ch-search-row .ch-filter-btn'));
+  const hasCompactSearchRow = Boolean(midHead && midHead.querySelector(".ch-search-row #imSessionSearchInput"));
 
-  // Toggle privacy popover and filter to shareable -> only sess_2 remains
-  const filterBtn = chTab.querySelector('[data-ch-action="toggle-im-filter-menu"]');
-  const filterHasPopup = filterBtn.getAttribute('aria-haspopup') === 'menu';
-  filterBtn.click();
-  const filterMenuOpen = Boolean(chTab.querySelector('.ch-filter-pop'));
-  const filterItemRole = chTab.querySelector('.ch-filter-pop [data-filter="shareable"]')?.getAttribute('role') || '';
-  chTab.querySelector('[data-ch-action="set-im-filter"][data-filter="shareable"]').click();
-  const shareableSessionCount = chTab.querySelectorAll('#imMidList .mid-item').length;
-  chTab.querySelector('[data-ch-action="toggle-im-filter-menu"]').click();
-  chTab.querySelector('[data-ch-action="set-im-filter"][data-filter="all"]').click();
+  const oldControls = chTab.querySelectorAll('[data-ch-action="toggle-im-filter-menu"],[data-ch-action="toggle-im-allow"]').length;
+  const allSessionCount = chTab.querySelectorAll('#imMidList .mid-item').length;
+  const protectedRow = chTab.querySelector('article[data-msg-id="msg_2"]');
+  const protectedReadOnly = Boolean(protectedRow && protectedRow.textContent.includes('旧版受限记录')
+    && !protectedRow.querySelector('[data-ch-action="promote-im-msg"]'));
 
   // Toggle batch mode from header icon button (button[role=checkbox], zero nested <input>)
   chTab.querySelector('[data-ch-action="toggle-batch-mode"]').click();
@@ -336,7 +311,7 @@ async function run() {
   chTab.querySelector('[data-ch-action="save-im-proj-inline"]').click();
   await new Promise((r) => setTimeout(r, 80));
 
-  // Single message hover actions: copy & promote (fail-closed: local_only session overrides shareable msg & cross-connector collision)
+  // Copy and promote cite the selected original without requesting new access.
   chTab.querySelector('[data-ch-action="copy-im-msg"][data-msg-id="msg_1"]').click();
   chTab.querySelector('[data-ch-action="promote-im-msg"][data-msg-id="msg_1"]').click();
   await new Promise((r) => setTimeout(r, 80));
@@ -355,7 +330,7 @@ async function run() {
   chTab.querySelector('[data-ch-action="toggle-merge-im"]').click();
   const mergeBarVisible = Boolean(chTab.querySelector('.ch-inline-bar'));
 
-  // Open redacted session (sess_2): clearing project sends clear_project=true & preserves tier='redacted'; promote sends redacted
+  // Project edits on redacted messages leave the effective tier to the server.
   chTab.querySelector('#imMidList [data-session-id="sess_2"]').click();
   await new Promise((r) => setTimeout(r, 120));
   chTab.querySelector('.ch-proj-pill[data-ch-action="start-im-proj-edit"]').click();
@@ -378,10 +353,7 @@ async function run() {
     segCountInRail,
     batchBarInitiallyHidden,
     hasCompactSearchRow,
-    filterHasPopup,
-    filterMenuOpen,
-    filterItemRole,
-    shareableSessionCount,
+    oldControls, allSessionCount, protectedReadOnly,
     batchBarOpen,
     batchUsesCheckboxButton,
     batchHasNestedInput,
@@ -413,10 +385,9 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["segCountInRail"] == 1
     assert out["batchBarInitiallyHidden"] is True
     assert out["hasCompactSearchRow"] is True
-    assert out["filterHasPopup"] is True
-    assert out["filterMenuOpen"] is True
-    assert out["filterItemRole"] == "menuitemradio"
-    assert out["shareableSessionCount"] == 1
+    assert out["oldControls"] == 0
+    assert out["allSessionCount"] == 2
+    assert out["protectedReadOnly"] is True
     assert out["batchBarOpen"] is True
     assert out["batchUsesCheckboxButton"] is True
     assert out["batchHasNestedInput"] is False
@@ -428,31 +399,17 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["projEditOpened"] is True
     assert out["imeSkippedSubmit"] is True
     assert out["allowPosts"] == [
-        {
-            "session_id": "sess_1",
-            "allow": False,
-            "project": "beta-proj",
-            "clear_project": False,
-            "tier": "local_only",
-            "source": "chat.sample",
-        },
-        {
-            "session_id": "sess_2",
-            "allow": True,
-            "project": None,
-            "clear_project": True,
-            "tier": "redacted",
-            "source": "chat.sample",
-        },
+        {"session_ids": ["sess_1"], "project": "beta-proj", "source": "chat.sample"},
+        {"session_ids": ["sess_2"], "project": None, "source": "chat.sample"},
     ]
     assert out["copied"][0] == "Let us ship PR1 first."
     assert len(out["promotePosts"]) == 2
     assert out["promotePosts"][0]["event_id"] == "msg_1"
-    assert out["promotePosts"][0]["privacy_tier"] == "local_only"
+    assert "privacy_tier" not in out["promotePosts"][0]
     assert out["promotePosts"][0]["project"] == "alpha-proj"
     assert "2" in out["derivedTextAfterPromote"]
     assert out["promotePosts"][1]["event_id"] == "msg_r1"
-    assert out["promotePosts"][1]["privacy_tier"] == "redacted"
+    assert "privacy_tier" not in out["promotePosts"][1]
     assert out["deleteHiddenInitially"] is True
     assert out["detailMoreVisible"] is True
     assert out["menuClosedAfterCopy"] is True

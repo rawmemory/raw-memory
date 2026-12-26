@@ -200,12 +200,13 @@ def test_rec274_clipcontext_collections_sidecar_live_update_and_star_api(tmp_pat
     resp_b = client.get("/api/channels/source/clipboard/events?saved=saved&board=Research").json()
     assert len(resp_b["items"]) == 1 and resp_b["items"][0]["id"] == saved_item["id"]
 
-    # 3b. Manual local_only privacy MUST survive a subsequent collections.json metadata update (CRITICAL fail-closed)
+    # Simulate an existing protected item. Retired switches cannot override it on later imports.
+    store.update_raw_privacy(saved_item["id"], "local_only", lock=True)
     priv_r = client.post(
         "/api/channels/source/event/privacy",
         json={"event_id": saved_item["id"], "tier": "local_only"},
     )
-    assert priv_r.status_code == 200
+    assert priv_r.status_code == 410
     collections_path.write_text(
         json.dumps(
             {

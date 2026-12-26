@@ -1874,7 +1874,7 @@ const dom = new JSDOM(data.html, {
     drawerHasSpeakerMe: drawerText.includes('我'),
     drawerHasSpeakerAi: drawerText.includes('AI'),
     drawerHasChannelCn: drawerText.includes('AI 对话'),
-    drawerHasLocalOnlyCn: drawerText.includes('仅本机'),
+    drawerHasLocalOnlyCn: drawerText.includes('旧版受限记录') && !drawerText.includes('仅本机'),
     drawerHasQuote: drawerText.includes('我只想原地看原话'),
     hasJumpDialogueBtn,
     hasOpenAtlasBtn,
