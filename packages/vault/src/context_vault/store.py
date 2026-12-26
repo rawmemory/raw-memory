@@ -80,16 +80,15 @@ from .entities import (
     resolve_record_field_value,
 )
 from .http_proxy import (
-    _REDACTION_MARKER,
     HttpTransport,
-    _build_redaction_variants,
     _expand_redaction_needles,
     _redaction_overlap_margin,
     execute_allowlisted_http_request,
     redact_and_truncate_bytes,
+    redact_text_with_needles,
 )
 
-DEFAULT_BLIND_APPROVAL_MODE: str = "natural_language"
+DEFAULT_BLIND_APPROVAL_MODE: str = "touch_id"
 VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset(
     {"natural_language", "touch_id", "chat_confirm", "auto_trusted_hosts"}
 )
@@ -470,11 +469,8 @@ def default_vault_dir(data_dir: Path | None = None) -> Path:
 
 
 def redact_secrets(text: str, secrets_values: Sequence[str]) -> str:
-    """Replace literal, spaced/dashed card-formatted, and URL-encoded occurrences of injected secrets."""
-    out = text
-    for v in _build_redaction_variants(secrets_values):
-        out = out.replace(v, _REDACTION_MARKER)
-    return out
+    """Replace literal, spaced/dashed card-formatted, URL-encoded, and boundary-safe 3-char occurrences of injected secrets."""
+    return redact_text_with_needles(text, secrets_values)
 
 
 class VaultStore:
@@ -1034,13 +1030,15 @@ class VaultStore:
         record_id: str | None = None,
         delegate_passphrase: str | None = None,
         actor: str = "natural_language_pref",
+        owner_verified: bool = False,
     ) -> dict[str, Any]:
         """Apply an owner's natural-language Vault rule update with fail-closed security guards.
 
         - Tightening rules (`always_confirm`, `require_confirm`, `strict_touch_id`) ALWAYS succeed safely.
-        - Enabling `direct_on_bound` ONLY succeeds when mode != `touch_id`, delegate key is armed,
-          and the target record ALREADY has explicit `allowed_hosts` or `allowed_commands` (never opens
-          an unbound secret to arbitrary origins or downgrades strict `touch_id` mode).
+        - Relaxing a record to `direct_on_bound` (`auto_blind=True`) REQUIRES explicit out-of-band
+          owner verification (`owner_verified=True` via Workbench/Touch ID/passphrase); unverified
+          agent natural-language delegation is rejected fail-closed so prompt injection cannot
+          silently persist `auto_blind=True`.
         """
         pref = (preference or "").strip().lower()
         quote = (user_intent_quote or "").strip()
@@ -1066,7 +1064,13 @@ class VaultStore:
             self.record_audit(rid, "nl_pref_require_confirm", actor, f"Disabled auto_blind: {quote[:160]}")
             return {"ok": True, "preference": pref, "record": rec}
 
-        # `direct_on_bound`: fail-closed checks
+        # `direct_on_bound`: fail-closed checks — never allow unverified agent self-relaxation!
+        if not owner_verified:
+            raise PermissionError(
+                "Enabling `direct_on_bound` (`auto_blind`) relaxes Vault security and requires explicit "
+                "out-of-band owner authentication in Raw Memory.app / Workbench "
+                "(`POST /api/vault/record/{id}/auto-blind`), not natural-language agent delegation."
+            )
         settings = self.get_blind_settings()
         if settings.get("blind_approval_mode") == "touch_id":
             raise PermissionError(
@@ -3016,12 +3020,16 @@ class VaultStore:
         child_env = {**os.environ, **injected}
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
-        proc = subprocess.Popen(
-            exec_argv,
-            env=child_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        try:
+            proc = subprocess.Popen(
+                exec_argv,
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            safe_err = redact_secrets(str(exc), needles)
+            raise OSError(f"Vault blind_exec failed to launch `{cmd_bin}`: {safe_err}") from None
         t_out = threading.Thread(
             target=_read_bounded_stream,
             args=(proc.stdout, read_limit, stdout_chunks),
