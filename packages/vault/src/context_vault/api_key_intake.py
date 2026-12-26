@@ -41,6 +41,7 @@ from context_hub.privacy import (
 
 from .crypto import VaultAuthError, normalize_secret_value, zeroize_bytes
 from .entities import canonicalize_origin, mask_api_key_preview, normalize_allowed_hosts
+from .http_proxy import _expand_redaction_needles
 from .store import VaultStore, redact_secrets
 
 DEFAULT_PROPOSAL_TTL_SEC = 45
@@ -1113,6 +1114,7 @@ class ApiKeyProposalBroker:
         # Perform SQLite/HMAC dedup checks outside the RAM broker lock
         if master_key is not None and to_check:
             sec_str = ""
+            all_secrets = [item[1] for item in to_check if item[1]]
             try:
                 for pid, sec_str, svc, hosts, login_url, prop_alias in to_check:
                     dedup = self.vault.find_api_key_dedup(
@@ -1137,8 +1139,22 @@ class ApiKeyProposalBroker:
                             entry.existing_record_id = dedup["existing_record_id"]
                             entry.existing_record_label = dedup["existing_record_label"]
                             entry.matching_records = list(dedup["matching_records"])
+            except KeyError as exc:
+                raw_msg = str(exc.args[0]) if exc.args else str(exc)
+                needles = _expand_redaction_needles({f"k{i}": s for i, s in enumerate(all_secrets)})
+                safe_msg = redact_secrets(raw_msg, needles) if needles else raw_msg
+                raise KeyError(safe_msg) from None
+            except (VaultAuthError, ValueError, PermissionError) as exc:
+                needles = _expand_redaction_needles({f"k{i}": s for i, s in enumerate(all_secrets)})
+                safe_msg = redact_secrets(str(exc), needles) if needles else str(exc)
+                raise type(exc)(safe_msg) from None
+            except Exception as exc:  # noqa: BLE001
+                needles = _expand_redaction_needles({f"k{i}": s for i, s in enumerate(all_secrets)})
+                safe_msg = redact_secrets(str(exc), needles) if needles else str(exc)
+                raise RuntimeError(f"Failed to deduplicate API key proposals: {safe_msg}") from None
             finally:
                 sec_str = ""
+                all_secrets.clear()
                 to_check.clear()
 
         with self._lock:

@@ -21,7 +21,6 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote as url_quote
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -80,7 +79,15 @@ from .entities import (
     resolve_field_tier,
     resolve_record_field_value,
 )
-from .http_proxy import HttpTransport, execute_allowlisted_http_request
+from .http_proxy import (
+    _REDACTION_MARKER,
+    HttpTransport,
+    _build_redaction_variants,
+    _expand_redaction_needles,
+    _redaction_overlap_margin,
+    execute_allowlisted_http_request,
+    redact_and_truncate_bytes,
+)
 
 DEFAULT_BLIND_APPROVAL_MODE: str = "natural_language"
 VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset(
@@ -89,6 +96,9 @@ VALID_BLIND_APPROVAL_MODES: frozenset[str] = frozenset(
 DEFAULT_EXEC_TIMEOUT_SEC: float = 30.0
 MIN_EXEC_TIMEOUT_SEC: float = 1.0
 MAX_EXEC_TIMEOUT_SEC: float = 120.0
+DEFAULT_EXEC_MAX_OUTPUT_BYTES: int = 64 * 1024
+MIN_EXEC_MAX_OUTPUT_BYTES: int = 1024
+MAX_EXEC_MAX_OUTPUT_BYTES: int = 1024 * 1024
 
 _EXEC_ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _BLOCKED_EXEC_ENV_NAMES: frozenset[str] = frozenset(
@@ -462,24 +472,8 @@ def default_vault_dir(data_dir: Path | None = None) -> Path:
 def redact_secrets(text: str, secrets_values: Sequence[str]) -> str:
     """Replace literal, spaced/dashed card-formatted, and URL-encoded occurrences of injected secrets."""
     out = text
-    variants: set[str] = set()
-    for raw in secrets_values:
-        val = str(raw or "")
-        if len(val) < 4:
-            continue
-        variants.add(val)
-        encoded = url_quote(val, safe="")
-        if encoded != val and len(encoded) >= 4:
-            variants.add(encoded)
-        # Also scrub digit-only & 4-digit grouped card number variants (e.g. "4242 4242 4242 9876")
-        digits = re.sub(r"\D+", "", val)
-        if len(digits) >= 12:
-            variants.add(digits)
-            groups = [digits[i : i + 4] for i in range(0, len(digits), 4)]
-            variants.add(" ".join(groups))
-            variants.add("-".join(groups))
-    for v in sorted(variants, key=len, reverse=True):
-        out = out.replace(v, "***VAULT_REDACTED***")
+    for v in _build_redaction_variants(secrets_values):
+        out = out.replace(v, _REDACTION_MARKER)
     return out
 
 
@@ -2915,6 +2909,7 @@ class VaultStore:
         actor: str = "agent",
         require_allowlist: bool = True,
         timeout_seconds: float = DEFAULT_EXEC_TIMEOUT_SEC,
+        max_output_bytes: int = DEFAULT_EXEC_MAX_OUTPUT_BYTES,
     ) -> dict[str, Any]:
         """Inject decrypted vault secrets into a subprocess env and redact any echo from output."""
         if not command:
@@ -2926,10 +2921,13 @@ class VaultStore:
         ]
         cmd_bin = Path(command[0]).name
         eff_timeout = max(MIN_EXEC_TIMEOUT_SEC, min(float(timeout_seconds), MAX_EXEC_TIMEOUT_SEC))
+        eff_cap = max(
+            MIN_EXEC_MAX_OUTPUT_BYTES,
+            min(int(max_output_bytes), MAX_EXEC_MAX_OUTPUT_BYTES),
+        )
         key = self.unlock_key(passphrase)
         now = now_ms()
         injected: dict[str, str] = {}
-        secret_values: list[str] = []
         resolved_executable: str | None = None
 
         with self._tx(True) as conn:
@@ -2983,7 +2981,6 @@ class VaultStore:
                     raise KeyError(f"Field '{field}' not present in vault record {rid}")
                 val = str(payload[field])
                 injected[env_name] = val
-                secret_values.append(val)
                 self._audit(
                     conn,
                     rid,
@@ -2993,25 +2990,84 @@ class VaultStore:
                     now,
                 )
 
+        needles = _expand_redaction_needles(injected)
+        overlap_margin = _redaction_overlap_margin(needles)
+        read_limit = eff_cap + overlap_margin + 1
+
+        def _read_bounded_stream(stream: Any, limit: int, chunks: list[bytes]) -> None:
+            collected = 0
+            try:
+                while True:
+                    chunk = stream.read(8192)
+                    if not chunk:
+                        break
+                    remaining = limit - collected
+                    if remaining > 0:
+                        piece = chunk[:remaining]
+                        chunks.append(piece)
+                        collected += len(piece)
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                with suppress(Exception):
+                    stream.close()
+
         exec_argv = [resolved_executable or command[0], *command[1:]]
         child_env = {**os.environ, **injected}
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        proc = subprocess.Popen(
+            exec_argv,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        t_out = threading.Thread(
+            target=_read_bounded_stream,
+            args=(proc.stdout, read_limit, stdout_chunks),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_read_bounded_stream,
+            args=(proc.stderr, read_limit, stderr_chunks),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+        deadline = time.monotonic() + eff_timeout
         try:
-            proc = subprocess.run(
-                exec_argv,
-                env=child_env,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=eff_timeout,
-            )
+            proc.wait(timeout=eff_timeout)
         except subprocess.TimeoutExpired:
+            with suppress(Exception):
+                proc.kill()
+            with suppress(Exception):
+                proc.wait(timeout=5.0)
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
             raise TimeoutError(
                 f"Vault blind_exec command `{cmd_bin}` timed out after {eff_timeout:.0f}s"
             ) from None
+        rem_wait = max(0.5, deadline - time.monotonic())
+        t_out.join(timeout=rem_wait)
+        t_err.join(timeout=rem_wait)
+
+        stdout_text, stdout_truncated = redact_and_truncate_bytes(
+            b"".join(list(stdout_chunks)),
+            cap=eff_cap,
+            needles=needles,
+        )
+        stderr_text, stderr_truncated = redact_and_truncate_bytes(
+            b"".join(list(stderr_chunks)),
+            cap=eff_cap,
+            needles=needles,
+        )
         return {
             "returncode": proc.returncode,
-            "stdout": redact_secrets(proc.stdout, secret_values),
-            "stderr": redact_secrets(proc.stderr, secret_values),
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "truncated": stdout_truncated or stderr_truncated,
             "injected_env_vars": sorted(injected.keys()),
         }
 
