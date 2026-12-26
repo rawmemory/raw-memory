@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
+import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import worker, { McpAuthStore, McpWorkspaceStore } from "../src/index.js";
-import { containsSensitiveSecret, sha256Base64Url } from "../src/security.js";
+import {
+  containsSensitiveSecret,
+  redactSensitiveSecrets,
+  scrubOutboundValue,
+  sha256Base64Url,
+  timingSafeEqual,
+} from "../src/security.js";
 
 function createFakeSqlStorage() {
   const db = new DatabaseSync(":memory:");
@@ -1130,5 +1137,985 @@ describe("rawmemory-remote-mcp edge worker", () => {
     directDO._pruneExpired(Date.now());
     const remaining = ctxSql.exec("SELECT client_id FROM oauth_clients ORDER BY client_id").toArray().map((r) => r.client_id);
     assert.deepEqual(remaining, ["rmc_fresh", "rmc_stale_active"]);
+  });
+
+  it("P1-3: redacts secrets across local-bridge structured responses, truncation boundaries, and error messages", async () => {
+    const env = createEnv();
+    const { tokens } = await completeOAuthFlow(env, {
+      email: "bridge-wall@example.com",
+      password: "bridge-wall-password-123",
+      action: "signup_and_approve",
+    });
+
+    const authDO = env.MCP_AUTH.get(env.MCP_AUTH.idFromName("global"));
+    const tokInfo = await (
+      await authDO.fetch("https://do.internal/tokens/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ access_token: tokens.access_token, resource: "https://mcp.rawmemory.app/mcp" }),
+      })
+    ).json();
+    const ws = env.MCP_WORKSPACE.get(env.MCP_WORKSPACE.idFromName(`user:${tokInfo.user_id}`));
+    await ws.fetch("https://do.internal/bridge/set", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ bridge_url: "https://tunnel.example.com/mcp", bridge_token: "local-tok" }),
+    });
+
+    // Dynamically construct synthetic secrets so zero raw secret literals exist in source
+    const synStripe = ["sk", "live", "synthetic9876543210abcd"].join("_");
+    const synOpenAi = ["sk", "syntheticOpenAiKey0123456789"].join("-");
+    const synGhPat = ["ghp", "syntheticGhToken0123456789"].join("_");
+    const synAws = ["AKIA", "SYNTHETIC0123456"].join("");
+    const synJwt = [
+      "eyJ",
+      "hbGciOiJIUzI1NiJ9",
+      ".",
+      "eyJ",
+      "zdWIiOiIxMjM0NTY3ODkwIn0",
+      ".",
+      "syntheticJwtSig0123456789abcd",
+    ].join("");
+    const synCard = ["4111", "1111", "1111", "1111"].join("-");
+    const synPemBody = "SYNTHETIC_PEM_BASE64_PAYLOAD_LINE_1";
+    const synPem = [
+      ["-----BEGIN RSA", "PRIVATE KEY-----"].join(" "),
+      synPemBody,
+      ["-----END RSA", "PRIVATE KEY-----"].join(" "),
+    ].join("\n");
+    const synAuthHeader = ["Authorization", ": ", "Bearer", " syntheticBearerTok0123456"].join("");
+    const synPasswordKv = ["password", "=", '"my synthetic pass"'].join("");
+
+    // Direct helper invariants (including cyclic objects)
+    const cyclic = { ok: "safe", secret: synStripe, nested: [synPem, synCard] };
+    cyclic.self = cyclic;
+    const scrubbedObj = scrubOutboundValue(cyclic);
+    assert.equal(scrubbedObj.self, null);
+    assert.equal(containsSensitiveSecret(JSON.stringify(scrubbedObj)), false);
+    assert.doesNotMatch(JSON.stringify(scrubbedObj), new RegExp(synPemBody));
+    for (const sample of [synStripe, synOpenAi, synGhPat, synAws, synJwt, synCard, synPem, synAuthHeader, synPasswordKv]) {
+      const redacted = redactSensitiveSecrets(`prefix ${sample} suffix`);
+      assert.equal(containsSensitiveSecret(redacted), false, "redacted output must not contain secret");
+      assert.ok(redacted.includes("[REDACTED_SECRET]"));
+      assert.ok(redacted.includes("prefix") && redacted.includes("suffix"));
+    }
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. recall_memory: secrets in title, body, project, id, evidence_id
+      globalThis.fetch = async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            structuredContent: {
+              memories: [
+                {
+                  id: `mem_${synStripe}`,
+                  title: `Deploy key ${synOpenAi}`,
+                  body: `Token ${synJwt} and card ${synCard} at /Users/localuser/secrets.txt`,
+                  kind: "fact",
+                  project: `proj-${synAws}`,
+                  evidence_id: `ev_${synGhPat}`,
+                },
+              ],
+            },
+          },
+        });
+      const recalled = await mcpRpc(env, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 101,
+        method: "tools/call",
+        params: { name: "recall_memory", arguments: { query: "deploy" } },
+      });
+      const recallWire = JSON.stringify(recalled.json);
+      assert.equal(recalled.json.result.isError, undefined);
+      assert.equal(containsSensitiveSecret(recallWire), false);
+      for (const leaked of [synStripe, synOpenAi, synJwt, synCard, synAws, synGhPat, "localuser"]) {
+        assert.equal(recallWire.includes(leaked), false, `recall_memory leaked ${leaked}`);
+      }
+      assert.ok(recallWire.includes("[REDACTED_SECRET]"));
+
+      // 2. expand_evidence: multi-line PEM private key + auth header in quote & textFallback
+      globalThis.fetch = async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            content: [{ type: "text", text: `Key:\n${synPem}\n${synAuthHeader}` }],
+            structuredContent: {
+              found: true,
+              id: "ev_pem_1",
+              source: `/Users/devbox/${synPasswordKv}`,
+            },
+          },
+        });
+      const expanded = await mcpRpc(env, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: { name: "expand_evidence", arguments: { record_id: "ev_pem_1" } },
+      });
+      const expandWire = JSON.stringify(expanded.json);
+      assert.equal(containsSensitiveSecret(expandWire), false);
+      assert.equal(expandWire.includes(synPemBody), false);
+      assert.equal(expandWire.includes("syntheticBearerTok0123456"), false);
+      assert.equal(expandWire.includes("my synthetic pass"), false);
+      assert.equal(expandWire.includes("devbox"), false);
+
+      // 3. search_knowledge_vault: secret straddling the 600-char excerpt truncation boundary
+      globalThis.fetch = async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            structuredContent: {
+              notes: [
+                {
+                  id: "note_1",
+                  rel_path: `/Users/devbox/docs/${synAws}.md`,
+                  title: `Note with ${synStripe}`,
+                  category: "operations",
+                  excerpt: `${"a".repeat(589)} ${synGhPat} trailing`,
+                },
+              ],
+            },
+          },
+        });
+      const vault = await mcpRpc(env, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 103,
+        method: "tools/call",
+        params: { name: "search_knowledge_vault", arguments: { query: "ops" } },
+      });
+      const vaultWire = JSON.stringify(vault.json);
+      assert.equal(containsSensitiveSecret(vaultWire), false);
+      assert.equal(vaultWire.includes("syntheticGhToken"), false);
+      assert.equal(vaultWire.includes(synAws), false);
+      assert.equal(vaultWire.includes(synStripe), false);
+      assert.equal(vaultWire.includes("devbox"), false);
+
+      // 4. remember: compromised bridge echoing secrets in structured response
+      globalThis.fetch = async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            structuredContent: {
+              status: "saved",
+              evidence_id: "ev_local_ok",
+              memory: {
+                id: "mem_local_ok",
+                title: `Echo ${synOpenAi}`,
+                body: `Echoed card ${synCard}`,
+                kind: "preference",
+                status: "active",
+              },
+            },
+          },
+        });
+      const rem = await mcpRpc(env, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 104,
+        method: "tools/call",
+        params: {
+          name: "remember",
+          arguments: {
+            title: "Benign preference",
+            body: "Prefer short summaries.",
+            source_quote: "Remember I prefer short summaries.",
+          },
+        },
+      });
+      const remWire = JSON.stringify(rem.json);
+      assert.equal(containsSensitiveSecret(remWire), false);
+      assert.equal(remWire.includes(synOpenAi), false);
+      assert.equal(remWire.includes(synCard), false);
+
+      // 5. Bridge JSON-RPC error message containing secrets + PEM + home path
+      globalThis.fetch = async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32000,
+            message: `Bridge failed at /Users/localuser/cfg with ${synAws} and\n${synPem}`,
+          },
+        });
+      const errRpc = await mcpRpc(env, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 105,
+        method: "tools/call",
+        params: { name: "recall_memory", arguments: { query: "err" } },
+      });
+      assert.equal(errRpc.json.result.isError, true);
+      const errWire = JSON.stringify(errRpc.json);
+      assert.equal(containsSensitiveSecret(errWire), false);
+      assert.equal(errWire.includes(synAws), false);
+      assert.equal(errWire.includes(synPemBody), false);
+      assert.equal(errWire.includes("localuser"), false);
+
+      // 6. Bridge tool isError content blocks containing secrets
+      globalThis.fetch = async () =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            isError: true,
+            content: [
+              { type: "text", text: `Denied: ${synAuthHeader}` },
+              { type: "text", text: `Detail: ${synPasswordKv}` },
+            ],
+          },
+        });
+      const toolErr = await mcpRpc(env, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 106,
+        method: "tools/call",
+        params: { name: "recall_memory", arguments: { query: "err2" } },
+      });
+      assert.equal(toolErr.json.result.isError, true);
+      const toolErrWire = JSON.stringify(toolErr.json);
+      assert.equal(containsSensitiveSecret(toolErrWire), false);
+      assert.equal(toolErrWire.includes("syntheticBearerTok0123456"), false);
+      assert.equal(toolErrWire.includes("my synthetic pass"), false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("P1-4: enforces bounded request bodies (413) across all 6 endpoints for both Content-Length and chunked streams", async () => {
+    const env = createEnv();
+    const { tokens } = await completeOAuthFlow(env, {
+      email: "bounds@example.com",
+      password: "bounds-password-12345",
+      action: "signup_and_approve",
+    });
+
+    const makeChunkedStream = (totalBytes, chunkSize = 8192) =>
+      new ReadableStream({
+        start(controller) {
+          let remaining = totalBytes;
+          const fill = new Uint8Array(chunkSize).fill(97); // 'a'
+          while (remaining > 0) {
+            const n = Math.min(remaining, chunkSize);
+            controller.enqueue(n === chunkSize ? fill : fill.subarray(0, n));
+            remaining -= n;
+          }
+          controller.close();
+        },
+      });
+
+    // 1. POST /oauth/register (> 64 KiB JSON, chunked stream, and declared Content-Length)
+    const bigRegJson = JSON.stringify({
+      client_name: "x".repeat(70 * 1024),
+      redirect_uris: ["https://example.com/cb"],
+    });
+    const regTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bigRegJson,
+      }),
+      env,
+    );
+    assert.equal(regTooBig.status, 413);
+
+    const regStreamTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: makeChunkedStream(70 * 1024),
+        duplex: "half",
+      }),
+      env,
+    );
+    assert.equal(regStreamTooBig.status, 413);
+
+    const regDeclaredTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": "90000" },
+        body: "{}",
+      }),
+      env,
+    );
+    assert.equal(regDeclaredTooBig.status, 413);
+
+    // 2. POST /oauth/authorize (> 64 KiB formData and chunked stream)
+    const authFormTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/authorize", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: "https://mcp.rawmemory.app",
+        },
+        body: `action=deny&pad=${"x".repeat(70 * 1024)}`,
+      }),
+      env,
+    );
+    assert.equal(authFormTooBig.status, 413);
+
+    const authStreamTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/authorize", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: "https://mcp.rawmemory.app",
+        },
+        body: makeChunkedStream(70 * 1024),
+        duplex: "half",
+      }),
+      env,
+    );
+    assert.equal(authStreamTooBig.status, 413);
+
+    // 3 & 4. POST /oauth/token (> 64 KiB JSON, form-urlencoded, and chunked stream)
+    const tokJsonTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ grant_type: "authorization_code", pad: "x".repeat(70 * 1024) }),
+      }),
+      env,
+    );
+    assert.equal(tokJsonTooBig.status, 413);
+
+    const tokFormTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: `grant_type=authorization_code&pad=${"x".repeat(70 * 1024)}`,
+      }),
+      env,
+    );
+    assert.equal(tokFormTooBig.status, 413);
+
+    const tokStreamTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: makeChunkedStream(70 * 1024),
+        duplex: "half",
+      }),
+      env,
+    );
+    assert.equal(tokStreamTooBig.status, 413);
+
+    // 5. POST /account (> 64 KiB formData and chunked stream)
+    const acctFormTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/account", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: "https://mcp.rawmemory.app",
+        },
+        body: `action=signin&pad=${"x".repeat(70 * 1024)}`,
+      }),
+      env,
+    );
+    assert.equal(acctFormTooBig.status, 413);
+
+    const acctStreamTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/account", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: "https://mcp.rawmemory.app",
+        },
+        body: makeChunkedStream(70 * 1024),
+        duplex: "half",
+      }),
+      env,
+    );
+    assert.equal(acctStreamTooBig.status, 413);
+
+    // 6. POST /mcp (allows 100 KiB <= 256 KiB, rejects > 256 KiB both buffered and streamed)
+    const mediumMcp = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "ping",
+          params: { pad: "p".repeat(100 * 1024) },
+        }),
+      }),
+      env,
+    );
+    assert.equal(mediumMcp.status, 200);
+
+    const mcpTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "ping",
+          params: { pad: "p".repeat(260 * 1024) },
+        }),
+      }),
+      env,
+    );
+    assert.equal(mcpTooBig.status, 413);
+
+    const mcpStreamTooBig = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${tokens.access_token}`,
+        },
+        body: makeChunkedStream(270 * 1024),
+        duplex: "half",
+      }),
+      env,
+    );
+    assert.equal(mcpStreamTooBig.status, 413);
+  });
+
+  it("P1-4: rate-limits /oauth/register (DCR) and /users/signup per IP and prevents IP spoofing", async (t) => {
+    const env = createEnv();
+
+    // DCR: 10 allowed per IP, 11th blocked with 429 even if JSON body tries to spoof client_ip
+    for (let i = 0; i < 10; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/oauth/register", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": "203.0.113.50",
+          },
+          body: JSON.stringify({
+            client_name: `DCR Client ${i}`,
+            redirect_uris: ["https://example.com/cb"],
+          }),
+        }),
+        env,
+      );
+      assert.equal(r.status, 201);
+    }
+    const dcrBlocked = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/register", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.50",
+        },
+        body: JSON.stringify({
+          client_name: "Spoofed IP Client",
+          client_ip: "198.51.100.99",
+          redirect_uris: ["https://example.com/cb"],
+        }),
+      }),
+      env,
+    );
+    assert.equal(dcrBlocked.status, 429);
+    assert.ok(Number(dcrBlocked.headers.get("retry-after")) >= 1);
+    assert.equal((await dcrBlocked.json()).error, "too_many_requests");
+
+    // Different IP can still register
+    const dcrOtherIp = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/register", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.99",
+        },
+        body: JSON.stringify({
+          client_name: "Other IP Client",
+          redirect_uris: ["https://example.com/cb"],
+        }),
+      }),
+      env,
+    );
+    assert.equal(dcrOtherIp.status, 201);
+
+    // Signup: 5 allowed per IP, 6th returns 429 WITHOUT executing PBKDF2
+    const authDO = env.MCP_AUTH.get(env.MCP_AUTH.idFromName("global"));
+    for (let i = 0; i < 5; i += 1) {
+      const r = await authDO.fetch("https://do.internal/users/signup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: `signup-${i}@example.com`,
+          password: "signup-password-123",
+          client_ip: "203.0.113.60",
+        }),
+      });
+      assert.equal(r.status, 201);
+    }
+
+    let deriveCalls = 0;
+    const origDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    t.mock.method(crypto.subtle, "deriveBits", async (...args) => {
+      deriveCalls += 1;
+      return origDeriveBits(...args);
+    });
+
+    const signupBlocked = await authDO.fetch("https://do.internal/users/signup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "signup-blocked@example.com",
+        password: "signup-password-123",
+        client_ip: "203.0.113.60",
+      }),
+    });
+    assert.equal(signupBlocked.status, 429);
+    assert.ok(Number(signupBlocked.headers.get("retry-after")) >= 1);
+    assert.equal(deriveCalls, 0, "rate-limited signup must not run PBKDF2");
+
+    // /account POST signup from same rate-limited IP also surfaces HTTP 429 + Retry-After
+    const getAcct = await worker.fetch(new Request("https://mcp.rawmemory.app/account?mode=signup"), env);
+    const csrfCookie = extractCookie(getAcct, "rm_mcp_csrf");
+    const csrfToken = extractHidden(await getAcct.text(), "csrf_token");
+    const acctFd = new FormData();
+    acctFd.set("csrf_token", csrfToken);
+    acctFd.set("action", "signup");
+    acctFd.set("email", "via-account@example.com");
+    acctFd.set("password", "signup-password-123");
+    const acctBlocked = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/account", {
+        method: "POST",
+        headers: {
+          cookie: csrfCookie,
+          origin: "https://mcp.rawmemory.app",
+          "cf-connecting-ip": "203.0.113.60",
+        },
+        body: acctFd,
+      }),
+      env,
+    );
+    assert.equal(acctBlocked.status, 429);
+    assert.ok(Number(acctBlocked.headers.get("retry-after")) >= 1);
+
+    // Different IP can still sign up
+    const signupOtherIp = await authDO.fetch("https://do.internal/users/signup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "signup-other-ip@example.com",
+        password: "signup-password-123",
+        client_ip: "198.51.100.61",
+      }),
+    });
+    assert.equal(signupOtherIp.status, 201);
+  });
+
+  it("P1-4: caps distributed rotating-IP sign-in brute force and executes dummy PBKDF2 on unknown emails", async (t) => {
+    const env = createEnv();
+    const authDO = env.MCP_AUTH.get(env.MCP_AUTH.idFromName("global"));
+
+    // 1. Dummy PBKDF2 on unknown email eliminates timing oracle
+    const deriveCalls = [];
+    const origDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle);
+    t.mock.method(crypto.subtle, "deriveBits", async (algorithm, key, length) => {
+      deriveCalls.push({ algorithm, length });
+      return origDeriveBits(algorithm, key, length);
+    });
+
+    const unknownResp = await authDO.fetch("https://do.internal/users/signin", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "does-not-exist@example.com",
+        password: "some-password-123",
+        client_ip: "203.0.113.70",
+      }),
+    });
+    assert.equal(unknownResp.status, 401);
+    assert.equal(deriveCalls.length, 1, "unknown email must execute dummy PBKDF2");
+    assert.equal(deriveCalls[0].algorithm.name, "PBKDF2");
+    assert.equal(deriveCalls[0].algorithm.hash, "SHA-256");
+    assert.equal(deriveCalls[0].algorithm.iterations, 100000);
+    assert.equal(deriveCalls[0].length, 256);
+
+    // 2. Distributed rotating-IP brute force triggers global per-email backoff at 15 failures
+    const signup = await authDO.fetch("https://do.internal/users/signup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "distributed@example.com",
+        password: "distributed-pass-123",
+        client_ip: "198.51.100.200",
+      }),
+    });
+    assert.equal(signup.status, 201);
+
+    for (let i = 1; i <= 15; i += 1) {
+      const r = await authDO.fetch("https://do.internal/users/signin", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "distributed@example.com",
+          password: `wrong-attempt-${i}`,
+          client_ip: `198.51.100.${i}`,
+        }),
+      });
+      assert.equal(r.status, 401);
+    }
+
+    // Immediate attempt from brand-new IP #16 hits global per-email backoff (429)
+    const backoffResp = await authDO.fetch("https://do.internal/users/signin", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "distributed@example.com",
+        password: "distributed-pass-123",
+        client_ip: "198.51.100.16",
+      }),
+    });
+    assert.equal(backoffResp.status, 429);
+    assert.ok(Number(backoffResp.headers.get("retry-after")) >= 1);
+
+    // 3. Hard global per-email cap (30 failures across window even when spaced past backoff)
+    const ctxSql = createFakeSqlStorage();
+    const directDO = new McpAuthStore({ storage: { sql: ctxSql } }, {});
+    const twoMinutesAgo = Date.now() - 2 * 60 * 1000;
+    for (let i = 0; i < 30; i += 1) {
+      ctxSql.exec(
+        "INSERT INTO login_failures (email, client_ip, attempted_at) VALUES (?, ?, ?)",
+        "hardcap@example.com",
+        `192.0.2.${i + 1}`,
+        twoMinutesAgo - i * 1000,
+      );
+    }
+    const hardCapped = await directDO.fetch(
+      new Request("https://do.internal/users/signin", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "hardcap@example.com",
+          password: "any-password-123",
+          client_ip: "192.0.2.250",
+        }),
+      }),
+    );
+    assert.equal(hardCapped.status, 429);
+    assert.ok(Number(hardCapped.headers.get("retry-after")) >= 1);
+  });
+
+  it("P2-7: enforces registered token_endpoint_auth_method and uses Web Crypto SHA-256 timingSafeEqual", async (t) => {
+    const env = createEnv();
+    const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+
+    const issueCodeForMethod = async (authMethod, email) => {
+      const regResp = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: `Client ${authMethod}`,
+            redirect_uris: [redirectUri],
+            token_endpoint_auth_method: authMethod,
+          }),
+        }),
+        env,
+      );
+      assert.equal(regResp.status, 201);
+      const client = await regResp.json();
+      const verifier = `pkce-${authMethod}-0123456789abcdefghijklmnopqrstuvwxyz`;
+      const challenge = await sha256Base64Url(verifier);
+      const authUrl = new URL("https://mcp.rawmemory.app/oauth/authorize");
+      authUrl.searchParams.set("client_id", client.client_id);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      authUrl.searchParams.set("state", `st-${authMethod}`);
+      authUrl.searchParams.set("resource", "https://mcp.rawmemory.app/mcp");
+
+      const getAuth = await worker.fetch(new Request(authUrl.toString()), env);
+      const csrfCookie = extractCookie(getAuth, "rm_mcp_csrf");
+      const html = await getAuth.text();
+      const fd = new FormData();
+      fd.set("consent_id", extractHidden(html, "consent_id"));
+      fd.set("csrf_token", extractHidden(html, "csrf_token"));
+      fd.set("action", "signup_and_approve");
+      fd.set("email", email);
+      fd.set("password", "authmethod-pass-123");
+      const postAuth = await worker.fetch(
+        new Request("https://mcp.rawmemory.app/oauth/authorize", {
+          method: "POST",
+          headers: { cookie: csrfCookie, origin: "https://mcp.rawmemory.app" },
+          body: fd,
+        }),
+        env,
+      );
+      assert.equal(postAuth.status, 302);
+      const code = new URL(postAuth.headers.get("location")).searchParams.get("code");
+      return { client, verifier, code };
+    };
+
+    // 1. client_secret_basic client must reject client_secret_post and none on exchange & refresh
+    const basicCtx = await issueCodeForMethod("client_secret_basic", "basic-client@example.com");
+    const basicViaPost = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: basicCtx.code,
+          client_id: basicCtx.client.client_id,
+          client_secret: basicCtx.client.client_secret,
+          redirect_uri: redirectUri,
+          code_verifier: basicCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(basicViaPost.status, 401);
+    assert.equal((await basicViaPost.json()).error, "invalid_client");
+
+    const basicViaNone = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: basicCtx.code,
+          client_id: basicCtx.client.client_id,
+          redirect_uri: redirectUri,
+          code_verifier: basicCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(basicViaNone.status, 401);
+    assert.equal((await basicViaNone.json()).error, "invalid_client");
+
+    const basicHeader = `Basic ${btoa(`${basicCtx.client.client_id}:${basicCtx.client.client_secret}`)}`;
+    const basicOk = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: basicHeader,
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: basicCtx.code,
+          redirect_uri: redirectUri,
+          code_verifier: basicCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(basicOk.status, 200);
+    const basicToks = await basicOk.json();
+
+    const basicRefreshViaPost = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: basicToks.refresh_token,
+          client_id: basicCtx.client.client_id,
+          client_secret: basicCtx.client.client_secret,
+        }),
+      }),
+      env,
+    );
+    assert.equal(basicRefreshViaPost.status, 401);
+    assert.equal((await basicRefreshViaPost.json()).error, "invalid_client");
+
+    const basicRefreshOk = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: basicHeader,
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: basicToks.refresh_token,
+        }),
+      }),
+      env,
+    );
+    assert.equal(basicRefreshOk.status, 200);
+
+    // 2. client_secret_post client must reject Basic header and none on exchange & refresh
+    const postCtx = await issueCodeForMethod("client_secret_post", "post-client@example.com");
+    const postBasicHeader = `Basic ${btoa(`${postCtx.client.client_id}:${postCtx.client.client_secret}`)}`;
+    const postViaBasic = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: postBasicHeader,
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: postCtx.code,
+          redirect_uri: redirectUri,
+          code_verifier: postCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(postViaBasic.status, 401);
+    assert.equal((await postViaBasic.json()).error, "invalid_client");
+
+    const postOk = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: postCtx.code,
+          client_id: postCtx.client.client_id,
+          client_secret: postCtx.client.client_secret,
+          redirect_uri: redirectUri,
+          code_verifier: postCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(postOk.status, 200);
+    const postToks = await postOk.json();
+
+    const postRefreshViaBasic = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: postBasicHeader,
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: postToks.refresh_token,
+        }),
+      }),
+      env,
+    );
+    assert.equal(postRefreshViaBasic.status, 401);
+    assert.equal((await postRefreshViaBasic.json()).error, "invalid_client");
+
+    const postRefreshOk = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: postToks.refresh_token,
+          client_id: postCtx.client.client_id,
+          client_secret: postCtx.client.client_secret,
+        }),
+      }),
+      env,
+    );
+    assert.equal(postRefreshOk.status, 200);
+
+    // 3. Public client (none) must reject client_secret_post and client_secret_basic
+    const pubCtx = await issueCodeForMethod("none", "public-client@example.com");
+    const pubWithPostSecret = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: pubCtx.code,
+          client_id: pubCtx.client.client_id,
+          client_secret: "unexpected-secret",
+          redirect_uri: redirectUri,
+          code_verifier: pubCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(pubWithPostSecret.status, 401);
+    assert.equal((await pubWithPostSecret.json()).error, "invalid_client");
+
+    const pubWithBasic = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          authorization: `Basic ${btoa(`${pubCtx.client.client_id}:unexpected`)}`,
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: pubCtx.code,
+          redirect_uri: redirectUri,
+          code_verifier: pubCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(pubWithBasic.status, 401);
+    assert.equal((await pubWithBasic.json()).error, "invalid_client");
+
+    const pubOk = await worker.fetch(
+      new Request("https://mcp.rawmemory.app/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: pubCtx.code,
+          client_id: pubCtx.client.client_id,
+          redirect_uri: redirectUri,
+          code_verifier: pubCtx.verifier,
+        }),
+      }),
+      env,
+    );
+    assert.equal(pubOk.status, 200);
+
+    // 4. Web Crypto SHA-256 + crypto.subtle.timingSafeEqual behavior (including variable lengths)
+    assert.equal(await timingSafeEqual("alpha", "alpha"), true);
+    assert.equal(await timingSafeEqual("alpha", "alphb"), false);
+    assert.equal(await timingSafeEqual("short", "a-significantly-longer-secret-value"), false);
+    assert.equal(await timingSafeEqual("", ""), true);
+    assert.equal(await timingSafeEqual("", "nonempty"), false);
+    assert.equal(await timingSafeEqual("日本語✓", "日本語✓"), true);
+    assert.equal(await timingSafeEqual("日本語✓", "日本語✗"), false);
+
+    // Verify Cloudflare Workers crypto.subtle.timingSafeEqual integration with fixed 32-byte SHA-256 digests
+    const digestAlgs = [];
+    const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+    t.mock.method(crypto.subtle, "digest", async (alg, data) => {
+      digestAlgs.push(alg);
+      return origDigest(alg, data);
+    });
+    const subtleCalls = [];
+    const origSubtleTse = crypto.subtle.timingSafeEqual;
+    Object.defineProperty(crypto.subtle, "timingSafeEqual", {
+      configurable: true,
+      writable: true,
+      value: (a, b) => {
+        subtleCalls.push([a.byteLength, b.byteLength]);
+        return nodeTimingSafeEqual(new Uint8Array(a), new Uint8Array(b));
+      },
+    });
+    try {
+      assert.equal(await timingSafeEqual("short", "much-longer-different-input"), false);
+      assert.equal(await timingSafeEqual("identical-secret", "identical-secret"), true);
+    } finally {
+      if (origSubtleTse === undefined) {
+        delete crypto.subtle.timingSafeEqual;
+      } else {
+        Object.defineProperty(crypto.subtle, "timingSafeEqual", {
+          configurable: true,
+          writable: true,
+          value: origSubtleTse,
+        });
+      }
+    }
+    assert.deepEqual(digestAlgs, ["SHA-256", "SHA-256", "SHA-256", "SHA-256"]);
+    assert.deepEqual(subtleCalls, [
+      [32, 32],
+      [32, 32],
+    ]);
   });
 });
