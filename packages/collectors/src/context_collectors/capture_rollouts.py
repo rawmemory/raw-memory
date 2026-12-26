@@ -74,9 +74,10 @@ def _validate(raw: bytearray, start: int, end: int) -> list | str:
         if not isinstance(item, list) or len(item) not in (7, 8):
             raise ValueError
         digest, stamp, sub, owner, body, role, order = item[:7]
+        proofs = body if isinstance(body, list) and len(body) == 3 else [body]
         if (
             not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
-            or not isinstance(body, str) or not re.fullmatch("[0-9a-f]{64}", body)
+            or any(not isinstance(proof, str) or not re.fullmatch("[0-9a-f]{64}", proof) for proof in proofs)
             or role not in ("user", "assistant", "tool")
             or type(order) is not int or order < 1
             or type(stamp) is not int

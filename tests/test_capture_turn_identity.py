@@ -46,6 +46,28 @@ def _user(stamp, text):
             "message": {"role": "user", "content": text}}
 
 
+def test_masked_turn_matches_only_its_original_edition(archive, tmp_path):
+    store, sync, at = archive
+    path = tmp_path / "claude" / "session.jsonl"
+    keys = ["sk-proj-" + c * 36 for c in "KT"]
+    _write(path, _user(at, "synthetic draft " + keys[0]))
+    assert sync().created == 1
+    row = store.list_raw()[0]
+    assert keys[0] not in row["content"]["text"]
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat", provider="claude")
+    assert result["status"] == "compared"
+    assert result["sources"]["fully_matched"] == 1
+
+    # Simulate an advanced file checkpoint with a stale stored edition.
+    _write(path, _user(at, "synthetic draft " + keys[1]))
+    _pin(store, "claude", path)
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat", provider="claude")
+    assert result["status"] == "partial" and result["sources"]["fidelity_gaps"] == 1
+    assert not any(key in json.dumps(result) for key in keys)
+    store.delete_raw(row["id"])
+    assert capture_audit.compare_capture(store.data_dir, "ai_chat", provider="claude")["counts"]["deleted"] == 1
+
+
 def test_a_deleted_timestamp_is_not_evidence_for_another_turn(archive, tmp_path):
     store, sync, at = archive
     path = tmp_path / "claude" / "session.jsonl"

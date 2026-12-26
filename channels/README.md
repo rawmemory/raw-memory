@@ -6,12 +6,14 @@ Raw Memory 将数据源严格划分为两层：
 
 | 渠道 | 产品名 | 核心实现 | 状态 |
 | :--- | :--- | :--- | :---: |
-| 🤖 [AI 对话历史](ai-chat/README.md) | `ai_chat` Collector | [`packages/collectors/src/context_collectors/ai_chat/`](../packages/collectors/src/context_collectors/ai_chat/) | ✅ 9 个增量采集来源（No-Echo），另支持 4 类归档文件导入与只读核对 |
+| 🤖 [AI 对话历史](ai-chat/README.md) | `ai_chat` Collector | [`packages/collectors/src/context_collectors/ai_chat/`](../packages/collectors/src/context_collectors/ai_chat/) | ✅ 10 个增量采集来源（No-Echo），另支持 4 类归档文件导入与只读核对 |
 | 🎙️ 语音录音 | **[`Record for Agent`](https://github.com/rawmemory/record-for-agent)** | [`packages/collectors/src/context_collectors/audio/`](../packages/collectors/src/context_collectors/audio/) | ✅ 已落地（本地 SenseVoice ASR） |
 | 📋 剪贴板 | **[`Clip for Agent`](https://github.com/rawmemory/ClipContext)** | [`packages/collectors/src/context_collectors/clipcontext.py`](../packages/collectors/src/context_collectors/clipcontext.py) | ✅ 已落地（PNG 压缩 + 来源 URL） |
 | 🌐 浏览器阅读 | **`Read for Agent`** | [`browser.py`](../packages/collectors/src/context_collectors/browser.py) · [`extensions/browser/`](../extensions/browser/) | ✅ 已落地（多浏览器 WAL/书签/搜索 + MV3 v0.4.0） |
 | 🖥️ 窗口焦点 | **`Focus for Agent`** | [`window.py`](../packages/collectors/src/context_collectors/window.py) | ✅ 已落地（macOS 原生定时切片 + AW 桥接） |
 | 🔐 加密私密库 | **`Vault for Agent`** | [`packages/vault/`](../packages/vault/README.md) | ✅ 核心已落地（AES-256-GCM + 零暴露注入） |
+
+按时间范围检查已入库事件、来源回执和缺口，请看[只读采集覆盖核对](../docs/subsystems/capture-coverage.md)。日历、笔记、开发活动与第三方连接器的可验证范围也列在其中。
 
 ## 2. 社区连接器插件（Connector Plugin Protocol v1）
 

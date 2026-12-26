@@ -289,14 +289,14 @@ def builtin_modules_config_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / BUILTIN_MODULES_CONFIG_FILENAME
 
 
-def load_builtin_modules_config(data_dir: Path) -> tuple[dict[str, Any], bool]:
+def load_builtin_modules_config(data_dir: Path, *, read_only: bool = False) -> tuple[dict[str, Any], bool]:
     """Load persisted built-in module toggle & privacy state fail-closed via `atomic_io`.
 
     Returns `(config_dict, is_corrupt)`. Corrupt JSON is copied aside (`*.corrupt-*`)
     and NEVER silently overwritten on read.
     """
     cfg_path = builtin_modules_config_path(data_dir)
-    raw, corrupt = read_json_dict_safe(cfg_path)
+    raw, corrupt = read_json_dict_safe(cfg_path, backup_invalid=not read_only)
     if raw is None and not corrupt:
         return {"schema_version": 1, "modules": {}}, False
     modules_raw = (raw or {}).get("modules")
@@ -308,7 +308,7 @@ def load_builtin_modules_config(data_dir: Path) -> tuple[dict[str, Any], bool]:
         ))
         for item in modules_raw.values()
     ):
-        if not corrupt:
+        if not corrupt and not read_only:
             backup_corrupt_file(cfg_path)
         return {"schema_version": 1, "modules": {}, "_corrupt": True}, True
     modules = {
@@ -319,14 +319,14 @@ def load_builtin_modules_config(data_dir: Path) -> tuple[dict[str, Any], bool]:
     return {"schema_version": 1, "modules": modules}, False
 
 
-def is_builtin_module_enabled(data_dir: Path, source: str) -> bool:
+def is_builtin_module_enabled(data_dir: Path, source: str, *, read_only: bool = False) -> bool:
     """Return True if a built-in module is enabled; fails closed on corrupt config for toggleable modules."""
     spec = get_channel_spec_by_source(source)
     if spec is None or spec.tier != "builtin":
         return True
     if not spec.toggleable:
         return True
-    cfg, corrupt = load_builtin_modules_config(data_dir)
+    cfg, corrupt = load_builtin_modules_config(data_dir, read_only=read_only)
     if corrupt:
         return False
     mod_entry = (cfg.get("modules") or {}).get(spec.source)

@@ -69,6 +69,47 @@ def test_compressed_rollout_needs_no_shell_decoder_and_rejects_partial_frames(hi
     assert sync().events_emitted == 0
 
 
+def test_reverse_inventory_separates_repacked_pending_and_missing_sessions(history):
+    now, file, store, sync = history
+    file.unlink()
+    paths = []
+    for i in range(4):
+        sid = f"00000000-0000-0000-0000-{i:012d}"
+        path = file.with_name(f"rollout-{sid}.jsonl")
+        _line(path, "session_meta", now, id=sid)
+        _line(path, "event_msg", now, type="user_message", message=f"Synthetic turn {i}")
+        paths.append(path)
+    assert sync().created == 4
+    original = paths[1]
+    original.with_suffix(".jsonl.zst").write_bytes(zstd.compress(original.read_bytes()))
+    original.unlink()
+    assert sync().created == 0
+    paths[2].unlink()
+    _line(paths[3], "event_msg", now + 1, type="agent_message", message="In progress")
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "partial" and result["counts"]["matched"] == 2
+    stats = result["sources"]
+    assert stats["compressed_replacement_candidates"] == 1
+    assert stats["pending_or_changed"] == stats["previously_tracked_unseen"] == 1
+    assert stats["indexed_only_turns"] == 2
+    assert stats["indexed_only_pending_session"] == stats["indexed_only_unseen_session"] == 1
+    assert "00000000-" not in json.dumps(result)
+
+
+def test_same_assistant_text_with_reused_identity_is_a_conflict_not_two_matches(history):
+    now, file, store, sync = history
+    for stamp in (now, now + 55_000):
+        _line(file, "event_msg", stamp, type="agent_message", id="repeated", message="Same assistant sentence")
+    sync()
+    result = capture_audit.compare_capture(store.data_dir, "ai_chat")
+    assert result["status"] == "partial" and result["counts"]["eligible"] == 0
+    stats = result["sources"]
+    assert stats["identity_conflicts"] == stats["conflict_same_assistant_text"] == stats["conflict_one_receipt"] == 1
+    assert stats["conflicting_time"] == stats["conflicting_order"] == 1
+    assert stats["conflicting_body"] == stats["conflicting_role"] == 0
+    assert "Same assistant" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("role", ["user", "assistant"])
 @pytest.mark.parametrize("wire", ["legacy", "response_item"])
 @pytest.mark.parametrize("parallel", [False, True])

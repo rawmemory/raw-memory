@@ -39,6 +39,7 @@ from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.browser_ingest import host_matches_rule as _host_matches_rule
 from context_hub.browser_ingest import load_domain_policy
 from context_hub.browser_quality import preview
+from context_hub.cloud_files import is_placeholder
 from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
@@ -182,9 +183,9 @@ def default_browser_config_path(data_dir: Path | None = None) -> Path:
     return root.expanduser() / "browser_config.json"
 
 
-def load_browser_config(path: Path | None) -> dict[str, Any]:
+def load_browser_config(path: Path | None, *, read_only: bool = False) -> dict[str, Any]:
     cfg = {k: list(v) if isinstance(v, list) else v for k, v in _DEFAULT_BROWSER_CONFIG.items()}
-    raw = load_domain_policy(path) if path else {}
+    raw = load_domain_policy(path, read_only=read_only) if path else {}
     if raw.get("config_error"):
         return {**cfg, "config_error": True, "sync_bookmarks": False, "sync_search_queries": False}
     if raw:
@@ -587,7 +588,7 @@ def _snapshot_sqlite_run(
 
     def copy_regular(src: Path, dest: Path) -> None:
         before = os.lstat(src)
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(before.st_mode) or is_placeholder(src, before):
             raise OSError("Non-regular browser database")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(src, flags), "rb") as reader:
@@ -1222,12 +1223,14 @@ class BrowserHistoryCollector:
         data_dir: Path | None = None,
         include_bookmarks: bool | None = None,
         include_searches: bool | None = None,
+        read_only_config: bool = False,
     ):
         self._explicit_sources = sources
         self._home = home
         self._data_dir = data_dir
         self._config_path = default_browser_config_path(data_dir)
-        cfg = load_browser_config(self._config_path)
+        self._read_only_config = read_only_config
+        cfg = self._load_policy()
         self._min_dwell_override = min_dwell_ms
         self._include_bookmarks = include_bookmarks
         self._include_searches = include_searches
@@ -1289,7 +1292,7 @@ class BrowserHistoryCollector:
         return used
 
     def _load_policy(self) -> dict[str, Any]:
-        return load_browser_config(self._config_path)
+        return load_browser_config(self._config_path, read_only=self._read_only_config)
 
     def _sources(self) -> list[BrowserProfileSource]:
         cfg = self._load_policy()

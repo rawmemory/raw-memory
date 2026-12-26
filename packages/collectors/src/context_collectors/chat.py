@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
+from context_hub.cloud_files import is_placeholder
 from context_hub.models import EventLinkInput, PrivacyTier, RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
@@ -105,10 +106,14 @@ _MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024
 _SUPPORTED_CHAT_SUFFIXES = frozenset({".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip"})
 
 
+def _archive_signature(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_CHAT_FILE_BYTES) -> bytes:
     """Read a regular non-symlink file with a hard byte limit (anti-OOM / anti-symlink)."""
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode):
+    if not stat.S_ISREG(before.st_mode) or is_placeholder(path, before):
         raise OSError(f"Refusing to read symlink or non-regular chat file: {path.name}")
     if before.st_size > max_bytes:
         raise ValueError(f"Chat export file exceeds size limit ({max_bytes} bytes): {path.name}")
@@ -118,6 +123,8 @@ def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_CHAT_FILE_BYTES
         if not stat.S_ISREG(actual.st_mode) or not os.path.samestat(before, actual):
             raise OSError(f"Chat file changed during open: {path.name}")
         data = fh.read(max_bytes + 1)
+        if _archive_signature(before) != _archive_signature(os.fstat(fh.fileno())):
+            raise OSError("Chat archive changed during read")
     if len(data) > max_bytes:
         raise ValueError(f"Chat export file exceeds size limit ({max_bytes} bytes): {path.name}")
     return data
@@ -1105,6 +1112,7 @@ def _records_to_raw_events(
     batch_sha256: str,
     import_filename: str,
     connector_override: str | None = None,
+    require_complete: bool = False,
 ) -> list[RawEventIn]:
     events: list[RawEventIn] = []
     source_name = "wechat" if detected_platform == "wechat" else f"im.{detected_platform}"
@@ -1122,6 +1130,8 @@ def _records_to_raw_events(
             continue
         t_start = _parse_ts_ms(rec.get("ts"))
         if t_start <= 0:
+            if require_complete:
+                raise ValueError("Message has no usable timestamp")
             continue
 
         sid = _clean_chat_label(str(rec.get("session_id") or default_session_id)) or str(default_session_id)
@@ -1249,6 +1259,7 @@ def _parse_chat_bytes(
     allowlist: dict[str, Any] | None = None,
     project: str | None = None,
     self_names: set[str] | None = None,
+    require_complete: bool = False,
 ) -> list[RawEventIn]:
     policy = allowlist or load_chat_allowlist(None)
     self_low = {s.casefold() for s in (self_names or {"self", "me", "我"})}
@@ -1271,20 +1282,30 @@ def _parse_chat_bytes(
                     continue
                 if Path(inner_name).name.startswith(".") or "__MACOSX" in Path(inner_name).parts:
                     continue
+                if Path(inner_name).name.casefold() in _SKIP_META_FILENAMES:
+                    continue
                 inner_suffix = Path(inner_name).suffix.casefold()
                 if inner_suffix not in _SUPPORTED_CHAT_SUFFIXES - {".zip"}:
                     continue
                 remaining_budget = _MAX_ZIP_TOTAL_BYTES - total_decompressed
                 if remaining_budget <= 0:
+                    if require_complete:
+                        raise ValueError("Chat archive exceeds the total size limit")
                     break
                 member_cap = min(_MAX_ZIP_MEMBER_BYTES, remaining_budget)
                 if info.file_size > member_cap:
+                    if require_complete:
+                        raise ValueError("Chat archive member exceeds the size limit")
                     continue
                 count += 1
                 if count > _MAX_ZIP_FILES:
+                    if require_complete:
+                        raise ValueError("Too many chat archive members")
                     break
                 member_bytes = _read_zip_member_bounded(zf, info, member_cap)
                 if member_bytes is None:
+                    if require_complete:
+                        raise ValueError("Unavailable chat archive member")
                     continue
                 total_decompressed += len(member_bytes)
                 try:
@@ -1296,9 +1317,12 @@ def _parse_chat_bytes(
                             allowlist=policy,
                             project=project,
                             self_names=self_names,
+                            require_complete=require_complete,
                         )
                     )
                 except (ValueError, KeyError, UnicodeDecodeError):
+                    if require_complete:
+                        raise
                     continue
         return all_events
 
@@ -1337,7 +1361,7 @@ def _parse_chat_bytes(
     detected_platform = platform_hint if platform_hint != "auto" else "wechat"
 
     if suffix == ".csv":
-        for idx, row in enumerate(csv.DictReader(io.StringIO(text_content)), 1):
+        for idx, row in enumerate(csv.DictReader(io.StringIO(text_content), strict=require_complete), 1):
             pid = str(
                 row.get("serverId")
                 or row.get("server_id")
@@ -1391,6 +1415,8 @@ def _parse_chat_bytes(
                 continue
             obj = json.loads(line)
             if not isinstance(obj, dict):
+                if require_complete:
+                    raise ValueError("Expected a chat object on every JSONL line")
                 continue
             if obj.get("_type") == "header" and isinstance(obj.get("meta"), dict):
                 archive_meta = obj["meta"]
@@ -1404,6 +1430,8 @@ def _parse_chat_bytes(
             # Support archive delta segment records (`op="upsert"`, `uid`, `payload`)
             if obj.get("schema") in {"chat-archive-delta/v1", "wechat-archive-delta/v1"}:
                 if obj.get("op") != "upsert" or not isinstance(obj.get("payload"), dict):
+                    if require_complete:
+                        raise ValueError("Incomplete or unsupported chat update")
                     continue
                 pl = obj["payload"]
                 raw_mc = pl.get("message_content")
@@ -1482,6 +1510,10 @@ def _parse_chat_bytes(
             raw_records.extend(cl_recs)
     else:
         payload = json.loads(text_content)
+        if require_complete:
+            messages = payload.get("messages") if isinstance(payload, dict) else payload
+            if not isinstance(messages, list) or any(not isinstance(msg, dict) for msg in messages):
+                raise ValueError("Expected an array of message objects")
         if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
             # 1) Standard structured chat archive JSON (`meta` + `members`)
             if isinstance(payload.get("chatlab"), dict) or (
@@ -1644,6 +1676,7 @@ def _parse_chat_bytes(
         explicit_project=project,
         self_low=self_low,
         batch_sha256=batch_sha,
+        require_complete=require_complete,
         import_filename=filename,
     )
 
@@ -1655,6 +1688,7 @@ def parse_chat_export_file(
     allowlist: dict[str, Any] | None = None,
     project: str | None = None,
     self_names: set[str] | None = None,
+    require_complete: bool = False,
 ) -> list[RawEventIn]:
     """Parse a structured chat JSON, JSONL, TXT/MD, HTML, ZIP, or CSV archive safely."""
     return _parse_chat_bytes(
@@ -1664,6 +1698,7 @@ def parse_chat_export_file(
         allowlist=allowlist,
         project=project,
         self_names=self_names,
+        require_complete=require_complete,
     )
 
 
@@ -1875,38 +1910,48 @@ class ChatInboxCollector:
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
+        def retry() -> None:
+            report.status = "degraded"
+            report.skipped_errors += 1
+            if not report.errors:
+                report.errors.append("Unreadable, incomplete or changing chat archive. Checkpoint retained for retry.")
+
         allowlist = load_chat_allowlist(self.allowlist_path)
         files = self._discover_files(allowlist)
         if not files:
             report.status = "unconfigured" if not self.inbox_dir.is_dir() else "ok"
-            report.message = f"No chat export archives in {self.inbox_dir}"
+            report.message = "No chat export archives available"
             return report
 
         for path in files:
             report.sources_scanned += 1
             try:
                 st = path.lstat()
-                if not stat.S_ISREG(st.st_mode):
-                    raise OSError("Refusing symlink or non-regular chat export")
-            except OSError as exc:
-                report.skipped_errors += 1
-                report.errors.append(f"{path.name}: {exc}")
+                if not stat.S_ISREG(st.st_mode) or is_placeholder(path, st):
+                    raise OSError("Chat archive is unavailable")
+                source_key = f"chat:{path.resolve(strict=True)}"
+            except OSError:
+                retry()
                 continue
-            source_key = f"chat:{path.resolve()}"
             cp = checkpoints.get(self.name, source_key)
             if (
                 cp
                 and cp.get("inode") == st.st_ino
                 and cp.get("file_size") == st.st_size
                 and cp.get("mtime_ns") == st.st_mtime_ns
+                and isinstance(cp.get("cursor"), dict)
+                and cp["cursor"].get("validated_ctime_ns") == st.st_ctime_ns
             ):
                 report.sources_unchanged += 1
                 continue
             try:
-                events = parse_chat_export_file(path, allowlist=allowlist)
-            except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
-                report.skipped_errors += 1
-                report.errors.append(f"{path.name}: {exc}")
+                # An interactive preview may display a valid subset. A durable
+                # inbox checkpoint needs a stable and fully parsed snapshot.
+                events = parse_chat_export_file(path, allowlist=allowlist, require_complete=True)
+                if _archive_signature(path.lstat()) != _archive_signature(st):
+                    raise OSError("Archive was replaced")
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError, csv.Error, zipfile.BadZipFile):
+                retry()
                 continue
             delivered = 0
             for idx in range(0, len(events), 500):
@@ -1922,13 +1967,19 @@ class ChatInboxCollector:
                 report.add_receipt(res)
             if delivered != len(events):
                 continue
+            try:
+                if _archive_signature(path.lstat()) != _archive_signature(st):
+                    raise OSError("Archive changed during delivery")
+            except OSError:
+                retry()
+                continue
             checkpoints.put(
                 self.name,
                 source_key,
                 inode=st.st_ino,
                 file_size=st.st_size,
                 mtime_ns=st.st_mtime_ns,
-                cursor={"events": len(events)},
+                cursor={"events": len(events), "validated_ctime_ns": st.st_ctime_ns},
             )
             report.watermark = str(st.st_mtime_ns)
         return report

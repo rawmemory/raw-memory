@@ -17,7 +17,7 @@ from context_hub.voice_quality import RECORDING_TRANSPORTS
 from . import capture_voice_history, clipcontext
 from .audio.collector import _parse_iso_or_ms
 from .audio.icloud import inbox_outcome, sibling_assets
-from .capture_audit import _check, _counts, _position, _record
+from .capture_audit import _check, _counts, _position, _record, _unseen
 
 _MAX_FILES = 50_000
 _MAX_BYTES = 512 * 1024 * 1024
@@ -48,10 +48,12 @@ def _transcripts(db: sqlite3.Connection) -> dict[str, int]:
     # Mirror HubStore identity resolution. An explicit deletion wins across
     # transports. A direct identity always takes precedence over an alias.
     known = {}
+    parameters = (*RECORDING_TRANSPORTS, time.time_ns() // 1_000_000)
     for key, deleted in db.execute(
         """SELECT lower(source_id), deleted FROM raw_events
            WHERE source='voice' AND connector IN (?,?,?) AND kind='transcript_segment'
-             AND (deleted=1 OR body_char_len>0) ORDER BY deleted""", RECORDING_TRANSPORTS,
+             AND (deleted=1 OR (body_char_len>0 AND (valid_until IS NULL OR valid_until>?)))
+             ORDER BY deleted""", parameters,
     ):
         known[key] = deleted
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='voice_capture_aliases'").fetchone():
@@ -59,7 +61,8 @@ def _transcripts(db: sqlite3.Connection) -> dict[str, int]:
             """SELECT lower(a.source_id), r.deleted FROM voice_capture_aliases a
                JOIN raw_events r ON r.id=a.raw_id
                WHERE r.source='voice' AND r.connector IN (?,?,?) AND r.kind='transcript_segment'
-                 AND (r.deleted=1 OR r.body_char_len>0)""", RECORDING_TRANSPORTS,
+                 AND (r.deleted=1 OR (r.body_char_len>0 AND (r.valid_until IS NULL OR r.valid_until>?)))""",
+            parameters,
         ):
             known.setdefault(key, deleted)
     return known
@@ -115,6 +118,7 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
     seen: dict[str, tuple[int, bool | None]] = {}
     conflicts: set[str] = set()
     unsigned: set[str] = set()
+    discovered: set[str] = set()
     remaining = _MAX_BYTES
     for path in folder.iterdir():
         if path.name.startswith(".") or path.suffix.lower() != ".json":
@@ -123,6 +127,7 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
             stats["truncated"] += 1
             break
         stats["files"] += 1
+        discovered.add(f"inbox:{path.name}")
         if stats["files"] % 64 == 1:
             _check(root, "voice")
         cp = db.execute(
@@ -184,6 +189,8 @@ def voice(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -
                 conflicts.add(key)
         else:
             seen[key] = observation
+    if unseen := _unseen(db, "audio", "inbox", discovered, start):
+        stats["previously_tracked_unseen"] = len(unseen)
     if unsigned:
         stats["missing_asset_signature"] = len(unsigned)
     if conflicts:
@@ -240,7 +247,8 @@ def clipboard(root: Path, db: sqlite3.Connection, start: int, end: int, days: in
     stats["chunks"] = len(entries)
     known = dict(db.execute(
         """SELECT source_id,deleted FROM raw_events WHERE source='clipboard'
-           AND connector='clipcontext' AND kind='copy'""",
+           AND connector='clipcontext' AND kind='copy'
+           AND (deleted=1 OR valid_until IS NULL OR valid_until>?)""", (time.time_ns() // 1_000_000,),
     ))
     withdrawals = db.execute("SELECT 1 FROM sqlite_master WHERE name='replay_tombstones'").fetchone()
     unsupported = clipcontext._unsupported_ids(cur)

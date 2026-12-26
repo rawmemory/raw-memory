@@ -14,6 +14,8 @@
 
 ## 常用 CLI
 
+收件箱只在文件稳定、结构完整且全部消息已确认送达后保存进度。导入中断或归档损坏时保留旧进度，待文件完整后再试。要单独核对一份已追踪归档，可使用[只读采集核对](../../docs/subsystems/capture-coverage.md)的 `--collector im --compare --im-archive` 选项。
+
 ```bash
 # 导入本地离线聊天备份文件（默认 local_only）
 uv run raw-collectors import-im export.jsonl
