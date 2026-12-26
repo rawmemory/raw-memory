@@ -925,7 +925,9 @@ def is_human_visible_turn(role: str, text: str) -> bool:
     if role != "user":
         return True
     stripped = text.lstrip()
-    if stripped.startswith("# AGENTS.md instructions for "):
+    # Codex can omit the workspace suffix on a global instruction envelope.
+    # Require its exact header and a complete envelope, never a user prefix alone.
+    if re.match(r"# AGENTS\.md instructions(?: for [^\r\n]+)?[ \t]*\r?\n", stripped):
         before, closing, after = stripped.partition("</INSTRUCTIONS>")
         if closing and "<INSTRUCTIONS>" in before and (
             not after.strip()
