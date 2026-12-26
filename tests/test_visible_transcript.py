@@ -45,7 +45,7 @@ def official():
 
 
 @pytest.mark.parametrize("provider", sorted(WEB_HOSTS))
-def test_manual_file_is_private_partial_and_cannot_prove_browser_coverage(tmp_path, provider):
+def test_manual_file_is_device_bound_partial_and_cannot_prove_browser_coverage(tmp_path, provider):
     sample = visible(provider=provider, host=sorted(WEB_HOSTS[provider])[0])
     parsed = parse_archive_data(sample)
     assert parsed.providers == [provider] and parsed.sessions == parsed.files == 1
@@ -58,18 +58,18 @@ def test_manual_file_is_private_partial_and_cannot_prove_browser_coverage(tmp_pa
             assert ctx["session_id"] == f"web~{provider}~paper-07"
             assert ctx["capture_method"] == "archive" and ctx["manual_snapshot"] is True
             assert ctx["incomplete"] and not ctx.get("web_observed")
-            assert row["privacy"]["locked"] and row["privacy"]["tier"] == "local_only"
+            assert row["privacy"]["device_bound"] and row["privacy"]["tier"] == "shareable"
             assert not row.get("project") and not ctx.get("signal_hints")
             if ctx["role"] == "user":
                 assert row["actor"] == "unknown"
                 assert ctx["timestamp_status"] == "observed_only"
             else:
                 assert ctx["timestamp_status"] == "recorded"
-        assert not RawContext(hub).snapshot()["items"]
+        assert {r["role"] for r in RawContext(hub).snapshot()["items"]} == {"unknown", "agent"}
         assert archive_coverage(hub, parsed)["messages"]["matched"] == 0
         hub.rebuild_from_l0()
         hub.reconcile_projects()
-        assert len(hub.list_raw()) == 2 and not hub.list_raw(agent=True)
+        assert len(hub.list_raw()) == len(hub.list_raw(agent=True)) == 2
         assert all(not event.get("project") for event in hub.list_raw())
         assert save_turns(hub, parsed.events)["existing"] == 2
 
@@ -96,7 +96,7 @@ def test_official_archive_can_fill_timing_after_manual_snapshot(tmp_path):
         rows = hub.list_raw()
         assert len(rows) == 2 and ids == {row["id"] for row in rows}
         assert all(row["context"]["timestamp_source"] == "message" for row in rows)
-        assert not hub.list_raw(agent=True)
+        assert ids == {r["id"] for r in hub.list_raw(agent=True)}
         assert archive_coverage(hub, official())["messages"]["matched"] == 0
 
 
@@ -354,7 +354,8 @@ def test_withdrawn_manual_snapshot_cannot_return_through_other_channels(tmp_path
         hub.rebuild_from_l0()
         assert save_turns(hub, retry)["deleted_skipped"] == 1
         assert len(hub.list_raw()) == int(delivery == "archive")
-        assert not hub.list_raw(agent=True)
+        assert len(hub.list_raw(agent=True)) == int(delivery == "archive")
+        assert all(r["context"]["role"] == "assistant" for r in hub.list_raw(agent=True))
 
 
 @pytest.mark.parametrize("withdraw", [False, True])

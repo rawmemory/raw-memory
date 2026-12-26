@@ -78,7 +78,7 @@ def test_multivolume_branches_and_duplicate_retry(tmp_path):
     assert first.context["parent_message_id"] == second.context["parent_message_id"] == "question"
     assert second.t_start == 0 and second.context["timestamp_status"] == "missing"
     assert all(
-        e.privacy.locked and e.privacy.tier == "local_only" and e.project == "demo"
+        e.privacy.device_bound and e.privacy.tier == "shareable" and e.project == "demo"
         for e in result.events
     )
     assert "Never shown" not in str(result.events) and "asset_pointer" not in str(result.events)
@@ -297,7 +297,7 @@ def test_regular_file_and_resource_limits(tmp_path, monkeypatch):
         parse_web_archive(path)
 
 
-def test_cli_ingests_locked_turns_once(tmp_path, capsys):
+def test_cli_ingests_device_bound_turns_once(tmp_path, capsys):
     path = _write(tmp_path, _tree())
     folder = tmp_path / "data"
     for source, expected in [("auto", "created"), ("chatgpt", "existing")]:
@@ -305,7 +305,7 @@ def test_cli_ingests_locked_turns_once(tmp_path, capsys):
         output = json.loads(capsys.readouterr().out)
         assert output[expected] == 3 and output["warnings"]["missing_timestamp"] == 1
     store = HubStore(folder)
-    assert not store.list_raw(agent=True)
+    assert len(store.list_raw(agent=True)) == 3
     rows = store.list_raw(agent=False)
     assert len(rows) == 3
     assert all(row["context"]["session_id"] == "web~chatgpt~demo" for row in rows)

@@ -230,7 +230,7 @@ def web_events(
                 web.incomplete or turn.truncated or len(refs) < turn.attachments
             )
         event.t_observed = last_observed or web.observed_at
-        event.privacy = Privacy(tier="local_only", locked=True)
+        event.privacy = Privacy(tier="shareable", device_bound=True)
         events.append(event)
     return events
 
@@ -858,7 +858,10 @@ def _remember(
         # Keep the native key in provenance for matching exports and replay.
         ctx["native_session_id"] = sid
         ctx["session_id"] = f"web~{ctx['provider']}~{sid}"
-        ev.privacy = Privacy(tier="local_only", locked=True)
+        # Reconciliation can retain an older edition. Keep its explicit
+        # restrictions and never remove the device ceiling on new writes.
+        ev.privacy.tier = ev.privacy.tier or "shareable"
+        ev.privacy.device_bound = True
         try:
             # As with body blobs, flush bytes before appending the L0 reference.
             # Never materialize pixels for a withdrawn key (including aliases).
@@ -894,7 +897,7 @@ def save_turns(
             raise HubStoreError("Capture is paused", status=423)
         for host, provider, at in {
             (e.context["source_host"], e.context["provider"], e.context["observed_at_ms"])
-            for e in group if e.context.get("manual_snapshot")
+            for e in group if e.context.get("manual_snapshot") or e.context.get("capture_method") == "web_dom"
         }:
             _check_source(store, host, provider, at)
         with store.batch_write():

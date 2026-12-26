@@ -528,7 +528,7 @@ def iter_turns(
                 device_id="web-" + provider,
                 reflexive_filtered=filtered,
             )
-            event.privacy = Privacy(tier="local_only", locked=True)
+            event.privacy = Privacy(tier="shareable", device_bound=True)
             event.context.update(
                 capture_method="archive",
                 message_id=turn.mid,

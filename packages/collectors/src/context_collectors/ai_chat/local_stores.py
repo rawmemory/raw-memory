@@ -137,7 +137,7 @@ class TranscriptSnapshot:
             ev.context.update(prompt_missing=True, origin="unlinked")
         if title:
             ev.context["session_title"] = redact_sensitive_text(title[:300])[0]
-        ev.privacy = Privacy(tier="local_only", locked=True)
+        ev.privacy = Privacy(tier="shareable", device_bound=True)
         self.events.append(ev)
 
 

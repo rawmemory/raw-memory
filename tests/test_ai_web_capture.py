@@ -113,7 +113,7 @@ def test_legacy_mapping_node_upgrade_preserves_identity(owner, tmp_path, deleted
     turns = owner.get(THREAD).json()["turns"]
     assert len(turns) == 2 - int(deleted)
     if not deleted:
-        assert turns[0]["id"] == rid and turns[0]["privacy_tier"] == "local_only"
+        assert turns[0]["id"] == rid and turns[0]["privacy_tier"] == "shareable" and store.get_raw(rid)["privacy"]["device_bound"]
 
 
 def test_archive_cli_rejects_http_before_delivery(tmp_path, monkeypatch, capsys):

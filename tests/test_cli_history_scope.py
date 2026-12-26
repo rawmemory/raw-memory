@@ -87,6 +87,7 @@ def test_cli_and_desktop_same_native_session_and_step_never_collide(home, tmp_pa
         log = path(brain(home))
         append(log, step(0, TEXT), step(1, "Accepted", kind="PLANNER_RESPONSE"))
         cli = reader.doctor()["providers"][CLI]
+        assert cli["device_bound"] and "local_only" not in cli
         assert cli["available"] and cli["files"] == cli["total_files"] == 1
         result = sync(hub, reader)
         assert result.created == 3 and result.provider_counts[CLI] == 2
@@ -100,12 +101,14 @@ def test_cli_and_desktop_same_native_session_and_step_never_collide(home, tmp_pa
         assert user["context"]["native_session_id"] == "fiction"
         assert desk["actor"] == "self" and desk["privacy"]["tier"] == "shareable"
         for row in (user, data["Accepted"]):
-            assert row["privacy"]["tier"] == "local_only" and row["privacy"]["locked"]
+            assert row["privacy"]["tier"] == "shareable" and row["privacy"]["device_bound"]
             assert not row.get("project") and not row["context"].get("cwd")
             assert row["context"]["origin"] == "unknown"
             assert not row["context"].get("signal_hints")
             assert row["context"]["provider"] == "antigravity-cli"
-        assert [r["text"] for r in RawContext(hub).snapshot()["items"]] == ["An independent desktop task"]
+        assert {r["text"]: r["role"] for r in RawContext(hub).snapshot()["items"]} == {
+            "An independent desktop task": "self", TEXT: "unknown", "Accepted": "agent",
+        }
         assert sync(hub, collector(home, "antigravity")).sources_scanned == 1
         assert sync(hub, collector(home, CLI)).sources_scanned == 1
 
@@ -132,7 +135,9 @@ def test_only_replay_marked_outputs_are_suppressed_across_restarts(home, tmp_pat
     with closing(HubStore(root)) as hub:
         assert sync(hub, collector(home, CLI)).created == 1
         assert {e["content"]["text"] for e in hub.list_raw()} == {TEXT, "Additional question"}
-        assert not RawContext(hub).snapshot()["items"]
+        assert {r["text"]: r["role"] for r in RawContext(hub).snapshot()["items"]} == {
+            TEXT: "unknown", "Additional question": "unknown",
+        }
 
 
 @pytest.mark.parametrize("env", OPTS)
@@ -208,7 +213,8 @@ def test_local_archive_does_not_borrow_active_project_or_turn_quotes_into_worksp
                 assert not event["context"].get("project_inferred")
                 assert not event.get("anchors")
             assert "FEN-27" not in json.dumps(build_brief(hub))
-            assert "FEN-27" not in json.dumps(RawContext(hub).snapshot())
+            item, = [r for r in RawContext(hub).snapshot()["items"] if "FEN-27" in r["text"]]
+            assert item["role"] == "unknown" and not item.get("project")
             todo = TodoBoard(hub)
             while todo.scan()["more"]:
                 pass
@@ -233,7 +239,7 @@ def test_cli_parent_namespace_survives_subagent_restart(home, tmp_path):
         for row in hub.list_raw():
             assert row["context"]["parent_session_id"] == "antigravity-cli:parent-8888"
             assert row["context"]["is_subagent"] and row["context"]["origin"] == "subagent"
-            assert row["actor"] != "self" and row["privacy"]["tier"] == "local_only"
+            assert row["actor"] != "self" and row["privacy"]["tier"] == "shareable" and row["privacy"]["device_bound"]
 
 
 @pytest.mark.parametrize("mode", ["alias", "shared", "explicit"])
@@ -252,7 +258,7 @@ def test_desktop_roots_must_never_promote_cli_input(home, tmp_path, monkeypatch,
     with closing(HubStore(tmp_path / "store")) as hub:
         assert sync(hub, reader).created == 1
         user, = hub.list_raw()
-        assert user["actor"] == "unknown" and user["privacy"]["tier"] == "local_only"
+        assert user["actor"] == "unknown" and user["privacy"]["tier"] == "shareable" and user["privacy"]["device_bound"]
         assert user["context"]["provider"] == "antigravity-cli"
         reader.paths.enabled_providers = {"antigravity"}
         assert not reader.doctor()["providers"]["antigravity"]["available"]
@@ -295,9 +301,9 @@ def test_direct_import_cannot_relabel_standalone_input_as_human(home, tmp_path, 
         assert json.loads(capsys.readouterr().out)[field] == 1
         with closing(HubStore(root)) as hub:
             e, = hub.list_raw()
-            assert e["actor"] == "unknown" and e["privacy"]["tier"] == "local_only"
+            assert e["actor"] == "unknown" and e["privacy"]["tier"] == "shareable"
             assert e["context"]["session_id"] == "antigravity-cli:fiction"
-            assert e["privacy"]["locked"] and not hub.list_raw(agent=True)
+            assert e["privacy"]["device_bound"] and len(hub.list_raw(agent=True)) == 1
     with closing(HubStore(root)) as hub:
         assert not sync(hub, collector(home, CLI)).created
         assert len(hub.list_raw()) == 1

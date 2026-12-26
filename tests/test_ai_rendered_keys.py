@@ -102,9 +102,9 @@ def test_role_text_session_and_slot_independence(tmp_path, provider, key):
     assert save_turns(store, web_events(other)) == {"created": 1}
     store = rebuild(store, tmp_path)
     rows = store.list_raw(agent=False)
-    assert len(rows) == 5 and not store.list_raw(agent=True)
+    assert len(rows) == len(store.list_raw(agent=True)) == 5
     for record in rows:
-        assert record["privacy"]["tier"] == "local_only" and record["privacy"]["locked"]
+        assert record["privacy"]["tier"] == "shareable" and record["privacy"]["device_bound"]
         ctx = record["context"]
         if ctx["identity_source"] == "rendered_key":
             assert web_proof(ctx)["web_message_id"] is None

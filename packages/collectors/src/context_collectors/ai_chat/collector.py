@@ -848,7 +848,7 @@ class AIChatCollector:
             cli, cli_total = self._scan_antigravity_entries(cli=True)
             checks["antigravity_cli"] = {
                 "available": cli_total > 0, "files": len(cli),
-                "total_files": cli_total, "local_only": True,
+                "total_files": cli_total, "device_bound": True,
             }
         codex_entries, codex_total, codex_archived_total = self._scan_codex_entries()
         checks["codex"] = {
@@ -1611,7 +1611,7 @@ class AIChatCollector:
             cli = provider == "antigravity_cli"
             ag_entries, _ = self._scan_antigravity_entries(cli=cli)
             if cli and ag_entries and isinstance(sink, HttpHubSink):
-                # Do not put locked history in a queue that could later be
+                # Do not put device-bound history in a queue that could later be
                 # drained by another process against a different Hub.
                 report.gap(provider, "local_store_required", len(ag_entries))
                 continue

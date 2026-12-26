@@ -1278,11 +1278,12 @@ def parse_antigravity_records(
         )
         if cli:
             event = events[-1]
-            event.privacy.tier = "local_only"
-            event.privacy.locked = True
+            event.privacy.tier = "shareable"
+            event.privacy.device_bound = True
             event.context["native_session_id"] = conversation_id
             if role == "user" and origin == "unknown":
                 event.actor = "unknown"
+                event.context.pop("signal_hints", None)
         turn_index += 1
 
     if known_project:
