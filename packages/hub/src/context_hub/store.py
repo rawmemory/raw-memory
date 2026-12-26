@@ -1049,6 +1049,26 @@ class _ReadSnapshot(threading.local):
         self.conn: sqlite3.Connection | None = None
 
 
+_PROCESS_RAW_HEALTH_MUTATION_LOCK = threading.Lock()
+_PROCESS_RAW_HEALTH_MUTATION_GEN: dict[str, int] = {}
+
+
+def _bump_process_raw_health_gen(db_path: Path | None) -> None:
+    if db_path is None:
+        return
+    key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    with _PROCESS_RAW_HEALTH_MUTATION_LOCK:
+        _PROCESS_RAW_HEALTH_MUTATION_GEN[key] = _PROCESS_RAW_HEALTH_MUTATION_GEN.get(key, 0) + 1
+
+
+def _read_process_raw_health_gen(db_path: Path | None) -> int:
+    if db_path is None:
+        return 0
+    key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    with _PROCESS_RAW_HEALTH_MUTATION_LOCK:
+        return _PROCESS_RAW_HEALTH_MUTATION_GEN.get(key, 0)
+
+
 class HubStore:
     """Unified L0-L3 storage engine for Context Hub v2."""
 
@@ -1077,6 +1097,9 @@ class HubStore:
         {"degraded", "error", "failed", "permission_required", "unhealthy"}
     )
     _OK_DAEMON_STATUSES: frozenset[str] = frozenset({"ok", "healthy", "running"})
+    _HEALTH_RAW_FULL_RECONCILE_TTL_SEC: float = 900.0
+    _HEALTH_RAW_MAX_DELTA_ROWS: int = 5000
+    _HEALTH_RAW_MAX_CHANGE_ROWS: int = 64
 
     def __init__(
         self,
@@ -1107,6 +1130,11 @@ class HubStore:
         self._wal_checkpoint_lock = threading.Lock()
         self._last_wal_checkpoint_mono: float = 0.0
         self._write_commits_since_checkpoint: int = 0
+        self._health_raw_lock = threading.Lock()
+        self._health_raw_cache: dict[str, Any] | None = None
+        self._health_raw_dirty: bool = False
+        self._health_raw_gen: int = 0
+        self._tx_pure_raw_insert = threading.local()
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
@@ -1762,17 +1790,46 @@ class HubStore:
         if pending:
             withdrawal.flush_updates(self)
 
+    def _invalidate_raw_health_cache(self) -> None:
+        with self._health_raw_lock:
+            self._health_raw_cache = None
+            self._health_raw_dirty = True
+            self._health_raw_gen += 1
+        if not self.in_memory:
+            _bump_process_raw_health_gen(self.db_path)
+
+    def _mark_raw_health_dirty(self) -> None:
+        with self._health_raw_lock:
+            self._health_raw_dirty = True
+            self._health_raw_gen += 1
+        if not self.in_memory:
+            _bump_process_raw_health_gen(self.db_path)
+
+    def _note_tx_raw_insert(self) -> None:
+        if getattr(self._tx_pure_raw_insert, "flag", None) is None:
+            self._tx_pure_raw_insert.flag = True
+
+    def _note_tx_raw_mutation(self) -> None:
+        self._tx_pure_raw_insert.flag = False
+
     @contextmanager
     def _transaction(self, write: bool, *, batch: bool):
         if self._mem_conn is not None:
             conn = self._mem_conn
+            if write:
+                self._tx_pure_raw_insert.flag = None
             try:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield conn
                 conn.commit()
+                if write and getattr(self._tx_pure_raw_insert, "flag", None) is not True:
+                    self._mark_raw_health_dirty()
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                if write:
+                    self._tx_pure_raw_insert.flag = None
             return
         if self.read_only:
             if write:
@@ -1802,6 +1859,8 @@ class HubStore:
         conn.row_factory = sqlite3.Row
         _register_read_functions(conn, blobs=self.blobs)
         committed_write = False
+        if write:
+            self._tx_pure_raw_insert.flag = None
         try:
             self._apply_sqlite_connection_pragmas(
                 conn,
@@ -1816,6 +1875,8 @@ class HubStore:
             yield conn
             conn.commit()
             committed_write = write
+            if committed_write and getattr(self._tx_pure_raw_insert, "flag", None) is not True:
+                self._mark_raw_health_dirty()
         except BaseException:
             if conn.in_transaction:
                 conn.rollback()
@@ -1824,6 +1885,8 @@ class HubStore:
             if committed_write:
                 self._maybe_passive_wal_checkpoint(conn)
         finally:
+            if write:
+                self._tx_pure_raw_insert.flag = None
             conn.close()
 
     @classmethod
@@ -2948,6 +3011,7 @@ class HubStore:
                         raw_id,
                     ),
                 )
+                self._note_tx_raw_mutation()
                 if switched_capture:
                     conn.execute(
                         "UPDATE raw_events SET connector=?,source_id=?,device_id=? WHERE id=?",
@@ -3127,6 +3191,7 @@ class HubStore:
                     now,
                 ),
             )
+            self._note_tx_raw_insert()
             self._index_raw_event(
                 conn, event, title=title, full_body=full_body, tier=tier,
                 has_blob=body_blob_sha256 is not None,
@@ -7600,6 +7665,7 @@ class HubStore:
         withdrawal.withdraw_memories(conn, affected_mems_set, ts, deleted_source=True)
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
+        self._invalidate_raw_health_cache()
 
         decisions_retracted = withdrawal.withdraw_decisions(conn, affected_decs_set, ts)
         for ep_id in sorted(affected_episodes):
@@ -13553,6 +13619,7 @@ class HubStore:
             )
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
+        self._invalidate_raw_health_cache()
         withdrawal.plan_memory_updates(self, conn, {m["project"] for m in items}, now)
 
     def refresh_memory_access(self, conn: sqlite3.Connection, memory_id: str, now: int) -> None:
@@ -23551,6 +23618,7 @@ class HubStore:
         conn.execute("DELETE FROM links WHERE method GLOB 'deterministic_*' OR method='producer_explicit@v1'")
         self._invalidate_entity_df_cache()
         self._invalidate_semantic_cache()
+        self._invalidate_raw_health_cache()
 
         indexed = 0
         now = now_ms()
@@ -23753,11 +23821,225 @@ class HubStore:
             return f"后台采集进程状态异常（{code}），请前往连接器面板检查授权或运行状态。"
         return "后台采集进程运行降级，请前往连接器面板检查授权或运行状态。"
 
+    def _get_indexed_raw_health_stats(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, int]]:
+        """Incremental `rowid > max_rowid` per-source raw health aggregates with full-rebuild fallback.
+
+        Avoids rescanning all 850k+ rows of `idx_raw_active_source_health` on every 60s collector
+        tick while reconciling immediately on in-process updates/deletes, external `context_changes`
+        mutations, DB replacement, or periodic full-reconcile TTL.
+        """
+        if self.in_memory:
+            inode: tuple[Any, ...] | None = ("in_memory", id(self._mem_conn))
+        else:
+            try:
+                st = self.db_path.stat()
+                inode = (int(st.st_dev), int(st.st_ino))
+            except OSError:
+                inode = None
+
+        now_mono = time.monotonic()
+        proc_gen = 0 if self.in_memory else _read_process_raw_health_gen(self.db_path)
+        with self._health_raw_lock:
+            start_gen = self._health_raw_gen
+            cached = self._health_raw_cache
+            dirty = self._health_raw_dirty
+
+        max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+        cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+
+        # O(deleted local_only rows) covering-index count (~0.18ms live) catches out-of-process
+        # soft-deletes of local_only rows (which `context_changes` intentionally omits).
+        local_only_del_cnt: int | None = None
+        try:
+            ld_row = conn.execute(
+                """SELECT COUNT(*)
+                   FROM raw_events INDEXED BY idx_raw_privacy_time
+                   WHERE privacy_tier = 'local_only' AND deleted = 1"""
+            ).fetchone()
+            local_only_del_cnt = int(ld_row[0] or 0) if ld_row is not None else 0
+        except sqlite3.OperationalError:
+            local_only_del_cnt = None
+
+        has_cc = False
+        cur_cc_min = 0
+        cur_cc_max = 0
+        try:
+            cc_bounds = conn.execute(
+                """SELECT COALESCE((SELECT MIN(seq) FROM context_changes), 0),
+                          COALESCE((SELECT MAX(seq) FROM context_changes), 0)"""
+            ).fetchone()
+            if cc_bounds is not None:
+                has_cc = True
+                cur_cc_min = int(cc_bounds[0] or 0)
+                cur_cc_max = int(cc_bounds[1] or 0)
+        except sqlite3.OperationalError:
+            has_cc = False
+
+        can_incremental = (
+            not force_refresh
+            and not dirty
+            and cached is not None
+            and inode is not None
+            and cached.get("inode") == inode
+            and int(cached.get("proc_gen") or 0) == proc_gen
+            and local_only_del_cnt is not None
+            and cached.get("local_only_del_cnt") == local_only_del_cnt
+            and int(cached.get("max_rowid") or 0) > 0
+            and cur_max_rowid >= int(cached["max_rowid"])
+            and (cur_max_rowid - int(cached["max_rowid"])) <= self._HEALTH_RAW_MAX_DELTA_ROWS
+            and (now_mono - float(cached.get("full_reconciled_at") or 0.0))
+            < self._HEALTH_RAW_FULL_RECONCILE_TTL_SEC
+        )
+        dirty_sources: set[str] = set()
+        if can_incremental and has_cc:
+            prev_cc_seq = cached.get("cc_seq") if cached is not None else None
+            min_retained = (cur_cc_min - 1) if cur_cc_min > 0 else 0
+            if prev_cc_seq is None or int(prev_cc_seq) < min_retained:
+                can_incremental = False
+            elif cur_cc_max > int(prev_cc_seq):
+                cc_rows = conn.execute(
+                    """SELECT old_source, raw_id
+                       FROM context_changes
+                       WHERE seq > ? AND old_source IS NOT NULL
+                       LIMIT ?""",
+                    (int(prev_cc_seq), self._HEALTH_RAW_MAX_CHANGE_ROWS + 1),
+                ).fetchall()
+                if len(cc_rows) > self._HEALTH_RAW_MAX_CHANGE_ROWS:
+                    can_incremental = False
+                elif cc_rows:
+                    raw_ids_touched: list[str] = []
+                    for cr in cc_rows:
+                        osrc = str(cr[0] or "")
+                        if osrc:
+                            dirty_sources.add(osrc)
+                        rid = str(cr[1] or "")
+                        if rid:
+                            raw_ids_touched.append(rid)
+                    if raw_ids_touched:
+                        uniq_rids = list(dict.fromkeys(raw_ids_touched))
+                        ph = ",".join("?" for _ in uniq_rids)
+                        for sr in conn.execute(
+                            f"SELECT DISTINCT source FROM raw_events WHERE id IN ({ph})",
+                            uniq_rids,
+                        ).fetchall():
+                            sval = str(sr[0] or "")
+                            if sval:
+                                dirty_sources.add(sval)
+
+        if can_incremental and cached is not None:
+            stats: dict[str, dict[str, int]] = {
+                k: dict(v) for k, v in cached["by_source"].items()
+            }
+            prev_max_rowid = int(cached["max_rowid"])
+            full_reconciled_at = float(cached["full_reconciled_at"])
+            if cur_max_rowid > prev_max_rowid:
+                for row in conn.execute(
+                    """SELECT source,
+                              COUNT(*) AS total,
+                              SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                              SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                              MAX(COALESCE(created_at, t_start)) AS last_ts
+                       FROM raw_events NOT INDEXED
+                       WHERE rowid > ? AND deleted = 0
+                       GROUP BY source""",
+                    (prev_max_rowid,),
+                ).fetchall():
+                    src = str(row["source"] or "")
+                    if src in dirty_sources:
+                        continue
+                    cur_entry = stats.get(src)
+                    t_add = int(row["total"] or 0)
+                    sh_add = int(row["shareable"] or 0)
+                    lo_add = int(row["local_only"] or 0)
+                    last_ts = int(row["last_ts"] or 0)
+                    if cur_entry is None:
+                        stats[src] = {
+                            "raw_total": t_add,
+                            "shareable_total": sh_add,
+                            "local_only_total": lo_add,
+                            "last_event_at_ms": last_ts,
+                        }
+                    else:
+                        cur_entry["raw_total"] += t_add
+                        cur_entry["shareable_total"] += sh_add
+                        cur_entry["local_only_total"] += lo_add
+                        if last_ts > cur_entry["last_event_at_ms"]:
+                            cur_entry["last_event_at_ms"] = last_ts
+            if dirty_sources:
+                sorted_dirty = sorted(dirty_sources)
+                ph = ",".join("?" for _ in sorted_dirty)
+                refreshed: dict[str, dict[str, int]] = {}
+                for row in conn.execute(
+                    f"""SELECT source,
+                               COUNT(*) AS total,
+                               SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                               SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                               MAX(COALESCE(created_at, t_start)) AS last_ts
+                        FROM raw_events INDEXED BY idx_raw_active_source_health
+                        WHERE deleted = 0 AND source IN ({ph})
+                        GROUP BY source""",
+                    sorted_dirty,
+                ).fetchall():
+                    src = str(row["source"] or "")
+                    refreshed[src] = {
+                        "raw_total": int(row["total"] or 0),
+                        "shareable_total": int(row["shareable"] or 0),
+                        "local_only_total": int(row["local_only"] or 0),
+                        "last_event_at_ms": int(row["last_ts"] or 0),
+                    }
+                for src in sorted_dirty:
+                    if src in refreshed:
+                        stats[src] = refreshed[src]
+                    else:
+                        stats.pop(src, None)
+        else:
+            stats = {}
+            for row in conn.execute(
+                """SELECT source,
+                          COUNT(*) AS total,
+                          SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                          SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                          MAX(COALESCE(created_at, t_start)) AS last_ts
+                   FROM raw_events INDEXED BY idx_raw_active_source_health
+                   WHERE deleted = 0
+                   GROUP BY source"""
+            ).fetchall():
+                src = str(row["source"] or "")
+                stats[src] = {
+                    "raw_total": int(row["total"] or 0),
+                    "shareable_total": int(row["shareable"] or 0),
+                    "local_only_total": int(row["local_only"] or 0),
+                    "last_event_at_ms": int(row["last_ts"] or 0),
+                }
+            full_reconciled_at = now_mono
+
+        if inode is not None:
+            proc_gen_after = 0 if self.in_memory else _read_process_raw_health_gen(self.db_path)
+            with self._health_raw_lock:
+                if self._health_raw_gen == start_gen and proc_gen_after == proc_gen:
+                    self._health_raw_cache = {
+                        "inode": inode,
+                        "proc_gen": proc_gen,
+                        "local_only_del_cnt": local_only_del_cnt,
+                        "max_rowid": cur_max_rowid,
+                        "cc_seq": cur_cc_max if has_cc else None,
+                        "full_reconciled_at": full_reconciled_at,
+                        "by_source": {k: dict(v) for k, v in stats.items()},
+                    }
+                    self._health_raw_dirty = False
+        return stats
+
     def get_context_health(
         self,
         *,
         plugins: list[dict[str, Any]] | None = None,
         now_ms: int | None = None,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Compute fast 6-dimension Context Health summary + per-source funnel metrics."""
         cur_ms = int(now_ms) if now_ms is not None else _current_now_ms()
@@ -23828,27 +24110,20 @@ class HubStore:
                     ).fetchall():
                         empty_by_src[str(erow["source"] or "")] = int(erow["empty_cnt"] or 0)
 
-                    for row in conn.execute(
-                        """SELECT source,
-                                  COUNT(*) AS total,
-                                  SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
-                                  SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
-                                  MAX(COALESCE(created_at, t_start)) AS last_ts
-                           FROM raw_events INDEXED BY idx_raw_active_source_health
-                           WHERE deleted = 0
-                           GROUP BY source"""
-                    ).fetchall():
-                        src = str(row["source"] or "")
-                        t = int(row["total"] or 0)
+                    base_raw_stats = self._get_indexed_raw_health_stats(
+                        conn, force_refresh=force_refresh
+                    )
+                    for src, base in base_raw_stats.items():
+                        t = int(base["raw_total"])
                         e = int(empty_by_src.get(src, 0))
                         total_raw += t
                         total_empty_raw += e
                         raw_stats[src] = {
                             "raw_total": t,
-                            "shareable_total": int(row["shareable"] or 0),
-                            "local_only_total": int(row["local_only"] or 0),
+                            "shareable_total": int(base["shareable_total"]),
+                            "local_only_total": int(base["local_only_total"]),
                             "empty_cnt": e,
-                            "last_event_at_ms": int(row["last_ts"] or 0),
+                            "last_event_at_ms": int(base["last_event_at_ms"]),
                         }
                     secret_tier_leaks = int(
                         conn.execute(

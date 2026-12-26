@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Any
@@ -69,6 +70,53 @@ _WORK_KINDS = (
     "worktree",
 )
 _WORK_SOURCE_PREFIXES = ("dev.", "tasks.", "work.")
+_FINISHED_SET = frozenset(_FINISHED)
+_DECLINED_SET = frozenset(_DECLINED)
+_TERMINAL_LIFECYCLE_SET = frozenset(_TERMINAL_LIFECYCLE)
+_DELIVERY_KINDS = frozenset({"deployment", "release"})
+_DELIVERY_OVERRIDE_STATES = frozenset({"blocked", "submitted_review", "canceled"})
+_SQLITE_INT_PREFIX_RE = re.compile(r"^\s*([+-]?\d+)")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _sqlite_cast_int(val: Any) -> int | None:
+    """Match SQLite `CAST(json_extract(...) AS INTEGER)` semantics."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    if isinstance(val, str):
+        m = _SQLITE_INT_PREFIX_RE.match(val)
+        return int(m.group(1)) if m else 0
+    return 0
+
+
+def _json_str_lower(val: Any) -> str:
+    """Match SQLite `LOWER(TRIM(COALESCE(json_extract(...), '')))` semantics."""
+    if val is None or isinstance(val, (dict, list)):
+        return ""
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    return str(val).strip().lower()
+
+
+def _has_valid_until_col(conn: sqlite3.Connection) -> bool:
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM pragma_table_info('raw_events') WHERE name='valid_until' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return any(col[1] == "valid_until" for col in conn.execute("PRAGMA table_info(raw_events)"))
 
 
 def _is_calendar_source(src: str) -> bool:
@@ -251,7 +299,7 @@ def _scope(
         "gh_start": now - 30 * _DAY,
         "project": project,
     }
-    has_ttl = any(col[1] == "valid_until" for col in conn.execute("PRAGMA table_info(raw_events)"))
+    has_ttl = _has_valid_until_col(conn)
     base_allowed = (
         raw_scope_sql() if agent else "source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'"
     )
@@ -455,8 +503,102 @@ def brief_rows(
 
 
 def active_counts(conn: sqlite3.Connection, now: int) -> dict[str, int]:
-    sql, args = _scope(conn, now)
-    return dict(conn.execute(sql + " SELECT source, COUNT(*) FROM active GROUP BY source", args))
+    """Count active live-state items per source using the exact `_scope` index branches.
+
+    Fetches only `(source, kind, col_deadline, event_json)` from the 3 disjoint bounded index
+    ranges and parses each candidate's JSON once in Python, avoiding SQLite `MATERIALIZE` +
+    `TEMP B-TREE FOR GROUP BY` + repeated `json_extract`/`rm_delivery_label` UDF overhead.
+    """
+    has_ttl = _has_valid_until_col(conn)
+    base_allowed = raw_scope_sql()
+    legacy = "valid_until IS NULL AND " if has_ttl else ""
+    cal_range = "(source >= 'calendar.' AND source < 'calendar/')"
+    mtg_idx_pred = (
+        "((source >= 'calendar.' AND source < 'calendar/') "
+        "OR (source >= 'meetings.' AND source < 'meetings/'))"
+    )
+    args = {
+        "now": now,
+        "horizon": now + 14 * _DAY,
+        "calendar_start": now - 30 * _DAY,
+        "gh_start": now - 30 * _DAY,
+    }
+    queries = [
+        (
+            f"SELECT source, kind, NULL AS col_deadline, event_json FROM raw_events "
+            f"WHERE deleted=0 AND {legacy}{mtg_idx_pred} AND {cal_range} "
+            f"AND kind NOT IN {_TASK_KINDS} AND t_start BETWEEN :calendar_start AND :horizon "
+            f"AND t_end>:now AND {base_allowed}"
+        ),
+        (
+            f"SELECT source, kind, NULL AS col_deadline, event_json FROM raw_events "
+            f"WHERE deleted=0 AND {legacy}source='dev.github' AND t_start>=:gh_start "
+            f"AND kind IN {_WORK_KINDS} AND {base_allowed}"
+        ),
+    ]
+    if has_ttl:
+        queries.insert(
+            0,
+            (
+                f"SELECT source, kind, valid_until AS col_deadline, event_json FROM raw_events "
+                f"WHERE deleted=0 AND valid_until IS NOT NULL AND valid_until>:now AND {base_allowed} "
+                f"AND (NOT {cal_range} OR kind IN {_TASK_KINDS} OR t_start<=:horizon) "
+                f"AND (source!='dev.github' OR kind IN {_WORK_KINDS})"
+            ),
+        )
+
+    counts: dict[str, int] = {}
+    for q in queries:
+        for src, kind, col_deadline, ev_raw in conn.execute(q, args):
+            if ev_raw is None:
+                ev: Any = None
+                ctx: dict[str, Any] | None = None
+            else:
+                try:
+                    ev = json.loads(ev_raw, parse_constant=_reject_json_constant)
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                raw_ctx = ev.get("context") if isinstance(ev, dict) else None
+                ctx = raw_ctx if isinstance(raw_ctx, dict) else None
+
+            if col_deadline is not None:
+                deadline: int | None = int(col_deadline)
+            else:
+                raw_dl = None
+                if isinstance(ev, dict):
+                    raw_dl = ev.get("valid_until")
+                    if raw_dl is None and ctx is not None:
+                        raw_dl = ctx.get("valid_until")
+                deadline = _sqlite_cast_int(raw_dl)
+            if deadline is not None and deadline <= now:
+                continue
+
+            is_delivery = kind in _DELIVERY_KINDS
+            d_label = (delivery_stage(kind, ctx) or "") if (is_delivery and ctx is not None) else ""
+            if is_delivery and d_label in _DELIVERY_OVERRIDE_STATES:
+                state = d_label
+            else:
+                st_s = _json_str_lower(ctx.get("state")) if ctx is not None else ""
+                if st_s in _FINISHED_SET:
+                    state = st_s
+                else:
+                    stu_s = _json_str_lower(ctx.get("status")) if ctx is not None else ""
+                    if stu_s in _FINISHED_SET:
+                        state = stu_s
+                    else:
+                        rsvp_s = _json_str_lower(ctx.get("rsvp_status")) if ctx is not None else ""
+                        if not rsvp_s and ctx is not None:
+                            rsvp_s = _json_str_lower(ctx.get("self_rsvp_status"))
+                        state = rsvp_s if rsvp_s in _DECLINED_SET else st_s or stu_s
+            if state in _FINISHED_SET:
+                continue
+
+            wl = d_label if is_delivery else (_json_str_lower(ctx.get("work_lifecycle")) if ctx is not None else "")
+            if wl in _TERMINAL_LIFECYCLE_SET:
+                continue
+
+            counts[src] = counts.get(src, 0) + 1
+    return counts
 
 
 def active_page(

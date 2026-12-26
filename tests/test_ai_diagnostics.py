@@ -1461,7 +1461,7 @@ def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
     db_path = hub_dir / "hub.sqlite3"
     wcv._invalidate_im_sessions_cache(db_path)
 
-    # 1. Single probe per cold build (no double-probe inside build lock)
+    # 1. Cold build uses PRAGMA data_version + IM-scoped signature (ZERO full-table _probe_raw_events_state calls)
     probe_calls = 0
     orig_probe = wcv._probe_raw_events_state
 
@@ -1473,7 +1473,7 @@ def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
     monkeypatch.setattr(wcv, "_probe_raw_events_state", _counting_probe)
     by_key = wcv._get_im_sessions_by_key(db_path)
     assert ("room-1", "demo.im") in by_key
-    assert probe_calls == 1
+    assert probe_calls == 0
 
     # 2. Stale TTL triggers non-blocking SWR background refresh instead of foreground full scan
     # Compute relative to time.monotonic() so freshly-booted Linux CI VMs (uptime < 1800s) still trip TTL.
@@ -1493,10 +1493,10 @@ def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
     probe_calls = 0
     by_key_hit = wcv._get_im_sessions_by_key(db_path)
     assert ("room-1", "demo.im") in by_key_hit
-    assert probe_calls == 1
+    assert probe_calls == 0
     assert scheduled == [cache_key]
 
-    # Delta append while TTL is stale merges incrementally + schedules background refresh (1 probe only)
+    # Delta append while TTL is stale merges incrementally + schedules background refresh (0 full-table probes)
     store.ingest_event(
         RawEventIn(
             source="demo.im",
@@ -1513,7 +1513,7 @@ def test_rec141_swr_cache_refresh_and_menubar_pulse_incremental_delta(
     probe_calls = 0
     by_key_delta = wcv._get_im_sessions_by_key(db_path)
     assert ("room-2", "demo.im") in by_key_delta
-    assert probe_calls == 1
+    assert probe_calls == 0
     assert scheduled == [cache_key]
 
     # 3. /api/menubar/pulse incremental append fast-path + exact delete reconciliation
