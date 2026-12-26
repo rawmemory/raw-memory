@@ -1018,12 +1018,15 @@ def test_w3h_prune_mechanical_tool_derived_bloat_dry_run_execute_fts_and_idempot
         assert dry_no_fts["deleted_semantic_vectors"] == 6
         assert dry_no_fts["deleted_fts_rows"] == 0
         assert dry_no_fts["has_more"] is True
+        assert dry_no_fts["done"] is False
+        assert dry_no_fts["next_after_rowid"] == 0
         assert dry_no_fts["batches_written"] == 0
 
         dry_with_fts = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
         assert dry_with_fts["dry_run"] is True
         assert dry_with_fts["deleted_fts_rows"] == 6
         assert dry_with_fts["has_more"] is True
+        assert dry_with_fts["done"] is False
 
         # Verify nothing mutated by dry_run
         with store._tx(False) as conn:
@@ -1037,34 +1040,45 @@ def test_w3h_prune_mechanical_tool_derived_bloat_dry_run_execute_fts_and_idempot
                 == 0
             )
 
-        # 2. Bounded incremental execution (`batch_size=3, max_batches=2`) leaves `has_more=True`
+        # 2. Bounded incremental execution (`batch_size=3, max_batches=1`) immediately prunes
+        #    relations, vectors, and tracked FTS on Batch 1 alongside tagging (no phase starvation!)
         part1 = store.prune_mechanical_tool_derived_bloat(
             dry_run=False,
             batch_size=3,
             prune_fts=True,
-            max_batches=2,
+            max_batches=1,
             time_budget_s=20.0,
         )
         assert part1["dry_run"] is False
-        assert part1["tagged_events"] == 6  # 2 batches of 3
-        assert part1["batches_written"] == 2
+        assert part1["tagged_events"] == 3
+        assert part1["deleted_relation_entities"] == 6
+        assert part1["deleted_relation_edges"] == 3
+        assert part1["deleted_semantic_vectors"] == 3
+        # legacy_tool_0 had its raw_fts_rowids deleted (untracked), while legacy_tool_1/2 are tracked
+        assert part1["deleted_fts_rows"] == 2
+        assert part1["batches_written"] == 1
+        assert part1["next_after_rowid"] > 0
         assert part1["has_more"] is True
+        assert part1["done"] is False
 
-        # 3. Drain remaining derived bloat (relations, semantic vectors, FTS)
+        # 3. Resume from `next_after_rowid` to drain remaining rows + untracked legacy FTS row
         part2 = store.prune_mechanical_tool_derived_bloat(
             dry_run=False,
             batch_size=3,
             prune_fts=True,
             max_batches=None,
             time_budget_s=20.0,
+            start_after_rowid=part1["next_after_rowid"],
         )
         assert part2["dry_run"] is False
-        assert part2["tagged_events"] == 0
-        assert part2["deleted_relation_entities"] == 12
-        assert part2["deleted_relation_edges"] == 6
-        assert part2["deleted_semantic_vectors"] == 6
-        assert part2["deleted_fts_rows"] == 6
+        assert part2["tagged_events"] == 3
+        assert part2["deleted_relation_entities"] == 6
+        assert part2["deleted_relation_edges"] == 3
+        assert part2["deleted_semantic_vectors"] == 3
+        assert part2["deleted_fts_rows"] == 4  # 3 tracked + 1 untracked legacy_tool_0
+        assert part2["next_after_rowid"] > part1["next_after_rowid"]
         assert part2["has_more"] is False
+        assert part2["done"] is True
         assert part2["elapsed_ms"] >= 0
 
         # 4. Invariant checks: ZERO L0 raw_events deleted; prose derived indexes 100% intact; FTS valid!
@@ -1149,6 +1163,7 @@ def test_w3h_prune_mechanical_tool_derived_bloat_dry_run_execute_fts_and_idempot
         assert clean_run["deleted_fts_rows"] == 0
         assert clean_run["batches_written"] == 0
         assert clean_run["has_more"] is False
+        assert clean_run["done"] is True
 
         # 6. Full reversibility: L0 rows still readable via get_raw() and FTS rebuildable
         raw_t0 = store.get_raw("legacy_tool_0")
@@ -1160,6 +1175,467 @@ def test_w3h_prune_mechanical_tool_derived_bloat_dry_run_execute_fts_and_idempot
         ro_dry = ro_store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
         assert ro_dry["dry_run"] is True
         assert ro_dry["has_more"] is False
+        assert ro_dry["done"] is True
         with pytest.raises(HubStoreError) as exc_info:
             ro_store.prune_mechanical_tool_derived_bloat(dry_run=False)
         assert exc_info.value.status == 403
+
+
+def test_w3i_prune_batch1_combined_no_phase_starvation_and_keyset_resume(tmp_path: Path) -> None:
+    """Wave 3I-3: Batch-1 combined prune + keyset resume + already-tagged leftover sweep."""
+    base_ts = 1_772_600_000_000
+    hub_dir = tmp_path / "hub_w3i_keyset"
+    vec_bytes = struct.pack("<8f", 1.0, *([0.0] * 7))
+
+    with closing(HubStore(hub_dir)) as store:
+        # Seed 3 non-tool prose events that MUST remain completely untouched
+        prose_ids = ["w3i_prose_0", "w3i_prose_1", "w3i_prose_2"]
+        for i, pid in enumerate(prose_ids):
+            store.ingest_event(
+                _ai_turn(
+                    pid,
+                    f"Real architecture discussion note #{i} about amber protocol.",
+                    role="user" if i == 0 else "assistant",
+                    t_start=base_ts + i * 1_000,
+                    project="proj-w3i",
+                    session_id="sess-w3i",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+
+        # Seed 10 mechanical tool rows + 1 manually pinned mechanical tool row
+        tool_ids = [f"w3i_tool_{i}" for i in range(10)]
+        for i, tid in enumerate(tool_ids):
+            body = (
+                f"[tool_call: bash] echo amber_{i}"
+                if i % 2 == 0
+                else f"[tool_result: bash (exit=0)]\namber_{i}"
+            )
+            store.ingest_event(
+                _ai_turn(
+                    tid,
+                    body,
+                    role="assistant" if i % 2 == 0 else "tool",
+                    t_start=base_ts + 10_000 + i * 1_000,
+                    project="proj-w3i",
+                    session_id="sess-w3i",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        store.ingest_event(
+            _ai_turn(
+                "w3i_tool_pinned",
+                "[tool_call: bash] echo pinned_keep_tier",
+                role="assistant",
+                t_start=base_ts + 30_000,
+                project="proj-w3i",
+                session_id="sess-w3i",
+                extra_ctx={"curation_tier": "pinned"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # Emulate live #283 state:
+        # - tool_0..tool_3 ALREADY tagged `tool_trace` WITH leftover relation_entities/edges/vectors
+        # - tool_4..tool_9 untagged (NULL) WITH relation_entities/edges/vectors
+        # - w3i_tool_pinned stays `pinned` WITH 1 leftover relation_entity
+        # - prose_0..prose_2 have relations + vectors that must NEVER be touched
+        with store._tx(True) as conn:
+            conn.executemany(
+                "UPDATE raw_events SET curation_tier = 'tool_trace' WHERE id = ?",
+                [(tid,) for tid in tool_ids[:4]],
+            )
+            conn.executemany(
+                "UPDATE raw_events SET curation_tier = NULL WHERE id = ?",
+                [(tid,) for tid in tool_ids[4:]],
+            )
+            for idx, tid in enumerate(tool_ids):
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_entities
+                       (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+                       VALUES (?, 'project', 'proj-w3i', 'scope', 1.0, 'resolved', '{}')""",
+                    (tid,),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_entities
+                       (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+                       VALUES (?, 'session', 'sess-w3i', 'session', 1.0, 'resolved', '{}')""",
+                    (tid,),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_edges
+                       (id, dimension, src_kind, src_id, relation, dst_kind, dst_id,
+                        evidence_raw_id, project, t_event, confidence, metadata_json)
+                       VALUES (?, 'execution', 'raw', ?, 'executed_in', 'session', 'sess-w3i',
+                               ?, 'proj-w3i', ?, 1.0, '{}')""",
+                    (f"w3i_edge_{idx}", tid, tid, base_ts + idx),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO semantic_vectors
+                       (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                       VALUES ('raw', ?, 'fake-model', 8, ?, ?, ?)""",
+                    (tid, f"w3i_th_{idx}", vec_bytes, base_ts),
+                )
+            conn.execute(
+                """INSERT OR REPLACE INTO relation_entities
+                   (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+                   VALUES ('w3i_tool_pinned', 'project', 'proj-w3i', 'scope', 1.0, 'resolved', '{}')"""
+            )
+            for idx, pid in enumerate(prose_ids):
+                conn.execute(
+                    """INSERT OR REPLACE INTO relation_edges
+                       (id, dimension, src_kind, src_id, relation, dst_kind, dst_id,
+                        evidence_raw_id, project, t_event, confidence, metadata_json)
+                       VALUES (?, 'project', 'raw', ?, 'discusses', 'project', 'proj-w3i',
+                               ?, 'proj-w3i', ?, 1.0, '{}')""",
+                    (f"w3i_prose_edge_{idx}", pid, pid, base_ts + idx),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO semantic_vectors
+                       (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
+                       VALUES ('raw', ?, 'fake-model', 8, ?, ?, ?)""",
+                    (pid, f"w3i_prose_th_{idx}", vec_bytes, base_ts),
+                )
+
+            tool_rowids = {
+                str(r["id"]): int(r["rowid"])
+                for r in conn.execute(
+                    "SELECT rowid, id FROM raw_events WHERE id LIKE 'w3i_tool_%' ORDER BY rowid ASC"
+                ).fetchall()
+            }
+
+        # 1. Dry-run preview must be 100% read-only and exact
+        dry = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=False)
+        assert dry["dry_run"] is True
+        assert dry["tagged_events"] == 6  # tool_4..tool_9 (tool_0..tool_3 already tagged; pinned protected)
+        assert dry["deleted_relation_entities"] == 21  # 10 * 2 + 1 pinned
+        assert dry["deleted_relation_edges"] == 10
+        assert dry["deleted_semantic_vectors"] == 10
+        assert dry["has_more"] is True
+        assert dry["done"] is False
+        assert dry["next_after_rowid"] == 0
+
+        # 2. Batch 1 (`max_batches=1, batch_size=2`): IMMEDIATELY deletes relations & vectors
+        #    for already-tagged tool_0 & tool_1 (zero phase starvation!)
+        b1 = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=2,
+            prune_fts=False,
+            max_batches=1,
+            time_budget_s=20.0,
+            start_after_rowid=0,
+        )
+        assert b1["batches_written"] == 1
+        assert b1["tagged_events"] == 0  # tool_0 & tool_1 were already tagged `tool_trace`
+        assert b1["deleted_relation_entities"] == 4
+        assert b1["deleted_relation_edges"] == 2
+        assert b1["deleted_semantic_vectors"] == 2
+        assert b1["next_after_rowid"] == tool_rowids["w3i_tool_1"]
+        assert b1["has_more"] is True
+        assert b1["done"] is False
+
+        # 3. Multi-call keyset resumption (`start_after_rowid` -> `next_after_rowid` -> `done=True`)
+        totals = {
+            "tagged_events": b1["tagged_events"],
+            "deleted_relation_entities": b1["deleted_relation_entities"],
+            "deleted_relation_edges": b1["deleted_relation_edges"],
+            "deleted_semantic_vectors": b1["deleted_semantic_vectors"],
+        }
+        cursors = [b1["next_after_rowid"]]
+        cursor = b1["next_after_rowid"]
+        step = 1
+        while True:
+            step += 1
+            assert step <= 10, "Keyset resume loop must terminate in bounded calls"
+            res = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=2,
+                prune_fts=False,
+                max_batches=1,
+                time_budget_s=20.0,
+                start_after_rowid=cursor,
+            )
+            assert res["next_after_rowid"] > cursor, "Cursor must strictly advance without revisiting rowids"
+            assert res["deleted_relation_entities"] > 0, "Every active batch must immediately prune relations"
+            for k in totals:
+                totals[k] += res[k]
+            cursor = res["next_after_rowid"]
+            cursors.append(cursor)
+            if res["done"]:
+                assert res["has_more"] is False
+                break
+            assert res["has_more"] is True
+
+        assert cursors == sorted(set(cursors))
+        assert totals == {
+            "tagged_events": 6,
+            "deleted_relation_entities": 21,
+            "deleted_relation_edges": 10,
+            "deleted_semantic_vectors": 10,
+        }
+
+        # 4. Invariants: zero L0 deletion, pinned tier preserved, prose relations/vectors untouched
+        with store._tx(False) as conn:
+            assert int(conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]) == 14
+            pinned_tier = conn.execute(
+                "SELECT curation_tier FROM raw_events WHERE id='w3i_tool_pinned'"
+            ).fetchone()[0]
+            assert pinned_tier == "pinned"
+            assert (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM relation_entities WHERE event_id LIKE 'w3i_tool_%'"
+                    ).fetchone()[0]
+                )
+                == 0
+            )
+            assert (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM relation_edges WHERE evidence_raw_id LIKE 'w3i_tool_%'"
+                    ).fetchone()[0]
+                )
+                == 0
+            )
+            assert (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM semantic_vectors WHERE item_id LIKE 'w3i_tool_%'"
+                    ).fetchone()[0]
+                )
+                == 0
+            )
+            prose_edges = {
+                r[0] for r in conn.execute("SELECT evidence_raw_id FROM relation_edges").fetchall()
+            }
+            prose_vecs = {
+                r[0] for r in conn.execute("SELECT item_id FROM semantic_vectors").fetchall()
+            }
+            assert prose_edges == set(prose_ids)
+            assert prose_vecs == set(prose_ids)
+
+        # 5. Strict idempotency from `start_after_rowid=0`: zero writes, all zeros, done=True
+        write_tx_calls = 0
+        orig_tx = store._tx
+
+        def _spy_tx(write: bool = False, *, batch: bool = False):
+            nonlocal write_tx_calls
+            if write:
+                write_tx_calls += 1
+            return orig_tx(write, batch=batch)
+
+        with patch.object(store, "_tx", side_effect=_spy_tx):
+            second = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=2,
+                prune_fts=False,
+                start_after_rowid=0,
+            )
+        assert write_tx_calls == 0
+        assert second["tagged_events"] == 0
+        assert second["deleted_relation_entities"] == 0
+        assert second["deleted_relation_edges"] == 0
+        assert second["deleted_semantic_vectors"] == 0
+        assert second["deleted_fts_rows"] == 0
+        assert second["batches_written"] == 0
+        assert second["has_more"] is False
+        assert second["done"] is True
+
+        # 6. Strict keyset cursor proof: `start_after_rowid` never revisits earlier rowids
+        with store._tx(True) as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO relation_entities
+                   (event_id, entity_type, entity_key, role, confidence, resolution_state, metadata_json)
+                   VALUES ('w3i_tool_0', 'project', 'proj-w3i', 'scope', 1.0, 'resolved', '{}'),
+                          ('w3i_tool_9', 'project', 'proj-w3i', 'scope', 1.0, 'resolved', '{}')"""
+            )
+        after_mid = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=5,
+            prune_fts=False,
+            start_after_rowid=tool_rowids["w3i_tool_5"],
+        )
+        assert after_mid["deleted_relation_entities"] == 1  # only w3i_tool_9 (> w3i_tool_5)
+        assert after_mid["done"] is True
+        assert after_mid["has_more"] is False
+        with store._tx(False) as conn:
+            rem_t0 = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities WHERE event_id='w3i_tool_0'"
+                ).fetchone()[0]
+            )
+            rem_t9 = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM relation_entities WHERE event_id='w3i_tool_9'"
+                ).fetchone()[0]
+            )
+        assert rem_t0 == 1  # untouched because rowid <= start_after_rowid
+        assert rem_t9 == 0
+
+        # Starting from 0 sweeps the remaining earlier row cleanly
+        sweep_t0 = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=5,
+            prune_fts=False,
+            start_after_rowid=0,
+        )
+        assert sweep_t0["deleted_relation_entities"] == 1
+        assert sweep_t0["done"] is True
+        assert sweep_t0["has_more"] is False
+
+
+def test_w3i_prune_chunked_in_params_and_explain_query_plan_guards(tmp_path: Path) -> None:
+    """Wave 3I-3: >400-row chunked IN deletes + EXPLAIN QUERY PLAN guarantees (no TEMP B-TREE)."""
+    base_ts = 1_772_700_000_000
+    hub_dir = tmp_path / "hub_w3i_eqp"
+    vec_bytes = struct.pack("<8f", 1.0, *([0.0] * 7))
+
+    with closing(HubStore(hub_dir)) as store:
+        # Bulk-insert 450 mechanical tool rows (> 400-param IN chunk boundary) + 50 non-tool rows
+        with store._tx(True) as conn:
+            raw_rows = []
+            re_rows = []
+            rg_rows = []
+            sv_rows = []
+            for i in range(500):
+                rid = f"eqp_ev_{i:04d}"
+                is_tool = i < 450
+                src = "ai_chat" if is_tool else "browser"
+                body = f"[tool_call: exec] echo {i}" if is_tool else f"Browser doc {i}"
+                raw_rows.append(
+                    (
+                        rid,
+                        src,
+                        "test_conn",
+                        f"src_{i}",
+                        "chat_turn" if is_tool else "page_visit",
+                        base_ts + i,
+                        base_ts + i,
+                        base_ts + i,
+                        "dev",
+                        "actor",
+                        "proj-eqp",
+                        None,
+                        "shareable",
+                        1.0,
+                        None,
+                        "title",
+                        body,
+                        None,
+                        len(body),
+                        None,
+                        "{}",
+                        f"hash_{i}",
+                        None,
+                        0,
+                        1,
+                        base_ts,
+                        base_ts,
+                    )
+                )
+                re_rows.append((rid, "project", "proj-eqp", "scope", 1.0, "resolved", "{}"))
+                rg_rows.append(
+                    (
+                        f"eqp_rg_{i}",
+                        "execution",
+                        "raw",
+                        rid,
+                        "in",
+                        "project",
+                        "proj-eqp",
+                        rid,
+                        "proj-eqp",
+                        base_ts + i,
+                        1.0,
+                        "{}",
+                    )
+                )
+                sv_rows.append(("raw", rid, "fake-model", 8, f"th_{i}", vec_bytes, base_ts))
+            conn.executemany(
+                "INSERT INTO raw_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                raw_rows,
+            )
+            conn.executemany("INSERT INTO relation_entities VALUES (?,?,?,?,?,?,?)", re_rows)
+            conn.executemany(
+                "INSERT INTO relation_edges VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rg_rows
+            )
+            conn.executemany("INSERT INTO semantic_vectors VALUES (?,?,?,?,?,?,?)", sv_rows)
+            conn.execute("ANALYZE")
+
+        # 1. Verify EXPLAIN QUERY PLAN for keyset SELECT and all indexed DELETE statements
+        mech_r = mechanical_ai_tool_sql("r")
+        needs_work = (
+            "COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned') "
+            "OR EXISTS (SELECT 1 FROM relation_entities re WHERE re.event_id = r.id) "
+            "OR EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.evidence_raw_id = r.id) "
+            "OR EXISTS (SELECT 1 FROM semantic_vectors sv WHERE sv.item_kind = 'raw' AND sv.item_id = r.id)"
+        )
+        with store._tx(False) as conn:
+            sel_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    f"""EXPLAIN QUERY PLAN
+                        SELECT r.rowid AS _rowid, r.id, r.curation_tier
+                        FROM raw_events r NOT INDEXED
+                        WHERE r.rowid > ? AND r.rowid <= ?
+                          AND {mech_r}
+                          AND ({needs_work})
+                        ORDER BY r.rowid ASC
+                        LIMIT ?""",
+                    (0, 50_000, 2000),
+                ).fetchall()
+            ]
+            del_re_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN DELETE FROM relation_entities WHERE event_id IN ('eqp_ev_0000', 'eqp_ev_0001')"
+                ).fetchall()
+            ]
+            del_rg_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN DELETE FROM relation_edges WHERE evidence_raw_id IN ('eqp_ev_0000', 'eqp_ev_0001')"
+                ).fetchall()
+            ]
+            del_sv_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN DELETE FROM semantic_vectors WHERE item_kind = 'raw' AND item_id IN ('eqp_ev_0000', 'eqp_ev_0001')"
+                ).fetchall()
+            ]
+
+        sel_text = " | ".join(sel_plan)
+        assert "TEMP B-TREE" not in sel_text, f"Unexpected TEMP B-TREE in keyset SELECT: {sel_plan}"
+        assert "INTEGER PRIMARY KEY" in sel_text, f"Expected rowid keyset seek: {sel_plan}"
+        assert "idx_rel_entities_event" in sel_text
+        assert "idx_rel_edges_evidence" in sel_text
+        assert "sqlite_autoindex_semantic_vectors_1" in sel_text
+        assert any("idx_rel_entities_event" in d for d in del_re_plan), del_re_plan
+        assert any("idx_rel_edges_evidence" in d for d in del_rg_plan), del_rg_plan
+        assert any("sqlite_autoindex_semantic_vectors_1" in d for d in del_sv_plan), del_sv_plan
+
+        # 2. Execute single batch > 400 rows (450 rows across 2 internal 400-param IN chunks)
+        res = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=500,
+            prune_fts=False,
+            max_batches=1,
+            time_budget_s=20.0,
+        )
+        assert res["batches_written"] == 1
+        assert res["tagged_events"] == 450
+        assert res["deleted_relation_entities"] == 450
+        assert res["deleted_relation_edges"] == 450
+        assert res["deleted_semantic_vectors"] == 450
+        assert res["has_more"] is False
+        assert res["done"] is True
+
+        # Non-tool browser rows and their derived relations/vectors stay 100% intact
+        with store._tx(False) as conn:
+            assert int(conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]) == 500
+            assert int(conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0]) == 50
+            assert int(conn.execute("SELECT COUNT(*) FROM relation_edges").fetchone()[0]) == 50
+            assert int(conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0]) == 50
