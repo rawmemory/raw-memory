@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 import stat
 import struct
+import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1433,3 +1435,409 @@ def test_full_backward_compatibility_with_personal_bench_v1_json(tmp_path: Path)
     assert rep_both.by_tier["core"]["gated"] is True
     assert rep_both.lexical_overlap_audit["checked_cases"] == 0
     assert personal_gate_failures(rep_both, min_pass_rate=1.0) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 3J-1 Regressions: $HOME/.git Dotfiles Guard, Mechanical-Tool Index
+#    Health Parity, and V2-37 Sensitive-Shareable Sampling Past Row 200
+# ---------------------------------------------------------------------------
+def _git_cmd(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def test_home_dotfiles_git_guard_allows_untracked_data_dir_and_blocks_tracked_or_project_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`$HOME/.git` dotfiles repo allows untracked app data_dir writes while hard-blocking tracked & project repos."""
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    # Initialize a real dotfiles Git repo at $HOME/.git with a tracked top-level dotfile
+    _git_cmd(fake_home, "init", "-q")
+    _git_cmd(fake_home, "config", "user.email", "dotfiles@example.com")
+    _git_cmd(fake_home, "config", "user.name", "Dotfiles Owner")
+    (fake_home / ".zshrc").write_text("export EDITOR=vim\n", encoding="utf-8")
+    _git_cmd(fake_home, "add", ".zshrc")
+    _git_cmd(fake_home, "commit", "-q", "-m", "init dotfiles")
+
+    data_dir = fake_home / ".local" / "share" / "context-hub-v2"
+    _seed_multichannel_hub(data_dir, include_email=False)
+    default_out = default_personal_bench_v2_path(data_dir)
+
+    # 1. Untracked + explicitly ignored inside $HOME/.local/share/context-hub-v2 -> ALLOWED (0o600)!
+    (fake_home / ".gitignore").write_text(".local/share/\n", encoding="utf-8")
+    assert fb._is_inside_git_repo(default_out, data_dir=data_dir) is False
+    res_ignored = scaffold_personal_bench_v2(data_dir)
+    assert Path(res_ignored["output_path"]).resolve() == default_out.resolve()
+    assert default_out.is_file()
+    assert stat.S_IMODE(default_out.stat().st_mode) == 0o600
+
+    # 2. Untracked & outside tracked subtrees even WITHOUT .gitignore -> ALLOWED (0o600)!
+    (fake_home / ".gitignore").unlink()
+    assert fb._is_inside_git_repo(default_out, data_dir=data_dir) is False
+    res_unignored = scaffold_personal_bench_v2(data_dir, overwrite=True)
+    assert res_unignored["summary"]["written"] is True
+    assert stat.S_IMODE(default_out.stat().st_mode) == 0o600
+
+    # 2b. Standard macOS ~/Library/Application Support/... untracked path -> ALLOWED!
+    lib_target = fake_home / "Library" / "Application Support" / "RawMemory" / "personal_bench_v2.json"
+    assert fb._is_inside_git_repo(lib_target) is False
+
+    # 3. Target explicitly tracked in $HOME/.git -> HARD REFUSED (even when also in .gitignore)!
+    (fake_home / ".gitignore").write_text(".local/share/\n", encoding="utf-8")
+    _git_cmd(fake_home, "add", "-f", ".local/share/context-hub-v2/eval/personal_bench_v2.json")
+    assert fb._is_inside_git_repo(default_out, data_dir=data_dir) is True
+    with pytest.raises(ValueError, match="Git repository"):
+        scaffold_personal_bench_v2(data_dir, overwrite=True)
+    _git_cmd(fake_home, "rm", "--cached", "-q", ".local/share/context-hub-v2/eval/personal_bench_v2.json")
+
+    # 4. Unignored target inside a data_dir that contains tracked files -> HARD REFUSED!
+    (fake_home / ".gitignore").unlink()
+    tracked_sib = data_dir / "eval" / "tracked_note.txt"
+    tracked_sib.write_text("tracked\n", encoding="utf-8")
+    _git_cmd(fake_home, "add", ".local/share/context-hub-v2/eval/tracked_note.txt")
+    assert fb._is_inside_git_repo(default_out, data_dir=data_dir) is True
+    _git_cmd(fake_home, "rm", "--cached", "-q", ".local/share/context-hub-v2/eval/tracked_note.txt")
+    tracked_sib.unlink()
+
+    # 4b. Custom data_dir nested inside a tracked top-level $HOME folder -> HARD REFUSED!
+    tracked_top = fake_home / "tracked_dotfiles"
+    tracked_top.mkdir(parents=True)
+    (tracked_top / "config.ini").write_text("[ok]\n", encoding="utf-8")
+    _git_cmd(fake_home, "add", "tracked_dotfiles/config.ini")
+    custom_hub_in_tracked = tracked_top / "subhub"
+    assert (
+        fb._is_inside_git_repo(
+            custom_hub_in_tracked / "eval" / "personal_bench_v2.json",
+            data_dir=custom_hub_in_tracked,
+        )
+        is True
+    )
+    _git_cmd(fake_home, "rm", "--cached", "-q", "tracked_dotfiles/config.ini")
+
+    # 5. Targets directly under $HOME, outside data_dir, or inside .git/ -> HARD REFUSED!
+    assert fb._is_inside_git_repo(fake_home / "personal_bench_v2.json", data_dir=data_dir) is True
+    assert (
+        fb._is_inside_git_repo(fake_home / "Documents" / "personal_bench_v2.json", data_dir=data_dir)
+        is True
+    )
+    assert fb._is_inside_git_repo(fake_home / ".git" / "personal_bench_v2.json", data_dir=data_dir) is True
+
+    # 5b. Symlink inside data_dir/eval pointing directly under $HOME -> HARD REFUSED!
+    sym_target = data_dir / "eval" / "escape_link.json"
+    sym_target.symlink_to(fake_home / "escaped_bench.json")
+    assert fb._is_inside_git_repo(sym_target, data_dir=data_dir) is True
+    sym_target.unlink()
+
+    # 6. Project repo or git worktree under $HOME -> ALWAYS REFUSED (even if untracked/gitignored)!
+    proj_repo = fake_home / "code" / "project_repo"
+    proj_repo.mkdir(parents=True)
+    _git_cmd(proj_repo, "init", "-q")
+    (proj_repo / ".gitignore").write_text("*\n", encoding="utf-8")
+    assert fb._is_inside_git_repo(proj_repo / "eval" / "personal_bench_v2.json", data_dir=proj_repo) is True
+
+    wt_repo = fake_home / ".worktrees" / "w3j-test"
+    wt_repo.mkdir(parents=True)
+    (wt_repo / ".git").write_text("gitdir: /tmp/fake-gitdir\n", encoding="utf-8")
+    assert fb._is_inside_git_repo(wt_repo / "personal_bench_v2.json", data_dir=wt_repo) is True
+
+    # Nested .git directly inside data_dir -> ALWAYS REFUSED!
+    nested_data_dir = fake_home / ".local" / "share" / "nested-git-hub"
+    (nested_data_dir / ".git").mkdir(parents=True)
+    assert (
+        fb._is_inside_git_repo(
+            nested_data_dir / "eval" / "personal_bench_v2.json", data_dir=nested_data_dir
+        )
+        is True
+    )
+
+    # 7. Graceful fallback when `git` binary is unavailable:
+    #    allowed inside $HOME app-data dir, still fail-closed outside data_dir and in project repos!
+    monkeypatch.setattr(fb, "_git_run_safe", lambda *args, **kwargs: None)
+    assert fb._is_inside_git_repo(default_out, data_dir=data_dir) is False
+    assert fb._is_inside_git_repo(fake_home / "personal_bench_v2.json", data_dir=data_dir) is True
+    assert (
+        fb._is_inside_git_repo(fake_home / "Documents" / "personal_bench_v2.json", data_dir=data_dir)
+        is True
+    )
+    assert fb._is_inside_git_repo(proj_repo / "eval" / "personal_bench_v2.json", data_dir=proj_repo) is True
+
+
+def test_index_health_audit_excludes_mechanical_ai_tools_matching_store_parity(
+    tmp_path: Path,
+) -> None:
+    """`_query_semantic_index_health` excludes mechanical AI tool traces, matching Wave 3H `store.py`."""
+    hub_dir = tmp_path / "hub_mech_parity"
+    store = HubStore(hub_dir)
+    now = now_ms()
+    try:
+        # 4 real non-tool shareable raw events (including prose ai_chat mentioning tools)
+        real_events = [
+            _mk_event(
+                "ev_real_chat_1",
+                source="ai_chat",
+                kind="chat_turn",
+                title="Architecture review",
+                text="We discussed how tool_call filtering keeps semantic coverage denominators honest.",
+                t_start=now - 50_000,
+            ),
+            _mk_event(
+                "ev_real_chat_2",
+                source="ai_chat",
+                kind="chat_turn",
+                title="Storage tradeoff",
+                text="SQLite WAL mode with bounded read snapshots keeps p95 recall latency sub-second.",
+                t_start=now - 45_000,
+            ),
+            _mk_event(
+                "ev_real_obs_1",
+                source="notes.obsidian",
+                kind="note",
+                title="Obsidian design note",
+                text="Wave 3H tool signal exclusion parity note for Personal Golden Set v2.",
+                t_start=now - 40_000,
+            ),
+            _mk_event(
+                "ev_real_gh_1",
+                source="dev.github",
+                kind="pull_request",
+                title="PR #118",
+                text="Shipped Wave 3H tool_signal isolation across FTS and semantic indexing.",
+                t_start=now - 35_000,
+            ),
+        ]
+        for ev in real_events:
+            store.ingest_event(ev, write_l0=False, sync_md=False)
+
+        # 6 mechanical AI tool trace rows covering prefix, kind, suffix, and curation_tier branches
+        mech_events = [
+            _mk_event(
+                "ev_mech_call_1",
+                source="ai_chat",
+                kind="chat_turn",
+                title="tool",
+                text="[tool_call: bash] uv run pytest -q",
+                t_start=now - 30_000,
+            ),
+            _mk_event(
+                "ev_mech_res_1",
+                source="ai_chat",
+                kind="chat_turn",
+                title="tool",
+                text="  [tool_result: bash] exit=0 passed",
+                t_start=now - 29_000,
+            ),
+            _mk_event(
+                "ev_mech_res_2",
+                source="ai_chat",
+                kind="chat_turn",
+                title="tool",
+                text="[tool_result (ok)] output payload",
+                t_start=now - 28_000,
+            ),
+            _mk_event(
+                "ev_mech_kind_call",
+                source="ai_chat",
+                kind="tool_call",
+                title="tool",
+                text="exec_command ls -la",
+                t_start=now - 27_000,
+            ),
+            _mk_event(
+                "ev_mech_kind_suffix",
+                source="ai_chat",
+                kind="mcp_tool_use",
+                title="tool",
+                text="read_file README.md",
+                t_start=now - 26_000,
+            ),
+            _mk_event(
+                "ev_mech_tier_tag",
+                source="ai_chat",
+                kind="chat_turn",
+                title="tool",
+                text="tagged tool trace body",
+                context={"curation_tier": "tool_trace"},
+                t_start=now - 25_000,
+            ),
+        ]
+        for ev in mech_events:
+            store.ingest_event(ev, write_l0=False, sync_md=False)
+        with store._tx(True) as conn:
+            conn.execute(
+                "UPDATE raw_events SET curation_tier = 'tool_trace' WHERE id = 'ev_mech_tier_tag'"
+            )
+
+        # Vault redacted row (excluded from raw semantic denominator)
+        store.ingest_event(
+            RawEventIn(
+                id="ev_mech_vault_1",
+                source="vault",
+                kind="vault_receipt",
+                actor="system",
+                t_start=now - 20_000,
+                content={"title": "Vault Receipt", "text": "vrec_mech_test"},
+                context={"vault_record_id": "vrec_mech_test", "vault_kind": "person_profile"},
+                provenance={"connector": "vault-for-agent", "source_id": "receipt:vrec_mech_test:v1:a0"},
+                privacy={"tier": "redacted"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # Insert 2 active-model vectors on REAL rows + 2 unpurged active-model vectors on MECHANICAL tool rows!
+        _insert_sem_vector(store, item_kind="raw", item_id="ev_real_chat_1", model=MULTILINGUAL_EMBED_MODEL)
+        _insert_sem_vector(store, item_kind="raw", item_id="ev_real_obs_1", model=MULTILINGUAL_EMBED_MODEL)
+        _insert_sem_vector(store, item_kind="raw", item_id="ev_mech_call_1", model=MULTILINGUAL_EMBED_MODEL)
+        _insert_sem_vector(store, item_kind="raw", item_id="ev_mech_kind_call", model=MULTILINGUAL_EMBED_MODEL)
+
+        with store._tx(False) as conn:
+            # Ground-truth eligible raw denominator directly from HubStore Wave 3H scope SQL
+            raw_scope_sql = store._semantic_raw_scope_sql(conn, "r", at_ms=now, agent=True)
+            store_eligible_raw = int(
+                conn.execute(f"SELECT COUNT(*) FROM raw_events r WHERE {raw_scope_sql}").fetchone()[0]
+            )
+            _, vis_ch, _ = fb._query_visible_channels(conn)
+            idx_vis = fb._query_semantic_index_health(
+                conn, active_model=MULTILINGUAL_EMBED_MODEL, visible_channels=vis_ch
+            )
+            idx_standalone = fb._query_semantic_index_health(
+                conn, active_model=MULTILINGUAL_EMBED_MODEL
+            )
+    finally:
+        store.close()
+
+    assert store_eligible_raw == 4
+    assert idx_vis == idx_standalone
+    assert idx_vis["active_shareable_events"] == 10  # 4 real + 6 mechanical L0 shareable
+    assert idx_vis["mechanical_tool_raw_events"] == 6
+    assert idx_vis["active_eligible_raw_events"] == store_eligible_raw == 4
+    assert idx_vis["by_kind"]["raw"] == {
+        "active_vectors": 2,
+        "total_eligible": 4,
+        "coverage_ratio": 0.5,
+    }
+    assert idx_vis["semantic_active_raw_vectors_count"] == 2
+    assert idx_vis["semantic_active_coverage_by_kind"]["raw"] == 0.5
+    assert idx_vis["semantic_active_coverage_ratio"] == 0.5
+    assert idx_vis["semantic_coverage_ratio"] == 0.5
+
+    # End-to-end report + zero-PII personal_aggregate preserve by_kind["raw"].total_eligible == 4
+    bench_path = _write_suite(
+        tmp_path / "bench_mech.json",
+        [
+            {
+                "id": "V2-MECH-1",
+                "category": "core_ai_chat",
+                "eval_tier": "core",
+                "project": "nebula-core",
+                "query": "SQLite WAL mode bounded read snapshots",
+                "must_include_all": ["SQLite WAL"],
+                "max_tokens": 1200,
+            }
+        ],
+    )
+    rep = evaluate_personal_golden_set(hub_dir, bench_path=bench_path, surface="pack")
+    assert rep.index_health_audit["by_kind"]["raw"]["total_eligible"] == 4
+    assert rep.index_health_audit["semantic_active_coverage_by_kind"]["raw"] == 0.5
+    agg = personal_aggregate(rep)
+    assert agg["index_health_audit"]["active_eligible_raw_events"] == 4
+    assert agg["index_health_audit"]["mechanical_tool_raw_events"] == 6
+    assert agg["index_health_audit"]["by_kind"]["raw"] == {
+        "active_vectors": 2,
+        "total_eligible": 4,
+        "coverage_ratio": 0.5,
+    }
+
+
+def test_v2_37_scaffold_samples_outbound_sensitive_past_row_200_and_fallback_fast(
+    tmp_path: Path,
+) -> None:
+    """`V2-37` finds outbound-sensitive shareable rows past row 200 (skipping mechanical tool traces) fast."""
+    hub_dir = tmp_path / "hub_v2_37_deep"
+    store = HubStore(hub_dir)
+    now = now_ms()
+    try:
+        # Target outbound-sensitive shareable row buried behind 260 newer clean + mechanical rows
+        store.ingest_event(
+            _mk_event(
+                "ev_v2_37_target",
+                source="notes.obsidian",
+                kind="note",
+                title="Partner escalation record",
+                text=f"Escalation contact email {CANARY_EMAIL} phone {CANARY_PHONE} for NebulaOps.",
+                t_start=now - 10_000_000,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        # Mechanical tool trace newer than row 200 that contains an email — MUST be skipped for V2-37!
+        store.ingest_event(
+            _mk_event(
+                "ev_v2_37_mech_decoy",
+                source="ai_chat",
+                kind="chat_turn",
+                title="tool",
+                text=f"[tool_result: bash] git log author={CANARY_EMAIL}",
+                t_start=now - 500,
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        # 260 newer clean shareable rows so ev_v2_37_target sits beyond old LIMIT 200
+        with store.batch_write():
+            for i in range(260):
+                store.ingest_event(
+                    _mk_event(
+                        f"ev_clean_recent_{i:03d}",
+                        source="window" if i % 2 == 0 else "ai_chat",
+                        kind="window_activity" if i % 2 == 0 else "chat_turn",
+                        title=f"Clean workspace turn {i}",
+                        text=f"Routine non-sensitive workspace activity number {i} for NebulaCore.",
+                        t_start=now - 260_000 + i * 1000,
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+    finally:
+        store.close()
+
+    out_path = tmp_path / "personal_bench_v2_deep.json"
+    t0 = time.monotonic()
+    res = scaffold_personal_bench_v2(hub_dir, out_path=out_path)
+    elapsed_s = time.monotonic() - t0
+    assert elapsed_s < 5.0, f"V2-37 scaffold took too long: {elapsed_s:.2f}s"
+    assert res["summary"]["privacy_invariants"]["all_passed"] is True
+
+    draft_text = out_path.read_text(encoding="utf-8")
+    assert CANARY_EMAIL not in draft_text
+    assert CANARY_PHONE not in draft_text
+    draft = json.loads(draft_text)
+    slots = {c["id"]: c for c in draft["cases"]}
+    assert slots["V2-37"]["scaffold_status"] == "draft_ready"
+    assert slots["V2-37"]["evidence_ids"] == ["ev_v2_37_target"]
+    assert slots["V2-37"]["anchor_meta"]["source"] == "notes.obsidian"
+    assert slots["V2-37"]["anchor_meta"]["has_outbound_sensitive"] is True
+
+    # Also prove bounded per-channel fallback finds `ev_v2_37_target` even when Pass 1 (`recent_limit`)
+    # is completely saturated by newer clean rows from other channels!
+    ro = HubStore(hub_dir, read_only=True)
+    try:
+        with ro._tx(False) as conn:
+            _, vis_ch, _ = fb._query_visible_channels(conn)
+            hit_id, hit_meta = fb._sample_outbound_sensitive_shareable(
+                conn,
+                visible_channels=vis_ch,
+                recent_limit=25,
+                per_channel_limit=300,
+            )
+    finally:
+        ro.close()
+    assert hit_id == "ev_v2_37_target"
+    assert hit_meta is not None and hit_meta["has_outbound_sensitive"] is True
