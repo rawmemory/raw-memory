@@ -21163,10 +21163,19 @@ class HubStore:
             ep_pending = conn.execute(
                 "SELECT COUNT(*) FROM episodes WHERE status='pending_curation'"
             ).fetchone()[0]
-            dec_active = conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE status='active'"
-            ).fetchone()[0]
-            mem_total = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted=0").fetchone()[0]
+            if self.markdown_authority:
+                from .md_memory_bridge import load_active_markdown_cards
+
+                cards = load_active_markdown_cards(self.data_dir, conn=conn)
+                dec_active = sum(card.kind == "decision" for card in cards)
+                mem_total = sum(card.kind not in {"decision", "project", "user_profile"} for card in cards)
+                md_files = len(cards)
+            else:
+                dec_active = conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE status='active'"
+                ).fetchone()[0]
+                mem_total = conn.execute("SELECT COUNT(*) FROM memories WHERE deleted=0").fetchone()[0]
+                md_files = len(self.markdown.list_files())
             links_total = conn.execute("SELECT COUNT(*) FROM links").fetchone()[0]
             by_source = {
                 r[0]: r[1]
@@ -21190,7 +21199,7 @@ class HubStore:
             "memories_total": mem_total,
             "links_total": links_total,
             "by_source": by_source,
-            "markdown_files": len(self.markdown.list_files()),
+            "markdown_files": md_files,
             "blob_count": blob_stats["blob_count"],
             "blob_bytes": blob_stats["blob_bytes"],
             "recent_curation_runs": recent_runs,

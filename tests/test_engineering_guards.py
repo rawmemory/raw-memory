@@ -169,9 +169,11 @@ def test_atomic_io_and_corrupt_json_fail_closed_backup(tmp_path: Path) -> None:
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == "{broken json!!!"
 
-    # Saving after recovery writes cleanly atomically
-    save_chat_allowlist(al_path, {**loaded_al, "allow_sessions": ["sess_1"]})
-    assert load_chat_allowlist(al_path)["allow_sessions"] == ["sess_1"]
+    # A broken policy cannot be overwritten by a routine edit. Only an
+    # explicit replacement of the configuration is accepted.
+    assert loaded_al["config_error"]
+    save_chat_allowlist(al_path, {"exclude_sessions": ["sess_1"]})
+    assert load_chat_allowlist(al_path)["exclude_sessions"] == ["sess_1"]
 
     # 3. Malformed browser_config.json & PluginManager state.json also fail closed with backup
     br_path = tmp_path / "browser_config.json"

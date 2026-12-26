@@ -3582,8 +3582,8 @@ class PluginManager:
                     key="enabled_auto_sync",
                     type="boolean",
                     label="启用自动同步",
-                    description="按需启用本地增量同步（默认仅本机私密 local_only）",
-                    default=True,
+                    description="启用后，手动连接的本机 Agent 可使用新采集的记录",
+                    default=False,
                 )
             ],
             actions=[

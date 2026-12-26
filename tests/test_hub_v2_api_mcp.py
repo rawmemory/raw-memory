@@ -33,12 +33,15 @@ def test_http_api_demo_seed_search_and_role_isolation(tmp_path: Path) -> None:
     stats = client.get("/api/v2/stats").json()
     assert stats["raw_total"] == 5
     assert stats["decisions_active"] == 2
+    assert stats["memories_total"] == 1
+    assert stats["markdown_files"] >= 3
     assert stats["episodes_pending_curation"] >= 1
     assert stats["links_total"] >= 2
 
     # Ingest a local_only record and verify agent token cannot read it
     priv_ev = {
         "id": "ev_private_only",
+        "privacy": {"tier": "local_only", "locked": True},
         "source": "wechat",
         "kind": "message",
         "t_start": 1_763_626_000_000,

@@ -857,7 +857,7 @@ const dom = new JSDOM(payload.html, {
     assert pdf["frameHasSandbox"] is False, "PDF iframe must not use sandbox (breaks Chrome/Safari PDF viewer)"
     assert pdf["createdBlobUrls"] == 1
 
-    assert out["badUrlResult"]["href"] == "https://rawmemory.app/beta"
+    assert out["badUrlResult"]["href"] == "https://rawmemory.app/zh/beta"
     assert out["badUrlResult"]["rel"] == "noopener noreferrer"
     assert out["goodUrlResult"]["href"] == "https://github.com/rawmemory/raw-memory/releases/tag/v0.5.0"
     assert out["goodUrlResult"]["rel"] == "noopener noreferrer"

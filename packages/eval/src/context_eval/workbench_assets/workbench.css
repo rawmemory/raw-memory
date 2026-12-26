@@ -15961,7 +15961,7 @@
   .mdm-extra-choices {
     position: absolute; z-index: 5; right: 0; top: calc(100% + 4px); display: grid; padding: 5px;
     width: 154px; background: var(--md-sys-color-surface-card); border-radius: 11px;
-    box-shadow: 0 6px 26px #0002; border: 1px solid var(--md-sys-color-outline-variant);
+    box-shadow: var(--md-sys-elevation-2); border: 1px solid var(--md-sys-color-outline-variant);
   }
   .mdm-extra-choices button, .mdm-expand {
     color: var(--fg); background: transparent; border: none; padding: 9px 10px; border-radius: 6px;
