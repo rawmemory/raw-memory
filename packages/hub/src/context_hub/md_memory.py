@@ -840,6 +840,13 @@ class MarkdownMemoryStore:
             ):
                 raise ValueError("Invalid dismissed Markdown source receipts")
             out["dismissed_source_hashes"] = list(dict.fromkeys(dismissed))
+        if "reviewed_note_hashes" in data:
+            reviewed = data["reviewed_note_hashes"]
+            if not isinstance(reviewed, list) or not all(
+                isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item) for item in reviewed
+            ):
+                raise ValueError("Invalid owner note review receipts")
+            out["reviewed_note_hashes"] = list(dict.fromkeys(reviewed))
         if isinstance(raw_deleted, list):
             cleaned_del = [str(x).strip() for x in raw_deleted if isinstance(x, str) and str(x).strip()]
             if cleaned_del:

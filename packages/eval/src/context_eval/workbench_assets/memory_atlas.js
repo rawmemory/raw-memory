@@ -4463,6 +4463,173 @@ async function _maOpenProfileReview(btn, nextKey) {
   }
 }
 
+function _maReviewLegacyNotes(trigger) {
+  if (document.getElementById("maLegacyNotes") || !STATE.maMdOnly || STATE.maMdOffline) return;
+  const english = _maIsEnglishUi();
+  const lang = (zh, en) => english ? en : zh;
+  if (_maMdDirty() || STATE.maMdEditing || STATE.maMdShowCreate) {
+    showToast(lang("请先保存或取消当前编辑。", "Finish your edit before reviewing older notes."));
+    return;
+  }
+  const dialog = document.createElement("dialog");
+  dialog.id = "maLegacyNotes";
+  dialog.className = "ma-review-dialog ma-migration";
+  dialog.setAttribute("aria-labelledby", "maLegacyTitle");
+  dialog.innerHTML = `<form>
+    <header><h2 id="maLegacyTitle">${lang("核对旧版手记", "Review earlier notes")}</h2>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-close autofocus>${lang("关闭", "Close")}</button>
+    </header>
+    <div class="ma-review-content">
+      <p tabindex="-1" role="status" aria-live="polite"></p>
+      <div data-note hidden>
+        <h3 dir="auto"></h3><div class="ma-review-help" data-meta></div>
+        <blockquote><p dir="auto" data-body></p></blockquote>
+        <p class="ma-review-help">${lang("旧版中未存入 Markdown 和曾被手动移除的手记都可能出现在这里。只保存你仍希望助手使用的内容。", "These notes may have been left out of Markdown or removed on purpose. Save only what you still want connected agents to use.")}</p>
+        <fieldset><legend>${lang("如何处理这条原文", "What should happen to this note?")}</legend>
+          <label><input type="radio" name="decision" value="save"> ${lang("存为 Markdown 记忆，供已连接的助手检索", "Save as Markdown for connected agents")}</label>
+          <label><input type="radio" name="decision" value="dismiss"> ${lang("保留原文，以后不再提示这条手记", "Keep the original and stop suggesting this note")}</label>
+        </fieldset>
+      </div>
+    </div>
+    <footer>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-prev hidden>${lang("上一条", "Previous")}</button>
+      <button type="button" class="md-btn md-btn--text md-btn--compact" data-next hidden>${lang("下一条", "Next")}</button>
+      <button type="submit" class="md-btn md-btn--filled md-btn--compact" disabled>${lang("确认", "Confirm")}</button>
+    </footer>
+  </form>`;
+  const one = q => dialog.querySelector(q);
+  const status = one("[role=status]");
+  const pane = one("[data-note]");
+  const submit = one("[type=submit]");
+  const prev = one("[data-prev]");
+  const next = one("[data-next]");
+  const close = one("[data-close]");
+  const confirmLabel = submit.textContent;
+  let offset = 0, items = [], at = 0, more = false, busy = false, changed = false, done = false;
+  const previousPages = [];
+  const finish = () => {
+    if (busy && !STATE.maMdOffline) return;
+    items = [];
+    dialog.close();
+    dialog.remove();
+    if (trigger?.isConnected) trigger.focus({preventScroll:true});
+    if (changed) _maLoadMdIndex();
+  };
+  const post = async (path, payload = {}) => {
+    const response = await _maMdRequest("/api/v2/md-memory/legacy-notes/" + path, {
+      method:"POST", cache:"no-store", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload),
+    });
+    if (!response?.res.ok || !dialog.isConnected) throw new Error();
+    return response.data;
+  };
+  const reset = text => {
+    status.textContent = text;
+    status.focus({preventScroll:true});
+    one(".ma-review-content").scrollTop = 0;
+    pane.hidden = prev.hidden = next.hidden = true;
+    one("form").reset();
+    one("h3").textContent = one("[data-meta]").textContent = one("[data-body]").textContent = "";
+    submit.disabled = true;
+    submit.textContent = confirmLabel;
+  };
+  const show = () => {
+    const note = items[at];
+    const kinds = {preference:"偏好", workflow:"工作流", decision:"决策", fact:"事实", commitment:"承诺"};
+    const date = ms => new Date(ms).toLocaleDateString(english ? "en" : "zh-CN");
+    reset(lang("原始手记 · 第 " + (offset+at+1) + " 条", "Original note " + (offset+at+1)));
+    one("h3").textContent = note.title;
+    one("[data-meta]").textContent = [
+      date(note.created_at), english ? note.kind : (kinds[note.kind] || "记忆"),
+      note.project || lang("通用", "Global"),
+      note.expires_at ? lang("有效至 ", "Expires ") + date(note.expires_at) : "",
+      ...(note.tags || []).map(tag => "#" + tag),
+    ].filter(Boolean).join(" · ");
+    one("[data-body]").textContent = note.body;
+    pane.hidden = false;
+    prev.hidden = at + offset === 0;
+    next.hidden = at === items.length - 1 && !more;
+  };
+  const message = (text, label) => {
+    items = [];
+    reset(text);
+    submit.textContent = label;
+    submit.disabled = false;
+  };
+  const load = async (start, goBack = false) => {
+    items = [];
+    if (!start) previousPages.length = 0;
+    reset(lang("正在核对来源与权限…", "Checking sources and access…"));
+    try {
+      const data = await post("preview?offset=" + start);
+      if (!dialog.isConnected) return;
+      if (!Array.isArray(data.items)) throw new Error();
+      if (!data.items.length && start) return load(0);
+      if (!data.items.length) {
+        done = true;
+        changed = true;
+        message(lang("没有符合条件的手记。受限、已撤回或无法核对的记录不会列出。", "No eligible notes. Restricted, withdrawn or unverifiable records are excluded."), lang("完成", "Done"));
+        return;
+      }
+      items = data.items;
+      more = data.more === true;
+      offset = start;
+      at = goBack ? items.length-1 : 0;
+      show();
+    } catch (_) {
+      if (dialog.isConnected) message(lang("暂时无法核对，请确认记忆文件夹在线。", "Check that your memory folder is available."), lang("重试", "Retry"));
+    }
+  };
+  dialog.addEventListener("cancel", ev => { ev.preventDefault(); finish(); });
+  close.onclick = finish;
+  prev.onclick = () => {
+    if (at > 0) { at--; show(); } else load(previousPages.pop() || 0, true);
+  };
+  next.onclick = () => {
+    if (at+1 < items.length) { at++; show(); }
+    else {
+      previousPages.push(offset);
+      load(offset+items.length);
+    }
+  };
+  one("fieldset").onchange = () => {
+    submit.disabled = false;
+    submit.textContent = one("input:checked")?.value === "save"
+      ? lang("确认保存", "Save note") : lang("确认不再提示", "Dismiss note");
+  };
+  one("form").onsubmit = async ev => {
+    ev.preventDefault();
+    if (busy || submit.disabled) return;
+    if (!items.length) {
+      if (done) finish();
+      else load(0);
+      return;
+    }
+    const selected = one("input:checked")?.value;
+    if (!selected || !items[at]) return;
+    const id = items[at].preview_id;
+    busy = close.disabled = true;
+    items = [];
+    reset(lang("正在复核这条原文…", "Rechecking the original…"));
+    try {
+      const response = await post("confirm", {action:selected, preview_id:id, confirm:true});
+      if (!response.ok || response.saved !== (selected === "save")) throw new Error();
+      changed = true;
+      message(response.saved
+        ? lang("已存为 Markdown 记忆，原文仍可回查。", "Saved as Markdown with a link to the original.")
+        : lang("不再提示这条手记，原文未修改。", "Dismissed. The original is unchanged."),
+        lang("继续核对", "Review more"));
+    } catch (_) {
+      changed = true;
+      message(lang("未能确认结果。原文、权限或目录可能已变化，请重新核对。", "Could not confirm the result. Check the note, access and folder again."), lang("重新核对", "Review again"));
+    } finally {
+      busy = close.disabled = false;
+    }
+  };
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  load(0);
+}
+
 function _maOpenMigration(trigger) {
   if (document.getElementById("maMigration") || STATE.maMdOnly) return;
   if (STATE.maShowCompose || STATE.maEditingId || STATE.maFbNoteDraft?.trim() || _maMdDirty()) {
@@ -5377,6 +5544,8 @@ function _maBindEvents(host) {
       const rel = btn.dataset.path || "";
       const mode = btn.dataset.mode || "finder";
       _maRevealMdPath(rel || null, mode);
+    } else if (act === "md-review-legacy") {
+      _maReviewLegacyNotes(btn);
     } else if (act === "md-reindex") {
       _maReindexMdMemory();
     } else if (act === "md-reload-index") {
@@ -5707,6 +5876,7 @@ function _maMdSuspend(index, connection = false, conflict = false) {
   const host = document.getElementById("tab-memory");
   const wasInside = host?.contains(document.activeElement);
   document.querySelector("#maMigration[open]")?.dispatchEvent(new Event("cancel", { cancelable: true }));
+  document.querySelector("#maLegacyNotes[open]")?.dispatchEvent(new Event("cancel", { cancelable: true }));
   if (STATE.tab === "memory" && typeof dismissNonErrorToast === "function") dismissNonErrorToast();
   renderMemory();
   if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
@@ -6722,6 +6892,12 @@ function _maRenderMarkdownView(opts) {
             <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reveal" data-path="MEMORY.md" data-mode="editor">编辑器打开</button>
           </div>
         </div>
+        ${idx.legacy_notes_available && readMode !== "source" ? `
+          <button type="button" class="mdm-checkline" data-ma-action="md-review-legacy" aria-haspopup="dialog">
+            <span><b>${isEnUi ? "Review earlier notes" : "核对旧版手记"}</b>
+            <small>${isEnUi ? "Compare original notes one at a time before saving to Markdown." : "逐条查看未关联的原文，由你决定是否存为 Markdown。"}</small></span>
+            <span aria-hidden="true">›</span>
+          </button>` : ""}
         ${readMode === "source"
           ? `<pre class="mdm-pre">${esc(idx.memory_md || "")}</pre>`
           : `${first ? `<button type="button" class="mdm-checkline" data-ma-action="md-select-file" data-path="${esc(first.rel_path)}">

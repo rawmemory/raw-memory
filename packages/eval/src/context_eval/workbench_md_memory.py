@@ -38,6 +38,7 @@ from context_hub.memory_layout import markdown_memory_unavailable, markdown_with
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 
+from .workbench_legacy_notes import register_legacy_notes
 from .workbench_md_migration import register_memory_migration
 
 
@@ -298,6 +299,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
     router = APIRouter(tags=["md-memory"])
     root_path = Path(root).expanduser()
     register_memory_migration(router, store=store, root=root_path)
+    may_have_legacy_notes = register_legacy_notes(router, store=store, root=root_path)
 
     def _offline_index() -> dict[str, Any]:
         return {
@@ -429,6 +431,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
         cited = {ref for c in cards for ref in c.evidence_ids}
         with store._tx(False) as conn:
             eligible = _visible_evidence_ids(conn, cited) if cited else set()
+            review_available = not (store.in_memory or store.read_only) and may_have_legacy_notes(conn, ms)
         for c in cards:
             restricted = not set(c.evidence_ids).issubset(eligible)
             active = c.status == "active" and c.available() and not restricted
@@ -479,6 +482,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
 
         return {
             "enabled": True,
+            "legacy_notes_available": review_available,
             "layout": "plan-d-shallow",
             "root": str(ms.root),
             "memory_md": toc_text,

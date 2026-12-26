@@ -4095,6 +4095,13 @@
   .ma-review-dialog.ma-migration { width: min(510px, calc(100vw - 32px)); }
   .ma-migration [role=status]:focus { outline: none; }
   .ma-migration .ma-review-help { margin-top: 12px; }
+  #maLegacyNotes fieldset { display: grid; gap: 10px; border: 0; margin: 16px 0 0; padding: 0; min-width: 0; }
+  #maLegacyNotes legend { margin-bottom: 8px; font-weight: 600; padding: 0; }
+  #maLegacyNotes label { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
+  #maLegacyNotes input { flex: none; margin: 4px 0 0; accent-color: var(--accent); }
+  #maLegacyNotes [data-meta] { margin: 0; }
+  #maLegacyNotes [data-note][hidden] { display: none; }
+  #maLegacyNotes [data-close] { flex: none; }
   .ma-migration-counts {
     display: grid;
     gap: 5px;
