@@ -115,6 +115,7 @@ from .agent_connect import (
     uninstall_agent_mcp,
 )
 from .app_update import check_app_update, dismiss_app_update
+from .bundled_connectors_router import register_bundled_connectors
 from .plugin_conformance import verify_plugin_conformance
 from .plugin_manager import (
     BUILTIN_OFFICIAL_NAMESPACES,
@@ -11645,6 +11646,13 @@ def build_channels_and_vault_router(
             "markdown_synced": written,
             "dream_status": dream_status,
         }
+
+    register_bundled_connectors(
+        router,
+        plugin_mgr,
+        invalidate_doctors=_invalidate_doctors,
+        invalidate_plugins=_invalidate_plugin_caches,
+    )
 
     # ---------------- Community Connector Plugins API (Install / Manage / Author / Pack / Community Registry) ----------------
     @router.get("/api/plugins")
