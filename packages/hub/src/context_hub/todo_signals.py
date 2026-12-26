@@ -11,6 +11,7 @@ import unicodedata
 from collections.abc import Iterator
 from typing import Any
 
+from .anchors import is_valid_issue_tracker_key
 from .context_changes import digest
 from .conversation_signals import is_pseudo_self_turn, project_reply
 from .store import HubStoreError
@@ -152,7 +153,7 @@ def _facets(text: str) -> list[str]:
 
 
 def ticket_refs(text: str) -> set[str]:
-    return set(_TICKET.findall(text))
+    return {m for m in _TICKET.findall(text) if is_valid_issue_tracker_key(m)}
 
 
 def _clue(text: str) -> str:
@@ -194,7 +195,11 @@ def owner_prose(body: str) -> str:
     example = False
     # A bare ticket in inline code is still an anchor. Normalize it before
     # masking so a surrounding quote or Markdown block always takes priority.
-    normalized = re.sub(r"(?<!`)`" + _TICKET.pattern + r"`(?!`)", r"·\1·", body)
+    normalized = re.sub(
+        r"(?<!`)`" + _TICKET.pattern + r"`(?!`)",
+        lambda m: f"·{m.group(1)}·" if is_valid_issue_tracker_key(m.group(1)) else m.group(0),
+        body,
+    )
     for start, line, visible in prose_lines(normalized):
         if example:
             example = bool(line.strip())
@@ -262,7 +267,10 @@ def _classify(item: dict[str, Any], text: str, clue: str) -> tuple[Kind, Event, 
         if _DECIDE.search(text):
             return "project", "decision", "unknown", True
         return None
-    statement = _TICKET.sub("", _NAMED.sub("", text))
+    statement = _TICKET.sub(
+        lambda m: "" if is_valid_issue_tracker_key(m.group(1)) else m.group(0),
+        _NAMED.sub("", text),
+    )
     if own and (refusal := declined_help(statement)):
         if refusal == "takeover":
             # A change belongs with the prior request. Projection marks a
@@ -347,7 +355,7 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
         return [], "runtime_or_empty"
     if item.get("next_offset") is not None and item["source"] != "calendar.local":
         return [], "needs_long_review"
-    if item["role"] == "agent" and not _TICKET.search(body) and not _NAMED.search(body):
+    if item["role"] == "agent" and not ticket_refs(body) and not _NAMED.search(body):
         return [], "assistant_only"
     calendar = item["source"] == "calendar.local"
     if not calendar and (len(body) > 2400 or body.count("\n") > 24 or "\x60\x60\x60" in body):
@@ -360,11 +368,20 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
         # Retain the anchor on explicit refusals and single-ticket
         # reschedules. Never broaden grouping of positive requests.
         if item["role"] == "self" and not calendar:
-            statement, count = _FOLDED_TICKET.subn("", text)
+            count = sum(1 for m in _FOLDED_TICKET.finditer(text) if is_valid_issue_tracker_key(m.group(1)))
+            statement = _FOLDED_TICKET.sub(
+                lambda m: "" if is_valid_issue_tracker_key(m.group(1)) else m.group(0),
+                text,
+            )
             if declined_help(statement) or (
                 count == 1 and re.match(r"^\s*(?:改成|改为|改到|改期)", statement) and mentions_date(statement)
             ):
-                text = _FOLDED_TICKET.sub(lambda match: match.group().upper(), text)
+                text = _FOLDED_TICKET.sub(
+                    lambda match: match.group().upper()
+                    if is_valid_issue_tracker_key(match.group(1))
+                    else match.group(),
+                    text,
+                )
         clue = _clue(text) or shared
         classified = _classify(item, text, clue)
         if not classified:
@@ -402,7 +419,7 @@ def extract(item: dict[str, Any]) -> tuple[list[Signal], str]:
                 slot=digest(item["ref"], start),
                 calendar_anchor=(
                     digest("anchor", item["project"], clue)
-                    if calendar and _TICKET.fullmatch(clue) and _clue(item["title"]) == clue
+                    if calendar and _TICKET.fullmatch(clue) and is_valid_issue_tracker_key(clue) and _clue(item["title"]) == clue
                     and item["project"] and not item["project_inferred"]
                     else ""
                 ),
@@ -446,7 +463,7 @@ def refers_back(ask: dict[str, Any], signals: list[Signal]) -> bool:
         len(signals) == 1
         and signals[0].event in {"cancel", "amend", "wait", "confirmed"}
         and not _clue(text)
-        and not _TICKET.search(text)
+        and not ticket_refs(text)
         and not _NAMED.search(text)
         and len(text) <= 140
         and (_FOLLOW_UP.match(text) or declined_help(text))

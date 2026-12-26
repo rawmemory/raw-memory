@@ -2,7 +2,7 @@
 const KIMI_KEY = /^(?:[a-z\d]{20}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i;
 const QWEN_KEY = /^[a-f\d]{32}-[a-z\d]{8}$/i;
 export function keyedQwenHost(host: string) {
-  return host === 'www.qianwen.com' || host === 'qianwen.com';
+  return host === 'www.qianwen.com' || host === 'qianwen.com' || host === 'tongyi.aliyun.com';
 }
 
 export function validRenderedKey(provider: string, host: string, key: unknown): key is string {

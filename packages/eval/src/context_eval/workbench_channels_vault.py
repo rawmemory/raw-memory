@@ -72,7 +72,13 @@ from context_hub.browser_evidence import (
 from context_hub.browser_ingest import load_domain_policy, prepare_events, rule_domain, undo_binding
 from context_hub.cli import is_agent_injection_paused
 from context_hub.curation_safety import PROPOSAL_SQL
-from context_hub.evidence_visibility import has_private_evidence
+from context_hub.evidence_visibility import (
+    blob_store_for_conn,
+    has_private_evidence,
+    has_raw_blob_col,
+    raw_scope_sql,
+    register_evidence_policy,
+)
 from context_hub.md_memory import ARCHIVE_DIR, MarkdownMemoryStore
 from context_hub.md_memory_bridge import (
     _filter_l0_visible_cards,
@@ -1294,6 +1300,33 @@ def _count_active_markdown_cards(data_dir: Path | None) -> int | None:
     return 0
 
 
+def _warehouse_voice_allowed_sql(conn: sqlite3.Connection) -> str:
+    """Return the canonical `rm_voice_allowed(...)` SQL expression matching `HubStore`."""
+    if has_raw_blob_col(conn):
+        return "rm_voice_allowed(event_json, body_text, privacy_tier, body_blob_sha256)"
+    return "rm_voice_allowed(event_json, body_text, privacy_tier)"
+
+
+def _ensure_voice_policy_registered(
+    conn: sqlite3.Connection,
+    *,
+    data_dir: Path | None = None,
+) -> None:
+    """Ensure canonical `rm_voice_allowed` UDF is registered on a read-only SQLite connection."""
+    probe_sql = (
+        "SELECT rm_voice_allowed('', '', '', '')"
+        if has_raw_blob_col(conn)
+        else "SELECT rm_voice_allowed('', '', '')"
+    )
+    try:
+        conn.execute(probe_sql).fetchone()
+    except sqlite3.OperationalError:
+        blobs_arg = None
+        if blob_store_for_conn(conn) is None and data_dir is not None:
+            blobs_arg = data_dir / "blobs"
+        register_evidence_policy(conn, blobs=blobs_arg)
+
+
 def _warehouse_metrics_snapshot(
     db_path: Path,
     *,
@@ -1414,9 +1447,56 @@ def _warehouse_metrics_snapshot(
                 "expired": expired,
                 "effective": effective,
                 "filtered_short": max(0, shareable - expired - effective),
+                "filtered_ambient_or_unverified": 0,
                 "total_chars": int(r["total_chars"] or 0),
                 "effective_chars": int(r["effective_chars"] or 0),
             }
+
+        # 1b. Align `voice` effective/filtered accounting with canonical `rm_voice_allowed(...) >= 1`
+        # so Warehouse stats never diverge from Agent recall (excludes blocked ambient/unverified
+        # always_on clips and preserves valid <15-char legacy/manual allowed clips).
+        voice_bucket = out["by_source"].get("voice")
+        if voice_bucket is not None:
+            voice_active_shareable = max(0, voice_bucket["shareable"] - voice_bucket["expired"])
+            if voice_active_shareable <= 0:
+                voice_bucket["effective"] = 0
+                voice_bucket["effective_chars"] = 0
+                voice_bucket["filtered_short"] = 0
+                voice_bucket["filtered_ambient_or_unverified"] = 0
+            else:
+                _ensure_voice_policy_registered(active_conn, data_dir=effective_data_dir)
+                voice_allowed_expr = _warehouse_voice_allowed_sql(active_conn)
+                voice_scope = raw_scope_sql(at_ms=now)
+                v_effective = 0
+                v_effective_chars = 0
+                v_filtered_short = 0
+                cur = active_conn.cursor()
+                cur.row_factory = None
+                try:
+                    for bcl, va in cur.execute(
+                        f"""SELECT COALESCE(body_char_len, 0),
+                                   {voice_allowed_expr}
+                            FROM raw_events
+                            WHERE deleted = 0
+                              AND source = 'voice'
+                              AND {voice_scope}"""
+                    ):
+                        bcl_int = int(bcl or 0)
+                        if int(va or 0) >= 1:
+                            v_effective += 1
+                            v_effective_chars += bcl_int
+                        elif bcl_int < 15:
+                            v_filtered_short += 1
+                finally:
+                    cur.close()
+                v_non_effective = max(0, voice_active_shareable - v_effective)
+                v_filtered_short = min(v_filtered_short, v_non_effective)
+                voice_bucket["effective"] = v_effective
+                voice_bucket["effective_chars"] = v_effective_chars
+                voice_bucket["filtered_short"] = v_filtered_short
+                voice_bucket["filtered_ambient_or_unverified"] = max(
+                    0, v_non_effective - v_filtered_short
+                )
 
         # 2. Fast bounded range scan via idx_raw_active_time_source for 30-day heartbeats, 7-day delta, and 90-day streak
         end_of_today_ms = (
@@ -6444,6 +6524,7 @@ def build_channels_and_vault_router(
             cnt_local = int(m.get("local_only") if "local_only" in m else ((ch.get("counts") or {}).get("local_only") or 0))
             cnt_expired = int(m.get("expired") or 0)
             cnt_filtered = int(m.get("filtered_short") or 0)
+            cnt_filtered_ambient = int(m.get("filtered_ambient_or_unverified") or 0)
             ch_chars = int(m.get("total_chars") or 0)
             ch_eff_chars = int(m.get("effective_chars") or 0)
             last_t = int((ch.get("counts") or {}).get("last_t_start") or 0)
@@ -6633,6 +6714,7 @@ def build_channels_and_vault_router(
                     "local_only": cnt_local,
                     "expired": cnt_expired,
                     "filtered_short": cnt_filtered,
+                    "filtered_ambient_or_unverified": cnt_filtered_ambient,
                     "total_chars": ch_chars,
                     "effective_chars": ch_eff_chars,
                     "last_t_start": last_t,

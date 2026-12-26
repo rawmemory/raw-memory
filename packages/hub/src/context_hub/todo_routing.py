@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import sqlite3
 from collections.abc import Iterable
@@ -151,6 +152,139 @@ def indexed_anchor(
     return anchor, event_stamp(row)
 
 
+_OPTIONS_MAX_SCAN_MIN = 4000
+_OPTIONS_FETCH_BATCH = 128
+
+
+def _is_sqlite_truthy_flag(value: Any) -> bool:
+    """Match SQLite `IS TRUE` semantics for JSON-extracted boolean/numeric flags."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return False
+
+
+def _stream_distinct_threads(
+    conn: sqlite3.Connection,
+    *,
+    project: str,
+    connector: str,
+    now: int,
+    offset: int,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Stream eligible `ai_chat` rows in `(t_start DESC, id ASC)` order and stop early.
+
+    Uses `idx_raw_project_active_agent_stats(project, privacy_tier, source, valid_until, t_start DESC)`
+    across `shareable`/`redacted` and `(valid_until IS NULL, valid_until > now)` without
+    scanning the full project or sorting via an unbounded window function.
+    """
+    need = offset + limit + 1
+    max_scan = max(_OPTIONS_MAX_SCAN_MIN, need * 128)
+    cursors: list[sqlite3.Cursor] = []
+    for tier in ("shareable", "redacted"):
+        cursors.append(
+            conn.execute(
+                """SELECT r.id, r.t_start, r.connector, r.device_id, r.source_id
+                   FROM raw_events r
+                   WHERE r.deleted=0 AND r.project IS NOT NULL AND r.project=?
+                     AND r.privacy_tier=? AND r.source='ai_chat' AND r.valid_until IS NULL
+                   ORDER BY r.t_start DESC, r.id ASC""",
+                (project, tier),
+            )
+        )
+        cursors.append(
+            conn.execute(
+                """SELECT r.id, r.t_start, r.connector, r.device_id, r.source_id
+                   FROM raw_events r
+                   WHERE r.deleted=0 AND r.project IS NOT NULL AND r.project=?
+                     AND r.privacy_tier=? AND r.source='ai_chat' AND r.valid_until>?
+                   ORDER BY r.t_start DESC, r.id ASC""",
+                (project, tier, now),
+            )
+        )
+
+    heap: list[tuple[int, str, int, sqlite3.Row]] = []
+    bufs: list[list[sqlite3.Row]] = [[] for _ in cursors]
+    idxs: list[int] = [0] * len(cursors)
+
+    def _push(ci: int) -> None:
+        if idxs[ci] >= len(bufs[ci]):
+            bufs[ci] = cursors[ci].fetchmany(_OPTIONS_FETCH_BATCH)
+            idxs[ci] = 0
+        if idxs[ci] < len(bufs[ci]):
+            row = bufs[ci][idxs[ci]]
+            idxs[ci] += 1
+            heapq.heappush(heap, (-int(row["t_start"]), str(row["id"]), ci, row))
+
+    kept: list[dict[str, Any]] = []
+    seen_threads: set[tuple[Any, Any]] = set()
+    seen_simple_prefixes: set[tuple[Any, str]] = set()
+    seen_colon_prefixes: dict[Any, list[str]] = {}
+    scanned = 0
+    try:
+        for ci in range(len(cursors)):
+            _push(ci)
+        while heap and len(kept) < need and scanned < max_scan:
+            _, _, ci, row = heapq.heappop(heap)
+            _push(ci)
+            scanned += 1
+            if row["connector"] != connector:
+                continue
+            src_id = str(row["source_id"] or "")
+            if ":" in src_id:
+                dev_id = row["device_id"]
+                pref = src_id.partition(":")[0]
+                if (pref and (dev_id, pref) in seen_simple_prefixes) or any(
+                    src_id.startswith(cp) for cp in seen_colon_prefixes.get(dev_id, ())
+                ):
+                    continue
+            ej_row = conn.execute(
+                "SELECT event_json FROM raw_events WHERE id=?", (row["id"],)
+            ).fetchone()
+            if ej_row is None:
+                continue
+            try:
+                payload = json.loads(ej_row[0] or "{}")
+            except (ValueError, TypeError):
+                continue
+            ctx = payload.get("context") if isinstance(payload, dict) else None
+            if not isinstance(ctx, dict):
+                continue
+            if ctx.get("role") not in ("user", "assistant"):
+                continue
+            if _is_sqlite_truthy_flag(ctx.get("is_subagent")):
+                continue
+            if ctx.get("parent_session_id") is not None:
+                continue
+            sid = ctx.get("session_id")
+            if sid is None:
+                continue
+            thread_key = (row["device_id"], sid)
+            if thread_key in seen_threads:
+                continue
+            seen_threads.add(thread_key)
+            if isinstance(sid, str) and sid and src_id.startswith(sid + ":"):
+                if ":" in sid:
+                    seen_colon_prefixes.setdefault(row["device_id"], []).append(sid + ":")
+                else:
+                    seen_simple_prefixes.add((row["device_id"], sid))
+            kept.append(
+                {
+                    "id": row["id"],
+                    "t_start": row["t_start"],
+                    "device_id": row["device_id"],
+                    "cwd": ctx.get("cwd"),
+                    "sid": sid,
+                }
+            )
+    finally:
+        for cur in cursors:
+            cur.close()
+    return kept[offset : offset + limit + 1]
+
+
 def options(
     conn: sqlite3.Connection,
     host: SessionHost,
@@ -173,19 +307,14 @@ def options(
             continue
         used.add(pin["session_ref"])
         found.append((pin["id"], "original" if pin["id"] == original else "linked"))
-    others = conn.execute(
-        f"""WITH ranked AS (
-          SELECT r.id,r.t_start,r.device_id,json_extract(r.event_json,'$.context.cwd') AS cwd,
-                 json_extract(r.event_json,'$.context.session_id') AS sid,
-                 ROW_NUMBER() OVER (PARTITION BY r.device_id,json_extract(r.event_json,'$.context.session_id')
-                    ORDER BY r.t_start DESC,r.id) AS rn
-          FROM raw_events r WHERE r.project=? AND r.source='ai_chat' AND r.connector=? AND {_eligible(now_ms())}
-          AND json_extract(r.event_json,'$.context.role') IN ('user','assistant')
-          AND json_extract(r.event_json,'$.context.is_subagent') IS NOT TRUE
-          AND json_extract(r.event_json,'$.context.parent_session_id') IS NULL
-        ) SELECT * FROM ranked WHERE rn=1 AND sid IS NOT NULL ORDER BY t_start DESC,id LIMIT ? OFFSET ?""",
-        (project, host.connector, limit + 1, offset),
-    ).fetchall()
+    others = _stream_distinct_threads(
+        conn,
+        project=project,
+        connector=host.connector,
+        now=now_ms(),
+        offset=offset,
+        limit=limit,
+    )
     for row in others[:limit]:
         if digest(row["device_id"], host.connector, row["cwd"], row["sid"]) not in used:
             found.append((public_id(row["id"]), "other"))

@@ -1949,7 +1949,7 @@ def build_mcp_server(
     @memory_resource
     def resource_curation_rules() -> str:
         """Authoritative v3.0 Skill rules, model policy, and AutoDream invariants for Agent-as-Curator."""
-        return load_curation_rules(store.data_dir)["rules_markdown"]
+        return redact_sensitive_text(load_curation_rules(store.data_dir)["rules_markdown"])[0]
 
     @mcp.resource("context://projects")
     @memory_resource
@@ -2923,7 +2923,7 @@ def build_mcp_server(
     @mcp.tool(annotations=read_only)
     def get_curation_rules() -> dict[str, Any]:
         """Fetch the authoritative v3.0 Context Curator Skill & AutoDream consolidation rules."""
-        return load_curation_rules(store.data_dir)
+        return redact_agent_payload(load_curation_rules(store.data_dir))
 
     @mcp.tool(annotations=read_only)
     def get_curation_queue(

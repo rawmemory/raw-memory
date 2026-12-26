@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -176,6 +177,14 @@ final class EngineManager {
     static let defaultHealthWaitMaxAttempts: Int = 100
     static let healthPollIntervalNs: UInt64 = 250_000_000
     private static let maxLogBytes: UInt64 = 5 * 1024 * 1024
+    private static let logRotationIntervalSec: TimeInterval = 30.0 * 60.0
+    private static let logRotationLeewaySec: Int = 120
+    private static let managedDaemonLogFiles: [String] = [
+        "workbench.out.log",
+        "workbench.err.log",
+        "collectors.out.log",
+        "collectors.err.log",
+    ]
     private static let supervisorWindowSec: TimeInterval = 120.0
     private static let supervisorMaxRestartsPerWindow: Int = 5
 
@@ -196,7 +205,14 @@ final class EngineManager {
     private var collectorIntervalSec: Int = 60
     private var collectorsStartTask: Task<Void, Never>?
     private let processStateLock = NSLock()
+    private let logRotationLock = NSLock()
     private let logQueue = DispatchQueue(label: "app.rawmemory.desktop.diagnostic-log", qos: .utility)
+    private var logRotationTimer: DispatchSourceTimer?
+    private var logSleepObservers: [NSObjectProtocol] = []
+    private var logSleepObserversInstalled: Bool = false
+    private var isSystemSleeping: Bool = false
+    private var isDisplaySleeping: Bool = false
+    private var lastLogSweepUptime: TimeInterval = 0
     private var isShuttingDown: Bool = false
     private var intentionalStopPids: Set<Int32> = []
     private var workbenchRestartTimes: [Date] = []
@@ -274,6 +290,25 @@ final class EngineManager {
         syncCfg.timeoutIntervalForRequest = 30.0
         syncCfg.timeoutIntervalForResource = 90.0
         self.syncSession = URLSession(configuration: syncCfg)
+        self.lastLogSweepUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    deinit {
+        let (timer, observers): (DispatchSourceTimer?, [NSObjectProtocol]) = processStateLock.withLock {
+            let activeTimer = logRotationTimer
+            logRotationTimer = nil
+            let obs = logSleepObservers
+            logSleepObservers.removeAll()
+            logSleepObserversInstalled = false
+            return (activeTimer, obs)
+        }
+        timer?.cancel()
+        if !observers.isEmpty {
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            for obs in observers {
+                wsCenter.removeObserver(obs)
+            }
+        }
     }
 
     func runtimeBin(_ name: String) -> URL? {
@@ -707,25 +742,329 @@ final class EngineManager {
         return env
     }
 
-    private func openAppendLogHandle(_ filename: String) -> FileHandle? {
-        let logDir = dataDir.appendingPathComponent("logs")
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    private static func isSafeDirectory(atPath path: String) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func inspectRegularFileOrAbsent(atPath path: String) -> (exists: Bool, isRegular: Bool, size: UInt64) {
+        var st = stat()
+        if Darwin.lstat(path, &st) != 0 {
+            if errno == ENOENT {
+                return (false, false, 0)
+            }
+            return (true, false, 0)
+        }
+        let isReg = (st.st_mode & S_IFMT) == S_IFREG
+        let sz = st.st_size > 0 ? UInt64(st.st_size) : 0
+        return (true, isReg, sz)
+    }
+
+    private static func writeAllBytes(fd: Int32, buffer: UnsafePointer<UInt8>, count: Int) -> Bool {
+        var offset = 0
+        while offset < count {
+            let written = Darwin.write(fd, buffer.advanced(by: offset), count - offset)
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Symlink-refusing in-place copy-truncate rotation (`current + .1 <= 2 * maxBytes`, mode `0o600`).
+    /// Safe for continuously running daemons whose stdout/stderr FDs were opened with `O_APPEND`.
+    @discardableResult
+    static func rotateLogFileInPlaceIfNeeded(
+        logDir: URL,
+        filename: String,
+        maxBytes: UInt64 = EngineManager.maxLogBytes
+    ) -> Bool {
+        guard maxBytes > 0, isSafeDirectory(atPath: logDir.path) else { return false }
         let logURL = logDir.appendingPathComponent(filename)
-        // Rotate logs exceeding 5 MB so disk usage stays bounded
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
-           let sz = attrs[.size] as? UInt64,
-           sz >= Self.maxLogBytes
-        {
-            let rotated = logDir.appendingPathComponent("\(filename).1")
-            try? FileManager.default.removeItem(at: rotated)
-            try? FileManager.default.moveItem(at: logURL, to: rotated)
+        let rotatedURL = logDir.appendingPathComponent("\(filename).1")
+
+        let curInfo = inspectRegularFileOrAbsent(atPath: logURL.path)
+        guard curInfo.exists, curInfo.isRegular, curInfo.size >= maxBytes else { return false }
+        let rotInfo = inspectRegularFileOrAbsent(atPath: rotatedURL.path)
+        if rotInfo.exists && !rotInfo.isRegular {
+            return false
         }
-        if !FileManager.default.fileExists(atPath: logURL.path) {
-            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+
+        let srcFd = Darwin.open(logURL.path, O_RDWR | O_NOFOLLOW)
+        guard srcFd >= 0 else { return false }
+        defer { Darwin.close(srcFd) }
+
+        var openStat = stat()
+        guard Darwin.fstat(srcFd, &openStat) == 0,
+              (openStat.st_mode & S_IFMT) == S_IFREG,
+              openStat.st_size >= 0
+        else {
+            return false
         }
-        guard let fh = try? FileHandle(forWritingTo: logURL) else { return nil }
-        _ = try? fh.seekToEnd()
-        return fh
+        let fileSize = UInt64(openStat.st_size)
+        guard fileSize >= maxBytes else { return false }
+
+        let copyBytes = min(fileSize, maxBytes)
+        let startOffset = off_t(fileSize > maxBytes ? fileSize - maxBytes : 0)
+        guard Darwin.lseek(srcFd, startOffset, SEEK_SET) == startOffset else { return false }
+
+        let tmpName = ".\(filename).1.\(getpid()).\(UUID().uuidString.prefix(8)).tmp"
+        let tmpURL = logDir.appendingPathComponent(tmpName)
+        let dstFd = Darwin.open(
+            tmpURL.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+            mode_t(0o600)
+        )
+        guard dstFd >= 0 else { return false }
+
+        var copyOK = true
+        var remaining = copyBytes
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while remaining > 0 {
+            let chunkSize = Int(min(UInt64(buf.count), remaining))
+            let bytesRead: Int = buf.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                while true {
+                    let n = Darwin.read(srcFd, base, chunkSize)
+                    if n < 0 && errno == EINTR { continue }
+                    return n
+                }
+            }
+            if bytesRead < 0 {
+                copyOK = false
+                break
+            }
+            if bytesRead == 0 {
+                break
+            }
+            let wrote = buf.withUnsafeBufferPointer { ptr -> Bool in
+                guard let base = ptr.baseAddress else { return false }
+                return writeAllBytes(fd: dstFd, buffer: base, count: bytesRead)
+            }
+            if !wrote {
+                copyOK = false
+                break
+            }
+            remaining -= UInt64(bytesRead)
+        }
+
+        if copyOK {
+            _ = Darwin.fchmod(dstFd, mode_t(0o600))
+            if Darwin.fsync(dstFd) != 0 {
+                copyOK = false
+            }
+        }
+        Darwin.close(dstFd)
+
+        guard copyOK else {
+            _ = Darwin.unlink(tmpURL.path)
+            return false
+        }
+
+        let rotRecheck = inspectRegularFileOrAbsent(atPath: rotatedURL.path)
+        if rotRecheck.exists && !rotRecheck.isRegular {
+            _ = Darwin.unlink(tmpURL.path)
+            return false
+        }
+        guard Darwin.rename(tmpURL.path, rotatedURL.path) == 0 else {
+            _ = Darwin.unlink(tmpURL.path)
+            return false
+        }
+        _ = Darwin.chmod(rotatedURL.path, mode_t(0o600))
+
+        guard Darwin.ftruncate(srcFd, 0) == 0 else { return false }
+        _ = Darwin.fchmod(srcFd, mode_t(0o600))
+        return true
+    }
+
+    private func hasRunningOwnedProcess(forLogFilename filename: String) -> Bool {
+        processStateLock.withLock {
+            if filename.hasPrefix("workbench.") {
+                return workbenchProcess?.isRunning == true
+            }
+            if filename.hasPrefix("collectors.") {
+                return collectorProcess?.isRunning == true
+            }
+            return false
+        }
+    }
+
+    func rotateManagedLogsIfNeeded() {
+        let logDir = dataDir.appendingPathComponent("logs")
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        processStateLock.withLock {
+            lastLogSweepUptime = nowUptime
+        }
+        for filename in Self.managedDaemonLogFiles {
+            logRotationLock.withLock {
+                _ = Self.rotateLogFileInPlaceIfNeeded(
+                    logDir: logDir,
+                    filename: filename,
+                    maxBytes: Self.maxLogBytes
+                )
+            }
+        }
+    }
+
+    private func shouldRunLogRotationTimerLocked() -> Bool {
+        guard !isShuttingDown, !isSystemSleeping, !isDisplaySleeping else { return false }
+        return (workbenchProcess?.isRunning == true) || (collectorProcess?.isRunning == true)
+    }
+
+    private func syncLogRotationTimerStateLocked() {
+        guard shouldRunLogRotationTimerLocked() else {
+            logRotationTimer?.cancel()
+            logRotationTimer = nil
+            return
+        }
+        if logRotationTimer != nil {
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: logQueue)
+        timer.schedule(
+            deadline: .now() + Self.logRotationIntervalSec,
+            repeating: Self.logRotationIntervalSec,
+            leeway: .seconds(Self.logRotationLeewaySec)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let shouldSweep = self.processStateLock.withLock {
+                self.shouldRunLogRotationTimerLocked()
+            }
+            guard shouldSweep else { return }
+            self.rotateManagedLogsIfNeeded()
+        }
+        logRotationTimer = timer
+        timer.resume()
+    }
+
+    private func syncLogRotationTimerState() {
+        processStateLock.withLock {
+            syncLogRotationTimerStateLocked()
+        }
+    }
+
+    private func handleLogSleepStateChange(systemSleeping: Bool? = nil, displaySleeping: Bool? = nil) {
+        let shouldSweepNow: Bool = processStateLock.withLock {
+            if let s = systemSleeping { isSystemSleeping = s }
+            if let d = displaySleeping { isDisplaySleeping = d }
+            syncLogRotationTimerStateLocked()
+            guard shouldRunLogRotationTimerLocked() else { return false }
+            let uptime = ProcessInfo.processInfo.systemUptime
+            guard (uptime - lastLogSweepUptime) >= Self.logRotationIntervalSec else { return false }
+            lastLogSweepUptime = uptime
+            return true
+        }
+        if shouldSweepNow {
+            logQueue.async { [weak self] in
+                self?.rotateManagedLogsIfNeeded()
+            }
+        }
+    }
+
+    private func ensureLogSleepObserversInstalled() {
+        let shouldInstall: Bool = processStateLock.withLock {
+            guard !isShuttingDown, !logSleepObserversInstalled else { return false }
+            logSleepObserversInstalled = true
+            return true
+        }
+        guard shouldInstall else { return }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let created: [NSObjectProtocol] = [
+            wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.handleLogSleepStateChange(systemSleeping: true)
+            },
+            wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.handleLogSleepStateChange(displaySleeping: true)
+            },
+            wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.handleLogSleepStateChange(systemSleeping: false)
+            },
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.handleLogSleepStateChange(displaySleeping: false)
+            },
+        ]
+
+        let aborted: Bool = processStateLock.withLock {
+            if isShuttingDown {
+                logSleepObserversInstalled = false
+                return true
+            }
+            logSleepObservers = created
+            return false
+        }
+        if aborted {
+            for obs in created {
+                wsCenter.removeObserver(obs)
+            }
+        }
+    }
+
+    private func openAppendLogHandle(_ filename: String) -> FileHandle? {
+        let inUseByChild = hasRunningOwnedProcess(forLogFilename: filename)
+        let logDir = dataDir.appendingPathComponent("logs")
+        return logRotationLock.withLock {
+            var dirStat = stat()
+            if Darwin.lstat(logDir.path, &dirStat) == 0 {
+                guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            } else if errno == ENOENT {
+                try? FileManager.default.createDirectory(
+                    at: logDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                guard Self.isSafeDirectory(atPath: logDir.path) else { return nil }
+            } else {
+                return nil
+            }
+
+            let logURL = logDir.appendingPathComponent(filename)
+            let rotatedURL = logDir.appendingPathComponent("\(filename).1")
+            let curInfo = Self.inspectRegularFileOrAbsent(atPath: logURL.path)
+            if curInfo.exists && !curInfo.isRegular {
+                return nil
+            }
+            let rotInfo = Self.inspectRegularFileOrAbsent(atPath: rotatedURL.path)
+            if rotInfo.exists && !rotInfo.isRegular {
+                return nil
+            }
+
+            // Rotate logs exceeding 5 MB so disk usage stays bounded (copy-truncate if child holds FD).
+            if curInfo.exists && curInfo.size >= Self.maxLogBytes {
+                if inUseByChild || curInfo.size > Self.maxLogBytes * 2 {
+                    _ = Self.rotateLogFileInPlaceIfNeeded(
+                        logDir: logDir,
+                        filename: filename,
+                        maxBytes: Self.maxLogBytes
+                    )
+                } else if Darwin.rename(logURL.path, rotatedURL.path) == 0 {
+                    _ = Darwin.chmod(rotatedURL.path, mode_t(0o600))
+                }
+            }
+
+            // Always open with O_APPEND | O_NOFOLLOW so child daemons stay safe across in-place ftruncate.
+            let fd = Darwin.open(
+                logURL.path,
+                O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW,
+                mode_t(0o600)
+            )
+            guard fd >= 0 else { return nil }
+            var openStat = stat()
+            guard Darwin.fstat(fd, &openStat) == 0,
+                  (openStat.st_mode & S_IFMT) == S_IFREG
+            else {
+                Darwin.close(fd)
+                return nil
+            }
+            _ = Darwin.fchmod(fd, mode_t(0o600))
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
     }
 
     private func isAppShuttingDown() -> Bool {
@@ -771,6 +1110,7 @@ final class EngineManager {
             if workbenchProcess === terminated {
                 workbenchProcess = nil
             }
+            syncLogRotationTimerStateLocked()
             if isShuttingDown || intentionalStopPids.remove(pid) != nil {
                 return .ignore
             }
@@ -861,6 +1201,7 @@ final class EngineManager {
             if collectorProcess === terminated {
                 collectorProcess = nil
             }
+            syncLogRotationTimerStateLocked()
             if isShuttingDown || intentionalStopPids.remove(pid) != nil {
                 return .ignore
             }
@@ -986,6 +1327,8 @@ final class EngineManager {
                 terminateProcessGracefully(proc)
                 return false
             }
+            ensureLogSleepObserversInstalled()
+            syncLogRotationTimerState()
             return true
         } catch {
             proc.terminationHandler = nil
@@ -1056,6 +1399,8 @@ final class EngineManager {
                 terminateProcessGracefully(proc)
                 return false
             }
+            ensureLogSleepObserversInstalled()
+            syncLogRotationTimerState()
             return true
         } catch {
             proc.terminationHandler = nil
@@ -1218,8 +1563,13 @@ final class EngineManager {
     }
 
     func stopOwnedProcesses() {
-        let owned: [Process] = processStateLock.withLock {
+        let (owned, timer, observers): ([Process], DispatchSourceTimer?, [NSObjectProtocol]) = processStateLock.withLock {
             isShuttingDown = true
+            let activeTimer = logRotationTimer
+            logRotationTimer = nil
+            let obs = logSleepObservers
+            logSleepObservers.removeAll()
+            logSleepObserversInstalled = false
             collectorsStartTask?.cancel()
             collectorsStartTask = nil
             workbenchRespawnTask?.cancel()
@@ -1241,7 +1591,14 @@ final class EngineManager {
                 procs.append(wp)
                 workbenchProcess = nil
             }
-            return procs
+            return (procs, activeTimer, obs)
+        }
+        timer?.cancel()
+        if !observers.isEmpty {
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            for obs in observers {
+                wsCenter.removeObserver(obs)
+            }
         }
         terminateProcessesGracefully(owned)
     }

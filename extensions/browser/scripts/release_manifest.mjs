@@ -57,6 +57,9 @@ export function validateReader(dist, manifest) {
       'optional_permissions' in manifest || 'externally_connectable' in manifest) {
     throw new Error('Review changed reader permissions');
   }
+  if (manifest.background?.type !== undefined) {
+    throw new Error('Review changed reader background format');
+  }
   if (existsSync(resolve(dist, 'ai_metadata_main.js'))) {
     throw new Error('Unexpected desktop feature in ai_metadata_main.js');
   }

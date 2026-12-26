@@ -278,6 +278,17 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
   return headers;
 }
 
+function hubAuthHeaders(settings: ExtensionSettings): Record<string, string> {
+  const headers = authHeaders(settings);
+  if (!__READER_STORE__) {
+    const extTok = (settings.vaultExtensionToken || '').trim();
+    if (extTok) {
+      headers['X-RawMemory-Extension-Token'] = extTok;
+    }
+  }
+  return headers;
+}
+
 async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch, checkScope = false) {
   const clean = baseUrl.trim().replace(/\/$/, '');
   if (!isLocalHubUrl(clean)) return null;
@@ -598,7 +609,7 @@ export async function revokeEventFromHub(params: {
     try {
       const resp = await fetchFn(`${base}/api/v2/events/revoke`, {
         method: 'POST', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(8000),
-        headers: authHeaders(params.settings),
+        headers: hubAuthHeaders(params.settings),
         body: JSON.stringify(payload),
       });
       if (resp.ok) {
@@ -809,7 +820,9 @@ async function flashClipBadge(tabId: number | undefined, ok: boolean | 'queued')
     .setBadgeBackgroundColor({ tabId, color: ok === 'queued' ? '#b45309' : ok ? '#16a34a' : '#dc2626' })
     .catch(() => {});
   setTimeout(() => {
-    void chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+    if (typeof chrome !== 'undefined' && chrome.action?.setBadgeText) {
+      void chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+    }
   }, 2500);
 }
 
@@ -884,7 +897,7 @@ async function fetchRelated(url: string, tabId?: number): Promise<RelatedRespons
       method: 'GET',
       redirect: 'error',
       credentials: 'omit',
-      headers: authHeaders(settings),
+      headers: hubAuthHeaders(settings),
       ...(signal ? { signal } : {}),
     });
     if (!resp.ok) {
@@ -1082,7 +1095,10 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
 }
 
 if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
-  chrome.tabs.onRemoved.addListener(forgetTab);
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    forgetTab(tabId);
+    tabOwnedSourceIds.delete(tabId);
+  });
   chrome.windows.onRemoved.addListener(id => {
     activeByWindow.delete(id);
     windowBroadcasts.delete(id);
@@ -1271,18 +1287,22 @@ export async function pollAndApplyPendingBlindFill(
       const skippedFields = fillRes.skippedFields || [];
       if (pulled.grant_id && activeBase && isLocalHubUrl(activeBase)) {
         const receiptSignal = loopbackTimeoutSignal(VAULT_GRANTS_FETCH_TIMEOUT_MS);
-        void fetch(`${activeBase}/api/vault/grants/receipt`, {
-          method: 'POST', redirect: 'error', credentials: 'omit',
-          headers: vaultExtensionHeaders(settings),
-          body: JSON.stringify({
-            grant_id: pulled.grant_id,
-            bound_origin: pulled.bound_origin,
-            filled_fields: filledFields,
-            skipped_fields: skippedFields,
-            actor: 'mv3_blind_fill',
-          }),
-          ...(receiptSignal ? { signal: receiptSignal } : {}),
-        }).catch(() => {});
+        try {
+          await fetch(`${activeBase}/api/vault/grants/receipt`, {
+            method: 'POST', redirect: 'error', credentials: 'omit',
+            headers: vaultExtensionHeaders(settings),
+            body: JSON.stringify({
+              grant_id: pulled.grant_id,
+              bound_origin: pulled.bound_origin,
+              filled_fields: filledFields,
+              skipped_fields: skippedFields,
+              actor: 'mv3_blind_fill',
+            }),
+            ...(receiptSignal ? { signal: receiptSignal } : {}),
+          });
+        } catch {
+          // Best-effort bounded audit receipt; do not fail an already-applied blind fill.
+        }
       }
       return {
         ok: true,
@@ -1336,12 +1356,49 @@ if (!__READER_STORE__ && typeof chrome !== 'undefined' && chrome.tabs?.onUpdated
   });
 }
 
+const MAX_TRACKED_TABS = 256;
+const MAX_TRACKED_SOURCE_IDS_PER_TAB = 64;
+const tabOwnedSourceIds = /* @__PURE__ */ new Map<number, Map<string, string>>();
+
+function recordTabSourceId(tabId: number | undefined, sourceId: string, origin: string): void {
+  if (tabId === undefined || !sourceId || !origin) return;
+  let owned = tabOwnedSourceIds.get(tabId);
+  if (!owned) {
+    if (tabOwnedSourceIds.size >= MAX_TRACKED_TABS) {
+      const oldestTab = tabOwnedSourceIds.keys().next().value;
+      if (oldestTab !== undefined) tabOwnedSourceIds.delete(oldestTab);
+    }
+    owned = new Map<string, string>();
+    tabOwnedSourceIds.set(tabId, owned);
+  }
+  owned.delete(sourceId);
+  if (owned.size >= MAX_TRACKED_SOURCE_IDS_PER_TAB) {
+    const oldestSource = owned.keys().next().value;
+    if (oldestSource !== undefined) owned.delete(oldestSource);
+  }
+  owned.set(sourceId, origin);
+}
+
+function ownsTabSourceId(tabId: number | undefined, sourceId: string, origin: string): boolean {
+  if (tabId === undefined || !sourceId || !origin) return false;
+  return tabOwnedSourceIds.get(tabId)?.get(sourceId) === origin;
+}
+
+function releaseTabSourceId(tabId: number | undefined, sourceId: string): void {
+  if (tabId === undefined || !sourceId) return;
+  const owned = tabOwnedSourceIds.get(tabId);
+  if (!owned) return;
+  owned.delete(sourceId);
+  if (owned.size === 0) tabOwnedSourceIds.delete(tabId);
+}
+
 function isPrivilegedDesktopSender(sender: chrome.runtime.MessageSender): boolean {
   if (sender.tab || sender.frameId) return false;
-  if (typeof chrome !== 'undefined' && chrome.runtime?.id && sender.id && sender.id !== chrome.runtime.id) {
+  if (typeof chrome === 'undefined' || !chrome.runtime?.id || typeof chrome.runtime.getURL !== 'function') {
     return false;
   }
-  return true;
+  if (!sender.id || sender.id !== chrome.runtime.id) return false;
+  return sender.url === chrome.runtime.getURL('popup.html');
 }
 
 let ensuredAlarm = false;
@@ -1429,7 +1486,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           if (follow) await queueObservations([follow], settings);
         }
         sendResponse({
-          settings: !__READER_STORE__ && sender.tab ? { ...settings, ownerToken: '', vaultExtensionToken: '' } : settings,
+          settings: !__READER_STORE__ && !isPrivilegedDesktopSender(sender)
+            ? { ...settings, ownerToken: '', vaultExtensionToken: '' }
+            : settings,
           ...(!__READER_STORE__ ? { historyManaged: !!aiSite(sender.url || sender.tab?.url || '') && await historyManaged(sender.tab?.id) } : {}),
           windowFocused: sig.windowFocused,
           userActive: sig.userActive,
@@ -1494,6 +1553,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           sendResponse({ ok: false, reason: 'blocked_domain' });
           return;
         }
+        const tabOrigin = extractHttpOrigin(sender.tab?.url || sender.url);
         await attributeTab(ev, sender.tab!, sender.documentId, settings.browserLabel);
         const postRes = await postBatchToHub(settings, [ev], fetch, spool, loadSettings);
         if (postRes.rejected) {
@@ -1504,6 +1564,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes));
           if (!receipt) return sendResponse({ ok: false, reason: 'disabled' });
           if (!receipt.retained) return sendResponse({ ok: false, reason: 'not_queued' });
+          recordTabSourceId(sender.tab?.id, ev.provenance.source_id, tabOrigin);
           sendResponse({
             ok: false,
             spooled: true,
@@ -1512,6 +1573,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           });
           return;
         }
+        recordTabSourceId(sender.tab?.id, ev.provenance.source_id, tabOrigin);
         void flushSpool();
         sendResponse({
           ok: true,
@@ -1524,20 +1586,54 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         return;
       }
       case 'REVOKE_EVENT': {
+        const isPrivileged = __READER_STORE__ ? readerPopup(sender) : isPrivilegedDesktopSender(sender);
+        const sourceId = String(msg.sourceId || msg.source_id || '').trim();
+        if (!isPrivileged) {
+          const tabUrl = sender.tab?.url;
+          const tabOrigin = extractHttpOrigin(tabUrl);
+          const senderExtOk = typeof chrome === 'undefined' || !chrome.runtime?.id || sender.id === chrome.runtime.id;
+          if (
+            isIncognito ||
+            !senderExtOk ||
+            !sender.tab ||
+            sender.tab.id === undefined ||
+            sender.frameId !== 0 ||
+            !tabOrigin ||
+            (sender.documentLifecycle && sender.documentLifecycle !== 'active') ||
+            (sender.url && extractHttpOrigin(sender.url) !== tabOrigin) ||
+            !ownsTabSourceId(sender.tab.id, sourceId, tabOrigin)
+          ) {
+            sendResponse({
+              ok: false,
+              deleted: false,
+              removedFromSpool: false,
+              revokedOnHub: false,
+              error: 'forbidden',
+            });
+            return;
+          }
+        }
         const settings = granted ?? await loadSettings();
         const result = await revokeEventFromHub({
           settings,
           spool,
-          sourceId: String(msg.sourceId || msg.source_id || ''),
-          source: typeof msg.source === 'string' ? msg.source : 'browser',
-          connector: typeof msg.connector === 'string' ? msg.connector : 'browser-mv3',
+          sourceId,
+          source: isPrivileged && typeof msg.source === 'string' ? msg.source : 'browser',
+          connector: isPrivileged && typeof msg.connector === 'string' ? msg.connector : 'browser-mv3',
           activeHubUrl: typeof msg.activeHubUrl === 'string' ? msg.activeHubUrl : undefined,
         });
-        if (result.deleted && Number.isSafeInteger(msg.clipTabId) && readerPopup(sender)) {
+        if (result.deleted) {
+          if (!isPrivileged) {
+            releaseTabSourceId(sender.tab?.id, sourceId);
+          } else if (Number.isSafeInteger(msg.clipTabId)) {
+            releaseTabSourceId(msg.clipTabId, sourceId);
+          }
+        }
+        if (result.deleted && Number.isSafeInteger(msg.clipTabId) && isPrivileged) {
           // A popup can close at any time. Update only the original document's
           // clip epoch after a confirmed withdrawal, without passing any text.
           await chrome.tabs.sendMessage(msg.clipTabId, {
-            type: 'CLIP_REVOKED', sourceId: msg.sourceId,
+            type: 'CLIP_REVOKED', sourceId,
           }, { frameId: 0 }).catch(() => {});
         }
         sendResponse(result);
@@ -1549,7 +1645,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           resolveActiveHubUrl(settings),
           spool.list(),
         ]);
-        const safeSettings = !__READER_STORE__ && sender.tab
+        const safeSettings = !__READER_STORE__ && !isPrivilegedDesktopSender(sender)
           ? { ...settings, ownerToken: '', vaultExtensionToken: '' }
           : settings;
         sendResponse({
@@ -1623,7 +1719,23 @@ export async function desktopMessage(
         sendResponse({ items: [], hubOnline: true });
         return;
       }
-      const related = await fetchRelated(String(msg.url || ''), sender.tab?.id);
+      const tabUrl = sender.tab?.url;
+      const tabOrigin = extractHttpOrigin(tabUrl);
+      const senderExtOk = typeof chrome === 'undefined' || !chrome.runtime?.id || sender.id === chrome.runtime.id;
+      if (
+        !senderExtOk ||
+        !sender.tab ||
+        sender.frameId !== 0 ||
+        !tabUrl ||
+        !tabOrigin ||
+        (sender.documentLifecycle && sender.documentLifecycle !== 'active') ||
+        (sender.url && extractHttpOrigin(sender.url) !== tabOrigin) ||
+        (typeof msg.url === 'string' && msg.url.trim() && extractHttpOrigin(msg.url) !== tabOrigin)
+      ) {
+        sendResponse({ ok: false, error: 'forbidden', items: [], hubOnline: false });
+        return;
+      }
+      const related = await fetchRelated(tabUrl, sender.tab.id);
       sendResponse(related);
       return;
     }

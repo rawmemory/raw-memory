@@ -38,6 +38,14 @@ _GENERIC_ACTOR_TOKENS = frozenset(
         "bot",
         "ai",
         "agent",
+        "subagent",
+        "automation",
+        "worker",
+        "coordinator",
+        "verifier",
+        "reviewer",
+        "planner",
+        "orchestrator",
         "external_agent",
         "everyone",
         "all",
@@ -118,6 +126,8 @@ def normalize_handle(value: str | None) -> str | None:
 def normalize_alias_token(value: str | None) -> str | None:
     """Normalize a display name or alias token for case-insensitive matching."""
     raw = re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+    if raw.startswith("@"):
+        raw = raw[1:].strip()
     if not raw or len(raw) < 2:
         return None
     if raw in _GENERIC_ACTOR_TOKENS or raw in _SELF_ACTOR_TOKENS:
