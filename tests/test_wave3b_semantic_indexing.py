@@ -135,7 +135,7 @@ def test_incremental_indexing_backlog_progress_and_idempotent_second_pass(tmp_pa
             patch("context_hub.semantic.semantic_available", return_value=True),
             patch("context_hub.semantic.embed_texts_direct", side_effect=_fake_embed),
         ):
-            # Pass 1: total limit = 5 -> indexes 2 memories + 3 episodes first, leaves 9 raw pending
+            # Pass 1: total limit = 5 -> drains 2 memories first, then interleaves 1 episode (45%) + 2 raw (55%)
             r1 = store.index_semantic_incremental(
                 kinds=("memory", "episode", "raw"),
                 limit=5,
@@ -144,12 +144,12 @@ def test_incremental_indexing_backlog_progress_and_idempotent_second_pass(tmp_pa
             )
             assert r1["status"] == "ok"
             assert r1["total_indexed"] == 5
-            assert r1["indexed"] == {"memory": 2, "episode": 3, "raw": 0}
+            assert r1["indexed"] == {"memory": 2, "episode": 1, "raw": 2}
             assert r1["has_more"] is True
             assert r1["budget_exhausted"] is False
             assert all(len(b) <= 2 for b in embed_batches)
 
-            # Pass 2: advances through raw backlog (first 5 of 9 raw events)
+            # Pass 2: interleaves remaining 2 episodes + next 3 raw events
             embed_batches.clear()
             r2 = store.index_semantic_incremental(
                 kinds=("memory", "episode", "raw"),
@@ -159,7 +159,7 @@ def test_incremental_indexing_backlog_progress_and_idempotent_second_pass(tmp_pa
             )
             assert r2["status"] == "ok"
             assert r2["total_indexed"] == 5
-            assert r2["indexed"] == {"memory": 0, "episode": 0, "raw": 5}
+            assert r2["indexed"] == {"memory": 0, "episode": 2, "raw": 3}
             assert r2["has_more"] is True
             assert sum(len(b) for b in embed_batches) == 5
 

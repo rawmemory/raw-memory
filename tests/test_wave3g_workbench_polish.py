@@ -119,6 +119,59 @@ def test_wave3g_css_debug_subnav_and_settings_mobile_polish() -> None:
         assert label in html
 
 
+def _extract_css_block(css: str, start_brace: int) -> str:
+    depth = 0
+    for i in range(start_brace, len(css)):
+        ch = css[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return css[start_brace + 1 : i]
+    raise AssertionError("Unclosed CSS block")
+
+
+def test_wave3h_mobile_split_pane_grid_clamp_and_anti_pan_css() -> None:
+    """Wave 3H-3: Prevent long unbreakable .mid-col rows from bloating mobile .split-pane past 100%."""
+    css = _CSS_PATH.read_text(encoding="utf-8")
+
+    # Mobile @media (max-width: 860px) shell block must clamp .split-pane with minmax(0, 1fr), never bare 1fr
+    m860 = re.search(r"@media\s*\(max-width:\s*860px\)\s*\{(?=\s*body\s*\{)", css)
+    assert m860, "Expected mobile @media (max-width: 860px) layout block"
+    block860 = _extract_css_block(css, m860.end() - 1)
+
+    split_m = re.search(r"\.split-pane\s*\{([^}]*)\}", block860)
+    assert split_m, "Expected .split-pane rule inside @media (max-width: 860px)"
+    split_body = split_m.group(1)
+    assert "grid-template-columns: minmax(0, 1fr)" in split_body
+    assert not re.search(r"grid-template-columns:\s*1fr\b", split_body)
+    assert "min-width: 0" in split_body
+    assert "max-width: 100%" in split_body
+
+    # Mobile .mid-col and .detail-col must clamp width to 100% so grid items cannot overflow
+    cols_m = re.search(r"\.mid-col\s*,\s*\.detail-col\s*\{([^}]*)\}", block860)
+    assert cols_m, "Expected .mid-col, .detail-col clamp rule inside @media (max-width: 860px)"
+    assert "min-width: 0" in cols_m.group(1)
+    assert "max-width: 100%" in cols_m.group(1)
+
+    # Mobile .mid-item and shared .ch-import-form must wrap unbreakable text cleanly
+    mid_item_mobile_m = re.search(r"\.mid-item\s*\{([^}]*)\}", block860)
+    assert mid_item_mobile_m, "Expected .mid-item anti-overflow rule inside @media (max-width: 860px)"
+    assert "min-width: 0" in mid_item_mobile_m.group(1)
+    assert "overflow-wrap: anywhere" in mid_item_mobile_m.group(1)
+
+    base_mid_item_m = re.search(r"\n\s*\.mid-item\s*\{([^}]*)\}", css)
+    assert base_mid_item_m
+    assert "min-width: 0" in base_mid_item_m.group(1)
+    assert "overflow-wrap: anywhere" in base_mid_item_m.group(1)
+
+    import_form_m = re.search(r"\.ch-import-form\s*\{([^}]*)\}", css)
+    assert import_form_m
+    assert "min-width: 0" in import_form_m.group(1)
+    assert "overflow-wrap: anywhere" in import_form_m.group(1)
+
+
 def test_wave3g_ai_import_copy_and_narrow_autoscroll_jsdom(tmp_path: Path) -> None:
     script = r"""
 const fs = require('node:fs');
@@ -242,7 +295,7 @@ async function clickAction(host, action) {
     first = out["callsAfterOpenSplit"][0]
     assert "detail-col" in first["className"]
     assert first["hasExtInput"] is True
-    assert first["opts"] == {"behavior": "smooth", "block": "start"}
+    assert first["opts"] == {"behavior": "smooth", "block": "start", "inline": "nearest"}
     assert out["callsAfterApproveCount"] == 1
     assert out["callsAfterCloseCount"] == 1
 
@@ -251,7 +304,7 @@ async function clickAction(host, action) {
     standalone = out["callsStandalone"][0]
     assert "ch-import-form" in standalone["className"]
     assert standalone["hasExtInput"] is True
-    assert standalone["opts"] == {"behavior": "smooth", "block": "start"}
+    assert standalone["opts"] == {"behavior": "smooth", "block": "start", "inline": "nearest"}
 
     # Missing scrollIntoView guard & desktop non-interference
     assert out["noThrowExtInputPresent"] is True
@@ -297,7 +350,23 @@ const dom = new JSDOM(payload.html, {
         });
       }
       if (u.startsWith('/api/channels/ai_chat/sessions')) {
-        return ok({ total_sessions: 1, matched_sessions: 1, total_turns: 2, offset: 0, by_provider: { chatgpt: 1 }, sessions: [] });
+        return ok({
+          total_sessions: 1,
+          matched_sessions: 1,
+          total_turns: 2,
+          offset: 0,
+          by_provider: { chatgpt: 1 },
+          sessions: [
+            {
+              session_id: 'sess-long-preview',
+              provider: 'chatgpt',
+              title: 'Daily check for FateSense (@fatesenseapp) ' + 'x'.repeat(80),
+              preview: 'https://x.com/fatesenseapp/notifications/' + 'unbreakable_token_'.repeat(12),
+              turn_count: 2,
+              last_t_start: 1700000000,
+            },
+          ],
+        });
       }
       if (u.startsWith('/api/channels/ai_chat/extension')) {
         return ok({ extension_id: '' });
@@ -357,6 +426,9 @@ const dom = new JSDOM(payload.html, {
     assert out["debugTabs"] == ["检索与上下文预览", "L0 原始采集记录", "基准评测", "忠实度裁决"]
     assert out["aiChipText"] == "本机解析"
     assert "仅本机" not in out["aiHeadText"]
-    assert any(s["hasExt"] and s["opts"] == {"behavior": "smooth", "block": "start"} for s in out["scrolls"])
+    assert any(
+        s["hasExt"] and s["opts"] == {"behavior": "smooth", "block": "start", "inline": "nearest"}
+        for s in out["scrolls"]
+    )
     assert out["settingsDescCount"] >= 5
     assert "复查本地采集权限、客户端接入与默认配置" in out["onboardingDesc"]

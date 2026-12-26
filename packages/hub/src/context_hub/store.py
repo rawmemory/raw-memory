@@ -149,6 +149,11 @@ from .tokenizer import (
     normalize_text,
     score_query_salience,
 )
+from .tool_signal import (
+    is_mechanical_ai_tool_record,
+    mechanical_ai_tool_sql,
+    query_targets_tool_trace,
+)
 from .voice_calendar import date_conflicts
 from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
 
@@ -1934,6 +1939,12 @@ class HubStore:
                     context["curation_tier"] = "low_signal"
                 if event.get("attention") is None or float(event["attention"]) > 0.12:
                     event["attention"] = 0.12
+            elif is_mechanical_ai_tool_record(event) and context.get("curation_tier") not in (
+                "curated",
+                "manual",
+                "pinned",
+            ):
+                context["curation_tier"] = "tool_trace"
             if event["source"] == "voice" and prov["connector"] in RECORDING_TRANSPORTS:
                 existing, keep = self._match_voice_delivery(
                     conn, event, now, record_override=write_l0
@@ -2736,7 +2747,13 @@ class HubStore:
                             ep_id,
                             "shareable",
                             None,
-                            None,
+                            (
+                                "tool_trace"
+                                if is_mechanical_ai_tool_record(
+                                    {"source": "ai_chat", "kind": "chat_turn", "body_text": body}
+                                )
+                                else None
+                            ),
                             turn_title,
                             body[:INLINE_BODY_LIMIT],
                             None,
@@ -3855,6 +3872,8 @@ class HubStore:
         payload["body_truncated"] = bool(row["body_blob_sha256"])
         payload["locator"] = row["locator"]
         row_cols = set(row.keys())
+        if "curation_tier" in row_cols and row["curation_tier"] is not None:
+            payload["curation_tier"] = row["curation_tier"]
         if "content_hash" in row_cols and row["content_hash"]:
             payload["content_hash"] = row["content_hash"]
         if "valid_until" in row_cols and row["valid_until"] is not None:
@@ -4795,6 +4814,7 @@ class HubStore:
             rows = conn.execute(sql, [*params, limit, offset]).fetchall()
             return [self._hydrate_raw(conn, r, agent=agent) for r in rows], set(), {}
 
+        demote_tool_traces = bool(agent and not inspect_raw and not query_targets_tool_trace(q))
         inner_where = " AND ".join(where)
         fetch_cap = max(64, (limit + offset) * 6)
         unfiltered = (
@@ -4845,13 +4865,43 @@ class HubStore:
             "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
         )
 
+        def _supplement_non_tool_rows(
+            rows: list[sqlite3.Row], expr: str, *, chunks: bool
+        ) -> list[sqlite3.Row]:
+            if not demote_tool_traces or not rows:
+                return rows
+            non_tool_cnt = sum(1 for r in rows if not is_mechanical_ai_tool_record(r))
+            if non_tool_cnt >= limit + offset or non_tool_cnt == len(rows):
+                return rows
+            non_tool_sql = (
+                (
+                    "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+                    "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
+                    "bm25(raw_chunks_fts) AS _chunk_bm25 "
+                    "FROM raw_chunks_fts f JOIN raw_events r ON r.id = f.raw_id "
+                    f"WHERE raw_chunks_fts MATCH ? AND {inner_where} "
+                    f"AND NOT {mechanical_ai_tool_sql('r')} "
+                    "ORDER BY bm25(raw_chunks_fts), r.t_start DESC LIMIT ?"
+                )
+                if chunks
+                else (
+                    "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
+                    "FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
+                    f"WHERE raw_fts MATCH ? AND {inner_where} "
+                    f"AND NOT {mechanical_ai_tool_sql('r')} "
+                    "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
+                )
+            )
+            extra = conn.execute(non_tool_sql, [expr, *params, fetch_cap]).fetchall()
+            return [*rows, *extra] if extra else rows
+
         def ranked_rows(expr: str, *, chunks: bool) -> list[sqlite3.Row]:
             direct = chunk_sql if chunks else fts_sql
             if unfiltered:
                 prefix = chunk_sub_sql if chunks else fts_sub_sql
                 rows = conn.execute(prefix, [expr, sub_cap]).fetchall()
                 if not clean or len(rows) >= limit + offset:
-                    return rows
+                    return _supplement_non_tool_rows(rows, expr, chunks=chunks)
                 # Hundreds of identical status pages can occupy the entire
                 # BM25 prefix. Fall back only if there are more candidates.
                 table = "raw_chunks_fts" if chunks else "raw_fts"
@@ -4860,8 +4910,9 @@ class HubStore:
                     (expr, sub_cap),
                 ).fetchone()
                 if not more:
-                    return rows
-            return conn.execute(direct, [expr, *params, fetch_cap]).fetchall()
+                    return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+            rows = conn.execute(direct, [expr, *params, fetch_cap]).fetchall()
+            return _supplement_non_tool_rows(rows, expr, chunks=chunks)
 
         row_by_id: dict[str, sqlite3.Row] = {}
         best_chunk_by_raw: dict[str, tuple[int, int]] = {}
@@ -4892,7 +4943,12 @@ class HubStore:
         ordered_ids: list[str] = sorted(
             and_scores.keys(),
             key=lambda rid: (
-                1 if is_low_signal_browser_record(row_by_id[rid]) else 0,
+                1
+                if (
+                    is_low_signal_browser_record(row_by_id[rid])
+                    or (demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]))
+                )
+                else 0,
                 and_scores[rid],
                 -int(row_by_id[rid]["t_start"] or 0),
             ),
@@ -4959,11 +5015,17 @@ class HubStore:
                     rows[0]["_pool_size"] < pool_cap
                     or (len(rows) == fetch_cap and rows[-1][col] < rows[0]["_boundary"])
                 ):
-                    return rows
-            return conn.execute(direct_sql, [fts_or, *params, fetch_cap]).fetchall()
+                    return _supplement_non_tool_rows(rows, fts_or, chunks=chunks)
+            rows = conn.execute(direct_sql, [fts_or, *params, fetch_cap]).fetchall()
+            return _supplement_non_tool_rows(rows, fts_or, chunks=chunks)
 
         # Stage 2: OR fallback with salience scoring + low-signal demotion
-        if fts_or and len(ordered_ids) < offset + limit:
+        high_sig_and_cnt = (
+            sum(1 for rid in ordered_ids if not is_mechanical_ai_tool_record(row_by_id[rid]))
+            if demote_tool_traces
+            else len(ordered_ids)
+        )
+        if fts_or and high_sig_and_cnt < offset + limit:
             or_scores: dict[str, float] = {}
             f_or_rows = scoped_or_rows(chunks=False)
             for row in f_or_rows:
@@ -4993,6 +5055,18 @@ class HubStore:
                 q_units = extract_salient_query_units(q, project=project)
                 salience_cap = max(64, (limit + offset) * 6)
                 ranked_or_bm = sorted(or_scores.items(), key=lambda kv: kv[1])
+                if demote_tool_traces:
+                    non_tool_or = [
+                        kv
+                        for kv in ranked_or_bm
+                        if not is_mechanical_ai_tool_record(row_by_id[kv[0]])
+                    ]
+                    tool_or = [
+                        kv
+                        for kv in ranked_or_bm
+                        if is_mechanical_ai_tool_record(row_by_id[kv[0]])
+                    ]
+                    ranked_or_bm = non_tool_or + tool_or
                 if unfiltered and len(ranked_or_bm) > salience_cap:
                     top_or_items = list(ranked_or_bm[:salience_cap])
                     per_src_extra: Counter[str] = Counter()
@@ -5000,6 +5074,8 @@ class HubStore:
                     for rid, bm_sc in ranked_or_bm[salience_cap:]:
                         if extra_budget <= 0:
                             break
+                        if demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]):
+                            continue
                         src = str(row_by_id[rid]["source"] or "").casefold()
                         if per_src_extra[src] < 8:
                             top_or_items.append((rid, bm_sc))
@@ -5013,7 +5089,14 @@ class HubStore:
                 local_sal_window = 3200
                 for rid, bm_score in top_or_items:
                     row = row_by_id[rid]
-                    low_sig = 1 if is_low_signal_browser_record(row) else 0
+                    low_sig = (
+                        1
+                        if (
+                            is_low_signal_browser_record(row)
+                            or (demote_tool_traces and is_mechanical_ai_tool_record(row))
+                        )
+                        else 0
+                    )
                     if q_units:
                         full_txt = self._resolve_full_body(row)
                         chunk_hint = best_chunk_by_raw.get(rid)
@@ -5110,7 +5193,26 @@ class HubStore:
                     )
                 if soft_or_dupes:
                     scored_or = scored_or + soft_or_dupes
-                ordered_ids.extend(item[4] for item in scored_or)
+                if demote_tool_traces:
+                    and_non_tool = [
+                        rid for rid in ordered_ids if not is_mechanical_ai_tool_record(row_by_id[rid])
+                    ]
+                    and_tool = [
+                        rid for rid in ordered_ids if is_mechanical_ai_tool_record(row_by_id[rid])
+                    ]
+                    or_non_tool = [
+                        item[4]
+                        for item in scored_or
+                        if not is_mechanical_ai_tool_record(row_by_id[item[4]])
+                    ]
+                    or_tool = [
+                        item[4]
+                        for item in scored_or
+                        if is_mechanical_ai_tool_record(row_by_id[item[4]])
+                    ]
+                    ordered_ids = and_non_tool + or_non_tool + and_tool + or_tool
+                else:
+                    ordered_ids.extend(item[4] for item in scored_or)
 
         if clean:
             # Within the FTS candidate set keep real bodies ahead of title-only
@@ -5121,6 +5223,8 @@ class HubStore:
                         and browser_discovery.page_signal(row["event_json"]) == 1)
 
             ordered_ids.sort(key=title_only)
+        if demote_tool_traces:
+            ordered_ids.sort(key=lambda rid: is_mechanical_ai_tool_record(row_by_id[rid]))
         page_ids = ordered_ids[offset : offset + limit]
         return [self._hydrate_raw(conn, row_by_id[rid], agent=agent) for rid in page_ids], and_ids, best_chunk_by_raw
 
@@ -8223,15 +8327,13 @@ class HubStore:
             self._invalidate_semantic_cache()
         return removed
 
-    def _semantic_raw_scope_sql(
-        self, conn: sqlite3.Connection, alias: str = "", *, at_ms: int, agent: bool = True
+    def _semantic_raw_privacy_scope_sql(
+        self, conn: sqlite3.Connection, alias: str = "", *, at_ms: int
     ) -> str:
-        """Strict eligibility predicate for raw semantic vectors (shareable-only, non-expired, voice-approved)."""
+        """Privacy/expiry/voice eligibility predicate for raw semantic vectors (without SNR filter)."""
         if alias and not alias.isidentifier():
             raise ValueError("Invalid SQL alias")
         p = f"{alias}." if alias else ""
-        if not agent:
-            return f"{p}deleted=0"
         voice_pred = (
             f"rm_voice_allowed({p}event_json,{p}body_text,{p}privacy_tier,{p}body_blob_sha256)"
             if has_raw_blob_col(conn)
@@ -8244,6 +8346,18 @@ class HubStore:
             f"AND (LENGTH(TRIM(COALESCE({p}title,'')))>0 OR LENGTH(TRIM(COALESCE({p}body_text,'')))>0) "
             f"AND ({p}source!='voice' OR {voice_pred}>=1))"
         )
+
+    def _semantic_raw_scope_sql(
+        self, conn: sqlite3.Connection, alias: str = "", *, at_ms: int, agent: bool = True
+    ) -> str:
+        """Strict eligibility predicate for raw semantic vectors (shareable-only, non-expired, voice-approved, non-tool)."""
+        if alias and not alias.isidentifier():
+            raise ValueError("Invalid SQL alias")
+        p = f"{alias}." if alias else ""
+        if not agent:
+            return f"{p}deleted=0"
+        base_priv = self._semantic_raw_privacy_scope_sql(conn, alias, at_ms=at_ms)
+        return f"({base_priv} AND NOT {mechanical_ai_tool_sql(alias)})"
 
     def _semantic_episode_scope_sql(
         self, alias: str = "episodes", *, at_ms: int, agent: bool = True
@@ -8302,11 +8416,19 @@ class HubStore:
         return " AND ".join(clauses)
 
     def _purge_ineligible_semantic_vectors(
-        self, *, kinds: tuple[str, ...], at_ms: int
+        self,
+        *,
+        kinds: tuple[str, ...],
+        at_ms: int,
+        batch_size: int = 500,
+        max_tool_rows: int | None = None,
+        deadline: float | None = None,
     ) -> int:
-        """Remove semantic vectors whose underlying item is deleted, private, redacted, expired, or unapproved.
+        """Remove semantic vectors whose underlying item is ineligible or a mechanical AI tool trace.
 
         Checks existence inside a read transaction first so clean databases acquire zero write locks.
+        Privacy/deleted/expired vectors are purged completely in bounded micro-batches; already-embedded
+        mechanical tool vectors are lazily purged in bounded batches without stalling write locks.
         """
         want_raw = "raw" in kinds
         want_mem = "memory" in kinds
@@ -8314,18 +8436,30 @@ class HubStore:
         if not (want_raw or want_mem or want_ep):
             return 0
 
-        dirty_raw = False
+        cap = max(1, int(batch_size or 500))
+        mech_r = mechanical_ai_tool_sql("r")
+        dirty_raw_priv = False
+        dirty_raw_tool = False
         dirty_mem = False
         dirty_ep = False
         with self._tx(False) as conn:
             if want_raw:
-                raw_scope_r = self._semantic_raw_scope_sql(conn, "r", at_ms=at_ms, agent=True)
-                dirty_raw = (
+                raw_priv_r = self._semantic_raw_privacy_scope_sql(conn, "r", at_ms=at_ms)
+                dirty_raw_priv = (
                     conn.execute(
                         f"""SELECT 1 FROM semantic_vectors sv
                             WHERE sv.item_kind='raw' AND NOT EXISTS (
-                                SELECT 1 FROM raw_events r WHERE r.id=sv.item_id AND {raw_scope_r}
+                                SELECT 1 FROM raw_events r WHERE r.id=sv.item_id AND {raw_priv_r}
                             ) LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                )
+                dirty_raw_tool = (
+                    conn.execute(
+                        f"""SELECT 1 FROM semantic_vectors sv
+                            JOIN raw_events r ON r.id=sv.item_id
+                            WHERE sv.item_kind='raw' AND {mech_r}
+                            LIMIT 1"""
                     ).fetchone()
                     is not None
                 )
@@ -8355,45 +8489,110 @@ class HubStore:
                     is not None
                 )
 
-        if not (dirty_raw or dirty_mem or dirty_ep):
+        if not (dirty_raw_priv or dirty_raw_tool or dirty_mem or dirty_ep):
             return 0
 
         purged = 0
-        with self._tx(True) as conn:
-            if dirty_raw:
-                raw_scope_r = self._semantic_raw_scope_sql(conn, "r", at_ms=at_ms, agent=True)
-                cur = conn.execute(
-                    f"""DELETE FROM semantic_vectors
-                        WHERE item_kind='raw' AND NOT EXISTS (
-                            SELECT 1 FROM raw_events r WHERE r.id=semantic_vectors.item_id
-                              AND {raw_scope_r}
-                        )"""
+
+        if dirty_raw_priv:
+            while True:
+                with self._tx(True) as conn:
+                    raw_priv_r = self._semantic_raw_privacy_scope_sql(conn, "r", at_ms=at_ms)
+                    cur = conn.execute(
+                        f"""DELETE FROM semantic_vectors
+                            WHERE rowid IN (
+                                SELECT sv.rowid FROM semantic_vectors sv
+                                WHERE sv.item_kind='raw' AND NOT EXISTS (
+                                    SELECT 1 FROM raw_events r WHERE r.id=sv.item_id
+                                      AND {raw_priv_r}
+                                )
+                                LIMIT ?
+                            )""",
+                        (cap,),
+                    )
+                    n = int(cur.rowcount or 0)
+                purged += n
+                if n < cap:
+                    break
+
+        if dirty_mem:
+            while True:
+                with self._tx(True) as conn:
+                    mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=True)
+                    cur = conn.execute(
+                        f"""DELETE FROM semantic_vectors
+                            WHERE rowid IN (
+                                SELECT sv.rowid FROM semantic_vectors sv
+                                WHERE sv.item_kind='memory' AND NOT EXISTS (
+                                    SELECT 1 FROM memories m WHERE m.id=sv.item_id
+                                      AND {mem_scope_m}
+                                )
+                                LIMIT ?
+                            )""",
+                        (cap,),
+                    )
+                    n = int(cur.rowcount or 0)
+                purged += n
+                if n < cap:
+                    break
+
+        if dirty_ep:
+            while True:
+                with self._tx(True) as conn:
+                    ep_scope_e = self._semantic_episode_scope_sql("e", at_ms=at_ms, agent=True)
+                    cur = conn.execute(
+                        f"""DELETE FROM semantic_vectors
+                            WHERE rowid IN (
+                                SELECT sv.rowid FROM semantic_vectors sv
+                                WHERE sv.item_kind IN ('episode','episode_chunk') AND NOT EXISTS (
+                                    SELECT 1 FROM episodes e WHERE e.id=CASE sv.item_kind
+                                        WHEN 'episode' THEN sv.item_id
+                                        ELSE substr(sv.item_id,1,instr(sv.item_id,'::')-1) END
+                                      AND {ep_scope_e}
+                                )
+                                LIMIT ?
+                            )""",
+                        (cap,),
+                    )
+                    n = int(cur.rowcount or 0)
+                purged += n
+                if n < cap:
+                    break
+
+        if dirty_raw_tool:
+            tool_purged = 0
+            tool_cap_total = max(0, int(max_tool_rows)) if max_tool_rows is not None else None
+            while True:
+                if tool_cap_total is not None and tool_purged >= tool_cap_total:
+                    break
+                if deadline is not None and tool_purged > 0 and time.monotonic() >= deadline:
+                    break
+                step = (
+                    min(cap, tool_cap_total - tool_purged)
+                    if tool_cap_total is not None
+                    else cap
                 )
-                purged += int(cur.rowcount or 0)
-            if dirty_mem:
-                mem_scope_m = self._semantic_memory_scope_sql(conn, "m", at_ms=at_ms, agent=True)
-                cur = conn.execute(
-                    f"""DELETE FROM semantic_vectors
-                        WHERE item_kind='memory' AND NOT EXISTS (
-                            SELECT 1 FROM memories m WHERE m.id=semantic_vectors.item_id
-                              AND {mem_scope_m}
-                        )"""
-                )
-                purged += int(cur.rowcount or 0)
-            if dirty_ep:
-                ep_scope_e = self._semantic_episode_scope_sql("e", at_ms=at_ms, agent=True)
-                cur = conn.execute(
-                    f"""DELETE FROM semantic_vectors
-                        WHERE item_kind IN ('episode','episode_chunk') AND NOT EXISTS (
-                            SELECT 1 FROM episodes e WHERE e.id=CASE item_kind
-                                WHEN 'episode' THEN item_id
-                                ELSE substr(item_id,1,instr(item_id,'::')-1) END
-                              AND {ep_scope_e}
-                        )"""
-                )
-                purged += int(cur.rowcount or 0)
-            if purged:
-                self._invalidate_semantic_cache()
+                if step <= 0:
+                    break
+                with self._tx(True) as conn:
+                    cur = conn.execute(
+                        f"""DELETE FROM semantic_vectors
+                            WHERE rowid IN (
+                                SELECT sv.rowid FROM semantic_vectors sv
+                                JOIN raw_events r ON r.id=sv.item_id
+                                WHERE sv.item_kind='raw' AND {mech_r}
+                                LIMIT ?
+                            )""",
+                        (step,),
+                    )
+                    n = int(cur.rowcount or 0)
+                purged += n
+                tool_purged += n
+                if n < step:
+                    break
+
+        if purged:
+            self._invalidate_semantic_cache()
         return purged
 
     def _has_pending_semantic_work(
@@ -8567,6 +8766,7 @@ class HubStore:
                         "WHERE privacy_tier='shareable' AND deleted=0 "
                         "AND (valid_until IS NULL OR valid_until>?) "
                         "AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%' "
+                        f"AND NOT {mechanical_ai_tool_sql()} "
                         "LIMIT ?)",
                         (int(at_ms), raw_cap),
                     ).fetchone()[0]
@@ -8854,11 +9054,34 @@ class HubStore:
             else None
         )
         now = now_ms()
+        tool_purge_cap = (
+            max(500, min(2000, int(total_limit) * 4))
+            if total_limit is not None
+            else None
+        )
         purged = (
-            self._purge_ineligible_semantic_vectors(kinds=kinds, at_ms=now)
+            self._purge_ineligible_semantic_vectors(
+                kinds=kinds,
+                at_ms=now,
+                batch_size=500,
+                max_tool_rows=tool_purge_cap,
+                deadline=deadline,
+            )
             if agent
             else 0
         )
+        has_more_tool_vectors = False
+        if agent and "raw" in kinds and tool_purge_cap is not None and purged > 0:
+            with self._tx(False) as conn:
+                has_more_tool_vectors = (
+                    conn.execute(
+                        f"""SELECT 1 FROM semantic_vectors sv
+                            JOIN raw_events r ON r.id=sv.item_id
+                            WHERE sv.item_kind='raw' AND {mechanical_ai_tool_sql('r')}
+                            LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                )
         stale_model_purged = 0
         has_more_stale = False
         if cleanup_stale_models and (deadline is None or time.monotonic() < deadline):
@@ -8870,7 +9093,7 @@ class HubStore:
             purged += stale_model_purged
 
         total_indexed = 0
-        has_more = has_more_stale
+        has_more = has_more_stale or has_more_tool_vectors
         budget_exhausted = False
         embed_error: str | None = None
         chunk_sz = max(1, min(int(batch_size or 32), 128))
@@ -13687,11 +13910,12 @@ class HubStore:
         and_raw_ids: set[str] | None = None,
         sem_raw_scores: dict[str, float] | None = None,
         low_signal_raw_ids: set[str] | None = None,
+        tool_trace_raw_ids: set[str] | None = None,
         voice_window_ids: set[str] | None = None,
         full_text_by_id: dict[str, str] | None = None,
         blob_sha_by_id: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Gate `get_context_pack` raw_evidence to block feed-homepage noise and weak OR tails."""
+        """Gate `get_context_pack` raw_evidence to block feed-homepage noise, tool traces, and weak OR tails."""
         if not raw_snippets or not query or not query.strip():
             return raw_snippets
         raw_snippets = cls._deduplicate_raw_candidates(
@@ -13701,17 +13925,46 @@ class HubStore:
             demote_soft_dupes=True,
             protected_ids=(and_raw_ids or set()) | (voice_window_ids or set()),
         )
+        targets_tool = query_targets_tool_trace(query)
+        tool_ids = tool_trace_raw_ids or set()
+        full_map = full_text_by_id or {}
+
+        def _is_mech_tool(rec: dict[str, Any]) -> bool:
+            rid_val = str(rec.get("id") or "")
+            if rid_val in tool_ids or is_mechanical_ai_tool_record(rec):
+                return True
+            full_txt = full_map.get(rid_val)
+            if (
+                full_txt is not None
+                and str(rec.get("source") or "").strip().casefold() == "ai_chat"
+            ):
+                return is_mechanical_ai_tool_record(
+                    {
+                        "source": rec.get("source"),
+                        "kind": rec.get("kind"),
+                        "curation_tier": rec.get("curation_tier"),
+                        "body_text": full_txt,
+                    }
+                )
+            return False
+
         units = extract_salient_query_units(query, project=project)
         if not units:
+            if not targets_tool:
+                non_tool_raw = [r for r in raw_snippets if not _is_mech_tool(r)]
+                if non_tool_raw:
+                    return non_tool_raw
+                tool_only_raw = [r for r in raw_snippets if _is_mech_tool(r)]
+                return tool_only_raw[:1]
             return raw_snippets
 
         q_norm = normalize_text(query)
         and_set = and_raw_ids or set()
         sem_map = sem_raw_scores or {}
         low_sig_ids = low_signal_raw_ids or set()
-        full_map = full_text_by_id or {}
 
-        scored: list[tuple[dict[str, Any], float, float, float, bool]] = []
+        scored_non_tool: list[tuple[dict[str, Any], float, float, float, bool]] = []
+        scored_tool: list[tuple[dict[str, Any], float, float, float, bool]] = []
         for r in raw_snippets:
             rid = str(r.get("id") or "")
             source = str(r.get("source") or "").casefold()
@@ -13733,7 +13986,15 @@ class HubStore:
             )
             sem_score = float(sem_map.get(rid, 0.0))
             in_and = rid in and_set or (source == "voice" and rid in (voice_window_ids or ()))
-            is_low_sig = (rid in low_sig_ids) or is_low_signal_browser_record(r)
+            is_tool = _is_mech_tool(r)
+            is_low_sig = (
+                False
+                if (is_tool and targets_tool)
+                else (
+                    (rid in low_sig_ids and not is_tool)
+                    or is_low_signal_browser_record(r)
+                )
+            )
 
             if is_low_sig:
                 url_for_host = str(r.get("locator") or "").strip()
@@ -13756,11 +14017,15 @@ class HubStore:
                 )
                 if not explicit_host and not (matched_score >= 2.0 and coverage >= 0.60):
                     continue
-                scored.append((r, matched_score, coverage, sem_score, in_and))
+                scored_non_tool.append((r, matched_score, coverage, sem_score, in_and))
                 continue
 
             if not in_and:
-                if total_weight <= 1.5:
+                if is_tool and targets_tool:
+                    # Bilingual tool-intent queries (e.g. Chinese "终端执行了什么命令 <target>"
+                    # against English "[tool_call: exec] ...") only match the target entity token.
+                    keep = matched_score >= 1.0 or sem_score >= 0.35
+                elif total_weight <= 1.5:
                     keep = matched_score >= 0.5 or sem_score >= 0.35
                 elif total_weight <= 2.5:
                     if source == "browser":
@@ -13777,9 +14042,16 @@ class HubStore:
                 if not keep:
                     continue
 
-            scored.append((r, matched_score, coverage, sem_score, in_and))
+            if is_tool and not targets_tool:
+                scored_tool.append((r, matched_score, coverage, sem_score, in_and))
+            else:
+                scored_non_tool.append((r, matched_score, coverage, sem_score, in_and))
 
-        if not scored:
+        if scored_non_tool:
+            scored = scored_non_tool
+        elif scored_tool:
+            scored = scored_tool[:1]
+        else:
             return []
 
         best_cov = max(item[2] for item in scored)
@@ -13972,6 +14244,7 @@ class HubStore:
                     and_raw_ids=search_meta.get("and_raw_ids"),
                     sem_raw_scores=search_meta.get("sem_raw_scores"),
                     low_signal_raw_ids=search_meta.get("low_signal_raw_ids"),
+                    tool_trace_raw_ids=search_meta.get("tool_trace_raw_ids"),
                     voice_window_ids=search_meta.get("voice_window_ids"),
                     full_text_by_id=search_meta.get("full_text_by_id"),
                     blob_sha_by_id=search_meta.get("blob_sha_by_id"),
@@ -15491,6 +15764,7 @@ class HubStore:
 
         # 5. Cross-tier Episode <-> Turn RRF fusion (deduplicated per episode so a single
         #    verbose session with multiple BM25 keyword repeats cannot swamp semantic/temporal hits).
+        demote_tool_traces = bool(agent and not query_targets_tool_trace(query))
         if episodes_out and raw_hits:
             rrf_k = 20.0
             ep_scores: dict[str, float] = {}
@@ -15507,7 +15781,10 @@ class HubStore:
                     cnt = raw_ep_hits_seen.get(ep_id, 0)
                     if cnt < 2:
                         decay = 1.0 if cnt == 0 else 0.25
-                        signal_factor = 0.15 if is_low_signal_browser_record(rh) else 1.0
+                        is_low_sig_rh = is_low_signal_browser_record(rh) or (
+                            demote_tool_traces and is_mechanical_ai_tool_record(rh)
+                        )
+                        signal_factor = 0.15 if is_low_sig_rh else 1.0
                         ep_scores[ep_id] = ep_scores.get(ep_id, 0.0) + (
                             raw_ep_weight * decay * signal_factor / (rrf_k + rank + 1)
                         )
@@ -15542,7 +15819,14 @@ class HubStore:
             raw_hits = sorted(
                 enumerate(raw_hits),
                 key=lambda pair: (
-                    (0.15 if is_low_signal_browser_record(pair[1]) else 1.0)
+                    (
+                        0.15
+                        if (
+                            is_low_signal_browser_record(pair[1])
+                            or (demote_tool_traces and is_mechanical_ai_tool_record(pair[1]))
+                        )
+                        else 1.0
+                    )
                     * (
                         1.0 / (rrf_k + pair[0] + 1)
                         + (
@@ -15766,6 +16050,7 @@ class HubStore:
                 bounded_ep.append(compact)
                 used += cost
         low_signal_raw_ids: set[str] = set()
+        tool_trace_raw_ids: set[str] = set()
         full_text_by_id: dict[str, str] = {}
         blob_sha_by_id: dict[str, str] = {}
         pack_candidates: list[dict[str, Any]] = []
@@ -15778,9 +16063,14 @@ class HubStore:
         }
         if title_only_ids:
             raw_hits.sort(key=lambda r: r["id"] in title_only_ids)
+        if demote_tool_traces:
+            raw_hits.sort(key=is_mechanical_ai_tool_record)
         for r in raw_hits:
             rid = str(r.get("id") or "")
-            if is_low_signal_browser_record(r):
+            is_mech_tool = is_mechanical_ai_tool_record(r)
+            if is_mech_tool:
+                tool_trace_raw_ids.add(rid)
+            if is_low_signal_browser_record(r) or (demote_tool_traces and is_mech_tool):
                 low_signal_raw_ids.add(rid)
             full_body = self._resolve_full_body(r)
             reply = None
@@ -15923,6 +16213,7 @@ class HubStore:
             "and_raw_ids": and_raw_ids,
             "sem_raw_scores": sem_raw_scores,
             "low_signal_raw_ids": low_signal_raw_ids,
+            "tool_trace_raw_ids": tool_trace_raw_ids,
             "full_text_by_id": full_text_by_id,
             "blob_sha_by_id": blob_sha_by_id,
         }
@@ -17666,6 +17957,534 @@ class HubStore:
                 "deleted_raw_events": after_deleted_raw,
                 "local_only_chunk_leaks": local_only_chunk_leaks,
             },
+        }
+
+    def prune_mechanical_tool_derived_bloat(
+        self,
+        dry_run: bool = True,
+        batch_size: int = 2000,
+        prune_fts: bool = False,
+        max_batches: int | None = None,
+        time_budget_s: float = 20.0,
+    ) -> dict[str, Any]:
+        """Reversibly prune derived index bloat for mechanical AI tool turns with zero L0 deletion.
+
+        Preserves every L0 `raw_events` row intact while executing up to `batch_size`-row bounded
+        transactions (with `PRAGMA wal_checkpoint(PASSIVE)` between write batches):
+          1. Tags untagged mechanical AI tool rows with `curation_tier = 'tool_trace'`.
+          2. Purges their derived `relation_entities`, `relation_edges`, and `semantic_vectors` rows.
+          3. When `prune_fts=True`, removes their derived `raw_fts` / `raw_chunks_fts` and
+             `raw_fts_rowids` rows cleanly by exact FTS5 `rowid`.
+
+        Strictly idempotent: acquires zero write locks and performs zero writes when already clean.
+        """
+        start_mono = time.monotonic()
+        if not dry_run and self.read_only:
+            raise HubStoreError("HubStore is open in read-only mode", 403)
+        if not dry_run and (self._batch.conn is not None or self._read_snapshot.conn is not None):
+            raise HubStoreError(
+                "Cannot prune mechanical tool bloat inside an active batch_write() or read_snapshot()",
+                409,
+            )
+
+        bsize = max(1, min(int(batch_size or 2000), 5000))
+        eff_max_batches = max(0, int(max_batches)) if max_batches is not None else None
+        deadline = (
+            start_mono + max(0.0, float(time_budget_s))
+            if time_budget_s is not None
+            else None
+        )
+        mech_r = mechanical_ai_tool_sql("r")
+        trimmed_body_r = "LTRIM(COALESCE(r.body_text,''), ' ' || char(9) || char(10) || char(13))"
+        non_prefix_mech_r = (
+            f"({mech_r} AND NOT ("
+            f"{trimmed_body_r} LIKE '[tool_call:%' "
+            f"OR {trimmed_body_r} LIKE '[tool_result:%' "
+            f"OR {trimmed_body_r} LIKE '[tool_result]%' "
+            f"OR {trimmed_body_r} LIKE '[tool_result (%'))"
+        )
+
+        with self._tx(False) as conn:
+            has_rel = cc_relations.has_relations_tables(conn)
+            has_sem = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='semantic_vectors'"
+                ).fetchone()
+                is not None
+            )
+            has_chunks_fts = self._has_raw_chunks_fts(conn)
+            fts_tables = ("raw_fts", "raw_chunks_fts") if has_chunks_fts else ("raw_fts",)
+
+        def _find_nonprefix_fts_hits(
+            conn: sqlite3.Connection, tbl: str, *, limit: int | None
+        ) -> list[tuple[int, str]]:
+            cand_rows = conn.execute(
+                f"""SELECT r.id, r.title, r.body_text, r.project
+                    FROM raw_events r
+                    WHERE {non_prefix_mech_r}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM raw_fts_rowids m
+                          WHERE m.raw_id = r.id AND m.tbl = ?
+                      )""",
+                (tbl,),
+            ).fetchall()
+            if not cand_rows:
+                return []
+            hits: list[tuple[int, str]] = []
+            seen_pairs: set[tuple[int, str]] = set()
+            for crow in cand_rows:
+                rid = str(crow["id"])
+                probes = self._fts_probe_queries(
+                    str(crow["title"] or ""),
+                    str(crow["body_text"] or ""),
+                    str(crow["project"] or ""),
+                )
+                matched = False
+                for pq in probes:
+                    with suppress(sqlite3.OperationalError):
+                        for frow in conn.execute(
+                            f"SELECT rowid FROM {tbl} WHERE {tbl} MATCH ? AND raw_id=?",
+                            (pq, rid),
+                        ).fetchall():
+                            pair = (int(frow[0]), rid)
+                            if pair not in seen_pairs:
+                                seen_pairs.add(pair)
+                                hits.append(pair)
+                                matched = True
+                                if limit is not None and len(hits) >= limit:
+                                    return hits
+                if not matched:
+                    for frow in conn.execute(
+                        f"SELECT rowid FROM {tbl} WHERE raw_id=?",
+                        (rid,),
+                    ).fetchall():
+                        pair = (int(frow[0]), rid)
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            hits.append(pair)
+                            if limit is not None and len(hits) >= limit:
+                                return hits
+            return hits
+
+        if dry_run:
+            with self._tx(False) as conn:
+                tagged_events = int(
+                    conn.execute(
+                        f"""SELECT COUNT(*) FROM raw_events r
+                            WHERE {mech_r}
+                              AND COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')"""
+                    ).fetchone()[0]
+                    or 0
+                )
+                deleted_relation_entities = (
+                    int(
+                        conn.execute(
+                            f"""SELECT COUNT(*) FROM relation_entities re
+                                JOIN raw_events r ON r.id = re.event_id
+                                WHERE {mech_r}"""
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if has_rel
+                    else 0
+                )
+                deleted_relation_edges = (
+                    int(
+                        conn.execute(
+                            f"""SELECT COUNT(*) FROM relation_edges rg
+                                JOIN raw_events r ON r.id = rg.evidence_raw_id
+                                WHERE {mech_r}"""
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if has_rel
+                    else 0
+                )
+                deleted_semantic_vectors = (
+                    int(
+                        conn.execute(
+                            f"""SELECT COUNT(*) FROM semantic_vectors sv
+                                JOIN raw_events r ON r.id = sv.item_id
+                                WHERE sv.item_kind = 'raw' AND {mech_r}"""
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if has_sem
+                    else 0
+                )
+                deleted_fts_rows = 0
+                if prune_fts:
+                    for tbl in fts_tables:
+                        deleted_fts_rows += int(
+                            conn.execute(
+                                f"""SELECT COUNT(*) FROM raw_fts_rowids m
+                                    JOIN raw_events r ON r.id = m.raw_id
+                                    CROSS JOIN {tbl} f ON f.rowid = m.fts_rowid AND f.raw_id = m.raw_id
+                                    WHERE m.tbl = ? AND {mech_r}""",
+                                (tbl,),
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        deleted_fts_rows += int(
+                            conn.execute(
+                                f"""SELECT COUNT(*) FROM {tbl} f
+                                    JOIN raw_events r ON r.id = f.raw_id
+                                    WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                                      AND NOT EXISTS (
+                                          SELECT 1 FROM raw_fts_rowids m
+                                          WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                                      )""",
+                                (tbl,),
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        deleted_fts_rows += len(_find_nonprefix_fts_hits(conn, tbl, limit=None))
+
+            total_pending = (
+                tagged_events
+                + deleted_relation_entities
+                + deleted_relation_edges
+                + deleted_semantic_vectors
+                + deleted_fts_rows
+            )
+            return {
+                "dry_run": True,
+                "tagged_events": tagged_events,
+                "deleted_relation_entities": deleted_relation_entities,
+                "deleted_relation_edges": deleted_relation_edges,
+                "deleted_semantic_vectors": deleted_semantic_vectors,
+                "deleted_fts_rows": deleted_fts_rows,
+                "batches_written": 0,
+                "has_more": total_pending > 0,
+                "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
+            }
+
+        tagged_events = 0
+        deleted_relation_entities = 0
+        deleted_relation_edges = 0
+        deleted_semantic_vectors = 0
+        deleted_fts_rows = 0
+        batches_written = 0
+        stopped_early = False
+
+        def _budget_available() -> bool:
+            nonlocal stopped_early
+            if eff_max_batches is not None and batches_written >= eff_max_batches:
+                stopped_early = True
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                stopped_early = True
+                return False
+            return True
+
+        def _passive_wal_checkpoint() -> None:
+            if self.in_memory or self.read_only:
+                return
+            with suppress(sqlite3.Error):
+                ck_conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+                try:
+                    ck_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                finally:
+                    ck_conn.close()
+
+        # 1. Tag untagged mechanical tool rows `curation_tier = 'tool_trace'` (zero L0 deletion).
+        while _budget_available():
+            with self._tx(False) as conn:
+                ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        f"""SELECT r.id FROM raw_events r
+                            WHERE {mech_r}
+                              AND COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')
+                            ORDER BY r.rowid ASC
+                            LIMIT ?""",
+                        (bsize,),
+                    ).fetchall()
+                ]
+            if not ids:
+                break
+            with self._tx(True) as conn:
+                for start in range(0, len(ids), 400):
+                    chunk = ids[start : start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"""UPDATE raw_events
+                            SET curation_tier = 'tool_trace'
+                            WHERE id IN ({ph})
+                              AND COALESCE(curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')""",
+                        chunk,
+                    )
+                    tagged_events += max(0, int(cur.rowcount or 0))
+            batches_written += 1
+            _passive_wal_checkpoint()
+            if len(ids) < bsize:
+                break
+
+        # 2a. Purge derived `relation_entities`.
+        if has_rel:
+            while _budget_available():
+                with self._tx(False) as conn:
+                    rowids = [
+                        int(r[0])
+                        for r in conn.execute(
+                            f"""SELECT re.rowid FROM relation_entities re
+                                JOIN raw_events r ON r.id = re.event_id
+                                WHERE {mech_r}
+                                LIMIT ?""",
+                            (bsize,),
+                        ).fetchall()
+                    ]
+                if not rowids:
+                    break
+                with self._tx(True) as conn:
+                    for start in range(0, len(rowids), 400):
+                        chunk = rowids[start : start + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM relation_entities WHERE rowid IN ({ph})",
+                            chunk,
+                        )
+                        deleted_relation_entities += max(0, int(cur.rowcount or 0))
+                batches_written += 1
+                _passive_wal_checkpoint()
+                if len(rowids) < bsize:
+                    break
+
+            # 2b. Purge derived `relation_edges`.
+            while _budget_available():
+                with self._tx(False) as conn:
+                    rowids = [
+                        int(r[0])
+                        for r in conn.execute(
+                            f"""SELECT rg.rowid FROM relation_edges rg
+                                JOIN raw_events r ON r.id = rg.evidence_raw_id
+                                WHERE {mech_r}
+                                LIMIT ?""",
+                            (bsize,),
+                        ).fetchall()
+                    ]
+                if not rowids:
+                    break
+                with self._tx(True) as conn:
+                    for start in range(0, len(rowids), 400):
+                        chunk = rowids[start : start + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM relation_edges WHERE rowid IN ({ph})",
+                            chunk,
+                        )
+                        deleted_relation_edges += max(0, int(cur.rowcount or 0))
+                batches_written += 1
+                _passive_wal_checkpoint()
+                if len(rowids) < bsize:
+                    break
+
+        # 3. Purge derived `semantic_vectors`.
+        if has_sem:
+            while _budget_available():
+                with self._tx(False) as conn:
+                    rowids = [
+                        int(r[0])
+                        for r in conn.execute(
+                            f"""SELECT sv.rowid FROM semantic_vectors sv
+                                JOIN raw_events r ON r.id = sv.item_id
+                                WHERE sv.item_kind = 'raw' AND {mech_r}
+                                LIMIT ?""",
+                            (bsize,),
+                        ).fetchall()
+                    ]
+                if not rowids:
+                    break
+                batch_deleted = 0
+                with self._tx(True) as conn:
+                    for start in range(0, len(rowids), 400):
+                        chunk = rowids[start : start + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM semantic_vectors WHERE rowid IN ({ph})",
+                            chunk,
+                        )
+                        batch_deleted += max(0, int(cur.rowcount or 0))
+                deleted_semantic_vectors += batch_deleted
+                if batch_deleted:
+                    self._invalidate_semantic_cache()
+                batches_written += 1
+                _passive_wal_checkpoint()
+                if len(rowids) < bsize:
+                    break
+
+        # 4. Optional derived `raw_fts` / `raw_chunks_fts` / `raw_fts_rowids` cleanup.
+        if prune_fts:
+            # 4a. Tracked FTS rows (O(1) by exact tracked rowid).
+            while _budget_available():
+                with self._tx(False) as conn:
+                    tracked = conn.execute(
+                        f"""SELECT m.raw_id, m.tbl, m.fts_rowid
+                            FROM raw_fts_rowids m
+                            JOIN raw_events r ON r.id = m.raw_id
+                            WHERE m.tbl IN ('raw_fts', 'raw_chunks_fts') AND {mech_r}
+                            LIMIT ?""",
+                        (bsize,),
+                    ).fetchall()
+                if not tracked:
+                    break
+                with self._tx(True) as conn:
+                    for trow in tracked:
+                        rid = str(trow["raw_id"])
+                        tbl = str(trow["tbl"])
+                        fts_rid = int(trow["fts_rowid"])
+                        if tbl == "raw_fts":
+                            cur = conn.execute(
+                                "DELETE FROM raw_fts WHERE rowid=? AND raw_id=?",
+                                (fts_rid, rid),
+                            )
+                            deleted_fts_rows += max(0, int(cur.rowcount or 0))
+                        elif tbl == "raw_chunks_fts" and has_chunks_fts:
+                            cur = conn.execute(
+                                "DELETE FROM raw_chunks_fts WHERE rowid=? AND raw_id=?",
+                                (fts_rid, rid),
+                            )
+                            deleted_fts_rows += max(0, int(cur.rowcount or 0))
+                        conn.execute(
+                            "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
+                            (rid, tbl, fts_rid),
+                        )
+                batches_written += 1
+                _passive_wal_checkpoint()
+                if len(tracked) < bsize:
+                    break
+
+            # 4b. Untracked legacy FTS rows containing tool_call/tool_result prefixes.
+            for tbl in fts_tables:
+                while _budget_available():
+                    with self._tx(False) as conn:
+                        legacy = conn.execute(
+                            f"""SELECT f.rowid AS _rowid, f.raw_id
+                                FROM {tbl} f
+                                JOIN raw_events r ON r.id = f.raw_id
+                                WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                                LIMIT ?""",
+                            (bsize,),
+                        ).fetchall()
+                    if not legacy:
+                        break
+                    with self._tx(True) as conn:
+                        for lrow in legacy:
+                            fts_rid = int(lrow["_rowid"])
+                            rid = str(lrow["raw_id"])
+                            cur = conn.execute(
+                                f"DELETE FROM {tbl} WHERE rowid=? AND raw_id=?",
+                                (fts_rid, rid),
+                            )
+                            deleted_fts_rows += max(0, int(cur.rowcount or 0))
+                            conn.execute(
+                                "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
+                                (rid, tbl, fts_rid),
+                            )
+                    batches_written += 1
+                    _passive_wal_checkpoint()
+                    if len(legacy) < bsize:
+                        break
+
+                # 4c. Rare untracked non-prefix mechanical rows (e.g., kind='tool_call' with custom text).
+                while _budget_available():
+                    with self._tx(False) as conn:
+                        nonprefix_hits = _find_nonprefix_fts_hits(conn, tbl, limit=bsize)
+                    if not nonprefix_hits:
+                        break
+                    with self._tx(True) as conn:
+                        for fts_rid, rid in nonprefix_hits:
+                            cur = conn.execute(
+                                f"DELETE FROM {tbl} WHERE rowid=? AND raw_id=?",
+                                (fts_rid, rid),
+                            )
+                            deleted_fts_rows += max(0, int(cur.rowcount or 0))
+                            conn.execute(
+                                "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
+                                (rid, tbl, fts_rid),
+                            )
+                    batches_written += 1
+                    _passive_wal_checkpoint()
+                    if len(nonprefix_hits) < bsize:
+                        break
+
+        def _has_remaining_work(conn: sqlite3.Connection) -> bool:
+            if (
+                conn.execute(
+                    f"""SELECT 1 FROM raw_events r
+                        WHERE {mech_r}
+                          AND COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')
+                        LIMIT 1"""
+                ).fetchone()
+                is not None
+            ):
+                return True
+            if has_rel and (
+                conn.execute(
+                    f"""SELECT 1 FROM relation_entities re
+                        JOIN raw_events r ON r.id = re.event_id
+                        WHERE {mech_r} LIMIT 1"""
+                ).fetchone()
+                is not None
+                or conn.execute(
+                    f"""SELECT 1 FROM relation_edges rg
+                        JOIN raw_events r ON r.id = rg.evidence_raw_id
+                        WHERE {mech_r} LIMIT 1"""
+                ).fetchone()
+                is not None
+            ):
+                return True
+            if (
+                has_sem
+                and conn.execute(
+                    f"""SELECT 1 FROM semantic_vectors sv
+                        JOIN raw_events r ON r.id = sv.item_id
+                        WHERE sv.item_kind = 'raw' AND {mech_r}
+                        LIMIT 1"""
+                ).fetchone()
+                is not None
+            ):
+                return True
+            if prune_fts:
+                if (
+                    conn.execute(
+                        f"""SELECT 1 FROM raw_fts_rowids m
+                            JOIN raw_events r ON r.id = m.raw_id
+                            WHERE m.tbl IN ('raw_fts', 'raw_chunks_fts') AND {mech_r}
+                            LIMIT 1"""
+                    ).fetchone()
+                    is not None
+                ):
+                    return True
+                for tbl in fts_tables:
+                    if (
+                        conn.execute(
+                            f"""SELECT 1 FROM {tbl} f
+                                JOIN raw_events r ON r.id = f.raw_id
+                                WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                                LIMIT 1"""
+                        ).fetchone()
+                        is not None
+                        or bool(_find_nonprefix_fts_hits(conn, tbl, limit=1))
+                    ):
+                        return True
+            return False
+
+        has_more = False
+        if stopped_early:
+            with self._tx(False) as conn:
+                has_more = _has_remaining_work(conn)
+
+        return {
+            "dry_run": False,
+            "tagged_events": tagged_events,
+            "deleted_relation_entities": deleted_relation_entities,
+            "deleted_relation_edges": deleted_relation_edges,
+            "deleted_semantic_vectors": deleted_semantic_vectors,
+            "deleted_fts_rows": deleted_fts_rows,
+            "batches_written": batches_written,
+            "has_more": has_more,
+            "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
         }
 
     def _rebuild_raw_indexes(self, conn: sqlite3.Connection) -> int:

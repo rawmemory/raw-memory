@@ -898,7 +898,7 @@ def test_mobile_sync_retries_transient_409_and_honors_privacy_pause_and_non_409(
 
         monkeypatch.setattr(mobile_sync, "export_mobile_snapshot", _err_400)
         res_err = mobile_sync.sync_if_enabled(store, force_export=True)
-        assert res_err == {"ok": False, "error": "HubStoreError"}
+        assert res_err == {"ok": False, "error": "HubStoreError", "status": 400}
         assert calls["n"] == 1
     finally:
         store.close()
