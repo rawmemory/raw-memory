@@ -12,6 +12,7 @@ import contextlib
 import datetime
 import os
 import platform
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -33,7 +34,7 @@ from context_hub.md_memory import (
     MarkdownMemoryStore,
 )
 from context_hub.md_memory_bridge import is_markdown_memory_active, memory_root_dir
-from context_hub.memory_layout import markdown_memory_unavailable
+from context_hub.memory_layout import markdown_memory_unavailable, markdown_withdrawal_pending
 from context_hub.privacy import redact_sensitive_text
 from context_hub.store import HubStore
 
@@ -317,8 +318,22 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             "counts": {"active": 0, "archived": 0, "pending_review": 0, "projects": 0},
         }
 
-    def _store(*, probe: bool = False) -> MarkdownMemoryStore:
+    def _unavailable() -> bool:
         if markdown_memory_unavailable(root_path):
+            return True
+        if not markdown_withdrawal_pending(root_path):
+            return False
+        if not store.read_only:
+            from context_hub.evidence_withdrawal import flush_updates
+
+            try:
+                flush_updates(store)
+            except (OSError, ValueError, sqlite3.Error):
+                return True
+        return markdown_withdrawal_pending(root_path) or markdown_memory_unavailable(root_path)
+
+    def _store(*, probe: bool = False) -> MarkdownMemoryStore:
+        if _unavailable():
             raise HTTPException(status_code=409, detail="记忆目录暂不可用。请恢复原来的 memory 文件夹及其中的索引文件，再重试。")
         try:
             if not probe and not is_markdown_memory_active(root_path):
@@ -329,7 +344,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
 
     @router.get("/api/v2/md-memory/status")
     def md_memory_status(check_l0: bool = Query(default=False)) -> dict[str, Any]:
-        if markdown_memory_unavailable(root_path):
+        if _unavailable():
             return _offline_index()
         ms = _store(probe=True)
         enabled = is_markdown_memory_active(root_path)
@@ -366,7 +381,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
 
     @router.get("/api/v2/md-memory/index")
     def md_memory_index(include_archived: bool = Query(default=True)) -> dict[str, Any]:
-        if markdown_memory_unavailable(root_path):
+        if _unavailable():
             return _offline_index()
         enabled = is_markdown_memory_active(root_path)
         if not enabled:

@@ -67,7 +67,12 @@ from .md_memory import (
     _sha256_text,
     _today_iso,
 )
-from .memory_layout import is_markdown_memory_active, markdown_memory_unavailable, memory_root_dir
+from .memory_layout import (
+    is_markdown_memory_active,
+    markdown_memory_unavailable,
+    markdown_withdrawal_pending,
+    memory_root_dir,
+)
 from .models import RawEventIn, now_ms
 from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sensitive_text
 from .project_resolver import normalize_project_slug
@@ -185,7 +190,8 @@ def render_markdown_hook_context(
 ) -> str:
     """Zero-SQLite SessionStart hook renderer reading `<data_dir>/memory/MEMORY.md` directly."""
     mem_dir = memory_root_dir(data_dir)
-    if not is_markdown_memory_active(data_dir) or markdown_memory_unavailable(data_dir):
+    if (not is_markdown_memory_active(data_dir) or markdown_memory_unavailable(data_dir)
+            or markdown_withdrawal_pending(data_dir)):
         return ""
     try:
         ms = MarkdownMemoryStore(mem_dir)
@@ -241,6 +247,8 @@ def render_markdown_hook_context(
 
     # Always redact outbound text so accidental external secret edits never enter agent prompts.
     safe_text, _ = redact_sensitive_text(combined)
+    if markdown_withdrawal_pending(data_dir) or markdown_memory_unavailable(data_dir):
+        return ""
     return _truncate_hook_markdown(
         safe_text,
         max_lines=eff_lines,

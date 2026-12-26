@@ -110,7 +110,13 @@ from .meeting_context import (
     is_meeting_candidate_row,
     is_meeting_source,
 )
-from .memory_layout import is_markdown_memory_active, memory_root_dir, register_managed_markdown
+from .memory_layout import (
+    is_markdown_memory_active,
+    mark_withdrawal_pending,
+    markdown_withdrawal_pending,
+    memory_root_dir,
+    register_managed_markdown,
+)
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -1063,7 +1069,7 @@ class HubStore:
             withdrawal.flush_updates(self)
         elif initialize:
             has_pending_withdrawals = self._init_disk_database()
-            if has_pending_withdrawals:
+            if has_pending_withdrawals or markdown_withdrawal_pending(self.data_dir):
                 withdrawal.flush_updates(self)
             if initialize_memory:
                 self._initialize_memory()
@@ -1767,17 +1773,29 @@ class HubStore:
                     "Cannot start write transaction inside an active in-memory read_snapshot()",
                     status=409,
                 )
-        with self._transaction(write, batch=batch) as conn:
-            try:
+        pending = False
+        tx_conn = None
+        try:
+            with self._transaction(write, batch=batch) as conn:
+                tx_conn = conn
                 yield conn
-            finally:
                 pending = conn in self._withdrawal_pending
-                if pending:
-                    self._withdrawal_pending.discard(conn)
+        finally:
+            if tx_conn is not None:
+                self._withdrawal_pending.discard(tx_conn)
         # Only the outermost committed write may publish a tombstone or
         # materialize the new Markdown. Rolled-back jobs disappear with SQLite.
         if pending:
             withdrawal.flush_updates(self)
+
+    def _commit_with_fence(self, conn: sqlite3.Connection) -> None:
+        # Publish the fence only once all nested work (including file drafts)
+        # succeeds. A rollback before this point cannot hide intact cards.
+        if conn in self._withdrawal_pending and conn.execute(
+            "SELECT 1 FROM withdrawal_jobs WHERE kind='md_memory' LIMIT 1"
+        ).fetchone():
+            mark_withdrawal_pending(self.data_dir)
+        conn.commit()
 
     @contextmanager
     def _transaction(self, write: bool, *, batch: bool):
@@ -1787,7 +1805,7 @@ class HubStore:
             try:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield conn
-                conn.commit()
+                self._commit_with_fence(conn)
             except BaseException:
                 conn.rollback()
                 raise
@@ -1856,9 +1874,9 @@ class HubStore:
                     # manual evidence only after it succeeded, inside rollback scope.
                     for quote in self._batch.manual_quotes:
                         self.raw_log.append(quote)
-                    conn.commit()
+                    self._commit_with_fence(conn)
             else:
-                conn.commit()
+                self._commit_with_fence(conn)
             committed_write = write
         except BaseException:
             if conn.in_transaction:

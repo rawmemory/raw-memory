@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .markdown_sync import _slug
+from .memory_layout import (
+    clear_withdrawal_pending,
+    markdown_memory_unavailable,
+    markdown_withdrawal_pending,
+)
 from .models import new_ulid, strictest_tier
 from .tokenizer import index_tokens
 
@@ -253,6 +258,12 @@ def _enqueue(
         store._withdrawal_pending.add(conn)
 
 
+def _clear_if_done(store: HubStore, conn: sqlite3.Connection) -> None:
+    # The writer lock serializes this check with a concurrent _enqueue().
+    if not conn.execute("SELECT 1 FROM withdrawal_jobs WHERE kind='md_memory' LIMIT 1").fetchone():
+        clear_withdrawal_pending(store.data_dir)
+
+
 def flush_updates(store: HubStore) -> None:
     """Replay committed work only. A failure leaves the queue for the next writable open."""
     with store._tx(False) as conn:
@@ -260,6 +271,10 @@ def flush_updates(store: HubStore) -> None:
             "SELECT kind,item,ticket,changed_at FROM withdrawal_jobs ORDER BY changed_at,kind,item"
         ).fetchall()
     if not rows:
+        if markdown_withdrawal_pending(store.data_dir):
+            # A prior process may have rolled back after publishing the fence.
+            with store._tx(True) as conn:
+                _clear_if_done(store, conn)
         return
     pending = {(r["kind"], r["item"]) for r in rows}
     tombstones = [r for r in rows if r["kind"] == "tombstone"]
@@ -327,12 +342,23 @@ def flush_updates(store: HubStore) -> None:
         ):
             store.sync_markdown_memory_layer(existing_only=True, allow_legacy_scrub=True)
     md_withdraw_ids = {key for kind, key in pending if kind == "md_memory"}
+    deferred = False
     if md_withdraw_ids:
-        from .md_memory import MarkdownMemoryStore
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
+        from .md_memory import MarkdownMemoryStore, WithdrawalDeferred
+        from .memory_layout import memory_root_dir
 
-        if is_markdown_memory_active(store.data_dir):
-            MarkdownMemoryStore(memory_root_dir(store.data_dir)).withdraw_evidence(md_withdraw_ids)
+        root = memory_root_dir(store.data_dir)
+        if markdown_memory_unavailable(store.data_dir) or root.is_symlink() or not root.is_dir():
+            deferred = True
+        else:
+            try:
+                MarkdownMemoryStore(root, _withdrawal_worker=True).withdraw_evidence(md_withdraw_ids)
+            except WithdrawalDeferred:
+                deferred = True
+            except (ValueError, OSError):
+                if not markdown_memory_unavailable(store.data_dir):
+                    raise
+                deferred = True
 
     from .daily_receipts import withdraw_daily
 
@@ -346,8 +372,11 @@ def flush_updates(store: HubStore) -> None:
         # Do not acknowledge a newer withdrawal enqueued during materialization.
         conn.executemany(
             "DELETE FROM withdrawal_jobs WHERE kind=? AND item=? AND ticket=?",
-            [(r["kind"], r["item"], r["ticket"]) for r in rows],
+            [(r["kind"], r["item"], r["ticket"]) for r in rows
+             if not deferred or r["kind"] != "md_memory"],
         )
+        if md_withdraw_ids or markdown_withdrawal_pending(store.data_dir):
+            _clear_if_done(store, conn)
 
 
 def withdraw_memories(

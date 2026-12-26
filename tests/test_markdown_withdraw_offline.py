@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from context_eval.workbench import create_workbench_app
 from context_hub import cli, evidence_withdrawal
 from context_hub.md_memory import MarkdownMemoryStore
+from context_hub.memory_layout import mark_withdrawal_pending, markdown_withdrawal_pending
 from context_hub.store import HubStore
 
 BASE = "/api/v2/md-memory"
@@ -168,4 +169,62 @@ def test_restart_reconciles_before_serving_the_reconnected_library(offline):
         index = restarted.get(BASE + "/index")
         assert index.status_code == 200 and CONTROL in index.text
         _assert_hidden(index.text)
+        _assert_reconciled(offline)
+
+
+def test_individual_card_still_on_cloud_keeps_original_binding(offline):
+    offline.restore()
+    root = offline.root
+    path = root / "memory" / offline.rel_path
+    parked = root / "missing-card"
+    path.rename(parked)
+    with closing(HubStore(root)) as store:
+        assert offline.pending()
+        assert markdown_withdrawal_pending(root)
+        assert offline.raw_id in (root / "memory/.raw-memory-manifest.json").read_text()
+        _assert_hidden(_hook(root))
+        _assert_hidden(offline.client.get(BASE + "/index").text)
+        parked.rename(path)
+        evidence_withdrawal.flush_updates(store)
+        _assert_reconciled(offline)
+
+
+def test_pending_hook_is_read_only_and_never_opens_sqlite(offline, monkeypatch):
+    offline.restore()
+    before = (offline.root / "memory/MEMORY.md").read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened a DB from SessionStart"))
+        _assert_hidden(_hook(offline.root))
+        _assert_hidden(_hook(offline.root, project="orchard"))
+    assert markdown_withdrawal_pending(offline.root)
+    assert before == (offline.root / "memory/MEMORY.md").read_bytes()
+    assert offline.pending()
+
+
+def test_orphan_fence_after_rollback_recovered_only_by_writable_startup(tmp_path):
+    with closing(HubStore(tmp_path, initialize_memory=True)):
+        pass
+    mark_withdrawal_pending(tmp_path)
+    with closing(HubStore(tmp_path, read_only=True)):
+        assert markdown_withdrawal_pending(tmp_path)
+    with closing(HubStore(tmp_path, initialize_memory=True)):
+        assert not markdown_withdrawal_pending(tmp_path)
+
+
+def test_new_ticket_survives_acknowledgement_of_old_one(offline, monkeypatch):
+    with closing(HubStore(offline.root)) as store:
+        offline.restore()
+        original = MarkdownMemoryStore.withdraw_evidence
+
+        def replace_ticket(ms, raw_ids):
+            result = original(ms, raw_ids)
+            with store._tx(True) as conn:
+                conn.execute("UPDATE withdrawal_jobs SET ticket='new-ticket' WHERE kind='md_memory'")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(MarkdownMemoryStore, "withdraw_evidence", replace_ticket)
+            evidence_withdrawal.flush_updates(store)
+        assert offline.pending() and markdown_withdrawal_pending(offline.root)
+        evidence_withdrawal.flush_updates(store)
         _assert_reconciled(offline)

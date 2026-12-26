@@ -49,6 +49,7 @@ from .atomic_io import (
     read_json_dict_safe,
 )
 from .bilingual import bilingual_concept_ids
+from .cloud_files import local_file_stat
 from .evidence_visibility import (
     evidence_sql,
     hide_withheld_successors,
@@ -61,6 +62,7 @@ from .memory_layout import (
     ACTIVE_DIRS,
     MANIFEST_FILENAME,
     markdown_memory_unavailable,
+    markdown_withdrawal_pending,
     memory_root_dir,
     publishing_markdown_owner,
 )
@@ -700,6 +702,10 @@ def _manifest_entry_for_card(card: MarkdownCard) -> dict[str, Any]:
     }
 
 
+class WithdrawalDeferred(ValueError):
+    """Keep the cleanup ticket until the original files have returned."""
+
+
 class MarkdownMemoryStore:
     """Zero-SQLite File-First Markdown Memory Store implementing `plan-d-shallow`."""
 
@@ -707,11 +713,12 @@ class MarkdownMemoryStore:
     # Live libraries always read the current files, including external owner edits.
     _migration_batch: tuple[dict[str, Any], set[str]] | None = None
 
-    def __init__(self, root_dir: Path | str) -> None:
+    def __init__(self, root_dir: Path | str, *, _withdrawal_worker: bool = False) -> None:
         raw = Path(root_dir).expanduser()
         if raw.is_symlink():
             raise ValueError(f"Symlinked memory directory is forbidden: {raw}")
         self.root = raw.resolve()
+        self._withdrawal_worker = _withdrawal_worker
 
     @property
     def manifest_path(self) -> Path:
@@ -726,7 +733,10 @@ class MarkdownMemoryStore:
         return self.root / LOCK_FILENAME
 
     def _offline(self) -> bool:
-        return self.root.name == "memory" and markdown_memory_unavailable(self.root.parent)
+        return self.root.name == "memory" and (
+            markdown_memory_unavailable(self.root.parent)
+            or (not self._withdrawal_worker and markdown_withdrawal_pending(self.root.parent))
+        )
 
     def _ensure_layout(self) -> None:
         if self._offline():
@@ -1624,6 +1634,8 @@ class MarkdownMemoryStore:
     def withdraw_evidence(self, raw_ids: set[str] | list[str]) -> dict[str, Any]:
         """Retract & scrub any active OR archived card citing withdrawn/deleted/local_only L0 IDs."""
         targets = {str(r).strip() for r in raw_ids if str(r).strip()}
+        if targets and self._offline():
+            raise WithdrawalDeferred("Restore the Markdown library to complete evidence withdrawal")
         if not targets or not self.root.is_dir():
             return {"archived_ids": [], "archived_paths": [], "scrubbed_archived_ids": []}
         archived_ids: list[str] = []
@@ -1632,6 +1644,14 @@ class MarkdownMemoryStore:
         changed = False
         with self._writer_lock():
             manifest = self.load_manifest()
+            # A cloud provider can evict a single folder or card while leaving
+            # the manifest available. Never discard its evidence binding.
+            for rel, entry in manifest["entries"].items():
+                if not targets.intersection(entry.get("evidence_ids") or []):
+                    continue
+                _, path = self._resolve_safe_rel(rel)
+                if local_file_stat(path) is None:
+                    raise WithdrawalDeferred("Restore missing Markdown cards to finish withdrawal")
             all_cards = self._scan_all_cards(include_archived=True, manifest=manifest)
             for card in all_cards:
                 if not targets.intersection(card.evidence_ids):
@@ -1652,19 +1672,12 @@ class MarkdownMemoryStore:
                     archived_ids.append(moved.id)
                     archived_paths.append(moved.rel_path)
 
-            # Also scrub any orphaned manifest entry still citing withdrawn IDs.
-            entries = manifest.get("entries") or {}
-            for _rel, ent in list(entries.items()):
-                if not isinstance(ent, dict):
-                    continue
-                old_evs = [str(e) for e in (ent.get("evidence_ids") or []) if isinstance(e, str)]
-                new_evs = [e for e in old_evs if e not in targets]
-                if len(new_evs) != len(old_evs):
-                    ent["evidence_ids"] = new_evs
-                    changed = True
-
             if changed:
                 self._save_manifest(manifest)
+            # Rebuild on retry even if a prior process scrubbed the files and
+            # committed the manifest but crashed before replacing MEMORY.md.
+            if changed or (self._withdrawal_worker and local_file_stat(self.toc_path) is not None
+                           and "type: memory_index" in self.toc_path.read_text(encoding="utf-8")[:200]):
                 self._reindex_toc_locked(manifest)
         return {
             "archived_ids": archived_ids,
