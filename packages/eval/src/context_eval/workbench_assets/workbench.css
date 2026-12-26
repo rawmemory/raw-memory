@@ -8531,10 +8531,6 @@
     padding: 0 6px;
     font-size: 11.5px;
   }
-  .mv2-graph-detail-scroll .mv2-priv-toggle {
-    padding: 0 4px;
-    gap: 5px;
-  }
   .mv2-graph-detail-scroll .mv2-priv-lbl {
     font-size: 11.5px;
   }
@@ -8612,54 +8608,6 @@
   .mv2-util-btn:hover:not(:disabled) {
     background: var(--md-sys-color-surface-rail-hover);
     color: var(--fg);
-  }
-  .mv2-priv-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    height: 28px;
-    padding: 0 6px;
-    border-radius: 7px;
-    background: transparent;
-    border: 0;
-    box-shadow: none;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--muted);
-    cursor: pointer;
-    transition: background-color 0.14s, color 0.14s;
-  }
-  .mv2-priv-toggle:hover {
-    background: var(--md-sys-color-surface-rail-hover);
-    color: var(--fg);
-  }
-  .mv2-priv-toggle:hover .mv2-priv-lbl {
-    color: var(--fg);
-  }
-  .mv2-priv-toggle .md-switch {
-    width: 32px;
-    height: 18px;
-    border-width: 1px;
-  }
-  .mv2-priv-toggle .md-switch::after {
-    top: 2px;
-    left: 2px;
-    width: 12px;
-    height: 12px;
-  }
-  .mv2-priv-toggle .md-switch.is-on,
-  .mv2-priv-toggle .md-switch.on {
-    background: var(--switch-on);
-    border-color: var(--switch-on);
-  }
-  .mv2-priv-toggle .md-switch.is-on::after,
-  .mv2-priv-toggle .md-switch.on::after {
-    top: 1px;
-    width: 14px;
-    height: 14px;
-    transform: translateX(13px);
-    background: var(--switch-knob);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
   }
   .mv2-redact-toggle {
     display: inline-flex;
@@ -9023,10 +8971,6 @@
     .mv2-sheet-util .mv2-util-btn {
       padding: 0 6px;
       font-size: 11.5px;
-    }
-    .mv2-sheet-util .mv2-priv-toggle {
-      padding: 0 4px;
-      gap: 5px;
     }
     .mv2-sheet-util .mv2-priv-lbl {
       font-size: 11.5px;
