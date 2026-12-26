@@ -103,6 +103,18 @@ def _sample_code(marker: str) -> str:
     return block
 
 
+def test_setup_keeps_optional_chat_connector_out_of_default_install() -> None:
+    for filename in ("scripts/install-beta.sh", "native/RawMemoryApp/Package.swift"):
+        source = (REPO_ROOT / filename).read_text()
+        assert not re.search(r"wechat|weixin|微信", source, flags=re.I), filename
+    for filename in ("README.md", "README.zh-CN.md", "docs/PLUGIN_SDK.md"):
+        guide = (REPO_ROOT / filename).read_text()
+        assert "channels/chat/README.md" in guide
+        assert "off by default" in guide or "默认关闭" in guide or "不会默认启用" in guide
+    importer = (REPO_ROOT / "channels/chat/README.md").read_text()
+    assert "import-im" in importer and "paste-chat" in importer
+
+
 def test_current_setup_guides_keep_capture_and_agent_connections_separate() -> None:
     for filename, actions in {
         "README.md": ("manually connect", "exclude sites", "Withdraw a saved record", "separate authorization"),

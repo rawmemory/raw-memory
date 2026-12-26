@@ -53,7 +53,7 @@ The [Raw Memory](https://github.com/rawmemory) project develops the local memory
 2. **Trace a memory to its sources.** Memories and decisions link to `evidence_ids`. Inspect the surrounding conversation and see which decisions superseded earlier ones.
 3. **Choose your sources and assistants.** Open **Workbench → Connect Agents** and manually connect each local assistant you want to use. Connected assistants can retrieve newly collected records on request, including [imported AI conversations](channels/ai-chat/README.md). Try a [cited brief](docs/context-brief.md) for upcoming events, blockers and confirmed decisions.
 4. **Control access to private fields.** The local Vault encrypts each record with AES-256-GCM. Agents can read T1 fields. T2 fields require approval. T3 credentials support operations such as origin-bound Blind Fill without returning the plaintext to the agent.
-5. **Add a source.** Community [`.rmplugin` connectors](docs/PLUGIN_SDK.md) run in separate processes and submit events to the local Hub.
+5. **Add a source.** Enable the connectors you need. [Community plugins](docs/PLUGIN_SDK.md) run in separate processes and submit events to the local Hub. The WeChat connector is separate, optional and off by default. Neither the app nor the setup script installs it. You can [import an authorized chat export](channels/chat/README.md) without a plugin.
 
 You can pause capture or exclude sites and conversations from future collection. Withdraw a saved record separately to stop it appearing in recall. Upgrading keeps previously restricted records protected. Installing Raw Memory and enabling a source do not connect an assistant or upload that history.
 
