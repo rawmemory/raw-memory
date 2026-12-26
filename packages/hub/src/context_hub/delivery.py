@@ -1,0 +1,70 @@
+"""Separate a manually connected device agent from existing external grants.
+
+Project the privacy tier on request-local read connections. This reuses the
+same checks for links, mixed episodes, profiles and search, including queries
+that predate the device flag. Direct citation checks on writers and independent
+readers additionally check the flag under the current delivery scope.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_external = ContextVar("raw_memory_external_delivery", default=False)
+
+
+@contextmanager
+def external_delivery() -> Iterator[None]:
+    token = _external.set(True)
+    try:
+        yield
+    finally:
+        _external.reset(token)
+
+
+def is_external() -> bool:
+    return _external.get()
+
+
+def portable_sql(alias: str = "") -> str:
+    """Older valid records have no flag. Invalid JSON / flag types fail closed."""
+    if not is_external():
+        return "1"
+    if alias and not alias.isidentifier():
+        raise ValueError("Invalid SQL alias")
+    payload = (alias + "." if alias else "") + "event_json"
+    return (
+        f"(CASE WHEN json_valid({payload}) THEN "
+        f"coalesce(json_type({payload}, '$.privacy.device_bound'), 'absent') "
+        "IN ('absent','false') ELSE 0 END)"
+    )
+
+
+def project_reads(conn: sqlite3.Connection) -> bool:
+    """Install before query_only. The caller owns the SQLite connection."""
+    if not is_external():
+        return False
+    columns = [row[1] for row in conn.execute("PRAGMA main.table_info(raw_events)")]
+    if not {"privacy_tier", "event_json"}.issubset(columns):
+        raise sqlite3.OperationalError("Cannot verify evidence audience")
+    if not all(col.isidentifier() for col in columns):
+        raise sqlite3.OperationalError("Unsupported evidence schema")
+    projection = ", ".join(
+        f"CASE WHEN {portable_sql()} THEN privacy_tier ELSE 'local_only' END AS privacy_tier"
+        if name == "privacy_tier" else f'"{name}"'
+        for name in columns
+    )
+    conn.execute(
+        f"CREATE TEMP VIEW raw_events AS SELECT rowid AS rowid, {projection} FROM main.raw_events"
+    )
+    return True
+
+
+def require_scoped_read(conn: sqlite3.Connection) -> None:
+    if is_external() and not conn.execute(
+        "SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='raw_events'"
+    ).fetchone():
+        raise sqlite3.OperationalError("Cannot export from an existing device snapshot")

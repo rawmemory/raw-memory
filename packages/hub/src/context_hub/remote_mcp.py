@@ -53,6 +53,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .agent_catalog import is_vault_lookup
 from .agent_pause import paused as is_agent_paused
 from .atomic_io import atomic_write_json, atomic_write_text, read_json_dict_safe
+from .delivery import external_delivery
 from .evidence_visibility import has_private_evidence
 from .knowledge_vault import KnowledgeVaultManager
 from .mcp_server import _redact_expanded_payload
@@ -1138,6 +1139,7 @@ def _filter_md_cards_with_l0(
     return kept
 
 
+@external_delivery()
 def _execute_cloud_tool(
     data_dir: Path,
     grant: dict[str, Any],
@@ -1443,7 +1445,7 @@ def _execute_cloud_tool(
                             context_after=ctx_after,
                         )
                     except HubStoreError as exc:
-                        is_priv = exc.status_code == 403
+                        is_priv = exc.status == 403
                         return (
                             {
                                 "ok": False,
@@ -2636,7 +2638,8 @@ def create_remote_mcp_app(
                     )
                 store = HubStore(root)
                 try:
-                    raw_now = store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)
+                    with external_delivery():
+                        raw_now = store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)
                 finally:
                     store.close()
                 if is_agent_paused(root):
@@ -3175,6 +3178,7 @@ atexit.register(_shutdown_all_controllers)
 # ---------------------------------------------------------------------------
 
 
+@external_delivery()
 def build_portable_context_brief(
     data_dir: Path,
     *,

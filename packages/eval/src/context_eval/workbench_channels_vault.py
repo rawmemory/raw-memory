@@ -4650,6 +4650,7 @@ def build_channels_and_vault_router(
             "service": "raw-memory-workbench",
             "data_dir": str(root),
             "engine_host_mode": host_mode,
+            "device_bound_supported": True,
             "pid": os.getpid(),
         }
 

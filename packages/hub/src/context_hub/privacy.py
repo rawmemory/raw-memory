@@ -306,6 +306,28 @@ SENSITIVE_URL_KEY_RE: re.Pattern[str] = re.compile(
     re.I,
 )
 
+# Used only to recognize untouched, previously shipped defaults during upgrade.
+# A user rule (even with the same scope) must survive the transition.
+LEGACY_CAPTURE_DEFAULTS = {
+    "default-location": "物理位置轨迹默认仅本机可见，按需开启共享",
+    "default-im": "所有 IM 聊天渠道默认仅本机可见，按白名单群组放行",
+    "default-email": "邮件通道默认仅本机可见，按发件人/主题白名单放行",
+}
+DEVICE_BOUND_CHANNELS = frozenset({"im", "email", "location", "calendar"})
+
+
+def legacy_capture_default(row: tuple[Any, ...]) -> bool:
+    key, scope, match, tier, priority, description = row
+    return (
+        key in LEGACY_CAPTURE_DEFAULTS
+        and scope == "source"
+        and match == key.removeprefix("default-")
+        and priority == 100
+        and tier == "local_only"
+        and description == LEGACY_CAPTURE_DEFAULTS[key]
+    )
+
+
 # Default channel policies tuned for real daily utility while respecting sensitivity
 DEFAULT_CHANNEL_POLICIES: list[dict[str, Any]] = [
     {
@@ -352,9 +374,9 @@ DEFAULT_CHANNEL_POLICIES: list[dict[str, Any]] = [
         "id": "default-location",
         "scope": "source",
         "match_value": "location",
-        "default_tier": "local_only",
+        "default_tier": "shareable",
         "priority": 100,
-        "description": "物理位置轨迹默认仅本机可见，按需开启共享",
+        "description": "开启位置采集后，手动连接的本机 Agent 可使用新记录",
     },
     {
         "id": "default-vault",
@@ -368,17 +390,17 @@ DEFAULT_CHANNEL_POLICIES: list[dict[str, Any]] = [
         "id": "default-im",
         "scope": "source",
         "match_value": "im",
-        "default_tier": "local_only",
+        "default_tier": "shareable",
         "priority": 100,
-        "description": "所有 IM 聊天渠道默认仅本机可见，按白名单群组放行",
+        "description": "开启聊天采集后，手动连接的本机 Agent 可使用新消息",
     },
     {
         "id": "default-email",
         "scope": "source",
         "match_value": "email",
-        "default_tier": "local_only",
+        "default_tier": "shareable",
         "priority": 100,
-        "description": "邮件通道默认仅本机可见，按发件人/主题白名单放行",
+        "description": "开启邮件采集后，手动连接的本机 Agent 可使用新邮件",
     },
     {
         "id": "default-notes",

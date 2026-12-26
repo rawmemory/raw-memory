@@ -1,0 +1,130 @@
+"""The act of connecting a device agent never widens a remote grant."""
+
+from __future__ import annotations
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from context_hub.delivery import external_delivery
+from context_hub.evidence_visibility import has_private_evidence
+from context_hub.mobile_export import export_mobile_snapshot
+from context_hub.models import PrivacyRuleIn, RawEventIn, now_ms
+from context_hub.privacy import LEGACY_CAPTURE_DEFAULTS
+from context_hub.remote_mcp import _execute_cloud_tool, build_portable_context_brief
+from context_hub.store import HubStore
+
+DEVICE = "GinkgoStudioLark"
+PUBLIC = "SkyGalleryBirch"
+PROJECT = "season-plan"
+
+
+def _ingest(store, source, key, text=DEVICE, **privacy):
+    return store.ingest_event(RawEventIn(
+        source=source, kind="message", actor="user", project=PROJECT, t_start=now_ms() - 9000,
+        content={"text": f"{text} meeting preferences for Friday", "title": text},
+        provenance={"connector": "capture", "source_id": key}, privacy=privacy,
+    ))["event"]
+
+
+def _cloud(store, tool="recall_memory", **args):
+    return _execute_cloud_tool(
+        store.data_dir,
+        {"label": "test", "scopes": ["memories:read", "memories:write"]},
+        tool, args,
+    )
+
+
+def test_rules_upgrade_is_exact_and_preserves_history(tmp_path):
+    with closing(HubStore(tmp_path)) as store:
+        with store._tx(True) as conn:
+            for key, old in LEGACY_CAPTURE_DEFAULTS.items():
+                conn.execute(
+                    "UPDATE privacy_rules SET default_tier='local_only', description=? WHERE id=?",
+                    (old, key),
+                )
+        store.upsert_privacy_rule(PrivacyRuleIn(
+            scope="source", match_value="location", default_tier="local_only",
+            description="owner exception", priority=10,
+        ))
+        old = _ingest(store, "im.chat", "old")
+        assert old["privacy"]["tier"] == "local_only"
+    with closing(HubStore(tmp_path)) as store:
+        assert store.is_schema_current()
+        assert _ingest(store, "location", "geo")["privacy"]["tier"] == "local_only"
+        for src in ("im.chat", "email", "calendar.local"):
+            event = _ingest(store, src, src)
+            assert event["privacy"]["tier"] == "shareable"
+            assert event["privacy"]["device_bound"] is True
+        retry = _ingest(store, "im.chat", "old", "edited", tier="shareable")
+        assert retry["id"] == old["id"]
+        assert retry["privacy"]["tier"] == "local_only"
+
+
+@pytest.mark.parametrize("markdown", [True, False])
+def test_raw_derived_and_cross_device_boundaries(tmp_path: Path, markdown):
+    with closing(HubStore(tmp_path / "data", initialize_memory=markdown)) as store:
+        bound = _ingest(store, "im.chat", "private")
+        custom = _ingest(store, "notes", "extension", device_bound=True)
+        shared = _ingest(store, "ai_chat", "visible", PUBLIC, tier="shareable")
+        local = store.get_context_pack(query=DEVICE, agent=True, max_tokens=3000)
+        assert DEVICE in str(local)
+        saved = store.remember_from_agent(
+            title="Friday delivery " + DEVICE, body=DEVICE + " wants a weekly agenda",
+            project=PROJECT, evidence_ids=[shared["id"], bound["id"]],
+        )
+        card_id = saved["memory"]["id"]
+        assert DEVICE in str(store.get_context_pack(query=DEVICE, agent=True, max_tokens=3000))
+        for target in (bound["id"], custom["id"], bound["episode_id"], card_id):
+            payload, err, reason, _ = _cloud(store, "expand_evidence", id=target)
+            assert err and DEVICE not in str(payload), (target, reason, payload)
+        payload, err, _, _ = _cloud(store, "expand_evidence", id=shared["id"])
+        assert not err and PUBLIC in str(payload) and DEVICE not in str(payload), payload
+        for args in ({"scope": "recent"}, {"scope": "project", "project": PROJECT},
+                     {"scope": "brief"}, {"query": "meeting"}, {"query": "Friday"}, {}):
+            payload, err, reason, _ = _cloud(store, **args)
+            assert not err and DEVICE not in str(payload), (args, reason, payload)
+        assert DEVICE not in str(build_portable_context_brief(store.data_dir, store=store))
+        for target in ("mobile", "bundle"):
+            out = tmp_path / target
+            if target == "mobile":
+                export_mobile_snapshot(store, out)
+            else:
+                store.export_static_memory_bundle(out)
+            for f in out.rglob("*"):
+                if f.is_file():
+                    assert DEVICE.encode() not in f.read_bytes(), f.name
+        payload, err, _, _ = _cloud(
+            store, "remember", title="Rewrite receipt", body="Unrelated follow up",
+            evidence_ids=[bound["id"]],
+        )
+        assert err and DEVICE not in str(payload)
+        assert DEVICE in str(store.get_context_pack(query=DEVICE, agent=True, max_tokens=3000))
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+def test_delivery_does_not_change_device_or_leave_a_view(tmp_path, in_memory):
+    with closing(HubStore(tmp_path, in_memory=in_memory)) as store:
+        rid = _ingest(store, "notes", "bound", device_bound=True)["id"]
+        def is_restricted(external):
+            if external:
+                with external_delivery(), store.read_snapshot() as conn:
+                    assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+                    return has_private_evidence(conn, [rid])
+            with store._tx(False) as conn:
+                assert not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE type='view'").fetchone()
+                return has_private_evidence(conn, [rid])
+        assert is_restricted(True)
+        assert not is_restricted(False)
+        with (
+            store.read_snapshot(), external_delivery(),
+            pytest.raises(sqlite3.OperationalError), store._tx(False)
+        ):
+            pytest.fail("must not reuse a device-only snapshot")
+        if not in_memory:
+            scopes = [True, False] * 4
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                assert list(pool.map(is_restricted, scopes)) == scopes

@@ -41,6 +41,7 @@ from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
 from .cloud_files import is_placeholder, local_file_stat, safe_directory
+from .delivery import external_delivery
 from .evidence_visibility import (
     evidence_sql,
     lookup_only_ids,
@@ -821,6 +822,7 @@ def _build_mobile_fts_sqlite(
         raise
 
 
+@external_delivery()
 def export_mobile_snapshot(
     store: HubStore,
     output_dir: Path | str,

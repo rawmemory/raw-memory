@@ -23,6 +23,7 @@ from . import (
     archive_references,
     browser_discovery,
     browser_ingest,
+    delivery,
     desktop_context,
     live_state,
     local_turns,
@@ -128,9 +129,11 @@ from .models import (
 )
 from .privacy import (
     DEFAULT_CHANNEL_POLICIES,
+    DEVICE_BOUND_CHANNELS,
     HARD_SECRET_PII_TAGS,
     PRIVATE_BROWSER_KINDS,
     detect_secrets,
+    legacy_capture_default,
     privacy_is_locked,
     redact_sensitive_text,
     resolve_privacy_tier,
@@ -1163,7 +1166,11 @@ class HubStore:
             if not _REQUIRED_REPLAY_MIGRATION_VERSIONS.issubset(replay_versions):
                 return False
 
-        pr_rows = conn.execute("SELECT id, scope, match_value FROM privacy_rules").fetchall()
+        pr_rows = conn.execute(
+            "SELECT id, scope, match_value, default_tier, priority, description FROM privacy_rules"
+        ).fetchall()
+        if any(legacy_capture_default(tuple(row)) for row in pr_rows):
+            return False
         existing_rule_ids = {str(r[0]) for r in pr_rows}
         existing_rule_pairs = {(str(r[1]), str(r[2])) for r in pr_rows}
         for rule in DEFAULT_CHANNEL_POLICIES:
@@ -1354,13 +1361,16 @@ class HubStore:
     def read_snapshot(self):
         """Bind a single DEFERRED read-only SQLite snapshot reused by nested `_tx(False)` calls."""
         if self._batch.conn is not None:
+            delivery.require_scoped_read(self._batch.conn)
             yield self._batch.conn
             return
         if self._read_snapshot.conn is not None:
+            delivery.require_scoped_read(self._read_snapshot.conn)
             yield self._read_snapshot.conn
             return
         if self._mem_conn is not None:
             conn = self._mem_conn
+            projected = delivery.project_reads(conn)
             try:
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("BEGIN")
@@ -1374,6 +1384,8 @@ class HubStore:
                         conn.rollback()
                 with suppress(Exception):
                     conn.execute("PRAGMA query_only=OFF")
+                if projected:
+                    conn.execute("DROP VIEW temp.raw_events")
             return
         if self.read_only:
             conn = sqlite3.connect(
@@ -1388,6 +1400,7 @@ class HubStore:
             conn.row_factory = sqlite3.Row
             _register_read_functions(conn, blobs=self.blobs)
             conn.execute("PRAGMA busy_timeout=30000")
+            delivery.project_reads(conn)
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN")
@@ -1732,6 +1745,7 @@ class HubStore:
             return
         if self._read_snapshot.conn is not None:
             if not write:
+                delivery.require_scoped_read(self._read_snapshot.conn)
                 yield self._read_snapshot.conn
                 return
             if self._mem_conn is not None:
@@ -1755,6 +1769,7 @@ class HubStore:
     def _transaction(self, write: bool, *, batch: bool):
         if self._mem_conn is not None:
             conn = self._mem_conn
+            projected = not write and delivery.project_reads(conn)
             try:
                 conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield conn
@@ -1762,6 +1777,9 @@ class HubStore:
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                if projected:
+                    conn.execute("DROP VIEW temp.raw_events")
             return
         if self.read_only:
             if write:
@@ -1776,6 +1794,7 @@ class HubStore:
             _register_read_functions(conn, blobs=self.blobs)
             try:
                 conn.execute("PRAGMA busy_timeout=30000")
+                delivery.project_reads(conn)
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("BEGIN")
@@ -1813,6 +1832,7 @@ class HubStore:
                 ):
                     raise HubStoreError("Index repair requires a current archive", 409)
             else:
+                delivery.project_reads(conn)
                 conn.execute("BEGIN")
             conn.execute("PRAGMA busy_timeout=30000")
             yield conn
@@ -1978,6 +1998,16 @@ class HubStore:
                 time.sleep(min(delay, remaining))
 
     def _seed_default_privacy_rules(self, conn: sqlite3.Connection) -> None:
+        defaults = {rule["id"]: rule for rule in DEFAULT_CHANNEL_POLICIES}
+        for row in conn.execute(
+            "SELECT id, scope, match_value, default_tier, priority, description FROM privacy_rules"
+        ).fetchall():
+            if legacy_capture_default(tuple(row)):
+                replacement = defaults[row[0]]
+                conn.execute(
+                    "UPDATE privacy_rules SET default_tier=?, description=? WHERE id=?",
+                    (replacement["default_tier"], replacement["description"], row[0]),
+                )
         # Always INSERT OR IGNORE missing defaults so upgraded DBs receive new built-in
         # channel rules without ever overwriting user-configured rules.
         now = now_ms()
@@ -2503,6 +2533,12 @@ class HubStore:
             tier, pii_tags = resolve_privacy_tier(event, rules)
             privacy = {**(event.get("privacy") or {}), "tier": tier, "pii_tags": pii_tags}
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
+            # A replay uses the audience recorded in the archive, never today's
+            # capture defaults. New entries from older clients get the same ceiling.
+            if privacy.get("device_bound") or (
+                write_l0 and event["source"].partition(".")[0] in DEVICE_BOUND_CHANNELS
+            ):
+                event["privacy"]["device_bound"] = True
             if privacy_is_locked(privacy):
                 event["privacy"]["locked"] = True
 
@@ -2610,6 +2646,12 @@ class HubStore:
                 )
                 old_payload = json.loads(existing["event_json"]) if existing["event_json"] else {}
                 old_privacy = old_payload.get("privacy") or {}
+                if old_privacy.get("device_bound"):
+                    event["privacy"]["device_bound"] = True
+                # A retry from a newer collector cannot reopen a historical record.
+                if existing["privacy_tier"] == "local_only" and event["privacy"].get("device_bound"):
+                    tier = "local_only"
+                    event["privacy"].update(tier=tier, locked=True)
                 old_ctx = old_payload.get("context") or {}
                 if (event["source"].startswith("meetings.") and old_ctx.get("has_transcript") is True
                         and context.get("has_transcript") is not True
@@ -8273,7 +8315,8 @@ class HubStore:
                        CASE WHEN source='voice' THEN body_text END AS body_text,
                        CASE WHEN source='voice' THEN body_blob_sha256 END AS body_blob_sha256,
                        CASE WHEN source='voice' THEN event_json END AS event_json
-                FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND (valid_until IS NULL OR valid_until>?)""",
+                FROM raw_events WHERE id IN ({ph}) AND deleted = 0 AND (valid_until IS NULL OR valid_until>?)
+                AND {delivery.portable_sql()}""",
             [*unique_ids, now_ms()],
         ).fetchall()
         found = {r["id"]: r["privacy_tier"] for r in rows}
@@ -12413,6 +12456,7 @@ class HubStore:
             written.insert(0, index_path)
         return written
 
+    @delivery.external_delivery()
     def export_static_memory_bundle(
         self,
         out_dir: Path | str,

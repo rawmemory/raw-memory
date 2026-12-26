@@ -491,7 +491,7 @@ def create_app(
     # ---------------- Health & Stats ----------------
     @app.get("/api/v2/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "version": "0.2.0", "data_dir": str(data_dir)}
+        return {"status": "ok", "version": "0.2.0", "data_dir": str(data_dir), "device_bound_supported": True}
 
     @app.get("/api/v2/context/health")
     def context_health() -> dict[str, Any]:

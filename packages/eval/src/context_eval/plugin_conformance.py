@@ -77,7 +77,9 @@ class _SandboxIngestServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith("/api/v2/health"):
-                    self._send_json(200, {"status": "ok", "service": "conformance-sandbox"})
+                    self._send_json(200, {
+                        "status": "ok", "service": "conformance-sandbox", "device_bound_supported": True,
+                    })
                 elif self.path.startswith("/api/channels/chat/sessions/known"):
                     self._send_json(200, {"sessions": [], "count": 0})
                 else:

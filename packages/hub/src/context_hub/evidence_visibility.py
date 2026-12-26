@@ -10,6 +10,7 @@ from typing import Any
 
 from .audio_narrative import classify_ambient_media_signal
 from .blob_store import BlobStore
+from .delivery import portable_sql
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .speaker_review import supported_assessment
@@ -337,6 +338,7 @@ def citation_reason_sql(
     return f"""CASE
         WHEN premise.id IS NULL OR COALESCE(premise.deleted,1)!=0
              OR COALESCE(premise.privacy_tier,'') NOT IN ('shareable','redacted')
+             OR NOT {portable_sql('premise')}
              THEN {int(Withheld.RESTRICTED)}
         WHEN premise.source='vault' COLLATE NOCASE AND premise.kind='vault_receipt'
              AND premise.connector='vault-for-agent' AND premise.privacy_tier='redacted'
@@ -456,7 +458,7 @@ def _visible_evidence_ids(
                       CASE WHEN r.source='voice' THEN r.body_text END AS body_text{blob_col_sql}
                FROM json_each(?) AS refs CROSS JOIN raw_events AS r
                WHERE r.id=refs.value AND r.deleted=0
-                 AND r.privacy_tier IN ('shareable','redacted')
+                 AND r.privacy_tier IN ('shareable','redacted') AND {portable_sql('r')}
                  AND r.source!='vault' COLLATE NOCASE AND r.source NOT LIKE 'vault.%'
                  AND (r.valid_until IS NULL OR r.valid_until>?)""",
             (json.dumps(chunk), now_ms()),
