@@ -819,7 +819,7 @@ def test_p1_24_build_deliverables_emits_wheel_sha256_sidecar(
 def test_p1_24_install_beta_unified_repo_url_derived_mv3_and_scoped_fallback(tmp_path: Path) -> None:
     script = REPO_ROOT / "scripts" / "install-beta.sh"
 
-    # 1. Default dry-run uses canonical context-instrumentality-project repo URL
+    # 1. Default dry-run uses canonical rawmemory/raw-memory repo URL
     res_default = subprocess.run(
         ["bash", str(script), "--dry-run"],
         text=True,
@@ -827,8 +827,8 @@ def test_p1_24_install_beta_unified_repo_url_derived_mv3_and_scoped_fallback(tmp
         check=True,
         timeout=15,
     )
-    assert "github.com/rawmemory/context-instrumentality-project/releases/download/" in res_default.stdout
-    assert "github.com/rawmemory/raw-memory/releases/" not in res_default.stdout
+    assert "github.com/rawmemory/raw-memory/releases/download/" in res_default.stdout
+    assert "github.com/rawmemory/context-instrumentality-project/releases/" not in res_default.stdout
 
     # 2. --tag derives MV3 filename from SemVer core
     res_tag = subprocess.run(
@@ -838,7 +838,7 @@ def test_p1_24_install_beta_unified_repo_url_derived_mv3_and_scoped_fallback(tmp
         check=True,
         timeout=15,
     )
-    assert "github.com/rawmemory/context-instrumentality-project/releases/download/v0.9.0-beta.2" in res_tag.stdout
+    assert "github.com/rawmemory/raw-memory/releases/download/v0.9.0-beta.2" in res_tag.stdout
     assert "context_instrumentality-0.9.0b2-py3-none-any.whl" in res_tag.stdout
     assert "read-for-agent-mv3-v0.9.0.zip" in res_tag.stdout
 

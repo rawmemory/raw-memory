@@ -38,9 +38,9 @@ semantic = [
 
 [project.urls]
 Homepage = "https://rawmemory.app"
-Repository = "https://github.com/rawmemory/context-instrumentality-project"
-Issues = "https://github.com/rawmemory/context-instrumentality-project/issues"
-Documentation = "https://github.com/rawmemory/context-instrumentality-project#readme"
+Repository = "https://github.com/rawmemory/raw-memory"
+Issues = "https://github.com/rawmemory/raw-memory/issues"
+Documentation = "https://github.com/rawmemory/raw-memory#readme"
 
 [project.scripts]
 raw-memory = "context_hub.cli:main"
