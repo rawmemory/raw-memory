@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import math
 import os
 import re
 import sqlite3
 import stat
+import subprocess
 import time
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import atomic_write_json
 from context_hub.models import RawEventIn
+from context_hub.store import HubStoreError
 
 from ..runtime import (
     CheckpointBackend,
@@ -38,11 +43,39 @@ from .parsers import (
 )
 
 _CODEX_SESSION_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
-_CAPTURE_ERRORS = (OSError, ValueError, TypeError, AttributeError, HTTPException, sqlite3.Error)
+_CAPTURE_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    HTTPException,
+    sqlite3.Error,
+    subprocess.SubprocessError,
+)
 
 DEFAULT_MAX_CYCLE_SECONDS: float = 20.0
 DEFAULT_MAX_BYTES_PER_CYCLE: int = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_FILES_PER_CYCLE: int | None = None
+DEFAULT_CHECKPOINT_GC_INTERVAL_SECONDS: float = 86_400.0  # once per 24h
+DEFAULT_CHECKPOINT_GC_MIN_AGE_DAYS: float = 30.0
+DEFAULT_CHECKPOINT_GC_BATCH_SIZE: int = 500
+_CHECKPOINT_GC_MARKER_FILENAME = "ai_chat_checkpoint_gc.json"
+# Only prune checkpoints whose `source_key` stores an explicit filesystem path.
+# Hashed opt-in desktop stores (`grok-bot`, `zcode`, `qwen-work`) are never path-probed.
+_PATH_BACKED_CHECKPOINT_PREFIXES = frozenset(
+    {
+        "antigravity",
+        "antigravity_cli",
+        "codex",
+        "claude",
+        "workbuddy",
+        "qclaw",
+        "deepseek",
+        "cursor",
+        "opencode",
+        "gemini_cli",
+    }
+)
 _UNSET: Any = object()
 
 
@@ -148,6 +181,7 @@ class AIChatSyncReport(SyncReport):
     budget_deferred: int = 0
     bytes_processed: int = 0
     legacy_checkpoints_upgraded: int = 0
+    orphaned_checkpoints_pruned: int = 0
 
     def gap(self, provider: str, reason: str, count: int = 1) -> None:
         if count > 0:
@@ -162,6 +196,7 @@ class AIChatSyncReport(SyncReport):
             "budget_deferred": self.budget_deferred,
             "bytes_processed": self.bytes_processed,
             "legacy_checkpoints_upgraded": self.legacy_checkpoints_upgraded,
+            "orphaned_checkpoints_pruned": self.orphaned_checkpoints_pruned,
             "has_gaps": bool(self.gaps or self.skipped_errors or self.spooled or self.status != "ok"),
         }
 
@@ -412,6 +447,10 @@ class AIChatCollector:
         max_cycle_seconds: float | None = _UNSET,
         max_bytes_per_cycle: int | None = _UNSET,
         max_files_per_cycle: int | None = _UNSET,
+        data_dir: Path | None = None,
+        checkpoint_gc_interval_seconds: float = DEFAULT_CHECKPOINT_GC_INTERVAL_SECONDS,
+        checkpoint_gc_min_age_days: float = DEFAULT_CHECKPOINT_GC_MIN_AGE_DAYS,
+        checkpoint_gc_batch_size: int = DEFAULT_CHECKPOINT_GC_BATCH_SIZE,
     ):
         if max_files_per_provider is not None and max_files_per_provider < 0:
             raise ValueError("max_files_per_provider must be >= 0 or None")
@@ -438,6 +477,11 @@ class AIChatCollector:
         self.paths = paths or discover_default_paths()
         self.max_files_per_provider = max_files_per_provider
         self.since_days = since_days
+        self.data_dir = Path(data_dir).expanduser() if data_dir is not None else None
+        self.checkpoint_gc_interval_seconds = max(0.0, float(checkpoint_gc_interval_seconds))
+        self.checkpoint_gc_min_age_days = max(0.0, float(checkpoint_gc_min_age_days))
+        self.checkpoint_gc_batch_size = max(1, int(checkpoint_gc_batch_size))
+        self._last_gc_at_ms: int | None = None
 
     def _cutoff_ns(self) -> int | None:
         if self.since_days is None:
@@ -1568,6 +1612,164 @@ class AIChatCollector:
             if reason == "malformed_records":
                 report.skipped_errors += count
 
+    @staticmethod
+    def _extract_checkpoint_file_path(source_key: str) -> Path | None:
+        """Extract an absolute filesystem path from a path-backed `ai_chat` checkpoint key."""
+        prefix, sep, raw_path = source_key.partition(":")
+        if not sep or prefix not in _PATH_BACKED_CHECKPOINT_PREFIXES:
+            return None
+        if not raw_path or "\x00" in raw_path or not os.path.isabs(raw_path):
+            return None
+        return Path(raw_path)
+
+    @staticmethod
+    def _is_path_definitively_missing(path: Path) -> bool:
+        """Fail-safe read-only existence check.
+
+        Returns True ONLY on `ENOENT`/`ENOTDIR` for a mounted filesystem (never on
+        `EACCES`/`EPERM`/TCC errors or unmounted `/Volumes/<name>` external drives).
+        """
+        raw = str(path)
+        if raw.startswith("/Volumes/"):
+            parts = Path(raw).parts
+            if len(parts) >= 3:
+                vol_mount = Path(parts[0]) / parts[1] / parts[2]
+                try:
+                    if not vol_mount.is_dir():
+                        return False
+                except OSError:
+                    return False
+        try:
+            os.lstat(path)
+            return False
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            return False
+
+    def _resolve_gc_marker_path(self, checkpoints: CheckpointBackend) -> Path | None:
+        base_dir = self.data_dir
+        if base_dir is None:
+            store = getattr(checkpoints, "store", None)
+            if store is not None:
+                if getattr(store, "read_only", False) or getattr(store, "in_memory", False):
+                    return None
+                base_dir = getattr(store, "data_dir", None)
+        if base_dir is None:
+            db_path = getattr(checkpoints, "db_path", None)
+            if isinstance(db_path, Path):
+                base_dir = db_path.parent
+        if base_dir is None:
+            return None
+        base = Path(base_dir)
+        if base.is_symlink() or not base.is_dir():
+            return None
+        return base / _CHECKPOINT_GC_MARKER_FILENAME
+
+    @staticmethod
+    def _read_gc_marker_ms(marker_path: Path) -> int | None:
+        try:
+            st = os.lstat(marker_path)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            payload = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        raw_ts = payload.get("last_gc_at_ms")
+        if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+            return None
+        ts_int = int(raw_ts)
+        return ts_int if ts_int > 0 else None
+
+    @staticmethod
+    def _write_gc_marker_ms(marker_path: Path, ts_ms: int, pruned: int) -> None:
+        if marker_path.is_symlink():
+            return
+        with contextlib.suppress(OSError):
+            atomic_write_json(
+                marker_path,
+                {"last_gc_at_ms": int(ts_ms), "last_pruned": int(pruned)},
+                mode=0o600,
+            )
+
+    def _maybe_gc_orphaned_checkpoints(
+        self,
+        checkpoints: CheckpointBackend,
+        checkpoint_rows: dict[str, dict[str, Any]] | None,
+        *,
+        active_source_keys: set[str],
+        now_epoch_ms: int | None = None,
+    ) -> int:
+        """Periodically prune old (`>30d`) orphaned `ai_chat` checkpoints whose files no longer exist.
+
+        Runs at most once per `checkpoint_gc_interval_seconds` (default 24h) tracked by an
+        atomic marker file + in-memory timestamp, bounded to `checkpoint_gc_batch_size` rows
+        per run, using read-only `os.lstat` checks so active, recent, hashed, or unreadable
+        files are never pruned.
+        """
+        if not checkpoint_rows:
+            return 0
+        delete_many = getattr(checkpoints, "delete_many", None)
+        if not callable(delete_many):
+            return 0
+        store = getattr(checkpoints, "store", None)
+        if store is not None and getattr(store, "read_only", False):
+            return 0
+
+        now_ms_val = int(now_epoch_ms if now_epoch_ms is not None else time.time() * 1000)
+        interval_ms = int(self.checkpoint_gc_interval_seconds * 1000)
+        if self._last_gc_at_ms is not None and (now_ms_val - self._last_gc_at_ms) < interval_ms:
+            return 0
+
+        marker_path = self._resolve_gc_marker_path(checkpoints)
+        if marker_path is not None:
+            marker_ts = self._read_gc_marker_ms(marker_path)
+            if marker_ts is not None and (now_ms_val - marker_ts) < interval_ms:
+                self._last_gc_at_ms = marker_ts
+                return 0
+
+        min_age_ms = int(self.checkpoint_gc_min_age_days * 86_400 * 1000)
+        candidates: list[tuple[int, str, Path]] = []
+        for source_key, row in checkpoint_rows.items():
+            if source_key in active_source_keys:
+                continue
+            raw_updated = row.get("updated_at")
+            if isinstance(raw_updated, bool) or not isinstance(raw_updated, (int, float)):
+                continue
+            updated_at = int(raw_updated)
+            if updated_at <= 0 or (now_ms_val - updated_at) <= min_age_ms:
+                continue
+            file_path = self._extract_checkpoint_file_path(source_key)
+            if file_path is None:
+                continue
+            candidates.append((updated_at, source_key, file_path))
+
+        # Prune oldest stale checkpoints first under a bounded probe + delete budget.
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        max_probes = max(10_000, self.checkpoint_gc_batch_size * 10)
+        to_delete: list[str] = []
+        for _updated_at, source_key, file_path in candidates[:max_probes]:
+            if len(to_delete) >= self.checkpoint_gc_batch_size:
+                break
+            if self._is_path_definitively_missing(file_path):
+                to_delete.append(source_key)
+
+        deleted = 0
+        if to_delete:
+            try:
+                deleted = int(delete_many(self.name, to_delete))
+            except (OSError, sqlite3.Error, HubStoreError):
+                return 0
+            for key in to_delete:
+                checkpoint_rows.pop(key, None)
+
+        self._last_gc_at_ms = now_ms_val
+        if marker_path is not None:
+            self._write_gc_marker_ms(marker_path, now_ms_val, deleted)
+        return deleted
+
     def sync(
         self,
         sink: HubSink,
@@ -1722,6 +1924,23 @@ class AIChatCollector:
 
         # Process globally newest-first (`mtime DESC`) with deterministic tie-breaking.
         work_queue.sort(key=lambda item: (-item[0], item[1], item[2]))
+        active_source_keys: set[str] = set()
+        for _mtime_ns, _rank, _key, item in work_queue:
+            kind = item[0]
+            if kind == "antigravity":
+                active_source_keys.add(f"{item[1]}:{item[4]}")
+            elif kind == "codex":
+                active_source_keys.add(f"codex:{item[1]}")
+            elif kind == "claude":
+                active_source_keys.add(f"claude:{item[1]}")
+            elif kind == "wb_qclaw":
+                active_source_keys.add(f"{item[1]}:{item[2]}")
+            elif kind == "deepseek":
+                active_source_keys.add(f"deepseek:{item[1]}")
+            elif kind == "sqlite_db":
+                active_source_keys.add(f"{item[1]}:{item[2]}")
+            elif kind == "gemini_cli":
+                active_source_keys.add(f"gemini_cli:{item[1]}")
 
         for idx, (_mtime_ns, _rank, _key, item) in enumerate(work_queue):
             if cp_cache is None and cp_stats is None and budget.exhausted():
@@ -1858,6 +2077,15 @@ class AIChatCollector:
                     report.gap(provider, "read_or_delivery_error")
                     report.errors.append(f"{provider}: {type(exc).__name__}")
 
+        try:
+            report.orphaned_checkpoints_pruned = self._maybe_gc_orphaned_checkpoints(
+                checkpoints,
+                cp_stats if cp_stats is not None else cp_cache,
+                active_source_keys=active_source_keys,
+            )
+        except Exception:  # noqa: BLE001
+            report.orphaned_checkpoints_pruned = 0
+
         report.budget_deferred = budget.deferred
         report.bytes_processed = budget.bytes_processed
         if report.skipped_errors:
@@ -1871,6 +2099,8 @@ class AIChatCollector:
             watermark_parts.append(f"deferred={report.budget_deferred}")
         if report.legacy_checkpoints_upgraded:
             watermark_parts.append(f"upgraded={report.legacy_checkpoints_upgraded}")
+        if report.orphaned_checkpoints_pruned:
+            watermark_parts.append(f"pruned_checkpoints={report.orphaned_checkpoints_pruned}")
         report.watermark = ",".join(watermark_parts)
         report.message = f"AI chat sync ({summary}); skipped_errors={report.skipped_errors}"
         if report.budget_deferred:

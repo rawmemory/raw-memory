@@ -18,10 +18,12 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -31,7 +33,7 @@ from typing import Any, Protocol
 
 from context_hub.atomic_io import atomic_write_text, exclusive_file_lock
 from context_hub.models import CollectorStatusIn, RawEventIn, now_ms
-from context_hub.store import HubStore, HubStoreError
+from context_hub.store import HubStore
 
 from .registry import is_builtin_module_enabled
 
@@ -346,6 +348,26 @@ class HubCheckpointStore:
             cursor=cursor,
         )
 
+    def delete_many(self, collector: str, source_keys: list[str]) -> int:
+        """Delete a bounded batch of checkpoints for `collector` without modifying `HubStore` schema."""
+        if getattr(self.store, "read_only", False):
+            return 0
+        keys = [k for k in dict.fromkeys(source_keys) if isinstance(k, str) and k]
+        if not keys:
+            return 0
+        deleted = 0
+        with self.store._tx(True) as conn:
+            for idx in range(0, len(keys), 200):
+                chunk = keys[idx : idx + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"DELETE FROM collector_checkpoints WHERE collector=? AND source_key IN ({placeholders})",
+                    [collector, *chunk],
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    deleted += int(cur.rowcount)
+        return deleted
+
 
 class StandaloneCheckpointStore:
     """Standalone SQLite checkpoint store for remote/HTTP-mode collectors."""
@@ -471,6 +493,28 @@ class StandaloneCheckpointStore:
             out = dict(row)
             out["cursor"] = json.loads(out.pop("cursor_json") or "{}")
             return out
+        finally:
+            conn.close()
+
+    def delete_many(self, collector: str, source_keys: list[str]) -> int:
+        """Delete a bounded batch of checkpoints for `collector` from the standalone SQLite store."""
+        keys = [k for k in dict.fromkeys(source_keys) if isinstance(k, str) and k]
+        if not keys:
+            return 0
+        deleted = 0
+        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        try:
+            for idx in range(0, len(keys), 200):
+                chunk = keys[idx : idx + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"DELETE FROM collector_checkpoints WHERE collector=? AND source_key IN ({placeholders})",
+                    [collector, *chunk],
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    deleted += int(cur.rowcount)
+            conn.commit()
+            return deleted
         finally:
             conn.close()
 
@@ -763,8 +807,17 @@ def open_readonly_sqlite(path: Path, *, retries: int = 3) -> Iterator[sqlite3.Co
         return
 
 
+_ZSTD_WAIT_TIMEOUT_SECONDS = 10.0
+_ZSTD_KILL_WAIT_TIMEOUT_SECONDS = 2.0
+
+
 @contextmanager
-def open_maybe_zstd(path: Path) -> Iterator[Any]:
+def open_maybe_zstd(
+    path: Path,
+    *,
+    wait_timeout: float = _ZSTD_WAIT_TIMEOUT_SECONDS,
+    kill_timeout: float = _ZSTD_KILL_WAIT_TIMEOUT_SECONDS,
+) -> Iterator[Any]:
     if path.suffix not in {".zst", ".zstd"}:
         with path.open("rb") as fh:
             yield fh
@@ -776,13 +829,29 @@ def open_maybe_zstd(path: Path) -> Iterator[Any]:
         assert proc.stdout is not None
         try:
             yield proc.stdout
-            if proc.wait() != 0:
+            try:
+                rc = proc.wait(timeout=wait_timeout)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=kill_timeout)
+                raise
+            if rc != 0:
                 raise ValueError(f"Incomplete or invalid zstd stream: {path}")
         finally:
-            proc.stdout.close()
+            with suppress(OSError):
+                proc.stdout.close()
             if proc.poll() is None:
-                proc.terminate()
-            proc.wait()
+                with suppress(OSError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=kill_timeout)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        proc.kill()
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=kill_timeout)
 
 
 @dataclass
@@ -928,6 +997,11 @@ class Collector(Protocol):
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport: ...
 
 
+_REPORT_STATUS_ERROR_LAST_LOG: dict[str, float] = {}
+_REPORT_STATUS_ERROR_COOLDOWN_SECONDS = 300.0
+WATCH_HISTORY_MAXLEN = 64
+
+
 def run_collector(
     collector: Collector,
     sink: HubSink,
@@ -967,7 +1041,7 @@ def run_collector(
             report.status = "degraded"
             detail = f"spooled {report.spooled} events offline" if report.spooled else "offline delivery pending"
             report.message = f"{report.message}; {detail}".strip("; ")
-    except (OSError, ValueError, HTTPException, HubStoreError, sqlite3.Error) as exc:
+    except Exception as exc:  # noqa: BLE001
         from context_hub.diagnostics_log import compact_traceback_frames
 
         report = SyncReport(
@@ -981,16 +1055,28 @@ def run_collector(
             error_frames=compact_traceback_frames(exc, max_frames=16, scrub=True),
         )
 
-    sink.report_status(
-        CollectorStatusIn(
-            collector=collector.name,
-            source=collector.source,  # type: ignore[arg-type]
-            status=report.status,  # type: ignore[arg-type]
-            items_synced=report.created + report.updated,
-            watermark=report.watermark,
-            message=report.message or f"created={report.created}, updated={report.updated}, existing={report.existing}, errors={report.skipped_errors}",
+    try:
+        sink.report_status(
+            CollectorStatusIn(
+                collector=collector.name,
+                source=collector.source,  # type: ignore[arg-type]
+                status=report.status,  # type: ignore[arg-type]
+                items_synced=report.created + report.updated,
+                watermark=report.watermark,
+                message=report.message or f"created={report.created}, updated={report.updated}, existing={report.existing}, errors={report.skipped_errors}",
+            )
         )
-    )
+    except Exception as exc:  # noqa: BLE001
+        now_mono = time.monotonic()
+        last_logged = _REPORT_STATUS_ERROR_LAST_LOG.get(collector.name)
+        if last_logged is None or (now_mono - last_logged) >= _REPORT_STATUS_ERROR_COOLDOWN_SECONDS:
+            _REPORT_STATUS_ERROR_LAST_LOG[collector.name] = now_mono
+            with suppress(OSError):
+                print(
+                    f"[collector:{collector.name}] report_status skipped ({type(exc).__name__})",
+                    file=sys.stderr,
+                    flush=True,
+                )
     return report
 
 
@@ -1030,7 +1116,11 @@ def watch_collectors(
         # Running inside a non-main thread (e.g. test harness)
         old_int = old_term = None
 
-    history: list[list[SyncReport]] = []
+    # Bound in-memory tick history in continuous daemon mode (`max_ticks is None`) so
+    # long-lived watchers never accumulate unbounded SyncReport/traceback objects in RAM.
+    history: list[list[SyncReport]] | deque[list[SyncReport]] = (
+        [] if max_ticks is not None else deque(maxlen=WATCH_HISTORY_MAXLEN)
+    )
     ticks = 0
     fast_step = max(1.0, fast_interval_seconds)
     try:
@@ -1090,4 +1180,4 @@ def watch_collectors(
             signal.signal(signal.SIGINT, old_int)
         if old_term is not None:
             signal.signal(signal.SIGTERM, old_term)
-    return history
+    return list(history)
