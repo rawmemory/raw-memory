@@ -121,6 +121,7 @@ from .agent_connect import (
     uninstall_agent_mcp,
 )
 from .app_update import check_app_update, dismiss_app_update
+from .bundled_connectors import BUNDLED_SOURCES
 from .bundled_connectors_router import register_bundled_connectors
 from .bundled_scope import ScopeError
 from .plugin_conformance import verify_plugin_conformance
@@ -11938,6 +11939,7 @@ def build_channels_and_vault_router(
         )
         return {
             "plugins_dir": str(plugin_mgr.plugins_dir),
+            "bundled_sources": BUNDLED_SOURCES,
             "workbench_url": _resolve_workbench_url(request),
             "ingest_endpoint": f"{_resolve_workbench_url(request)}/api/v2/events/batch",
             "builtin_modules": builtin_modules,

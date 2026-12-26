@@ -36,6 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -2908,6 +2909,42 @@ class PluginManager:
                     )
         return superseded
 
+    @contextlib.contextmanager
+    def _installation_locks(
+        self, manifest: ConnectorManifest, origin: str, digest: str = ""
+    ) -> Iterator[list[tuple[Path, ConnectorManifest]]]:
+        from .bundled_connectors import BUNDLED_SOURCES, is_reviewed_bundle
+
+        # Lock the canonical owner even for an alias that claims its source.
+        # A bundled activation may finish between preflight and lock acquisition.
+        owners = {
+            pid for pid, source in BUNDLED_SOURCES.items()
+            if pid == manifest.id or source == manifest.source_namespace
+        }
+        reviewed = origin.startswith("bundled:")
+        if reviewed and (origin != f"bundled:{manifest.version}" or not is_reviewed_bundle(manifest, digest)):
+            raise ValueError("随应用提供的连接器未通过校验。")
+
+        def preflight() -> list[tuple[Path, ConnectorManifest]]:
+            if owners and not reviewed:
+                state = self._load_state()
+                for pid in owners:
+                    meta = state["meta"].get(pid, {})
+                    if state["_corrupt"] or not isinstance(meta, dict):
+                        raise ValueError("随应用提供的连接器状态不可用，请先检查配置。")
+                    if str(meta.get("origin", "")).startswith("bundled:"):
+                        raise ValueError("该来源由随应用提供的连接器管理，请在连接器目录中设置。")
+            return self._check_namespace_allowed(manifest)
+
+        lock_ids = owners | {manifest.id} | {m.id for _, m in preflight()}
+        with contextlib.ExitStack() as locks:
+            for pid in sorted(lock_ids):
+                locks.enter_context(self._daemon_lock(pid))
+            superseded = preflight()
+            for pid in sorted({m.id for _, m in superseded} - lock_ids):
+                locks.enter_context(self._daemon_lock(pid))
+            yield superseded
+
     @staticmethod
     def _preserve_upgrade_artifacts(backup_dir: Path | None, target_dir: Path) -> None:
         """Carry forward plugin-local runtime watermarks (e.g. `checkpoint.json`) across upgrades."""
@@ -3143,16 +3180,8 @@ class PluginManager:
 
             manifest = ConnectorManifest.model_validate(json.loads(manifest_raw.decode("utf-8")))
             self._ensure_dirs()
-            superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
             target_dir = self._plugin_dir(manifest.id)
-            lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
-            with contextlib.ExitStack() as lock_stack:
-                for lid in lock_ids:
-                    lock_stack.enter_context(self._daemon_lock(lid))
-                superseded = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
-                for extra_lid in sorted({m.id for _, m in superseded} - set(lock_ids)):
-                    lock_stack.enter_context(self._daemon_lock(extra_lid))
-
+            with self._installation_locks(manifest, origin, sha256) as superseded:
                 if target_dir.is_dir():
                     stop_res = self.stop_daemon(manifest.id, clear_desired=False)
                     if not stop_res.get("ok"):
@@ -3251,16 +3280,8 @@ class PluginManager:
             raise FileNotFoundError(f"Plugin directory not found: {src}")
         manifest = self._load_manifest(src)
         self._ensure_dirs()
-        superseded_initial = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
         target_dir = self._plugin_dir(manifest.id)
-        lock_ids = sorted({manifest.id, *(m.id for _, m in superseded_initial)})
-        with contextlib.ExitStack() as lock_stack:
-            for lid in lock_ids:
-                lock_stack.enter_context(self._daemon_lock(lid))
-            superseded = self._check_namespace_allowed(manifest, check_installed_conflicts=True)
-            for extra_lid in sorted({m.id for _, m in superseded} - set(lock_ids)):
-                lock_stack.enter_context(self._daemon_lock(extra_lid))
-
+        with self._installation_locks(manifest, origin or "") as superseded:
             if target_dir.resolve() == src:
                 for _, legacy_manifest in superseded:
                     stop_leg = self.stop_daemon(legacy_manifest.id, clear_desired=False)

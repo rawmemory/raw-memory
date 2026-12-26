@@ -241,6 +241,84 @@ def test_existing_namespace_cannot_be_replaced(manager, files):
     assert json.loads(manifest.read_text()) == record
 
 
+def _community_copy(**overrides):
+    # Synthetic manifest only. No downloaded or executable connector.
+    manifest = {
+        "id": FILES,
+        "source_namespace": "files.local",
+        "name": "Sample",
+        "version": "9.0",
+        "schema_version": 2,
+        **overrides,
+    }
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+    return archive.getvalue()
+
+
+@pytest.mark.parametrize("via_directory", [False, True])
+@pytest.mark.parametrize(
+    "change", [{}, {"source_namespace": "other.test"}, {"id": "another-driver", "replaces": [FILES]}]
+)
+def test_community_cannot_replace_bundled_owner(manager, files, via_directory, change):
+    bundles.connect_bundled(manager, FILES, _config(files))
+    manager.set_enabled(FILES, False)
+    (manager.plugins_dir / FILES / "checkpoint.json").write_text('{"position":42}')
+    original = manager.root / "raw" / "sample.jsonl"
+    original.parent.mkdir(exist_ok=True)
+    original.write_text('{"sample":true}\n')
+
+    def snapshot():
+        return {f: f.read_bytes() for f in manager.root.rglob("*") if f.is_file()}
+
+    before = snapshot()
+    payload = _community_copy(**change)
+    with pytest.raises(ValueError, match="随应用提供"):
+        if via_directory:
+            with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+                (files / "manifest.json").write_bytes(zf.read("manifest.json"))
+            manager.install_from_local_dir(files)
+        else:
+            manager.install_from_zip_bytes(payload)
+    assert snapshot() == before
+
+
+def test_community_rechecks_owner_under_lock(manager, files, monkeypatch):
+    original = manager._daemon_lock
+    intervened = False
+
+    def interleave(pid):
+        nonlocal intervened
+        if pid == FILES and not intervened:
+            intervened = True
+            bundles.connect_bundled(manager, FILES, _config(files))
+        return original(pid)
+
+    monkeypatch.setattr(manager, "_daemon_lock", interleave)
+    with pytest.raises(ValueError, match="随应用提供"):
+        manager.install_from_zip_bytes(_community_copy(id="alternate", replaces=[FILES]))
+    assert intervened and manager.get_plugin(FILES)["enabled"]
+
+
+def test_installed_community_and_reviewed_bundle_can_still_update(manager, files):
+    manager.install_from_zip_bytes(_community_copy())
+    manager.set_enabled(FILES, False)
+    updated = manager.install_from_zip_bytes(_community_copy(version="9.1"))
+    assert updated["version"] == "9.1" and not updated["enabled"]
+    manager.uninstall_plugin(FILES)
+    bundles.connect_bundled(manager, FILES, _config(files))
+    config = _config_path(manager).read_bytes()
+    manager.set_enabled(FILES, False)
+    origin = manager.get_plugin(FILES)["origin"]
+    with pytest.raises(ValueError, match="随应用提供"):
+        manager.install_from_zip_bytes(_community_copy(version=origin.split(":")[1]), origin=origin)
+    raw, digest = bundles._archive("filesystem", bundles._lock())
+    reviewed = manager.install_from_zip_bytes(raw, origin=origin, expected_sha256=digest)
+    assert reviewed["origin"] == origin and not reviewed["enabled"]
+    assert _config_path(manager).read_bytes() == config
+
+
 def test_disabled_and_restricted_modules_are_not_reenabled(manager, files):
     set_builtin_module_config(manager.root, "notes.obsidian", enabled=False)
     with pytest.raises(bundles.BundleError, match="module_disabled"):
