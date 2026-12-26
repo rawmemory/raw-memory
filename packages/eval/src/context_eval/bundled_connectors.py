@@ -116,6 +116,11 @@ _LABELS = {
 }
 
 
+# Available even when a package is temporarily unreadable. Do not derive this
+# ownership index from a community catalog or an installed manifest.
+BUNDLED_SOURCES = {scope.PREFIX + slug: info[1] for slug, info in _LABELS.items()}
+
+
 class BundleError(Exception):
     def __init__(self, code: str, status: int = 409, field: str = ""):
         super().__init__(code)
@@ -217,6 +222,15 @@ def _archive(slug: str, lock: dict) -> tuple[bytes, str]:
     if _digest(blob) != digest:
         raise BundleError("bundle_invalid", 503)
     return blob, digest
+
+
+def is_reviewed_bundle(manifest: ConnectorManifest, digest: str) -> bool:
+    if not digest or BUNDLED_SOURCES.get(manifest.id) != manifest.source_namespace:
+        return False
+    try:
+        return digest == _lock()["packages"][manifest.id.removeprefix(scope.PREFIX)]
+    except BundleError:
+        return False
 
 
 def _installed(manager: PluginManager) -> dict[str, set[str]]:

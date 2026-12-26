@@ -2421,12 +2421,17 @@ async function _loadBundledCatalog() {
   const seq = _apNextSeq("bundledCatalog");
   STATE.bundledCatalog = { loading: true, items: STATE.bundledCatalog?.items || [] };
   let items = null;
+  let unsupported = false;
   try {
     const data = await _apFetchJson("/api/plugins/bundled", { maxRetries: 0 });
     if (Array.isArray(data?.items)) items = data.items.filter(x => x && x.id && x.source_namespace && !x.separate_extension);
-  } catch (_) {}
+  } catch (err) {
+    // Only an older Hub without either capability should use the whole legacy catalog.
+    unsupported = (err?.status === 404 || err?.status === 405) &&
+      !STATE.plugins?.bundled_sources && !STATE.bundledCatalog?.items?.length;
+  }
   if (!_apIsLatestSeq("bundledCatalog", seq)) return;
-  STATE.bundledCatalog = { items: items || [], failed: items === null };
+  STATE.bundledCatalog = { items: items || [], failed: items === null && !unsupported, unsupported };
   if (STATE.tab === "plugins") renderPlugins();
 }
 
@@ -2908,8 +2913,24 @@ function _collectUnifiedConnectors() {
     : {};
   const installedById = {};
   installedPlugins.forEach(p => { installedById[p.id] = p; });
+  // Package details can arrive after subscriptions or be unavailable. Reserve
+  // installed and shipped identities before offering any marketplace action.
+  const catalog = STATE.bundledCatalog;
+  const reserved = new Map(Object.entries(STATE.plugins?.bundled_sources || {}));
+  for (const b of catalog?.items || []) reserved.set(b.id, b.source_namespace);
+  const sources = new Set(reserved.values());
+  const unresolved = !reserved.size && (catalog?.loading || catalog?.failed);
   const marketById = {};
-  _collectMarketplaceItems().forEach(cp => { marketById[cp.id] = cp; });
+  _collectMarketplaceItems().forEach(cp => {
+    const id = String(cp.id).trim().toLowerCase();
+    const ns = String(cp.source_namespace || "").trim().toLowerCase();
+    const local = installedById[id];
+    if (local) {
+      // Keep existing independently installed extensions updatable.
+      if (String(local.origin || "").startsWith("bundled:") || (ns && local.source_namespace !== ns)) return;
+    } else if (reserved.has(id) || sources.has(ns) || (unresolved && !cp.separate_extension)) return;
+    marketById[cp.id] = cp;
+  });
 
   const out = [];
   const builtinOfficialSources = new Set();
@@ -3009,6 +3030,7 @@ function _collectUnifiedConnectors() {
   const communityIds = Array.from(new Set([...Object.keys(installedById), ...Object.keys(marketById)]));
   communityIds.forEach(pid => {
     const inst = installedById[pid] || null;
+    if (String(inst?.origin || "").startsWith("bundled:") && !catalog?.items?.some(b => b.id === pid)) return;
     const mkt = marketById[pid] || null;
     const base = inst || mkt;
     if (!base) return;
@@ -3950,6 +3972,12 @@ function renderPlugins() {
 
           if (!filtered.length) {
             if (separateOnly && !hasSecondaryFilter) return `<div class="empty md-surface-card">尚未添加独立扩展。请通过「管理源 / 手动安装」选择可信来源。</div>`;
+            if (originFlt === "community" && regs.length && !hasSecondaryFilter && !regErrors.length) {
+              if (STATE.bundledCatalog?.loading || STATE.bundledCatalog?.failed) return "";
+              if (connectors.some(item => item.separate_extension)) {
+                return `<div class="empty md-surface-card">常规连接器请在「全部」中查看。单独安装的扩展请切换到「独立扩展」。</div>`;
+              }
+            }
             return `<div class="empty md-surface-card"><div>${originFlt === "community" && !regs.length ? "当前尚未订阅社区连接器目录源。" : "没有找到匹配的连接器，试试切换「全部 / 官方 / 社区」筛选或清空关键词。"}</div>${originFlt === "community" && !regs.length && suggestedBtnsHtml ? `<div style="display:flex;justify-content:center;margin-top:8px;">${suggestedBtnsHtml}</div>` : ""}</div>`;
           }
           const sections = [];
@@ -3988,7 +4016,7 @@ function renderPlugins() {
                     <span class="origin-badge community">${separateOnly ? "单独安装" : "社区"}</span>
                     <span class="chip tnum">${fmtNum(communityItems.length)}</span>
                   </div>
-                  <div class="pl-section-sub">社区独立维护的连接器。启用前请核对来源和采集范围，手动连接的本机 Agent 可使用新记录。</div>
+                  <div class="pl-section-sub">${separateOnly ? "独立扩展由社区维护。请核对当前版本的采集范围和助手访问权限。" : "社区独立维护的连接器。启用前请核对来源和采集范围，手动连接的本机 Agent 可使用新记录。"}</div>
                 </div>
                 <div class="agent-grid">${communityItems.map(renderCard).join("")}</div>
               </section>

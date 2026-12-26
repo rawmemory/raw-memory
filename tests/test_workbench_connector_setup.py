@@ -37,7 +37,11 @@ def test_bundled_mount_and_owner_workbench_refresh(tmp_path):
         assert client.post(connect, json={"config": payload["config"]}).status_code == 400
         assert client.post(connect, json={"confirm": True, "config": {}}).status_code == 422
         assert source() == connector
-        assert not client.get("/api/plugins").json()["plugins"]
+        inventory = client.get("/api/plugins").json()
+        assert not inventory["plugins"]
+        assert inventory["bundled_sources"] == {
+            item["id"]: item["source_namespace"] for item in client.get(endpoint).json()["items"]
+        }
         result = client.post(connect, json=payload)
         assert result.status_code == 200 and result.json()["enabled"]
         assert source()["installed"] and source()["enabled"]
@@ -88,11 +92,13 @@ const sample = items.find(x=>x.source_namespace==="files.local");
 const plugins = {plugins:[],registries:[registry],builtin_modules:items.filter(x=>x.builtin).map(x=>({
   source:x.source_namespace,product_name:x.name,toggleable:true,builtin_official:true,enabled:true
 }))};
-const STATE = {tab:"plugins",plugins,pluginRegistryCatalogs:{fixture:{plugins:[separate,
-  {...sample,download_url:"https://example.invalid/do-not-install",version:"99.0"}]}}};
+plugins.bundled_sources = Object.fromEntries(items.map(x=>[x.id,x.source_namespace]));
+const duplicate = {...sample,description:"obsolete text",download_url:"https://example.invalid/do-not-install",version:"99.0"};
+const market = [separate,duplicate,{...duplicate,id:"different-name"}];
+const STATE = {tab:"plugins",plugins,pluginRegistryCatalogs:{fixture:{plugins:market}}};
 const requests = [], notices = [];
 const response = (data,ok=true)=>({ok,json:async()=>data});
-let mode = "reject";
+let mode = "reject", catalogStatus = 200;
 const env = {console, document, Element,window:dom.window, STATE,CHANNEL_ORDER:[], setTimeout,clearTimeout,
   patchInnerHtmlPreservingState:(el,h)=>{el.innerHTML=h;},
   fmtNum:String,esc:s=>String(s).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),
@@ -101,7 +107,7 @@ const env = {console, document, Element,window:dom.window, STATE,CHANNEL_ORDER:[
   fetch:async(url,opts={})=>{
     const body=opts.body && JSON.parse(opts.body);
     requests.push([url,body]);
-    if(url==="/api/plugins/bundled") return response({items});
+    if(url==="/api/plugins/bundled") return catalogStatus===200 ? response({items}) : {ok:false,status:catalogStatus};
     if(url==="/api/plugins") return response(plugins);
     if(url==="/api/plugins/bundled/"+sample.id+"/connect"){
       if(mode==="reject")return response({detail:{code:"invalid_scope",field:"watch_paths",extra:"SENSITIVE"}},false);
@@ -129,6 +135,8 @@ const action=(a,id)=>one('[data-pl-action="'+a+'"]'+(id?'[data-plugin-id="'+id+'
 const field=k=>one('[data-scope-key="'+k+'"]');
 (async()=>{
   env.renderPlugins();
+  assert.equal(action("install-plugin-url"),null);
+  assert.ok(!document.body.textContent.includes("obsolete text"));
   await turn();
   assert.ok(!document.body.textContent.includes("Independent"));
   assert.equal(all("[data-pl-action=bundle-setup]").length,items.filter(i=>i.available).length);
@@ -147,6 +155,8 @@ const field=k=>one('[data-scope-key="'+k+'"]');
   assert.deepEqual(requests.map(r=>r[0]),["/api/plugins/bundled"]);
   one('[data-origin="separate"]').click();
   assert.ok(document.body.textContent.includes("Independent"));
+  assert.ok(document.body.textContent.includes("当前版本的采集范围和助手访问权限"));
+  assert.ok(!document.body.textContent.includes("手动连接的本机 Agent 可使用新记录"));
   assert.equal(one("[data-pl-section=bundled]"),null);
   assert.ok(action("install-plugin-url"));
   one('[data-origin="all"]').click();
@@ -214,6 +224,50 @@ const field=k=>one('[data-scope-key="'+k+'"]');
   env.renderPlugins();
   assert.ok(!document.body.textContent.includes("Independent"));
   assert.equal(STATE.pluginOriginFilter,"all");
+  one('[data-origin="community"]').click();
+  assert.ok(one(".empty").textContent.includes("独立扩展"));
+  one('[data-origin="all"]').click();
+
+  // Reload with a live subscription and the local driver already connected.
+  // Unrelated plugins stay available even if the detailed package catalog fails.
+  const other={...duplicate,id:"unrelated",name:"Extra",description:"Extra",source_namespace:"other.sample",
+    download_url:"https://example.invalid/extra.zip"};
+  market.push(other,{...duplicate,id:items.find(i=>i.source_namespace==="tasks.things").id,
+    source_namespace:"unexpected.change"});
+  function checkChoices(){
+    assert.deepEqual(all('[data-pl-action="install-plugin-url"]').map(b=>b.dataset.url),[other.download_url]);
+    assert.ok(!document.body.textContent.includes("obsolete text"));
+  }
+  for(const status of [503,404]){
+    catalogStatus=status;
+    STATE.bundledCatalog=null;
+    env.renderPlugins();
+    checkChoices();
+    await turn();
+    checkChoices();
+    one('[data-origin="separate"]').click();
+    assert.equal(action("install-plugin-url").dataset.url,separate.download_url);
+    one('[data-origin="all"]').click();
+    catalogStatus=200;
+    action("retry-bundled").click();
+    checkChoices();
+    await turn();
+    checkChoices();
+    assert.equal(one(".pl-catalog-warning"),null);
+  }
+  // A community installation predating the built-ins retains its own update path.
+  plugins.plugins[0]={...plugins.plugins[0], origin:"upload:test",version:"1.0"};
+  env.renderPlugins();
+  assert.ok(all('[data-pl-action="install-plugin-url"]').some(b=>b.dataset.url===duplicate.download_url));
+  // A legacy server has neither an ownership index nor a bundled endpoint.
+  delete plugins.bundled_sources;
+  plugins.plugins=[];
+  catalogStatus=404;
+  STATE.bundledCatalog=null;
+  env.renderPlugins();
+  await turn();
+  assert.equal(one(".pl-catalog-warning"),null);
+  assert.ok(all('[data-pl-action="install-plugin-url"]').some(b=>b.dataset.url===duplicate.download_url));
   assert.ok(requests.every(r=>r[0].startsWith("/api/plugins") && !/install|sync|action|daemon|enable/.test(r[0])));
   STATE.channels={channels:[{source:"im.extra",is_plugin:true,separate_extension:true},
     {source:"fake",collector_name:"manual"}]};
