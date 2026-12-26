@@ -50,7 +50,10 @@ def test_reminders_and_tasks_never_substitute_for_dated_meetings(hub, source, ki
         assert all(eid not in str(pack) for eid in (created, due, span))
 
     item = _add(hub, "studio", source, "calendar_event", _at(1, 12), _at(1, 13))
-    for query in ("FenGate next meeting", "FenGate meetings tomorrow", "FenGate 明天例会"):
+    for query in (
+        "FenGate next meeting", "FenGate meetings tomorrow", "FenGate 明天例会",
+        "fengate next meeting", "fengate 明天例会",
+    ):
         pack = execute_recall(hub, query=query, max_tokens=4000)
         assert [r["id"] for r in pack["raw_evidence"]] == [item]
         assert [r["id"] for r in pack["live_context"]] == [item]
@@ -80,3 +83,12 @@ def test_ordinary_notes_recaps_and_unparsed_modifiers_keep_normal_search():
               "FenGate meeting summary yesterday", "FenGate tomorrow afternoon meetings",
               "FenGate 明天中午会议", "FenGate 本周四晚会议"):
         assert parse_overview(q, headings, context_at=now_ms()) is None
+
+
+@pytest.mark.parametrize("typed", ["fengate", "gate123", "ivy-hill"])
+def test_dated_schedule_can_reuse_distinctive_spelling_from_exact_visible_heading(typed):
+    titles = ["FenGate · Install", "Gate123 · Calendar", "Ivy-Hill · agenda"]
+    parsed = parse_overview(f"{typed} meetings tomorrow", titles, context_at=now_ms())
+    assert parsed is not None and parsed.meetings_only and parsed.window
+    assert parse_overview("design meetings tomorrow", ["Design · review"], context_at=now_ms()) is None
+    assert parse_overview("design notes", ["DesignDocs · review"], context_at=now_ms()) is None

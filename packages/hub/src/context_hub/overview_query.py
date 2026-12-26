@@ -420,8 +420,18 @@ def parse_overview(
     spelling = re.search(re.escape(name), query, re.IGNORECASE)
     if (
         context_at is not None and not _CONSTRAINT.fullmatch(name)
-        and (not name.isascii() or (spelling and not spelling[0].islower()))
         and any(label.startswith(name) for label in labels)
+        and (
+            not name.isascii() or (spelling and not spelling[0].islower())
+            # Typing a known code in lowercase should not discard its date filter.
+            # A plain phrase like "design notes" still uses ordinary search.
+            or any(
+                heading == name
+                and (word := _IDENTIFIER.match(_project_title(title, text).strip()))
+                and normalize_text(word[1]) == name and _CODE.search(word[1])
+                for heading, title in zip(headings, original, strict=True)
+            )
+        )
     ):
         source = _SOURCE.fullmatch(rest.strip(" ,，。.?？"))
         if source and source.lastgroup:
