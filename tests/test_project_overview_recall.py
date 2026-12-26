@@ -418,6 +418,8 @@ def _write_issue(store, n, key, title, *, stage="in_progress"):
         ("白帆计划", "白帆计划北区", "{}: {} · signoff"),
         ("HarborGrid", "HarborGridPlus", "[{}] {} — rollout"),
         ("林海计划", "林海计划分部", "[{}] {} — 公告"),
+        ("港湾工坊", "港湾工坊北区", "{}: {}"),
+        ("潮汐计划", "潮汐计划分部", "[{}] {}"),
     ],
 )
 def test_issue_relations_keep_named_project_and_exact_ticket_queries(
@@ -450,6 +452,7 @@ def test_issue_relations_keep_named_project_and_exact_ticket_queries(
             assert not pack.get("raw_evidence")
             assert "ev_ticket_1" not in str(pack)
             assert neighbour not in str(pack)
+        assert neighbour not in str(execute_recall(store, query=f"{subject} invoice", max_tokens=4000))
         assert keys("SAIL-13") == {"work_item:SAIL-13"}
     finally:
         store.close()

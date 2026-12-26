@@ -70,8 +70,10 @@ def _project_title(title: str, requested: str) -> str:
     return title
 
 
-def _heading(title: str) -> str:
-    text = normalize_text(title[:72]).strip()
+def project_heading(title: str, requested: str = "") -> str:
+    """Read a visible project label, preserving a directly requested ticket key."""
+    caption = _project_title(title, requested)
+    text = normalize_text(caption[:72]).strip()
     label = _LABEL.match(text)
     if label:
         return label[label.lastindex].strip()
@@ -81,7 +83,11 @@ def _heading(title: str) -> str:
     head = _FIELD.match(text)
     if head:
         return head[1].strip()
-    word = _IDENTIFIER.match(title)
+    # A short board title can consist of the key and a single name.
+    # Do not give an arbitrary sentence in another source this treatment.
+    if caption != title and re.fullmatch(r"[\u3400-\u9fff]{2,20}", text):
+        return text
+    word = _IDENTIFIER.match(caption)
     if word and re.search("[a-z][A-Z]|[A-Za-z][0-9]", word[1]):
         return normalize_text(word[1])
     return ""
@@ -155,8 +161,8 @@ class Overview:
         caption = _project_title(title, self.name)
         if caption != title and not self.mentions(caption):
             return True
+        heading = project_heading(title, self.name)
         title = caption
-        heading = _heading(title)
         if not heading or heading == self.name:
             return False
         if heading.startswith(self.name):
@@ -267,9 +273,9 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
     if not 2 <= len(query) <= 300:
         return None
     text = " ".join(normalize_text(query).split()).strip(".")
-    original = [_project_title(t, text) for t in titles]
-    headings = [_heading(t) for t in original]
-    normalized = [normalize_text(t[:160]) for t in original]
+    original = list(titles)
+    headings = [project_heading(t, text) for t in original]
+    normalized = [normalize_text(_project_title(t, text)[:160]) for t in original]
     labels = {n for n in headings if _valid(n)}
     name = _subject(query, text, labels, normalized)
     if not name:
@@ -296,6 +302,10 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
         clear_name |= f"{name}项目" in text or (
             repeated and (len(name) >= 3 or (bool(rest) and rival))
         )
+        # A named branch still identifies its parent when a topic word
+        # follows it, e.g. a Chinese project name plus "invoice".
+        if rival and len(name) >= 3:
+            clear_name |= any(h.startswith(name) and _BRANCH.match(h[len(name):]) for h in labels)
     field_list = repeated and "、" in rest
     if not status and len(sources) < 2:
         # A single ordinary search word or noun in a heading isn't a project.
