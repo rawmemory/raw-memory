@@ -115,7 +115,9 @@ def test_connector_plugin_protocol_lifecycle_pack_upload_and_registry(tmp_path: 
     installed = r_up.json()["plugin"]
     assert installed["id"] == "rawmemory-connector-demo"
     assert installed["source_namespace"] == "im.demo"
-    assert installed["enabled"] is True
+    assert installed["enabled"] is False
+    enable = client.post("/api/plugins/rawmemory-connector-demo/enable", json={"enabled": True})
+    assert enable.status_code == 200
 
     # 7. Enabled plugin dynamically injects into GET /api/channels/status
     st1 = client.get("/api/channels/status").json()

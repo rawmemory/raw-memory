@@ -451,13 +451,16 @@ def test_privacy_engine_shift_left_defaults_and_unweakened_firewalls() -> None:
     }
     assert privacy.resolve_privacy_tier(normal_window, []) == ("shareable", [])
 
-    # 2. Unknown/external sources STILL fail closed to local_only
+    # 2. Explicit chat imports use the IM channel. Unrecognized channels still fail closed.
     unknown_src = {
         "source": "im.unknown",
         "kind": "message",
         "content": {"title": "DM", "text": "hello"},
         "privacy": {},
     }
+    assert privacy.resolve_privacy_tier(unknown_src, privacy.DEFAULT_CHANNEL_POLICIES)[0] == "shareable"
+    assert "im" in privacy.DEVICE_BOUND_CHANNELS
+    unknown_src["source"] = "unknown.external"
     assert privacy.resolve_privacy_tier(unknown_src, privacy.DEFAULT_CHANNEL_POLICIES)[0] == "local_only"
 
     # 3. PRIVATE_BROWSER_KINDS stay strictly local_only even under high-priority shareable rule

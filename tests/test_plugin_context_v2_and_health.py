@@ -490,7 +490,8 @@ def test_live_working_context_mcp_remote_and_usage_tracking(tmp_path: Path) -> N
     )
     assert is_err is False
     cloud_live_ids = [it["id"] for it in (cloud_payload.get("live_context") or [])]
-    assert ev_cal_up in cloud_live_ids
+    assert ev_pr_open in cloud_live_ids
+    assert ev_cal_up not in cloud_live_ids
     assert ev_cal_priv not in cloud_live_ids
 
     # Usage tracking coverage in get_project_state() and expand(kind="memory")
@@ -1496,7 +1497,7 @@ def test_malformed_consent_cannot_enable_capture_or_grant_history(tmp_path: Path
     archive.write_text("时间,发送者,类型,内容\n2026-11-26 15:00:00,测试,文本,历史标记\n", encoding="utf-8-sig")
     event = parse_chat_export_file(archive)[0]
     sid = event.context["session_id"]
-    assert event.privacy.locked is True and event.privacy.tier == "local_only"
+    assert event.privacy.device_bound and event.privacy.tier == "shareable"
     for malformed in (
         {"ambient_ocr_enabled": "false"}, {"default_allowed_tier": "unknown"},
         {"session_tiers": {sid: False}}, {"allow_sessions": sid}, {"watch_dirs": 23},
@@ -1505,9 +1506,10 @@ def test_malformed_consent_cannot_enable_capture_or_grant_history(tmp_path: Path
         policy = load_chat_allowlist(path)
         assert policy["allow_sessions"] == []
         assert not policy["ambient_ocr_enabled"] and not policy["articles_default_shareable"]
-        assert parse_chat_export_file(archive, allowlist=policy)[0].privacy.tier == "local_only"
+        with pytest.raises(ValueError, match="exclusions"):
+            parse_chat_export_file(archive, allowlist=policy)
     assert list(tmp_path.glob("consent.json.corrupt-*"))
     save_chat_allowlist(path, {"allow_sessions": [sid], "default_allowed_tier": "local_only"})
-    assert parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))[0].privacy.tier == "local_only"
+    assert not parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))
     save_chat_allowlist(path, {"allow_sessions": [sid], "default_allowed_tier": "shareable"})
     assert parse_chat_export_file(archive, allowlist=load_chat_allowlist(path))[0].privacy.tier == "shareable"
