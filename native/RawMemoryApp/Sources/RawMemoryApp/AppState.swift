@@ -350,6 +350,11 @@ final class AppState: ObservableObject {
         periodicCalendarSyncTask?.cancel()
         periodicCalendarSyncTask = nil
         isPeriodicCalendarSyncInFlight = false
+        activeCalendarSyncTask?.cancel()
+        activeCalendarSyncTask = nil
+        activeCalendarSyncInteractive = false
+        updateNoticeClearTask?.cancel()
+        updateNoticeClearTask = nil
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
         if let obs = powerModeObserver {
@@ -654,7 +659,9 @@ final class AppState: ObservableObject {
 
     private func showTransientUpdateNotice(_ message: String) {
         updateNoticeClearTask?.cancel()
+        updateNoticeClearTask = nil
         updateCheckNotice = message
+        guard !isShuttingDown else { return }
         updateNoticeClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard !Task.isCancelled else { return }
