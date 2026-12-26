@@ -361,14 +361,54 @@ const STATE = {
   })(),
 };
 
+let _systemThemeMq = null;
+let _systemThemeMqBound = false;
+
+function _safeMatchMediaDark() {
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: dark)");
+    }
+  } catch (_) {}
+  return null;
+}
+
+function _isEffectiveDarkTheme() {
+  if (STATE.theme === "dark") return true;
+  if (STATE.theme === "light") return false;
+  const mq = _safeMatchMediaDark();
+  return Boolean(mq && mq.matches);
+}
+
+function _bindSystemThemeListener() {
+  if (_systemThemeMqBound) return;
+  const mq = _safeMatchMediaDark();
+  if (!mq) return;
+  const handleSystemThemeChange = () => {
+    if (STATE.theme === "system") {
+      applyTheme();
+    }
+  };
+  if (typeof mq.addEventListener === "function") {
+    mq.addEventListener("change", handleSystemThemeChange);
+    _systemThemeMq = mq;
+    _systemThemeMqBound = true;
+  } else if (typeof mq.addListener === "function") {
+    mq.addListener(handleSystemThemeChange);
+    _systemThemeMq = mq;
+    _systemThemeMqBound = true;
+  }
+}
+
 function applyTheme() {
+  _bindSystemThemeListener();
   const root = document.documentElement;
   if (STATE.theme === "light" || STATE.theme === "dark") {
     root.setAttribute("data-theme", STATE.theme);
   } else {
     root.removeAttribute("data-theme");
   }
-  const isDark = STATE.theme === "dark" || (STATE.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const isDark = _isEffectiveDarkTheme();
   const effective = isDark ? "dark" : "light";
   const btn = document.getElementById("themeBtn");
   if (btn) {
@@ -384,11 +424,162 @@ function applyTheme() {
 }
 
 function cycleTheme() {
-  const isDark = STATE.theme === "dark" || (STATE.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const isDark = _isEffectiveDarkTheme();
   STATE.theme = isDark ? "light" : "dark";
-  localStorage.setItem("rm_theme", STATE.theme);
+  try { localStorage.setItem("rm_theme", STATE.theme); } catch (_) {}
   applyTheme();
   showToast(STATE.theme === "dark" ? "已切换深色模式" : "已切换浅色模式");
+}
+
+_bindSystemThemeListener();
+
+const _FETCH_RETRY_DEFAULT_MAX_DELAY_MS = 3000;
+const _REQ_SEQ_COUNTERS = {};
+
+function _nextReqSeq(key) {
+  const k = String(key || "");
+  _REQ_SEQ_COUNTERS[k] = (_REQ_SEQ_COUNTERS[k] || 0) + 1;
+  return _REQ_SEQ_COUNTERS[k];
+}
+
+function _isLatestReqSeq(key, seq) {
+  return _REQ_SEQ_COUNTERS[String(key || "")] === seq;
+}
+
+function _createAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function _getResponseHeader(res, name) {
+  if (!res || !res.headers) return "";
+  const h = res.headers;
+  if (typeof h.get === "function") {
+    return String(h.get(name) || h.get(String(name).toLowerCase()) || "").trim();
+  }
+  if (typeof h === "object") {
+    const target = String(name).toLowerCase();
+    for (const k of Object.keys(h)) {
+      if (k.toLowerCase() === target) return String(h[k] || "").trim();
+    }
+  }
+  return "";
+}
+
+function _parseRetryAfterMs(res, attempt, maxDelayMs) {
+  const cap = Number.isFinite(maxDelayMs) && maxDelayMs >= 0 ? maxDelayMs : _FETCH_RETRY_DEFAULT_MAX_DELAY_MS;
+  const raw = _getResponseHeader(res, "Retry-After");
+  let baseMs = null;
+  if (raw) {
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) {
+      baseMs = Math.round(secs * 1000);
+    } else {
+      const targetTs = Date.parse(raw);
+      if (Number.isFinite(targetTs)) {
+        baseMs = Math.max(0, targetTs - Date.now());
+      }
+    }
+  }
+  if (baseMs === null) {
+    baseMs = 200 * (attempt + 1);
+  }
+  const clamped = Math.min(cap, Math.max(0, baseMs));
+  if (clamped === 0) return 0;
+  const jitter = Math.floor(Math.random() * Math.min(100, Math.max(20, Math.round(clamped * 0.12))));
+  return Math.min(cap, clamped + jitter);
+}
+
+function _sleepWithSignal(ms, signal) {
+  if (signal && signal.aborted) return Promise.reject(_createAbortError());
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(_createAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function fetchJsonChecked(url, opts) {
+  const rawOpts = (opts && typeof opts === "object") ? opts : {};
+  const {
+    maxRetries,
+    maxRetryDelayMs,
+    ...fetchOpts
+  } = rawOpts;
+  const method = String(fetchOpts.method || "GET").trim().toUpperCase();
+  const isRead = method === "GET" || method === "HEAD";
+  const retryCap = typeof maxRetries === "number" && Number.isFinite(maxRetries)
+    ? Math.max(0, Math.min(3, Math.floor(maxRetries)))
+    : (isRead ? 2 : 1);
+  const delayCap = typeof maxRetryDelayMs === "number" && Number.isFinite(maxRetryDelayMs)
+    ? Math.max(0, Math.min(_FETCH_RETRY_DEFAULT_MAX_DELAY_MS, maxRetryDelayMs))
+    : _FETCH_RETRY_DEFAULT_MAX_DELAY_MS;
+  const signal = fetchOpts.signal;
+  const hasFetchOpts = Object.keys(fetchOpts).length > 0;
+
+  for (let attempt = 0; attempt <= retryCap; attempt += 1) {
+    if (signal && signal.aborted) throw _createAbortError();
+    const res = hasFetchOpts ? await fetch(url, fetchOpts) : await fetch(url);
+    if (!res) {
+      const err = new Error("Empty network response");
+      err.status = 0;
+      err.detail = "";
+      throw err;
+    }
+    if (res.status === 503 && attempt < retryCap) {
+      const waitMs = _parseRetryAfterMs(res, attempt, delayCap);
+      await _sleepWithSignal(waitMs, signal);
+      continue;
+    }
+    if (!res.ok) {
+      let body = null;
+      try {
+        if (typeof res.json === "function") body = await res.json();
+      } catch (_) {}
+      const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+        ? String(body.detail || body.error || body.message)
+        : "";
+      const err = new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status || 0}`);
+      err.status = Number(res.status || 0);
+      err.detail = detail;
+      err.body = body;
+      err.retryAfter = _getResponseHeader(res, "Retry-After") || null;
+      throw err;
+    }
+    const data = await res.json();
+    if (data === null || typeof data !== "object") {
+      const err = new Error("Invalid JSON payload");
+      err.status = Number(res.status || 200);
+      err.detail = "Invalid JSON payload";
+      throw err;
+    }
+    return data;
+  }
+  const err = new Error("HTTP 503");
+  err.status = 503;
+  err.detail = "database_busy";
+  throw err;
+}
+
+if (typeof window !== "undefined") {
+  window.fetchJsonChecked = fetchJsonChecked;
 }
 
 const CLIENT_DIAG_RING = [];
@@ -2572,6 +2763,7 @@ function switchTab(name, channelSource) {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.toggle("hidden", t !== STATE.tab);
   });
+  _forceScrollNextNav = true;
   renderSidebar();
   if (STATE.tab === "today") loadTimeline();
   if (STATE.tab === "todos") window.openWorkInventory?.();
@@ -2670,7 +2862,15 @@ function selectSidebarProject(proj) {
   }
 }
 
+let _timelineAbortCtrl = null;
+
 async function loadTimeline() {
+  const seq = _nextReqSeq("timeline");
+  if (_timelineAbortCtrl) {
+    try { _timelineAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _timelineAbortCtrl = ctrl;
   try {
     const params = new URLSearchParams({
       range: STATE.timelineRange || "today",
@@ -2679,10 +2879,14 @@ async function loadTimeline() {
     });
     if (STATE.project) params.set("project", STATE.project);
     if (STATE.timelineIncludeDismissed) params.set("include_dismissed", "true");
-    STATE.timeline = await fetch("/api/timeline/memory?" + params.toString()).then(r => r.json());
+    const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
+    const data = await fetchJsonChecked("/api/timeline/memory?" + params.toString(), fetchOpts);
+    if (!_isLatestReqSeq("timeline", seq)) return;
+    STATE.timeline = data;
     renderToday();
     renderSidebar();
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     console.error(err);
   }
 }
@@ -2726,13 +2930,21 @@ async function reloadAll(announce) {
     if (typeof loadFeedMemoryDiffs === "function") loadFeedMemoryDiffs(true);
     if (typeof loadDreamControlStatus === "function") loadDreamControlStatus(true);
     if (hasNativeActionBridge()) refreshNativeHostStatus();
-    const pAg = fetch(agUrl).then(r => r.json()).then(ag => {
+    let transientFailures = 0;
+    const agSeq = _nextReqSeq("agents");
+    const pAg = fetchJsonChecked(agUrl).then(ag => {
+      if (!_isLatestReqSeq("agents", agSeq)) return;
       STATE.agents = ag;
       if (STATE.tab === "agents") safeRender(renderAgents, "tab-agents");
       if (STATE.tab === "today") safeRender(renderToday, "tab-today");
       scheduleSidebarRender();
+    }).catch(err => {
+      transientFailures += 1;
+      console.error(err);
     });
-    const pPl = fetch("/api/plugins").then(r => r.json()).then(pl => {
+    const plSeq = _nextReqSeq("plugins");
+    const pPl = fetchJsonChecked("/api/plugins").then(pl => {
+      if (!_isLatestReqSeq("plugins", plSeq)) return;
       STATE.plugins = pl;
       if (STATE.tab === "plugins") {
         safeRender(renderPlugins, "tab-plugins");
@@ -2742,9 +2954,14 @@ async function reloadAll(announce) {
         renderTodayRailSlot();
       }
       scheduleSidebarRender();
+    }).catch(err => {
+      transientFailures += 1;
+      console.error(err);
     });
     const pMem = loadMemoryLibrary();
-    const pWf = fetch("/api/channels/chat/feeds?surface=all&limit=100").then(r => r.json()).then(wf => {
+    const wfSeq = _nextReqSeq("connectorFeeds");
+    const pWf = fetchJsonChecked("/api/channels/chat/feeds?surface=all&limit=100").then(wf => {
+      if (!_isLatestReqSeq("connectorFeeds", wfSeq)) return;
       STATE.connectorFeeds = wf;
       const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
       const isIm = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
@@ -2752,8 +2969,16 @@ async function reloadAll(announce) {
       if ((STATE.tab === "channels" || inDebugRaw) && isIm) {
         safeRender(renderChannels, inDebugRaw ? "tab-debug-raw-stage" : "tab-channels");
       }
+    }).catch(err => {
+      transientFailures += 1;
+      console.error(err);
     });
-    const pCh = fetch(chUrl).then(r => r.json()).then(ch => {
+    const chSeq = _nextReqSeq("channels");
+    const pCh = fetchJsonChecked(chUrl).then(ch => {
+      if (!_isLatestReqSeq("channels", chSeq)) return;
+      if (!ch || !Array.isArray(ch.channels)) {
+        throw new Error("Invalid channels status payload");
+      }
       STATE.channels = ch;
       scheduleSidebarRender();
       if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") {
@@ -2784,11 +3009,19 @@ async function reloadAll(announce) {
           } else if (!isRes) loadSourceRawStream(selCh.source);
         }
       }
+    }).catch(err => {
+      transientFailures += 1;
+      console.error(err);
     });
-    const pVt = fetch("/api/vault/status", {
+    const vtSeq = _nextReqSeq("vault");
+    const pVt = fetchJsonChecked("/api/vault/status", {
       headers: typeof _vaultOwnerAuthHeaders === "function" ? _vaultOwnerAuthHeaders() : {},
       credentials: "same-origin",
-    }).then(r => r.json()).then(vt => {
+    }).then(vt => {
+      if (!_isLatestReqSeq("vault", vtSeq)) return;
+      if (vt && vt.owner_session_valid === false && typeof _clearVaultOwnerToken === "function") {
+        _clearVaultOwnerToken();
+      }
       STATE.vault = vt;
       if (STATE.tab === "vault") safeRender(renderVault, "tab-vault");
       if (STATE.tab === "today" && typeof renderTodayRailSlot === "function") {
@@ -2798,6 +3031,9 @@ async function reloadAll(announce) {
       if (vt && vt.unlocked && !(typeof _needsVaultOwnerReauth === "function" && _needsVaultOwnerReauth(vt))) {
         loadAutofillPreview();
       }
+    }).catch(err => {
+      transientFailures += 1;
+      console.error(err);
     });
     const pBm = STATE.tab === "debug"
       ? loadDebugBenchmarks({ force: Boolean(announce) })
@@ -2846,7 +3082,9 @@ async function reloadAll(announce) {
       STATE._onboardingBootChecked = true;
       initOnboardingOnBoot();
     }
-    if (announce) showToast("已刷新本地状态");
+    if (announce) {
+      showToast(transientFailures > 0 ? "部分本地状态暂时繁忙，已保留当前数据，请稍后重试" : "已刷新本地状态");
+    }
   } finally {
     if (btn) btn.classList.remove("spin");
   }
@@ -2926,6 +3164,31 @@ function _bindSidebarEvents() {
     };
     scrollEl.addEventListener("scroll", syncScroll, { passive: true });
     syncScroll();
+  }
+}
+
+let _lastScrolledNavTab = "";
+let _forceScrollNextNav = false;
+
+function _scrollActiveSidebarTabIntoView(force = false) {
+  const navEl = document.getElementById("sidebarNav");
+  if (!navEl) return;
+  const activeBtn = navEl.querySelector(".sb-primary .sb-item.on");
+  if (!activeBtn) return;
+  const activeTab = String(activeBtn.dataset.tab || STATE.tab || "");
+  const shouldForce = Boolean(force || _forceScrollNextNav);
+  _forceScrollNextNav = false;
+  if (!shouldForce && activeTab === _lastScrolledNavTab) return;
+  _lastScrolledNavTab = activeTab;
+  const isNarrow = typeof window !== "undefined" && typeof window.innerWidth === "number" && window.innerWidth <= 860;
+  const overflowsX = (navEl.scrollWidth || 0) > (navEl.clientWidth || 0) + 1;
+  if (!isNarrow && !overflowsX) return;
+  if (typeof activeBtn.scrollIntoView === "function") {
+    try {
+      activeBtn.scrollIntoView({ inline: "center", block: "nearest" });
+    } catch (_) {
+      try { activeBtn.scrollIntoView(); } catch (__) {}
+    }
   }
 }
 
@@ -3076,6 +3339,7 @@ function renderSidebar() {
   }
 
   const prevNavScroll = navEl.scrollTop || 0;
+  const prevNavScrollLeft = navEl.scrollLeft || 0;
   navEl.innerHTML = `
     <nav class="sb-primary" aria-label="主导航">
       ${primaryItems.map(it => {
@@ -3117,7 +3381,9 @@ function renderSidebar() {
     </div>
   `;
   if (prevNavScroll) navEl.scrollTop = prevNavScroll;
+  if (prevNavScrollLeft) navEl.scrollLeft = prevNavScrollLeft;
   navEl.classList.toggle("is-scrolled", (navEl.scrollTop || 0) > 2);
+  _scrollActiveSidebarTabIntoView(false);
 
   const upd = STATE.appUpdate;
   const curVerTag = upd && upd.current_version ? _formatVersionTag(upd.current_version) : "";
@@ -4123,7 +4389,7 @@ function renderUpdateModal() {
   const latestVer = _formatVersionTag(upd.latest_version);
   const avail = Boolean(upd.update_available && latestVer);
   const installCmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
-  const releaseUrl = upd.release_url || "https://rawmemory.app/beta";
+  const releaseUrl = safeExternalUrl(upd.release_url) || "https://rawmemory.app/beta";
   const notes = upd.release_notes || "包含最新版本改进与问题修复，升级过程会自动保留全部本地记忆库与加密资料。";
   const isNative = hasNativeActionBridge();
 
@@ -4149,7 +4415,7 @@ function renderUpdateModal() {
         <button type="button" class="md-btn md-btn--outlined" data-upd-action="copy-agent">复制给 AI Agent 更新</button>
       </div>
       <div class="upd-foot">
-        <a class="upd-link" href="${esc(releaseUrl)}" target="_blank" rel="noopener">查看发布详情 ↗</a>
+        <a class="upd-link" href="${esc(releaseUrl)}" target="_blank" rel="noopener noreferrer">查看发布详情 ↗</a>
         <div style="display:flex;align-items:center;gap:8px;">
           ${avail ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="dismiss">忽略此版本</button>` : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="recheck">重新检查</button>`}
         </div>
