@@ -18,6 +18,7 @@ from .models import (
     DynamicFocusItem,
     ProjectProfileIn,
     UserProfileIn,
+    now_ms,
 )
 from .overview_query import Overview, parse_overview
 from .paths import default_data_dir as default_data_dir
@@ -1512,7 +1513,7 @@ def execute_recall(
         # discarded by the raw evidence and episode selection.
         if q_str and live_items:
             overview = resolved[0] if resolved else parse_overview(
-                q_str, (row.get("title") or "" for row in live_items)
+                q_str, (row.get("title") or "" for row in live_items), context_at=now_ms()
             )
             if overview:
                 live_items = [
@@ -1521,6 +1522,7 @@ def execute_recall(
                         row.get("source") or "", row.get("title") or "", row.get("snippet") or ""
                     )
                 ]
+                live_items = overview.in_schedule(live_items)
                 if overview.topic:
                     # A matched record may carry the topic beyond its short live
                     # excerpt. State-only questions can also match structured fields.

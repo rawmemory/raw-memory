@@ -4333,7 +4333,7 @@ def recall_compact_relations(
                 # Bounded candidate search over visible events that participate in relation_entities
                 cand_q = conn.execute(
                     f"""SELECT DISTINCT re.event_id, re.entity_type, re.entity_key,
-                                        r.source, r.title, {cand_proj_expr},
+                                        r.source, r.title, r.t_start, r.t_end, {cand_proj_expr},
                                         CASE WHEN ? THEN '' ELSE substr(COALESCE(r.body_text, ''), 1, 320) END AS snippet
                         FROM relation_entities re
                         JOIN raw_events r ON r.id = re.event_id
@@ -4346,12 +4346,17 @@ def recall_compact_relations(
                     # Several entities can cite a single event. Count its heading
                     # once and exclude rival projects before scoring/reserving space.
                     titles = {r["event_id"]: r["title"] or "" for r in cand_q}
-                    overview = parse_overview(q_raw, titles.values())
+                    overview = parse_overview(q_raw, titles.values(), context_at=now_ms())
                 matched_wks: list[tuple[float, str]] = []
                 matched_wk_seen: set[str] = set()
                 matched_seeds: list[tuple[float, str]] = []
                 matched_seed_seen: set[str] = set()
                 for cr in cand_q:
+                    if overview and (
+                        not overview.accepts(cr["source"])
+                        or not overview.matches_time(cr["t_start"], cr["t_end"])
+                    ):
+                        continue
                     if overview and not (
                         overview.matches_background(cr["source"], cr["title"] or "", cr["snippet"])
                         or overview.mentions(cr["project"] or "")

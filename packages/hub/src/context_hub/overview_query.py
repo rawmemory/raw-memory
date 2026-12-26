@@ -6,7 +6,9 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from functools import cached_property
+from typing import Any
 
 from .anchors import is_valid_issue_tracker_key
 from .bilingual import bilingual_concept_ids
@@ -163,6 +165,30 @@ class Overview:
     channels: tuple[str, ...]
     # For a topic-specific question, the name alone is not evidence.
     topic: str = ""
+    window: tuple[int, int | None] | None = None
+
+    def matches_time(self, start: int | None, end: int | None) -> bool:
+        if self.window is None:
+            return True
+        if start is None:
+            return False
+        lower, upper = self.window
+        if upper is None:
+            return start >= lower
+        return start < upper and max(start + 1, end or start) > lower
+
+    def in_schedule(
+        self, rows: list[dict[str, Any]], ends: dict[str, int] | None = None
+    ) -> list[dict[str, Any]]:
+        """Filter actual event intervals, never collection or import timestamps."""
+        if self.window is None:
+            return rows
+        selected = (
+            row for row in rows if self.matches_time(
+                row.get("t_start"), ends.get(row["id"]) if ends is not None else row.get("t_end")
+            )
+        )
+        return sorted(selected, key=lambda row: row["t_start"])
 
     def mentions(self, text: str) -> bool:
         return self.subject.search(normalize_text(text)) is not None
@@ -323,7 +349,30 @@ def _subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
     return ""
 
 
-def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
+_DATE = re.compile(
+    r"\b(?:(?:next|this|last) week|tomorrow|today|yesterday|next)\b|今天|明天|昨天|[本这上下]周",
+    re.ASCII,
+)
+
+
+def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
+    if phrase == "next":
+        return at, None
+    # Convert both local midnights separately, including 23- and 25-hour days.
+    start = datetime.fromtimestamp(at / 1000).replace(hour=0, minute=0, second=0, microsecond=0)
+    days = 7 if phrase.endswith(("周", "week")) else 1
+    if days == 7:
+        start -= timedelta(days=start.weekday())
+    if phrase in ("tomorrow", "明天", "next week", "下周"):
+        start += timedelta(days=days)
+    if phrase in ("yesterday", "昨天", "last week", "上周"):
+        start -= timedelta(days=days)
+    return int(start.timestamp() * 1000), int((start + timedelta(days=days)).timestamp() * 1000)
+
+
+def parse_overview(
+    query: str, titles: Iterable[str] = (), *, context_at: int | None = None
+) -> Overview | None:
     """Match a user's named overview to visible subjects. Do not issue a new search."""
     if not 2 <= len(query) <= 300:
         return None
@@ -350,6 +399,29 @@ def parse_overview(query: str, titles: Iterable[str] = ()) -> Overview | None:
     if not anchor.search(text):
         return None
     rest = anchor.sub(" ", text).strip()
+    # Only narrow a context pack for an explicit label. Ordinary search,
+    # comparisons, exclusions and general status questions keep their own scope.
+    if context_at is not None and not _CONSTRAINT.fullmatch(name) and (
+        name in labels or any(label.startswith(name) for label in labels)
+    ):
+        source = _SOURCE.fullmatch(rest.strip(" ,，。.?？"))
+        if source and source.lastgroup:
+            return Overview(name, _literal(name, normalized), (source.lastgroup,))
+        when = _DATE.search(rest)
+        if when:
+            remainder = _DATE.sub(" ", rest, count=1)
+            requested = {m.lastgroup for m in _SOURCE.finditer(remainder)}
+            if (
+                not _CONSTRAINT.search(remainder)
+                and requested <= {"calendar"}
+                and (requested or _MEETING.search(remainder))
+            ):
+                topic = _strip_request(_SOURCE.sub(" ", _MEETING.sub(" ", remainder)))
+                if not _TOPIC.search(_MEETING_TIME.sub(" ", topic)):
+                    return Overview(
+                        name, _literal(name, normalized), ("calendar",),
+                        window=_calendar_window(when[0], context_at),
+                    )
     if _CONSTRAINT.search(rest) or _CONSTRAINT.fullmatch(name):
         return None
     sources = tuple(dict.fromkeys(m.lastgroup for m in _SOURCE.finditer(rest) if m.lastgroup))

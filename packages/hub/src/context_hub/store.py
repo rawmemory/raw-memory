@@ -17665,7 +17665,9 @@ class HubStore:
                         }
                         if inactive:
                             raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
-            overview = parse_overview(query, (r.get("title") or "" for r in raw_snippets))
+            overview = parse_overview(
+                query, (r.get("title") or "" for r in raw_snippets), context_at=now_ms()
+            )
             if overview and not normalized_project:
                 raw_snippets = [r for r in raw_snippets if not names_other_project(overview, r)]
             if raw_snippets:
@@ -17682,6 +17684,8 @@ class HubStore:
                     full_text_by_id=search_meta.get("full_text_by_id"),
                     blob_sha_by_id=search_meta.get("blob_sha_by_id"),
                 )
+                if overview and overview.window:
+                    raw_snippets = overview.in_schedule(raw_snippets, search_meta.get("calendar_ends"))
         elif _debug_out is not None:
             _debug_out["decisions"] = []
             _debug_out["raw_matches"] = []
@@ -17726,7 +17730,9 @@ class HubStore:
             recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
             episodes = recent["episodes"]
         if not overview and query and episodes:
-            overview = parse_overview(query, (ep.get("title") or "" for ep in episodes))
+            overview = parse_overview(
+                query, (ep.get("title") or "" for ep in episodes), context_at=now_ms()
+            )
         if query and not normalized_project and (memories or active_decisions):
             # Owner-authored Markdown can be the only surviving source. Filter
             # before rendering, budgeting and accounting for cited memories.
@@ -17746,6 +17752,7 @@ class HubStore:
                     ep.get("primary_source") or "", ep.get("title") or "", ep.get("summary") or ""
                 ) and (normalized_project or not names_other_project(overview, ep))
             ]
+            episodes = overview.in_schedule(episodes)
             if overview.topic:
                 # Let a matching body support its heading across languages.
                 # One episode can group several tickets or even sources.
@@ -19814,6 +19821,9 @@ class HubStore:
         }
         search_meta = {
             "pack_candidates": pack_candidates,
+            "calendar_ends": {
+                r["id"]: r["t_end"] for r in raw_hits if r.get("t_end") and r["source"].startswith("calendar.")
+            },
             "voice_window_ids": voice_window_ids,
             "and_raw_ids": and_raw_ids,
             "sem_raw_scores": sem_raw_scores,
