@@ -228,6 +228,12 @@ final class EngineManager {
         }
     }
 
+    /// In standalone mode, NEVER send HTTP traffic to `127.0.0.1:<port>` unless our own spawned
+    /// workbench child process is running (prevents hijacking or mutating an external core service).
+    var canContactWorkbench: Bool {
+        !Self.isStandalone || ownedWorkbenchPid() != nil
+    }
+
     var isCollectorsRunning: Bool {
         processStateLock.withLock {
             collectorProcess?.isRunning == true
@@ -291,6 +297,7 @@ final class EngineManager {
             let service = (obj["service"] as? String) ?? ""
             // Reject unrelated local servers returning 200 on :8765
             if !service.isEmpty && service != "raw-memory-workbench" {
+                self.setHostMode("conflict")
                 return EngineHealth(ok: false, hostMode: "conflict", pid: nil, service: service)
             }
             let mode = (obj["engine_host_mode"] as? String) ?? "standalone"
@@ -506,6 +513,7 @@ final class EngineManager {
     }
 
     func isConnectorEnabled(_ sourceNamespace: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/plugins")
         do {
             let (data, resp) = try await session.data(from: url)
@@ -1171,6 +1179,7 @@ final class EngineManager {
     }
 
     func fetchChannelCounts() async -> ChannelCountsSummary? {
+        guard canContactWorkbench else { return nil }
         let url = baseURL.appendingPathComponent("api/channels/status")
         do {
             let (data, resp) = try await session.data(from: url)
@@ -1206,9 +1215,7 @@ final class EngineManager {
     }
 
     func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full") async -> MenuBarPulse? {
-        if Self.isStandalone && ownedWorkbenchPid() == nil {
-            return nil
-        }
+        guard canContactWorkbench else { return nil }
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/menubar/pulse"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [
             URLQueryItem(name: "recent_limit", value: String(recentLimit)),
@@ -1380,6 +1387,7 @@ final class EngineManager {
     }
 
     func checkAppUpdate(force: Bool = false) async -> PulseAppUpdate? {
+        guard canContactWorkbench else { return nil }
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/v1/app/update"), resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: "force", value: force ? "true" : "false")]
         guard let url = comps?.url else { return nil }
@@ -1397,6 +1405,7 @@ final class EngineManager {
     }
 
     func dismissAppUpdate(version: String) async -> PulseAppUpdate? {
+        guard canContactWorkbench else { return nil }
         let url = baseURL.appendingPathComponent("api/v1/app/update/dismiss")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1414,6 +1423,7 @@ final class EngineManager {
     }
 
     func setEventPrivacy(eventId: String, tier: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/channels/source/event/privacy")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1428,6 +1438,7 @@ final class EngineManager {
     }
 
     func startPluginDaemon(pluginId: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/start")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1440,6 +1451,7 @@ final class EngineManager {
     }
 
     func stopPluginDaemon(pluginId: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/plugins/\(pluginId)/daemon/stop")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1458,6 +1470,9 @@ final class EngineManager {
     }
 
     func testAgentMCPHandshake() async -> AgentHandshakeResult {
+        guard canContactWorkbench else {
+            return AgentHandshakeResult(ok: false, toolCount: 0, latencyMs: 0, error: "独立版未连接自有引擎", checkedAt: Date())
+        }
         let url = baseURL.appendingPathComponent("api/agents/test")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1489,6 +1504,7 @@ final class EngineManager {
     }
 
     func triggerCollectorSync(_ collector: String) async -> Bool {
+        guard canContactWorkbench else { return false }
         let url = baseURL.appendingPathComponent("api/channels/sync")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1505,6 +1521,9 @@ final class EngineManager {
 
     /// Push native sensor RawEvents directly to local `:8765/api/v2/events/batch` in safe chunks.
     func ingestBatchWithStats(_ events: [[String: Any]], chunkSize: Int = 100) async -> BatchIngestStats {
+        guard canContactWorkbench else {
+            return BatchIngestStats(ok: false, created: 0, existing: 0)
+        }
         guard !events.isEmpty else {
             return BatchIngestStats(ok: true, created: 0, existing: 0)
         }

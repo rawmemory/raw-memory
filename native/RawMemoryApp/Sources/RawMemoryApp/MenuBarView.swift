@@ -142,7 +142,7 @@ struct MenuBarView: View {
         if (state.pulse.loaded && !state.pulse.agents.binaryReady)
             || state.pulse.resources.level == "elevated"
             || stoppedDaemonsCount > 0
-            || (state.isAppOwnedEngine && state.engine.collectionEnabled && !state.collectorProcessRunning)
+            || (state.isAppOwnedEngine && state.collectionEnabled && !state.collectorProcessRunning)
             || (state.pulse.vault.initialized && !state.isVaultApprovalWatcherActive)
         {
             return palette.amber

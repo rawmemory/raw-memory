@@ -396,6 +396,7 @@ def test_p2_1_standalone_port_probe_no_reuseaddr_ipv6_and_toctou_guard() -> None
     setup_swift = (SWIFT_DIR / "StandaloneSetup.swift").read_text(encoding="utf-8")
     engine_swift = (SWIFT_DIR / "EngineManager.swift").read_text(encoding="utf-8")
     state_swift = (SWIFT_DIR / "AppState.swift").read_text(encoding="utf-8")
+    vault_swift = (SWIFT_DIR / "VaultApprovalManager.swift").read_text(encoding="utf-8")
 
     # 1. No SO_REUSEADDR in StandaloneSetup port probe; probes BOTH IPv4 and IPv6
     assert "setsockopt(fd, SOL_SOCKET, SO_REUSEADDR" not in setup_swift
@@ -411,7 +412,8 @@ def test_p2_1_standalone_port_probe_no_reuseaddr_ipv6_and_toctou_guard() -> None
     assert "canBindIPv4Loopback(port: portNumber)" in can_start_fn
     assert "canBindIPv6Loopback(port: portNumber)" in can_start_fn
 
-    # 2. EngineManager guards standalone against TOCTOU external service attach
+    # 2. EngineManager guards standalone against TOCTOU external service attach & HTTP leakage
+    assert "var canContactWorkbench: Bool" in engine_swift
     ensure_fn = _extract_swift_func_body(engine_swift, "func ensureRunning(preferAppOwned: Bool = true)")
     assert "if Self.isStandalone" in ensure_fn
     assert "guard StandaloneSetup.canStartWorkbench(port: port) else" in ensure_fn
@@ -422,15 +424,61 @@ def test_p2_1_standalone_port_probe_no_reuseaddr_ipv6_and_toctou_guard() -> None
     assert "ownedWorkbenchPid()" in health_fn
     assert "reportedPid == expectedPid" in health_fn
     assert 'hostMode: "conflict"' in health_fn
+    assert health_fn.count('self.setHostMode("conflict")') >= 2
 
-    pulse_fn = _extract_swift_func_body(
-        engine_swift, 'func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full")'
+    for http_sig in (
+        "func isConnectorEnabled(_ sourceNamespace: String) async -> Bool",
+        "func fetchChannelCounts() async -> ChannelCountsSummary?",
+        'func fetchMenuBarPulse(recentLimit: Int = 3, mode: String = "full")',
+        "func checkAppUpdate(force: Bool = false) async -> PulseAppUpdate?",
+        "func dismissAppUpdate(version: String) async -> PulseAppUpdate?",
+        "func setEventPrivacy(eventId: String, tier: String) async -> Bool",
+        "func startPluginDaemon(pluginId: String) async -> Bool",
+        "func stopPluginDaemon(pluginId: String) async -> Bool",
+        "func testAgentMCPHandshake() async -> AgentHandshakeResult",
+        "func triggerCollectorSync(_ collector: String) async -> Bool",
+        "func ingestBatchWithStats(_ events: [[String: Any]], chunkSize: Int = 100)",
+    ):
+        fn_body = _extract_swift_func_body(engine_swift, http_sig)
+        assert "guard canContactWorkbench else" in fn_body, f"Missing canContactWorkbench guard in {http_sig}"
+
+    # 3. VaultApprovalCoordinator & AppState never attach vaultApprovals or focusSensor on standalone conflict
+    vault_start_fn = _extract_swift_func_body(vault_swift, "func start()")
+    assert "guard engine.canContactWorkbench else" in vault_start_fn
+
+    conflict_fn = _extract_swift_func_body(state_swift, "private func enterStandaloneConflictState()")
+    assert "standalonePortBusy = true" in conflict_fn
+    assert 'engineHostMode = "conflict"' in conflict_fn
+    assert "vaultApprovals.stop()" in conflict_fn
+    assert "focusSensor?.stop()" in conflict_fn
+
+    ensure_vault_fn = _extract_swift_func_body(
+        state_swift, "func ensureVaultApprovalWatcherRunning(forceWake: Bool = false)"
     )
-    assert "if Self.isStandalone && ownedWorkbenchPid() == nil" in pulse_fn
+    assert "if isStandaloneEngineBlocked" in ensure_vault_fn
+    assert "vaultApprovals.stop()" in ensure_vault_fn
 
-    # 3. AppState surfaces standalone port conflict cleanly
-    assert 'EngineManager.isStandalone && self.engine.hostMode == "conflict"' in state_swift
-    assert 'EngineManager.isStandalone && health.hostMode == "conflict"' in state_swift
+    bootstrap_fn = _extract_swift_func_body(state_swift, "func bootstrap()")
+    assert "if !EngineManager.isStandalone" in bootstrap_fn
+    assert "self.enterStandaloneConflictState()" in bootstrap_fn
+    assert "self.vaultApprovals.start()" not in bootstrap_fn
+
+    restart_fn = _extract_swift_func_body(state_swift, "func restartEngineNow()")
+    assert "self.enterStandaloneConflictState()" in restart_fn
+    assert "self.vaultApprovals.start()" not in restart_fn
+
+    sleep_fn = _extract_swift_func_body(
+        state_swift, "private func handleSleepChange(screenAsleep: Bool?, systemAsleep: Bool?)"
+    )
+    assert "if isStandaloneEngineBlocked" in sleep_fn
+    assert "self.startVaultApprovalsIfAllowed()" in sleep_fn
+    assert "self.vaultApprovals.start()" not in sleep_fn
+
+    refresh_step_fn = _extract_swift_func_body(
+        state_swift, "private func performSingleRefreshStep(mode: String) async"
+    )
+    assert refresh_step_fn.count("self.enterStandaloneConflictState()") >= 2
+    assert "self.vaultApprovals.start()" not in refresh_step_fn
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +495,7 @@ def test_p2_2_standalone_collection_paused_menubar_neutral_status() -> None:
     assert "self.isAppOwnedEngine && engine.collectionEnabled && !engine.isCollectorsRunning" in state_swift
 
     overall_fn = _extract_swift_func_body(menubar_swift, "private var overallStatusColor: Color")
-    assert "state.isAppOwnedEngine && state.engine.collectionEnabled && !state.collectorProcessRunning" in overall_fn
+    assert "state.isAppOwnedEngine && state.collectionEnabled && !state.collectorProcessRunning" in overall_fn
 
     subtitle_fn = _extract_swift_func_body(menubar_swift, "private var headerSubtitle: String")
     assert "if state.isStandaloneCollectionPaused" in subtitle_fn
