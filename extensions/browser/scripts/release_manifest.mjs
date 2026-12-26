@@ -1,10 +1,13 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 // Keep store inputs independent of stale development builds and editor files.
-export const files = Object.freeze([
+export const storeFiles = Object.freeze([
   'manifest.json', 'background.js', 'content.js', 'popup.js', 'popup.css', 'popup.html',
   'icons/icon-16.png', 'icons/icon-48.png', 'icons/icon-128.png',
+]);
+export const files = Object.freeze([
+  ...storeFiles, 'ai_metadata_main.js',
 ]);
 
 export function validateManifest(manifest, allowedFiles = files) {
@@ -29,16 +32,16 @@ export function validateManifest(manifest, allowedFiles = files) {
   }
 }
 
-export function releaseManifest(dist) {
+export function releaseManifest(dist, expectedFiles = files) {
   if (!lstatSync(dist).isDirectory() || !lstatSync(resolve(dist, 'icons')).isDirectory()) {
     throw new Error('Expected real build directories');
   }
-  for (const file of files) {
+  for (const file of expectedFiles) {
     const info = lstatSync(resolve(dist, file));
     if (!info.isFile() || !info.size) throw new Error(`Missing or linked extension asset: ${file}`);
   }
   const manifest = JSON.parse(readFileSync(resolve(dist, 'manifest.json'), 'utf8'));
-  validateManifest(manifest);
+  validateManifest(manifest, expectedFiles);
   return manifest;
 }
 
@@ -54,9 +57,12 @@ export function validateReader(dist, manifest) {
       'optional_permissions' in manifest || 'externally_connectable' in manifest) {
     throw new Error('Review changed reader permissions');
   }
+  if (existsSync(resolve(dist, 'ai_metadata_main.js'))) {
+    throw new Error('Unexpected desktop feature in ai_metadata_main.js');
+  }
   const read = file => readFileSync(resolve(dist, file), 'utf8');
-  for (const file of files.filter(name => /\.(?:js|html)$/.test(name))) {
-    if (/\/api\/vault\/|VAULT_(?:PAIR|POLL|BLIND)|APPLY_BLIND_FILL|REPORT_ACTIVE_TAB|browser\/active-tab|X-RawMemory-Extension-Token|vaultExtensionToken|blindGrantToken|vaultSection/.test(read(file))) {
+  for (const file of storeFiles.filter(name => /\.(?:js|html)$/.test(name))) {
+    if (/\/api\/vault\/|VAULT_(?:PAIR|POLL|BLIND)|APPLY_BLIND_FILL|REPORT_ACTIVE_TAB|browser\/active-tab|X-RawMemory-Extension-Token|vaultExtensionToken|blindGrantToken|vaultSection|\/api\/v2\/ai-chat\/capture|AI_HISTORY_CONTROL|SAVE_AI_TURNS|ai_metadata_main/.test(read(file))) {
       throw new Error('Unexpected desktop feature in ' + file);
     }
   }

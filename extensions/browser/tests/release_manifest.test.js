@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { files, releaseManifest, validateManifest, validateReader } from '../scripts/release_manifest.mjs';
+import { files, releaseManifest, storeFiles, validateManifest, validateReader } from '../scripts/release_manifest.mjs';
 
 const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
 
@@ -30,7 +30,8 @@ it('includes just the reviewed assets and refuses symlinks, including linked ico
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest));
     writeFileSync(join(dir, 'unrelated.local'), 'leftover');
     expect(releaseManifest(dir)).toEqual(manifest);
-    expect(files).toHaveLength(9);
+    expect(files).toHaveLength(10);
+    expect(storeFiles).toHaveLength(9);
     expect(files).not.toContain('unrelated.local');
     rmSync(join(dir, 'popup.js'));
     expect(() => releaseManifest(dir)).toThrow();
@@ -57,7 +58,8 @@ it('builds a reader with only optional web access and no desktop pairing or auto
       cwd: dir, env: { ...process.env, RAW_MEMORY_FEED_PROFILE: '', RAW_MEMORY_FEED_PROFILES: '' },
     });
     const dist = join(dir, 'dist-store');
-    const output = releaseManifest(dist);
+    const output = releaseManifest(dist, storeFiles);
+    expect(existsSync(join(dist, 'ai_metadata_main.js'))).toBe(false);
     expect(() => validateReader(dist, output)).not.toThrow();
     expect(output.content_scripts).toBeUndefined();
     expect(output.permissions).not.toContain('tabs');

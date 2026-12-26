@@ -1,3 +1,8 @@
+import { aiSite } from './ai_routes';
+import { acceptAi, aiQueueStatus, flushAi, pruneAi } from './ai_delivery';
+import { ALL_SITES, siteHome } from './ai_backfill';
+import { HistoryWorker } from './ai_history_worker';
+
 /**
  * MV3 Service Worker:
  * - Coordinates window focus (`chrome.windows.onFocusChanged`) and user activity (`chrome.idle`)
@@ -13,6 +18,7 @@ import {
   canonicalizeUrl,
   containsInlineSecret,
   extractDomain,
+  isAiDomainBlocked,
   redactInlineSecrets,
   sanitizeActiveTabPayload,
   stableShortHash,
@@ -39,6 +45,10 @@ import { feedSite } from './feed_recipe';
 import { admissible, forgetTab, invalidateLeads, mayDeliver, noteLink, registerDocument, validateObservations } from './observations';
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
+const histories: HistoryWorker[] = __READER_STORE__ ? [] : ALL_SITES.map(site => new HistoryWorker(loadSettings, site));
+async function historyManaged(id?: number) {
+  return !__READER_STORE__ && HistoryWorker.managedBy(histories, id);
+}
 const FLUSH_ALARM = 'context_hub_spool_flush';
 const PAIR_CLAIM_ALARM = 'context_hub_vault_pair_claim';
 const CONTEXT_MENU_CLIP_ID = 'raw-memory-clip-selection';
@@ -169,24 +179,53 @@ async function loadSettings(): Promise<ExtensionSettings> {
   return parseSettings(res[SETTINGS_KEY]) ?? { ...DEFAULT_SETTINGS, enabled: false };
 }
 
-async function saveSettings(patch: Partial<ExtensionSettings>): Promise<ExtensionSettings> {
-  if (patch.hubUrl !== undefined && !isLocalHubUrl(patch.hubUrl)) {
-    throw new Error('Invalid local hub URL');
-  }
+type SettingsChange = Partial<ExtensionSettings> | ((current: ExtensionSettings) => Partial<ExtensionSettings>);
+let settingsWrite: Promise<unknown> = Promise.resolve();
+
+function saveSettings(change: SettingsChange): Promise<ExtensionSettings> {
+  const step = settingsWrite.then(() => writeSettings(change));
+  settingsWrite = step.catch(() => {});
+  return step;
+}
+
+async function writeSettings(change: SettingsChange): Promise<ExtensionSettings> {
   const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY];
   const current = parseSettings(stored);
   if (__READER_STORE__ && !readerSettings(stored, await hasReaderAccess()).enabled) {
     throw new Error('Reading is not active');
   }
-  const next = parseSettings({ ...(current ?? { ...DEFAULT_SETTINGS, enabled: false }), ...patch });
+  const prior = current ?? { ...DEFAULT_SETTINGS, enabled: false };
+  const patch = typeof change === 'function' ? change(prior) : change;
+  if (patch.hubUrl !== undefined && !isLocalHubUrl(patch.hubUrl)) {
+    throw new Error('Invalid local hub URL');
+  }
+  const next = parseSettings({ ...prior, ...patch });
   if (!next) throw new Error('Invalid browser capture settings');
   if (!current) {
     // Back up only before an explicit repair, never overwrite malformed data on read.
     await chrome.storage.local.set({ [SETTINGS_KEY + '.corrupt-' + Date.now()]: stored });
   }
   invalidateLeads();
-  await chrome.storage.local.set({ [SETTINGS_KEY]: next });
-  return next;
+  if (__READER_STORE__) {
+    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    return next;
+  } else {
+    const policyChange = !!(patch.aiSites || patch.blockedDomains || patch.aiImages === false ||
+      current?.hubUrl !== next.hubUrl || current?.enabled !== next.enabled);
+    if (policyChange) {
+      await pruneAi(next, !!patch.blockedDomains, { key: SETTINGS_KEY, previous: current });
+    } else {
+      await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    }
+    if (next.enabled && policyChange) void flushAi(loadSettings);
+    await Promise.all(histories.map(async worker => {
+      if (!next.enabled || !next.aiSites?.includes(worker.site) || isAiDomainBlocked(siteHome(worker.site), next.blockedDomains)
+        || current?.hubUrl !== next.hubUrl || (current?.aiImages && (!next.aiImages || !!patch.blockedDomains))) {
+        await worker.sync.settingsChanged();
+      }
+    }));
+    return next;
+  }
 }
 
 function authHeaders(settings: ExtensionSettings): Record<string, string> {
@@ -714,7 +753,7 @@ export async function handleActiveSelectionClipCommand(
       tab.id,
       {
         type: 'CLIP_SELECTION',
-        selectionText: selectionTextOverride,
+        selectionText: !__READER_STORE__ && tab.url && aiSite(tab.url) ? undefined : selectionTextOverride,
         pageUrl: tab.url,
       },
       { frameId: 0 },
@@ -739,7 +778,7 @@ export async function handleActiveSelectionClipCommand(
     return;
   }
   const settings = await loadSettings();
-  if (!admissible(tab.url, settings) || feedSite(tab.url)) return;
+  if (!admissible(tab.url, settings) || feedSite(tab.url) || (!__READER_STORE__ && aiSite(tab.url))) return;
   const ev = buildFallbackActiveClipEvent({
     url: tab.url,
     title: tab.title,
@@ -837,7 +876,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onInstalled) {
     void ensureAlarm();
     void loadSettings().then(s => reportPresence(s)).catch(() => {});
     if (__READER_STORE__) void reader.start().catch(() => {});
-    else registerContextMenus();
+    else {
+      void flushAi(loadSettings);
+      registerContextMenus();
+    }
   });
 }
 
@@ -847,6 +889,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onStartup) {
     void loadSettings().then(s => reportPresence(s)).catch(() => {});
     if (__READER_STORE__) void reader.start().catch(() => {});
     else {
+      for (const worker of histories) void worker.startup().catch(() => {});
+      void flushAi(loadSettings);
       registerContextMenus();
       void tryClaimPendingPair();
     }
@@ -862,7 +906,7 @@ if (typeof chrome !== 'undefined' && chrome.contextMenus?.onClicked) {
       // is gone. Only its top frame knows which object was under the pointer.
       const tabId = tab.id;
       void chrome.tabs.sendMessage(tabId, {
-        type: 'MARK_NOTE', pageUrl: info.pageUrl, selectionText: info.selectionText,
+        type: 'MARK_NOTE', pageUrl: info.pageUrl, selectionText: !__READER_STORE__ && aiSite(tab.url) ? undefined : info.selectionText,
       }, { frameId: 0 }).then(result => {
         // A queued Note already has a local receipt. A green badge would imply Hub delivery.
         if (!result?.spooled) return flashClipBadge(tabId, result?.ok === true);
@@ -887,10 +931,16 @@ if (typeof chrome !== 'undefined' && chrome.commands?.onCommand) {
 
 if (typeof chrome !== 'undefined' && chrome.alarms?.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === FLUSH_ALARM) {
+    const historyWorker = !__READER_STORE__ ? histories.find(w => w.alarm === alarm.name) : undefined;
+    if (historyWorker) {
+      void historyWorker.sync.wake().catch(() => {});
+    } else if (alarm.name === FLUSH_ALARM) {
       void loadSettings().then(s => reportPresence(s)).catch(() => {});
       void flushSpool();
-      if (!__READER_STORE__) void tryClaimPendingPair();
+      if (!__READER_STORE__) {
+        void flushAi(loadSettings);
+        void tryClaimPendingPair();
+      }
     } else if (!__READER_STORE__ && alarm.name === PAIR_CLAIM_ALARM) {
       void tryClaimPendingPair();
     }
@@ -1276,6 +1326,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         }
         sendResponse({
           settings: !__READER_STORE__ && sender.tab ? { ...settings, ownerToken: '', vaultExtensionToken: '' } : settings,
+          ...(!__READER_STORE__ ? { historyManaged: !!aiSite(sender.url || sender.tab?.url || '') && await historyManaged(sender.tab?.id) } : {}),
           windowFocused: sig.windowFocused,
           userActive: sig.userActive,
           incognito: isIncognito,
@@ -1293,15 +1344,21 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           sendResponse({ ok: false });
           return;
         }
-        const save = async () => {
-          const cur = await loadSettings();
-          if (__READER_STORE__ && cur.readerSession !== granted?.readerSession) throw new Error('Reading scope changed');
-          const set = new Set(cur.blockedDomains.map((d) => d.trim().toLowerCase()));
-          if (msg.unblock) set.delete(domain);
-          else set.add(domain);
-          return saveSettings({ blockedDomains: Array.from(set).sort() });
-        };
-        const settings = await (__READER_STORE__ ? changeReader(save) : save());
+        const settings = await (__READER_STORE__
+          ? changeReader(async () => {
+              const cur = await loadSettings();
+              if (cur.readerSession !== granted?.readerSession) throw new Error('Reading scope changed');
+              const set = new Set(cur.blockedDomains.map((d) => d.trim().toLowerCase()));
+              if (msg.unblock) set.delete(domain);
+              else set.add(domain);
+              return saveSettings({ blockedDomains: Array.from(set).sort() });
+            })
+          : saveSettings((cur) => {
+              const set = new Set(cur.blockedDomains.map((d) => d.trim().toLowerCase()));
+              if (msg.unblock) set.delete(domain);
+              else set.add(domain);
+              return { blockedDomains: Array.from(set).sort() };
+            }));
         sendResponse({ ok: true, domain, settings });
         return;
       }
@@ -1387,6 +1444,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           activeHubUrl: activeHubUrl || settings.hubUrl,
           queuedCount: queued.length,
           heldCount: queued.filter(event => !allowed(settings, event)).length,
+          ...(!__READER_STORE__ ? { aiQueue: await aiQueueStatus() } : {}),
           lostCount: await spool.lost(),
           settings: safeSettings,
         });
@@ -1414,6 +1472,31 @@ export async function desktopMessage(
 ) {
   const isIncognito = Boolean(sender.tab?.incognito);
   switch (msg?.type) {
+    case 'AI_HISTORY_CONTROL':
+    case 'AI_HISTORY_CHECK': {
+      const worker = histories.find(w => w.site === (msg.site === undefined ? 'chatgpt' : msg.site));
+      if (!worker) sendResponse({ ok: false, error: 'invalid' });
+      else if (msg.type === 'AI_HISTORY_CONTROL') sendResponse(await worker.control(msg as Parameters<HistoryWorker['control']>[0], sender));
+      else sendResponse(await worker.heartbeat(msg as Parameters<HistoryWorker['heartbeat']>[0], sender));
+      return;
+    }
+    case 'SAVE_AI_TURNS': {
+      if (await historyManaged(sender.tab?.id)) {
+        sendResponse({ ok: false });
+        return;
+      }
+      sendResponse(await acceptAi(msg.batch as Parameters<typeof acceptAi>[0], sender, loadSettings));
+      return;
+    }
+    case 'FLUSH_AI': {
+      if (!isPrivilegedDesktopSender(sender)) {
+        sendResponse({ ok: false, error: 'forbidden' });
+        return;
+      }
+      await flushAi(loadSettings, true);
+      sendResponse(await aiQueueStatus());
+      return;
+    }
     case 'REPORT_ACTIVE_TAB': {
       const res = await handleReportActiveTabMessage(
         msg as Record<string, unknown>,

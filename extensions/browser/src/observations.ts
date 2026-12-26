@@ -1,3 +1,4 @@
+import { aiSite } from './ai_routes';
 import { attributeTab, pageRef } from './page_evidence';
 import { canonicalizeUrl, isDomainBlocked, stableShortHash } from './sanitizer';
 import { feedAllowed, feedSite } from './feed_recipe';
@@ -11,7 +12,7 @@ const digest = /^[\da-f]{16}$/;
 const registrationKey = (id: number) => 'rm_active_visit_' + id;
 
 export function admissible(rawUrl: string, settings: ExtensionSettings) {
-  if (!settings.enabled || isDomainBlocked(rawUrl, settings.blockedDomains)) return false;
+  if (!settings.enabled || aiSite(rawUrl) || isDomainBlocked(rawUrl, settings.blockedDomains)) return false;
   const site = feedSite(rawUrl);
   return !site || (settings.trackFeed !== false && feedAllowed(rawUrl, site));
 }

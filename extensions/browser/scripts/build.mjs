@@ -20,6 +20,14 @@ await Promise.all([
     target: 'chrome120',
     outfile: resolve(dist, 'background.js'),
   }),
+  ...(!store ? [build({
+    entryPoints: [resolve(root, 'src/ai_metadata_main.ts')],
+    bundle: true,
+    minify: true,
+    format: 'iife',
+    target: 'chrome120',
+    outfile: resolve(dist, 'ai_metadata_main.js'),
+  })] : []),
   build({
     entryPoints: [resolve(root, store ? 'src/store/content.ts' : 'src/content.ts')],
     define,

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { AI_HOSTS } from '../src/ai_sites';
 import { DEFAULT_SETTINGS, type ClipSelectionResult, type ExtensionSettings, type PageLiveStatus } from '../src/types';
 
 // The extension's tsconfig intentionally has no Node globals.
@@ -12,7 +13,9 @@ const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 async function mount(options: {
   url?: string;
   incognito?: boolean;
-  page?: Partial<PageLiveStatus> | null;
+  page?: (Partial<PageLiveStatus> & { aiStatus?: { state: string; count: number } }) | null;
+  aiQueue?: { pending: number; issue: string; rejected?: number; lastAckAt?: number; filtered?: number; writeFailedAt?: number };
+  history?: (action: string) => unknown;
   settings?: Partial<ExtensionSettings>;
   queued?: number;
   held?: number;
@@ -26,17 +29,22 @@ async function mount(options: {
 } = {}) {
   const tab = { id: 7, url: options.url ?? 'https://reading.example/article', incognito: !!options.incognito };
   const settings = { ...DEFAULT_SETTINGS, ...options.settings };
+  let aiQueue = options.aiQueue ?? { pending: 0, issue: '' };
   const page = options.page === null ? null : {
     url: tab.url, domain: 'reading.example', captured: true, dwellMs: 35_000,
     blocked: false, hasSelection: false, scrollable: true, scrollDepth: 0.5,
     excerptCount: 0, relatedCount: 0, contentSource: 'dom', ...options.page,
   } satisfies PageLiveStatus;
-  const runtime = vi.fn(async (msg: { type: string; patch?: Partial<ExtensionSettings> }) => {
+  const runtime = vi.fn(async (msg: { type: string; action?: string; patch?: Partial<ExtensionSettings> }) => {
     switch (msg.type) {
       case 'GET_STATUS':
         if (options.unavailable) throw new Error('fixture failure');
         return { online: !options.offline, activeHubUrl: settings.hubUrl,
-          queuedCount: options.queued || 0, heldCount: options.held, lostCount: options.lost || 0, settings: { ...settings } };
+          queuedCount: options.queued || 0, heldCount: options.held, lostCount: options.lost || 0, aiQueue, settings: { ...settings } };
+      case 'FLUSH_AI':
+        aiQueue = { pending: 0, issue: '' };
+        return aiQueue;
+      case 'AI_HISTORY_CONTROL': return options.history?.(msg.action!) ?? { ok: false };
       case 'FLUSH_SPOOL':
         return { sent: 0, remaining: options.queued || 0 };
       case 'SAVE_CONFIG':
@@ -55,7 +63,7 @@ async function mount(options: {
   });
   const create = vi.fn(async () => ({}));
   const query = vi.fn(async () => [tab]);
-  vi.stubGlobal('chrome', { runtime: { sendMessage: runtime }, tabs: {
+  vi.stubGlobal('chrome', { runtime: { id: 'example-extension', sendMessage: runtime }, tabs: {
     query, sendMessage: send, create,
   } });
   // A fresh document per popup also isolates the module's DOMContentLoaded listener.
@@ -76,6 +84,7 @@ async function mount(options: {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   document.querySelector('iframe')?.remove();
   vi.resetModules();
@@ -623,4 +632,359 @@ it('refuses a manual snapshot when navigation has begun but the old URL is still
   el('captureBtn').click();
   await settle();
   expect(send).not.toHaveBeenCalledWith(tab.id, expect.objectContaining({ type: 'CAPTURE_NOW' }));
+});
+
+const aiUrl = 'https://chatgpt.com/c/example';
+
+it('keeps all AI providers off by default and saves only explicit choices', async () => {
+  const { runtime, send } = await mount({ url: aiUrl });
+  expect(send).not.toHaveBeenCalled();
+  expect(el('pageMeta').textContent).toContain('已关闭');
+  expect(el('captureBtn').hidden).toBe(true);
+  el('aiSettingsBtn').click();
+  expect((el('aiSection') as HTMLDetailsElement).open).toBe(true);
+  const sites = [...el('aiSites').querySelectorAll('input')];
+  expect(sites.map(s => s.value)).toEqual(Object.keys(AI_HOSTS));
+  expect(sites.every(s => !s.checked)).toBe(true);
+  sites[0].click();
+  sites[3].click();
+  el('saveBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { aiSites: ['chatgpt', 'deepseek-web'] } });
+});
+
+it('allows opting out of the last AI provider and copying only the extension ID', async () => {
+  const { runtime } = await mount({ settings: { aiSites: ['kimi'], ownerToken: 'fixture-owner' } });
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  el('settingsBtn').click();
+  expect((el('aiExtensionId') as HTMLInputElement).value).toBe('example-extension');
+  el('copyAiIdBtn').click();
+  await settle();
+  expect(writeText).toHaveBeenCalledWith('example-extension');
+  const kimi = el('aiSites').querySelector<HTMLInputElement>('[value="kimi"]')!;
+  expect(kimi.checked).toBe(true);
+  kimi.click();
+  el('saveBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { aiSites: [] } });
+});
+
+it.each([
+  ['waiting', '等待'], ['saved', '已确认收到'], ['queued', '待补传'],
+  ['error', '失败'], ['disabled', '未启用'], ['excluded', '不采集'],
+])('uses AI status %s independently of generic web controls', async (state, label) => {
+  const { create, send } = await mount({
+    url: aiUrl, settings: { aiSites: ['chatgpt'] },
+    page: { aiStatus: { state, count: 3 }, hasSelection: true, selectionPreview: 'Ignored' },
+  });
+  expect(el('pageMeta').textContent).toContain(label);
+  expect(el('pageMeta').textContent).toContain('3 条');
+  expect(el('captureBtn').hidden).toBe(true);
+  expect(el('selectionClipBox').hidden).toBe(true);
+  expect(el('noteBtn').hidden).toBe(true);
+  expect(el('selectionPreview').textContent).toBe('');
+  el('clipSelectionBtn').click();
+  el('openBtn').click();
+  await settle();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(create).toHaveBeenCalledWith({ url: 'http://127.0.0.1:8765/#channels/ai_chat' });
+});
+
+it.each(['https://chatgpt.com/share/example', aiUrl + '?temporary-chat=true'])(
+  'never falls back to web capture on %s', async url => {
+    const { send } = await mount({ url, settings: { aiSites: ['chatgpt'] } });
+    expect(send).not.toHaveBeenCalled();
+    expect(el('pageMeta').textContent).toContain('不采集');
+    expect(el('captureBtn').hidden).toBe(true);
+  });
+
+it('rejects stale status from a previous session', async () => {
+  await mount({
+    url: aiUrl, settings: { aiSites: ['chatgpt'] },
+    page: { url: aiUrl + '-old', aiStatus: { state: 'saved', count: 10 } },
+  });
+  expect(el('pageMeta').textContent).not.toContain('已保存');
+});
+
+it('reports a pending authorization and retries only the local AI queue', async () => {
+  const { runtime } = await mount({ aiQueue: { pending: 4, issue: 'approval' } });
+  expect(el('aiNotice').textContent).toContain('4 条');
+  expect(el('aiNotice').textContent).toContain('授权');
+  expect(el('queueDetails').hidden).toBe(true);
+  el('settingsBtn').click();
+  el('flushAiBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'FLUSH_AI' });
+  expect(runtime).not.toHaveBeenCalledWith({ type: 'FLUSH_SPOOL' });
+  expect(el('aiNotice').hidden).toBe(true);
+  expect((el('flushAiBtn') as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('surfaces a rejected row, filtered count and previous storage failure without exposing content', async () => {
+  await mount({ aiQueue: { pending: 3, rejected: 1, issue: 'invalid', lastAckAt: 1700000000000,
+    writeFailedAt: 1700000000200, filtered: 2 } });
+  expect(el('aiNotice').textContent).toContain('其中 1 条被拒');
+  const info = el('aiQueueStatus').textContent;
+  expect(info).toContain('最近收到回执');
+  expect(info).toContain('累计过滤 2');
+  expect(info).toContain('曾入队失败');
+});
+
+it('does not leave a stale pending label after background recovery', async () => {
+  await mount({ url: aiUrl, settings: { aiSites: ['chatgpt'] }, page: { aiStatus: { state: 'queued', count: 2 } },
+    aiQueue: { pending: 0, issue: '', lastAckAt: 1700000000000 } });
+  expect(el('pageMeta').textContent).toContain('当前无待补传批次');
+});
+
+const historyBase = {
+  phase: 'off', found: 0, saved: 0, pending: 0, partial: 0, failed: 0, undated: 0, messages: 0,
+  automatic: false, reason: '', updatedAt: 0, scanned: false,
+};
+const reply = (phase: string, extra = {}) => ({ ok: true, status: { ...historyBase, phase, ...extra } });
+const historySite = { url: aiUrl, settings: { aiSites: ['chatgpt'] } };
+const control = (action: string) => ({ type: 'AI_HISTORY_CONTROL', action });
+const visible = (id: string) => !el('history' + id).closest('[hidden]');
+
+async function showHistory() {
+  el('historyBtn').click();
+  await vi.waitFor(() => expect(el('historyPhase').textContent).not.toContain('检查进度中'));
+}
+
+it('requires a separate history action, with daily checks off by default and no secrets forwarded', async () => {
+  const { runtime } = await mount({
+    url: 'https://chatgpt.com/',
+    settings: { aiSites: ['chatgpt'], ownerToken: 'fixture-owner', vaultExtensionToken: 'fixture-vault' },
+    history: action => reply(action === 'start' ? 'done' : 'off'),
+  });
+  expect(visible('Btn')).toBe(true);
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'AI_HISTORY_CONTROL' }));
+  await showHistory();
+  expect(runtime).toHaveBeenCalledWith(control('status'));
+  expect(visible('Start')).toBe(true);
+  expect(el('historySetup').textContent).toContain('分钟');
+  expect(visible('DailyHint')).toBe(false);
+  expect((el('historyDaily') as HTMLInputElement).checked).toBe(false);
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'start' }));
+  el('historyStart').click();
+  el('historyStart').click();
+  await settle();
+  expect(runtime.mock.calls.filter(([m]) => m.action === 'start')).toEqual([
+    [{ ...control('start'), tabId: 7, automatic: false }],
+  ]);
+  expect(visible('Refresh')).toBe(true);
+  expect(visible('Start')).toBe(false);
+  el('historyDaily').click();
+  expect(visible('DailyHint')).toBe(true);
+  expect(el('historyDailyHint').textContent).toContain('重新打开缺少可靠更新时间的会话');
+  expect(visible('Start')).toBe(true);
+  expect(visible('Refresh')).toBe(false);
+  el('historyStart').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ ...control('start'), tabId: 7, automatic: true });
+});
+
+it('separately authorizes expanded discovery and shows overlaps, skipped sessions and coverage limits', async () => {
+  const { runtime } = await mount({ ...historySite, history: action => action === 'status' ? reply('off') : reply('done', {
+    extended: true, scanned: true, skipped: 9, additional: 3, reason: 'partial',
+    sources: { normal: 'unavailable', archived: 'visible', sidebar: 'visible', project: 'complete' },
+    counts: { normal: 0, archived: 3, sidebar: 10, project: 4 },
+  }) });
+  await showHistory();
+  expect((el('historyExtended') as HTMLInputElement).checked).toBe(false);
+  el('historyExtended').click();
+  el('historyStart').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ ...control('start'), tabId: 7, automatic: false, extended: true });
+  expect(el('historyCoverage').textContent).toContain('归档 3');
+  expect(el('historyCoverage').textContent).toContain('普通列表 未核实');
+  expect(el('historyCoverage').textContent).toContain('侧栏以外发现 3 个');
+  expect(el('historyIncremental').textContent).toContain('跳过 9');
+  expect(visible('Retry')).toBe(true);
+  el('historyRescan').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ ...control('rescan'), tabId: 7 });
+});
+
+it('does not authorize history by checking a site or saving popup settings', async () => {
+  const { runtime } = await mount({ url: aiUrl, history: () => reply('off') });
+  await showHistory();
+  expect(visible('Start')).toBe(false);
+  expect(el('historyHint').textContent).toContain('勾选');
+  el('aiSites').querySelector<HTMLInputElement>('[value="chatgpt"]')!.click();
+  expect(visible('Start')).toBe(false);
+  el('saveBtn').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ type: 'SAVE_CONFIG', patch: { aiSites: ['chatgpt'] } });
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'start' }));
+});
+
+it.each([
+  { url: aiUrl + '?temporary-chat=true' }, { url: 'https://chatgpt.com/share/example' },
+  { url: 'https://example.org/' }, { url: aiUrl, incognito: true },
+])('never offers to start a history job on a restricted tab $url', async opts => {
+  const { runtime } = await mount({ ...historySite, ...opts, history: () => reply('off') });
+  el('settingsBtn').click();
+  el('historySection').querySelector('summary')!.click();
+  await vi.waitFor(() => expect(el('historyPhase').textContent).not.toContain('检查进度中'));
+  expect(visible('Start')).toBe(false);
+  if (opts.incognito) expect(runtime).not.toHaveBeenCalledWith(control('status'));
+  el('historyStart').click();
+  await settle();
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'start' }));
+});
+
+it('rejects a changed active tab and settings edits before starting', async () => {
+  const { runtime, tab } = await mount({ ...historySite, history: () => reply('off') });
+  await showHistory();
+  el('enabled').click();
+  expect(visible('Start')).toBe(false);
+  el('enabled').click();
+  expect(visible('Start')).toBe(true);
+  vi.stubGlobal('chrome', { runtime: { sendMessage: runtime }, tabs: { query: async () => [{ ...tab, id: 8 }] } });
+  el('historyStart').click();
+  await settle();
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'start' }));
+  expect(el('historyHint').textContent).toContain('页面已改变');
+});
+
+it('shows partial coverage, missing times, failed counts and controls without exposing private labels', async () => {
+  const data = {
+    found: 12, saved: 8, partial: 3, failed: 2, pending: 2, messages: 52, undated: 14, scanned: true,
+    errors: { timeout: 1, 'sensitive title': 1 }, automatic: true, updatedAt: 1700000000000,
+  };
+  const { runtime } = await mount({ ...historySite, history: action => {
+    if (action === 'stop') return reply('off');
+    if (action === 'pause') return reply('paused', data);
+    return reply(action === 'status' || action === 'refresh' ? 'done' : 'reading', data);
+  } });
+  await showHistory();
+  expect(el('historyFound').textContent).toBe('12');
+  expect(el('historySaved').textContent).toBe('8');
+  expect(el('historyPending').textContent).toBe('2');
+  expect(el('historyGaps').textContent).toMatch(/3 个不完整.*2 个失败/);
+  expect(el('historyMessages').textContent).toMatch(/52 条消息.*14 条缺少发送时间/);
+  expect(el('historyReasons').textContent).toBe('超时 1');
+  expect(el('historyScope').textContent).toContain('未列出的会话可能缺失');
+  expect(el('historyUpdated').textContent).toContain('每日检查已开启');
+  expect(el('historySection').textContent).not.toContain('sensitive title');
+  for (const op of ['Refresh', 'Retry', 'Pause', 'Resume', 'Stop']) {
+    expect(visible(op)).toBe(true);
+    el('history' + op).click();
+    await settle();
+    const expected = control(op.toLowerCase());
+    expect(runtime).toHaveBeenCalledWith(['Pause', 'Stop'].includes(op) ? expected : { ...expected, tabId: 7 });
+  }
+  expect(visible('Report')).toBe(false);
+  expect(visible('Start')).toBe(true);
+});
+
+it.each([
+  ['approval', '允许此扩展'], ['offline', '本机工作台'], ['login', '登录'], ['account', '原账号'],
+  ['sensitive title', '无法确认'],
+])('shows only actionable local guidance for a blocked history job %s', async (reason, label) => {
+  await mount({ ...historySite, history: () => reply('blocked', { reason }) });
+  await showHistory();
+  expect(el('historyHint').textContent).toContain(label);
+  expect(el('historyHint').textContent).not.toContain('sensitive title');
+  expect(visible('Resume')).toBe(true);
+  expect(visible('Stop')).toBe(true);
+  expect(el('historyScope').textContent).toContain('尚未确认');
+});
+
+it.each([historyBase, undefined])('allows clearing unreadable progress even with status %j', async status => {
+  let attempts = 0;
+  const { runtime } = await mount({ ...historySite, history: action => {
+    if (action === 'stop' && ++attempts === 2) return reply('off');
+    return { ok: false, error: 'storage', status };
+  } });
+  await showHistory();
+  expect(visible('Stop')).toBe(true);
+  expect(visible('Setup')).toBe(false);
+  expect(el('historyPhase').textContent).toContain('无法读取');
+  expect(el('historyHint').textContent).toContain('清除进度');
+  el('enabled').click();
+  expect(visible('Stop')).toBe(true);
+  el('historyStop').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith(control('stop'));
+  el('enabled').click();
+  expect(visible('Stop')).toBe(true);
+  expect(visible('Start')).toBe(false);
+  el('historyStop').click();
+  await settle();
+  expect(visible('Stop')).toBe(false);
+  expect(visible('Start')).toBe(true);
+  expect(visible('Hint')).toBe(false);
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'start' }));
+});
+
+it('discards old progress responses when the settings view closes', async () => {
+  let release!: (s: unknown) => void;
+  const { runtime } = await mount({ ...historySite, history: () => new Promise(resolve => { release = resolve; }) });
+  el('historyBtn').click();
+  await vi.waitFor(() => expect(runtime).toHaveBeenCalledWith(control('status')));
+  el('backBtn').click();
+  release(reply('reading'));
+  await settle();
+  expect(el('historyControls').hidden).toBe(true);
+  expect(el('historyReport').hidden).toBe(true);
+});
+
+it('polls running jobs while expanded, stopping immediately after the user pauses', async () => {
+  let reads = 0;
+  const { runtime } = await mount({ ...historySite, history: action => {
+    if (action === 'status') {
+      reads++;
+      return reads === 1 ? reply('discovering') : reply('reading', { found: 8, saved: 2, pending: 6 });
+    }
+    return reply('paused');
+  } });
+  vi.useFakeTimers();
+  el('historyBtn').click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(el('historyPhase').textContent).toContain('查找');
+  await vi.advanceTimersByTimeAsync(2100);
+  expect(el('historyPhase').textContent).toContain('读取');
+  expect(el('historyPending').textContent).toBe('6');
+  el('historyPause').click();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(runtime).toHaveBeenCalledWith(control('pause'));
+  expect(visible('Resume')).toBe(true);
+  expect(reads).toBe(2);
+});
+
+it('keeps a failed start distinct from consent and never echoes untrusted errors', async () => {
+  await mount({ ...historySite, history: action => action === 'status'
+    ? reply('off') : { ok: false, error: 'sensitive label' } });
+  await showHistory();
+  el('historyStart').click();
+  await settle();
+  expect(el('historyPhase').textContent).toContain('未开启');
+  expect(el('historyHint').textContent).toContain('无法确认');
+  expect(el('historySection').textContent).not.toContain('sensitive label');
+  expect(visible('Report')).toBe(false);
+  expect(visible('Start')).toBe(true);
+});
+
+it.each([
+  ['kimi', 'https://www.kimi.com/chat/fixture-id?chat_enter_method=sidebar', 'Kimi'],
+  ['yuanbao', 'https://yuanbao.tencent.com/chat/agent-demo', '腾讯元宝'],
+  ['qwen', 'https://www.qianwen.com/', '千问'],
+  ['gemini-web', 'https://gemini.google.com/app', 'Gemini'],
+  ['doubao', 'https://www.doubao.com/chat/', '豆包'],
+  ['claude-web', 'https://claude.ai/new', 'Claude'],
+  ['deepseek-web', 'https://chat.deepseek.com/', 'DeepSeek'],
+])('only starts %s after explicit permission and hides unrelated list settings', async (site, url, label) => {
+  const { runtime } = await mount({ url, settings: { aiSites: [site] }, history: a => reply(a === 'status' ? 'off' : 'done') });
+  expect(visible('Btn')).toBe(true);
+  await showHistory();
+  expect(el('historySection').querySelector('summary')!.textContent).toContain(label);
+  expect(visible('ScopeHint')).toBe(true);
+  expect(visible('Extended')).toBe(false);
+  expect(runtime).toHaveBeenCalledWith({ ...control('status'), site });
+  expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'start' }));
+  el('historyStart').click();
+  await settle();
+  expect(runtime).toHaveBeenCalledWith({ ...control('start'), tabId: 7, automatic: false, site });
 });

@@ -65,12 +65,15 @@ const STRIP_PARAM_EXACT = new Set([
 const SENSITIVE_PARAM_PATTERN =
   /^(?:x-amz-|x-goog-|oauth_)|(?:^|[_-])(?:token|secret|password|passwd|apikey|api_key|signature|credential|auth_key|access_key|private_key)$/i;
 
-const DEFAULT_BLOCKED_DOMAINS = [
+const AI_CHAT_DEFAULT_BLOCKED_DOMAINS = [
   // A general reading permission does not include AI conversation histories.
   // These sites require independent consent and are excluded from page capture.
   'chatgpt.com', 'chat.openai.com', 'claude.ai', 'gemini.google.com',
   'chat.deepseek.com', 'doubao.com', 'kimi.com', 'kimi.moonshot.cn',
   'qianwen.com', 'tongyi.aliyun.com', 'chat.qwen.ai', 'yuanbao.tencent.com',
+];
+
+const SENSITIVE_DEFAULT_BLOCKED_DOMAINS = [
   'localhost',
   '127.0.0.1',
   '::1',
@@ -96,6 +99,11 @@ const DEFAULT_BLOCKED_DOMAINS = [
   'ccb.com',
   'abchina.com',
   'boc.cn',
+];
+
+const DEFAULT_BLOCKED_DOMAINS = [
+  ...AI_CHAT_DEFAULT_BLOCKED_DOMAINS,
+  ...SENSITIVE_DEFAULT_BLOCKED_DOMAINS,
 ];
 
 const SECRET_RE =
@@ -226,7 +234,7 @@ function isNonGlobalIpHost(rawHost: string): boolean {
   return false;
 }
 
-export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boolean {
+function matchesBlockedDomain(rawUrl: string, defaults: readonly string[], userBlocked: string[] = []): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -243,7 +251,7 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
   if (/(?:^|\.)(?:bank|ebank|onlinebanking|sso|oauth|auth|signin|login)\./.test(host)) {
     return true;
   }
-  const combined = [...DEFAULT_BLOCKED_DOMAINS, ...userBlocked.map((d) => d.trim().toLowerCase())];
+  const combined = [...defaults, ...userBlocked.map((d) => d.trim().toLowerCase())];
   for (const rule of combined) {
     if (!rule) continue;
     const cleanRule = rule.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
@@ -252,6 +260,17 @@ export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boo
     }
   }
   return false;
+}
+
+export function isDomainBlocked(rawUrl: string, userBlocked: string[] = []): boolean {
+  return matchesBlockedDomain(rawUrl, DEFAULT_BLOCKED_DOMAINS, userBlocked);
+}
+
+/** Policy check for explicitly opted-in AI-chat capture: preserves all local,
+ * auth, banking, password-manager and user block rules without treating the
+ * generic-reader AI exclusion list as a user opt-out. */
+export function isAiDomainBlocked(rawUrl: string, userBlocked: string[] = []): boolean {
+  return matchesBlockedDomain(rawUrl, SENSITIVE_DEFAULT_BLOCKED_DOMAINS, userBlocked);
 }
 
 export function redactInlineSecrets(text: string): string {

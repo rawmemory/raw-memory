@@ -46,6 +46,8 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.85 5.82 6.45.93-4.67 4.55 1.1 6.41L12 17.69l-5.73 3.02 1.1-6.41L2.7 9.75l6.45-.93Z"/></svg>
             <span id="pinLabel" aria-live="polite">标为重要</span>
           </button>
+          <button id="aiSettingsBtn" aria-controls="aiSection" hidden>云端接入</button>
+          <button id="historyBtn" aria-controls="historySection" hidden>历史同步</button>
         </div>
       </section>
       <div id="clipReceipt" hidden>
@@ -56,6 +58,7 @@
         <span id="queueNotice" role="status"></span>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
+      <p id="aiNotice" class="notice" role="status" hidden></p>
       <footer>
         <button id="blockDomainBtn" class="quiet" title="仅控制当前浏览器配置的扩展采集，桌面端历史同步独立设置" hidden disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.4 3.6 7.6 7.5 9.5 3.9-1.9 7.5-5.1 7.5-9.5V6Z"/><path d="M10 10v4m4-4v4"/></svg>
@@ -107,6 +110,74 @@
             </select></label>
             <label>浏览器标注<select id="browserLabel"><option value="">仅识别内核</option></select></label>
             <p>仅标注当前配置。历史和书签同步由工作台管理。</p>
+          </details>
+          <details id="aiSection">
+            <summary>AI 对话 · 云端接入</summary>
+            <p>在新版本机工作台（默认端口 8765）的「AI 对话 → 云端接入」中授权此扩展 ID。</p>
+            <div class="line" id="aiIdLine">
+              <label for="aiExtensionId">扩展 ID</label>
+              <button id="copyAiIdBtn">复制 ID</button>
+            </div>
+            <input id="aiExtensionId" readonly spellcheck="false" dir="ltr" />
+            <p>勾选并保存后，采集已打开会话中可见的提问和回复。内容仅存本机，未授权或离线时在浏览器中等待补传。</p>
+            <div id="aiSites" role="group" aria-label="允许采集的 AI 站点">
+              <label>ChatGPT<input type="checkbox" value="chatgpt" /></label>
+              <label>Claude（含 Code 网页版）<input type="checkbox" value="claude-web" /></label>
+              <label>Gemini<input type="checkbox" value="gemini-web" /></label>
+              <label>DeepSeek<input type="checkbox" value="deepseek-web" /></label>
+              <label>豆包<input type="checkbox" value="doubao" /></label>
+              <label>Kimi<input type="checkbox" value="kimi" /></label>
+              <label>千问及 Go<input type="checkbox" value="qwen" /></label>
+              <label>腾讯元宝<input type="checkbox" value="yuanbao" /></label>
+            </div>
+            <label>保存已加载的图片预览<input type="checkbox" id="aiImages" /></label>
+            <p>仅对已勾选的站点和已授权的历史同步生效。图片可能含隐私信息。只在本机保存可读取的缩略图，无法读取时标记缺口。关闭后清除待传图片，已保存的记录保留。</p>
+            <p>取消勾选并保存会清空该站点的待传队列，已保存的记录保留。</p>
+            <div class="line" id="aiQueueLine">
+              <p id="aiQueueStatus" role="status"></p>
+              <button id="flushAiBtn" disabled>重试补传</button>
+            </div>
+          </details>
+          <details id="historySection">
+            <summary>历史同步</summary>
+            <p id="historyPhase" role="status">检查进度中…</p>
+            <div id="historyReport" hidden>
+              <dl aria-label="会话数">
+                <div><dt>已发现</dt><dd id="historyFound"></dd></div>
+                <div><dt>已保存</dt><dd id="historySaved"></dd></div>
+                <div><dt>待处理</dt><dd id="historyPending"></dd></div>
+              </dl>
+              <p id="historyGaps"></p>
+              <p id="historyReasons" hidden></p>
+              <p id="historyMessages"></p>
+              <p id="historyScope"></p>
+              <p id="historyCoverage" hidden></p>
+              <p id="historyIncremental" hidden></p>
+              <p id="historyUpdated"></p>
+            </div>
+            <p id="historyHint" role="status" hidden></p>
+            <fieldset id="historyControls" aria-label="管理历史同步" hidden>
+              <div class="line">
+                <button id="historyPause" hidden>暂停</button>
+                <button id="historyResume" class="filled" hidden>继续同步</button>
+                <button id="historyRefresh" class="filled" hidden>立即检查更新</button>
+                <button id="historyRescan" hidden>逐个复核</button>
+                <button id="historyRetry" hidden>重试缺口与失败</button>
+              </div>
+              <div id="historySetup" hidden>
+                <p>扩展会在后台标签页逐个打开本账号的会话，内容仅存本机。首次同步可能需要几分钟或更久，可关闭弹窗。</p>
+                <p id="historyScopeHint" hidden></p>
+                <label>补查普通列表、归档和项目<input id="historyExtended" type="checkbox" aria-describedby="historyExtendedHint" /></label>
+                <p id="historyExtendedHint">额外查询本站列表、展开项目并打开归档管理页。将读取发现的旧会话，可能包含共享项目。不会更改归档状态。</p>
+                <label>每天自动检查更新<input id="historyDaily" type="checkbox" aria-describedby="historyDailyHint" /></label>
+                <p id="historyDailyHint" hidden>每日检查会重新打开缺少可靠更新时间的会话。</p>
+                <button id="historyStart" class="filled">允许并开始同步</button>
+              </div>
+              <div id="historyDisable" hidden>
+                <button id="historyStop" class="quiet">停用并清除同步进度</button>
+                <p>已入库的对话保留。已打开页面的采集由「云端接入」单独控制。</p>
+              </div>
+            </fieldset>
           </details>
           <details id="vaultSection">
             <summary>Vault 自动填表</summary>
