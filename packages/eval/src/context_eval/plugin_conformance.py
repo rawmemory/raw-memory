@@ -295,6 +295,7 @@ def verify_plugin_conformance(
                     config_path=cfg_path,
                     state_dir=state_dir,
                     plugin_privacy=manifest.default_privacy,
+                    plugin_device_bound=manifest.default_device_bound,
                     passthrough_keys=manifest.env_passthrough,
                     extra=extra_env,
                 )
@@ -360,6 +361,16 @@ def verify_plugin_conformance(
                             )
                         else:
                             _record("privacy_default", True, "All events obey default_privacy=local_only")
+
+                    if manifest.default_device_bound and sandbox.ingested_events:
+                        missing = sum(
+                            (event.get("privacy") or {}).get("device_bound") is not True
+                            for event in sandbox.ingested_events
+                        )
+                        _record(
+                            "device_bound", not missing,
+                            f"{missing} events missing the declared device boundary",
+                        )
 
                     # Verify non-empty signal hygiene & rate/body bounds
                     if sandbox.ingested_events:

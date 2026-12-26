@@ -64,7 +64,7 @@ class _LoopbackServer:
                     self.end_headers()
                     return
                 if self.path == "/api/v2/health":
-                    body = {"status": "ok", "version": "test"}
+                    body = {"status": "ok", "version": "test", "device_bound_supported": True}
                 elif self.path == "/api/0/info":
                     body = {"hostname": "localhost"}
                 elif self.path == "/api/0/buckets/":
