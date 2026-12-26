@@ -1414,6 +1414,7 @@ function renderChannels() {
                   <input id="imPasteName" type="text" placeholder="会话或群名称（选填）" />
                   <input id="imPasteProj" type="text" placeholder="归属项目（选填，如 raw-memory）" />
                 </div>
+                ${_chatSourceZoneField("imPasteZone")}
                 <textarea id="imPasteText" rows="9" style="width:100%;" placeholder="粘贴多条带时间行的对话文本…"></textarea>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap;">
                   <span class="ch-agent-notice">导入后，手动连接的本机 Agent 可使用新记录。</span>
@@ -1937,7 +1938,8 @@ async function _chatImport(path, payload) {
   if (!Number.isInteger(count) || count < 0 || (report.status && report.status !== "ok")) {
     throw new Error("未收到完整的导入结果，请查看导入记录。");
   }
-  return [`新增 ${fmtNum(count)} 条`, report.existing ? `重复 ${fmtNum(report.existing)} 条` : "",
+  return [`新增 ${fmtNum(count)} 条`, report.updated ? `更新 ${fmtNum(report.updated)} 条` : "",
+    report.existing ? `重复 ${fmtNum(report.existing)} 条` : "",
     report.deleted_skipped ? `跳过已撤回 ${fmtNum(report.deleted_skipped)} 条` : ""].filter(Boolean).join(" · ");
 }
 
@@ -1965,13 +1967,37 @@ async function uploadChatExport(input) {
   } finally { input.value = ""; }
 }
 
+function _chatSourceZoneField(id) {
+  let localZone = "";
+  try { localZone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) {}
+  const example = localZone ? `系统时区（${localZone}）` : "系统时区";
+  return `<label class="ch-paste-zone" for="${id}">原始时区
+    <input id="${id}" name="source_timezone" type="text" list="${id}List" maxlength="96"
+      placeholder="${esc(example)}" aria-describedby="${id}Help" autocomplete="off" spellcheck="false">
+    <datalist id="${id}List">
+      ${["UTC", "Asia/Shanghai", "Asia/Tokyo", "America/Los_Angeles", "America/New_York", "Europe/London"].map(t => `<option value="${t}"></option>`).join("")}
+    </datalist>
+    <span id="${id}Help" class="settings-row-s">留空按系统时区。可填城市时区或 UTC+08:00，原文中的时区偏移优先。</span>
+  </label>`;
+}
+
+function _chatSourceZone(id) {
+  const zone = document.getElementById(id)?.value.trim();
+  return zone ? {source_timezone: zone} : {};
+}
+
+function _chatImportedTime(item) {
+  const match = /^(\d{4}-\d\d-\d\d)T(\d\d:\d\d)(?::\d\d)?([+-]\d\d:\d\d)$/.exec(String(item.source_time || ""));
+  return match ? `${match[1]} ${match[2]} UTC${match[3]}` : fmtTimeShort(item.t_start);
+}
+
 async function submitConnectorPaste() {
   const text = document.getElementById("imPasteText")?.value || "";
   const session_name = document.getElementById("imPasteName")?.value?.trim() || null;
   const project = document.getElementById("imPasteProj")?.value?.trim() || null;
   if (!text.trim()) { showToast("请先粘贴聊天记录文本"); return; }
   try {
-    showToast(await _chatImport("paste", { text, session_name, project }));
+    showToast(await _chatImport("paste", { text, session_name, project, ..._chatSourceZone("imPasteZone") }));
     STATE.showChatPaste = false;
     await loadChannels();
   } catch (error) { showToast(error.message); }
@@ -1994,7 +2020,8 @@ function _chatImportPanel() {
     </form>
     <form data-import-pane="paste" hidden>
       <label>会话名称<input type="text" maxlength="160" name="session" placeholder="选填" autocomplete="off" /></label>
-      <label>聊天文字<textarea required rows="7" maxlength="2000000" name="text" placeholder="小林 2026/12/25 14:30&#10;下周二开项目会" spellcheck="false"></textarea></label>
+      ${_chatSourceZoneField("whPasteZone")}
+      <label>聊天文字<textarea required rows="5" maxlength="2000000" name="text" placeholder="小林 2026/12/25 14:30&#10;下周二开项目会" spellcheck="false"></textarea></label>
       <button type="submit" class="md-btn md-btn--filled md-btn--compact">导入粘贴内容</button>
     </form>
     <section data-import-pane="history" aria-label="手工导入记录" hidden></section>
@@ -2024,7 +2051,7 @@ function _bindChatImport(panel) {
     history.insertAdjacentHTML("beforeend", result.items.map(it => `
       <article>
         <div><strong>${esc(it.session === "pasted_chat" ? "粘贴的聊天记录" : it.session || "手工导入")}</strong> ${_restrictedRecordTag(it)}
-          <div class="settings-row-s">${esc(it.actor || "")} · ${esc(fmtTimeShort(it.t_start))}</div>
+          <div class="settings-row-s">${esc(it.actor || "")} · ${esc(_chatImportedTime(it))}</div>
           <p>${esc(it.preview || "")}</p>
         </div>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-import-withdraw="${esc(it.id)}">撤回</button>
@@ -2044,7 +2071,8 @@ function _bindChatImport(panel) {
     message("正在导入，请稍候…");
     try {
       const payload = file ? await _chatFilePayload(form.querySelector("input").files[0])
-        : { text: form.elements.namedItem("text").value, session_name: form.elements.namedItem("session").value.trim() || null };
+        : { text: form.elements.namedItem("text").value, session_name: form.elements.namedItem("session").value.trim() || null,
+            ..._chatSourceZone("whPasteZone") };
       const result = await _chatImport(file ? "upload" : "paste", payload);
       form.reset();
       message(result);

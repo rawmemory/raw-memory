@@ -9,7 +9,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from context_collectors.chat import parse_chat_export_file, save_chat_allowlist
+from context_collectors.chat import (
+    parse_chat_export_file,
+    parse_pasted_chat_text,
+    save_chat_allowlist,
+)
 from context_eval import workbench_channels_vault as channels
 from context_hub.store import HubStore
 
@@ -105,6 +109,41 @@ def test_manual_import_respects_exclusions_and_preserves_older_restrictions(wb, 
     assert not client.get(HISTORY).json()["items"]
 
 
+def test_paste_can_correct_timezone_without_duplicate_or_losing_owner_metadata(wb):
+    client, store, _ = wb
+    content = {"text": "示例 2026/11/27 18:00\n明天同步项目进展", "session_name": "合成"}
+    assert client.post(PASTE, json={**content, "source_timezone": "UTC", "project": "retained"}).json()["created"] == 1
+    [old] = client.get(HISTORY).json()["items"]
+    request = {**content, "source_timezone": "Asia/Shanghai"}
+    report = client.post(PASTE, json=request).json()
+    assert report["updated"] == 1 and report["created"] == 0
+    [new] = client.get(HISTORY).json()["items"]
+    assert old["id"] == new["id"] and old["t_start"] - new["t_start"] == 8 * 3_600_000
+    assert new["source_time"] == "2026-11-27T18:00:00+08:00"
+    assert store.get_raw(old["id"], agent=True)["project"] == "retained"
+    assert client.post(PASTE, json={**content, "source_timezone": "UTC+08:00"}).json()["existing"] == 1
+    assert client.delete(f"/api/channels/source/event/{old['id']}").status_code == 200
+    assert client.post(PASTE, json={**content, "source_timezone": "UTC"}).json()["deleted_skipped"] == 1
+    assert not client.get(HISTORY).json()["items"]
+
+
+def test_retime_cannot_override_earlier_protection_or_accept_bad_zone(wb):
+    client, store, _ = wb
+    text = "[2026-11-27 18:00] Ada: Example session."
+    old, = parse_pasted_chat_text(text, source_timezone="UTC", allowlist={"exclude_sessions": []})
+    old.privacy.tier = "local_only"
+    old.privacy.locked = True
+    ref = store.ingest_event(old)["event"]["id"]
+    original = store.get_raw(ref, agent=False)
+    blocked = client.post(PASTE, json={"text": text, "source_timezone": "UTC+08:00"})
+    assert blocked.json()["existing"] == 1
+    assert store.get_raw(ref, agent=False) == original
+    assert not store.list_raw(agent=True)
+    invalid = client.post(PASTE, json={"text": text, "source_timezone": "Not/Real"})
+    assert invalid.status_code == 422 and "时区" in invalid.text and "Not/Real" not in invalid.text
+    assert not client.get(HISTORY).json()["items"]
+
+
 def test_cursor_and_paste_are_reviewable_without_a_plugin(wb):
     client, store, _ = wb
     assert client.post(UPLOAD, json={"filename": "export.json", "content": export(41)}).status_code == 200
@@ -149,9 +188,10 @@ const env = {document,window:dom.window, STATE:{}, FileReader:dom.window.FileRea
   fetch:async(url,opts={})=>{
     requests.push([url,opts.body && JSON.parse(opts.body),opts.method]);
     const data = url.endsWith("/manual-imports")
-      ? {items:[{id:"test",actor:"demo",session:"example",t_start:1,preview:"<img src=x onerror=alert(1)>"}]}
+      ? {items:[{id:"test",actor:"demo",session:"pasted_chat",t_start:1,source_time:"2026-11-27T18:00:00+08:00",
+          preview:"<img src=x onerror=alert(1)>"}]}
       : opts.method === "DELETE" ? {deleted_id:"test"}
-      : opts.body.includes("content_b64") ? {report:{created:2,existing:1,deleted_skipped:1}} : {created:1};
+      : opts.body.includes("content_b64") ? {report:{created:2,existing:1,deleted_skipped:1}} : {created:0,updated:1};
     return {ok:true,json:async()=>data};
   }};
 vm.createContext(env);
@@ -178,9 +218,17 @@ const turn = async()=>new Promise(resolve=>setTimeout(resolve,25));
   host.querySelector('form[data-import-pane=paste]').requestSubmit();
   await turn();
   assert.deepEqual(requests[1][1],{text:"hello",session_name:null});
+  host.querySelector("#whPasteZone").value="UTC+08:00";
+  host.querySelector("textarea").value="hello";
+  host.querySelector('form[data-import-pane=paste]').requestSubmit();
+  await turn();
+  assert.equal(requests[2][1].source_timezone,"UTC+08:00");
+  assert.match(host.querySelector('[role="status"]').textContent,/更新 1 条/);
   host.querySelector('[data-import-view=history]').click();
   await turn();
   assert.ok(host.querySelector("article") && !host.querySelector("img"));
+  assert.ok(host.querySelector("article").textContent.includes("18:00 UTC+08:00"));
+  assert.ok(!host.querySelector("article").textContent.includes("pasted_chat"));
   host.querySelector("[data-import-withdraw]").click();
   await turn();
   assert.equal(requests.at(-1)[2],"DELETE");

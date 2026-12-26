@@ -177,6 +177,7 @@ class ChatUploadIn(BaseModel):
 class ChatPasteIn(BaseModel):
     text: str = Field(..., min_length=1, max_length=2_000_000)
     session_name: str | None = Field(default=None, max_length=160)
+    source_timezone: str | None = Field(default=None, max_length=96)
     project: str | None = Field(default=None, max_length=120)
     # Stale import pages must not post the retired grant or require a second consent.
     allow_immediately: bool | None = None
@@ -7413,8 +7414,29 @@ def build_channels_and_vault_router(
             raise HTTPException(503, "聊天采集设置不可读。已暂停导入，请修复原配置后重试。")
         return config
 
-    def _import_selected_messages(events: list[RawEventIn]) -> dict[str, Any]:
-        """Import only reviewed input. Replays cannot overwrite or resurrect existing records."""
+    def _retime_paste(row: sqlite3.Row, event: RawEventIn) -> RawEventIn | None:
+        """Only the same, unrestricted paste may correct its instant. Keep the owner's prior content."""
+        if (event.provenance.connector != "chat-for-agent/chat-paste"
+                or row["t_start"] == event.t_start or row["privacy_tier"] != "shareable"
+                or row["valid_until"] is not None or event.privacy.tier != "shareable"
+                or not event.context.get("source_time")):
+            return None
+        try:
+            prior = RawEventIn.model_validate_json(row["event_json"])
+        except (TypeError, ValueError):
+            return None
+        if (prior.privacy.locked or prior.privacy.tier != "shareable" or prior.valid_until is not None
+                or prior.context.get("recalled") or prior.kind != "message"
+                or prior.source != event.source or prior.provenance.connector != event.provenance.connector
+                or prior.provenance.source_id != event.provenance.source_id):
+            return None
+        prior.t_start = prior.t_end = event.t_start
+        prior.context["source_time"] = event.context["source_time"]
+        prior.provenance.content_hash = None
+        return prior
+
+    def _import_selected_messages(events: list[RawEventIn], *, paste: bool = False) -> dict[str, Any]:
+        """Re-importing identical input cannot resurrect a withdrawal or undo an earlier restriction."""
         if not events:
             raise HTTPException(422, "未找到可导入的消息。请核对会话排除列表、文件格式和时间行。")
         existing = withdrawn = 0
@@ -7423,19 +7445,27 @@ def build_channels_and_vault_router(
             for event in events:
                 key = (event.source, event.provenance.connector, event.provenance.source_id)
                 row = conn.execute(
-                    "SELECT deleted FROM raw_events WHERE source=? AND connector=? AND source_id=?", key
+                    """SELECT deleted, privacy_tier, valid_until, t_start, CASE WHEN ? THEN event_json END AS event_json
+                       FROM raw_events WHERE source=? AND connector=? AND source_id=?""", (paste, *key)
                 ).fetchone()
                 if row is not None and row["deleted"]:
                     withdrawn += 1
-                elif row is not None or key in pending:
+                    continue
+                if key in pending:
                     existing += 1
-                else:
-                    context = dict(event.context or {})
-                    context["manual_import"] = True
-                    context.setdefault("capture_method", "manual_import")
-                    event.context = context
-                    event.privacy.device_bound = True
-                    pending[key] = event
+                    continue
+                if row is not None:
+                    retimed = _retime_paste(row, event) if paste else None
+                    if retimed is None:
+                        existing += 1
+                        continue
+                    event = retimed
+                context = dict(event.context or {})
+                context["manual_import"] = True
+                context.setdefault("capture_method", "manual_import")
+                event.context = context
+                event.privacy.device_bound = True
+                pending[key] = event
             result = store.ingest_batch(list(pending.values()))
         result["existing"] += existing
         result["deleted_skipped"] += withdrawn
@@ -7491,10 +7521,13 @@ def build_channels_and_vault_router(
             try:
                 events = parse_pasted_chat_text(
                     body.text, session_name=body.session_name, allowlist=config, project=body.project,
+                    source_timezone=body.source_timezone,
                 )
-            except (TypeError, ValueError, KeyError, OverflowError):
-                raise HTTPException(422, "未能识别聊天记录，请核对文本的时间行。") from None
-            result = _import_selected_messages(events)
+            except (TypeError, ValueError, KeyError, OverflowError, OSError):
+                raise HTTPException(
+                    422, "请核对原始日期和时区。遇到夏令时切换，请在时间后标明偏移，例如 01:30-04:00。"
+                ) from None
+            result = _import_selected_messages(events, paste=True)
         first = events[0].context or {}
         return {**result, "session_id": first.get("session_id"), "session_name": first.get("session_name")}
 
@@ -7507,14 +7540,15 @@ def build_channels_and_vault_router(
             rows = conn.execute(
                 """SELECT rowid AS sequence, id, actor, t_start, privacy_tier,
                           substr(body_text,1,320) AS preview,
-                          json_extract(event_json,'$.context.session_name') AS session
+                          json_extract(event_json,'$.context.session_name') AS session,
+                          json_extract(event_json,'$.context.source_time') AS source_time
                    FROM raw_events WHERE rowid < ? AND deleted=0 AND connector LIKE 'chat-for-agent/%'
                      AND json_valid(event_json) AND json_extract(event_json,'$.context.manual_import')=1
                    ORDER BY rowid DESC LIMIT 41""",
                 ((1 << 63) - 1 if before is None else before,),
             ).fetchall()
         return {
-            "items": [{k: row[k] for k in ("id", "session", "actor", "t_start", "preview", "privacy_tier")}
+            "items": [{k: row[k] for k in ("id", "session", "actor", "t_start", "source_time", "preview", "privacy_tier")}
                       for row in rows[:40]],
             "next": rows[39]["sequence"] if len(rows) > 40 else None,
         }

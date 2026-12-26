@@ -2362,6 +2362,9 @@
   }
   .ch-import-panel form { gap: 16px; }
   .ch-import-panel form > button { justify-self: end; }
+  .ch-paste-zone { display: grid; gap: 6px; min-width: 0; font-size: 13px; margin-bottom: 10px; }
+  .ch-paste-zone input { width: 100%; min-width: 0; }
+  .ch-import-panel .ch-paste-zone { margin-bottom: 0; }
   .ch-import-panel input, .ch-import-panel textarea { width: 100%; min-width: 0; }
   .ch-import-panel textarea { resize: vertical; min-height: 104px; }
   .ch-chat-picker {
