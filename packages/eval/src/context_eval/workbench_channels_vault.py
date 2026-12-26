@@ -4081,6 +4081,58 @@ def build_channels_and_vault_router(
             if isinstance(payload, dict) and "secret" in payload:
                 payload["secret"] = ""
 
+    def _on_hub_secret_detected(
+        candidates: list[dict[str, str]],
+        event_meta: dict[str, Any],
+    ) -> None:
+        """Channel-agnostic RAM-only bridge from HubStore secret firewall to Vault API key intake."""
+        if not candidates:
+            return
+        meta = event_meta if isinstance(event_meta, dict) else {}
+        t_start = meta.get("t_start")
+        t_obs = meta.get("t_observed")
+        try:
+            eff_ts = (
+                int(t_start)
+                if t_start is not None and int(t_start) > 0
+                else (int(t_obs) if t_obs is not None and int(t_obs) > 0 else now_ms())
+            )
+        except (TypeError, ValueError):
+            eff_ts = now_ms()
+        src_url = str(meta.get("source_url") or "").strip() or None
+        src_app = str(meta.get("source_app") or meta.get("source") or "").strip() or None
+        win_title = str(meta.get("source_window_title") or "").strip() or None
+        concealed = bool(meta.get("concealed", False))
+        vault_blind_copy = bool(meta.get("vault_blind_copy", False))
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            secret_val = str(cand.get("value") or "")
+            key_tag = str(cand.get("tag") or "").strip() or None
+            if not secret_val:
+                continue
+            payload: dict[str, Any] = {
+                "secret": secret_val,
+                "key_type": key_tag,
+                "source_url": src_url,
+                "source_app": src_app,
+                "source_window_title": win_title,
+                "copied_at_ms": eff_ts,
+                "concealed": concealed,
+                "vault_blind_copy": vault_blind_copy,
+            }
+            try:
+                _propose_api_key_local(payload)
+            except Exception:  # noqa: BLE001
+                # Fail closed: never break ingest and never log or persist plaintext secrets.
+                pass
+            finally:
+                payload["secret"] = ""
+                payload.clear()
+                secret_val = ""
+
+    store.set_secret_detector_hook(_on_hub_secret_detected)
+
     def _count_pending_vault_requests_fast() -> int:
         if not vault.db_path.is_file():
             return 0

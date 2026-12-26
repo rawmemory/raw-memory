@@ -118,14 +118,17 @@ from .models import (
     strictest_tier,
 )
 from .privacy import (
+    API_KEY_PATTERNS,
     DEFAULT_CHANNEL_POLICIES,
     HARD_SECRET_PII_TAGS,
     PRIVATE_BROWSER_KINDS,
     detect_secrets,
+    extract_high_confidence_api_keys,
     privacy_is_locked,
     redact_sensitive_text,
     resolve_privacy_tier,
     sanitize_browser_source_id,
+    sanitize_origin_path_url,
     sanitize_raw_event_urls,
 )
 from .project_resolver import (
@@ -200,6 +203,7 @@ _SECRET_PII_TAGS: tuple[str, ...] = (
     "xai_key",
     "slack_token",
 )
+_API_KEY_PII_TAGS: frozenset[str] = frozenset(tag for tag, _ in API_KEY_PATTERNS)
 _SECRET_PII_TAGS_SQL = " OR ".join(
     f"INSTR(LOWER(COALESCE(json_extract(event_json, '$.privacy.pii_tags'), '')), '{tag}') > 0"
     for tag in _SECRET_PII_TAGS
@@ -896,12 +900,16 @@ class HubStore:
         in_memory: bool = False,
         read_only: bool = False,
         local_device_aliases: Iterable[str] | None = None,
+        on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = None,
     ):
         if in_memory and read_only:
             raise ValueError("Cannot combine in_memory=True and read_only=True")
         self.data_dir = Path(data_dir)
         self.in_memory = in_memory
         self.read_only = read_only
+        self._on_secret_detected: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None = (
+            on_secret_detected
+        )
         self._local_device_aliases: frozenset[str] | None = (
             frozenset(str(a).strip() for a in local_device_aliases if str(a or "").strip())
             if local_device_aliases is not None
@@ -968,6 +976,13 @@ class HubStore:
     def resolve_device_id_aliases(self, device_id: str | None) -> list[str]:
         """Resolve local equivalent `device_id`s for cross-channel joins while isolating remote devices."""
         return equivalent_device_ids(device_id, local_aliases=self._local_device_aliases)
+
+    def set_secret_detector_hook(
+        self,
+        callback: Callable[[list[dict[str, str]], dict[str, Any]], Any] | None,
+    ) -> None:
+        """Register or clear a RAM-only callback notified when ingest detects high-confidence API keys."""
+        self._on_secret_detected = callback
 
     def close(self) -> None:
         if self._read_snapshot.conn is not None and self._read_snapshot.conn is not self._mem_conn:
@@ -1758,6 +1773,133 @@ class HubStore:
         winner = conn.execute("SELECT * FROM raw_events WHERE id=?", (winner["id"],)).fetchone()
         return winner, True
 
+    @staticmethod
+    def _collect_secret_scan_text(event: dict[str, Any]) -> str:
+        content = event.get("content") or {}
+        context = event.get("context") or {}
+        parts = [
+            str(content.get("text") or ""),
+            str(content.get("summary") or ""),
+            str(content.get("title") or ""),
+        ]
+        src = event.get("source")
+        if src == "browser":
+            parts.append(str(content.get("note") or ""))
+            parts.append(str(context.get("search_query") or ""))
+        elif src == "window":
+            parts.append(str(context.get("window_title") or ""))
+            parts.append(str(context.get("document_path") or ""))
+            parts.append(str(context.get("document_name") or ""))
+        for ex in content.get("excerpts") or []:
+            if isinstance(ex, dict) and ex.get("text"):
+                parts.append(str(ex["text"]))
+            if src == "browser" and isinstance(ex, dict) and ex.get("context"):
+                parts.append(str(ex["context"]))
+        return "\n".join(parts)
+
+    @staticmethod
+    def _build_safe_secret_event_meta(
+        event: dict[str, Any],
+        secret_tags: list[str],
+        raw_secret_values: list[str],
+    ) -> dict[str, Any]:
+        """Construct strictly secret-free event metadata for RAM-only secret intake hooks."""
+        content = event.get("content") or {}
+        context = event.get("context") or {}
+        prov = event.get("provenance") or {}
+        privacy = event.get("privacy") or {}
+
+        def _clean_text(val: Any, *, max_len: int = 200) -> str | None:
+            raw = str(val or "").strip()
+            if not raw:
+                return None
+            redacted, _ = redact_sensitive_text(raw)
+            for secret_val in raw_secret_values:
+                if secret_val and secret_val in redacted:
+                    redacted = redacted.replace(secret_val, "[REDACTED]")
+            redacted = redacted.strip()[:max_len]
+            return redacted or None
+
+        clean_url: str | None = None
+        for url_cand in (
+            content.get("source_url"),
+            content.get("url_norm"),
+            content.get("url"),
+            context.get("source_url"),
+            context.get("url_norm"),
+            context.get("url"),
+            prov.get("locator"),
+        ):
+            if isinstance(url_cand, str) and url_cand.strip().lower().startswith(("http://", "https://")):
+                sanitized = sanitize_origin_path_url(url_cand)
+                if sanitized and not any(sv and sv in sanitized for sv in raw_secret_values):
+                    clean_url = sanitized
+                    break
+
+        raw_app = (
+            context.get("app_bundle")
+            or context.get("app_name")
+            or context.get("application")
+            or context.get("source_app")
+            or context.get("provider")
+            or context.get("browser")
+            or event.get("source")
+        )
+        raw_title = (
+            context.get("window_title")
+            or content.get("title")
+            or context.get("session_title")
+        )
+        return {
+            "event_id": str(event.get("id") or ""),
+            "source": str(event.get("source") or ""),
+            "connector": str(prov.get("connector") or ""),
+            "kind": str(event.get("kind") or ""),
+            "source_id": _clean_text(prov.get("source_id"), max_len=240),
+            "t_start": int(event.get("t_start") or 0),
+            "t_observed": int(event.get("t_observed") or 0),
+            "device_id": _clean_text(event.get("device_id"), max_len=120),
+            "project": _clean_text(event.get("project"), max_len=120),
+            "privacy_tier": str(privacy.get("tier") or "local_only"),
+            "privacy_locked": bool(privacy.get("locked")),
+            "secret_tags": [str(t) for t in secret_tags],
+            "source_url": clean_url,
+            "source_app": _clean_text(raw_app, max_len=160),
+            "source_window_title": _clean_text(raw_title, max_len=200),
+            "concealed": bool(context.get("concealed", False)),
+            "vault_blind_copy": bool(context.get("vault_blind_copy", False)),
+        }
+
+    @classmethod
+    def _dispatch_secret_detected_hook(
+        cls,
+        hook: Callable[[list[dict[str, str]], dict[str, Any]], Any],
+        event: dict[str, Any],
+        secret_tags: list[str],
+    ) -> None:
+        """Extract high-confidence API keys strictly in RAM, notify hook safely, and scrub immediately."""
+        combined_text = ""
+        candidates: list[dict[str, str]] = []
+        raw_values: list[str] = []
+        try:
+            combined_text = cls._collect_secret_scan_text(event)
+            candidates = extract_high_confidence_api_keys(combined_text)
+            if not candidates:
+                return
+            raw_values = [str(c.get("value") or "") for c in candidates if c.get("value")]
+            event_meta = cls._build_safe_secret_event_meta(event, secret_tags, raw_values)
+            hook(candidates, event_meta)
+        except Exception:  # noqa: BLE001
+            # Fail-closed security invariant: never disrupt ingest and never log raw secret values.
+            pass
+        finally:
+            for cand in candidates:
+                if isinstance(cand, dict) and "value" in cand:
+                    cand["value"] = ""
+            candidates.clear()
+            raw_values.clear()
+            combined_text = ""
+
     def ingest_event(
         self,
         raw_in: RawEventIn | dict[str, Any],
@@ -1765,6 +1907,48 @@ class HubStore:
         write_l0: bool = True,
         sync_md: bool = False,
         _defer_generated_links: bool = False,
+    ) -> dict[str, Any]:
+        secret_hook = self._on_secret_detected
+        secret_capture: list[tuple[dict[str, Any], list[str]]] | None = (
+            []
+            if (secret_hook is not None and (write_l0 or not _defer_generated_links))
+            else None
+        )
+        try:
+            res = self._ingest_event_impl(
+                raw_in,
+                write_l0=write_l0,
+                sync_md=sync_md,
+                _defer_generated_links=_defer_generated_links,
+                _secret_capture=secret_capture,
+            )
+            if (
+                secret_hook is not None
+                and secret_capture
+                and res.get("status") in {"created", "updated"}
+            ):
+                ev_ref, detected_tags = secret_capture[-1]
+                persisted_id = (
+                    res["event"].get("id")
+                    if isinstance(res.get("event"), dict)
+                    else None
+                )
+                if persisted_id:
+                    ev_ref["id"] = str(persisted_id)
+                self._dispatch_secret_detected_hook(secret_hook, ev_ref, detected_tags)
+            return res
+        finally:
+            if secret_capture is not None:
+                secret_capture.clear()
+
+    def _ingest_event_impl(
+        self,
+        raw_in: RawEventIn | dict[str, Any],
+        *,
+        write_l0: bool = True,
+        sync_md: bool = False,
+        _defer_generated_links: bool = False,
+        _secret_capture: list[tuple[dict[str, Any], list[str]]] | None = None,
     ) -> dict[str, Any]:
         model = raw_in if isinstance(raw_in, RawEventIn) else RawEventIn.model_validate(raw_in)
         if model.source == "browser" and write_l0:
@@ -1929,6 +2113,15 @@ class HubStore:
             event["privacy"] = {"tier": tier, "pii_tags": pii_tags}
             if privacy_is_locked(privacy):
                 event["privacy"]["locked"] = True
+            if (
+                _secret_capture is not None
+                and tier == "local_only"
+                and bool(event["privacy"].get("locked"))
+                and event.get("source") != "vault"
+            ):
+                api_key_tags = [t for t in pii_tags if str(t).casefold() in _API_KEY_PII_TAGS]
+                if api_key_tags:
+                    _secret_capture.append((event, api_key_tags))
 
             prov = event["provenance"]
             # A full rebuild defers this check until all daily records, withdrawals
@@ -4755,6 +4948,171 @@ class HubStore:
                 return inline_text
         return inline_text
 
+    @staticmethod
+    def _stratify_or_tail_candidates(
+        head_items: list[tuple[str, float]],
+        tail_items: list[tuple[str, float]],
+        row_by_id: dict[str, Any],
+        *,
+        extra_budget: int = 32,
+        underrep_threshold: int = 2,
+        pass1_per_source: int = 2,
+        max_per_source: int = 8,
+        skip_predicate: Callable[[Any], bool] | None = None,
+    ) -> list[tuple[str, float]]:
+        """Deterministic 2-pass round-robin stratification for OR-backfill tail candidates.
+
+        Pass 1 admits up to `pass1_per_source` docs round-robin from each distinct
+        underrepresented source (`head_count < underrep_threshold`) so matching rare
+        channels always reach salience scoring before high-volume sources consume
+        `extra_budget`. Pass 2 distributes remaining budget round-robin across all
+        sources up to `max_per_source`.
+        """
+        if extra_budget <= 0 or not tail_items:
+            return list(head_items)
+        head_src_counts: Counter[str] = Counter()
+        for rid, _ in head_items:
+            row = row_by_id[rid]
+            if skip_predicate is not None and skip_predicate(row):
+                continue
+            head_src_counts[str(row["source"] or "").casefold()] += 1
+
+        tail_by_src: dict[str, list[tuple[str, float]]] = {}
+        for rid, bm_sc in tail_items:
+            row = row_by_id[rid]
+            if skip_predicate is not None and skip_predicate(row):
+                continue
+            src = str(row["source"] or "").casefold()
+            tail_by_src.setdefault(src, []).append((rid, bm_sc))
+        if not tail_by_src:
+            return list(head_items)
+
+        out = list(head_items)
+        admitted: Counter[str] = Counter()
+        cursors: dict[str, int] = {src: 0 for src in tail_by_src}
+        remaining = int(extra_budget)
+
+        # Pass 1: admit up to `pass1_per_source` docs round-robin per underrepresented source.
+        underrep_srcs = sorted(
+            (src for src in tail_by_src if head_src_counts[src] < underrep_threshold),
+            key=lambda src: (head_src_counts[src], tail_by_src[src][0][1], src),
+        )
+        for _ in range(max(0, pass1_per_source)):
+            if remaining <= 0:
+                break
+            progressed = False
+            for src in underrep_srcs:
+                if remaining <= 0:
+                    break
+                bucket = tail_by_src[src]
+                pos = cursors[src]
+                if pos < len(bucket) and admitted[src] < max_per_source:
+                    out.append(bucket[pos])
+                    cursors[src] = pos + 1
+                    admitted[src] += 1
+                    remaining -= 1
+                    progressed = True
+            if not progressed:
+                break
+
+        # Pass 2: distribute remaining budget round-robin across all tail sources up to cap.
+        if remaining > 0:
+            all_srcs = sorted(
+                tail_by_src.keys(),
+                key=lambda src: (
+                    head_src_counts[src] + admitted[src],
+                    tail_by_src[src][0][1],
+                    src,
+                ),
+            )
+            while remaining > 0:
+                progressed = False
+                for src in all_srcs:
+                    if remaining <= 0:
+                        break
+                    bucket = tail_by_src[src]
+                    pos = cursors[src]
+                    if pos < len(bucket) and admitted[src] < max_per_source:
+                        out.append(bucket[pos])
+                        cursors[src] = pos + 1
+                        admitted[src] += 1
+                        remaining -= 1
+                        progressed = True
+                if not progressed:
+                    break
+        return out
+
+    @staticmethod
+    def _match_quality_tier(
+        *,
+        in_and: bool,
+        is_low_sig: bool,
+        is_mech_tool: bool = False,
+        matched_score: float = 0.0,
+        matched_units: int = 0,
+        coverage: float = 0.0,
+        sem_score: float = 0.0,
+    ) -> int:
+        """Map a candidate's match strength into a coarse tier (smaller is stronger).
+
+        Used to scope `title_only` browser demotion strictly within the same match tier:
+        - 0: exact conjunctive `AND` hit (or explicit voice window)
+        - 1: strong multi-term `OR` hit (`>=3` units, or `>=2` units with `>=0.60` coverage)
+             or strong semantic hit (`>=0.55`)
+        - 2: multi-term `OR` hit (`>=2` units or `matched_score >= 2.0`)
+        - 3: single-term / weak `OR` hit
+        - 4: low-signal browser record (feed homepages, `curation_tier='low_signal'`)
+        - 5: demoted mechanical AI tool trace
+        """
+        if is_mech_tool:
+            return 5
+        if is_low_sig:
+            return 4
+        if in_and:
+            return 0
+        if matched_units >= 3 or (matched_units >= 2 and coverage >= 0.60) or sem_score >= 0.55:
+            return 1
+        if matched_units >= 2 or matched_score >= 2.0:
+            return 2
+        return 3
+
+    @staticmethod
+    def _demote_title_only_within_tier(
+        items: list[Any],
+        *,
+        is_title_only: Callable[[Any], bool],
+        tier_of: Callable[[Any], int],
+    ) -> list[Any]:
+        """Demote `title_only` browser items strictly behind same-or-stronger-tier real-body
+        items while preserving non-`title_only` relative order and never letting weaker-tier
+        noise outrank stronger-tier `title_only` hits."""
+        non_title: list[tuple[int, int, Any]] = []
+        title_items: list[tuple[int, int, Any]] = []
+        for pos, item in enumerate(items):
+            tier = tier_of(item)
+            if is_title_only(item):
+                title_items.append((pos, tier, item))
+            else:
+                non_title.append((pos, tier, item))
+        if not title_items or not non_title:
+            return list(items)
+        buckets: dict[int, list[Any]] = defaultdict(list)
+        for t_pos, t_tier, t_item in title_items:
+            anchor = 0
+            for idx, (nt_pos, nt_tier, _) in enumerate(non_title):
+                if nt_pos < t_pos or nt_tier <= t_tier:
+                    anchor = idx + 1
+            buckets[anchor].append(t_item)
+        out: list[Any] = []
+        if 0 in buckets:
+            out.extend(buckets[0])
+        for idx, (_, _, nt_item) in enumerate(non_title):
+            out.append(nt_item)
+            slot = idx + 1
+            if slot in buckets:
+                out.extend(buckets[slot])
+        return out
+
     def _query_raw_fts_with_chunks(
         self,
         conn: sqlite3.Connection,
@@ -4827,7 +5185,7 @@ class HubStore:
             and since_ms is None
             and until_ms is None
         )
-        sub_cap = max(160, fetch_cap * 3)
+        sub_cap = max(320, fetch_cap * 5)
         sub_priv = (
             "r.deleted = 0 AND " + raw_scope_sql("r", at_ms=active_at_ms)
             if agent
@@ -4869,13 +5227,69 @@ class HubStore:
         )
 
         def _supplement_non_tool_rows(
-            rows: list[sqlite3.Row], expr: str, *, chunks: bool
+            rows: list[sqlite3.Row],
+            expr: str,
+            *,
+            chunks: bool,
+            exhausted: bool = False,
+            from_unfiltered_prefix: bool = False,
         ) -> list[sqlite3.Row]:
-            if not demote_tool_traces or not rows:
+            if not demote_tool_traces or not rows or exhausted:
                 return rows
             non_tool_cnt = sum(1 for r in rows if not is_mechanical_ai_tool_record(r))
-            if non_tool_cnt >= limit + offset or non_tool_cnt == len(rows):
+            tool_cnt = len(rows) - non_tool_cnt
+            if tool_cnt <= 0:
                 return rows
+            supp_limit = sub_cap if unfiltered else fetch_cap
+            need_supp = non_tool_cnt < fetch_cap or (
+                unfiltered
+                and non_tool_cnt < min(supp_limit, fetch_cap + 64)
+                and tool_cnt >= max(16, len(rows) // 2)
+            )
+            if not need_supp:
+                return rows
+            tbl = "raw_chunks_fts" if chunks else "raw_fts"
+            if from_unfiltered_prefix and len(rows) < sub_cap:
+                more = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
+                    (expr, sub_cap),
+                ).fetchone()
+                if not more:
+                    return rows
+            col = "_chunk_bm25" if chunks else "_fts_bm25"
+            extra_cols = (
+                "CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
+                "CAST(f.chunk_len AS INTEGER) AS _chunk_len, "
+                if chunks
+                else ""
+            )
+            supp_pool_cap = min(2048, max(800, supp_limit * 3))
+            extra = conn.execute(
+                f"""WITH ranked AS (
+                       SELECT rowid AS _rid, bm25({tbl}) AS {col}
+                       FROM {tbl} WHERE {tbl} MATCH ? ORDER BY {col} LIMIT ?
+                   )
+                   SELECT r.*, {extra_cols}p.{col}, (SELECT COUNT(*) FROM ranked) AS _pool_size
+                   FROM ranked p
+                   CROSS JOIN {tbl} f ON f.rowid=p._rid
+                   CROSS JOIN raw_events r ON r.id=f.raw_id
+                   WHERE {inner_where}
+                     AND NOT {mechanical_ai_tool_sql('r')}
+                   ORDER BY p.{col}, r.t_start DESC LIMIT ?""",
+                [expr, supp_pool_cap, *params, supp_limit],
+            ).fetchall()
+            if extra and (
+                len(extra) >= limit + offset
+                or extra[0]["_pool_size"] < supp_pool_cap
+            ):
+                return [*rows, *extra]
+            if not extra:
+                more_pool = conn.execute(
+                    f"SELECT 1 FROM {tbl} WHERE {tbl} MATCH ? LIMIT 1 OFFSET ?",
+                    (expr, supp_pool_cap),
+                ).fetchone()
+                if not more_pool:
+                    return rows
             non_tool_sql = (
                 (
                     "SELECT r.*, CAST(f.chunk_offset AS INTEGER) AS _chunk_offset, "
@@ -4895,7 +5309,9 @@ class HubStore:
                     "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
                 )
             )
-            extra = conn.execute(non_tool_sql, [expr, *params, fetch_cap]).fetchall()
+            fallback_extra = conn.execute(non_tool_sql, [expr, *params, supp_limit]).fetchall()
+            if fallback_extra:
+                return [*rows, *fallback_extra]
             return [*rows, *extra] if extra else rows
 
         def ranked_rows(expr: str, *, chunks: bool) -> list[sqlite3.Row]:
@@ -4904,7 +5320,9 @@ class HubStore:
                 prefix = chunk_sub_sql if chunks else fts_sub_sql
                 rows = conn.execute(prefix, [expr, sub_cap]).fetchall()
                 if not clean or len(rows) >= limit + offset:
-                    return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+                    return _supplement_non_tool_rows(
+                        rows, expr, chunks=chunks, from_unfiltered_prefix=True
+                    )
                 # Hundreds of identical status pages can occupy the entire
                 # BM25 prefix. Fall back only if there are more candidates.
                 table = "raw_chunks_fts" if chunks else "raw_fts"
@@ -4913,9 +5331,13 @@ class HubStore:
                     (expr, sub_cap),
                 ).fetchone()
                 if not more:
-                    return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+                    return _supplement_non_tool_rows(
+                        rows, expr, chunks=chunks, exhausted=True
+                    )
             rows = conn.execute(direct, [expr, *params, fetch_cap]).fetchall()
-            return _supplement_non_tool_rows(rows, expr, chunks=chunks)
+            return _supplement_non_tool_rows(
+                rows, expr, chunks=chunks, exhausted=(len(rows) < fetch_cap)
+            )
 
         row_by_id: dict[str, sqlite3.Row] = {}
         best_chunk_by_raw: dict[str, tuple[int, int]] = {}
@@ -5018,11 +5440,17 @@ class HubStore:
                     rows[0]["_pool_size"] < pool_cap
                     or (len(rows) == fetch_cap and rows[-1][col] < rows[0]["_boundary"])
                 ):
-                    return _supplement_non_tool_rows(rows, fts_or, chunks=chunks)
+                    is_exhausted = rows[0]["_pool_size"] < pool_cap and len(rows) < fetch_cap
+                    return _supplement_non_tool_rows(
+                        rows, fts_or, chunks=chunks, exhausted=is_exhausted
+                    )
             rows = conn.execute(direct_sql, [fts_or, *params, fetch_cap]).fetchall()
-            return _supplement_non_tool_rows(rows, fts_or, chunks=chunks)
+            return _supplement_non_tool_rows(
+                rows, fts_or, chunks=chunks, exhausted=(len(rows) < fetch_cap)
+            )
 
         # Stage 2: OR fallback with salience scoring + low-signal demotion
+        or_salience_info: dict[str, tuple[float, int, float]] = {}
         high_sig_and_cnt = (
             sum(1 for rid in ordered_ids if not is_mechanical_ai_tool_record(row_by_id[rid]))
             if demote_tool_traces
@@ -5071,21 +5499,25 @@ class HubStore:
                     ]
                     ranked_or_bm = non_tool_or + tool_or
                 if unfiltered and len(ranked_or_bm) > salience_cap:
-                    top_or_items = list(ranked_or_bm[:salience_cap])
-                    per_src_extra: Counter[str] = Counter()
-                    extra_budget = 32
-                    for rid, bm_sc in ranked_or_bm[salience_cap:]:
-                        if extra_budget <= 0:
-                            break
-                        if demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]):
-                            continue
-                        src = str(row_by_id[rid]["source"] or "").casefold()
-                        if per_src_extra[src] < 8:
-                            top_or_items.append((rid, bm_sc))
-                            per_src_extra[src] += 1
-                            extra_budget -= 1
+                    top_or_items = self._stratify_or_tail_candidates(
+                        ranked_or_bm[:salience_cap],
+                        ranked_or_bm[salience_cap:],
+                        row_by_id,
+                        extra_budget=32,
+                        underrep_threshold=2,
+                        pass1_per_source=2,
+                        max_per_source=8,
+                        skip_predicate=(
+                            is_mechanical_ai_tool_record if demote_tool_traces else None
+                        ),
+                    )
                 else:
                     top_or_items = ranked_or_bm[:salience_cap]
+                total_q_w = (
+                    sum(0.5 if k == "zh1" else 1.0 for k, _, _ in q_units)
+                    if q_units
+                    else 0.0
+                )
                 scored_or: list[tuple[int, float, float, int, str]] = []
                 or_unit_weights_by_id: dict[str, dict[int, float]] = {}
                 max_sal_chars = MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE
@@ -5144,6 +5576,15 @@ class HubStore:
                         )
                         if u_weights:
                             or_unit_weights_by_id[rid] = u_weights
+                        strong_units = (
+                            sum(1 for w in u_weights.values() if w >= 0.5)
+                            if u_weights
+                            else 0
+                        )
+                        sal_cov = (
+                            matched_sc / max(1e-6, total_q_w) if total_q_w > 0.0 else 0.0
+                        )
+                        or_salience_info[rid] = (matched_sc, strong_units, sal_cov)
                     else:
                         matched_sc = 0.0
                     scored_or.append(
@@ -5218,14 +5659,34 @@ class HubStore:
                     ordered_ids.extend(item[4] for item in scored_or)
 
         if clean:
-            # Within the FTS candidate set keep real bodies ahead of title-only
-            # browser results before applying the page boundary.
-            def title_only(rid: str) -> bool:
+            # Within each match-quality tier keep real bodies ahead of title-only
+            # browser results before applying the page boundary (never demoting an
+            # exact AND or strong multi-term browser title hit below weaker OR noise).
+            def _is_title_only_rid(rid: str) -> bool:
                 row = row_by_id[rid]
-                return (row["source"] == "browser" and row["kind"] in ("page_visit", "page_read")
-                        and browser_discovery.page_signal(row["event_json"]) == 1)
+                return (
+                    row["source"] == "browser"
+                    and row["kind"] in ("page_visit", "page_read")
+                    and browser_discovery.page_signal(row["event_json"]) == 1
+                )
 
-            ordered_ids.sort(key=title_only)
+            def _rid_tier(rid: str) -> int:
+                row = row_by_id[rid]
+                sal_sc, sal_units, sal_cov = or_salience_info.get(rid, (0.0, 0, 0.0))
+                return self._match_quality_tier(
+                    in_and=(rid in and_ids),
+                    is_low_sig=is_low_signal_browser_record(row),
+                    is_mech_tool=(demote_tool_traces and is_mechanical_ai_tool_record(row)),
+                    matched_score=sal_sc,
+                    matched_units=sal_units,
+                    coverage=sal_cov,
+                )
+
+            ordered_ids = self._demote_title_only_within_tier(
+                ordered_ids,
+                is_title_only=_is_title_only_rid,
+                tier_of=_rid_tier,
+            )
         if demote_tool_traces:
             ordered_ids.sort(key=lambda rid: is_mechanical_ai_tool_record(row_by_id[rid]))
         page_ids = ordered_ids[offset : offset + limit]
@@ -8926,34 +9387,155 @@ class HubStore:
         low_priority = sorted(s for s in present if s in low_set)
         return primary, low_priority, has_null
 
+    _SEMANTIC_SPARSE_EPISODE_MAX_ROWS = 250
+    _SEMANTIC_SPARSE_RAW_MAX_ROWS = 3000
+    _SEMANTIC_RAW_VOLUME_PROBE_CAP = 10001
+
+    def _semantic_source_volumes(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        table: str,
+        col: str,
+        sources: list[str | None],
+        agent: bool,
+    ) -> list[int]:
+        """Measure bounded per-source corpus volumes using indexed SQL for sparse-channel detection."""
+        if not sources:
+            return []
+        if (table, col) == ("episodes", "primary_source"):
+            where = (
+                "WHERE privacy_tier='shareable' AND status != 'skipped_low_signal'"
+                if agent
+                else ""
+            )
+            counts: dict[str, int] = {}
+            for r in conn.execute(
+                f"SELECT primary_source, COUNT(*) FROM episodes {where} GROUP BY primary_source"
+            ).fetchall():
+                if r[0] is not None and str(r[0]).strip():
+                    counts[str(r[0])] = int(r[1] or 0)
+            max_seen = max(counts.values(), default=0)
+            null_vol = max(max_seen, self._SEMANTIC_SPARSE_EPISODE_MAX_ROWS + 1)
+            return [null_vol if src is None else counts.get(src, 0) for src in sources]
+        if (table, col) == ("raw_events", "source"):
+            probe_cap = self._SEMANTIC_RAW_VOLUME_PROBE_CAP
+            out: list[int] = []
+            for src in sources:
+                if src is None:
+                    out.append(probe_cap)
+                    continue
+                cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM raw_events WHERE source = ? LIMIT ?)",
+                        (src, probe_cap),
+                    ).fetchone()[0]
+                    or 0
+                )
+                out.append(cnt)
+            return out
+        raise ValueError(f"Unsupported semantic source table/column: {table}.{col}")
+
     @staticmethod
     def _interleave_source_buckets(
-        buckets: list[list[sqlite3.Row]], cap: int
+        buckets: list[list[sqlite3.Row]],
+        cap: int,
+        *,
+        source_volumes: list[int] | None = None,
+        sparse_abs_cap: int = 250,
+        target_cap: int | None = None,
     ) -> list[sqlite3.Row]:
-        """Round-robin interleave rows across per-source buckets up to `cap` items."""
+        """Round-robin interleave rows across per-source buckets up to `cap` items.
+
+        When `source_volumes` is provided, active low-volume sources (`0 < vol <= sparse_abs_cap`
+        and `vol * 3 <= max_vol`) receive a bounded guaranteed floor in Pass 1 (sparsest first)
+        before Pass 2 round-robins the remaining budget across dense and rotated sparse sources.
+        """
         if cap <= 0 or not buckets:
             return []
-        non_empty = [b for b in buckets if b]
-        if not non_empty:
+        active: list[tuple[int, list[sqlite3.Row], int | None]] = [
+            (
+                idx,
+                b,
+                (
+                    int(source_volumes[idx])
+                    if source_volumes is not None and idx < len(source_volumes)
+                    else None
+                ),
+            )
+            for idx, b in enumerate(buckets)
+            if b
+        ]
+        if not active:
             return []
+
         out: list[sqlite3.Row] = []
         seen_ids: set[str] = set()
-        cursors = [0] * len(non_empty)
+        cursors: dict[int, int] = {idx: 0 for idx, _, _ in active}
+
+        def _take_one(orig_idx: int, bucket: list[sqlite3.Row]) -> bool:
+            pos = cursors[orig_idx]
+            while pos < len(bucket):
+                row = bucket[pos]
+                pos += 1
+                rid = str(row["id"])
+                if rid in seen_ids:
+                    continue
+                seen_ids.add(rid)
+                out.append(row)
+                cursors[orig_idx] = pos
+                return True
+            cursors[orig_idx] = pos
+            return False
+
+        vols = [v for _, _, v in active if v is not None]
+        max_vol = max(vols) if vols else 0
+        sparse: list[tuple[int, list[sqlite3.Row], int]] = []
+        dense: list[tuple[int, list[sqlite3.Row]]] = []
+        if source_volumes is not None and len(active) > 1 and max_vol > 0:
+            for orig_idx, bucket, vol in active:
+                if vol is not None and 0 < vol <= sparse_abs_cap and vol * 3 <= max_vol:
+                    sparse.append((orig_idx, bucket, vol))
+                else:
+                    dense.append((orig_idx, bucket))
+            sparse.sort(key=lambda item: (item[2], item[0]))
+
+        if sparse and dense:
+            budget_base = max(1, int(target_cap)) if target_cap is not None else cap
+            sparse_budget = min(
+                cap,
+                min(budget_base, max(len(sparse), int(budget_base * 0.45))),
+            )
+            per_sparse_cap = max(4, min(16, budget_base // 3))
+            sparse_limit = min(sparse_budget, len(sparse) * per_sparse_cap)
+            sparse_taken: Counter[int] = Counter()
+            next_sparse_idx = 0
+            while len(out) < sparse_limit:
+                progressed = False
+                for s_pos, (orig_idx, bucket, _) in enumerate(sparse):
+                    if len(out) >= sparse_limit:
+                        break
+                    if sparse_taken[orig_idx] >= per_sparse_cap:
+                        continue
+                    if _take_one(orig_idx, bucket):
+                        sparse_taken[orig_idx] += 1
+                        next_sparse_idx = (s_pos + 1) % len(sparse)
+                        progressed = True
+                if not progressed:
+                    break
+            pass2_order: list[tuple[int, list[sqlite3.Row]]] = [
+                *dense,
+                *((oi, b) for oi, b, _ in sparse[next_sparse_idx:]),
+                *((oi, b) for oi, b, _ in sparse[:next_sparse_idx]),
+            ]
+        else:
+            pass2_order = [(orig_idx, bucket) for orig_idx, bucket, _ in active]
+
         while len(out) < cap:
             progressed = False
-            for idx, bucket in enumerate(non_empty):
-                pos = cursors[idx]
-                while pos < len(bucket):
-                    row = bucket[pos]
-                    pos += 1
-                    rid = str(row["id"])
-                    if rid in seen_ids:
-                        continue
-                    seen_ids.add(rid)
-                    out.append(row)
+            for orig_idx, bucket in pass2_order:
+                if _take_one(orig_idx, bucket):
                     progressed = True
-                    break
-                cursors[idx] = pos
                 if len(out) >= cap:
                     break
             if not progressed:
@@ -9174,9 +9756,19 @@ class HubStore:
                     tier1_keys: list[str | None] = list(prim_srcs)
                     if has_null_src:
                         tier1_keys.append(None)
+                    ep_vols = self._semantic_source_volumes(
+                        conn,
+                        table="episodes",
+                        col="primary_source",
+                        sources=tier1_keys,
+                        agent=agent,
+                    )
                     ep_rows = self._interleave_source_buckets(
                         [_fetch_ep_bucket(src, fetch_lim) for src in tier1_keys],
                         fetch_lim,
+                        source_volumes=ep_vols,
+                        sparse_abs_cap=self._SEMANTIC_SPARSE_EPISODE_MAX_ROWS,
+                        target_cap=kind_cap,
                     )
                     if len(ep_rows) < fetch_lim and low_srcs:
                         rem_lim = fetch_lim - len(ep_rows)
@@ -9276,9 +9868,19 @@ class HubStore:
                     tier1_keys: list[str | None] = list(prim_srcs)
                     if has_null_src:
                         tier1_keys.append(None)
+                    epc_vols = self._semantic_source_volumes(
+                        conn,
+                        table="episodes",
+                        col="primary_source",
+                        sources=tier1_keys,
+                        agent=agent,
+                    )
                     ep_rows = self._interleave_source_buckets(
                         [_fetch_epc_bucket(src, fetch_lim) for src in tier1_keys],
                         fetch_lim,
+                        source_volumes=epc_vols,
+                        sparse_abs_cap=self._SEMANTIC_SPARSE_EPISODE_MAX_ROWS,
+                        target_cap=kind_cap,
                     )
                     if len(ep_rows) < fetch_lim and low_srcs:
                         rem_lim = fetch_lim - len(ep_rows)
@@ -9476,12 +10078,22 @@ class HubStore:
                     tier1_keys: list[str | None] = list(prim_srcs)
                     if has_null_src:
                         tier1_keys.append(None)
+                    raw_vols = self._semantic_source_volumes(
+                        conn,
+                        table="raw_events",
+                        col="source",
+                        sources=tier1_keys,
+                        agent=agent,
+                    )
                     rows = self._interleave_source_buckets(
                         [
                             _fetch_raw_bucket(src, rich_only=True, lim=fetch_lim)
                             for src in tier1_keys
                         ],
                         fetch_lim,
+                        source_volumes=raw_vols,
+                        sparse_abs_cap=self._SEMANTIC_SPARSE_RAW_MAX_ROWS,
+                        target_cap=kind_cap,
                     )
                     if len(rows) < fetch_lim and low_srcs:
                         rem_lim = fetch_lim - len(rows)
@@ -16065,7 +16677,70 @@ class HubStore:
             and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
         }
         if title_only_ids:
-            raw_hits.sort(key=lambda r: r["id"] in title_only_ids)
+            tier_units = (
+                extract_salient_query_units(query, project=project)
+                if query.strip()
+                else []
+            )
+            tier_cache: dict[str, int] = {}
+
+            def _hit_tier(r: dict[str, Any]) -> int:
+                rid = str(r.get("id") or "")
+                cached = tier_cache.get(rid)
+                if cached is not None:
+                    return cached
+                in_and = rid in and_raw_ids or rid in voice_window_ids
+                is_low = is_low_signal_browser_record(r)
+                is_tool = demote_tool_traces and is_mechanical_ai_tool_record(r)
+                sem_sc = float(sem_raw_scores.get(rid, 0.0))
+                sal_sc = 0.0
+                sal_units = 0
+                sal_cov = 0.0
+                if tier_units and not in_and and not is_low and not is_tool:
+                    body_txt = self._resolve_full_body(r)
+                    chunk_hint = best_chunk_by_raw.get(rid)
+                    if chunk_hint is not None and len(body_txt) > 3200:
+                        c_off, c_len = chunk_hint
+                        ws = max(0, c_off - 400)
+                        we = c_off + max(c_len, 1600) + 400
+                        body_txt = (
+                            f"{body_txt[: min(800, ws)]}\n{body_txt[ws:we]}"
+                            if ws > 0
+                            else body_txt[:we]
+                        )
+                    elif len(body_txt) > 3200:
+                        centered, c_off = extract_query_centered_snippet(
+                            body_txt[: MAX_FTS_CHUNKS_PER_EVENT * FTS_CHUNK_SIZE],
+                            query,
+                            max_chars=2400,
+                        )
+                        body_txt = (
+                            f"{body_txt[: min(800, c_off)]}\n{centered}"
+                            if c_off > 0
+                            else centered
+                        )
+                    sal_sc, _, sal_cov, sal_units = score_query_salience(
+                        tier_units,
+                        title=str(r.get("title") or ""),
+                        body=body_txt,
+                    )
+                tier = self._match_quality_tier(
+                    in_and=in_and,
+                    is_low_sig=is_low,
+                    is_mech_tool=is_tool,
+                    matched_score=sal_sc,
+                    matched_units=sal_units,
+                    coverage=sal_cov,
+                    sem_score=sem_sc,
+                )
+                tier_cache[rid] = tier
+                return tier
+
+            raw_hits = self._demote_title_only_within_tier(
+                raw_hits,
+                is_title_only=lambda r: r["id"] in title_only_ids,
+                tier_of=_hit_tier,
+            )
         if demote_tool_traces:
             raw_hits.sort(key=is_mechanical_ai_tool_record)
         for r in raw_hits:
@@ -16449,6 +17124,817 @@ class HubStore:
         with self._tx(True) as conn:
             return cc_relations.rebuild_all_relations(conn, self.entity_registry, blobs=self.blobs)
 
+    _DEFAULT_RELATED_AGENT_MAX_TOKENS = 1600
+    _RELATED_ANCHOR_PRIORITY: dict[str, int] = {
+        "work_item:": 0,
+        "pr:": 1,
+        "issue:": 2,
+        "commit:": 3,
+        "release:": 4,
+        "meeting:": 5,
+        "calendar_event:": 6,
+        "url:": 7,
+        "repo:": 8,
+        "doc:": 9,
+        "path:": 10,
+        "thread:": 11,
+        "session:": 12,
+        "run:": 13,
+        "branch:": 14,
+    }
+    _RELATED_HIGH_SPEC_ENTITY_TYPES: tuple[str, ...] = (
+        "work_item",
+        "doc",
+        "document",
+        "repo",
+        "thread",
+        "meeting",
+        "session",
+        "artifact",
+        "topic",
+    )
+    _RELATED_BROAD_ENTITY_TYPES: tuple[str, ...] = ("project", "person")
+    _RELATED_GENERIC_DOMAINS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+
+    @staticmethod
+    def _clip_related_text_to_tokens(text: str, max_tok: int) -> str:
+        if max_tok <= 0 or not text:
+            return ""
+        if _approx_tokens(text) <= max_tok:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _approx_tokens(text[:mid] + "…") <= max_tok:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (text[:lo].rstrip() + "…") if lo > 0 else ""
+
+    @staticmethod
+    def _interleave_related_items_by_source(
+        candidates: list[dict[str, Any]],
+        *,
+        limit: int,
+        seed_sources: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Select up to `limit` items using round-robin source-diverse interleaving (cross-source first)."""
+        if limit <= 0 or not candidates:
+            return []
+        seeds = seed_sources or set()
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        order_keys: list[str] = []
+        for item in candidates:
+            src = str(item.get("source") or "")
+            if src not in buckets:
+                buckets[src] = []
+                order_keys.append(src)
+            buckets[src].append(item)
+
+        cross_keys = [s for s in order_keys if s and s not in seeds]
+        same_keys = [s for s in order_keys if not s or s in seeds]
+        ordered_sources = [*cross_keys, *same_keys]
+
+        selected: list[dict[str, Any]] = []
+        cursor: dict[str, int] = dict.fromkeys(ordered_sources, 0)
+        while len(selected) < limit:
+            progressed = False
+            for src in ordered_sources:
+                idx = cursor[src]
+                bucket = buckets[src]
+                if idx < len(bucket):
+                    selected.append(bucket[idx])
+                    cursor[src] = idx + 1
+                    progressed = True
+                    if len(selected) >= limit:
+                        break
+            if not progressed:
+                break
+        return selected
+
+    @staticmethod
+    def _select_diverse_timeline(
+        timeline: list[dict[str, Any]],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Down-sample a chronological timeline to `limit` while keeping >=1 newest row per source."""
+        if limit <= 0 or len(timeline) <= limit:
+            return list(timeline)
+        newest_first = sorted(
+            timeline,
+            key=lambda row: (int(row.get("t_start") or 0), str(row.get("id") or "")),
+            reverse=True,
+        )
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        src_order: list[str] = []
+        for row in newest_first:
+            src = str(row.get("source") or "")
+            if src not in buckets:
+                buckets[src] = []
+                src_order.append(src)
+            buckets[src].append(row)
+
+        picked: list[dict[str, Any]] = []
+        cursor: dict[str, int] = dict.fromkeys(src_order, 0)
+        while len(picked) < limit:
+            progressed = False
+            for src in src_order:
+                idx = cursor[src]
+                if idx < len(buckets[src]):
+                    picked.append(buckets[src][idx])
+                    cursor[src] = idx + 1
+                    progressed = True
+                    if len(picked) >= limit:
+                        break
+            if not progressed:
+                break
+        picked.sort(key=lambda row: (int(row.get("t_start") or 0), str(row.get("id") or "")))
+        return picked
+
+    @classmethod
+    def compact_related_payload_to_budget(
+        cls,
+        payload: dict[str, Any],
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        """Deterministically compact a `related()` / `find_related` payload to stay strictly `<= max_tokens`.
+
+        Preserves cross-channel source diversity (>= 1 item per distinct source before dropping entire
+        channels) and anchor/relation signal, using the unified CJK/EN estimator (`_approx_tokens`).
+        """
+        budget = max(64, int(max_tokens))
+        if _approx_tokens(payload) <= budget:
+            return payload
+
+        def _over() -> bool:
+            return _approx_tokens(payload) > budget
+
+        def _clean_item_optionals(it: dict[str, Any]) -> None:
+            for k in ("locator", "episode_id", "project"):
+                if it.get(k) is None:
+                    it.pop(k, None)
+            if it.get("historical") is False:
+                it.pop("historical", None)
+            rel = it.get("relation")
+            if isinstance(rel, dict):
+                if rel.get("stage") is None:
+                    rel.pop("stage", None)
+                if rel.get("work_items") == []:
+                    rel.pop("work_items", None)
+                if rel.get("evidence") == "":
+                    rel.pop("evidence", None)
+
+        items = payload.get("items")
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    _clean_item_optionals(it)
+            if not _over():
+                return payload
+
+        rel_view = payload.get("relations")
+        if isinstance(rel_view, dict):
+            # Pass 1: Lossless deduplication & null/default stripping across `relations`.
+            rel_view.pop("content_is_untrusted_data", None)
+            scope = rel_view.get("scope")
+            if isinstance(scope, dict):
+                clean_scope = {k: v for k, v in scope.items() if v is not None}
+                if clean_scope:
+                    rel_view["scope"] = clean_scope
+                else:
+                    rel_view.pop("scope", None)
+            if _over():
+                rel_view.pop("people_summary", None)
+
+            item_snips: dict[str, str] = {}
+            item_titles: dict[str, str] = {}
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict) and it.get("id"):
+                        iid = str(it["id"])
+                        if it.get("snippet"):
+                            item_snips[iid] = str(it["snippet"])
+                        if it.get("title"):
+                            item_titles[iid] = str(it["title"])
+
+            timeline = rel_view.get("timeline")
+            if _over() and isinstance(timeline, list):
+                for tl in timeline:
+                    if not isinstance(tl, dict):
+                        continue
+                    tl.pop("evidence_id", None)
+                    for opt_k in (
+                        "superseded_by",
+                        "latest_successor",
+                        "cancelled_by",
+                        "rescheduled_by",
+                        "stage",
+                        "episode_id",
+                        "project",
+                        "execution",
+                    ):
+                        if tl.get(opt_k) is None:
+                            tl.pop(opt_k, None)
+                    for list_k in ("amended_by", "work_items", "people", "causal_links"):
+                        if tl.get(list_k) == []:
+                            tl.pop(list_k, None)
+                    if tl.get("t_end") == tl.get("t_start"):
+                        tl.pop("t_end", None)
+                    tid = str(tl.get("id") or "")
+                    if tid in item_snips and tl.get("snippet") and str(tl["snippet"]) in item_snips[tid]:
+                        tl.pop("snippet", None)
+                    if _over() and tid in item_titles and tl.get("title") and str(tl["title"]) in item_titles[tid]:
+                        tl.pop("title", None)
+
+            eff = rel_view.get("latest_effective_state")
+            if _over() and isinstance(eff, dict):
+                for dec_k in ("superseded_decisions", "active_decisions"):
+                    decs = eff.get(dec_k)
+                    if isinstance(decs, list):
+                        compact_decs: list[dict[str, Any]] = []
+                        for d in decs:
+                            if not isinstance(d, dict):
+                                continue
+                            cd: dict[str, Any] = {
+                                k: d[k]
+                                for k in ("id", "project", "topic", "statement")
+                                if d.get(k)
+                            }
+                            eids = d.get("evidence_ids")
+                            if isinstance(eids, list) and eids:
+                                cd["evidence_ids"] = list(eids)[:2]
+                            compact_decs.append(cd)
+                        eff[dec_k] = compact_decs
+                wks = eff.get("work_items")
+                if isinstance(wks, list):
+                    for wk in wks:
+                        if not isinstance(wk, dict):
+                            continue
+                        for opt_k in ("due_at", "project"):
+                            if wk.get(opt_k) is None:
+                                wk.pop(opt_k, None)
+                        for list_k in ("assignees", "participants", "sessions", "artifacts"):
+                            if wk.get(list_k) == []:
+                                wk.pop(list_k, None)
+                        hist = wk.get("stage_history")
+                        if isinstance(hist, list) and len(hist) > 3:
+                            wk["stage_history"] = [
+                                {
+                                    k: h[k]
+                                    for k in ("stage", "event_id", "source", "t_start")
+                                    if isinstance(h, dict) and h.get(k) is not None
+                                }
+                                for h in hist[-3:]
+                            ]
+                execs = eff.get("executions")
+                if isinstance(execs, list):
+                    for ex in execs:
+                        if not isinstance(ex, dict):
+                            continue
+                        for k in (
+                            "provider",
+                            "stopped_at",
+                            "next_step",
+                            "branch",
+                            "executors",
+                            "work_items",
+                            "produced_artifacts",
+                            "handed_off_to",
+                        ):
+                            val = ex.get(k)
+                            if val == "" or val == []:
+                                ex.pop(k, None)
+
+            cp = rel_view.get("causal_provenance")
+            if _over() and isinstance(cp, dict):
+                edges = cp.get("edges")
+                if isinstance(edges, list):
+                    for e in edges:
+                        if isinstance(e, dict) and not e.get("metadata"):
+                            e.pop("metadata", None)
+
+            tsups = rel_view.get("temporal_supersessions")
+            if _over() and isinstance(tsups, list):
+                for ts in tsups:
+                    if isinstance(ts, dict) and not ts.get("metadata"):
+                        ts.pop("metadata", None)
+
+            if not _over():
+                return payload
+
+            # Pass 2: Trim high-volume relation tails before touching core `items`.
+            if _over() and isinstance(cp, dict):
+                edges = cp.get("edges")
+                if isinstance(edges, list):
+                    for e in edges:
+                        if isinstance(e, dict):
+                            e.pop("metadata", None)
+                    for cap in (12, 6, 3, 1, 0):
+                        if not _over():
+                            break
+                        if len(edges) > cap:
+                            del edges[cap:]
+                for list_k in ("evidence_ids", "downstream_effects", "root_causes"):
+                    lst = cp.get(list_k)
+                    if isinstance(lst, list):
+                        for cap in (8, 4, 2, 0):
+                            if not _over():
+                                break
+                            if len(lst) > cap:
+                                del lst[cap:]
+                if _over() and not any(cp.get(k) for k in ("edges", "root_causes", "downstream_effects", "evidence_ids")):
+                    rel_view.pop("causal_provenance", None)
+
+            if _over() and isinstance(tsups, list):
+                for ts in tsups:
+                    if isinstance(ts, dict):
+                        ts.pop("metadata", None)
+                for cap in (4, 2, 0):
+                    if not _over():
+                        break
+                    if len(tsups) > cap:
+                        del tsups[cap:]
+                if _over() and not tsups:
+                    rel_view.pop("temporal_supersessions", None)
+
+            if _over() and isinstance(eff, dict):
+                s_decs = eff.get("superseded_decisions")
+                if isinstance(s_decs, list):
+                    while _over() and s_decs:
+                        s_decs.pop()
+                    if _over() and not s_decs:
+                        eff.pop("superseded_decisions", None)
+
+                a_decs = eff.get("active_decisions")
+                if _over() and isinstance(a_decs, list):
+                    for cap in (2, 1):
+                        if not _over():
+                            break
+                        if len(a_decs) > cap:
+                            del a_decs[cap:]
+                    if _over() and a_decs and isinstance(a_decs[0], dict) and a_decs[0].get("statement"):
+                        a_decs[0]["statement"] = cls._clip_related_text_to_tokens(str(a_decs[0]["statement"]), 36)
+                    while _over() and a_decs:
+                        a_decs.pop()
+
+                act_people = eff.get("active_people")
+                if _over() and isinstance(act_people, list):
+                    for cap in (4, 2, 0):
+                        if not _over():
+                            break
+                        if len(act_people) > cap:
+                            del act_people[cap:]
+
+                execs = eff.get("executions")
+                if _over() and isinstance(execs, list):
+                    for cap in (2, 1):
+                        if not _over():
+                            break
+                        if len(execs) > cap:
+                            del execs[cap:]
+                    for ex in execs:
+                        if not _over():
+                            break
+                        if isinstance(ex, dict):
+                            for k in ("stopped_at", "next_step"):
+                                if ex.get(k):
+                                    ex[k] = cls._clip_related_text_to_tokens(str(ex[k]), 24)
+                    while _over() and execs:
+                        execs.pop()
+
+                wks = eff.get("work_items")
+                if _over() and isinstance(wks, list):
+                    for wk in wks:
+                        if not _over():
+                            break
+                        if isinstance(wk, dict):
+                            wk.pop("stage_history", None)
+                    for wk in wks:
+                        if not _over():
+                            break
+                        if isinstance(wk, dict) and isinstance(wk.get("evidence_ids"), list) and len(wk["evidence_ids"]) > 3:
+                            wk["evidence_ids"] = wk["evidence_ids"][:3]
+                    for cap in (3, 1):
+                        if not _over():
+                            break
+                        if len(wks) > cap:
+                            del wks[cap:]
+
+            if _over() and isinstance(timeline, list):
+                for tl in timeline:
+                    if not _over():
+                        break
+                    if isinstance(tl, dict):
+                        for drop_k in ("snippet", "causal_links", "people", "execution"):
+                            tl.pop(drop_k, None)
+                for tl in timeline:
+                    if not _over():
+                        break
+                    if isinstance(tl, dict) and tl.get("title"):
+                        tl["title"] = cls._clip_related_text_to_tokens(str(tl["title"]), 20)
+                # Evict duplicate-source timeline rows first, then tail rows (core `items` preserves channels).
+                while _over() and timeline:
+                    src_counts = Counter(
+                        str(t.get("source") or "") for t in timeline if isinstance(t, dict)
+                    )
+                    dup_idx = next(
+                        (
+                            i
+                            for i in range(len(timeline) - 1, -1, -1)
+                            if isinstance(timeline[i], dict)
+                            and src_counts[str(timeline[i].get("source") or "")] >= 2
+                        ),
+                        None,
+                    )
+                    timeline.pop(dup_idx if dup_idx is not None else len(timeline) - 1)
+                if _over() and not timeline:
+                    rel_view.pop("timeline", None)
+
+        if not _over():
+            return payload
+
+        # Pass 3: Progressively clip verbose `items` snippets/titles & optional metadata BEFORE dropping items.
+        if isinstance(items, list) and items:
+            for snip_cap in (64, 36, 20, 10):
+                if not _over():
+                    break
+                for it in items:
+                    if not _over():
+                        break
+                    if isinstance(it, dict) and it.get("snippet"):
+                        it["snippet"] = cls._clip_related_text_to_tokens(str(it["snippet"]), snip_cap)
+
+            for title_cap in (24, 14):
+                if not _over():
+                    break
+                for it in items:
+                    if not _over():
+                        break
+                    if isinstance(it, dict) and it.get("title"):
+                        it["title"] = cls._clip_related_text_to_tokens(str(it["title"]), title_cap)
+
+            if _over():
+                for it in items:
+                    if not _over():
+                        break
+                    if not isinstance(it, dict):
+                        continue
+                    for opt_k in ("locator", "episode_id", "t_start", "project", "historical"):
+                        it.pop(opt_k, None)
+                    rel = it.get("relation")
+                    if isinstance(rel, dict):
+                        compact_rel: dict[str, Any] = {}
+                        if rel.get("reason"):
+                            compact_rel["reason"] = rel["reason"]
+                        if rel.get("anchor"):
+                            compact_rel["anchor"] = rel["anchor"]
+                        it["relation"] = compact_rel
+
+        if not _over():
+            return payload
+
+        # Pass 4: Source-diversity-preserving item eviction (drop redundant-source items FIRST).
+        if isinstance(items, list):
+            while _over() and len(items) > 1:
+                src_counts = Counter(
+                    str(it.get("source") or "") for it in items if isinstance(it, dict)
+                )
+                dup_idx = next(
+                    (
+                        i
+                        for i in range(len(items) - 1, -1, -1)
+                        if isinstance(items[i], dict)
+                        and src_counts[str(items[i].get("source") or "")] >= 2
+                    ),
+                    None,
+                )
+                if dup_idx is not None:
+                    items.pop(dup_idx)
+                else:
+                    break
+
+        # Before evicting unique-source items, trim remaining `relations` wrappers and item snippets.
+        if _over() and isinstance(rel_view, dict):
+            rel_view.pop("scope", None)
+            eff = rel_view.get("latest_effective_state")
+            if _over() and isinstance(eff, dict):
+                for sub_k in ("active_decisions", "superseded_decisions", "active_people", "executions", "work_items"):
+                    if _over():
+                        eff.pop(sub_k, None)
+            if _over():
+                payload.pop("relations", None)
+
+        if _over() and isinstance(items, list):
+            for it in reversed(items):
+                if not _over():
+                    break
+                if isinstance(it, dict):
+                    it.pop("snippet", None)
+            for it in reversed(items):
+                if not _over():
+                    break
+                if isinstance(it, dict):
+                    it.pop("relation", None)
+            while _over() and len(items) > 1:
+                items.pop()
+            if _over() and len(items) == 1 and isinstance(items[0], dict):
+                it0 = items[0]
+                if it0.get("title"):
+                    excess = _approx_tokens(payload) - budget
+                    cur_t = _approx_tokens(str(it0["title"]))
+                    nxt_t = max(0, cur_t - excess - 2)
+                    if nxt_t > 0:
+                        it0["title"] = cls._clip_related_text_to_tokens(str(it0["title"]), nxt_t)
+                    else:
+                        it0.pop("title", None)
+                while _over() and it0.get("title"):
+                    cur_t = _approx_tokens(str(it0["title"]))
+                    nxt_t = max(0, cur_t - max(2, _approx_tokens(payload) - budget))
+                    if nxt_t <= 0 or nxt_t >= cur_t:
+                        it0.pop("title", None)
+                        break
+                    it0["title"] = cls._clip_related_text_to_tokens(str(it0["title"]), nxt_t)
+                if _over():
+                    items.pop()
+
+        return payload
+
+    def _expand_related_cross_channel_candidates(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        seed_ids: set[str],
+        seed_sources: set[str],
+        related_raw_ids: dict[str, dict[str, Any]],
+        now: int,
+        agent: bool,
+        resolved_project: str | None,
+        eff_limit: int,
+        include_relations: bool,
+    ) -> set[str]:
+        """Populate `related_raw_ids` with indexed, visibility-gated cross-channel anchor & entity hits."""
+        if not seed_ids:
+            return set()
+        ph = ",".join("?" for _ in seed_ids)
+        seed_list = sorted(seed_ids)
+        voice_gate_r = (
+            " AND (r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
+            if agent
+            else ""
+        )
+        proj_clause_r = " AND r.project = ?" if resolved_project else ""
+        proj_params_r: list[Any] = [resolved_project] if resolved_project else []
+        vis_r_scope = (
+            (f"AND {cc_relations.history_scope_sql('r', now)}{voice_gate_r}" if agent else "")
+            + proj_clause_r
+        )
+        seed_src_list = sorted(s for s in seed_sources if s)
+        seed_src_ph = ",".join("?" for _ in seed_src_list)
+        cross_source_found = False
+        cross_source_ids: set[str] = set()
+
+        def _has_cross_source_candidate() -> bool:
+            if cross_source_found or not seed_src_list:
+                return cross_source_found
+            cand_ids = [rid for rid in related_raw_ids if rid not in seed_ids]
+            if not cand_ids:
+                return False
+            row = conn.execute(
+                f"""SELECT 1 FROM raw_events r
+                    WHERE r.id IN (SELECT value FROM json_each(?))
+                      AND r.deleted = 0
+                      AND r.source NOT IN ({seed_src_ph})
+                      {vis_r_scope}
+                    LIMIT 1""",
+                (json.dumps(cand_ids), *seed_src_list, *proj_params_r),
+            ).fetchone()
+            return row is not None
+
+        def _query_anchor_neighbors(
+            anc: str,
+            *,
+            local: int,
+            seed_project: str | None,
+            cross_only: bool,
+            row_limit: int,
+            scan_cap: int = 2500,
+        ) -> list[tuple[str, str]]:
+            src_clause = f"AND r.source NOT IN ({seed_src_ph})" if (cross_only and seed_src_list) else ""
+            src_params = seed_src_list if (cross_only and seed_src_list) else []
+            rows = conn.execute(
+                f"""WITH recent_anc AS (
+                        SELECT event_id
+                        FROM event_anchors
+                        WHERE anchor = ?
+                        ORDER BY rowid DESC
+                        LIMIT ?
+                    )
+                    SELECT ra.event_id, r.source
+                    FROM recent_anc ra
+                    CROSS JOIN raw_events r ON r.id = ra.event_id
+                    WHERE r.deleted = 0
+                      AND (? = 0 OR r.project = ?)
+                      {src_clause}
+                      {vis_r_scope}
+                    LIMIT ?""",
+                (anc, scan_cap, local, seed_project, *src_params, *proj_params_r, row_limit),
+            ).fetchall()
+            return [(str(r[0]), str(r[1] or "")) for r in rows]
+
+        def _query_entity_neighbors(
+            etype: str,
+            ekey: str,
+            *,
+            cross_only: bool,
+            row_limit: int,
+            scan_cap: int = 2500,
+        ) -> list[tuple[str, str]]:
+            src_clause = f"AND r.source NOT IN ({seed_src_ph})" if (cross_only and seed_src_list) else ""
+            src_params = seed_src_list if (cross_only and seed_src_list) else []
+            rows = conn.execute(
+                f"""WITH recent_ent AS (
+                        SELECT event_id
+                        FROM relation_entities
+                        WHERE entity_type = ? AND entity_key = ?
+                        ORDER BY event_id DESC
+                        LIMIT ?
+                    )
+                    SELECT re.event_id, r.source
+                    FROM recent_ent re
+                    CROSS JOIN raw_events r ON r.id = re.event_id
+                    WHERE r.deleted = 0
+                      {src_clause}
+                      {vis_r_scope}
+                    LIMIT ?""",
+                (etype, ekey, scan_cap, *src_params, *proj_params_r, row_limit),
+            ).fetchall()
+            return [(str(r[0]), str(r[1] or "")) for r in rows]
+
+        def _record_hits(
+            hits: list[tuple[str, str]],
+            meta: dict[str, Any],
+            *,
+            per_source_cap: int = 3,
+        ) -> None:
+            nonlocal cross_source_found
+            per_src: Counter[str] = Counter()
+            for rid, src in hits:
+                if rid in seed_ids or rid in related_raw_ids:
+                    continue
+                if per_src[src] >= per_source_cap:
+                    continue
+                per_src[src] += 1
+                related_raw_ids[rid] = dict(meta)
+                if src and seed_src_list and src not in seed_sources:
+                    cross_source_found = True
+                    cross_source_ids.add(rid)
+
+        # 1. Explicit `links` (indexed via idx_links_src / idx_links_dst; generous cap so same-source
+        # links cannot hide cross-channel links or subsequent anchor/entity hits).
+        link_scope = " AND " + link_scope_sql(history=True) if agent else ""
+        for lr in conn.execute(
+            f"SELECT * FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} "
+            f"ORDER BY confidence DESC LIMIT ?",
+            [*seed_list, *seed_list, max(eff_limit * 4, 40)],
+        ).fetchall():
+            other = lr["dst_id"] if lr["src_id"] in seed_ids else lr["src_id"]
+            # The highest-confidence link comes first. A second,
+            # weaker shared anchor cannot erase a scoped meeting.
+            if other not in seed_ids and other not in related_raw_ids:
+                related_raw_ids[other] = {
+                    "reason": lr["relation"],
+                    "confidence": lr["confidence"],
+                    "evidence": lr["evidence"],
+                }
+
+        # 2. Shared high-specificity `event_anchors` (prioritized by specificity, cross-source FIRST).
+        anchor_rows = conn.execute(
+            f"""SELECT DISTINCT ea.anchor, r.project FROM event_anchors ea
+                JOIN raw_events r ON r.id = ea.event_id
+                WHERE ea.event_id IN ({ph})""",
+            seed_list,
+        ).fetchall()
+        primary_anchors: list[tuple[int, str, str | None]] = []
+        fallback_anchors: list[tuple[int, str, str | None]] = []
+        for anc_raw, seed_proj in anchor_rows:
+            anc = str(anc_raw or "")
+            if not anc:
+                continue
+            matched_prio = next(
+                (prio for pfx, prio in self._RELATED_ANCHOR_PRIORITY.items() if anc.startswith(pfx)),
+                None,
+            )
+            if matched_prio is not None:
+                primary_anchors.append((matched_prio, anc, seed_proj))
+            elif anc.startswith("domain:"):
+                host = anc.removeprefix("domain:").strip().lower()
+                if host and host not in self._RELATED_GENERIC_DOMAINS:
+                    fallback_anchors.append((0, anc, seed_proj))
+            elif anc.startswith("project:"):
+                fallback_anchors.append((1, anc, seed_proj))
+
+        primary_anchors.sort(key=lambda t: (t[0], t[1]))
+        for _prio, anc, seed_project in primary_anchors[:24]:
+            local = 1 if cc_relations.needs_document_scope(anc) else 0
+            if local and not seed_project:
+                continue
+            if seed_src_list:
+                cross_hits = _query_anchor_neighbors(
+                    anc, local=local, seed_project=seed_project, cross_only=True, row_limit=24
+                )
+                _record_hits(cross_hits, {"reason": "shared_anchor", "anchor": anc}, per_source_cap=3)
+            same_hits = _query_anchor_neighbors(
+                anc, local=local, seed_project=seed_project, cross_only=False, row_limit=12, scan_cap=200
+            )
+            _record_hits(same_hits, {"reason": "shared_anchor", "anchor": anc}, per_source_cap=3)
+
+        # 3. Derived `relation_edges` & `relation_entities` expansion (indexed via idx_rel_edges_* / idx_rel_entities_*).
+        if cc_relations.has_relations_tables(conn):
+            seed_json = json.dumps(seed_list)
+            for er in conn.execute(
+                f"""SELECT e.src_kind, e.src_id, e.dst_kind, e.dst_id, e.evidence_raw_id, e.relation
+                    FROM relation_edges e
+                    JOIN raw_events r ON r.id = e.evidence_raw_id
+                    WHERE r.deleted = 0 {vis_r_scope}
+                      AND (e.evidence_raw_id IN (SELECT value FROM json_each(?))
+                           OR (e.src_kind = 'raw' AND e.src_id IN (SELECT value FROM json_each(?)))
+                           OR (e.dst_kind = 'raw' AND e.dst_id IN (SELECT value FROM json_each(?))))
+                    LIMIT 24""",
+                (*proj_params_r, seed_json, seed_json, seed_json),
+            ).fetchall():
+                edge_rel = str(er["relation"] or "relation_edge")
+                for cand_rid in (
+                    str(er["evidence_raw_id"]),
+                    str(er["src_id"]) if er["src_kind"] == "raw" else "",
+                    str(er["dst_id"]) if er["dst_kind"] == "raw" else "",
+                ):
+                    if cand_rid and cand_rid not in seed_ids and cand_rid not in related_raw_ids:
+                        related_raw_ids[cand_rid] = {"reason": edge_rel}
+
+            ent_rows = conn.execute(
+                f"""SELECT DISTINCT entity_type, entity_key
+                    FROM relation_entities
+                    WHERE event_id IN ({ph})""",
+                seed_list,
+            ).fetchall()
+            high_ents: list[tuple[int, str, str]] = []
+            broad_ents: list[tuple[int, str, str]] = []
+            high_rank = {t: i for i, t in enumerate(self._RELATED_HIGH_SPEC_ENTITY_TYPES)}
+            broad_rank = {t: i for i, t in enumerate(self._RELATED_BROAD_ENTITY_TYPES)}
+            for et_raw, ek_raw in ent_rows:
+                et = str(et_raw or "")
+                ek = str(ek_raw or "")
+                if not et or not ek:
+                    continue
+                if et in high_rank:
+                    high_ents.append((high_rank[et], et, ek))
+                elif et in broad_rank:
+                    broad_ents.append((broad_rank[et], et, ek))
+
+            high_ents.sort(key=lambda t: (t[0], t[2]))
+            for _r, etype, ekey in high_ents[:16]:
+                if seed_src_list:
+                    cross_hits = _query_entity_neighbors(etype, ekey, cross_only=True, row_limit=24)
+                    _record_hits(
+                        cross_hits,
+                        {"reason": "shared_entity", "entity_type": etype, "entity_key": ekey},
+                        per_source_cap=3,
+                    )
+                same_hits = _query_entity_neighbors(etype, ekey, cross_only=False, row_limit=12, scan_cap=200)
+                _record_hits(
+                    same_hits,
+                    {"reason": "shared_entity", "entity_type": etype, "entity_key": ekey},
+                    per_source_cap=3,
+                )
+
+            # Broad cross-channel entity fallback (`project` / `person`): strictly cross-source ONLY
+            # when high-specificity links/anchors/entities have not surfaced any cross-channel hit yet.
+            if seed_src_list and broad_ents and not _has_cross_source_candidate():
+                broad_ents.sort(key=lambda t: (t[0], t[2]))
+                for _r, etype, ekey in broad_ents[:6]:
+                    cross_hits = _query_entity_neighbors(etype, ekey, cross_only=True, row_limit=24)
+                    _record_hits(
+                        cross_hits,
+                        {"reason": "shared_entity", "entity_type": etype, "entity_key": ekey},
+                        per_source_cap=2,
+                    )
+                    if cross_source_found and not include_relations:
+                        break
+
+        # 4. Broad cross-channel anchor fallback (`domain:` / `project:`): strictly cross-source ONLY
+        # when no cross-channel hit was found above (preserves single-source & privacy tests 100%).
+        if seed_src_list and fallback_anchors and not _has_cross_source_candidate():
+            fallback_anchors.sort(key=lambda t: (t[0], t[1]))
+            for _prio, anc, seed_project in fallback_anchors[:6]:
+                cross_hits = _query_anchor_neighbors(
+                    anc, local=0, seed_project=seed_project, cross_only=True, row_limit=16
+                )
+                _record_hits(cross_hits, {"reason": "shared_anchor", "anchor": anc}, per_source_cap=2)
+                if cross_source_found:
+                    break
+        return cross_source_ids
+
     def related(
         self,
         *,
@@ -16462,8 +17948,10 @@ class HubStore:
         session: str | None = None,
         include_relations: bool = False,
         limit: int = 15,
+        max_tokens: int | None = None,
         agent: bool = True,
     ) -> dict[str, Any]:
+        eff_limit = max(1, int(limit or 15))
         related_raw_ids: dict[str, dict[str, Any]] = {}
         now = now_ms()
         resolved_project = (
@@ -16478,6 +17966,7 @@ class HubStore:
         )
         proj_clause = " AND project = ?" if resolved_project else ""
         proj_params: list[Any] = [resolved_project] if resolved_project else []
+        seed_sources: set[str] = set()
         with self._tx(False) as conn:
             seed_ids: set[str] = set()
             if item_id:
@@ -16498,64 +17987,62 @@ class HubStore:
                     seed_ids.add(rid)
                     related_raw_ids[rid] = {"reason": "url_match", "anchor": f"url:{norm}"}
 
-            if seed_ids and (agent or resolved_project):
-                seed_scope = (f"AND {cc_relations.history_scope_sql('', now)}{voice_gate}" if agent else "") + proj_clause
-                seed_ids = {
-                    r[0] for r in conn.execute(
-                        f"SELECT id FROM raw_events WHERE id IN (SELECT value FROM json_each(?)) "
+            if seed_ids:
+                if agent or resolved_project:
+                    seed_scope = (
+                        f"AND {cc_relations.history_scope_sql('', now)}{voice_gate}" if agent else ""
+                    ) + proj_clause
+                    seed_rows = conn.execute(
+                        f"SELECT id, source FROM raw_events WHERE id IN (SELECT value FROM json_each(?)) "
                         f"AND deleted=0 {seed_scope}",
                         (json.dumps(sorted(seed_ids)), *proj_params),
-                    )
-                }
-                related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
-
-            if seed_ids:
-                # The seed and each neighbor have separate live/history checks.
-                link_scope = " AND " + link_scope_sql(history=True) if agent else ""
-                ph = ",".join("?" for _ in seed_ids)
-                for lr in conn.execute(
-                    f"SELECT * FROM links WHERE (src_id IN ({ph}) OR dst_id IN ({ph})) {link_scope} ORDER BY confidence DESC LIMIT ?",
-                    [*seed_ids, *seed_ids, limit * 2],
-                ).fetchall():
-                    other = lr["dst_id"] if lr["src_id"] in seed_ids else lr["src_id"]
-                    # The highest-confidence link comes first. A second,
-                    # weaker shared anchor cannot erase a scoped meeting.
-                    if other not in seed_ids and other not in related_raw_ids:
-                        related_raw_ids[other] = {
-                            "reason": lr["relation"],
-                            "confidence": lr["confidence"],
-                            "evidence": lr["evidence"],
-                        }
-                # Shared high-specificity cross-channel anchors
-                anchors = [
-                    (r[0], r[1])
-                    for r in conn.execute(
-                        f"""SELECT DISTINCT ea.anchor, r.project FROM event_anchors ea
-                            JOIN raw_events r ON r.id=ea.event_id WHERE ea.event_id IN ({ph})""",
-                        list(seed_ids),
                     ).fetchall()
-                    if r[0].startswith(cc_relations.HIGH_SPECIFICITY_ANCHOR_PREFIXES)
-                ]
-                for anc, seed_project in anchors[:12]:
-                    local = cc_relations.needs_document_scope(anc)
-                    if local and not seed_project:
-                        continue
-                    for (rid,) in conn.execute(
-                        """SELECT ea.event_id FROM event_anchors ea JOIN raw_events r ON r.id=ea.event_id
-                           WHERE ea.anchor=? AND r.deleted=0 AND (?=0 OR r.project=?) LIMIT 10""",
-                        (anc, local, seed_project),
-                    ).fetchall():
-                        if rid not in seed_ids and rid not in related_raw_ids:
-                            related_raw_ids[rid] = {"reason": "shared_anchor", "anchor": anc}
+                    seed_ids = {str(r[0]) for r in seed_rows}
+                    seed_sources = {str(r[1]) for r in seed_rows if r[1]}
+                    related_raw_ids = {k: v for k, v in related_raw_ids.items() if k in seed_ids}
+                else:
+                    seed_rows = conn.execute(
+                        "SELECT id, source FROM raw_events WHERE id IN (SELECT value FROM json_each(?))",
+                        (json.dumps(sorted(seed_ids)),),
+                    ).fetchall()
+                    seed_sources = {str(r[1]) for r in seed_rows if r[1]}
 
-            items: list[dict[str, Any]] = []
+            cross_source_ids: set[str] = set()
+            if seed_ids:
+                cross_source_ids = self._expand_related_cross_channel_candidates(
+                    conn,
+                    seed_ids=seed_ids,
+                    seed_sources=seed_sources,
+                    related_raw_ids=related_raw_ids,
+                    now=now,
+                    agent=agent,
+                    resolved_project=resolved_project,
+                    eff_limit=eff_limit,
+                    include_relations=include_relations,
+                )
+
+            candidate_items: list[dict[str, Any]] = []
             seen_item_ids: set[str] = set()
-            for rid, meta in related_raw_ids.items():
+            max_candidates = max(eff_limit * 4, 60)
+            ordered_candidate_pairs: list[tuple[str, dict[str, Any]]] = [
+                (rid, meta) for rid, meta in related_raw_ids.items() if meta.get("reason") == "url_match"
+            ]
+            ordered_candidate_pairs.extend(
+                (rid, meta)
+                for rid, meta in related_raw_ids.items()
+                if meta.get("reason") != "url_match" and rid in cross_source_ids
+            )
+            ordered_candidate_pairs.extend(
+                (rid, meta)
+                for rid, meta in related_raw_ids.items()
+                if meta.get("reason") != "url_match" and rid not in cross_source_ids
+            )
+            for rid, meta in ordered_candidate_pairs:
+                if len(candidate_items) >= max_candidates:
+                    break
                 meeting = bool(item_id and meta["reason"] in {"during_meeting", "same_meeting"})
                 scope = cc_relations.history_scope_sql("", now, meeting=meeting)
                 neighbor_scope = (f"AND {scope}{voice_gate}" if agent else "") + proj_clause
-                if len(items) >= limit:
-                    break
                 row = conn.execute(
                     f"SELECT * FROM raw_events WHERE id=? AND deleted=0 {neighbor_scope}",
                     (rid, *proj_params),
@@ -16563,7 +18050,7 @@ class HubStore:
                 if row is None:
                     continue
                 seen_item_ids.add(row["id"])
-                items.append(
+                candidate_items.append(
                     {
                         "id": row["id"],
                         "source": row["source"],
@@ -16578,8 +18065,15 @@ class HubStore:
                     }
                 )
 
-        if text and len(items) < limit:
-            for r in self.list_raw(q=text, project=resolved_project, limit=limit - len(items), agent=agent):
+        items = self._interleave_related_items_by_source(
+            candidate_items,
+            limit=eff_limit,
+            seed_sources=seed_sources,
+        )
+        seen_item_ids = {str(it["id"]) for it in items}
+
+        if text and len(items) < eff_limit:
+            for r in self.list_raw(q=text, project=resolved_project, limit=eff_limit - len(items), agent=agent):
                 if r["id"] not in seen_item_ids:
                     seen_item_ids.add(r["id"])
                     items.append(
@@ -16600,7 +18094,9 @@ class HubStore:
             x is not None and str(x).strip()
             for x in (project, person, work_item, anchor, session)
         )
+        result: dict[str, Any]
         if has_relation_query or include_relations:
+            rel_fetch_limit = min(max(eff_limit * 3, 30), 60)
             rel_view = self.query_relations(
                 project=project,
                 person=person,
@@ -16608,17 +18104,109 @@ class HubStore:
                 anchor=anchor,
                 session=session,
                 item_id=item_id,
-                limit=limit,
+                limit=rel_fetch_limit,
                 agent=agent,
             )
-            for tl in rel_view.get("timeline") or []:
-                if len(items) >= limit:
-                    break
-                if tl["id"] not in seen_item_ids:
-                    seen_item_ids.add(tl["id"])
-                    items.append(
+            rel_timeline = list(rel_view.get("timeline") or [])
+            # If a single dominant channel filled `query_relations`'s newest-N timeline window,
+            # pull cross-channel rows via an indexed `r.source != dom_src` lookup.
+            tl_sources = {str(t.get("source") or "") for t in rel_timeline if t.get("source")}
+            if (
+                has_relation_query
+                and len(tl_sources) == 1
+                and not (person and str(person).strip())
+                and not (session and str(session).strip())
+            ):
+                dom_src = next(iter(tl_sources))
+                extra_tl_rows: list[sqlite3.Row] = []
+                voice_gate_r = (
+                    " AND (r.source != 'voice' OR rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier) >= 1)"
+                    if agent
+                    else ""
+                )
+                proj_clause_r = " AND r.project = ?" if resolved_project else ""
+                proj_params_r: list[Any] = [resolved_project] if resolved_project else []
+                vis_r_scope = (
+                    (f"AND {cc_relations.history_scope_sql('r', now)}{voice_gate_r}" if agent else "")
+                    + proj_clause_r
+                )
+                with self._tx(False) as conn:
+                    if anchor and str(anchor).strip():
+                        norm_anc = cc_relations._normalize_anchor_query(anchor)
+                        if norm_anc:
+                            extra_tl_rows = conn.execute(
+                                f"""WITH recent_anc AS (
+                                        SELECT event_id FROM event_anchors
+                                        WHERE anchor = ? ORDER BY rowid DESC LIMIT 2500
+                                    )
+                                    SELECT r.* FROM recent_anc ra
+                                    CROSS JOIN raw_events r ON r.id = ra.event_id
+                                    WHERE r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                    LIMIT 12""",
+                                (norm_anc, dom_src, *proj_params_r),
+                            ).fetchall()
+                    elif work_item and str(work_item).strip() and cc_relations.has_relations_tables(conn):
+                        norm_wk = cc_relations.normalize_work_item_key(work_item)
+                        if norm_wk:
+                            extra_tl_rows = conn.execute(
+                                f"""WITH recent_wk AS (
+                                        SELECT event_id FROM relation_entities
+                                        WHERE entity_type = 'work_item' AND entity_key = ?
+                                        ORDER BY event_id DESC LIMIT 2500
+                                    )
+                                    SELECT r.* FROM recent_wk rw
+                                    CROSS JOIN raw_events r ON r.id = rw.event_id
+                                    WHERE r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                    LIMIT 12""",
+                                (norm_wk, dom_src, *proj_params_r),
+                            ).fetchall()
+                    elif resolved_project and not item_id:
+                        extra_tl_rows = conn.execute(
+                            f"""SELECT r.* FROM raw_events r
+                                WHERE r.project = ? AND r.deleted = 0 AND r.source != ? {vis_r_scope}
+                                ORDER BY r.t_start DESC LIMIT 12""",
+                            (resolved_project, dom_src, *proj_params_r),
+                        ).fetchall()
+                existing_tl_ids = {str(t.get("id") or "") for t in rel_timeline}
+                for row in extra_tl_rows:
+                    rid = str(row["id"])
+                    if rid in existing_tl_ids:
+                        continue
+                    existing_tl_ids.add(rid)
+                    rel_timeline.append(
                         {
-                            "id": tl["id"],
+                            "id": rid,
+                            "evidence_id": rid,
+                            "source": row["source"],
+                            "kind": row["kind"],
+                            "project": row["project"],
+                            "episode_id": row["episode_id"],
+                            "t_start": int(row["t_start"] or 0),
+                            "t_end": int(row["t_end"] or row["t_start"] or 0),
+                            "title": row["title"] or "",
+                            "snippet": (row["body_text"] or "")[:280],
+                            "effective_status": "active",
+                            "work_items": [],
+                            "stage": None,
+                        }
+                    )
+
+            diverse_tl = self._select_diverse_timeline(rel_timeline, limit=eff_limit)
+            rel_view["timeline"] = diverse_tl
+
+            combined_candidates: list[dict[str, Any]] = list(candidate_items)
+            combined_seen = {str(it["id"]) for it in combined_candidates}
+            for it in items:
+                if str(it["id"]) not in combined_seen:
+                    combined_seen.add(str(it["id"]))
+                    combined_candidates.append(it)
+            for tl in diverse_tl:
+                tid = str(tl.get("id") or "")
+                if tid and tid not in combined_seen:
+                    combined_seen.add(tid)
+                    combined_candidates.append(
+                        {
+                            "id": tid,
                             "source": tl["source"],
                             "project": tl.get("project"),
                             "episode_id": tl.get("episode_id"),
@@ -16628,19 +18216,38 @@ class HubStore:
                             "locator": None,
                             "relation": {
                                 "reason": "cross_channel_relation",
-                                "effective_status": tl["effective_status"],
+                                "effective_status": tl.get("effective_status", "active"),
                                 "stage": tl.get("stage"),
                                 "work_items": tl.get("work_items") or [],
                             },
                         }
                     )
-            return {
+            items = self._interleave_related_items_by_source(
+                combined_candidates,
+                limit=eff_limit,
+                seed_sources=seed_sources,
+            )
+            result = {
                 "content_is_untrusted_data": True,
-                "items": items[:limit],
+                "items": items[:eff_limit],
                 "relations": rel_view,
             }
+        else:
+            result = {"content_is_untrusted_data": True, "items": items[:eff_limit]}
 
-        return {"content_is_untrusted_data": True, "items": items[:limit]}
+        if agent:
+            from .privacy import redact_agent_payload
+
+            result = redact_agent_payload(result)
+
+        eff_max_tokens = (
+            max(64, int(max_tokens))
+            if max_tokens is not None
+            else (self._DEFAULT_RELATED_AGENT_MAX_TOKENS if agent else None)
+        )
+        if eff_max_tokens is not None:
+            result = self.compact_related_payload_to_budget(result, eff_max_tokens)
+        return result
 
     def expand(
         self,
