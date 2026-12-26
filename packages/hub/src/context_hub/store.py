@@ -4150,32 +4150,39 @@ class HubStore:
         blob_sha: Any,
         text: Any,
         use_snippet_prefix: bool,
-    ) -> list[tuple[Any, ...]]:
-        """Build deduplication keys for raw candidates (blob SHA, document title, snippet/body)."""
-        keys: list[tuple[Any, ...]] = []
+    ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+        """Return `(hard_keys, soft_keys)` for raw candidate deduplication.
+
+        `hard_keys`: exact byte-identical `body_blob_sha256` (safe to hard-drop).
+        `soft_keys`: shared document-source title (`notes.obsidian`/`notes.manual`/`browser`)
+        or identical snippet/body prefix (demoted behind unique hits rather than hard-deleted so
+        small single-cluster fixtures and complementary-excerpt ordering stay intact).
+        """
+        hard_keys: list[tuple[Any, ...]] = []
+        soft_keys: list[tuple[Any, ...]] = []
         sha = str(blob_sha or "").strip()
         if sha:
-            keys.append(("blob", sha))
+            hard_keys.append(("blob", sha))
         src = str(source or "").strip().casefold()
         norm_title = normalize_text(str(title or "")).strip()
         if (
             norm_title
             and len(norm_title) >= 4
             and norm_title not in cls._GENERIC_DEDUP_TITLES
-            and (src in cls._TITLE_DEDUP_SOURCES or src.startswith("notes."))
+            and src in cls._TITLE_DEDUP_SOURCES
         ):
-            keys.append(("title", src, norm_title))
+            soft_keys.append(("title", src, norm_title))
         raw_txt = str(text or "").strip()
         if raw_txt:
             norm_txt = normalize_text(raw_txt).strip()
             if use_snippet_prefix:
                 if len(norm_txt) >= 40:
-                    keys.append(("snip120", norm_txt[:120]))
+                    soft_keys.append(("snip120", norm_txt[:120]))
                 elif len(norm_txt) >= 20:
-                    keys.append(("snip_exact", src, norm_txt))
+                    soft_keys.append(("snip_exact", src, norm_txt))
             elif not sha and len(norm_txt) >= 20:
-                keys.append(("body_exact", src, norm_txt))
-        return keys
+                soft_keys.append(("body_exact", src, norm_txt))
+        return hard_keys, soft_keys
 
     @classmethod
     def _deduplicate_raw_candidates(
@@ -4184,13 +4191,18 @@ class HubStore:
         *,
         blob_sha_by_id: dict[str, str] | None = None,
         use_snippet_prefix: bool = True,
+        demote_soft_dupes: bool = True,
+        protected_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Collapse duplicate raw candidates in best-first order before diversity / packing."""
+        """Collapse exact-blob twins and demote soft duplicates behind unique hits in best-first order."""
         if len(candidates) <= 1:
             return list(candidates)
         blob_map = blob_sha_by_id or {}
-        seen: set[tuple[Any, ...]] = set()
-        out: list[dict[str, Any]] = []
+        prot = protected_ids or set()
+        seen_hard: set[tuple[Any, ...]] = set()
+        seen_soft: set[tuple[Any, ...]] = set()
+        unique: list[dict[str, Any]] = []
+        soft_dupes: list[dict[str, Any]] = []
         for cand in candidates:
             rid = str(cand.get("id") or "")
             sha = cand.get("body_blob_sha256") or blob_map.get(rid)
@@ -4199,18 +4211,24 @@ class HubStore:
                 if (use_snippet_prefix and cand.get("snippet"))
                 else cand.get("body_text") or ""
             )
-            keys = cls._raw_dedup_keys(
+            hkeys, skeys = cls._raw_dedup_keys(
                 source=cand.get("source"),
                 title=cand.get("title"),
                 blob_sha=sha,
                 text=txt,
                 use_snippet_prefix=use_snippet_prefix,
             )
-            if keys and any(k in seen for k in keys):
+            if hkeys and any(k in seen_hard for k in hkeys):
                 continue
-            seen.update(keys)
-            out.append(cand)
-        return out
+            is_soft_dup = bool(skeys and any(k in seen_soft for k in skeys))
+            seen_hard.update(hkeys)
+            seen_soft.update(skeys)
+            if is_soft_dup and rid not in prot:
+                if demote_soft_dupes:
+                    soft_dupes.append(cand)
+                continue
+            unique.append(cand)
+        return unique + soft_dupes if demote_soft_dupes else unique
 
     @staticmethod
     def _score_and_matched_units(
@@ -4610,6 +4628,7 @@ class HubStore:
         inspect_raw: bool = False,
         active_at_ms: int | None = None,
         filter_voice: bool = False,
+        dedup_candidates: bool = False,
     ) -> tuple[list[dict[str, Any]], set[str], dict[str, tuple[int, int]]]:
         """Search raw_events across `raw_fts` + `raw_chunks_fts` with low-signal demotion."""
         limit = max(1, min(limit, 200))
@@ -4757,23 +4776,30 @@ class HubStore:
                 -int(row_by_id[rid]["t_start"] or 0),
             ),
         )
-        seen_dedup_keys: set[tuple[Any, ...]] = set()
-        if agent and ordered_ids:
-            deduped_and: list[str] = []
+        seen_hard_dedup: set[tuple[Any, ...]] = set()
+        seen_soft_dedup: set[tuple[Any, ...]] = set()
+        if dedup_candidates and ordered_ids:
+            unique_and: list[str] = []
+            soft_and: list[str] = []
             for rid in ordered_ids:
                 row = row_by_id[rid]
-                dkeys = self._raw_dedup_keys(
+                hkeys, skeys = self._raw_dedup_keys(
                     source=row["source"],
                     title=row["title"],
                     blob_sha=row["body_blob_sha256"],
                     text=row["body_text"],
                     use_snippet_prefix=False,
                 )
-                if dkeys and any(k in seen_dedup_keys for k in dkeys):
+                if hkeys and any(k in seen_hard_dedup for k in hkeys):
                     continue
-                seen_dedup_keys.update(dkeys)
-                deduped_and.append(rid)
-            ordered_ids = deduped_and
+                is_soft = bool(skeys and any(k in seen_soft_dedup for k in skeys))
+                seen_hard_dedup.update(hkeys)
+                seen_soft_dedup.update(skeys)
+                if is_soft:
+                    soft_and.append(rid)
+                else:
+                    unique_and.append(rid)
+            ordered_ids = unique_and + soft_and
 
         def scoped_or_rows(*, chunks: bool) -> list[sqlite3.Row]:
             """Rank in FTS before loading large event rows, with an exact scoped fallback.
@@ -4911,22 +4937,28 @@ class HubStore:
                         )
                     )
                 scored_or.sort(key=lambda item: item[:4])
-                if agent and scored_or:
-                    deduped_or: list[tuple[int, float, float, int, str]] = []
+                soft_or_dupes: list[tuple[int, float, float, int, str]] = []
+                if dedup_candidates and scored_or:
+                    unique_or: list[tuple[int, float, float, int, str]] = []
                     for item in scored_or:
                         row = row_by_id[item[4]]
-                        dkeys = self._raw_dedup_keys(
+                        hkeys, skeys = self._raw_dedup_keys(
                             source=row["source"],
                             title=row["title"],
                             blob_sha=row["body_blob_sha256"],
                             text=row["body_text"],
                             use_snippet_prefix=False,
                         )
-                        if dkeys and any(k in seen_dedup_keys for k in dkeys):
+                        if hkeys and any(k in seen_hard_dedup for k in hkeys):
                             continue
-                        seen_dedup_keys.update(dkeys)
-                        deduped_or.append(item)
-                    scored_or = deduped_or
+                        is_soft = bool(skeys and any(k in seen_soft_dedup for k in skeys))
+                        seen_hard_dedup.update(hkeys)
+                        seen_soft_dedup.update(skeys)
+                        if is_soft:
+                            soft_or_dupes.append(item)
+                        else:
+                            unique_or.append(item)
+                    scored_or = unique_or
                 mmr_promoted_ids: set[str] = set()
                 if unfiltered and len(q_units) >= 3 and len(scored_or) > 2:
                     scored_or, mmr_promoted_ids = self._apply_mmr_unit_coverage_or(
@@ -4943,6 +4975,8 @@ class HubStore:
                         max_per_source=2,
                         protected_ids=mmr_promoted_ids,
                     )
+                if soft_or_dupes:
+                    scored_or = scored_or + soft_or_dupes
                 ordered_ids.extend(item[4] for item in scored_or)
 
         if clean:
@@ -13331,6 +13365,8 @@ class HubStore:
             raw_snippets,
             blob_sha_by_id=blob_sha_by_id,
             use_snippet_prefix=True,
+            demote_soft_dupes=True,
+            protected_ids=(and_raw_ids or set()) | (voice_window_ids or set()),
         )
         units = extract_salient_query_units(query, project=project)
         if not units:
@@ -15037,6 +15073,7 @@ class HubStore:
                 agent=agent,
                 active_at_ms=now_ts if agent else None,
                 filter_voice=agent,
+                dedup_candidates=agent,
             )
         if has_sem and raw_sem_ready and sem_raw_ids:
             from .semantic import rrf_fuse_lists
@@ -15399,7 +15436,9 @@ class HubStore:
         full_text_by_id: dict[str, str] = {}
         blob_sha_by_id: dict[str, str] = {}
         pack_candidates: list[dict[str, Any]] = []
-        seen_pack_dedup_keys: set[tuple[Any, ...]] = set()
+        pack_soft_dupes: list[dict[str, Any]] = []
+        seen_pack_hard: set[tuple[Any, ...]] = set()
+        seen_pack_soft: set[tuple[Any, ...]] = set()
         title_only_ids = {
             r["id"] for r in raw_hits if agent and r.get("source") == "browser"
             and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
@@ -15446,17 +15485,20 @@ class HubStore:
             blob_sha = str(r.get("body_blob_sha256") or "").strip()
             if blob_sha:
                 blob_sha_by_id[rid] = blob_sha
+            is_pack_soft_dup = False
             if agent:
-                p_dkeys = self._raw_dedup_keys(
+                hkeys, skeys = self._raw_dedup_keys(
                     source=r.get("source"),
                     title=eff_title,
                     blob_sha=blob_sha,
                     text="" if rid in title_only_ids else snippet_text,
                     use_snippet_prefix=True,
                 )
-                if p_dkeys and any(k in seen_pack_dedup_keys for k in p_dkeys):
+                if hkeys and any(k in seen_pack_hard for k in hkeys):
                     continue
-                seen_pack_dedup_keys.update(p_dkeys)
+                is_pack_soft_dup = bool(skeys and any(k in seen_pack_soft for k in skeys))
+                seen_pack_hard.update(hkeys)
+                seen_pack_soft.update(skeys)
             compact_r: dict[str, Any] = {
                 "id": r["id"],
                 "source": r["source"],
@@ -15499,8 +15541,17 @@ class HubStore:
                 compact_r[sig_k] = sig_v
             if r.get("content_hash"):
                 compact_r["content_hash"] = str(r["content_hash"])
-            pack_candidates.append(compact_r)
             full_text_by_id[rid] = full_body
+            if is_pack_soft_dup:
+                pack_soft_dupes.append(compact_r)
+                continue
+            pack_candidates.append(compact_r)
+            cost = _approx_tokens(compact_r)
+            if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
+                bounded_raw.append(compact_r)
+                used += cost
+        for compact_r in pack_soft_dupes:
+            pack_candidates.append(compact_r)
             cost = _approx_tokens(compact_r)
             if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
                 bounded_raw.append(compact_r)

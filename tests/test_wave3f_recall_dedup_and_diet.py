@@ -128,11 +128,15 @@ def test_w3f_dedup_exact_blob_twins_keeps_freshest_highest_scored_representative
         )
         store.compact_l1_index(dry_run=False, vacuum=False)
 
-        hits = store.list_raw(q="HeliodorShard RaftSnap", agent=True, limit=10)
-        twin_hits = [h["id"] for h in hits if h["id"].startswith("ev_obs_twin_")]
+        # Paginated `list_raw` stays uncollapsed; `search_context` & `get_context_pack` collapse exact blob twins!
+        raw_page = store.list_raw(q="HeliodorShard RaftSnap", agent=True, limit=10)
+        assert len([h["id"] for h in raw_page if h["id"].startswith("ev_obs_twin_")]) == 3
+
+        searched = store.search_context("HeliodorShard RaftSnap", agent=True, limit=10)
+        twin_hits = [h["id"] for h in searched["raw_matches"] if h["id"].startswith("ev_obs_twin_")]
         assert len(twin_hits) == 1, f"Expected 3 byte twins to collapse to 1, got {twin_hits}"
         assert twin_hits[0] == "ev_obs_twin_2", f"Expected freshest twin representative, got {twin_hits}"
-        assert "ev_obs_distinct" in [h["id"] for h in hits]
+        assert "ev_obs_distinct" in [h["id"] for h in searched["raw_matches"]]
 
         pack = store.get_context_pack(query="HeliodorShard RaftSnap", max_tokens=1200, agent=True)
         pack_twins = [r["id"] for r in pack["raw_evidence"] if r["id"].startswith("ev_obs_twin_")]
@@ -203,10 +207,10 @@ def test_w3f_dedup_shared_title_docs_and_snippet_prefix_preserves_distinct_chat_
                 sync_md=False,
             )
 
-        # 3. Direct unit check on `_deduplicate_raw_candidates`: snippet prefix collapse vs distinct
+        # 3. Direct unit check on `_deduplicate_raw_candidates`: soft dupes demoted behind unique hits!
         prefix_120 = (
             "QuartzIndex shared query-centered excerpt prefix exceeding forty characters so "
-            "duplicate copies across mirrors collapse cleanly before diversity ranking."
+            "duplicate copies across mirrors demote behind unique hits before diversity ranking."
         )
         cands = [
             {"id": "c1", "source": "ai_chat", "title": "Session Alpha", "snippet": prefix_120 + " A"},
@@ -216,14 +220,20 @@ def test_w3f_dedup_shared_title_docs_and_snippet_prefix_preserves_distinct_chat_
             {"id": "c5", "source": "notes.obsidian", "title": "Note", "snippet": "QuartzIndex generic placeholder title doc two."},
         ]
         deduped = HubStore._deduplicate_raw_candidates(cands, use_snippet_prefix=True)
-        assert [c["id"] for c in deduped] == ["c1", "c3", "c4", "c5"]
+        assert [c["id"] for c in deduped] == ["c1", "c3", "c4", "c5", "c2"]
 
-        # End-to-end check: 2 shared-title Obsidian revisions collapse to 1, both WeChat messages survive!
-        hits = store.list_raw(q="QuartzIndex", agent=True, limit=10)
-        obs_ids = [h["id"] for h in hits if h["source"] == "notes.obsidian"]
-        wc_ids = [h["id"] for h in hits if h["source"] == "wechat"]
-        assert len(obs_ids) == 1, f"Shared-title Obsidian copies did not collapse: {obs_ids}"
-        assert len(wc_ids) == 2, f"Distinct WeChat messages sharing group title were falsely collapsed: {wc_ids}"
+        # End-to-end check: shared-title Obsidian revision is demoted behind unique WeChat messages,
+        # while both distinct WeChat messages sharing a group title stay in front!
+        searched = store.search_context("QuartzIndex", agent=True, limit=10)
+        ordered_ids = [h["id"] for h in searched["raw_matches"]]
+        assert "ev_wc_group_0" in ordered_ids[:3] and "ev_wc_group_1" in ordered_ids[:3], (
+            f"Distinct WeChat messages sharing group title were demoted/dropped: {ordered_ids}"
+        )
+        obs_positions = [i for i, h in enumerate(searched["raw_matches"]) if h["source"] == "notes.obsidian"]
+        assert len(obs_positions) >= 1
+        if len(obs_positions) == 2:
+            # Second copy demoted behind BOTH unique WeChat hits!
+            assert obs_positions[1] > max(ordered_ids.index("ev_wc_group_0"), ordered_ids.index("ev_wc_group_1"))
 
 
 def test_w3f_dedup_and_single_diversity_swap_protect_rank2_chat_winner(tmp_path: Path) -> None:
