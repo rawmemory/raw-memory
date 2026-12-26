@@ -66,7 +66,7 @@
 | **`Raw Memory.app`（macOS 14+）** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | 原生 SwiftUI 菜单栏客户端、嵌入式工作台与焦点采集，安装包见 [Releases](https://github.com/rawmemory/raw-memory/releases) |
 | **核心引擎与 CLI / MCP** | [`packages/hub/`](packages/hub/) · [`packages/collectors/`](packages/collectors/) | `L0–L4` SQLite FTS5 混合检索、Wiki Vault、`~47-token` CLI 与 7 工具 Compact MCP |
 | **分级加密私密库** | [`packages/vault/`](packages/vault/README.md) | 逐条 AES-256-GCM 加密存储、Touch ID 审批与域名绑定 Blind Fill |
-| **工作台与评测套件** | [`web/`](web/) · [`packages/eval/`](packages/eval/) · [`benchmarks/`](benchmarks/README.md) | 本地 `:8765` Workbench UI、一键接入 Agent Studio 与 LoCoMo / LongMemEval 基准 |
+| **工作台与评测套件** | [`packages/eval/`](packages/eval/) · [`benchmarks/`](benchmarks/README.md) | 本地 `:8765` Workbench UI、一键接入 Agent Studio 与 LoCoMo / LongMemEval 基准 |
 | **`Read for Agent` 浏览器扩展** | [`extensions/browser/`](extensions/browser/README.md) | MV3 扩展，Defuddle 正文提纯、有效停留门控与 Vault 盲填 |
 
 ---

@@ -9,7 +9,7 @@ Covers:
            nudges, and promotion/distill flows (zero archived/deleted leaks).
   - P2-5: test_mcp_stdio_handshake unbuffered binary os.read burst handling (no select+TextIOWrapper deadlock).
   - P2-6: L6 corrupt-JSON backup & atomic writes + L11 stale TMPDIR self-healing.
-  - P2-7/8: plugins/context-hub deep-links & metadata, context-curator SKILL.md cap consistency, web/README.md.
+  - P2-7/8: plugins/context-hub deep-links & metadata, context-curator SKILL.md cap consistency, legacy web/ retirement.
   - P3-9/10/11: voice core_sources counting, https://github.com/ feedback URL guard, core neutrality.
 """
 
@@ -753,10 +753,8 @@ def test_p2_7_p2_8_plugin_manifest_deeplinks_curator_skill_and_web_readme() -> N
     assert "硬上限 `<= 200` 行" in repo_curator
     assert "硬上限 `<= 50` 行" not in repo_curator
 
-    web_readme = _REPO_ROOT / "web/README.md"
-    assert web_readme.is_file()
-    web_readme_text = web_readme.read_text(encoding="utf-8")
-    assert "8765" in web_readme_text and "Deprecated" in web_readme_text
+    # Legacy Phase 2 React/Vite SPA (`web/`) has been retired in favor of workbench_assets/
+    assert not (_REPO_ROOT / "web").exists()
 
 
 # ---------------- P3-9, P3-10, P3-11: Voice Count, Feedback URL & Core Neutrality ----------------

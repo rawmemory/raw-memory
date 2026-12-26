@@ -1,4 +1,4 @@
-"""FastAPI HTTP API and embedded Context Workbench static frontend."""
+"""FastAPI HTTP API for Context Hub v2."""
 
 from __future__ import annotations
 
@@ -431,8 +431,6 @@ def create_app(
         allow_origins=[
             "http://127.0.0.1:8741",
             "http://localhost:8741",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
         ],
         allow_origin_regex=r"^(chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$",
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
@@ -1280,7 +1278,7 @@ def create_app(
         return JSONResponse(
             {
                 "service": "Context Hub v2",
-                "message": "Workbench frontend not built yet. Run `npm --prefix web run build`.",
+                "message": "Legacy web/ SPA has been retired. Launch the local Workbench with `uv run raw-memory-eval workbench --port 8765`.",
                 "docs": "/docs",
             }
         )

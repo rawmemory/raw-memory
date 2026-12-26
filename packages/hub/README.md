@@ -13,7 +13,7 @@ Local-first personal raw data & evidence-gated memory engine implementing [RFC-0
 
 ```sh
 uv sync --extra dev
-uv run raw-memory serve               # Start Hub HTTP API + Workbench on http://127.0.0.1:8741
+uv run raw-memory serve               # Start Hub HTTP API on http://127.0.0.1:8741
 uv run raw-memory reconcile-projects  # Re-normalize historical projects using project_aliases.json
 uv run raw-memory-eval workbench      # Launch Human-in-the-Loop Debug Workbench on http://127.0.0.1:8765
 ```

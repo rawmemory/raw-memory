@@ -40,7 +40,7 @@ The [Raw Memory](https://github.com/rawmemory) project develops the local memory
 | **`Raw Memory.app` (macOS 14+)** | [`native/RawMemoryApp/`](native/RawMemoryApp/README.md) | Native SwiftUI menu bar shell, embedded Workbench, Focus capture & signed `.dmg` in [Releases](https://github.com/rawmemory/raw-memory/releases) |
 | **Core Engine &amp; CLI / MCP** | [`packages/hub/`](packages/hub/) · [`packages/collectors/`](packages/collectors/) | `L0–L4` SQLite FTS5 Hybrid BM25+RRF engine, Wiki Vault, `~47-token` CLI &amp; 7-Tool Compact MCP |
 | **Tiered Local Vault** | [`packages/vault/`](packages/vault/README.md) | Per-record AES-256-GCM encrypted vault with Touch ID approval &amp; origin-bound Blind Fill |
-| **Web Workbench &amp; Evals** | [`web/`](web/) · [`packages/eval/`](packages/eval/) · [`benchmarks/`](benchmarks/README.md) | Local `:8765` Workbench UI, Connect Agents Studio &amp; LoCoMo / LongMemEval harness |
+| **Web Workbench &amp; Evals** | [`packages/eval/`](packages/eval/) · [`benchmarks/`](benchmarks/README.md) | Local `:8765` Workbench UI, Connect Agents Studio &amp; LoCoMo / LongMemEval harness |
 | **`Read for Agent` Extension** | [`extensions/browser/`](extensions/browser/README.md) | MV3 browser extension with Defuddle extraction, dwell gating &amp; Vault Blind Fill |
 
 ---
