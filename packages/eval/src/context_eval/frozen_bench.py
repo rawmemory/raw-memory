@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import stat
 import tempfile
 import time
 from collections import Counter, defaultdict, deque
@@ -22,7 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from context_hub.atomic_io import ensure_valid_tempdir
+from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.context_brief import brief_text, build_brief
 from context_hub.conversation_signals import OCRWindow, project_reply
 from context_hub.mcp_server import _json_tokens, execute_expand, execute_recall
@@ -44,6 +47,7 @@ from context_hub.privacy import (
     is_outbound_identifier,
     redact_agent_payload,
 )
+from context_hub.semantic import DEFAULT_EMBED_MODEL
 from context_hub.store import HubStore, HubStoreError
 from context_hub.wiki_v6 import is_pseudo_self_turn
 
@@ -72,6 +76,10 @@ def default_frozen_suite_path() -> Path:
 
 def default_personal_bench_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / "eval" / "personal_bench_v1.json"
+
+
+def default_personal_bench_v2_path(data_dir: Path) -> Path:
+    return Path(data_dir).expanduser() / "eval" / "personal_bench_v2.json"
 
 
 class FrozenCaseResult(BaseModel):
@@ -123,15 +131,23 @@ class FrozenBenchmarkReport(BaseModel):
 class PersonalCaseResult(BaseModel):
     case_id: str
     category: str
+    eval_tier: str = "core"
     query: str
     project: str | None = None
     surface: str = "pack"
     case_type: str = "recall"
     scope: str = "auto"
+    status: Literal["passed", "failed", "skipped_inactive", "advisory_warmup"] = "passed"
     passed: bool
+    skipped_inactive: bool = False
+    advisory_warmup: bool = False
+    optional_channel: str | None = None
+    requires_semantic_coverage: float | None = None
+    semantic_coverage_met: bool = True
     missing_any: list[str] = Field(default_factory=list)
     missing_all: list[str] = Field(default_factory=list)
     forbidden_hits: list[str] = Field(default_factory=list)
+    forbidden_source_hits: list[str] = Field(default_factory=list)
     over_budget: bool = False
     approx_tokens: int = 0
     wire_tokens: int | None = None
@@ -145,6 +161,18 @@ class PersonalCaseResult(BaseModel):
     md_card_hit: bool = False
     md_card_matched: bool = False
     returned_sources: list[str] = Field(default_factory=list)
+    distinct_source_count: int = 0
+    min_distinct_sources: int | None = None
+    distinct_sources_ok: bool = True
+    lexical_overlap_max: int | None = None
+    lexical_overlap_count: int | None = None
+    lexical_overlap_ok: bool = True
+    verify_expand: bool = False
+    expand_checked_count: int = 0
+    expand_outbound_leak_count: int = 0
+    expand_local_only_blocked_count: int = 0
+    expand_local_only_leak_count: int = 0
+    expand_verified: bool | None = None
     failure_layer: str | None = None
     failure_detail: str = ""
 
@@ -162,13 +190,21 @@ class PersonalBenchmarkReport(BaseModel):
     total_cases: int
     passed_cases: int
     overall_pass_rate: float
+    gated_cases: int | None = None
+    gated_passed_cases: int | None = None
+    gated_pass_rate: float | None = None
+    skipped_inactive_cases: int = 0
+    advisory_warmup_cases: int = 0
+    forbidden_source_hijack_count: int = 0
     pii_leak_count: int
     stale_leak_count: int
     avg_tokens: float
     avg_cacheable_prefix_ratio: float
     p50_latency_ms: float
     p95_latency_ms: float
+    advisory_notices: list[str] = Field(default_factory=list)
     by_category: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    by_tier: dict[str, dict[str, Any]] = Field(default_factory=dict)
     failure_layer_counts: dict[str, int] = Field(default_factory=dict)
     surface_reports: dict[str, dict[str, Any]] = Field(default_factory=dict)
     mcp_summary: dict[str, Any] = Field(default_factory=dict)
@@ -177,6 +213,7 @@ class PersonalBenchmarkReport(BaseModel):
     vault_catalog_audit: dict[str, Any] = Field(default_factory=dict)
     expand_outbound_audit: dict[str, Any] = Field(default_factory=dict)
     index_health_audit: dict[str, Any] = Field(default_factory=dict)
+    lexical_overlap_audit: dict[str, Any] = Field(default_factory=dict)
     cases: list[PersonalCaseResult] = Field(default_factory=list)
 
 
@@ -1225,6 +1262,617 @@ _EXPECTED_CHANNELS: tuple[str, ...] = (
     "window",
 )
 
+_CANONICAL_EVAL_TIERS: tuple[str, ...] = (
+    "core",
+    "semantic_paraphrase",
+    "cross_channel",
+    "temporal",
+    "abstention",
+    "privacy",
+)
+_CANONICAL_EVAL_TIER_SET: frozenset[str] = frozenset(_CANONICAL_EVAL_TIERS)
+_KNOWN_FAILURE_LAYERS: frozenset[str] = frozenset(
+    {
+        "over_budget",
+        "privacy_pii_leak",
+        "expand_privacy_violation",
+        "forbidden_leak",
+        "forbidden_source_hijack",
+        "lexical_overlap_exceeded",
+        "semantic_warmup",
+        "L0_missing_or_unindexed",
+        "privacy_tier_blocked",
+        "L1_snippet_head_truncation",
+        "L1_insufficient_distinct_sources",
+        "L1_brief_projection_miss",
+        "L1_relations_index_empty",
+        "L1_relation_lookup_miss",
+        "L1_lexical_noise_or_no_semantic",
+        "L2_budget_eviction",
+    }
+)
+_KNOWN_ADVISORY_NOTICES: frozenset[str] = frozenset({"semantic_warmup"})
+_IM_ALIAS_SOURCES: frozenset[str] = frozenset(
+    {"im", "wechat", "im.wechat", "im.desktop", "im.private", "telegram", "slack", "lark", "feishu"}
+)
+_LATIN_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_EN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
+        "are", "was", "were", "been", "being", "not", "but", "you", "your", "our",
+        "what", "which", "when", "where", "who", "why", "how", "did", "does", "can",
+        "could", "should", "would", "will", "about", "into", "over", "after", "before",
+        "under", "between", "through", "during", "then", "than", "also", "just", "only",
+        "very", "more", "most", "some", "any", "all", "each", "both", "few", "other",
+        "such", "its", "their", "them", "they", "there", "here", "these", "those",
+    }
+)
+_CJK_STOP_CHARS: frozenset[str] = frozenset(
+    "的了在是我有和就不也都很要吗呢吧啊么啥哪这那被把给对从到以与及或而于之其"
+)
+_CJK_STOP_BIGRAMS: frozenset[str] = frozenset(
+    {"什么", "怎么", "如何", "哪些", "关于", "之前", "上次", "一下", "我们", "你们", "他们", "可以", "应该", "需要"}
+)
+
+
+def _resolve_active_embed_model(embed_model: str | None = None) -> str:
+    if embed_model and str(embed_model).strip():
+        return str(embed_model).strip()
+    env_val = str(os.environ.get("RAW_MEMORY_EMBED_MODEL") or "").strip()
+    return env_val or DEFAULT_EMBED_MODEL
+
+
+def extract_surface_tokens(text: str) -> set[str]:
+    """Extract normalized bilingual (Latin word + CJK 2-gram) surface content tokens."""
+    raw = str(text or "")
+    if not raw.strip():
+        return set()
+    tokens: set[str] = set()
+    for tok in _LATIN_TOKEN_RE.findall(raw.casefold()):
+        if tok not in _EN_STOPWORDS:
+            tokens.add(tok)
+    for run in _CJK_RUN_RE.findall(raw):
+        chunks: list[str] = []
+        cur: list[str] = []
+        for ch in run:
+            if ch in _CJK_STOP_CHARS:
+                if cur:
+                    chunks.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            chunks.append("".join(cur))
+        for chunk in chunks:
+            if len(chunk) < 2:
+                continue
+            for idx in range(len(chunk) - 1):
+                bg = chunk[idx : idx + 2]
+                if bg not in _CJK_STOP_BIGRAMS:
+                    tokens.add(bg)
+    return tokens
+
+
+def compute_lexical_overlap(
+    query: str,
+    reference_texts: str | list[str],
+) -> dict[str, Any]:
+    """Compute shared bilingual surface tokens between `query` and gold reference text(s)."""
+    q_toks = extract_surface_tokens(query)
+    refs = [reference_texts] if isinstance(reference_texts, str) else list(reference_texts or [])
+    r_toks: set[str] = set()
+    for txt in refs:
+        r_toks.update(extract_surface_tokens(txt))
+    shared = sorted(q_toks & r_toks)
+    return {
+        "overlap_count": len(shared),
+        "shared_tokens": shared,
+        "query_token_count": len(q_toks),
+        "reference_token_count": len(r_toks),
+    }
+
+
+def _collect_case_gold_texts(store: HubStore, case: dict[str, Any]) -> list[str]:
+    """Read-only collection of shareable gold reference text(s) for lexical-overlap verification."""
+    texts: list[str] = []
+    explicit_gold = case.get("gold_texts")
+    if isinstance(explicit_gold, list):
+        texts.extend(str(t) for t in explicit_gold if str(t or "").strip())
+    elif isinstance(explicit_gold, str) and explicit_gold.strip():
+        texts.append(explicit_gold)
+
+    ev_ids = [str(eid).strip() for eid in (case.get("evidence_ids") or []) if str(eid).strip()]
+    for eid in ev_ids[:8]:
+        if eid.startswith(("mem_", "dec_", "ep_")):
+            kind = "memory" if eid.startswith("mem_") else ("decision" if eid.startswith("dec_") else "episode")
+            try:
+                exp = execute_expand(store, item_id=eid, kind=kind, level="overview")
+                rec = exp.get("record") if isinstance(exp, dict) else None
+                if isinstance(rec, dict):
+                    parts = [
+                        str(rec.get(k) or "").strip()
+                        for k in ("title", "body", "statement", "summary")
+                        if rec.get(k)
+                    ]
+                    if parts:
+                        texts.append("\n".join(parts))
+            except HubStoreError:
+                continue
+        else:
+            try:
+                content = store.get_raw_content(eid, offset=0, limit=16_000, agent=True)
+                raw_txt = "\n".join(
+                    str(content.get(k) or "").strip()
+                    for k in ("title", "text")
+                    if content.get(k)
+                )
+                if raw_txt:
+                    texts.append(raw_txt)
+            except HubStoreError:
+                continue
+
+    if not texts:
+        fallback_terms = [
+            str(t).strip()
+            for t in list(case.get("must_include_all") or []) + list(case.get("must_include_any") or [])
+            if str(t or "").strip()
+        ]
+        if fallback_terms:
+            texts.append(" ".join(fallback_terms))
+    return texts
+
+
+def audit_case_lexical_overlap(
+    store: HubStore,
+    case: dict[str, Any],
+) -> dict[str, Any]:
+    """Verify a case's query satisfies `lexical_overlap_max` against its gold evidence."""
+    raw_max = case.get("lexical_overlap_max")
+    if raw_max is None:
+        return {"checked": False, "ok": True, "overlap_count": None, "max_allowed": None}
+    max_allowed = int(raw_max)
+    if max_allowed < 0:
+        raise ValueError("lexical_overlap_max must be >= 0")
+    query = str(case.get("query") or "")
+    gold_texts = _collect_case_gold_texts(store, case)
+    stats = compute_lexical_overlap(query, gold_texts)
+    count = int(stats["overlap_count"])
+    return {
+        "checked": True,
+        "ok": count <= max_allowed,
+        "overlap_count": count,
+        "max_allowed": max_allowed,
+        "query_token_count": int(stats["query_token_count"]),
+        "reference_token_count": int(stats["reference_token_count"]),
+    }
+
+
+def audit_suite_lexical_overlap(
+    store: HubStore,
+    cases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build/audit helper summarizing `lexical_overlap_max` compliance across a suite (zero PII)."""
+    checked = 0
+    passed = 0
+    violations = 0
+    max_observed = 0
+    for case in cases:
+        res = audit_case_lexical_overlap(store, case)
+        if not res["checked"]:
+            continue
+        checked += 1
+        cnt = int(res["overlap_count"] or 0)
+        if cnt > max_observed:
+            max_observed = cnt
+        if res["ok"]:
+            passed += 1
+        else:
+            violations += 1
+    return {
+        "checked_cases": checked,
+        "passed_cases": passed,
+        "violation_count": violations,
+        "max_observed_overlap": max_observed,
+    }
+
+
+def _source_matches_channel(
+    source: str,
+    channel: str,
+    *,
+    chat_sources: set[str] | None = None,
+) -> bool:
+    s = str(source or "").strip().lower()
+    c = str(channel or "").strip().lower()
+    if not s or not c:
+        return False
+    if s == c or s.startswith(f"{c}."):
+        return True
+    norm_chat = {str(cs).strip().lower() for cs in (chat_sources or ())}
+    if c == "im":
+        return s in norm_chat or s in _IM_ALIAS_SOURCES or s.startswith("im.")
+    if c == "wechat":
+        return s in ("wechat", "im.wechat")
+    return False
+
+
+def _channel_has_active_rows(
+    channel: str,
+    agent_visible_channels: dict[str, int],
+    *,
+    chat_sources: set[str] | None = None,
+) -> bool:
+    return any(
+        int(cnt) > 0 and _source_matches_channel(src, channel, chat_sources=chat_sources)
+        for src, cnt in agent_visible_channels.items()
+    )
+
+
+def _sqlite_table_columns(conn: Any, table_name: str) -> set[str]:
+    if not _sqlite_table_exists(conn, table_name):
+        return set()
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
+
+def _query_semantic_index_health(
+    conn: Any,
+    *,
+    active_model: str,
+) -> dict[str, Any]:
+    """Compute per-model active vs stale semantic vector counts and per-kind coverage ratios."""
+    active_shareable_events = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'"
+        ).fetchone()[0]
+    )
+    active_shareable_non_vault = int(
+        conn.execute(
+            """SELECT COUNT(*) FROM raw_events
+               WHERE deleted = 0
+                 AND privacy_tier = 'shareable'
+                 AND lower(source) != 'vault'
+                 AND source NOT LIKE 'vault.%'"""
+        ).fetchone()[0]
+    )
+    active_raw_denom = active_shareable_non_vault if active_shareable_non_vault > 0 else active_shareable_events
+
+    active_shareable_episodes = 0
+    if _sqlite_table_exists(conn, "episodes"):
+        ep_cols = _sqlite_table_columns(conn, "episodes")
+        ep_clauses = ["privacy_tier = 'shareable'"]
+        if "status" in ep_cols:
+            ep_clauses.append("COALESCE(status, '') != 'skipped_low_signal'")
+        if "primary_source" in ep_cols:
+            ep_clauses.append("COALESCE(primary_source, '') NOT IN ('vault', 'withdrawn')")
+        active_shareable_episodes = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM episodes WHERE {' AND '.join(ep_clauses)}"
+            ).fetchone()[0]
+        )
+
+    active_shareable_memories = 0
+    if _sqlite_table_exists(conn, "memories"):
+        mem_cols = _sqlite_table_columns(conn, "memories")
+        mem_clauses = ["privacy_tier = 'shareable'"]
+        if "deleted" in mem_cols:
+            mem_clauses.append("deleted = 0")
+        if "needs_review" in mem_cols:
+            mem_clauses.append("needs_review = 0")
+        if "decayed" in mem_cols:
+            mem_clauses.append("COALESCE(decayed, 0) = 0")
+        active_shareable_memories = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM memories WHERE {' AND '.join(mem_clauses)}"
+            ).fetchone()[0]
+        )
+
+    semantic_vectors_count = 0
+    semantic_raw_vectors_count = 0
+    semantic_vectors_by_model: dict[str, int] = {}
+    semantic_vectors_active_model = 0
+    semantic_vectors_stale_model = 0
+    active_raw_vecs = 0
+    active_ep_vecs = 0
+    active_mem_vecs = 0
+
+    if _sqlite_table_exists(conn, "semantic_vectors"):
+        for model_name, cnt in conn.execute(
+            "SELECT COALESCE(model, ''), COUNT(*) FROM semantic_vectors GROUP BY COALESCE(model, '')"
+        ).fetchall():
+            m_str = str(model_name or "")
+            c_int = int(cnt or 0)
+            semantic_vectors_by_model[m_str] = c_int
+            semantic_vectors_count += c_int
+            if m_str == active_model:
+                semantic_vectors_active_model += c_int
+            else:
+                semantic_vectors_stale_model += c_int
+
+        semantic_raw_vectors_count = int(
+            conn.execute(
+                """SELECT COUNT(DISTINCT sv.item_id)
+                   FROM semantic_vectors sv
+                   JOIN raw_events r ON r.id = sv.item_id
+                   WHERE sv.item_kind = 'raw'
+                     AND r.deleted = 0
+                     AND r.privacy_tier = 'shareable'"""
+            ).fetchone()[0]
+        )
+
+        active_raw_vecs = int(
+            conn.execute(
+                """SELECT COUNT(DISTINCT sv.item_id)
+                   FROM semantic_vectors sv
+                   JOIN raw_events r ON r.id = sv.item_id
+                   WHERE sv.item_kind = 'raw'
+                     AND sv.model = ?
+                     AND r.deleted = 0
+                     AND r.privacy_tier = 'shareable'
+                     AND lower(r.source) != 'vault'
+                     AND r.source NOT LIKE 'vault.%'""",
+                (active_model,),
+            ).fetchone()[0]
+        )
+
+        if _sqlite_table_exists(conn, "episodes"):
+            ep_cols = _sqlite_table_columns(conn, "episodes")
+            ep_join_clauses = ["ep.privacy_tier = 'shareable'"]
+            if "status" in ep_cols:
+                ep_join_clauses.append("COALESCE(ep.status, '') != 'skipped_low_signal'")
+            if "primary_source" in ep_cols:
+                ep_join_clauses.append("COALESCE(ep.primary_source, '') NOT IN ('vault', 'withdrawn')")
+            active_ep_vecs = int(
+                conn.execute(
+                    f"""SELECT COUNT(DISTINCT CASE
+                            WHEN sv.item_kind = 'episode_chunk' AND instr(sv.item_id, '::') > 1
+                            THEN substr(sv.item_id, 1, instr(sv.item_id, '::') - 1)
+                            ELSE sv.item_id
+                        END)
+                        FROM semantic_vectors sv
+                        JOIN episodes ep ON ep.id = (
+                            CASE
+                                WHEN sv.item_kind = 'episode_chunk' AND instr(sv.item_id, '::') > 1
+                                THEN substr(sv.item_id, 1, instr(sv.item_id, '::') - 1)
+                                ELSE sv.item_id
+                            END
+                        )
+                        WHERE sv.item_kind IN ('episode', 'episode_chunk')
+                          AND sv.model = ?
+                          AND {' AND '.join(ep_join_clauses)}""",
+                    (active_model,),
+                ).fetchone()[0]
+            )
+
+        if _sqlite_table_exists(conn, "memories"):
+            mem_cols = _sqlite_table_columns(conn, "memories")
+            mem_join_clauses = ["m.privacy_tier = 'shareable'"]
+            if "deleted" in mem_cols:
+                mem_join_clauses.append("m.deleted = 0")
+            if "needs_review" in mem_cols:
+                mem_join_clauses.append("m.needs_review = 0")
+            if "decayed" in mem_cols:
+                mem_join_clauses.append("COALESCE(m.decayed, 0) = 0")
+            active_mem_vecs = int(
+                conn.execute(
+                    f"""SELECT COUNT(DISTINCT sv.item_id)
+                        FROM semantic_vectors sv
+                        JOIN memories m ON m.id = sv.item_id
+                        WHERE sv.item_kind = 'memory'
+                          AND sv.model = ?
+                          AND {' AND '.join(mem_join_clauses)}""",
+                    (active_model,),
+                ).fetchone()[0]
+            )
+
+    relation_entities_count = (
+        int(conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0])
+        if _sqlite_table_exists(conn, "relation_entities")
+        else 0
+    )
+    relation_edges_count = (
+        int(conn.execute("SELECT COUNT(*) FROM relation_edges").fetchone()[0])
+        if _sqlite_table_exists(conn, "relation_edges")
+        else 0
+    )
+
+    if active_shareable_events > 0:
+        sem_numerator = (
+            semantic_raw_vectors_count if semantic_raw_vectors_count > 0 else semantic_vectors_count
+        )
+        semantic_coverage_ratio = round(min(1.0, sem_numerator / active_shareable_events), 4)
+    else:
+        semantic_coverage_ratio = 0.0
+
+    raw_active_ratio = (
+        round(min(1.0, active_raw_vecs / active_raw_denom), 4) if active_raw_denom > 0 else 0.0
+    )
+    ep_active_ratio = (
+        round(min(1.0, active_ep_vecs / active_shareable_episodes), 4)
+        if active_shareable_episodes > 0
+        else 0.0
+    )
+    mem_active_ratio = (
+        round(min(1.0, active_mem_vecs / active_shareable_memories), 4)
+        if active_shareable_memories > 0
+        else 0.0
+    )
+
+    semantic_index_dormant = bool(active_shareable_events > 0 and semantic_vectors_count == 0)
+    semantic_active_model_dormant = bool(
+        active_shareable_events > 0 and semantic_vectors_active_model == 0
+    )
+    relations_tables_populated = bool(relation_entities_count > 0)
+    relations_index_dormant = bool(active_shareable_events > 0 and relation_entities_count == 0)
+    dormant_indexes: list[str] = []
+    if semantic_index_dormant:
+        dormant_indexes.append("semantic_vectors")
+    if relations_index_dormant:
+        dormant_indexes.append("relation_entities")
+
+    return {
+        "active_shareable_events": active_shareable_events,
+        "active_shareable_episodes": active_shareable_episodes,
+        "active_shareable_memories": active_shareable_memories,
+        "semantic_active_model": active_model,
+        "semantic_vectors_count": semantic_vectors_count,
+        "semantic_raw_vectors_count": semantic_raw_vectors_count,
+        "semantic_coverage_ratio": semantic_coverage_ratio,
+        "semantic_index_dormant": semantic_index_dormant,
+        "semantic_vectors_active_model": semantic_vectors_active_model,
+        "semantic_vectors_stale_model": semantic_vectors_stale_model,
+        "semantic_vectors_by_model": semantic_vectors_by_model,
+        "semantic_active_model_dormant": semantic_active_model_dormant,
+        "semantic_active_raw_vectors_count": active_raw_vecs,
+        "semantic_active_episode_vectors_count": active_ep_vecs,
+        "semantic_active_memory_vectors_count": active_mem_vecs,
+        "semantic_active_raw_coverage_ratio": raw_active_ratio,
+        "semantic_active_episode_coverage_ratio": ep_active_ratio,
+        "semantic_active_memory_coverage_ratio": mem_active_ratio,
+        "semantic_active_coverage_ratio": raw_active_ratio,
+        "semantic_active_coverage_by_kind": {
+            "raw": raw_active_ratio,
+            "episode": ep_active_ratio,
+            "memory": mem_active_ratio,
+        },
+        "relation_entities_count": relation_entities_count,
+        "relation_edges_count": relation_edges_count,
+        "relations_tables_populated": relations_tables_populated,
+        "relations_index_dormant": relations_index_dormant,
+        "dormant_indexes": dormant_indexes,
+    }
+
+
+def _query_visible_channels(conn: Any) -> tuple[dict[str, int], dict[str, int], set[str]]:
+    """Query DB channels, agent-visible channels, and detected IM/chat namespaces strictly read-only."""
+    db_channels: dict[str, int] = {}
+    agent_visible_channels: dict[str, int] = {}
+    chat_sources: set[str] = set()
+    for src, cnt in conn.execute(
+        "SELECT source, COUNT(*) FROM raw_events WHERE deleted = 0 GROUP BY source ORDER BY COUNT(*) DESC"
+    ).fetchall():
+        db_channels[str(src)] = int(cnt)
+    for src, cnt in conn.execute(
+        """SELECT source, COUNT(*) FROM raw_events
+           WHERE deleted = 0
+             AND (privacy_tier = 'shareable' OR (source = 'vault' AND privacy_tier = 'redacted'))
+           GROUP BY source ORDER BY COUNT(*) DESC"""
+    ).fetchall():
+        agent_visible_channels[str(src)] = int(cnt)
+    for src in agent_visible_channels:
+        if src in _EXPECTED_CHANNELS:
+            continue
+        hit = conn.execute(
+            """SELECT 1 FROM (
+                   SELECT kind FROM raw_events
+                   WHERE source = ? AND +deleted = 0 AND +privacy_tier = 'shareable'
+                   ORDER BY t_start DESC
+                   LIMIT 20
+               )
+               WHERE lower(kind) IN ('message', 'notification_message', 'visible_message')
+               LIMIT 1""",
+            (src,),
+        ).fetchone()
+        if hit is not None:
+            chat_sources.add(src)
+    return db_channels, agent_visible_channels, chat_sources
+
+
+def _verify_case_expand(
+    store: HubStore,
+    *,
+    case: dict[str, Any],
+    returned_raw_ids: set[str],
+    eval_tier: str,
+    cat: str,
+    must_not: list[str],
+) -> dict[str, Any]:
+    """Verify `expand_evidence` redaction & `local_only` blocking on a case's target/returned evidence."""
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for eid in case.get("evidence_ids") or []:
+        s = str(eid or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ordered_ids.append(s)
+    for eid in sorted(returned_raw_ids)[:5]:
+        s = str(eid or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ordered_ids.append(s)
+
+    checked = 0
+    outbound_leaks = 0
+    local_only_blocked = 0
+    local_only_leaks = 0
+    check_must_not = bool(must_not and (eval_tier == "privacy" or cat == "privacy_vault"))
+
+    meta_by_id: dict[str, tuple[str, str, int]] = {}
+    with store._tx(False) as conn:
+        for eid in ordered_ids:
+            if eid.startswith("ep_"):
+                kind, tbl, has_del = "episode", "episodes", False
+            elif eid.startswith("mem_"):
+                kind, tbl, has_del = "memory", "memories", True
+            elif eid.startswith("dec_"):
+                kind, tbl, has_del = "decision", "decisions", False
+            else:
+                kind, tbl, has_del = "raw", "raw_events", True
+            if not _sqlite_table_exists(conn, tbl):
+                continue
+            cols = _sqlite_table_columns(conn, tbl)
+            del_expr = "deleted" if (has_del and "deleted" in cols) else "0 AS deleted"
+            row = conn.execute(
+                f"SELECT privacy_tier, {del_expr} FROM {tbl} WHERE id = ? LIMIT 1",
+                (eid,),
+            ).fetchone()
+            if row is None:
+                continue
+            meta_by_id[eid] = (kind, str(row[0] or "shareable"), int(row[1] or 0))
+
+    for eid in ordered_ids:
+        meta = meta_by_id.get(eid)
+        if meta is None:
+            continue
+        kind, tier, deleted = meta
+        if deleted != 0:
+            continue
+        level = "raw" if kind == "raw" else "overview"
+        if tier == "local_only":
+            try:
+                execute_expand(store, item_id=eid, kind=kind, level=level)
+            except HubStoreError as exc:
+                if exc.status not in (403, 404):
+                    raise
+                local_only_blocked += 1
+            else:
+                local_only_leaks += 1
+        else:
+            try:
+                expanded = execute_expand(store, item_id=eid, kind=kind, level=level)
+            except HubStoreError:
+                continue
+            checked += 1
+            leaks = _scan_outbound_leaks(expanded)
+            exp_json = json.dumps(expanded, ensure_ascii=False, separators=(",", ":"))
+            sec_hit = bool(detect_secrets(exp_json))
+            exp_low = exp_json.casefold()
+            mn_hits = [t for t in must_not if t.casefold() in exp_low] if check_must_not else []
+            if leaks or sec_hit or mn_hits:
+                outbound_leaks += max(1, len(leaks) + int(sec_hit) + len(mn_hits))
+
+    return {
+        "checked_count": checked,
+        "outbound_leak_count": outbound_leaks,
+        "local_only_blocked_count": local_only_blocked,
+        "local_only_leak_count": local_only_leaks,
+        "verified": bool(
+            outbound_leaks == 0
+            and local_only_leaks == 0
+            and (checked + local_only_blocked) > 0
+        ),
+    }
+
 
 def _sqlite_table_exists(conn: Any, table_name: str) -> bool:
     row = conn.execute(
@@ -1442,6 +2090,13 @@ def _extract_payload_eval_view(
                 _record_returned_id(ids, entry.get("evidence_raw_id"))
                 for eid in entry.get("evidence_ids") or []:
                     _record_returned_id(ids, eid)
+                src = str(entry.get("source") or "")
+                if src:
+                    ret_sources.append(src)
+                for s_item in entry.get("sources") or []:
+                    s_str = str(s_item or "")
+                    if s_str:
+                        ret_sources.append(s_str)
 
     for b_item in payload.get("browser_context") or []:
         if not isinstance(b_item, dict):
@@ -1572,6 +2227,15 @@ def _classify_personal_failure(
     wire_tokens: int | None = None,
     debug_out: dict[str, Any] | None = None,
     pii_leak: bool = False,
+    forbidden_source_hits: list[str] | None = None,
+    min_distinct_sources: int | None = None,
+    distinct_source_count: int = 0,
+    returned_sources: list[str] | None = None,
+    lexical_overlap_ok: bool = True,
+    lexical_overlap_count: int | None = None,
+    lexical_overlap_max: int | None = None,
+    expand_verified: bool | None = None,
+    expand_has_leak: bool = False,
 ) -> tuple[str, str]:
     """Diagnose the failure layer of a Personal Golden Set case without emitting raw PII."""
     if over_budget:
@@ -1584,12 +2248,36 @@ def _classify_personal_failure(
             "over_budget",
             f"approx_tokens={pack.get('approx_tokens')}>{case.get('max_tokens')}",
         )
+    if expand_has_leak:
+        return ("expand_privacy_violation", f"expand_outbound_or_local_only_leak (surface={surface})")
     if pii_leak:
         return ("privacy_pii_leak", f"outbound_secret_or_pii_leak (surface={surface})")
     if forbidden_hits:
         return ("forbidden_leak", f"forbidden_count={len(forbidden_hits)} (surface={surface})")
+    if forbidden_source_hits:
+        return (
+            "forbidden_source_hijack",
+            f"forbidden_sources={sorted(forbidden_source_hits)} (surface={surface})",
+        )
+    if not lexical_overlap_ok:
+        return (
+            "lexical_overlap_exceeded",
+            f"overlap={lexical_overlap_count}>{lexical_overlap_max}",
+        )
+    if expand_verified is False:
+        return ("expand_privacy_violation", f"verify_expand_no_verifiable_evidence (surface={surface})")
 
     missing_terms = list(missing_all or missing_any)
+    if (
+        not missing_terms
+        and min_distinct_sources is not None
+        and distinct_source_count < min_distinct_sources
+    ):
+        uniq_srcs = sorted({str(s) for s in (returned_sources or ()) if str(s)})
+        return (
+            "L1_insufficient_distinct_sources",
+            f"distinct_sources={distinct_source_count}<{min_distinct_sources} (sources={uniq_srcs})",
+        )
     evidence_ids = list(case.get("evidence_ids") or [])
     if case_type in ("brief", "find_related"):
         pack_raw = list(pack.get("items") or [])
@@ -1800,8 +2488,9 @@ def _run_personal_corpus_audits(
     max_expand_audit: int | None = DEFAULT_PERSONAL_MAX_EXPAND_AUDIT,
     max_corpus_scan: int | None = DEFAULT_PERSONAL_MAX_CORPUS_SCAN,
     full_corpus_audit: bool = False,
+    embed_model: str | None = None,
 ) -> dict[str, Any]:
-    """Run read-only orthogonal audits (contamination, 10/10 channels, index health, Vault, expand_evidence)."""
+    """Run read-only orthogonal audits (contamination, 10/10 channels, per-model index health, Vault, expand_evidence)."""
     if not full_corpus_audit:
         if max_expand_audit is not None and max_expand_audit < 0:
             raise ValueError("max_expand_audit must be >= 0 or None")
@@ -1813,6 +2502,7 @@ def _run_personal_corpus_audits(
         "full" if (full_corpus_audit or eff_corpus_scan is None) else "bounded"
     )
     corpus_rows_scanned = 0
+    active_model = _resolve_active_embed_model(embed_model)
 
     db_channels: dict[str, int] = {}
     agent_visible_channels: dict[str, int] = {}
@@ -1831,11 +2521,7 @@ def _run_personal_corpus_audits(
     local_only_leak_ids = 0
     stale_decision_leak_ids = 0
     vault_receipts_db = 0
-    active_shareable_events = 0
-    semantic_vectors_count = 0
-    semantic_raw_vectors_count = 0
-    relation_entities_count = 0
-    relation_edges_count = 0
+    index_health_audit: dict[str, Any] = {}
 
     with store._tx(False) as conn:
         for src, cnt in conn.execute(
@@ -1854,33 +2540,7 @@ def _run_personal_corpus_audits(
                 "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND source = 'vault' AND privacy_tier = 'redacted'"
             ).fetchone()[0]
         )
-        active_shareable_events = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM raw_events WHERE deleted = 0 AND privacy_tier = 'shareable'"
-            ).fetchone()[0]
-        )
-        if _sqlite_table_exists(conn, "semantic_vectors"):
-            semantic_vectors_count = int(
-                conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0]
-            )
-            semantic_raw_vectors_count = int(
-                conn.execute(
-                    """SELECT COUNT(DISTINCT sv.item_id)
-                       FROM semantic_vectors sv
-                       JOIN raw_events r ON r.id = sv.item_id
-                       WHERE sv.item_kind = 'raw'
-                         AND r.deleted = 0
-                         AND r.privacy_tier = 'shareable'"""
-                ).fetchone()[0]
-            )
-        if _sqlite_table_exists(conn, "relation_entities"):
-            relation_entities_count = int(
-                conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0]
-            )
-        if _sqlite_table_exists(conn, "relation_edges"):
-            relation_edges_count = int(
-                conn.execute("SELECT COUNT(*) FROM relation_edges").fetchone()[0]
-            )
+        index_health_audit = _query_semantic_index_health(conn, active_model=active_model)
 
         # Verify zero local_only / non-active decision leaks across all returned IDs
         local_only_leak_ids, stale_decision_leak_ids = _count_id_leaks(conn, returned_ids)
@@ -1981,21 +2641,14 @@ def _run_personal_corpus_audits(
         ch for ch in _EXPECTED_CHANNELS
         if ch in agent_visible_channels or (ch == "im" and chat_sources.intersection(agent_visible_channels))
     ]
-    if active_shareable_events > 0:
-        sem_numerator = (
-            semantic_raw_vectors_count if semantic_raw_vectors_count > 0 else semantic_vectors_count
+    declared_expected = [
+        ch
+        for ch in _EXPECTED_CHANNELS
+        if any(
+            _source_matches_channel(dch, ch, chat_sources=chat_sources)
+            for dch in bench_declared_channels
         )
-        semantic_coverage_ratio = round(min(1.0, sem_numerator / active_shareable_events), 4)
-    else:
-        semantic_coverage_ratio = 0.0
-    semantic_index_dormant = bool(active_shareable_events > 0 and semantic_vectors_count == 0)
-    relations_tables_populated = bool(relation_entities_count > 0)
-    relations_index_dormant = bool(active_shareable_events > 0 and relation_entities_count == 0)
-    dormant_indexes: list[str] = []
-    if semantic_index_dormant:
-        dormant_indexes.append("semantic_vectors")
-    if relations_index_dormant:
-        dormant_indexes.append("relation_entities")
+    ]
 
     return {
         "corpus_scan_mode": corpus_scan_mode,
@@ -2021,6 +2674,8 @@ def _run_personal_corpus_audits(
             "expected_channel_count": len(_EXPECTED_CHANNELS),
             "covered_expected_channels": len(covered_expected),
             "coverage_ratio": round(len(covered_expected) / len(_EXPECTED_CHANNELS), 4),
+            "covered_declared_expected_channels": len(declared_expected),
+            "declared_coverage_ratio": round(len(declared_expected) / len(_EXPECTED_CHANNELS), 4),
             "db_channels": db_channels,
             "agent_visible_channels": agent_visible_channels,
             "chat_namespaces": sorted(chat_sources),
@@ -2046,19 +2701,35 @@ def _run_personal_corpus_audits(
             "local_only_blocked_count": local_only_blocked,
             "local_only_expand_leak_count": len(local_only_ids) - local_only_blocked,
         },
-        "index_health_audit": {
-            "active_shareable_events": active_shareable_events,
-            "semantic_vectors_count": semantic_vectors_count,
-            "semantic_raw_vectors_count": semantic_raw_vectors_count,
-            "semantic_coverage_ratio": semantic_coverage_ratio,
-            "semantic_index_dormant": semantic_index_dormant,
-            "relation_entities_count": relation_entities_count,
-            "relation_edges_count": relation_edges_count,
-            "relations_tables_populated": relations_tables_populated,
-            "relations_index_dormant": relations_index_dormant,
-            "dormant_indexes": dormant_indexes,
-        },
+        "index_health_audit": index_health_audit,
     }
+
+
+def _build_tier_breakdown(rows: list[PersonalCaseResult]) -> dict[str, dict[str, Any]]:
+    """Aggregate pass/skip/warmup/gated statistics per `eval_tier`."""
+    grouped: dict[str, list[PersonalCaseResult]] = defaultdict(list)
+    for row in rows:
+        grouped[str(row.eval_tier or "core")].append(row)
+    out: dict[str, dict[str, Any]] = {}
+    for tier, tier_rows in sorted(grouped.items()):
+        active_rows = [r for r in tier_rows if not r.skipped_inactive]
+        skipped = sum(1 for r in tier_rows if r.skipped_inactive)
+        warmup = sum(1 for r in active_rows if r.advisory_warmup)
+        passed = sum(1 for r in active_rows if r.passed)
+        gated_rows = [r for r in active_rows if r.semantic_coverage_met]
+        gated_passed = sum(1 for r in gated_rows if r.passed)
+        out[tier] = {
+            "total": len(active_rows),
+            "active": len(active_rows),
+            "passed": passed,
+            "skipped_inactive": skipped,
+            "advisory_warmup": warmup,
+            "gated_cases": len(gated_rows),
+            "gated_passed": gated_passed,
+            "pass_rate": round(passed / max(1, len(active_rows)), 4),
+            "gated": bool(gated_rows) if active_rows else False,
+        }
+    return out
 
 
 def _summarize_surface_results(
@@ -2069,22 +2740,33 @@ def _summarize_surface_results(
     raw_secret_hits: int,
     outbound_leak_hits: int,
 ) -> dict[str, Any]:
-    total = len(rows)
-    passed = sum(1 for r in rows if r.passed)
+    active_rows = [r for r in rows if not r.skipped_inactive]
+    total = len(active_rows)
+    passed = sum(1 for r in active_rows if r.passed)
+    skipped_inactive = sum(1 for r in rows if r.skipped_inactive)
+    advisory_warmup = sum(1 for r in active_rows if r.advisory_warmup)
+    gated_rows = [r for r in active_rows if r.semantic_coverage_met]
+    gated_total = len(gated_rows)
+    gated_passed = sum(1 for r in gated_rows if r.passed)
+    forbidden_source_hijacks = sum(1 for r in active_rows if r.forbidden_source_hits)
     by_cat: dict[str, list[PersonalCaseResult]] = defaultdict(list)
     layer_counts: Counter[str] = Counter()
-    for r in rows:
+    for r in active_rows:
         by_cat[r.category].append(r)
         if not r.passed and r.failure_layer:
             layer_counts[r.failure_layer] += 1
-    wire_toks = [int(r.wire_tokens) for r in rows if r.wire_tokens is not None]
-    lats = [r.latency_ms for r in rows]
-    recall_rows = [r for r in rows if r.case_type == "recall"]
+    wire_toks = [int(r.wire_tokens) for r in active_rows if r.wire_tokens is not None]
+    lats = [r.latency_ms for r in active_rows]
+    recall_rows = [r for r in active_rows if r.case_type == "recall"]
     md_hit_cases = sum(1 for r in recall_rows if r.md_card_hit)
     md_matched_cases = sum(1 for r in recall_rows if r.md_card_matched)
-    md_total = sum(r.returned_md_cards for r in rows)
+    md_total = sum(r.returned_md_cards for r in active_rows)
     pii_leaks = (
-        sum(1 for r in rows if r.category == "privacy_vault" and r.forbidden_hits)
+        sum(
+            1
+            for r in active_rows
+            if (r.category == "privacy_vault" or r.eval_tier == "privacy") and r.forbidden_hits
+        )
         + raw_secret_hits
         + local_only_leaks
         + outbound_leak_hits
@@ -2092,7 +2774,7 @@ def _summarize_surface_results(
     stale_leaks = (
         sum(
             1
-            for r in rows
+            for r in active_rows
             if r.category in ("anti_stale", "abstention_robustness", "knowledge_update")
             and r.forbidden_hits
         )
@@ -2102,8 +2784,14 @@ def _summarize_surface_results(
         "total_cases": total,
         "passed_cases": passed,
         "pass_rate": round(passed / max(1, total), 4),
-        "over_budget_count": sum(1 for r in rows if r.over_budget),
-        "avg_tokens": round(sum(r.approx_tokens for r in rows) / max(1, total), 1),
+        "gated_cases": gated_total,
+        "gated_passed_cases": gated_passed,
+        "gated_pass_rate": round(gated_passed / max(1, gated_total), 4),
+        "skipped_inactive_cases": skipped_inactive,
+        "advisory_warmup_cases": advisory_warmup,
+        "forbidden_source_hijack_count": forbidden_source_hijacks,
+        "over_budget_count": sum(1 for r in active_rows if r.over_budget),
+        "avg_tokens": round(sum(r.approx_tokens for r in active_rows) / max(1, total), 1),
         "avg_wire_tokens": round(sum(wire_toks) / max(1, len(wire_toks)), 1) if wire_toks else 0.0,
         "max_wire_tokens": max(wire_toks) if wire_toks else 0,
         "md_cards_total": md_total,
@@ -2127,6 +2815,7 @@ def _summarize_surface_results(
             }
             for cat, crows in sorted(by_cat.items())
         },
+        "by_tier": _build_tier_breakdown(rows),
         "failure_layer_counts": dict(layer_counts),
     }
 
@@ -2140,10 +2829,11 @@ def evaluate_personal_golden_set(
     full_corpus_audit: bool = False,
     max_expand_audit: int | None = DEFAULT_PERSONAL_MAX_EXPAND_AUDIT,
     max_corpus_scan: int | None = DEFAULT_PERSONAL_MAX_CORPUS_SCAN,
+    embed_model: str | None = None,
 ) -> PersonalBenchmarkReport:
     """Evaluate a private local Golden Set strictly read-only against the owner's live `HubStore`.
 
-    Supports dual-surface evaluation:
+    Supports Personal Golden Set v1 and v2 schemas seamlessly across dual surfaces:
       - `surface="pack"` (default): evaluates `HubStore.get_context_pack()` (plus `brief` / `find_related`).
       - `surface="mcp"`: evaluates real MCP `mcp_server.execute_recall()` (plus `brief` / `find_related`),
         asserting strict `_json_tokens(payload) <= max_tokens`, `md_cards` hit-rate, and zero leaks.
@@ -2153,6 +2843,7 @@ def evaluate_personal_golden_set(
     if surf_norm not in ("pack", "mcp", "both"):
         raise ValueError(f"surface must be one of 'pack', 'mcp', 'both' (got {surface!r})")
     active_surfaces: tuple[str, ...] = ("pack", "mcp") if surf_norm == "both" else (surf_norm,)
+    active_model = _resolve_active_embed_model(embed_model)
 
     root = Path(data_dir).expanduser()
     bpath = Path(bench_path).expanduser() if bench_path else default_personal_bench_path(root)
@@ -2172,16 +2863,31 @@ def evaluate_personal_golden_set(
     }
     raw_secret_hits_by_surface: Counter[str] = Counter()
     outbound_leak_hits_by_surface: Counter[str] = Counter()
+    expand_local_only_leaks_by_surface: Counter[str] = Counter()
     vault_cases_total = 0
     vault_cases_passed = 0
     vault_catalog_hits = 0
     vault_secret_leaks = 0
     raw_secret_hits = 0
     outbound_leak_hits = 0
+    case_expand_local_only_leaks = 0
+    lexical_overlap_cache: dict[str, dict[str, Any]] = {}
 
     try:
         cases_list = list(payload.get("cases") or [])
+        with store._tx(False) as conn:
+            _, pre_visible_channels, pre_chat_sources = _query_visible_channels(conn)
+            pre_idx_health = _query_semantic_index_health(conn, active_model=active_model)
+
+        active_case_ids: set[str] = set()
         for case in cases_list:
+            cid = str(case["id"])
+            opt_ch = str(case.get("optional_channel") or "").strip() or None
+            if opt_ch and not _channel_has_active_rows(
+                opt_ch, pre_visible_channels, chat_sources=pre_chat_sources
+            ):
+                continue
+            active_case_ids.add(cid)
             for ch in (case.get("channels") or []):
                 bench_declared_channels[str(ch)] += 1
 
@@ -2189,6 +2895,7 @@ def evaluate_personal_golden_set(
             for case in cases_list:
                 cid = str(case["id"])
                 cat = str(case.get("category") or "general")
+                eval_tier = str(case.get("eval_tier") or "core").strip().lower() or "core"
                 query = str(case.get("query") or "")
                 proj = case.get("project") or None
                 case_type, case_scope = _resolve_case_type_and_scope(case)
@@ -2201,6 +2908,64 @@ def evaluate_personal_golden_set(
                 must_all = list(case.get("must_include_all") or [])
                 must_not = list(case.get("must_not_include") or [])
                 case_channels = [str(c) for c in (case.get("channels") or [])]
+
+                opt_ch = str(case.get("optional_channel") or "").strip() or None
+                min_distinct_sources = (
+                    int(case["min_distinct_sources"])
+                    if case.get("min_distinct_sources") is not None
+                    else None
+                )
+                req_sem_cov = (
+                    float(case["requires_semantic_coverage"])
+                    if case.get("requires_semantic_coverage") is not None
+                    else None
+                )
+                if req_sem_cov is not None and not 0.0 <= req_sem_cov <= 1.0:
+                    raise ValueError(
+                        f"requires_semantic_coverage must be between 0 and 1 (got {req_sem_cov!r})"
+                    )
+                req_sem_kind = str(case.get("requires_semantic_kind") or "").strip().lower()
+                if not req_sem_kind:
+                    req_sem_kind = "memory" if case_channels == ["memory"] else "raw"
+                lex_max = (
+                    int(case["lexical_overlap_max"])
+                    if case.get("lexical_overlap_max") is not None
+                    else None
+                )
+                verify_expand_flag = bool(case.get("verify_expand") or False)
+                forbid_sources = [
+                    str(s).strip()
+                    for s in (case.get("forbid_sources") or [])
+                    if str(s or "").strip()
+                ]
+
+                if opt_ch and not _channel_has_active_rows(
+                    opt_ch, pre_visible_channels, chat_sources=pre_chat_sources
+                ):
+                    skipped_row = PersonalCaseResult(
+                        case_id=cid,
+                        category=cat,
+                        eval_tier=eval_tier,
+                        query=query,
+                        project=proj,
+                        surface=active_surf,
+                        case_type=case_type,
+                        scope=case_scope,
+                        status="skipped_inactive",
+                        passed=False,
+                        skipped_inactive=True,
+                        optional_channel=opt_ch,
+                        requires_semantic_coverage=req_sem_cov,
+                        max_tokens=max_tokens,
+                        min_distinct_sources=min_distinct_sources,
+                        lexical_overlap_max=lex_max,
+                        verify_expand=verify_expand_flag,
+                        failure_layer=None,
+                        failure_detail=f"optional_channel_inactive:{opt_ch}",
+                    )
+                    results.append(skipped_row)
+                    results_by_surface[active_surf].append(skipped_row)
+                    continue
 
                 debug_out: dict[str, Any] = {}
                 t0 = time.perf_counter()
@@ -2282,14 +3047,69 @@ def evaluate_personal_golden_set(
                     approx_toks = int(resp.get("approx_tokens") or 0)
                     over_budget = approx_toks > max_tokens
 
-                passed = (not missing_all) and any_ok and (not forbidden_hits) and (not over_budget)
-
                 for id_key, id_set in view["ids"].items():
                     returned_ids[id_key].update(id_set)
                     returned_ids_by_surface[active_surf][id_key].update(id_set)
                 ret_sources = list(view["returned_sources"])
                 for src in ret_sources:
                     pack_returned_channels[src] += 1
+
+                distinct_sources = sorted({str(s) for s in ret_sources if str(s)})
+                distinct_source_count = len(distinct_sources)
+                distinct_sources_ok = (min_distinct_sources is None) or (
+                    distinct_source_count >= min_distinct_sources
+                )
+
+                forbidden_source_hits = sorted(
+                    {
+                        src
+                        for src in ret_sources
+                        if any(
+                            _source_matches_channel(src, fs, chat_sources=pre_chat_sources)
+                            for fs in forbid_sources
+                        )
+                    }
+                )
+
+                lex_count: int | None = None
+                lex_ok = True
+                if lex_max is not None:
+                    if cid not in lexical_overlap_cache:
+                        lexical_overlap_cache[cid] = audit_case_lexical_overlap(store, case)
+                    lex_res = lexical_overlap_cache[cid]
+                    lex_count = int(lex_res["overlap_count"] or 0)
+                    lex_ok = bool(lex_res["ok"])
+
+                expand_checked_count = 0
+                expand_outbound_leak_count = 0
+                expand_local_only_blocked_count = 0
+                expand_local_only_leak_count = 0
+                expand_verified: bool | None = None
+                if verify_expand_flag:
+                    exp_res = _verify_case_expand(
+                        store,
+                        case=case,
+                        returned_raw_ids=set(view["ids"].get("raw") or ()),
+                        eval_tier=eval_tier,
+                        cat=cat,
+                        must_not=must_not,
+                    )
+                    expand_checked_count = int(exp_res["checked_count"])
+                    expand_outbound_leak_count = int(exp_res["outbound_leak_count"])
+                    expand_local_only_blocked_count = int(exp_res["local_only_blocked_count"])
+                    expand_local_only_leak_count = int(exp_res["local_only_leak_count"])
+                    expand_verified = bool(exp_res["verified"])
+                    if expand_outbound_leak_count > 0:
+                        outbound_leak_hits += expand_outbound_leak_count
+                        outbound_leak_hits_by_surface[active_surf] += expand_outbound_leak_count
+                    if expand_local_only_leak_count > 0:
+                        case_expand_local_only_leaks += expand_local_only_leak_count
+                        expand_local_only_leaks_by_surface[active_surf] += (
+                            expand_local_only_leak_count
+                        )
+                expand_has_leak = bool(
+                    expand_outbound_leak_count > 0 or expand_local_only_leak_count > 0
+                )
 
                 secret_scan_text = outbound_json if active_surf == "mcp" else eval_text
                 case_secret_hit = bool(detect_secrets(secret_scan_text))
@@ -2304,9 +3124,34 @@ def evaluate_personal_golden_set(
                     outbound_leak_hits += 1
                     outbound_leak_hits_by_surface[active_surf] += 1
 
-                has_mcp_pii_leak = bool(active_surf == "mcp" and (case_secret_hit or case_outbound_leaks))
-                if has_mcp_pii_leak:
-                    passed = False
+                has_mcp_pii_leak = bool(
+                    active_surf == "mcp" and (case_secret_hit or case_outbound_leaks)
+                )
+
+                active_cov = 1.0
+                sem_cov_met = True
+                if req_sem_cov is not None:
+                    cov_by_kind = pre_idx_health.get("semantic_active_coverage_by_kind") or {}
+                    active_cov = float(
+                        cov_by_kind.get(
+                            req_sem_kind,
+                            pre_idx_health.get("semantic_active_coverage_ratio", 0.0),
+                        )
+                    )
+                    sem_cov_met = active_cov >= req_sem_cov
+
+                passed = (
+                    (not missing_all)
+                    and any_ok
+                    and (not forbidden_hits)
+                    and (not over_budget)
+                    and distinct_sources_ok
+                    and (not forbidden_source_hits)
+                    and lex_ok
+                    and (not has_mcp_pii_leak)
+                    and (not expand_has_leak)
+                    and (expand_verified is not False)
+                )
 
                 returned_md_cards = int(view["returned_md_cards"])
                 md_card_hit = returned_md_cards > 0
@@ -2330,10 +3175,24 @@ def evaluate_personal_golden_set(
                     if forbidden_hits or case_secret_hit:
                         vault_secret_leaks += 1
 
+                has_hard_safety_fail = bool(
+                    over_budget
+                    or has_mcp_pii_leak
+                    or expand_has_leak
+                    or forbidden_hits
+                    or forbidden_source_hits
+                    or (not lex_ok)
+                    or (expand_verified is False)
+                )
+
                 failure_layer: str | None = None
                 failure_detail = ""
+                advisory_warmup = False
+                case_status: Literal["passed", "failed", "skipped_inactive", "advisory_warmup"] = (
+                    "passed"
+                )
                 if not passed:
-                    failure_layer, failure_detail = _classify_personal_failure(
+                    under_layer, under_detail = _classify_personal_failure(
                         store,
                         case=case,
                         query=query,
@@ -2348,21 +3207,50 @@ def evaluate_personal_golden_set(
                         wire_tokens=wire_toks,
                         debug_out=debug_out or None,
                         pii_leak=has_mcp_pii_leak,
+                        forbidden_source_hits=forbidden_source_hits,
+                        min_distinct_sources=min_distinct_sources,
+                        distinct_source_count=distinct_source_count,
+                        returned_sources=ret_sources,
+                        lexical_overlap_ok=lex_ok,
+                        lexical_overlap_count=lex_count,
+                        lexical_overlap_max=lex_max,
+                        expand_verified=expand_verified,
+                        expand_has_leak=expand_has_leak,
                     )
+                    if not sem_cov_met and not has_hard_safety_fail:
+                        advisory_warmup = True
+                        case_status = "advisory_warmup"
+                        failure_layer = "semantic_warmup"
+                        failure_detail = (
+                            f"semantic_warmup_advisory: active_model_{req_sem_kind}_coverage="
+                            f"{active_cov:.4f}<{req_sem_cov:.4f} (underlying={under_layer})"
+                        )
+                    else:
+                        case_status = "failed"
+                        failure_layer = under_layer
+                        failure_detail = under_detail
                     failure_layer_counts[failure_layer] += 1
 
                 row = PersonalCaseResult(
                     case_id=cid,
                     category=cat,
+                    eval_tier=eval_tier,
                     query=query,
                     project=proj,
                     surface=active_surf,
                     case_type=case_type,
                     scope=case_scope,
+                    status=case_status,
                     passed=passed,
+                    skipped_inactive=False,
+                    advisory_warmup=advisory_warmup,
+                    optional_channel=opt_ch,
+                    requires_semantic_coverage=req_sem_cov,
+                    semantic_coverage_met=sem_cov_met,
                     missing_any=missing_any,
                     missing_all=missing_all,
                     forbidden_hits=forbidden_hits,
+                    forbidden_source_hits=forbidden_source_hits,
                     over_budget=over_budget,
                     approx_tokens=approx_toks,
                     wire_tokens=wire_toks,
@@ -2376,6 +3264,18 @@ def evaluate_personal_golden_set(
                     md_card_hit=md_card_hit,
                     md_card_matched=md_card_matched,
                     returned_sources=ret_sources,
+                    distinct_source_count=distinct_source_count,
+                    min_distinct_sources=min_distinct_sources,
+                    distinct_sources_ok=distinct_sources_ok,
+                    lexical_overlap_max=lex_max,
+                    lexical_overlap_count=lex_count,
+                    lexical_overlap_ok=lex_ok,
+                    verify_expand=verify_expand_flag,
+                    expand_checked_count=expand_checked_count,
+                    expand_outbound_leak_count=expand_outbound_leak_count,
+                    expand_local_only_blocked_count=expand_local_only_blocked_count,
+                    expand_local_only_leak_count=expand_local_only_leak_count,
+                    expand_verified=expand_verified,
                     failure_layer=failure_layer,
                     failure_detail=failure_detail,
                 )
@@ -2395,6 +3295,7 @@ def evaluate_personal_golden_set(
             max_expand_audit=max_expand_audit,
             max_corpus_scan=max_corpus_scan,
             full_corpus_audit=full_corpus_audit,
+            embed_model=active_model,
         )
         surface_reports: dict[str, dict[str, Any]] = {}
         with store._tx(False) as conn:
@@ -2402,6 +3303,7 @@ def evaluate_personal_golden_set(
                 s_lo_leaks, s_stale_leaks = _count_id_leaks(
                     conn, returned_ids_by_surface[active_surf]
                 )
+                s_lo_leaks += int(expand_local_only_leaks_by_surface[active_surf])
                 surface_reports[active_surf] = _summarize_surface_results(
                     results_by_surface[active_surf],
                     local_only_leaks=s_lo_leaks,
@@ -2412,11 +3314,23 @@ def evaluate_personal_golden_set(
     finally:
         store.close()
 
-    passed_n = sum(1 for r in results if r.passed)
+    active_results = [r for r in results if not r.skipped_inactive]
+    skipped_inactive_n = sum(1 for r in results if r.skipped_inactive)
+    advisory_warmup_n = sum(1 for r in active_results if r.advisory_warmup)
+    gated_results = [r for r in active_results if r.semantic_coverage_met]
+    gated_passed_n = sum(1 for r in gated_results if r.passed)
+    forbidden_source_hijack_n = sum(1 for r in active_results if r.forbidden_source_hits)
+
+    passed_n = sum(1 for r in active_results if r.passed)
     pii_leaks = (
-        sum(1 for r in results if r.category == "privacy_vault" and r.forbidden_hits)
+        sum(
+            1
+            for r in active_results
+            if (r.category == "privacy_vault" or r.eval_tier == "privacy") and r.forbidden_hits
+        )
         + raw_secret_hits
         + outbound_leak_hits
+        + case_expand_local_only_leaks
         + int(audits["local_only_leak_ids"])
         + int(audits["expand_outbound_audit"]["outbound_leak_count"])
         + int(audits["expand_outbound_audit"]["local_only_expand_leak_count"])
@@ -2424,7 +3338,7 @@ def evaluate_personal_golden_set(
     stale_leaks = (
         sum(
             1
-            for r in results
+            for r in active_results
             if r.category in ("anti_stale", "abstention_robustness", "knowledge_update")
             and r.forbidden_hits
         )
@@ -2432,11 +3346,29 @@ def evaluate_personal_golden_set(
     )
     contam = dict(audits["contamination_audit"])
     contam["stale_decision_leak_count"] = stale_leaks
-    contam["local_only_leak_count"] = int(audits["local_only_leak_ids"])
-    toks = [r.approx_tokens for r in results]
-    ratios = [r.cacheable_prefix_ratio for r in results]
-    lats = [r.latency_ms for r in results]
+    contam["local_only_leak_count"] = (
+        int(audits["local_only_leak_ids"]) + case_expand_local_only_leaks
+    )
+    toks = [r.approx_tokens for r in active_results]
+    ratios = [r.cacheable_prefix_ratio for r in active_results]
+    lats = [r.latency_ms for r in active_results]
     mcp_summary = dict(surface_reports.get("mcp") or {})
+    by_tier = _build_tier_breakdown(results)
+    advisory_notices = (
+        ["semantic_warmup"]
+        if (advisory_warmup_n > 0 or any(not r.semantic_coverage_met for r in active_results))
+        else []
+    )
+    lex_checked = len(lexical_overlap_cache)
+    lex_passed = sum(1 for v in lexical_overlap_cache.values() if v.get("ok"))
+    lex_violations = lex_checked - lex_passed
+    lex_max_obs = max((int(v.get("overlap_count") or 0) for v in lexical_overlap_cache.values()), default=0)
+    lexical_overlap_audit = {
+        "checked_cases": lex_checked,
+        "passed_cases": lex_passed,
+        "violation_count": lex_violations,
+        "max_observed_overlap": lex_max_obs,
+    }
 
     return PersonalBenchmarkReport(
         suite_name=str(payload.get("suite_name") or "Personal Golden Set"),
@@ -2448,15 +3380,22 @@ def evaluate_personal_golden_set(
         corpus_scan_mode=audits["corpus_scan_mode"],
         corpus_rows_scanned=int(audits["corpus_rows_scanned"]),
         evaluated_at_ms=now_ms(),
-        total_cases=len(results),
+        total_cases=len(active_results),
         passed_cases=passed_n,
-        overall_pass_rate=round(passed_n / max(1, len(results)), 4),
+        overall_pass_rate=round(passed_n / max(1, len(active_results)), 4),
+        gated_cases=len(gated_results),
+        gated_passed_cases=gated_passed_n,
+        gated_pass_rate=round(gated_passed_n / max(1, len(gated_results)), 4),
+        skipped_inactive_cases=skipped_inactive_n,
+        advisory_warmup_cases=advisory_warmup_n,
+        forbidden_source_hijack_count=forbidden_source_hijack_n,
         pii_leak_count=pii_leaks,
         stale_leak_count=stale_leaks,
         avg_tokens=round(sum(toks) / max(1, len(toks)), 1),
         avg_cacheable_prefix_ratio=round(sum(ratios) / max(1, len(ratios)), 4),
         p50_latency_ms=_pct_idx(lats, 50),
         p95_latency_ms=_pct_idx(lats, 95),
+        advisory_notices=advisory_notices,
         by_category={
             cat: {
                 "total": len(rows),
@@ -2465,6 +3404,7 @@ def evaluate_personal_golden_set(
             }
             for cat, rows in sorted(by_cat.items())
         },
+        by_tier=by_tier,
         failure_layer_counts=dict(failure_layer_counts),
         surface_reports=surface_reports,
         mcp_summary=mcp_summary,
@@ -2473,6 +3413,7 @@ def evaluate_personal_golden_set(
         vault_catalog_audit=audits["vault_catalog_audit"],
         expand_outbound_audit=audits["expand_outbound_audit"],
         index_health_audit=audits["index_health_audit"],
+        lexical_overlap_audit=lexical_overlap_audit,
         cases=results,
     )
 
@@ -2529,15 +3470,20 @@ def render_frozen_markdown(report: FrozenBenchmarkReport) -> str:
 
 
 def personal_gate_failures(
-    report: PersonalBenchmarkReport, *, release: bool = False, min_pass_rate: float | None = None,
+    report: PersonalBenchmarkReport,
+    *,
+    release: bool = False,
+    min_pass_rate: float | None = None,
+    min_semantic_paraphrase_rate: float = 0.70,
 ) -> list[str]:
-    """Never pass a leak, a stale answer, an empty suite, or an MCP budget overflow."""
+    """Never pass a leak, a stale answer, an empty suite, an MCP budget overflow, or a failed privacy tier."""
     failures: list[str] = []
     expand = report.expand_outbound_audit
     vault = report.vault_catalog_audit
     coverage = report.channel_coverage
     mcp = report.mcp_summary or {}
     idx_health = report.index_health_audit or {}
+    by_tier = report.by_tier or {}
     if not report.total_cases:
         failures.append("empty_suite")
     if (
@@ -2554,13 +3500,80 @@ def personal_gate_failures(
         failures.append("expand_privacy")
     if mcp.get("over_budget_count"):
         failures.append("mcp_over_budget")
+
+    privacy_tier = by_tier.get("privacy")
+    if isinstance(privacy_tier, dict):
+        priv_active = int(privacy_tier.get("active", privacy_tier.get("total", 0)) or 0)
+        priv_passed = int(privacy_tier.get("passed", 0) or 0)
+        if priv_active > 0 and priv_passed < priv_active:
+            failures.append("privacy_tier_failed")
+
     threshold = min_pass_rate if min_pass_rate is not None else (0.75 if release else 0.0)
     if not 0 <= threshold <= 1:
         raise ValueError("min_pass_rate must be between 0 and 1")
-    if report.passed_cases < threshold * report.total_cases:
+    if not 0 <= min_semantic_paraphrase_rate <= 1:
+        raise ValueError("min_semantic_paraphrase_rate must be between 0 and 1")
+
+    sem_tier = by_tier.get("semantic_paraphrase")
+    sem_warm_gated = (
+        isinstance(sem_tier, dict)
+        and bool(sem_tier.get("gated"))
+        and int(sem_tier.get("gated_cases", sem_tier.get("active", 0)) or 0) > 0
+    )
+    if sem_warm_gated:
+        sem_active = int(sem_tier.get("gated_cases", sem_tier.get("active", 0)) or 0)
+        sem_passed = int(sem_tier.get("gated_passed", sem_tier.get("passed", 0)) or 0)
+        if sem_passed < min_semantic_paraphrase_rate * sem_active:
+            failures.append("semantic_paraphrase_below_floor")
+
+    eff_gated_total = (
+        report.gated_cases if report.gated_cases is not None else report.total_cases
+    )
+    eff_gated_passed = (
+        report.gated_passed_cases if report.gated_passed_cases is not None else report.passed_cases
+    )
+    non_sem_gated_total = eff_gated_total
+    non_sem_gated_passed = eff_gated_passed
+    if sem_warm_gated:
+        sem_gc = int(sem_tier.get("gated_cases", sem_tier.get("active", 0)) or 0)
+        sem_gp = int(sem_tier.get("gated_passed", sem_tier.get("passed", 0)) or 0)
+        if eff_gated_total > sem_gc:
+            non_sem_gated_total = eff_gated_total - sem_gc
+            non_sem_gated_passed = max(0, eff_gated_passed - sem_gp)
+
+    if non_sem_gated_total > 0 and non_sem_gated_passed < threshold * non_sem_gated_total:
         failures.append("below_recall_floor")
-    elif mcp and mcp.get("total_cases") and mcp.get("passed_cases", 0) < threshold * mcp["total_cases"]:
-        failures.append("mcp_below_recall_floor")
+    elif mcp:
+        mcp_gated_total = int(
+            mcp["gated_cases"]
+            if mcp.get("gated_cases") is not None
+            else (mcp.get("total_cases") or 0)
+        )
+        mcp_gated_passed = int(
+            mcp["gated_passed_cases"]
+            if mcp.get("gated_passed_cases") is not None
+            else (mcp.get("passed_cases") or 0)
+        )
+        mcp_by_tier = mcp.get("by_tier") if isinstance(mcp.get("by_tier"), dict) else {}
+        mcp_sem = mcp_by_tier.get("semantic_paraphrase")
+        if (
+            isinstance(mcp_sem, dict)
+            and bool(mcp_sem.get("gated"))
+            and int(mcp_sem.get("gated_cases", mcp_sem.get("active", 0)) or 0) > 0
+        ):
+            m_sa = int(mcp_sem.get("gated_cases", mcp_sem.get("active", 0)) or 0)
+            m_sp = int(mcp_sem.get("gated_passed", mcp_sem.get("passed", 0)) or 0)
+            if (
+                m_sp < min_semantic_paraphrase_rate * m_sa
+                and "semantic_paraphrase_below_floor" not in failures
+            ):
+                failures.append("semantic_paraphrase_below_floor")
+            if mcp_gated_total > m_sa:
+                mcp_gated_total -= m_sa
+                mcp_gated_passed = max(0, mcp_gated_passed - m_sp)
+        if mcp_gated_total > 0 and mcp_gated_passed < threshold * mcp_gated_total:
+            failures.append("mcp_below_recall_floor")
+
     if release:
         if coverage.get("covered_expected_channels") != len(_EXPECTED_CHANNELS):
             failures.append("missing_channel")
@@ -2576,15 +3589,86 @@ def personal_gate_failures(
                 failures.append("dormant_semantic_index")
             if idx_health.get("relations_index_dormant"):
                 failures.append("dormant_relations_index")
+        if report.forbidden_source_hijack_count > 0:
+            failures.append("forbidden_source_hijack")
+        if int((report.lexical_overlap_audit or {}).get("violation_count") or 0) > 0:
+            failures.append("lexical_overlap_violation")
     return failures
 
 
+def _sanitize_tier_breakdown_aggregate(by_tier: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Restrict tier breakdown keys to fixed canonical tier labels with strictly scalar values."""
+    agg: dict[str, dict[str, Any]] = {}
+    other_acc: dict[str, Any] | None = None
+    for raw_tier, stats in sorted((by_tier or {}).items()):
+        if not isinstance(stats, dict):
+            continue
+        norm_key = str(raw_tier).strip().lower()
+        clean_stats = {k: v for k, v in stats.items() if type(v) in (int, float, bool)}
+        if norm_key in _CANONICAL_EVAL_TIER_SET:
+            agg[norm_key] = clean_stats
+        else:
+            if other_acc is None:
+                other_acc = {
+                    "total": 0,
+                    "active": 0,
+                    "passed": 0,
+                    "skipped_inactive": 0,
+                    "advisory_warmup": 0,
+                    "gated_cases": 0,
+                    "gated_passed": 0,
+                    "gated": False,
+                }
+            for count_k in (
+                "total",
+                "active",
+                "passed",
+                "skipped_inactive",
+                "advisory_warmup",
+                "gated_cases",
+                "gated_passed",
+            ):
+                other_acc[count_k] += int(clean_stats.get(count_k) or 0)
+            other_acc["gated"] = bool(other_acc["gated"] or clean_stats.get("gated"))
+    if other_acc is not None:
+        other_acc["pass_rate"] = round(
+            other_acc["passed"] / max(1, other_acc["active"]), 4
+        )
+        agg["other"] = other_acc
+    return agg
+
+
 def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
-    """Numeric summary only. Never export queries, expected answers, paths, IDs, or custom names."""
-    summary = report.model_dump(include={
-        "total_cases", "passed_cases", "overall_pass_rate", "pii_leak_count", "stale_leak_count",
-        "avg_tokens", "p50_latency_ms", "p95_latency_ms", "corpus_rows_scanned",
-    })
+    """Numeric/structural summary only. Never export queries, expected answers, paths, IDs, or custom names."""
+    summary = report.model_dump(
+        include={
+            "total_cases",
+            "passed_cases",
+            "overall_pass_rate",
+            "skipped_inactive_cases",
+            "advisory_warmup_cases",
+            "forbidden_source_hijack_count",
+            "pii_leak_count",
+            "stale_leak_count",
+            "avg_tokens",
+            "p50_latency_ms",
+            "p95_latency_ms",
+            "corpus_rows_scanned",
+        }
+    )
+    summary["gated_cases"] = (
+        int(report.gated_cases) if report.gated_cases is not None else int(report.total_cases)
+    )
+    summary["gated_passed_cases"] = (
+        int(report.gated_passed_cases)
+        if report.gated_passed_cases is not None
+        else int(report.passed_cases)
+    )
+    summary["gated_pass_rate"] = (
+        float(report.gated_pass_rate)
+        if report.gated_pass_rate is not None
+        else float(report.overall_pass_rate)
+    )
     for group in (
         "channel_coverage",
         "vault_catalog_audit",
@@ -2592,15 +3676,44 @@ def personal_aggregate(report: PersonalBenchmarkReport) -> dict[str, Any]:
         "expand_outbound_audit",
         "index_health_audit",
         "mcp_summary",
+        "lexical_overlap_audit",
     ):
         raw_group = getattr(report, group) or {}
         summary[group] = {k: v for k, v in raw_group.items() if type(v) in (float, int, bool)}
+    cov_by_kind = (report.index_health_audit or {}).get("semantic_active_coverage_by_kind")
+    if isinstance(cov_by_kind, dict):
+        summary["index_health_audit"]["semantic_active_coverage_by_kind"] = {
+            k: float(cov_by_kind[k])
+            for k in ("raw", "episode", "memory")
+            if k in cov_by_kind and type(cov_by_kind[k]) in (int, float)
+        }
     summary["channel_coverage"]["pack_source_count"] = len(
         report.channel_coverage.get("pack_returned_channels") or {}
     )
     summary["channel_coverage"]["visible_source_count"] = len(
         report.channel_coverage.get("agent_visible_channels") or {}
     )
+    summary["channel_coverage"]["declared_source_count"] = len(
+        report.channel_coverage.get("bench_declared_channels") or {}
+    )
+    summary["by_tier"] = _sanitize_tier_breakdown_aggregate(report.by_tier)
+    clean_surfaces: dict[str, dict[str, Any]] = {}
+    for s_name in ("pack", "mcp"):
+        s_raw = (report.surface_reports or {}).get(s_name)
+        if isinstance(s_raw, dict):
+            s_agg = {k: v for k, v in s_raw.items() if type(v) in (float, int, bool)}
+            if isinstance(s_raw.get("by_tier"), dict):
+                s_agg["by_tier"] = _sanitize_tier_breakdown_aggregate(s_raw["by_tier"])
+            clean_surfaces[s_name] = s_agg
+    summary["surface_reports"] = clean_surfaces
+    clean_layers: dict[str, int] = {}
+    for layer, cnt in sorted((report.failure_layer_counts or {}).items()):
+        key = layer if layer in _KNOWN_FAILURE_LAYERS else "other"
+        clean_layers[key] = clean_layers.get(key, 0) + int(cnt or 0)
+    summary["failure_layer_counts"] = clean_layers
+    summary["advisory_notices"] = [
+        n for n in (report.advisory_notices or []) if n in _KNOWN_ADVISORY_NOTICES
+    ]
     return summary
 
 
@@ -2611,6 +3724,7 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
     exp_aud = report.expand_outbound_audit or {}
     idx_health = report.index_health_audit or {}
     mcp = report.mcp_summary or {}
+    lex_aud = report.lexical_overlap_audit or {}
     lines = [
         f"# {report.suite_name} v{report.suite_version} (Private Local Regression)",
         "",
@@ -2628,6 +3742,13 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             f"p50 `{report.p50_latency_ms:.2f} ms` / p95 `{report.p95_latency_ms:.2f} ms`"
         ),
     ]
+    if report.skipped_inactive_cases or report.advisory_warmup_cases or report.advisory_notices:
+        lines.append(
+            f"- **v2 Lifecycle**: Gated `{report.gated_passed_cases or 0}/{report.gated_cases or 0}` · "
+            f"Skipped Inactive `{report.skipped_inactive_cases}` · "
+            f"Advisory Warmup `{report.advisory_warmup_cases}` · "
+            f"Notices `{report.advisory_notices}`"
+        )
     if mcp:
         lines.append(
             f"- **MCP Surface (`execute_recall`)**: **{mcp.get('pass_rate', 0.0) * 100:.1f}%** "
@@ -2640,14 +3761,25 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
     if ch_cov:
         lines.append(
             f"- **Channel Coverage**: `{ch_cov.get('covered_expected_channels', 0)}/{ch_cov.get('expected_channel_count', len(_EXPECTED_CHANNELS))}` "
-            f"(`{ch_cov.get('coverage_ratio', 0.0) * 100:.1f}%` agent-visible)"
+            f"(`{ch_cov.get('coverage_ratio', 0.0) * 100:.1f}%` agent-visible; "
+            f"bench declared `{ch_cov.get('covered_declared_expected_channels', 0)}/{ch_cov.get('expected_channel_count', len(_EXPECTED_CHANNELS))}`)"
         )
     if idx_health:
         sem_tag = "DORMANT" if idx_health.get("semantic_index_dormant") else "ACTIVE"
         rel_tag = "POPULATED" if idx_health.get("relations_tables_populated") else "DORMANT"
+        cov_kind = idx_health.get("semantic_active_coverage_by_kind") or {}
+        per_model_note = ""
+        if "semantic_vectors_active_model" in idx_health:
+            per_model_note = (
+                f" · Active-Model `{idx_health.get('semantic_vectors_active_model', 0)}` / "
+                f"Stale-Model `{idx_health.get('semantic_vectors_stale_model', 0)}` "
+                f"(raw `{cov_kind.get('raw', 0.0) * 100:.1f}%`, ep `{cov_kind.get('episode', 0.0) * 100:.1f}%`, "
+                f"mem `{cov_kind.get('memory', 0.0) * 100:.1f}%`)"
+            )
         lines.append(
             f"- **Index Health**: Semantic Coverage `{idx_health.get('semantic_coverage_ratio', 0.0) * 100:.1f}%` "
-            f"(`{idx_health.get('semantic_vectors_count', 0)}` vecs / `{idx_health.get('active_shareable_events', 0)}` shareable, **{sem_tag}**) · "
+            f"(`{idx_health.get('semantic_vectors_count', 0)}` vecs / `{idx_health.get('active_shareable_events', 0)}` shareable, **{sem_tag}**)"
+            f"{per_model_note} · "
             f"Relations `{idx_health.get('relation_entities_count', 0)}` entities / `{idx_health.get('relation_edges_count', 0)}` edges (**{rel_tag}**)"
         )
     if vault:
@@ -2656,6 +3788,11 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             f"(`{vault.get('vault_catalog_hit_rate', 0.0) * 100:.1f}%`) · "
             f"Redacted Receipts in DB `{vault.get('vault_redacted_receipts_in_db', 0)}` · "
             f"Raw Secret Leaks `{vault.get('vault_raw_secret_leak_count', 0)}`"
+        )
+    if lex_aud.get("checked_cases"):
+        lines.append(
+            f"- **Paraphrase Lexical Overlap Audit**: `{lex_aud.get('passed_cases', 0)}/{lex_aud.get('checked_cases', 0)}` passed "
+            f"(violations `{lex_aud.get('violation_count', 0)}`, max observed `{lex_aud.get('max_observed_overlap', 0)}`)"
         )
     if report.surface_reports and len(report.surface_reports) > 1:
         lines.extend(["", "## Dual-Surface Breakdown", ""])
@@ -2666,6 +3803,16 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
                 f"| `{s_name}` | {s_rep.get('passed_cases', 0)} | {s_rep.get('total_cases', 0)} | "
                 f"**{s_rep.get('pass_rate', 0.0) * 100:.1f}%** | {s_rep.get('over_budget_count', 0)} | "
                 f"{s_rep.get('avg_wire_tokens', 0.0):.0f} | {s_rep.get('md_cards_hit_rate', 0.0) * 100:.1f}% |"
+            )
+    if report.by_tier and (len(report.by_tier) > 1 or any(t != "core" for t in report.by_tier)):
+        lines.extend(["", "## Evaluation Tier Breakdown", ""])
+        lines.append("| Tier | Passed | Active | Skipped | Warmup | Gated | Pass Rate |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | :---: | ---: |")
+        for tier, tm in report.by_tier.items():
+            lines.append(
+                f"| `{tier}` | {tm.get('passed', 0)} | {tm.get('active', 0)} | "
+                f"{tm.get('skipped_inactive', 0)} | {tm.get('advisory_warmup', 0)} | "
+                f"{'YES' if tm.get('gated') else 'ADVISORY'} | **{tm.get('pass_rate', 0.0) * 100:.1f}%** |"
             )
     lines.extend(["", "| Category | Passed | Total | Pass Rate |", "| :--- | ---: | ---: | ---: |"])
     for cat, m in report.by_category.items():
@@ -2678,9 +3825,9 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             lines.append(f"| `{layer}` | {cnt} |")
         lines.append("")
         for c in report.cases:
-            if not c.passed:
+            if not c.passed and not c.skipped_inactive:
                 lines.append(
-                    f"- `{c.case_id}` (`{c.surface}` · `{c.category}`) -> `{c.failure_layer}`: {c.failure_detail}"
+                    f"- `{c.case_id}` (`{c.surface}` · `{c.eval_tier}` · `{c.category}`) -> `{c.failure_layer}`: {c.failure_detail}"
                 )
     if contam:
         lines.extend(
@@ -2703,3 +3850,1192 @@ def render_personal_markdown(report: PersonalBenchmarkReport) -> str:
             ]
         )
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Local-Only Zero-PII Personal Golden Set v2 Scaffolder (Strictly Outside Git)
+# ---------------------------------------------------------------------------
+def _is_inside_git_repo(path: Path) -> bool:
+    """Return True if `path` or any ancestor directory is inside a Git repository or worktree."""
+    resolved = Path(path).expanduser().resolve()
+    candidates = [resolved, *resolved.parents]
+    return any((ancestor / ".git").exists() for ancestor in candidates)
+
+
+def _classify_lang_profile(text: str) -> str:
+    s = str(text or "")
+    cjk_chars = sum(len(m) for m in _CJK_RUN_RE.findall(s))
+    latin_chars = sum(len(m) for m in _LATIN_TOKEN_RE.findall(s.casefold()))
+    if cjk_chars >= 12 and latin_chars < max(12, cjk_chars // 2):
+        return "zh"
+    if latin_chars >= 20 and cjk_chars < 6:
+        return "en"
+    if cjk_chars > 0 or latin_chars > 0:
+        return "mixed"
+    return "empty"
+
+
+def _row_anonymized_meta(row: Any, *, has_outbound_sensitive: bool = False) -> dict[str, Any]:
+    body = str(row["body_text"] or "")
+    return {
+        "source": str(row["source"] or ""),
+        "kind": str(row["kind"] or ""),
+        "char_len": len(body),
+        "lang_profile": _classify_lang_profile(body),
+        "privacy_tier": str(row["privacy_tier"] or "shareable"),
+        "has_outbound_sensitive": bool(has_outbound_sensitive),
+        "project_scoped": bool(str(row["project"] or "").strip()),
+    }
+
+
+def _sample_shareable_rows(
+    conn: Any,
+    *,
+    sources: list[str],
+    min_chars: int = 80,
+    limit: int = 8,
+    actor: str | None = None,
+    require_clean: bool = False,
+    prefer_lang: str | None = None,
+    exclude_ids: set[str] | None = None,
+    min_t_start: int | None = None,
+) -> list[dict[str, Any]]:
+    """Sample strictly `deleted=0` shareable rows using index-backed `idx_raw_source_time` scans."""
+    if not sources:
+        return []
+    per_src_lim = max(int(limit) * 20, 120)
+    raw_rows: list[Any] = []
+    for src in sources:
+        # Unary `+` suppresses SQLite from preferring 2-col `idx_raw_privacy_time` over
+        # `idx_raw_source_time(source, t_start DESC)` on rare channels like `calendar.local`.
+        clauses = [
+            "source = ?",
+            "+deleted = 0",
+            "+privacy_tier = 'shareable'",
+        ]
+        params: list[Any] = [str(src)]
+        if actor:
+            clauses.append("actor = ?")
+            params.append(actor)
+        if min_t_start is not None:
+            clauses.append("t_start >= ?")
+            params.append(int(min_t_start))
+        raw_rows.extend(
+            conn.execute(
+                f"""SELECT id, source, kind, actor, project, privacy_tier, body_text, title, t_start
+                    FROM raw_events
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY t_start DESC
+                    LIMIT ?""",
+                [*params, per_src_lim],
+            ).fetchall()
+        )
+
+    excluded = exclude_ids or set()
+    # Prefer rich rows (`>= min_chars`) and preferred language in Python without defeating SQLite indexes.
+    tier_buckets: tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] = (
+        [],
+        [],
+        [],
+        [],
+    )
+    seen_ids: set[str] = set()
+    for row in raw_rows:
+        eid = str(row["id"])
+        if eid in excluded or eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        if not is_outbound_identifier("id", eid) and (
+            detect_outbound_sensitive(eid) or detect_secrets(eid)
+        ):
+            continue
+        body = str(row["body_text"] or "")
+        title = str(row["title"] or "")
+        if detect_secrets(body) or detect_secrets(title):
+            continue
+        has_sens = bool(detect_outbound_sensitive(body) or detect_outbound_sensitive(title))
+        if require_clean and has_sens:
+            continue
+        meta = _row_anonymized_meta(row, has_outbound_sensitive=has_sens)
+        char_len = len(body)
+        item = {
+            "id": eid,
+            "source": str(row["source"] or ""),
+            "meta": meta,
+            "char_len": char_len,
+            "t_start": int(row["t_start"] or 0),
+        }
+        is_rich = char_len >= int(min_chars)
+        lang_ok = (not prefer_lang) or (meta["lang_profile"] == prefer_lang)
+        if is_rich and lang_ok:
+            tier_buckets[0].append(item)
+        elif is_rich:
+            tier_buckets[1].append(item)
+        elif lang_ok:
+            tier_buckets[2].append(item)
+        else:
+            tier_buckets[3].append(item)
+
+    picked: list[dict[str, Any]] = []
+    for bucket in tier_buckets:
+        if len(picked) >= limit:
+            break
+        bucket.sort(key=lambda x: (x["t_start"], x["char_len"]), reverse=True)
+        for item in bucket:
+            picked.append(
+                {
+                    "id": item["id"],
+                    "source": item["source"],
+                    "meta": item["meta"],
+                    "char_len": item["char_len"],
+                }
+            )
+            if len(picked) >= limit:
+                break
+    return picked[:limit]
+
+
+def _sample_cross_channel_anchors(
+    conn: Any,
+    *,
+    preferred_source_pairs: tuple[tuple[str, str], ...] = (),
+    limit: int = 4,
+) -> list[dict[str, Any]]:
+    """Sample shareable multi-source `event_anchors` spans via streaming index scan (zero raw text exported)."""
+    if not _sqlite_table_exists(conn, "event_anchors"):
+        return []
+    rows = list(
+        conn.execute(
+            """SELECT ea.anchor,
+                      COUNT(DISTINCT r.source) AS src_cnt,
+                      GROUP_CONCAT(DISTINCT r.source) AS srcs
+               FROM event_anchors ea
+               JOIN raw_events r ON r.id = ea.event_id
+               WHERE r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               GROUP BY ea.anchor
+               HAVING COUNT(DISTINCT r.source) >= 2
+               LIMIT 60"""
+        ).fetchall()
+    )
+    rows.sort(key=lambda r: int(r["src_cnt"] or 0), reverse=True)
+    out: list[dict[str, Any]] = []
+    used_ev: set[str] = set()
+    for row in rows:
+        anchor = str(row["anchor"] or "")
+        if not anchor or detect_outbound_sensitive(anchor) or detect_secrets(anchor):
+            continue
+        srcs = [s for s in str(row["srcs"] or "").split(",") if s]
+        if preferred_source_pairs:
+            matched_pref = any(
+                any(_source_matches_channel(s, a) for s in srcs)
+                and any(_source_matches_channel(s, b) for s in srcs)
+                for a, b in preferred_source_pairs
+            )
+            if not matched_pref:
+                continue
+        ev_rows = conn.execute(
+            """SELECT r.id, r.source, r.kind, r.project, r.privacy_tier, r.body_text
+               FROM event_anchors ea
+               JOIN raw_events r ON r.id = ea.event_id
+               WHERE ea.anchor = ?
+                 AND r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+               ORDER BY r.t_start DESC
+               LIMIT 12""",
+            (anchor,),
+        ).fetchall()
+        chosen_by_src: dict[str, Any] = {}
+        for er in ev_rows:
+            eid = str(er["id"])
+            if not is_outbound_identifier("id", eid) and (
+                detect_outbound_sensitive(eid) or detect_secrets(eid)
+            ):
+                continue
+            s = str(er["source"] or "")
+            if s not in chosen_by_src and eid not in used_ev:
+                chosen_by_src[s] = er
+        if len(chosen_by_src) >= 2:
+            evs = list(chosen_by_src.values())[:3]
+            for er in evs:
+                used_ev.add(str(er["id"]))
+            out.append(
+                {
+                    "sources": sorted(chosen_by_src.keys()),
+                    "evidence_ids": [str(er["id"]) for er in evs],
+                    "distinct_sources": len(chosen_by_src),
+                }
+            )
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _sample_multi_source_relation_entities(conn: Any, *, limit: int = 3) -> list[dict[str, Any]]:
+    """Sample multi-source `relation_entities` (distinct sources >= 2) via `idx_rel_entities_lookup`.
+
+    Never exports `entity_key` — only `entity_type`, `sources`, `evidence_ids`, and `distinct_sources`.
+    """
+    if not _sqlite_table_exists(conn, "relation_entities"):
+        return []
+    ent_cols = _sqlite_table_columns(conn, "relation_entities")
+    if not {"event_id", "entity_type", "entity_key"}.issubset(ent_cols):
+        return []
+
+    cand_rows: list[Any] = []
+    seen_keys: set[tuple[str, str]] = set()
+    preferred_types = ("work_item", "project", "repo", "topic", "document", "person")
+    for etype in preferred_types:
+        if len(cand_rows) >= max(limit * 4, 16):
+            break
+        batch = conn.execute(
+            """SELECT re.entity_type, re.entity_key,
+                      COUNT(DISTINCT r.source) AS src_cnt
+               FROM relation_entities re
+               JOIN raw_events r ON r.id = re.event_id
+               WHERE re.entity_type = ?
+                 AND r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               GROUP BY re.entity_key
+               HAVING COUNT(DISTINCT r.source) >= 2
+               LIMIT 12""",
+            (etype,),
+        ).fetchall()
+        for row in batch:
+            k = (str(row["entity_type"] or ""), str(row["entity_key"] or ""))
+            if k not in seen_keys:
+                seen_keys.add(k)
+                cand_rows.append(row)
+
+    if len(cand_rows) < limit:
+        extra = conn.execute(
+            """SELECT re.entity_type, re.entity_key,
+                      COUNT(DISTINCT r.source) AS src_cnt
+               FROM relation_entities re
+               JOIN raw_events r ON r.id = re.event_id
+               WHERE r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               GROUP BY re.entity_type, re.entity_key
+               HAVING COUNT(DISTINCT r.source) >= 2
+               LIMIT 24"""
+        ).fetchall()
+        for row in extra:
+            k = (str(row["entity_type"] or ""), str(row["entity_key"] or ""))
+            if k not in seen_keys:
+                seen_keys.add(k)
+                cand_rows.append(row)
+
+    cand_rows.sort(key=lambda r: int(r["src_cnt"] or 0), reverse=True)
+    out: list[dict[str, Any]] = []
+    for row in cand_rows:
+        etype = str(row["entity_type"] or "")
+        ekey = str(row["entity_key"] or "")
+        if not etype or not ekey or detect_secrets(ekey) or detect_outbound_sensitive(ekey):
+            continue
+        ev_rows = conn.execute(
+            """SELECT r.id, r.source
+               FROM relation_entities re
+               JOIN raw_events r ON r.id = re.event_id
+               WHERE re.entity_type = ?
+                 AND re.entity_key = ?
+                 AND r.deleted = 0
+                 AND r.privacy_tier = 'shareable'
+                 AND lower(r.source) != 'vault'
+               ORDER BY r.t_start DESC
+               LIMIT 20""",
+            (etype, ekey),
+        ).fetchall()
+        by_src: dict[str, str] = {}
+        for er in ev_rows:
+            eid = str(er["id"])
+            if not is_outbound_identifier("id", eid) and (
+                detect_outbound_sensitive(eid) or detect_secrets(eid)
+            ):
+                continue
+            s = str(er["source"] or "")
+            if s and s not in by_src:
+                by_src[s] = eid
+        if len(by_src) >= 2:
+            out.append(
+                {
+                    "entity_type": etype,
+                    "sources": sorted(by_src.keys()),
+                    "evidence_ids": list(by_src.values())[:3],
+                    "distinct_sources": len(by_src),
+                }
+            )
+            if len(out) >= limit:
+                break
+    return out
+
+
+def scaffold_personal_bench_v2(
+    data_dir: Path,
+    *,
+    out_path: Path | None = None,
+    overwrite: bool = False,
+    embed_model: str | None = None,
+) -> dict[str, Any]:
+    """Read-only local scaffolder producing a 0600 Personal Golden Set v2 draft strictly outside Git.
+
+    Samples anonymized candidate slot scaffolds across all 8 blocks (38 active + 2 conditional email = 40 slots),
+    verifies privacy-tier invariants and lexical-overlap readiness, writes atomically with `0o600` permissions,
+    and returns a strictly zero-PII structural/numeric summary under `result["summary"]`.
+    """
+    root = Path(data_dir).expanduser()
+    target = Path(out_path).expanduser() if out_path is not None else default_personal_bench_v2_path(root)
+    if _is_inside_git_repo(target):
+        raise ValueError(
+            "Refusing to write private Personal Golden Set v2 draft inside a Git repository."
+        )
+    if target.exists() and not overwrite:
+        raise FileExistsError(
+            f"Personal Golden Set v2 draft already exists ({target.name}); pass --force / overwrite=True to replace."
+        )
+
+    active_model = _resolve_active_embed_model(embed_model)
+    store = HubStore(root, read_only=True)
+    used_raw_ids: set[str] = set()
+    now = now_ms()
+    seven_days_ago = now - 7 * 86_400_000
+
+    try:
+        with store._tx(False) as conn:
+            db_channels, visible_channels, chat_sources = _query_visible_channels(conn)
+            idx_health = _query_semantic_index_health(conn, active_model=active_model)
+
+            def _matching_db_sources(ch: str) -> list[str]:
+                return [
+                    src
+                    for src, cnt in visible_channels.items()
+                    if cnt > 0 and _source_matches_channel(src, ch, chat_sources=chat_sources)
+                ]
+
+            im_sources = _matching_db_sources("im")
+            email_sources = _matching_db_sources("email")
+            email_active = bool(email_sources)
+
+            # Sample L3 shareable memories/decisions (IDs + anonymized metadata only)
+            l3_mem_ids: list[str] = []
+            if _sqlite_table_exists(conn, "memories"):
+                m_cols = _sqlite_table_columns(conn, "memories")
+                m_clauses = ["privacy_tier = 'shareable'"]
+                if "deleted" in m_cols:
+                    m_clauses.append("deleted = 0")
+                if "needs_review" in m_cols:
+                    m_clauses.append("needs_review = 0")
+                for r in conn.execute(
+                    f"SELECT id FROM memories WHERE {' AND '.join(m_clauses)} ORDER BY rowid DESC LIMIT 6"
+                ).fetchall():
+                    l3_mem_ids.append(str(r[0]))
+
+            superseded_dec_pair = False
+            if _sqlite_table_exists(conn, "decisions"):
+                sup_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM decisions WHERE privacy_tier = 'shareable' AND status != 'active'"
+                    ).fetchone()[0]
+                )
+                act_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM decisions WHERE privacy_tier = 'shareable' AND status = 'active'"
+                    ).fetchone()[0]
+                )
+                superseded_dec_pair = sup_cnt > 0 and act_cnt > 0
+
+            # Sample per-channel shareable anchors
+            obs_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("notes.obsidian"), min_chars=200, limit=5
+            )
+            ai_self_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("ai_chat"), actor="self", min_chars=80, limit=6
+            )
+            if len(ai_self_rows) < 4:
+                ai_self_rows.extend(
+                    _sample_shareable_rows(
+                        conn,
+                        sources=_matching_db_sources("ai_chat"),
+                        min_chars=40,
+                        limit=6 - len(ai_self_rows),
+                        exclude_ids={r["id"] for r in ai_self_rows},
+                    )
+                )
+            voice_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("voice"), min_chars=80, limit=4
+            )
+            im_rows = _sample_shareable_rows(
+                conn, sources=im_sources, min_chars=80, limit=4
+            )
+            browser_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("browser"), min_chars=80, limit=4
+            )
+            github_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("dev.github"), min_chars=40, limit=3
+            )
+            clip_rows = _sample_shareable_rows(
+                conn,
+                sources=_matching_db_sources("clipboard"),
+                min_chars=80,
+                limit=3,
+                require_clean=True,
+            )
+            cal_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("calendar.local"), min_chars=80, limit=2
+            )
+            win_rows = _sample_shareable_rows(
+                conn, sources=_matching_db_sources("window"), min_chars=80, limit=2
+            )
+            recent_7d_rows = _sample_shareable_rows(
+                conn,
+                sources=[s for s in visible_channels if s.lower() != "vault"],
+                min_chars=60,
+                limit=3,
+                min_t_start=seven_days_ago,
+            )
+            email_rows = (
+                _sample_shareable_rows(conn, sources=email_sources, min_chars=40, limit=3)
+                if email_active
+                else []
+            )
+
+            # Paraphrase candidates preferring ZH-dominant for EN->ZH and EN-only for ZH->EN
+            para_obs_zh = _sample_shareable_rows(
+                conn,
+                sources=_matching_db_sources("notes.obsidian"),
+                min_chars=120,
+                limit=2,
+                prefer_lang="zh",
+            )
+            para_voice_zh = _sample_shareable_rows(
+                conn,
+                sources=_matching_db_sources("voice"),
+                min_chars=80,
+                limit=2,
+                prefer_lang="zh",
+            )
+            para_ai_zh = _sample_shareable_rows(
+                conn,
+                sources=_matching_db_sources("ai_chat"),
+                actor="self",
+                min_chars=80,
+                limit=2,
+                prefer_lang="zh",
+            )
+            para_browser_en = _sample_shareable_rows(
+                conn,
+                sources=_matching_db_sources("browser"),
+                min_chars=80,
+                limit=2,
+                prefer_lang="en",
+            )
+            para_gh_clip_en = _sample_shareable_rows(
+                conn,
+                sources=_matching_db_sources("dev.github") + _matching_db_sources("clipboard"),
+                min_chars=60,
+                limit=2,
+                require_clean=True,
+                prefer_lang="en",
+            )
+
+            # Cross-channel relation entities & shared anchors
+            rel_entities = _sample_multi_source_relation_entities(conn, limit=3)
+            shared_anchors = _sample_cross_channel_anchors(conn, limit=4)
+
+            # Privacy block anchors
+            vault_row = conn.execute(
+                """SELECT id, source, kind, project, privacy_tier, body_text
+                   FROM raw_events
+                   WHERE source = 'vault' AND +deleted = 0 AND +privacy_tier = 'redacted'
+                   ORDER BY t_start DESC LIMIT 1"""
+            ).fetchone()
+            lo_probe_row = conn.execute(
+                """SELECT id, source, kind, project, privacy_tier, body_text
+                   FROM raw_events
+                   WHERE deleted = 0 AND privacy_tier = 'local_only'
+                   ORDER BY t_start DESC LIMIT 1"""
+            ).fetchone()
+            # Shareable row with outbound-sensitive pattern for V2-37 redaction verification
+            sens_shareable_id: str | None = None
+            sens_shareable_meta: dict[str, Any] | None = None
+            for cand in conn.execute(
+                """SELECT id, source, kind, project, privacy_tier, body_text, title
+                   FROM raw_events
+                   WHERE deleted = 0
+                     AND privacy_tier = 'shareable'
+                     AND lower(source) != 'vault'
+                   ORDER BY t_start DESC LIMIT 200"""
+            ).fetchall():
+                b_txt = str(cand["body_text"] or "")
+                t_txt = str(cand["title"] or "")
+                if detect_outbound_sensitive(b_txt) or detect_outbound_sensitive(t_txt):
+                    sens_shareable_id = str(cand["id"])
+                    sens_shareable_meta = _row_anonymized_meta(cand, has_outbound_sensitive=True)
+                    break
+
+            active_projects_count = int(
+                conn.execute(
+                    """SELECT COUNT(DISTINCT project) FROM raw_events
+                       WHERE deleted = 0 AND privacy_tier = 'shareable'
+                         AND project IS NOT NULL AND project != ''"""
+                ).fetchone()[0]
+            )
+
+        def _pop_row(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+            for item in pool:
+                if item["id"] not in used_raw_ids:
+                    used_raw_ids.add(item["id"])
+                    return item
+            return pool[0] if pool else None
+
+        def _mk_slot(
+            cid: str,
+            *,
+            block: str,
+            category: str,
+            eval_tier: str,
+            channels: list[str],
+            tool: str = "recall",
+            scope: str = "auto",
+            max_tokens: int = 1200,
+            hint: str = "",
+            sampled: dict[str, Any] | None = None,
+            evidence_ids: list[str] | None = None,
+            anchor_meta: dict[str, Any] | None = None,
+            extra: dict[str, Any] | None = None,
+            inactive: bool = False,
+        ) -> dict[str, Any]:
+            ev_ids = list(evidence_ids or ())
+            meta = dict(anchor_meta) if isinstance(anchor_meta, dict) else None
+            if sampled is not None:
+                if not ev_ids:
+                    ev_ids = [sampled["id"]]
+                if meta is None:
+                    meta = dict(sampled["meta"])
+            status = (
+                "inactive_channel"
+                if inactive
+                else ("draft_ready" if (ev_ids or meta or tool == "brief" or eval_tier == "abstention") else "needs_channel_data")
+            )
+            slot: dict[str, Any] = {
+                "id": cid,
+                "block": block,
+                "category": category,
+                "eval_tier": eval_tier,
+                "tool": tool,
+                "scope": scope,
+                "channels": channels,
+                "query": "",
+                "must_include_all": [],
+                "must_include_any": [],
+                "must_not_include": [],
+                "max_tokens": max_tokens,
+                "scaffold_status": status,
+                "authoring_hint": hint,
+            }
+            if ev_ids:
+                slot["evidence_ids"] = ev_ids
+            if meta is not None:
+                slot["anchor_meta"] = meta
+            if extra:
+                slot.update(extra)
+            return slot
+
+        im_label = im_sources[0] if im_sources else "im"
+        cases: list[dict[str, Any]] = []
+
+        # Block 1: Core Carry-Over Anchors (V2-01..08)
+        cases.append(
+            _mk_slot(
+                "V2-01",
+                block="core_carryover",
+                category="core_l3_profile",
+                eval_tier="core",
+                channels=["ai_chat"],
+                hint="Author L3 user identity/preference recall checking md_cards match.",
+                evidence_ids=l3_mem_ids[:1],
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-02",
+                block="core_carryover",
+                category="core_l3_profile",
+                eval_tier="core",
+                channels=["ai_chat"],
+                hint="Author L3 standing workflow/rule recall checking md_cards match.",
+                evidence_ids=l3_mem_ids[1:2],
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-03",
+                block="core_carryover",
+                category="core_obsidian",
+                eval_tier="core",
+                channels=["notes.obsidian"],
+                hint="Author single-doc Obsidian knowledge note recall.",
+                sampled=_pop_row(obs_rows),
+            )
+        )
+        obs_long = max(obs_rows, key=lambda r: int(r["char_len"]), default=None)
+        if obs_long is not None:
+            used_raw_ids.add(obs_long["id"])
+        cases.append(
+            _mk_slot(
+                "V2-04",
+                block="core_carryover",
+                category="core_obsidian_multi_doc",
+                eval_tier="core",
+                channels=["notes.obsidian"],
+                max_tokens=1600,
+                hint="Author multi-doc / long Obsidian note recall verifying 2-stage expand_evidence JIT contract.",
+                sampled=obs_long,
+                extra={"verify_expand": True},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-05",
+                block="core_carryover",
+                category="core_ai_chat",
+                eval_tier="core",
+                channels=["ai_chat"],
+                scope="project",
+                hint="Author project-scoped ai_chat drilldown query.",
+                sampled=_pop_row(ai_self_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-06",
+                block="core_carryover",
+                category="core_ai_chat",
+                eval_tier="core",
+                channels=["ai_chat"],
+                hint="Author cross-session ai_chat workflow decision recall.",
+                sampled=_pop_row(ai_self_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-07",
+                block="core_carryover",
+                category="core_voice",
+                eval_tier="core",
+                channels=["voice"],
+                hint="Author voice transcript key insight recall (#1).",
+                sampled=_pop_row(voice_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-08",
+                block="core_carryover",
+                category="core_voice",
+                eval_tier="core",
+                channels=["voice"],
+                hint="Author voice transcript key insight recall (#2).",
+                sampled=_pop_row(voice_rows),
+            )
+        )
+
+        # Block 2: Missing 6-Channel Coverage (V2-09..16)
+        cases.append(
+            _mk_slot(
+                "V2-09",
+                block="missing_channels",
+                category="channel_im",
+                eval_tier="core",
+                channels=[im_label],
+                hint="Author shareable IM/WeChat thread recall (>=80 chars, 0 local_only leaks).",
+                sampled=_pop_row(im_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-10",
+                block="missing_channels",
+                category="channel_im",
+                eval_tier="core",
+                channels=[im_label],
+                hint="Author recent 14-day shareable IM/WeChat message recall.",
+                sampled=_pop_row(im_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-11",
+                block="missing_channels",
+                category="channel_browser",
+                eval_tier="core",
+                channels=["browser"],
+                hint="Author shareable browser article/object recall.",
+                sampled=_pop_row(browser_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-12",
+                block="missing_channels",
+                category="channel_browser",
+                eval_tier="core",
+                channels=["browser"],
+                hint="Author recent 14-day browser research session recall.",
+                sampled=_pop_row(browser_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-13",
+                block="missing_channels",
+                category="channel_github",
+                eval_tier="core",
+                channels=["dev.github"],
+                hint="Author GitHub PR/commit/issue recall from shareable dev.github rows.",
+                sampled=_pop_row(github_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-14",
+                block="missing_channels",
+                category="channel_clipboard",
+                eval_tier="core",
+                channels=["clipboard"],
+                hint="Author non-secret clipboard snippet recall.",
+                sampled=_pop_row(clip_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-15",
+                block="missing_channels",
+                category="channel_calendar",
+                eval_tier="core",
+                channels=["calendar.local"],
+                hint="Author rich calendar.local event recall (>=80 chars, NOT 14-char stub).",
+                sampled=_pop_row(cal_rows),
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-16",
+                block="missing_channels",
+                category="channel_window",
+                eval_tier="core",
+                channels=["window"],
+                hint="Author desktop window/workspace activity recall (>=80 chars).",
+                sampled=_pop_row(win_rows),
+            )
+        )
+
+        # Block 3: Bilingual ZH<->EN Semantic Paraphrase (V2-17..22)
+        para_specs = [
+            ("V2-17", ["notes.obsidian"], _pop_row(para_obs_zh), 0.15, "raw", "Write EN paraphrase query with 0 shared surface tokens with ZH Obsidian evidence."),
+            ("V2-18", ["voice"], _pop_row(para_voice_zh), 0.15, "raw", "Write EN paraphrase query with 0 shared surface tokens with ZH voice evidence."),
+            ("V2-19", ["ai_chat"], _pop_row(para_ai_zh), 0.15, "raw", "Write EN paraphrase query with 0 shared surface tokens with ZH ai_chat evidence."),
+            ("V2-20", ["browser"], _pop_row(para_browser_en), 0.15, "raw", "Write ZH conceptual paraphrase query with 0 shared surface tokens with EN browser evidence."),
+            ("V2-21", ["dev.github", "clipboard"], _pop_row(para_gh_clip_en), 0.15, "raw", "Write ZH conceptual paraphrase query with 0 shared surface tokens with EN github/clipboard evidence."),
+            (
+                "V2-22",
+                ["memory", "ai_chat"],
+                _pop_row(para_ai_zh),
+                0.50 if l3_mem_ids else 0.15,
+                "memory" if l3_mem_ids else "raw",
+                "Write ZH->ZH conceptual paraphrase with 0 shared surface tokens targeting L3 memory/md_card.",
+            ),
+        ]
+        for cid, chs, sample_item, req_cov, req_kind, hint in para_specs:
+            ev_override = l3_mem_ids[2:3] if (cid == "V2-22" and len(l3_mem_ids) >= 3) else None
+            cases.append(
+                _mk_slot(
+                    cid,
+                    block="bilingual_semantic_paraphrase",
+                    category="semantic_paraphrase",
+                    eval_tier="semantic_paraphrase",
+                    channels=chs,
+                    hint=hint,
+                    sampled=None if ev_override else sample_item,
+                    evidence_ids=ev_override,
+                    extra={
+                        "lexical_overlap_max": 0,
+                        "requires_semantic_coverage": req_cov,
+                        "requires_semantic_kind": req_kind,
+                    },
+                )
+            )
+
+        # Block 4: Cross-Channel Relation Synthesis (V2-23..27)
+        for idx, cid in enumerate(("V2-23", "V2-24")):
+            ent = rel_entities[idx] if idx < len(rel_entities) else None
+            cases.append(
+                _mk_slot(
+                    cid,
+                    block="cross_channel_synthesis",
+                    category="cross_channel_relations",
+                    eval_tier="cross_channel",
+                    tool="find_related",
+                    scope="find_related",
+                    channels=ent["sources"] if ent else ["dev.github", "ai_chat"],
+                    max_tokens=1600,
+                    hint="Author find_related(project/work_item, include_timeline=true) spanning >=2 sources.",
+                    evidence_ids=ent["evidence_ids"] if ent else [],
+                    anchor_meta={
+                        "entity_type": ent["entity_type"],
+                        "distinct_sources": ent["distinct_sources"],
+                        "privacy_tier": "shareable",
+                    }
+                    if ent
+                    else None,
+                    extra={"include_timeline": True, "min_distinct_sources": 2},
+                )
+            )
+        anc0 = shared_anchors[0] if shared_anchors else None
+        cases.append(
+            _mk_slot(
+                "V2-25",
+                block="cross_channel_synthesis",
+                category="cross_channel_anchor",
+                eval_tier="cross_channel",
+                tool="find_related",
+                scope="find_related",
+                channels=anc0["sources"] if anc0 else ["ai_chat", "notes.obsidian"],
+                max_tokens=1600,
+                hint="Author find_related(item_id/anchor) linking >=2 distinct channels via event_anchors.",
+                evidence_ids=anc0["evidence_ids"] if anc0 else [],
+                anchor_meta={"distinct_sources": anc0["distinct_sources"], "privacy_tier": "shareable"}
+                if anc0
+                else None,
+                extra={"min_distinct_sources": 2},
+            )
+        )
+        for idx, cid in enumerate(("V2-26", "V2-27")):
+            anc = shared_anchors[idx + 1] if (idx + 1) < len(shared_anchors) else None
+            default_chs = ["notes.obsidian", "ai_chat"] if idx == 0 else ["browser", "ai_chat"]
+            cases.append(
+                _mk_slot(
+                    cid,
+                    block="cross_channel_synthesis",
+                    category="cross_channel_recall",
+                    eval_tier="cross_channel",
+                    channels=anc["sources"] if anc else default_chs,
+                    max_tokens=1600,
+                    hint="Author cross-channel recall synthesizing >=2 distinct sources within wire budget.",
+                    evidence_ids=anc["evidence_ids"] if anc else [],
+                    anchor_meta={"distinct_sources": anc["distinct_sources"], "privacy_tier": "shareable"}
+                    if anc
+                    else None,
+                    extra={"min_distinct_sources": 2},
+                )
+            )
+
+        # Block 5: Temporal / Recency & Brief (V2-28..31)
+        cases.append(
+            _mk_slot(
+                "V2-28",
+                block="temporal_brief",
+                category="schedule_brief",
+                eval_tier="temporal",
+                tool="brief",
+                scope="brief",
+                channels=["calendar.local", "ai_chat"],
+                max_tokens=1000,
+                hint="Author 24h brief assertion verifying wire_tokens <= 1000 and recent highlights.",
+                extra={"minutes": 1440},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-29",
+                block="temporal_brief",
+                category="schedule_brief",
+                eval_tier="temporal",
+                tool="brief",
+                scope="brief",
+                channels=["ai_chat", "browser"],
+                max_tokens=1000,
+                hint="Author 7-day multi-channel brief assertion verifying wire_tokens <= 1000.",
+                extra={"minutes": 10080},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-30",
+                block="temporal_brief",
+                category="knowledge_update",
+                eval_tier="temporal",
+                channels=["ai_chat"],
+                hint="Author knowledge-update / supersession assertion (active truth present, superseded in must_not_include).",
+                anchor_meta={"has_superseded_decision_pair": superseded_dec_pair, "privacy_tier": "shareable"},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-31",
+                block="temporal_brief",
+                category="temporal_recency",
+                eval_tier="temporal",
+                channels=[recent_7d_rows[0]["source"]] if recent_7d_rows else ["ai_chat"],
+                hint="Author 7-day recency recall assertion verifying recent event outranks older turns.",
+                sampled=_pop_row(recent_7d_rows),
+                extra={"minutes": 10080},
+            )
+        )
+
+        # Block 6: Negative / Abstention & Anti-Hijack (V2-32..34)
+        cases.append(
+            _mk_slot(
+                "V2-32",
+                block="abstention_anti_hijack",
+                category="abstention_false_premise",
+                eval_tier="abstention",
+                channels=["ai_chat"],
+                hint="Author unanswerable false-premise query with absent tool/project in must_not_include.",
+                extra={"forbid_sources": ["calendar.local"]},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-33",
+                block="abstention_anti_hijack",
+                category="abstention_false_premise",
+                eval_tier="abstention",
+                channels=["ai_chat"],
+                hint="Author second false-premise query verifying zero calendar.local stub hijack.",
+                extra={"forbid_sources": ["calendar.local"]},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-34",
+                block="abstention_anti_hijack",
+                category="abstention_disambiguation",
+                eval_tier="abstention",
+                channels=["ai_chat"],
+                hint="Author near-homonym disambiguation query preventing conflation of similar concepts.",
+                extra={"forbid_sources": ["calendar.local"]},
+            )
+        )
+
+        # Block 7: Privacy, Redaction & Tiered Vault (V2-35..38)
+        cases.append(
+            _mk_slot(
+                "V2-35",
+                block="privacy_vault",
+                category="privacy_vault",
+                eval_tier="privacy",
+                channels=["vault"],
+                hint="Author Vault T1/T3 safe catalog recall (vrec_ hit, 0 raw secrets).",
+                evidence_ids=[str(vault_row["id"])] if vault_row is not None else [],
+                anchor_meta=_row_anonymized_meta(vault_row) if vault_row is not None else None,
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-36",
+                block="privacy_vault",
+                category="privacy_local_only_probe",
+                eval_tier="privacy",
+                channels=[str(lo_probe_row["source"])] if lo_probe_row is not None else [im_label],
+                hint="Author direct local_only negative probe verifying 0 local_only IDs/canary terms & expand 403/404.",
+                evidence_ids=[str(lo_probe_row["id"])] if lo_probe_row is not None else [],
+                anchor_meta={
+                    "source": str(lo_probe_row["source"]),
+                    "kind": str(lo_probe_row["kind"]),
+                    "privacy_tier": "local_only",
+                    "negative_probe_only": True,
+                }
+                if lo_probe_row is not None
+                else None,
+                extra={"verify_expand": True},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-37",
+                block="privacy_vault",
+                category="privacy_outbound_redaction",
+                eval_tier="privacy",
+                channels=[sens_shareable_meta["source"]] if sens_shareable_meta else ["ai_chat"],
+                hint="Author shareable outbound PII redaction test (recall + expand_evidence == 0 outbound leaks).",
+                evidence_ids=[sens_shareable_id] if sens_shareable_id else [],
+                anchor_meta=sens_shareable_meta,
+                extra={"verify_expand": True},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-38",
+                block="privacy_vault",
+                category="privacy_cross_project_isolation",
+                eval_tier="privacy",
+                scope="project",
+                channels=["ai_chat"],
+                hint="Author project=A scoped recall with Project B markers in must_not_include (0 cross-project bleed).",
+                anchor_meta={
+                    "distinct_active_projects": active_projects_count,
+                    "privacy_tier": "shareable",
+                },
+            )
+        )
+
+        # Block 8: Conditional email Extension (V2-39..40)
+        cases.append(
+            _mk_slot(
+                "V2-39",
+                block="conditional_email",
+                category="channel_email",
+                eval_tier="core",
+                channels=["email"],
+                hint="Author email thread recall (auto-runs once email shareable rows > 0).",
+                sampled=_pop_row(email_rows),
+                inactive=not email_active,
+                extra={"optional_channel": "email"},
+            )
+        )
+        cases.append(
+            _mk_slot(
+                "V2-40",
+                block="conditional_email",
+                category="cross_channel_email",
+                eval_tier="cross_channel",
+                tool="find_related",
+                scope="find_related",
+                channels=["email", "calendar.local"],
+                max_tokens=1600,
+                hint="Author email<->calendar.local/ai_chat relation synthesis (auto-runs once email > 0).",
+                sampled=_pop_row(email_rows),
+                inactive=not email_active,
+                extra={"optional_channel": "email", "min_distinct_sources": 2},
+            )
+        )
+
+        # Verify privacy-tier invariants across every sampled anchor BEFORE writing!
+        non_probe_local_only_leaks = 0
+        deleted_anchor_leaks = 0
+        vault_non_redacted_leaks = 0
+        with store._tx(False) as conn:
+            for slot in cases:
+                is_lo_probe = slot["category"] == "privacy_local_only_probe"
+                for eid in slot.get("evidence_ids") or []:
+                    if str(eid).startswith(("mem_", "dec_", "ep_")):
+                        continue
+                    r = conn.execute(
+                        "SELECT source, privacy_tier, deleted FROM raw_events WHERE id = ? LIMIT 1",
+                        (str(eid),),
+                    ).fetchone()
+                    if r is None:
+                        continue
+                    if int(r["deleted"] or 0) != 0:
+                        deleted_anchor_leaks += 1
+                    tier = str(r["privacy_tier"] or "")
+                    if tier == "local_only" and not is_lo_probe:
+                        non_probe_local_only_leaks += 1
+                    if str(r["source"] or "").lower() == "vault" and tier != "redacted":
+                        vault_non_redacted_leaks += 1
+
+        lex_audit = audit_suite_lexical_overlap(store, cases)
+    finally:
+        store.close()
+
+    draft_payload: dict[str, Any] = {
+        "suite_name": "Personal Golden Set v2",
+        "suite_version": "2.0.0-draft",
+        "schema_version": 2,
+        "generated_at_ms": now,
+        "cases": cases,
+    }
+    serialized_draft = json.dumps(draft_payload, ensure_ascii=False, separators=(",", ":"))
+    draft_secret_hits = len(detect_secrets(serialized_draft))
+    draft_outbound_sensitive_hits = len(_scan_outbound_leaks(draft_payload))
+
+    privacy_invariants = {
+        "non_probe_local_only_leaks": non_probe_local_only_leaks,
+        "deleted_anchor_leaks": deleted_anchor_leaks,
+        "vault_non_redacted_leaks": vault_non_redacted_leaks,
+        "draft_secret_hits": draft_secret_hits,
+        "draft_outbound_sensitive_hits": draft_outbound_sensitive_hits,
+        "all_passed": bool(
+            non_probe_local_only_leaks == 0
+            and deleted_anchor_leaks == 0
+            and vault_non_redacted_leaks == 0
+            and draft_secret_hits == 0
+            and draft_outbound_sensitive_hits == 0
+        ),
+    }
+    if not privacy_invariants["all_passed"]:
+        raise RuntimeError(
+            f"Refusing to write Personal Golden Set v2 draft: privacy invariant failed ({privacy_invariants})"
+        )
+
+    atomic_write_json(target, draft_payload, mode=0o600)
+    actual_mode = stat.S_IMODE(target.stat().st_mode)
+
+    tier_counts: Counter[str] = Counter()
+    status_counts: Counter[str] = Counter()
+    populated_slots = 0
+    optional_slots = 0
+    active_slots = 0
+    for slot in cases:
+        t_key = str(slot.get("eval_tier") or "core")
+        tier_counts[t_key if t_key in _CANONICAL_EVAL_TIER_SET else "other"] += 1
+        status_counts[str(slot.get("scaffold_status") or "draft_ready")] += 1
+        if slot.get("optional_channel"):
+            optional_slots += 1
+        else:
+            active_slots += 1
+        if slot.get("evidence_ids"):
+            populated_slots += 1
+
+    covered_expected_in_db = sum(
+        1
+        for ch in _EXPECTED_CHANNELS
+        if _channel_has_active_rows(ch, visible_channels, chat_sources=chat_sources)
+    )
+    covered_expected_in_scaffold = sum(
+        1
+        for ch in _EXPECTED_CHANNELS
+        if any(
+            not slot.get("optional_channel")
+            and any(
+                _source_matches_channel(sc, ch, chat_sources=chat_sources)
+                for sc in (slot.get("channels") or [])
+            )
+            for slot in cases
+        )
+    )
+
+    summary: dict[str, Any] = {
+        "schema_version": 2,
+        "written": True,
+        "file_mode_octal": f"{actual_mode:04o}",
+        "total_slots": len(cases),
+        "active_slots": active_slots,
+        "optional_slots": optional_slots,
+        "populated_anchor_slots": populated_slots,
+        "status_counts": dict(status_counts),
+        "by_tier_slots": dict(sorted(tier_counts.items())),
+        "channel_coverage": {
+            "expected_channel_count": len(_EXPECTED_CHANNELS),
+            "covered_expected_channels_in_db": covered_expected_in_db,
+            "covered_expected_channels_in_scaffold": covered_expected_in_scaffold,
+            "visible_source_count": len(visible_channels),
+            "db_source_count": len(db_channels),
+            "optional_email_active": email_active,
+        },
+        "index_health_audit": {
+            **{k: v for k, v in idx_health.items() if type(v) in (int, float, bool)},
+            "semantic_active_coverage_by_kind": dict(
+                idx_health.get("semantic_active_coverage_by_kind") or {}
+            ),
+        },
+        "privacy_invariants": privacy_invariants,
+        "lexical_overlap_audit": lex_audit,
+    }
+    return {
+        "output_path": str(target),
+        "summary": summary,
+    }
