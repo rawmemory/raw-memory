@@ -1265,6 +1265,25 @@ class HubStore:
             "WHERE deleted = 0 AND project IS NOT NULL"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_browser_shareable_kind_time "
+            "ON raw_events(kind, t_start DESC, id DESC) "
+            "WHERE deleted = 0 AND source = 'browser' AND privacy_tier = 'shareable'"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_browser_shareable_proj_kind_time "
+            "ON raw_events(project, kind, t_start DESC, id DESC) "
+            "WHERE deleted = 0 AND source = 'browser' AND privacy_tier = 'shareable' "
+            "AND project IS NOT NULL"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_work_lifecycle_proj_time "
+            "ON raw_events(project, t_start DESC, id DESC) "
+            "WHERE deleted = 0 AND project IS NOT NULL AND ("
+            "(source >= 'dev.' AND source < 'dev/') "
+            "OR (source >= 'tasks.' AND source < 'tasks/') "
+            "OR (source >= 'work.' AND source < 'work/'))"
+        )
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_decisions_superseded "
             "ON decisions(superseded_by) WHERE superseded_by IS NOT NULL"
         )
@@ -2568,6 +2587,37 @@ class HubStore:
             if res.get("episode_id"):
                 touched_episodes.add(res["episode_id"])
         return {**counts, "episodes_touched": len(touched_episodes)}
+
+    def import_new_chat_messages(
+        self, events: list[RawEventIn | dict[str, Any]]
+    ) -> dict[str, int]:
+        """One-off imports must not overwrite prior edits, privacy choices or tombstones."""
+        pending: dict[tuple[str, str], RawEventIn] = {}
+        existing = deleted = 0
+        with self.batch_write(), self._tx() as conn:
+            for item in events:
+                event = (
+                    item
+                    if isinstance(item, RawEventIn)
+                    else RawEventIn.model_validate(item)
+                )
+                if event.source != "ai_chat" or event.kind != "chat_turn":
+                    raise ValueError("Expected AI chat messages")
+                key = (event.provenance.connector, event.provenance.source_id)
+                row = conn.execute(
+                    "SELECT deleted FROM raw_events WHERE source='ai_chat' AND connector=? AND source_id=?",
+                    key,
+                ).fetchone()
+                if row is not None and row["deleted"]:
+                    deleted += 1
+                elif row is not None or key in pending:
+                    existing += 1
+                else:
+                    pending[key] = event
+            counts = self.ingest_batch(list(pending.values()))
+            counts["existing"] += existing
+            counts["deleted_skipped"] += deleted
+            return counts
 
     def ingest_sessions_bulk(
         self,
@@ -4308,6 +4358,77 @@ class HubStore:
         coverage = matched / max(1e-6, total)
         return matched, total, coverage, exact_hits, unit_weights
 
+    @classmethod
+    def _score_or_salience_with_local_blend(
+        cls,
+        q_units: list[tuple[str, str, str | tuple[str, ...]]],
+        *,
+        query: str,
+        title: str,
+        body_for_salience: str,
+        full_body_len: int,
+        local_source_body: str | None = None,
+        chunk_offset: int | None = None,
+        chunk_len: int | None = None,
+        long_doc_chars: int = 600,
+        local_passage_chars: int = 500,
+        scatter_ratio_threshold: float = 0.50,
+        scatter_floor_weight: float = 0.20,
+    ) -> tuple[float, dict[int, float]]:
+        """Cap scattered-document lift in OR-backfill when local passage concentration is low.
+
+        Long documents (`full_body_len > long_doc_chars`) can accumulate accidental single-char
+        or distant-section hits across 2k–50k chars. When the best coherent local passage
+        (`local_passage_chars`) captures `< scatter_ratio_threshold` (default `0.50`) of the
+        document's full-window salience, apply a continuous hinge cap down toward local passage
+        salience. Short documents and coherent multi-paragraph passages (`ratio >= 0.50`) keep
+        100% of their salience with zero penalty.
+        """
+        full_sc, _, _, _, full_u_weights = cls._score_and_matched_units(
+            q_units,
+            title=title,
+            body=body_for_salience,
+        )
+        if (
+            full_body_len <= long_doc_chars
+            or full_sc <= 0.0
+            or scatter_ratio_threshold <= 0.0
+            or not (local_source_body or body_for_salience)
+        ):
+            return full_sc, full_u_weights
+        snip_src = local_source_body if local_source_body is not None else body_for_salience
+        local_snip, _ = extract_query_centered_snippet(
+            snip_src,
+            query,
+            chunk_offset=chunk_offset,
+            chunk_len=chunk_len,
+            max_chars=local_passage_chars,
+        )
+        local_sc, _, _, _, local_u_weights = cls._score_and_matched_units(
+            q_units,
+            title=title,
+            body=local_snip,
+        )
+        if local_sc >= scatter_ratio_threshold * full_sc:
+            return full_sc, full_u_weights
+        # Continuous hinge at `local_sc == scatter_ratio_threshold * full_sc`:
+        # `floor * full_sc + ((1 - floor) / threshold) * local_sc == full_sc` at the boundary.
+        floor_w = min(0.95, max(0.0, float(scatter_floor_weight)))
+        local_mult = (1.0 - floor_w) / scatter_ratio_threshold
+        capped_sc = min(full_sc, floor_w * full_sc + local_mult * local_sc)
+        scale = capped_sc / max(1e-9, full_sc)
+        blended_weights: dict[int, float] = {}
+        for ui, fw in full_u_weights.items():
+            lw = local_u_weights.get(ui, 0.0)
+            bw = lw if lw > 0.0 else fw * scale
+            blended_weights[ui] = min(fw, bw)
+        if blended_weights:
+            w_sum = sum(blended_weights.values())
+            if w_sum > 0.0:
+                renorm = capped_sc / w_sum
+                blended_weights = {ui: w * renorm for ui, w in blended_weights.items()}
+        return capped_sc, blended_weights
+
     @staticmethod
     def _apply_mmr_unit_coverage_or(
         scored_or: list[tuple[int, float, float, int, str]],
@@ -4895,8 +5016,12 @@ class HubStore:
                     low_sig = 1 if is_low_signal_browser_record(row) else 0
                     if q_units:
                         full_txt = self._resolve_full_body(row)
-                        if rid in best_chunk_by_raw and len(full_txt) > local_sal_window:
-                            c_off, c_len = best_chunk_by_raw[rid]
+                        chunk_hint = best_chunk_by_raw.get(rid)
+                        local_src_body: str
+                        local_c_off: int | None = None
+                        local_c_len: int | None = None
+                        if chunk_hint is not None and len(full_txt) > local_sal_window:
+                            c_off, c_len = chunk_hint
                             win_start = max(0, c_off - 400)
                             win_end = c_off + max(c_len, 1600) + 400
                             chunk_slice = full_txt[win_start:win_end]
@@ -4905,6 +5030,7 @@ class HubStore:
                                 if win_start > 0
                                 else chunk_slice
                             )
+                            local_src_body = chunk_slice
                         elif len(full_txt) > local_sal_window:
                             centered, c_off = extract_query_centered_snippet(
                                 full_txt[:max_sal_chars],
@@ -4916,12 +5042,19 @@ class HubStore:
                                 if c_off > 0
                                 else centered
                             )
+                            local_src_body = centered
                         else:
                             body_for_salience = full_txt
-                        matched_sc, _, _, _, u_weights = self._score_and_matched_units(
+                            local_src_body = full_txt
+                        matched_sc, u_weights = self._score_or_salience_with_local_blend(
                             q_units,
+                            query=q,
                             title=str(row["title"] or ""),
-                            body=body_for_salience,
+                            body_for_salience=body_for_salience,
+                            full_body_len=len(full_txt),
+                            local_source_body=local_src_body,
+                            chunk_offset=local_c_off,
+                            chunk_len=local_c_len,
                         )
                         if u_weights:
                             or_unit_weights_by_id[rid] = u_weights
@@ -8624,6 +8757,37 @@ class HubStore:
                 break
         return out
 
+    _DEFAULT_SEMANTIC_KIND_WEIGHTS: dict[str, float] = {
+        "episode": 0.45,
+        "raw": 0.55,
+    }
+
+    @staticmethod
+    def _allocate_weighted_quotas(
+        total: int,
+        kinds: list[str],
+        weights: dict[str, float],
+    ) -> dict[str, int]:
+        """Allocate integer item quotas summing to `total` by largest-remainder proportional rounding."""
+        if total <= 0 or not kinds:
+            return {k: 0 for k in kinds}
+        raw_w = [max(0.0, float(weights.get(k, 1.0))) for k in kinds]
+        sum_w = sum(raw_w)
+        if sum_w <= 0.0:
+            raw_w = [1.0 for _ in kinds]
+            sum_w = float(len(kinds))
+        exact = [total * (w / sum_w) for w in raw_w]
+        alloc = [int(v) for v in exact]
+        rem = total - sum(alloc)
+        if rem > 0:
+            order = sorted(
+                range(len(kinds)),
+                key=lambda i: (-(exact[i] - alloc[i]), -raw_w[i], i),
+            )
+            for idx in order[:rem]:
+                alloc[idx] += 1
+        return {k: alloc[i] for i, k in enumerate(kinds)}
+
     def _index_semantic_core(
         self,
         *,
@@ -8639,6 +8803,7 @@ class HubStore:
         time_budget_s: float | None,
         fail_open_on_embed_error: bool,
         cleanup_stale_models: bool = False,
+        kind_weights: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         from .semantic import (
             DEFAULT_EMBED_MODEL,
@@ -9192,24 +9357,31 @@ class HubStore:
                 more_local,
             )
 
-        for kind in kinds:
-            if embed_error is not None:
-                break
-            kind_cap = limit_per_kind
-            if total_limit is not None:
-                rem_total = max(0, int(total_limit) - total_indexed)
-                kind_cap = rem_total if kind_cap is None else min(kind_cap, rem_total)
+        def _run_kind_slice(
+            kind: str,
+            kind_cap: int | None,
+            slice_deadline: float | None,
+            *,
+            is_global_deadline: bool,
+        ) -> tuple[int, int, bool, bool]:
+            """Execute one bounded collection + micro-batch embedding slice for `kind`.
+
+            Returns `(indexed_in_slice, touched_in_slice, kind_has_more, hit_global_deadline)`.
+            """
+            nonlocal total_indexed, has_more, budget_exhausted, embed_error
             if kind_cap is not None and kind_cap <= 0:
                 with self._tx(False) as conn:
-                    if self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent):
-                        has_more = True
-                continue
+                    more = self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent)
+                if more:
+                    has_more = True
+                return 0, 0, more, False
             if deadline is not None and time.monotonic() >= deadline:
                 with self._tx(False) as conn:
-                    if self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent):
-                        budget_exhausted = True
-                        has_more = True
-                break
+                    more = self._has_pending_semantic_work(conn, kind, model, at_ms=now, agent=agent)
+                if more:
+                    budget_exhausted = True
+                    has_more = True
+                return 0, 0, more, True
 
             with self._tx(False) as conn:
                 (
@@ -9223,9 +9395,11 @@ class HubStore:
                 ) = _collect_for_kind(conn, kind, kind_cap)
 
             skipped_counts[kind] += skipped_local
-            if more_local:
+            kind_more = bool(more_local)
+            if kind_more:
                 has_more = True
 
+            touched_in_slice = len(unchanged_touch)
             if unchanged_touch:
                 touch_now = now_ms()
                 with self._tx(True) as conn:
@@ -9251,17 +9425,31 @@ class HubStore:
                             )
 
             if not pending:
-                continue
+                return 0, touched_in_slice, kind_more, False
 
             ep_remaining_chunks: Counter[str] = Counter()
             if kind == "episode_chunk":
                 for iid, _, _, _ in pending:
                     ep_remaining_chunks[iid.rsplit("::", 1)[0]] += 1
 
+            indexed_in_slice = 0
+            hit_global = False
             for start in range(0, len(pending), chunk_sz):
-                if deadline is not None and time.monotonic() >= deadline:
+                now_mono = time.monotonic()
+                if deadline is not None and now_mono >= deadline:
                     budget_exhausted = True
                     has_more = True
+                    kind_more = True
+                    hit_global = True
+                    break
+                if (
+                    not is_global_deadline
+                    and start > 0
+                    and slice_deadline is not None
+                    and now_mono >= slice_deadline
+                ):
+                    has_more = True
+                    kind_more = True
                     break
                 chunk = pending[start : start + chunk_sz]
                 texts = [t for _, t, _, _ in chunk]
@@ -9274,6 +9462,7 @@ class HubStore:
                     if fail_open_on_embed_error:
                         embed_error = f"{type(exc).__name__}: {exc}"
                         has_more = True
+                        kind_more = True
                         break
                     raise
 
@@ -9384,9 +9573,148 @@ class HubStore:
                             )
 
                 if rows_to_write:
-                    indexed_counts[kind] += len(rows_to_write)
-                    total_indexed += len(rows_to_write)
+                    n_written = len(rows_to_write)
+                    indexed_counts[kind] += n_written
+                    indexed_in_slice += n_written
+                    total_indexed += n_written
                     self._invalidate_semantic_cache()
+
+            return indexed_in_slice, touched_in_slice, kind_more, hit_global
+
+        unique_kinds = list(dict.fromkeys(kinds))
+        use_interleaved_quota = (
+            total_limit is not None
+            and limit_per_kind is None
+            and len(unique_kinds) > 1
+        )
+        if not use_interleaved_quota:
+            for kind in kinds:
+                if embed_error is not None:
+                    break
+                kind_cap = limit_per_kind
+                if total_limit is not None:
+                    rem_total = max(0, int(total_limit) - total_indexed)
+                    kind_cap = rem_total if kind_cap is None else min(kind_cap, rem_total)
+                _, _, _, hit_global = _run_kind_slice(
+                    kind,
+                    kind_cap,
+                    deadline,
+                    is_global_deadline=True,
+                )
+                if hit_global:
+                    break
+        else:
+            # Phase 1: Drain `memory` first up to `min(rem_total, max(32, total_limit))`
+            # (tiny high-signal table reaches 100% coverage immediately).
+            hit_global_stop = False
+            if "memory" in unique_kinds and embed_error is None:
+                rem_total = max(0, int(total_limit) - total_indexed)
+                mem_cap = min(rem_total, max(32, int(total_limit)))
+                _, _, _, hit_global_stop = _run_kind_slice(
+                    "memory",
+                    mem_cap,
+                    deadline,
+                    is_global_deadline=True,
+                )
+
+            # Phase 2: Proportional interleaving across remaining kinds (`episode: 0.45`,
+            # `raw: 0.55` by default) with automatic work-stealing rollover when a kind drains early.
+            active_kinds = [k for k in unique_kinds if k != "memory"]
+            eff_weights: dict[str, float] = dict(self._DEFAULT_SEMANTIC_KIND_WEIGHTS)
+            if kind_weights:
+                for wk, wv in kind_weights.items():
+                    try:
+                        fval = float(wv)
+                    except (TypeError, ValueError):
+                        continue
+                    if fval >= 0.0:
+                        eff_weights[str(wk)] = fval
+
+            while active_kinds and embed_error is None and not hit_global_stop:
+                rem_total = max(0, int(total_limit) - total_indexed)
+                if rem_total <= 0:
+                    if not has_more:
+                        with self._tx(False) as conn:
+                            for rem_kind in active_kinds:
+                                if self._has_pending_semantic_work(
+                                    conn, rem_kind, model, at_ms=now, agent=agent
+                                ):
+                                    has_more = True
+                                    break
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    with self._tx(False) as conn:
+                        for rem_kind in active_kinds:
+                            if self._has_pending_semantic_work(
+                                conn, rem_kind, model, at_ms=now, agent=agent
+                            ):
+                                budget_exhausted = True
+                                has_more = True
+                                break
+                    break
+
+                quotas = self._allocate_weighted_quotas(rem_total, active_kinds, eff_weights)
+                next_active: list[str] = []
+                round_progress = False
+                for idx, kind in enumerate(active_kinds):
+                    if embed_error is not None:
+                        break
+                    cur_rem = max(0, int(total_limit) - total_indexed)
+                    if cur_rem <= 0:
+                        next_active.extend(active_kinds[idx:])
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        next_active.extend(active_kinds[idx:])
+                        break
+                    is_sole_remaining = (idx == len(active_kinds) - 1) and not next_active
+                    slice_cap = cur_rem if is_sole_remaining else min(cur_rem, quotas.get(kind, 0))
+                    if slice_cap <= 0:
+                        next_active.append(kind)
+                        continue
+                    remaining_peers = len(active_kinds) - idx - 1
+                    if deadline is None or (remaining_peers == 0 and not next_active):
+                        slice_deadline = deadline
+                        is_global = True
+                    else:
+                        now_m = time.monotonic()
+                        rem_t = max(0.0, deadline - now_m)
+                        rem_w_sum = sum(
+                            max(0.0, float(eff_weights.get(k, 1.0)))
+                            for k in active_kinds[idx:]
+                        )
+                        kind_w = max(0.0, float(eff_weights.get(kind, 1.0)))
+                        share_frac = (
+                            kind_w / rem_w_sum
+                            if rem_w_sum > 0.0
+                            else 1.0 / max(1, len(active_kinds) - idx)
+                        )
+                        slice_deadline = min(deadline, now_m + rem_t * share_frac)
+                        is_global = slice_deadline >= deadline - 1e-6
+
+                    n_idx, n_touch, kind_more, hit_global = _run_kind_slice(
+                        kind,
+                        slice_cap,
+                        slice_deadline,
+                        is_global_deadline=is_global,
+                    )
+                    if n_idx > 0 or n_touch > 0:
+                        round_progress = True
+                    if kind_more:
+                        next_active.append(kind)
+                        has_more = True
+                    if hit_global:
+                        hit_global_stop = True
+                        next_active.extend(active_kinds[idx + 1 :])
+                        break
+
+                if not next_active or hit_global_stop:
+                    break
+                if not round_progress:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        budget_exhausted = True
+                        has_more = True
+                    break
+                active_kinds = next_active
 
         status = (
             "unavailable"
@@ -9450,12 +9778,16 @@ class HubStore:
         batch_size: int = 32,
         agent: bool = True,
         cleanup_stale_models: bool = True,
+        kind_weights: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Safely index a bounded incremental batch of eligible shareable items into `semantic_vectors`.
 
         Designed for background/post-Dream operation:
         - Strictly enforces `privacy_tier == 'shareable'`, non-deleted, non-expired `valid_until`,
           and `rm_voice_allowed` eligibility when `agent=True`.
+        - When indexing multiple kinds under a shared `limit`, drains `memory` first and then
+          interleaves remaining kinds proportionally (`episode: 0.45`, `raw: 0.55` by default,
+          overridable via `kind_weights`) with automatic work-stealing rollover when a kind drains early.
         - Stratifies `episode` and `raw` selection round-robin across knowledge-rich sources
           (skipping `<24`-char stubs while richer content exists) so partial indexes stay balanced.
         - Performs bounded lock-safe cleanup of superseded embedding model rows (`model != active`).
@@ -9475,6 +9807,7 @@ class HubStore:
             time_budget_s=max(0.0, float(time_budget_s)),
             fail_open_on_embed_error=True,
             cleanup_stale_models=cleanup_stale_models,
+            kind_weights=kind_weights,
         )
 
     def _invalidate_semantic_cache(self) -> None:
@@ -15595,6 +15928,78 @@ class HubStore:
         }
         return result, search_meta
 
+    @staticmethod
+    def _build_project_work_events_query(
+        conn: sqlite3.Connection,
+        slug: str,
+        *,
+        agent: bool = True,
+        limit: int = 120,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Build the index-backed project work-lifecycle query without `idx_raw_privacy_time` scans."""
+        work_pred = (
+            "((source >= 'dev.' AND source < 'dev/') "
+            "OR (source >= 'tasks.' AND source < 'tasks/') "
+            "OR (source >= 'work.' AND source < 'work/'))"
+        )
+        work_scope = (
+            raw_scope_sql()
+            if agent
+            else "source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'"
+        )
+        has_work_idx = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_raw_work_lifecycle_proj_time'"
+            ).fetchone()
+            is not None
+        )
+        if has_work_idx:
+            sql = f"""SELECT id, source, kind, title, t_start, valid_until, locator, event_json
+                FROM raw_events
+                WHERE deleted = 0
+                  AND project = ?
+                  AND project IS NOT NULL
+                  AND {work_pred}
+                  AND {work_scope}
+                ORDER BY t_start DESC, id DESC
+                LIMIT ?"""
+            return sql, (slug, int(limit))
+        has_agent_stats_idx = (
+            agent
+            and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_raw_project_active_agent_stats'"
+            ).fetchone()
+            is not None
+        )
+        if has_agent_stats_idx:
+            branches = []
+            params: list[Any] = []
+            for lo, hi in (("dev.", "dev/"), ("tasks.", "tasks/"), ("work.", "work/")):
+                branches.append(
+                    "SELECT id, source, kind, title, t_start, valid_until, locator, event_json "
+                    "FROM raw_events "
+                    "WHERE deleted = 0 AND project = ? AND project IS NOT NULL "
+                    "AND privacy_tier IN ('shareable', 'redacted') "
+                    "AND source >= ? AND source < ?"
+                )
+                params.extend((slug, lo, hi))
+            sql = (
+                f"SELECT * FROM ({' UNION ALL '.join(branches)}) "
+                "ORDER BY t_start DESC, id DESC LIMIT ?"
+            )
+            params.append(int(limit))
+            return sql, tuple(params)
+        sql = f"""SELECT id, source, kind, title, t_start, valid_until, locator, event_json
+            FROM raw_events
+            WHERE deleted = 0
+              AND project = ?
+              AND project IS NOT NULL
+              AND {work_pred}
+              AND {work_scope}
+            ORDER BY t_start DESC, id DESC
+            LIMIT ?"""
+        return sql, (slug, int(limit))
+
     def get_project_state(
         self,
         project: str,
@@ -15662,25 +16067,13 @@ class HubStore:
 
         work_events: list[dict[str, Any]] = []
         with self._tx(False) as conn:
-            work_scope = (
-                raw_scope_sql()
-                if agent
-                else "source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'"
-            )
-            w_rows = conn.execute(
-                f"""SELECT id, source, kind, title, t_start, valid_until, locator, event_json
-                    FROM raw_events
-                    WHERE deleted = 0
-                      AND project = ?
-                      AND (source LIKE 'dev.%' OR source LIKE 'tasks.%' OR source LIKE 'work.%')
-                      AND {work_scope}
-                      AND (event_json IS NULL OR json_valid(event_json))
-                    ORDER BY t_start DESC, id DESC
-                    LIMIT 120""",
-                (slug,),
-            ).fetchall()
+            w_sql, w_params = self._build_project_work_events_query(conn, slug, agent=agent)
+            w_rows = conn.execute(w_sql, w_params).fetchall()
             for r in w_rows:
-                ev_obj = json.loads(r["event_json"]) if r["event_json"] else {}
+                try:
+                    ev_obj = json.loads(r["event_json"]) if r["event_json"] else {}
+                except (TypeError, ValueError, RecursionError):
+                    continue
                 title_val = str(r["title"] or "")
                 loc_val = str(r["locator"] or "") or None
                 if agent:

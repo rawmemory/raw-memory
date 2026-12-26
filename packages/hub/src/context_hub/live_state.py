@@ -252,16 +252,25 @@ def _scope(
         "project": project,
     }
     has_ttl = any(col[1] == "valid_until" for col in conn.execute("PRAGMA table_info(raw_events)"))
-    allowed = (
+    base_allowed = (
         raw_scope_sql() if agent else "source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'"
     )
-    if project:
-        allowed += " AND project=:project"
     legacy = "valid_until IS NULL AND " if has_ttl else ""
+    cal_range = "(source >= 'calendar.' AND source < 'calendar/')"
+    mtg_idx_pred = (
+        "((source >= 'calendar.' AND source < 'calendar/') "
+        "OR (source >= 'meetings.' AND source < 'meetings/'))"
+    )
+    work_idx_pred = (
+        "((source >= 'dev.' AND source < 'dev/') "
+        "OR (source >= 'tasks.' AND source < 'tasks/') "
+        "OR (source >= 'work.' AND source < 'work/'))"
+    )
 
     # Pull only the ranking fields. The snippet, title and locator are read for
     # the final page only. Neither health nor ranking needs unbounded bodies.
-    def rows(condition: str, expiry: str) -> str:
+    def rows(condition: str, expiry: str, *, project_filter: str = "") -> str:
+        allowed_sql = base_allowed + project_filter
         return f"""
             SELECT id,source,kind,t_start,updated_at,{expiry} AS deadline,
                 CASE
@@ -287,25 +296,44 @@ def _scope(
                     ELSE LOWER(COALESCE(TRIM(json_extract(event_json,'$.context.work_lifecycle')),''))
                 END AS work_lifecycle
             FROM raw_events
-            WHERE deleted=0 AND {condition} AND {allowed}
-              AND (source NOT LIKE 'calendar.%' OR kind IN {_TASK_KINDS} OR t_start<=:horizon)
+            WHERE deleted=0 AND {condition} AND {allowed_sql}
+              AND (NOT {cal_range} OR kind IN {_TASK_KINDS} OR t_start<=:horizon)
               AND (source!='dev.github' OR kind IN {_WORK_KINDS})
               AND (event_json IS NULL OR json_valid(event_json))
         """
 
     fallback = """CAST(COALESCE(json_extract(event_json,'$.valid_until'),
                        json_extract(event_json,'$.context.valid_until')) AS INTEGER)"""
+    # Use `+project=:project` on globally tiny partial-index branches (`idx_raw_valid_until`,
+    # `idx_raw_meeting_time`) so SQLite never scans a 70k-row project index, while keeping
+    # unmodified `project=:project AND project IS NOT NULL` on the work-lifecycle branch so
+    # SQLite seeks `idx_raw_work_lifecycle_proj_time` directly.
+    post_project = " AND +project=:project" if project else ""
+    work_project = " AND project=:project AND project IS NOT NULL" if project else ""
+    gh_cond = (
+        f"{legacy}{work_idx_pred} AND source='dev.github' AND t_start>=:gh_start"
+        if project
+        else f"{legacy}source='dev.github' AND t_start>=:gh_start"
+    )
     ranges = [
         rows(
             legacy
-            + f"source LIKE 'calendar.%' AND kind NOT IN {_TASK_KINDS}"
+            + f"{mtg_idx_pred} AND {cal_range} AND kind NOT IN {_TASK_KINDS}"
             + " AND t_start BETWEEN :calendar_start AND :horizon AND t_end>:now",
             fallback,
+            project_filter=post_project,
         ),
-        rows(legacy + "source='dev.github' AND t_start>=:gh_start", fallback),
+        rows(gh_cond, fallback, project_filter=work_project),
     ]
     if has_ttl:
-        ranges.insert(0, rows("valid_until IS NOT NULL AND valid_until>:now", "valid_until"))
+        ranges.insert(
+            0,
+            rows(
+                "valid_until IS NOT NULL AND valid_until>:now",
+                "valid_until",
+                project_filter=post_project,
+            ),
+        )
     return (
         f"""WITH candidates AS ({" UNION ALL ".join(ranges)}),
         active AS (
@@ -331,7 +359,9 @@ def brief_rows(
         match = """AND rm_brief_match(:query, r.title,
             CASE WHEN COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0
                  THEN r.project END)"""
-    work = """((a.source LIKE 'work.%' OR a.source LIKE 'dev.%' OR a.source LIKE 'tasks.%')
+    work = """(((a.source >= 'work.' AND a.source < 'work/')
+        OR (a.source >= 'dev.' AND a.source < 'dev/')
+        OR (a.source >= 'tasks.' AND a.source < 'tasks/'))
         AND a.t_start<=:now AND (
             (a.kind IN ('workflow_run','ci_run')
                 AND LOWER(json_extract(r.event_json,'$.context.conclusion'))
@@ -381,12 +411,12 @@ def brief_rows(
           AND (a.state NOT IN {_FINISHED}
                OR (a.kind IN ('workflow_run','ci_run') AND a.state='completed'))
           AND (
-            (a.source LIKE 'calendar.%' AND a.kind='calendar_event' AND a.t_start<:horizon
+            ((a.source >= 'calendar.' AND a.source < 'calendar/') AND a.kind='calendar_event' AND a.t_start<:horizon
                 AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_type'),'')) NOT IN ('holiday','birthday')
                 AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_kind'),'')) NOT IN ('holiday','birthday')
                 AND COALESCE(json_extract(r.event_json,'$.context.start_inferred'),0)=0
                 AND (a.t_start>:now OR r.t_end>:now))
-            OR (a.kind IN ('reminder','task') AND (a.source LIKE 'calendar.%' OR a.source LIKE 'tasks.%')
+            OR (a.kind IN ('reminder','task') AND ((a.source >= 'calendar.' AND a.source < 'calendar/') OR (a.source >= 'tasks.' AND a.source < 'tasks/'))
                 AND COALESCE(json_extract(r.event_json,'$.context.has_due_date'),-1)!=0
                 AND (json_extract(r.event_json,'$.context.has_due_date')=1
                     OR (r.t_end IS NOT NULL AND (
@@ -438,9 +468,9 @@ def active_page(
     args["limit"] = min(50, max(1, int(limit)))
     sql += f""", ranked AS (
         SELECT *, CASE
-            WHEN source LIKE 'calendar.%' AND kind NOT IN {_TASK_KINDS} AND t_start<=:soon THEN 0
+            WHEN (source >= 'calendar.' AND source < 'calendar/') AND kind NOT IN {_TASK_KINDS} AND t_start<=:soon THEN 0
             WHEN deadline<=:soon THEN 1
-            WHEN source LIKE 'calendar.%' AND kind NOT IN {_TASK_KINDS} THEN 2
+            WHEN (source >= 'calendar.' AND source < 'calendar/') AND kind NOT IN {_TASK_KINDS} THEN 2
             WHEN deadline IS NOT NULL THEN 3
             ELSE 4 END AS priority
         FROM active
@@ -451,7 +481,7 @@ def active_page(
     )
     SELECT r.id,r.source,r.kind,r.project,r.title,substr(r.body_text,1,240) AS snippet,
            r.t_start,r.t_end,p.deadline AS valid_until,r.locator,r.privacy_tier,
-           COALESCE(NULLIF(p.state,''), CASE WHEN p.source LIKE 'calendar.%' AND p.kind NOT IN {_TASK_KINDS}
+           COALESCE(NULLIF(p.state,''), CASE WHEN (p.source >= 'calendar.' AND p.source < 'calendar/') AND p.kind NOT IN {_TASK_KINDS}
                                             THEN 'upcoming' ELSE 'open' END) AS state,
            NULLIF(p.work_lifecycle,'') AS work_lifecycle
     FROM page p CROSS JOIN raw_events r ON r.id=p.id
