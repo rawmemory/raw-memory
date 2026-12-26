@@ -1288,6 +1288,7 @@ class HubStore:
         if (
             conn.execute(
                 "SELECT 1 FROM context_cursor_key JOIN aggregate_revisions USING(singleton) "
+                "JOIN privacy_rule_revision USING(singleton) "
                 "WHERE singleton = 1 LIMIT 1"
             ).fetchone()
             is None
@@ -1883,6 +1884,17 @@ class HubStore:
         desktop_context.install(conn)
         install_context_changes(conn)
         install_aggregate_changes(conn)
+        # The effective rules can look identical after a restriction was added
+        # and removed between two collector polls. Keep only the change count.
+        conn.execute("""CREATE TABLE IF NOT EXISTS privacy_rule_revision (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL
+        )""")
+        conn.execute("INSERT OR IGNORE INTO privacy_rule_revision VALUES (1, 0)")
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            conn.execute(f"""CREATE TRIGGER IF NOT EXISTS privacy_rules_after_{op.lower()}
+                AFTER {op} ON privacy_rules BEGIN
+                    UPDATE privacy_rule_revision SET revision=revision+1 WHERE singleton=1;
+                END""")
         replay_guards.install(conn)
         return dropped_redundant
 
@@ -2190,6 +2202,16 @@ class HubStore:
     # ------------------------------------------------------------------
     # Privacy Rules
     # ------------------------------------------------------------------
+    def privacy_rules_revision(self) -> int:
+        """Read the transactional generation alongside the current rules."""
+        with self._tx(False) as conn:
+            row = conn.execute(
+                "SELECT revision FROM privacy_rule_revision WHERE singleton=1"
+            ).fetchone()
+            if row is None:
+                raise HubStoreError("Privacy rules revision unavailable", 503)
+            return int(row[0])
+
     def list_privacy_rules(self) -> list[dict[str, Any]]:
         with self._tx(False) as conn:
             rows = conn.execute(
