@@ -299,13 +299,17 @@ it('commits queue revocation before history maintenance, and serializes concurre
   db[queue]=[{id:'one',batch:batch('private')}];
   db.raw_ai_history_job_v1='damaged';
   let listener!:(msg:unknown,sender:unknown,resolve:(value:unknown)=>void)=>void;
-  const runtime={onMessage:{addListener:(cb:typeof listener)=>{listener=cb;}}};
+  const runtime={
+    id:'synthetic',
+    getURL:(p:string)=>`chrome-extension://synthetic/${p}`,
+    onMessage:{addListener:(cb:typeof listener)=>{listener=cb;}},
+  };
   Object.assign(chrome,{runtime,alarms:{get:async()=>({})}});
   vi.resetModules();
   const history=await import('../src/ai_history_sync');
   const broken=vi.spyOn(history.HistorySync.prototype,'settingsChanged').mockRejectedValue(Error('broken'));
   await import('../src/background');
-  const run=(msg:object)=>new Promise(resolve=>listener(msg,{id:'synthetic'},resolve));
+  const run=(msg:object)=>new Promise(resolve=>listener(msg,{id:'synthetic',url:'chrome-extension://synthetic/popup.html'},resolve));
   try {
     await Promise.all([
       run({type:'SAVE_CONFIG',patch:{aiSites:[]}}),
@@ -360,7 +364,7 @@ it('never lets corrupt AI queue, health, or history checkpoints block opt-out, B
   vi.resetModules();
   await import('../src/background');
   const run = (msg: object) => new Promise<Record<string, unknown>>(resolve =>
-    listener(msg, { id: 'synthetic' }, v => resolve(v as Record<string, unknown>)),
+    listener(msg, { id: 'synthetic', url: 'chrome-extension://synthetic/popup.html' }, v => resolve(v as Record<string, unknown>)),
   );
 
   // 1. Disabling collection must succeed even with corrupt queue, health, and history checkpoints.

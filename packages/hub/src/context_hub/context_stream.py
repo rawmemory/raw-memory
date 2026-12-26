@@ -41,8 +41,14 @@ def tool_activity(kind: str, context: dict[str, Any]) -> bool:
 
 
 def _eligible(at: int, alias: str = "r") -> str:
+    scope_sql = raw_scope_sql(alias, at_ms=at)
+    # Keep unary `+` on privacy_tier so SQLite never selects `idx_raw_privacy_time`
+    # and temp-sorts the full corpus for `ORDER BY r.t_start, r.id LIMIT ...` scans.
+    bare_tier = f"{alias}.privacy_tier IN ('shareable','redacted')"
+    if bare_tier in scope_sql and f"+{bare_tier}" not in scope_sql:
+        scope_sql = scope_sql.replace(bare_tier, f"+{bare_tier}", 1)
     return (
-        f"{alias}.deleted=0 AND {raw_scope_sql(alias, at_ms=at)} AND "
+        f"{alias}.deleted=0 AND {scope_sql} AND "
         f"(CASE WHEN {alias}.source='voice' THEN rm_voice_allowed({alias}.event_json,"
         f"{alias}.body_text,{alias}.privacy_tier)>=2 ELSE 1 END)"
     )
@@ -134,8 +140,11 @@ class Scope:
             return digest(CHAT_VIEW, TOOL_VIEW, asdict(self))
         return digest(asdict(self))
 
-    def predicate(self, old: bool = False) -> tuple[str, list[Any]]:
-        start = "c.old_start" if old else "r.t_start"
+    def predicate(self, old: bool = False, *, steer_session: bool = False) -> tuple[str, list[Any]]:
+        use_session_idx = bool(
+            steer_session and not old and self.source is not None and self.session_id is not None
+        )
+        start = "c.old_start" if old else ("+r.t_start" if use_session_idx else "r.t_start")
         filters = [f"{start}>=?"]
         args: list[Any] = [self.since_ms]
         if self.until_ms is not None:
@@ -380,11 +389,13 @@ class RawContext:
         scope = self._checked_scope(scope, limit, excerpt)
         with self.store.read_snapshot() as conn:
             now = now_ms()
-            query, params = scope.predicate()
+            steer_session = scope.source is not None and scope.session_id is not None
+            query, params = scope.predicate(steer_session=steer_session)
+            t_col = "+r.t_start" if steer_session else "r.t_start"
             rows = conn.execute(
                 f"""SELECT r.* FROM raw_events r
-                    WHERE {query} AND r.t_start<=? AND {_eligible(now)}
-                    ORDER BY r.t_start DESC, r.id DESC LIMIT ?""",
+                    WHERE {query} AND {t_col}<=? AND {_eligible(now)}
+                    ORDER BY {t_col} DESC, r.id DESC LIMIT ?""",
                 [*params, now, limit + 1],
             ).fetchall()
             records = []
@@ -434,13 +445,18 @@ class RawContext:
             records: list[dict[str, Any]] = []
             removals: list[str] = []
             if phase == "initial":
+                steer_session = scope.source is not None and scope.session_id is not None
+                init_query, init_params = (
+                    scope.predicate(steer_session=True) if steer_session else (query, list(params))
+                )
+                t_col = "+r.t_start" if steer_session else "r.t_start"
                 if "last" in state:
-                    query += " AND (r.t_start,r.id)>(?,?)"
-                    params.extend([state["last"][0], internal_id(conn, state["last"][1])])
+                    init_query += f" AND ({t_col},r.id)>(?,?)"
+                    init_params.extend([state["last"][0], internal_id(conn, state["last"][1])])
                 rows = conn.execute(
                     f"""SELECT r.* FROM raw_events r
-                    WHERE {query} AND {eligible} ORDER BY r.t_start,r.id LIMIT ?""",
-                    [*params, limit + 1],
+                    WHERE {init_query} AND {eligible} ORDER BY {t_col},r.id LIMIT ?""",
+                    [*init_params, limit + 1],
                 ).fetchall()
                 more = len(rows) > limit
                 for row in rows[:limit]:

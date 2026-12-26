@@ -578,7 +578,13 @@ describe('P1-9: Loopback hubUrl enforcement, redirect/credentials guards, deskto
         return new Response(JSON.stringify({ items: [] }), { status: 200 });
       }),
     );
-    await env.dispatchMessage({ type: 'GET_RELATED', url: 'https://docs.example.org/spec' });
+    const relTabSender: chrome.runtime.MessageSender = {
+      id: 'test-ext-id',
+      frameId: 0,
+      url: 'https://docs.example.org/spec',
+      tab: { id: 12, windowId: 1, active: true, incognito: false, url: 'https://docs.example.org/spec' } as chrome.tabs.Tab,
+    };
+    await env.dispatchMessage({ type: 'GET_RELATED', url: 'https://docs.example.org/spec' }, relTabSender);
     expect(relCalls.length).toBeGreaterThanOrEqual(2);
     for (const c of relCalls) {
       expect(c.init).toMatchObject({ redirect: 'error', credentials: 'omit' });

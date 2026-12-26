@@ -50,9 +50,10 @@ await Promise.all([
 
 if (store) {
   const local = JSON.parse(readFileSync(resolve(root, 'manifest.json'), 'utf8'));
-  const { content_scripts, ...common } = local;
+  const { content_scripts, background, ...common } = local;
   const manifest = {
     ...common,
+    background: { service_worker: background?.service_worker ?? 'background.js' },
     minimum_chrome_version: '120',
     incognito: 'not_allowed',
     permissions: ['storage', 'scripting', 'idle', 'alarms', 'contextMenus'],

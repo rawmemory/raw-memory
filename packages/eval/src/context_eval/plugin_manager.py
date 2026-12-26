@@ -77,6 +77,7 @@ DEFAULT_PLUGIN_SYNC_COOLDOWN_S = 900.0  # 15 minutes
 DAEMON_RESTART_BACKOFF_SCHEDULE_S: tuple[float, ...] = (0.0, 60.0, 180.0, 600.0, 900.0)
 DAEMON_RESTART_WINDOW_S = 3600.0
 DAEMON_HEALTHY_RESET_S = 300.0
+PLUGIN_LOG_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB active + single .1 backup (<= 8 MiB total)
 
 ACTIVE_CORE_NAMESPACES = frozenset(
     {"browser", "clipboard", "window", "ai_chat", "voice", "vault", "notes.manual"}
@@ -846,6 +847,8 @@ class PluginManager:
         self._action_locks: dict[str, threading.Lock] = {}
         self._daemon_locks_guard = threading.Lock()
         self._daemon_locks: dict[str, threading.RLock] = {}
+        self._log_locks_guard = threading.Lock()
+        self._log_locks: dict[str, threading.Lock] = {}
         self._scheduler_lock = threading.Lock()
         self._scheduler_stop: threading.Event | None = None
         self._scheduler_thread: threading.Thread | None = None
@@ -874,6 +877,14 @@ class PluginManager:
             if lock is None:
                 lock = threading.RLock()
                 self._daemon_locks[plugin_id] = lock
+            return lock
+
+    def _log_lock(self, plugin_id: str) -> threading.Lock:
+        with self._log_locks_guard:
+            lock = self._log_locks.get(plugin_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._log_locks[plugin_id] = lock
             return lock
 
     def _load_state(self) -> dict[str, Any]:
@@ -1127,14 +1138,181 @@ class PluginManager:
             self._save_state(state)
             return clean_record
 
-    def _append_plugin_log(self, plugin_id: str, message: str) -> None:
+    def _assert_safe_plugin_log_paths(self, plugin_id: str) -> tuple[Path, Path]:
+        if self.logs_dir.is_symlink():
+            raise OSError(f"Refusing symlink logs directory: {self.logs_dir}")
+        log_path = self._log_file(plugin_id)
+        backup_path = log_path.with_name(f"{log_path.name}.1")
+        if log_path.is_symlink():
+            raise OSError(f"Refusing symlink plugin log file: {log_path.name}")
+        try:
+            bst = backup_path.lstat()
+            if stat.S_ISLNK(bst.st_mode) or not stat.S_ISREG(bst.st_mode):
+                raise OSError(f"Refusing unsafe plugin backup log file: {backup_path.name}")
+        except FileNotFoundError:
+            pass
+        return log_path, backup_path
+
+    @staticmethod
+    def _copy_fd_tail_to_backup(
+        src_fd: int,
+        total_size: int,
+        max_bytes: int,
+        backup_path: Path,
+    ) -> None:
+        """Copy up to the newest `max_bytes` from `src_fd` into `backup_path` atomically (mode 0o600)."""
+        copy_len = min(max(0, int(total_size)), max(1, int(max_bytes)))
+        start_offset = max(0, int(total_size) - copy_len)
+        os.lseek(src_fd, start_offset, os.SEEK_SET)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{backup_path.name}.",
+            suffix=".tmp",
+            dir=str(backup_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                remaining = copy_len
+                while remaining > 0:
+                    chunk = os.read(src_fd, min(65536, remaining))
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    written = 0
+                    while written < len(chunk):
+                        written += os.write(tmp_fd, view[written:])
+                    remaining -= len(chunk)
+                with contextlib.suppress(OSError):
+                    os.fchmod(tmp_fd, 0o600)
+                os.fsync(tmp_fd)
+            finally:
+                os.close(tmp_fd)
+            try:
+                bst = backup_path.lstat()
+                if stat.S_ISLNK(bst.st_mode) or not stat.S_ISREG(bst.st_mode):
+                    raise OSError(f"Refusing unsafe plugin backup log file: {backup_path.name}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_path, backup_path)
+            with contextlib.suppress(OSError):
+                os.chmod(backup_path, 0o600)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _rotate_plugin_log_locked(
+        self,
+        plugin_id: str,
+        *,
+        max_bytes: int | None = None,
+        copy_truncate: bool | None = None,
+    ) -> bool:
+        limit = max(1, int(PLUGIN_LOG_MAX_BYTES if max_bytes is None else max_bytes))
+        log_path, backup_path = self._assert_safe_plugin_log_paths(plugin_id)
+        try:
+            st = log_path.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular plugin log file: {log_path.name}")
+        if st.st_size < limit:
+            return False
+
+        if copy_truncate is None:
+            _, daemon_alive = self.read_daemon_pid_fast(plugin_id)
+            use_copy_truncate = daemon_alive
+        else:
+            use_copy_truncate = bool(copy_truncate)
+
+        if use_copy_truncate:
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(log_path), flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise OSError(f"Refusing non-regular plugin log file: {log_path.name}")
+                if fst.st_size < limit:
+                    return False
+                self._copy_fd_tail_to_backup(fd, fst.st_size, limit, backup_path)
+                os.ftruncate(fd, 0)
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+                return True
+            finally:
+                os.close(fd)
+
+        # No daemon holds an open FD: cap giant legacy files to `limit` or rename atomically.
+        if st.st_size > limit * 2:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(log_path), flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise OSError(f"Refusing non-regular plugin log file: {log_path.name}")
+                self._copy_fd_tail_to_backup(fd, fst.st_size, limit, backup_path)
+            finally:
+                os.close(fd)
+            if log_path.is_symlink():
+                raise OSError(f"Refusing symlink plugin log file: {log_path.name}")
+            log_path.unlink(missing_ok=True)
+            return True
+
+        os.replace(log_path, backup_path)
         with contextlib.suppress(OSError):
-            self.logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(backup_path, 0o600)
+        return True
+
+    def rotate_plugin_log_if_needed(
+        self,
+        plugin_id: str,
+        *,
+        max_bytes: int | None = None,
+        copy_truncate: bool | None = None,
+    ) -> bool:
+        """Rotate `plugin_<id>.log` to `.1` (0o600, symlink-refusing) when size >= `max_bytes`."""
+        with self._log_lock(plugin_id):
+            return self._rotate_plugin_log_locked(
+                plugin_id,
+                max_bytes=max_bytes,
+                copy_truncate=copy_truncate,
+            )
+
+    def _open_plugin_log_append_locked(
+        self,
+        plugin_id: str,
+        *,
+        max_bytes: int | None = None,
+        copy_truncate: bool | None = None,
+    ) -> Any:
+        if self.logs_dir.is_symlink():
+            raise OSError(f"Refusing symlink logs directory: {self.logs_dir}")
+        self.logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._rotate_plugin_log_locked(
+            plugin_id,
+            max_bytes=max_bytes,
+            copy_truncate=copy_truncate,
+        )
+        log_path, _ = self._assert_safe_plugin_log_paths(plugin_id)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(log_path), flags, 0o600)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"Refusing non-regular plugin log file: {log_path.name}")
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            return os.fdopen(fd, "a", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _append_plugin_log(self, plugin_id: str, message: str) -> None:
+        with contextlib.suppress(OSError, ValueError), self._log_lock(plugin_id):
             ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             clean = message.replace("\r", " ").strip()
             if len(clean) > 1200:
                 clean = clean[:1200] + "..."
-            with self._log_file(plugin_id).open("a", encoding="utf-8") as fh:
+            with self._open_plugin_log_append_locked(plugin_id, copy_truncate=None) as fh:
                 fh.write(f"[{ts}] {clean}\n")
 
     def resolve_state_dir(self, plugin_id: str, *, create: bool = True) -> Path:
@@ -1313,6 +1491,8 @@ class PluginManager:
         return parsed if isinstance(parsed, dict) else None
 
     def _log_file(self, plugin_id: str) -> Path:
+        if not PLUGIN_ID_RE.match(plugin_id):
+            raise ValueError(f"Invalid plugin id: {plugin_id}")
         return self.logs_dir / f"plugin_{plugin_id}.log"
 
     def read_daemon_pid_fast(self, plugin_id: str) -> tuple[int | None, bool]:
@@ -1408,6 +1588,8 @@ class PluginManager:
                 raise ValueError(f"Plugin '{plugin_id}' does not declare a background daemon")
             st = self.daemon_status(plugin_id)
             if st["running"]:
+                with contextlib.suppress(OSError):
+                    self.rotate_plugin_log_if_needed(plugin_id, copy_truncate=True)
                 if record_desired:
                     self._set_daemon_desired(plugin_id, True)
                     self._reset_daemon_backoff(plugin_id)
@@ -1430,7 +1612,6 @@ class PluginManager:
                     f"Plugin daemon executable not found: {cmd[0]} (build or install plugin binary first)"
                 )
 
-            log_path = self._log_file(plugin_id)
             env = build_sanitized_plugin_env(
                 data_dir=self.root,
                 workbench_url=workbench_url,
@@ -1440,7 +1621,10 @@ class PluginManager:
                 plugin_privacy=self.get_effective_privacy(manifest),
                 passthrough_keys=manifest.env_passthrough,
             )
-            with log_path.open("a", encoding="utf-8") as log_fh:
+            with self._log_lock(plugin_id), self._open_plugin_log_append_locked(
+                plugin_id,
+                copy_truncate=False,
+            ) as log_fh:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(pdir),
@@ -1842,6 +2026,8 @@ class PluginManager:
                     continue
                 st = self.daemon_status(manifest.id)
                 if st.get("running"):
+                    with contextlib.suppress(OSError):
+                        self.rotate_plugin_log_if_needed(manifest.id, copy_truncate=True)
                     with self._daemon_supervision_lock:
                         sup = self._daemon_supervision.get(manifest.id)
                         if (
@@ -2170,7 +2356,19 @@ class PluginManager:
     @staticmethod
     def _read_log_tail(path: Path, *, max_lines: int = 25, max_bytes: int = 16384) -> str:
         try:
-            with path.open("rb") as fh:
+            if path.is_symlink():
+                return ""
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path), flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    return ""
+                fh = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
                 fh.seek(0, os.SEEK_END)
                 size = fh.tell()
                 if size <= 0:

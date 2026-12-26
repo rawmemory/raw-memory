@@ -53,10 +53,11 @@
     },
     {
       "matches": [
-        "https://chatgpt.com/*",
+        "https://chatgpt.com/*", "https://chat.openai.com/*",
         "https://www.doubao.com/*", "https://doubao.com/*",
-        "https://www.kimi.com/*", "https://kimi.com/*",
-        "https://www.qianwen.com/*", "https://qianwen.com/*"
+        "https://www.kimi.com/*", "https://kimi.com/*", "https://kimi.moonshot.cn/*",
+        "https://www.qianwen.com/*", "https://qianwen.com/*",
+        "https://tongyi.aliyun.com/*", "https://chat.qwen.ai/*"
       ],
       "js": ["ai_metadata_main.js"],
       "world": "MAIN",
