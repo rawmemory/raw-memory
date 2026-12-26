@@ -1189,6 +1189,8 @@ class KnowledgeCardStore:
                     "turn_index": ctx.get("turn_index") if ctx.get("turn_index") is not None else idx,
                     "project": (str(r["project"] or "").strip() or None),
                     "privacy_tier": str(r["privacy_tier"] or "shareable"),
+                    "device_bound": not ev_obj or not isinstance(ev_obj.get("privacy", {}), dict)
+                    or ev_obj.get("privacy", {}).get("device_bound", False) is not False,
                     "t_start": int(r["t_start"] or 0),
                     "t_end": int(r["t_end"] or r["t_start"] or 0),
                     "title": title,
@@ -2263,12 +2265,16 @@ class KnowledgeCardStore:
         runner_mode: str,
         timeout_seconds: int = 95,
         allow_local_only: bool = False,
+        device_bound: bool = False,
     ) -> tuple[dict[str, Any] | None, str, int]:
         """Run one headless synthesis call across local/CLI runners with strict local-only loopback safety gate."""
         global _LAST_GOOD_RUNNER
         if runner_mode in {"deterministic", "manual"}:
             return None, "", 0
         dream_cfg = load_dream_config(self.root)
+
+        if device_bound and runner_mode == "openai_compat" and not _private_model_route(runner_mode, dream_cfg):
+            return None, "privacy_blocked", 0
 
         # Hard Local-Only Safety Gate (mirrors dream_runner._private_model_route):
         # NEVER send local_only contexts to remote cloud `tier == "cli"` runners.
@@ -2549,6 +2555,7 @@ class KnowledgeCardStore:
             runner_mode=runner_mode,
             timeout_seconds=95,
             allow_local_only=has_local_only,
+            device_bound=any(e.get("device_bound") for e in events),
         )
         if not parsed:
             return None
@@ -2627,6 +2634,7 @@ class KnowledgeCardStore:
             runner_mode=runner_mode,
             timeout_seconds=115,
             allow_local_only=has_local_only,
+            device_bound=any(ev.get("device_bound") for item in batch_entries for ev in item.get("events") or []),
         )
         if not parsed:
             return {}

@@ -2403,6 +2403,7 @@ def _make_generic_json_caller(
         return _call_oai, f"autodream:openai_compat:{model}"
 
     from .dream_runner import (
+        CLI_RUNNER_ORDER,
         HEADLESS_DREAM_SENTINEL,
         _classify_runner_error,
         _extended_search_path,
@@ -2413,6 +2414,8 @@ def _make_generic_json_caller(
         resolve_cli_model_for_stage,
     )
 
+    if runner_kind not in CLI_RUNNER_ORDER:
+        raise ValueError("Unknown history runner")
     require_cli_connection(store.data_dir, runner_kind)
     exe = _which_cli(runner_kind)
     if not exe:
@@ -3110,11 +3113,14 @@ def run_historical_dream_backfill(
     llm_caller: Callable[[str, str, int], tuple[dict[str, Any], dict[str, int]]] | None = None,
 ) -> dict[str, Any]:
     """Run 3-in-1 Project-Clustered Chronological Map-Reduce + Wiki-v6 Historical AutoDream."""
+    from . import delivery
     from .dream_runner import (
+        VALID_RUNNER_MODES,
         DreamRunLock,
         detect_dream_runners,
         load_dream_config,
         local_calendar_day_bounds_ms,
+        model_input_scope,
     )
 
     if mode not in {"rebuild", "incremental"}:
@@ -3132,7 +3138,6 @@ def run_historical_dream_backfill(
         or max_shards is not None
         or max_episodes is not None
     )
-    full_replacement = mode == "rebuild" and not limited
     if max_shards is not None and max_shards <= 0:
         raise ValueError("max_shards must be positive")
     if max_episodes is not None and max_episodes <= 0:
@@ -3145,13 +3150,24 @@ def run_historical_dream_backfill(
         selected_runner = (runner_override or "custom_caller").strip().lower()
     else:
         req_runner = (runner_override or "").strip().lower()
-        if req_runner:
+        # A preview can carry a label without resolving or launching a runner.
+        if not dry_run and req_runner and req_runner not in VALID_RUNNER_MODES:
+            raise ValueError("Unknown history runner")
+        if req_runner and req_runner != "auto":
             selected_runner = req_runner
         elif dry_run:
             selected_runner = "preview"
         else:
             det = detect_dream_runners(store.data_dir, config=cfg)
             selected_runner = det["active_runner"]
+
+    input_route = "custom" if llm_caller is not None else selected_runner
+    with model_input_scope(input_route, cfg):
+        external = delivery.is_external()
+    # A model with a narrower audience receives an additive slice. It cannot
+    # prune the rest of the library, rewrite profiles or triage other sessions.
+    limited = limited or external
+    full_replacement = mode == "rebuild" and not limited
 
     # Hard security guard: `local_only` data MUST NEVER leave the machine to cloud APIs
     if allow_local_only and not dry_run and llm_caller is None:
@@ -3237,7 +3253,7 @@ def run_historical_dream_backfill(
                         break
 
         prescreen: dict[str, Any] = {}
-        if not store.in_memory and store.db_path.is_file():
+        if not external and not store.in_memory and store.db_path.is_file():
             with contextlib.suppress(Exception):
                 prescreen = run_stage1_prescreen(store.db_path, as_of_date=today_str)
 
@@ -3246,7 +3262,8 @@ def run_historical_dream_backfill(
             for q in ((prescreen.get("project_membership_gate") or {}).get("qualified_projects") or [])
             if q.get("project")
         }
-        existing_profile_slugs = {
+        project_hierarchy = {} if external else store.project_resolver.hierarchy_map()
+        existing_profile_slugs = set() if external else {
             str(pp["project"]).strip().lower()
             for pp in store.list_project_profiles(agent=True)
             if pp.get("project")
@@ -3258,7 +3275,7 @@ def run_historical_dream_backfill(
         )
         # Even a trusted local runner cannot write private inputs into a
         # shareable Markdown card. Keep that data outside the synthesis.
-        include_private = allow_local_only and not file_first
+        include_private = allow_local_only and not file_first and not external
         priv_clause = (
             ""
             if include_private
@@ -3291,11 +3308,11 @@ def run_historical_dream_backfill(
         ev_ts_map: dict[str, int] = {}
         vault_receipts: list[dict[str, Any]] = []
 
-        with store._tx(False) as conn:
+        with model_input_scope(input_route, cfg), store._tx(False) as conn:
             ep_rows = conn.execute(
                 f"""SELECT id, title, project, primary_source, t_start, t_end, status, created_at, privacy_tier, revision
                     FROM episodes
-                    WHERE {where_sql}
+                    WHERE {where_sql} AND {delivery.eligible_episode_sql()}
                     ORDER BY COALESCE(t_start, created_at) ASC, id ASC""",
                 params,
             ).fetchall()
@@ -3412,7 +3429,7 @@ def run_historical_dream_backfill(
                              AND (manual_edited = 1 OR origin = 'manual')
                            ORDER BY updated_at DESC"""
                     ).fetchall()
-                    if preserve_manual
+                    if preserve_manual and not external
                     else []
                 )
                 preserved_manual_list = [
@@ -3509,7 +3526,7 @@ def run_historical_dream_backfill(
             episodes_packed,
             qualified_projects=qualified_proj_set,
             existing_profile_slugs=existing_profile_slugs,
-            resolver_apply_alias=store.project_resolver.apply_alias,
+            resolver_apply_alias=(lambda slug: slug) if external else store.project_resolver.apply_alias,
             max_clusters=24,
         )
 
@@ -3601,7 +3618,7 @@ def run_historical_dream_backfill(
             "outcomes": dict(outcome_counts),
             "communication_fingerprint": prescreen.get("communication_fingerprint") or {},
             "tainted_episodes_repair": tainted_repair_stats,
-            "project_hierarchy": store.project_resolver.hierarchy_map(),
+            "project_hierarchy": project_hierarchy,
             "reconcile_projects": reconcile_stats,
         }
 
@@ -3693,7 +3710,7 @@ def run_historical_dream_backfill(
             if episodes is not None:
                 refs = {s["id"]: revisions[s["id"]] for ep in episodes for s in ep["samples"]}
                 versions = {ep["id"]: episode_revisions[ep["id"]] for ep in episodes}
-            with store._tx() as conn:
+            with model_input_scope(input_route, cfg), store._tx() as conn:
                 check_curation_inputs(conn, evidence=refs, episodes=versions)
                 if episodes is None:
                     history.verify(store, conn)
@@ -4051,7 +4068,7 @@ def run_historical_dream_backfill(
         global_reduce_payload = {
             "as_of_date": today_str,
             "mode": mode,
-            "project_hierarchy": store.project_resolver.hierarchy_map(),
+            "project_hierarchy": project_hierarchy,
             "stage1_prescreen": {
                 "communication_fingerprint": prescreen.get("communication_fingerprint") or {},
                 "channels": prescreen.get("channels") or {},
@@ -4314,7 +4331,7 @@ def run_historical_dream_backfill(
         # Only the database mutation belongs in this short transaction. Never hold
         # a writer lock across model calls, file generation or validation work.
         with store.batch_write():
-            with store._tx(False) as conn:
+            with model_input_scope(input_route, cfg), store._tx(False) as conn:
                 if store.markdown_authority != file_first:
                     raise StaleCurationError("Memory storage changed during inference.")
                 if history:

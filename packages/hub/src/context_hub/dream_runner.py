@@ -37,6 +37,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import delivery
 from .agent_catalog import catalog_entries
 from .atomic_io import (
     atomic_write_json,
@@ -279,6 +280,17 @@ def _private_model_route(kind: str, cfg: dict[str, Any]) -> bool:
     return kind == "openai_compat" and _is_loopback_url(
         str((cfg.get("openai_compat") or {}).get("base_url") or "").strip()
     )
+
+
+def model_input_scope(kind: str, cfg: dict[str, Any]):
+    """External endpoints retain the old audience even after a device agent is connected.
+
+    In auto mode the resolver only selects connected device clients or a
+    configured loopback endpoint. Direct external endpoints require an explicit mode.
+    """
+    if kind in {"openai_compat", "vertex_ai"} and not _private_model_route(kind, cfg):
+        return delivery.external_delivery()
+    return contextlib.nullcontext()
 
 
 class _NoModelRedirect(urllib.request.HTTPRedirectHandler):
@@ -931,7 +943,7 @@ def prepare_daily_dream_brief(
 
     triaged_noise = 0
     preview_skips: list[str] = []
-    if auto_triage_noise:
+    if auto_triage_noise and not delivery.is_external():
         triage_res = store.triage_low_signal_episodes(
             min_age_minutes=15,
             since_ms=window_start_ms,
@@ -951,6 +963,8 @@ def prepare_daily_dream_brief(
             "WHERE ee.episode_id = episodes.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'))"
         )
     )
+    if delivery.is_external():
+        priv_clause += " AND " + delivery.eligible_episode_sql()
     episodes_packed: list[dict[str, Any]] = []
     all_evidence_ids: set[str] = set()
     episode_revisions: dict[str, int] = {}
@@ -1181,7 +1195,8 @@ def prepare_daily_dream_brief(
                 # Never leak the title of a private, screened or deferred segment.
                 ep_title = str(ep["title"] or "")
                 if (
-                    ep["primary_source"] in {"voice", "ai_chat"} or ep["privacy_tier"] == "local_only"
+                    delivery.is_external() or ep["primary_source"] in {"voice", "ai_chat"}
+                    or ep["privacy_tier"] == "local_only"
                     or pending_audio or deferred or any(s.get("agent_questions") for s in samples)
                 ):
                     ep_title = samples[0]["title"]
@@ -4874,19 +4889,20 @@ def run_daily_dream(
         stale_retries_used: int,
     ) -> dict[str, Any]:
         nonlocal brief, run_id, cand_kind
-        brief = prepare_daily_dream_brief(
-            store,
-            target_date=target_date,
-            lookback_hours=int(cfg["lookback_hours"]),
-            max_episodes=int(cfg["max_episodes_per_run"]),
-            auto_triage_noise=bool(cfg["auto_triage_noise"]),
-            allow_local_only=bool(cfg["allow_local_only"]),
-            run_key=run_key,
-            expand_on_empty=(bool(force) or is_first_dream),
-            dry_run=dry_run,
-            save_brief=False,
-            min_episode_idle_minutes=scheduled_idle_minutes,
-        )
+        with model_input_scope(selected_runner, cfg):
+            brief = prepare_daily_dream_brief(
+                store,
+                target_date=target_date,
+                lookback_hours=int(cfg["lookback_hours"]),
+                max_episodes=int(cfg["max_episodes_per_run"]),
+                auto_triage_noise=bool(cfg["auto_triage_noise"]),
+                allow_local_only=bool(cfg["allow_local_only"]),
+                run_key=run_key,
+                expand_on_empty=(bool(force) or is_first_dream),
+                dry_run=dry_run,
+                save_brief=False,
+                min_episode_idle_minutes=scheduled_idle_minutes,
+            )
 
         if dry_run:
             return {

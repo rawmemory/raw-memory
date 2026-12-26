@@ -72,6 +72,7 @@ from .dream_runner import (
     is_capture_privacy_paused,
     is_lock_file_active,
     load_dream_config,
+    model_input_scope,
     require_cli_connection,
     resolve_cli_model_for_stage,
 )
@@ -1062,18 +1063,22 @@ def run_voice_fast_path(
         min(600, int(timeout_seconds or min(int(cfg.get("timeout_seconds") or 180), DEFAULT_TIMEOUT_SECONDS))),
     )
 
-    skip_status, candidates, gate_diag = _evaluate_fast_path_gate(
-        store,
-        cfg=cfg,
-        now=started_ms,
-        force=force,
-        runner_override=runner_override,
-        has_custom_runner=(runner_fn is not None),
-        lookback_hours=lookback_hours,
-        min_interval_seconds=min_interval_seconds,
-        failure_backoff_seconds=failure_backoff_seconds,
-        min_clip_settle_seconds=min_clip_settle_seconds,
-    )
+    mode = (runner_override or "").strip().lower() or str(cfg.get("runner_mode") or "auto")
+    if runner_fn is not None:
+        mode = "custom"
+    with model_input_scope(mode, cfg):
+        skip_status, candidates, gate_diag = _evaluate_fast_path_gate(
+            store,
+            cfg=cfg,
+            now=started_ms,
+            force=force,
+            runner_override=runner_override,
+            has_custom_runner=(runner_fn is not None),
+            lookback_hours=lookback_hours,
+            min_interval_seconds=min_interval_seconds,
+            failure_backoff_seconds=failure_backoff_seconds,
+            min_clip_settle_seconds=min_clip_settle_seconds,
+        )
     if skip_status is not None:
         return {
             "ok": skip_status not in {"locked", "invalid_state_path"},
@@ -1100,17 +1105,18 @@ def run_voice_fast_path(
         ):
             return {"ok": True, "status": "skipped_dream_running", "run_key": run_key}
 
-        brief = _prepare_voice_fast_path_brief(
-            store,
-            candidates,
-            now=started_ms,
-            max_clips=resolved_max_clips,
-            force=force,
-            min_clip_settle_seconds=min_clip_settle_seconds,
-            run_key=run_key,
-            dry_run=dry_run,
-            config_digest=None if force else digest(cfg),
-        )
+        with model_input_scope(mode, cfg):
+            brief = _prepare_voice_fast_path_brief(
+                store,
+                candidates,
+                now=started_ms,
+                max_clips=resolved_max_clips,
+                force=force,
+                min_clip_settle_seconds=min_clip_settle_seconds,
+                run_key=run_key,
+                dry_run=dry_run,
+                config_digest=None if force else digest(cfg),
+            )
         if not brief.get("has_work"):
             return {"ok": True, "status": "skipped_empty", "run_key": run_key, "clips_selected": 0}
 

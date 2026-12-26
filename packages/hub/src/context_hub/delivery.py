@@ -63,6 +63,20 @@ def project_reads(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def eligible_episode_sql() -> str:
+    """Leave device and mixed sessions pending for a connected client.
+
+    An external job must neither disclose episode-level labels nor acknowledge
+    a partial session on behalf of a later device job.
+    """
+    if not is_external():
+        return "1"
+    return (
+        "NOT EXISTS (SELECT 1 FROM episode_events ee JOIN raw_events r ON r.id=ee.raw_id "
+        f"WHERE ee.episode_id=episodes.id AND r.deleted=0 AND NOT {portable_sql('r')})"
+    )
+
+
 def require_scoped_read(conn: sqlite3.Connection) -> None:
     if is_external() and not conn.execute(
         "SELECT 1 FROM sqlite_temp_master WHERE type='view' AND name='raw_events'"
