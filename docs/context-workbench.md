@@ -79,6 +79,18 @@ body is searched, including text beyond 32,000 characters. Only an eligible,
 unambiguous excerpt in the supported range can become a new proposal. Open
 原文 to check longer passages. Use 更新清单 before relying on the task links.
 
+### Offline host check
+
+With the installed POSIX Codex CLI, run
+`uv run --frozen python scripts/smoke_codex_continuation.py`.
+It starts two native threads in a temporary home and an empty workspace.
+An isolated loopback server returns scripted text for the two setup turns
+and the single continuation. The test checks the local Workbench API,
+explicit confirmation, duplicate clicks, the original thread ID, the
+persisted receipt, approval and reopening the inventory without a duplicate.
+It uses no existing login or user sessions. This checks CLI interoperability
+without measuring model quality or the signed-in user experience.
+
 ### Real host, isolated fictional threads
 
 This mode requires a signed-in local Codex CLI and two existing, idle, user-created
@@ -87,6 +99,12 @@ main threads. Create both in the same empty absolute directory
 `POSTER` in `scripts/try_work_inventory.py`. The replies must match the fixture.
 Set `TRIAL/sample.txt` to two newline-separated paths relative to the host
 sessions directory, A first. Secure this directory for the owner only.
+
+The isolated poster trial also accepts `codex exec --thread-source user`
+for these two exact prompts and answers. It checks native thread identity,
+workspace and order before importing. Only the disposable trial treats the
+two scripted prompts as owner requests. Ordinary chat import keeps exec
+turns attributed to automation.
 
 An existing chat collector may pick up these fictional conversations as ordinary
 history. Record the evaluation cutoff before creating sample threads. Identify
@@ -108,8 +126,16 @@ Unknown delivery outcomes require reconciliation. Never retry a pending send.
 
 The regular Workbench uses the persistent board in its hub data directory and
 the real host adapter. The adapter supports text tasks in an isolated read-only
-execution mode. It intentionally disables tools, plugins and hooks. It does not
-authorize editing repositories, publishing, paying or messaging anyone.
+execution mode. It disables shell, image and multi-agent tools, plugins
+and hooks. Unexpected tool use prevents acceptance. It does not authorize
+editing repositories, publishing, paying or messaging anyone.
+
+Pausing Agent access or capture blocks new previews, sends and native thread
+checks. A detected pause invalidates outstanding previews. An interrupted
+request may already have reached the host. Resume access and check the
+receipt before deciding on another attempt. The Workbench keeps existing
+results visible subject to their original permissions. The owner can still
+inspect evidence, take over, cancel or review a returned result.
 
 ### Collecting the originating chat
 
@@ -231,7 +257,7 @@ as well. Viewer access, model access and permission to execute are distinct.
 ```sh
 uv run python scripts/evaluate_work_inventory.py
 uv run pytest tests/test_context_stream.py tests/test_context_audit.py tests/test_raw_rebuild.py
-uv run pytest tests/test_todo_board.py tests/test_todo_dispatch.py tests/test_codex_resume.py tests/test_work_inventory_trial.py
+uv run pytest tests/test_todo_board.py tests/test_todo_dispatch.py tests/test_codex_resume.py tests/test_work_inventory_trial.py tests/test_poster_handoff.py
 make check-all
 ```
 

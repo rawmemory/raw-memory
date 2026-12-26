@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import secrets
 import socket
@@ -216,18 +217,50 @@ def poster_example(folder: Path) -> Handoffs:
         rows = parse_codex_file(path, project="湿地展板")
         if len(rows) != 2:
             raise ValueError("The example has changed")
+        # A signed-in tester can start these two scripted examples with
+        # 'codex exec --thread-source user'. The production collector rightly
+        # treats every exec prompt as automation, never a personal commitment.
+        # Only the exact fictional turns in this disposable fixture can stand
+        # in for an owner, and only after verifying the native main thread.
+        sid = rows[0].context.get("session_id")
+        with path.open("rb") as fp:
+            record = json.loads(fp.readline(1024 * 1024))
+        meta = record.get("payload") if isinstance(record, dict) else None
+        if (
+            not isinstance(meta, dict)
+            or record.get("type") != "session_meta"
+            or not sid
+            or meta.get("id") != sid
+            or meta.get("cwd") != str(workspace)
+            or meta.get("parent_thread_id")
+            or meta.get("agent_path")
+            or meta.get("source") not in ("cli", "desktop", "vscode", "exec")
+            or meta.get("thread_source") not in (None, "user")
+            or not path.name.endswith(f"-{sid}.jsonl")
+        ):
+            raise ValueError("Invalid poster thread identity")
+        scripted = meta.get("source") == "exec" and meta.get("thread_source") == "user"
         for row, role, text in zip(rows, ("user", "assistant"), texts, strict=True):
             if (
                 row.context.get("role") != role
                 or row.content.get("text") != text
                 or row.context.get("cwd") != str(workspace)
-                or row.context.get("origin") != "user"
+                or row.context.get("session_id") != sid
+                or row.context.get("origin") != ("automation" if scripted else "user")
                 or row.context.get("parent_session_id")
+                or row.context.get("is_subagent")
             ):
                 raise ValueError("Cannot use a non-example thread")
+            if scripted:
+                row.context["origin"] = "user"
+                if role == "user":
+                    row.actor = "self"
             row.privacy.tier = "shareable"
             records.append(row)
-    if not records[0].t_start < records[2].t_start:
+    if (
+        records[0].context["session_id"] == records[2].context["session_id"]
+        or not records[0].t_start < records[2].t_start
+    ):
         raise ValueError("Invalid sample sequence")
     hub = HubStore(data)
     with hub.batch_write():

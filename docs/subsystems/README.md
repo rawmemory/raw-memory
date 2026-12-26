@@ -138,6 +138,8 @@ outcome can be reconciled against a matching dispatch marker and exact prompt
 digest, never retried automatically. The collector suppresses the entire marked
 turn, including across incremental tails, to prevent reimporting a derived task.
 Verify with `uv run pytest tests/test_codex_resume.py tests/test_ai_chat*.py`.
+Use `uv run --frozen python scripts/smoke_codex_continuation.py` to check
+the installed CLI against a local scripted provider with disposable threads.
 
 ### Work inventory (REC-313, REC-314)
 
@@ -297,6 +299,15 @@ these before launching prevents stale requests. A durable reservation
 precedes delivery. An ambiguous outcome needs reconciliation or explicit
 owner resolution. No startup, scan, timeout or retry starts a new dispatch.
 
+The Workbench list, detail and target responses expose `dispatch_paused`.
+Agent or capture pause revokes previews and blocks native session access
+with `agent_paused`. Immediately before stdin, the CLI guard rechecks
+the reservation, evidence, cursor and expiry. It also checks for a pause or
+owner takeover while the child is silent and before reading its final trace.
+After transmission, an interrupted request stays unknown until reconciled
+or explicitly resolved by the owner. Previously verified receipts retain
+their normal owner review path.
+
 `todo_receipts.py` keeps returned text under a locked, local-only L0
 receipt. Recheck every premise and the output hash before rendering it.
 Old receipts cannot reopen a task. The CLI adapter checks both the JSON
@@ -304,7 +315,7 @@ event stream and the persisted matching turn. Acceptance, a delivered
 artifact, and owner approval are separate outcomes.
 
 See [the local trial and audit guide](../context-workbench.md). Verify with
-`uv run pytest tests/test_codex_resume.py tests/test_todo_dispatch.py tests/test_todo_board.py tests/test_work_inventory_trial.py`.
+`uv run pytest tests/test_codex_resume.py tests/test_todo_dispatch.py tests/test_todo_board.py tests/test_work_inventory_trial.py tests/test_poster_handoff.py`.
 
 ### Local retrieval benchmarks
 
