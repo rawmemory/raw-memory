@@ -863,6 +863,38 @@ def _discover_extension_dist_path(root: Path | None = None) -> str | None:
     return None
 
 
+def _inventory_by_source_for_sources(
+    conn: sqlite3.Connection,
+    sources: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Targeted covering-index inventory aggregation for a bounded subset of sources (`idx_raw_active_source_time_privacy`)."""
+    out: dict[str, dict[str, Any]] = {}
+    if not sources:
+        return out
+    for idx in range(0, len(sources), 400):
+        chunk = sources[idx : idx + 400]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""SELECT source,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                       SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                       MAX(t_start) AS last_t_start
+                FROM raw_events
+                WHERE deleted = 0 AND source IN ({ph})
+                GROUP BY source""",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            out[str(r["source"])] = {
+                "total": int(r["total"]),
+                "shareable": int(r["shareable"] or 0),
+                "local_only": int(r["local_only"] or 0),
+                "last_t_start": int(r["last_t_start"] or 0),
+            }
+    return out
+
+
 def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if conn is None and not db_path.is_file():
@@ -2331,17 +2363,28 @@ def _schedule_im_sessions_refresh(
 def _discover_im_session_sources(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
     """Return `(string_only_sources, mixed_sources)` among active non-core sources that actually have session_id rows.
 
-    Uses covering index `idx_raw_active_source_health` for source discovery, then O(log N) covering probes on
-    `idx_raw_source_session` so sources with zero `session_id` rows (e.g. notes, calendars, code feeds) are skipped
-    completely and string-only IM sources can seek directly via `> ''` without touching NULL-session rows.
+    Uses a recursive loose index skip-scan on covering index `idx_raw_active_source_time_privacy` (O(K log N)
+    instead of scanning all 850k+ rows), then O(log N) covering probes on `idx_raw_source_session` so sources
+    with zero `session_id` rows (e.g. notes, calendars, code feeds) are skipped completely and string-only IM
+    sources can seek directly via `> ''` without touching NULL-session rows.
     """
     candidates = [
         str(r[0])
         for r in conn.execute(
-            """SELECT DISTINCT source
-               FROM raw_events
-               WHERE deleted = 0
-                 AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"""
+            """WITH RECURSIVE active_sources(src) AS (
+                   SELECT MIN(source) FROM raw_events WHERE deleted = 0
+                   UNION ALL
+                   SELECT (
+                       SELECT MIN(source) FROM raw_events
+                       WHERE deleted = 0 AND source > active_sources.src
+                   )
+                   FROM active_sources
+                   WHERE active_sources.src IS NOT NULL
+               )
+               SELECT src
+               FROM active_sources
+               WHERE src IS NOT NULL
+                 AND src NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')"""
         ).fetchall()
         if r[0]
     ]
@@ -2377,6 +2420,47 @@ def _discover_im_session_sources(conn: sqlite3.Connection) -> tuple[list[str], l
         if has_str:
             str_only.append(src)
     return str_only, mixed
+
+
+def _probe_known_sources_sig(
+    conn: sqlite3.Connection,
+    known_sources: tuple[str, ...],
+) -> tuple[tuple[str, str, int, int, int], ...]:
+    """Covering-index signature over active IM sources (`idx_raw_active_source_health`).
+
+    Includes `(source, privacy_tier, COUNT(*), MAX(created_at), MAX(t_start))` so any insert,
+    soft-delete, or privacy change in a known IM source invalidates immediately with zero scan
+    of core (`ai_chat`, `browser`, etc.) or non-IM plugin rows.
+    """
+    if not known_sources:
+        return ()
+    out: list[tuple[str, str, int, int, int]] = []
+    for idx in range(0, len(known_sources), 400):
+        chunk = known_sources[idx : idx + 400]
+        ph = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""SELECT source,
+                       privacy_tier,
+                       COUNT(*) AS cnt,
+                       COALESCE(MAX(created_at), 0) AS max_created,
+                       COALESCE(MAX(t_start), 0) AS max_t_start
+                FROM raw_events
+                WHERE deleted = 0 AND source IN ({ph})
+                GROUP BY source, privacy_tier
+                ORDER BY source ASC, privacy_tier ASC""",
+            chunk,
+        ).fetchall():
+            out.append(
+                (
+                    str(row[0] or ""),
+                    str(row[1] or ""),
+                    int(row[2] or 0),
+                    int(row[3] or 0),
+                    int(row[4] or 0),
+                )
+            )
+    out.sort()
+    return tuple(out)
 
 
 def _get_im_sessions_by_key(
@@ -2494,6 +2578,66 @@ def _get_im_sessions_by_key(
                     _schedule_im_sessions_refresh(db_path, cache_key, bucket_src)
                 return hit2
 
+            # When global delta fails solely due to core/non-IM churn (e.g. >2k ai_chat burst or a browser
+            # soft-delete/privacy change), verify IM-source-only monotonicity via O(K log N) skip-scan +
+            # covering-index signature so 100k+ IM connector rows are never needlessly rescanned.
+            im_delta_sources: tuple[str, ...] | None = None
+            cur_im_sources_cache: tuple[str, ...] | None = None
+            cur_im_sig_cache: tuple[tuple[str, str, int, int, int], ...] | None = None
+            if delta_base is None and not bucket_src and not force_full_rebuild and inode is not None:
+                with _IM_SESSIONS_CACHE_LOCK:
+                    cached_snap = _IM_SESSIONS_CACHE.get(cache_key)
+                if (
+                    cached_snap is not None
+                    and cached_snap.get("inode") == inode
+                    and cached_snap.get("im_src_sig") is not None
+                    and cur_max_rid >= int(cached_snap.get("max_rid") or 0)
+                ):
+                    prev_im_sources = tuple(cached_snap.get("im_sources") or ())
+                    prev_im_sig = tuple(cached_snap.get("im_src_sig") or ())
+                    prev_max_rid_cached = int(cached_snap.get("max_rid") or 0)
+                    prev_built_at = float(cached_snap.get("built_at") or 0.0)
+                    is_stale_im = (time.monotonic() - prev_built_at) >= _IM_SESSIONS_CACHE_TTL_SEC
+                    cur_str_s, cur_mix_s = _discover_im_session_sources(active_conn)
+                    cur_im_sources_cache = tuple(sorted(set(cur_str_s) | set(cur_mix_s)))
+                    cur_im_sig_cache = _probe_known_sources_sig(active_conn, cur_im_sources_cache)
+                    if cur_im_sources_cache == prev_im_sources and cur_im_sig_cache == prev_im_sig:
+                        by_key_kept = cached_snap["by_key"]
+                        with _IM_SESSIONS_CACHE_LOCK:
+                            _IM_SESSIONS_CACHE[cache_key] = {
+                                **cached_snap,
+                                "active_cnt": cur_active_cnt,
+                                "del_cnt": cur_del_cnt,
+                                "max_rid": cur_max_rid,
+                                "priv_active": cur_priv_active,
+                                "im_sources": cur_im_sources_cache,
+                                "im_src_sig": cur_im_sig_cache,
+                            }
+                        _IM_SESSIONS_BUILD_GEN += 1
+                        if is_stale_im:
+                            _schedule_im_sessions_refresh(db_path, cache_key, bucket_src)
+                        return by_key_kept
+                    prev_im_priv: dict[tuple[str, str], int] = {
+                        (s, pt): cnt for s, pt, cnt, _, _ in prev_im_sig
+                    }
+                    cur_im_priv: dict[tuple[str, str], int] = {
+                        (s, pt): cnt for s, pt, cnt, _, _ in cur_im_sig_cache
+                    }
+                    im_monotonic = all(cur_im_priv.get(k, 0) >= n for k, n in prev_im_priv.items())
+                    im_delta_cnt = sum(cur_im_priv.values()) - sum(prev_im_priv.values())
+                    rid_span = cur_max_rid - prev_max_rid_cached
+                    if (
+                        im_monotonic
+                        and 0 < im_delta_cnt <= _IM_SESSIONS_MAX_DELTA_ROWS
+                        and 0 < rid_span <= 10_000
+                        and cur_im_sources_cache
+                    ):
+                        delta_base = {k: dict(v) for k, v in cached_snap["by_key"].items()}
+                        prev_max_rid = prev_max_rid_cached
+                        built_at = prev_built_at
+                        stale_refresh = is_stale_im
+                        im_delta_sources = cur_im_sources_cache
+
             agg_sql_tmpl = """SELECT json_extract(event_json, '$.context.session_id') AS sid,
                           source,
                           MAX(CASE WHEN connector LIKE '%notification%' THEN json_extract(event_json, '$.context.session_name') END) AS sname_notif,
@@ -2523,15 +2667,22 @@ def _get_im_sessions_by_key(
             if delta_base is not None:
                 # Force INTEGER PRIMARY KEY seek (`rowid > ?`) via `NOT INDEXED`; otherwise SQLite's
                 # planner chooses `SCAN raw_events USING INDEX idx_raw_source_session` across 300k+ rows!
+                if im_delta_sources:
+                    ph_delta = ",".join("?" for _ in im_delta_sources)
+                    delta_where = f"AND source IN ({ph_delta})"
+                    delta_params: list[Any] = [prev_max_rid, *im_delta_sources]
+                else:
+                    delta_where = where_src_delta
+                    delta_params = [prev_max_rid, *params]
                 rows = active_conn.execute(
                     agg_sql_tmpl.format(
                         index_hint="NOT INDEXED",
                         rowid_prefix="rowid > ? AND ",
-                        where_src_clause=where_src_delta,
+                        where_src_clause=delta_where,
                         sid_pred_clause=default_sid_pred,
                         group_by_clause="sid, source",
                     ),
-                    [prev_max_rid, *params],
+                    delta_params,
                 ).fetchall()
                 by_key = delta_base
                 for r in rows:
@@ -2555,6 +2706,7 @@ def _get_im_sessions_by_key(
                     # Resolve active non-core sources with actual session_id values so SQLite uses
                     # `SEARCH raw_events USING INDEX idx_raw_source_session` instead of scanning all 300k+ rows.
                     str_sources, mixed_sources = _discover_im_session_sources(active_conn)
+                    cur_im_sources_cache = tuple(sorted(set(str_sources) | set(mixed_sources)))
                     for chunk_start in range(0, len(str_sources), 400):
                         chunk = str_sources[chunk_start : chunk_start + 400]
                         ph = ",".join("?" for _ in chunk)
@@ -2589,6 +2741,10 @@ def _get_im_sessions_by_key(
                 stale_refresh = False
 
             if inode is not None:
+                if not bucket_src and cur_im_sources_cache is None:
+                    cur_im_sources_cache = tuple(sorted({src for _, src in by_key}))
+                if not bucket_src and cur_im_sig_cache is None:
+                    cur_im_sig_cache = _probe_known_sources_sig(active_conn, cur_im_sources_cache or ())
                 with _IM_SESSIONS_CACHE_LOCK:
                     _IM_SESSIONS_CACHE[cache_key] = {
                         "inode": inode,
@@ -2598,6 +2754,8 @@ def _get_im_sessions_by_key(
                         "priv_active": cur_priv_active,
                         "built_at": built_at,
                         "by_key": by_key,
+                        "im_sources": cur_im_sources_cache or (),
+                        "im_src_sig": cur_im_sig_cache,
                     }
                 _IM_SESSIONS_BUILD_GEN += 1
             if stale_refresh:
@@ -2992,13 +3150,32 @@ def build_channels_and_vault_router(
         "lock": threading.Lock(),
         "scanning": False,
     }
-    # Separate persistent read-only SQLite pools so slow /api/channels/status NEVER blocks /api/menubar/pulse
+    # Separate persistent read-only SQLite pools so slow /api/channels/status NEVER blocks
+    # /api/menubar/pulse or /api/plugins (inventory_ro_db is strictly isolated from IM session rebuilds).
     pulse_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
+        "state_lock": threading.Lock(),
         "conn": None,
         "inode": None,
         "cache_key": None,
         "cache_data": None,
+        "gen": 0,
+        "dirty_sources": set(),
+        "force_full": False,
+    }
+    inventory_ro_db: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "state_lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "cache_data": None,
+        "data_inode": None,
+        "max_rowid": 0,
+        "full_reconciled_at": 0.0,
+        "gen": 0,
+        "dirty_sources": set(),
+        "force_full": False,
     }
     channels_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
@@ -3025,7 +3202,7 @@ def build_channels_and_vault_router(
         "built_at": 0.0,
         "recomputing": False,
         "dirty": False,
-        "ttl_s": 5.0,
+        "ttl_s": 300.0,
     }
     warehouse_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
@@ -3090,6 +3267,7 @@ def build_channels_and_vault_router(
         "ts": 0.0,
         "gen": 0,
         "refreshing": False,
+        "refresh_ev": None,
         "workbench_url": None,
         "data": None,
     }
@@ -3186,6 +3364,62 @@ def build_channels_and_vault_router(
         if invalidate_procs:
             _invalidate_proc_topo_cache()
 
+    def _invalidate_inventory_cache(
+        *,
+        sources: set[str] | None = None,
+        updated_sources: set[str] | None = None,
+        has_updates_or_deletes: bool = True,
+    ) -> None:
+        with inventory_ro_db["state_lock"]:
+            inventory_ro_db["gen"] = int(inventory_ro_db["gen"]) + 1
+            inventory_ro_db["cache_key"] = None
+            if not has_updates_or_deletes:
+                return
+            dirty_set = updated_sources if updated_sources is not None else sources
+            if dirty_set is None:
+                inventory_ro_db["force_full"] = True
+                inventory_ro_db["dirty_sources"].clear()
+            elif dirty_set:
+                inventory_ro_db["dirty_sources"].update(dirty_set)
+
+    def _invalidate_pulse_cache(
+        *,
+        sources: set[str] | None = None,
+        updated_sources: set[str] | None = None,
+        has_updates_or_deletes: bool = True,
+    ) -> None:
+        with pulse_ro_db["state_lock"]:
+            pulse_ro_db["gen"] = int(pulse_ro_db["gen"]) + 1
+            pulse_ro_db["cache_key"] = None
+            if not has_updates_or_deletes:
+                return
+            dirty_set = updated_sources if updated_sources is not None else sources
+            if dirty_set is None:
+                pulse_ro_db["force_full"] = True
+                pulse_ro_db["dirty_sources"].clear()
+            elif dirty_set:
+                pulse_ro_db["dirty_sources"].update(dirty_set)
+
+    def _get_cached_im_sources() -> set[str]:
+        """Return currently known IM session source namespaces from in-memory caches (zero SQLite I/O)."""
+        out: set[str] = set()
+        with known_sessions_ro_db["state_lock"]:
+            kd = known_sessions_ro_db["cache_data"]
+            if isinstance(kd, dict):
+                out.update(src for _, src in kd)
+        db_path = root / "hub.sqlite3"
+        try:
+            ck = (str(db_path.resolve()) if db_path.exists() else str(db_path), "")
+        except OSError:
+            ck = (str(db_path), "")
+        with _IM_SESSIONS_CACHE_LOCK:
+            cached = _IM_SESSIONS_CACHE.get(ck)
+            if isinstance(cached, dict):
+                by_k = cached.get("by_key")
+                if isinstance(by_k, dict):
+                    out.update(src for _, src in by_k)
+        return out
+
     def _invalidate_known_sessions_cache(*, clear_global: bool = True) -> None:
         if clear_global:
             _invalidate_im_sessions_cache(root / "hub.sqlite3")
@@ -3209,6 +3443,8 @@ def build_channels_and_vault_router(
             with channels_ro_db["state_lock"]:
                 channels_ro_db["cache_key"] = None
                 channels_ro_db["inv_key"] = None
+            _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
+            _invalidate_pulse_cache(sources=None, has_updates_or_deletes=True)
         if not keys or "ai_chat" in keys:
             _invalidate_ai_chat_cache(root / "hub.sqlite3")
         _invalidate_context_health_cache()
@@ -3406,15 +3642,10 @@ def build_channels_and_vault_router(
         db_path: Path,
     ) -> tuple[sqlite3.Connection | None, tuple[int, int, int] | None]:
         """Return (persistent read-only connection, (dev, ino, data_version)). Caller MUST hold ro_slot['lock']."""
-        try:
-            st = db_path.stat()
-            inode = (int(st.st_dev), int(st.st_ino))
-        except OSError:
-            if ro_slot["conn"] is not None:
-                with contextlib.suppress(Exception):
-                    ro_slot["conn"].close()
-                ro_slot["conn"] = None
-                ro_slot["inode"] = None
+        def _reset_slot_cache_state() -> None:
+            state_lk = ro_slot.get("state_lock")
+            ctx = state_lk if state_lk is not None else contextlib.nullcontext()
+            with ctx:
                 ro_slot["cache_key"] = None
                 ro_slot["cache_data"] = None
                 if "inv_key" in ro_slot:
@@ -3425,6 +3656,25 @@ def build_channels_and_vault_router(
                     ro_slot["max_rid"] = 0
                     ro_slot["src_sig"] = ()
                     ro_slot["built_at"] = 0.0
+                if "data_inode" in ro_slot:
+                    ro_slot["data_inode"] = None
+                    ro_slot["max_rowid"] = 0
+                    ro_slot["full_reconciled_at"] = 0.0
+                if "dirty_sources" in ro_slot:
+                    ro_slot["dirty_sources"].clear()
+                if "force_full" in ro_slot:
+                    ro_slot["force_full"] = False
+
+        try:
+            st = db_path.stat()
+            inode = (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            if ro_slot["conn"] is not None:
+                with contextlib.suppress(Exception):
+                    ro_slot["conn"].close()
+                ro_slot["conn"] = None
+                ro_slot["inode"] = None
+                _reset_slot_cache_state()
             return None, None
 
         conn: sqlite3.Connection | None = ro_slot["conn"]
@@ -3432,16 +3682,7 @@ def build_channels_and_vault_router(
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-            ro_slot["cache_key"] = None
-            ro_slot["cache_data"] = None
-            if "inv_key" in ro_slot:
-                ro_slot["inv_key"] = None
-                ro_slot["inv_data"] = None
-            if "dirty" in ro_slot:
-                ro_slot["dirty"] = True
-                ro_slot["max_rid"] = 0
-                ro_slot["src_sig"] = ()
-                ro_slot["built_at"] = 0.0
+            _reset_slot_cache_state()
             try:
                 conn = sqlite3.connect(
                     f"file:{db_path}?mode=ro",
@@ -3469,17 +3710,132 @@ def build_channels_and_vault_router(
                 conn.close()
             ro_slot["conn"] = None
             ro_slot["inode"] = None
-            ro_slot["cache_key"] = None
-            ro_slot["cache_data"] = None
-            if "inv_key" in ro_slot:
-                ro_slot["inv_key"] = None
-                ro_slot["inv_data"] = None
-            if "dirty" in ro_slot:
-                ro_slot["dirty"] = True
-                ro_slot["max_rid"] = 0
-                ro_slot["src_sig"] = ()
-                ro_slot["built_at"] = 0.0
+            _reset_slot_cache_state()
             return None, None
+
+    def _get_inventory_by_source_cached(
+        db_path: Path,
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Incremental, lock-isolated per-source event inventory shared by `/api/plugins`,
+        `/api/channels/builtin-modules`, and `/api/channels/status`.
+
+        Never contends on `channels_ro_db["lock"]` (IM session rebuilds), hits exact `PRAGMA data_version`
+        in <0.05ms, merges append-only batches via `rowid > prev_max_rowid` in <1ms, and refreshes
+        known updated sources (e.g. `dev.github`, `notes.obsidian`, `calendar.local`) via targeted
+        covering-index seeks (`idx_raw_active_source_time_privacy`) in <0.5ms.
+        """
+        with inventory_ro_db["lock"]:
+            conn, db_sig = _get_ro_conn_locked(inventory_ro_db, db_path)
+            if conn is None or db_sig is None:
+                return {}
+            with inventory_ro_db["state_lock"]:
+                start_gen = int(inventory_ro_db["gen"])
+                cached_key = inventory_ro_db["cache_key"]
+                prev_data = inventory_ro_db["cache_data"]
+                prev_inode = inventory_ro_db["data_inode"]
+                prev_max_rowid = int(inventory_ro_db["max_rowid"] or 0)
+                prev_full_at = float(inventory_ro_db["full_reconciled_at"] or 0.0)
+                dirty_snap = set(inventory_ro_db["dirty_sources"])
+                force_full_snap = bool(inventory_ro_db["force_full"])
+            if (
+                not force_refresh
+                and not force_full_snap
+                and not dirty_snap
+                and cached_key == db_sig
+                and isinstance(prev_data, dict)
+            ):
+                return {k: dict(v) for k, v in prev_data.items()}
+
+            snap_sig = db_sig
+            now_mono = time.monotonic()
+            cur_max_rowid = 0
+            full_reconciled_at = now_mono
+            inv: dict[str, dict[str, Any]] = {}
+            in_tx = False
+            try:
+                conn.execute("BEGIN")
+                in_tx = True
+                dv_row = conn.execute("PRAGMA data_version").fetchone()
+                if dv_row:
+                    snap_sig = (db_sig[0], db_sig[1], int(dv_row[0]))
+                max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
+                cur_max_rowid = int(max_row[0] or 0) if max_row else 0
+                can_incremental = (
+                    not force_refresh
+                    and not force_full_snap
+                    and isinstance(prev_data, dict)
+                    and prev_inode == snap_sig[:2]
+                    and prev_max_rowid > 0
+                    and (now_mono - prev_full_at) < _PULSE_FULL_RECONCILE_TTL_SEC
+                    and (
+                        (cur_max_rowid > prev_max_rowid and (cur_max_rowid - prev_max_rowid) <= _PULSE_MAX_DELTA_ROWS)
+                        or (cur_max_rowid == prev_max_rowid and bool(dirty_snap))
+                    )
+                )
+                if can_incremental:
+                    inv = {k: dict(v) for k, v in prev_data.items()}
+                    full_reconciled_at = prev_full_at
+                    if cur_max_rowid > prev_max_rowid:
+                        for r in conn.execute(
+                            """SELECT source,
+                                      COUNT(*) AS total,
+                                      SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                                      SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                                      MAX(t_start) AS last_t_start
+                               FROM raw_events NOT INDEXED
+                               WHERE rowid > ? AND deleted = 0
+                               GROUP BY source""",
+                            (prev_max_rowid,),
+                        ).fetchall():
+                            src = str(r["source"] or "")
+                            if not src or src in dirty_snap:
+                                continue
+                            cur_entry = inv.get(src)
+                            if cur_entry is None:
+                                inv[src] = {
+                                    "total": int(r["total"] or 0),
+                                    "shareable": int(r["shareable"] or 0),
+                                    "local_only": int(r["local_only"] or 0),
+                                    "last_t_start": int(r["last_t_start"] or 0),
+                                }
+                            else:
+                                cur_entry["total"] += int(r["total"] or 0)
+                                cur_entry["shareable"] += int(r["shareable"] or 0)
+                                cur_entry["local_only"] += int(r["local_only"] or 0)
+                                cur_entry["last_t_start"] = max(
+                                    int(cur_entry["last_t_start"] or 0),
+                                    int(r["last_t_start"] or 0),
+                                )
+                    if dirty_snap:
+                        refreshed = _inventory_by_source_for_sources(conn, sorted(dirty_snap))
+                        for src in dirty_snap:
+                            if src in refreshed:
+                                inv[src] = refreshed[src]
+                            else:
+                                inv.pop(src, None)
+                else:
+                    inv = _inventory_by_source(db_path, conn=conn)
+                    full_reconciled_at = now_mono
+            finally:
+                if in_tx:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("COMMIT")
+
+            with inventory_ro_db["state_lock"]:
+                if int(inventory_ro_db["gen"]) == start_gen:
+                    inventory_ro_db["cache_key"] = snap_sig
+                    inventory_ro_db["cache_data"] = inv
+                    inventory_ro_db["data_inode"] = snap_sig[:2]
+                    inventory_ro_db["max_rowid"] = cur_max_rowid
+                    inventory_ro_db["full_reconciled_at"] = full_reconciled_at
+                    inventory_ro_db["dirty_sources"].clear()
+                    inventory_ro_db["force_full"] = False
+            with channels_ro_db["state_lock"]:
+                channels_ro_db["inv_key"] = snap_sig
+                channels_ro_db["inv_data"] = inv
+            return {k: dict(v) for k, v in inv.items()}
 
     def _get_plugin_meta_cached() -> tuple[dict[str, str], int, list[dict[str, str]]]:
         """Return (source_label_map, enabled_count, daemon_specs) cached by plugins dir, state_path, and manifest mtimes."""
@@ -3543,7 +3899,7 @@ def build_channels_and_vault_router(
             plugin_meta_cache["daemon_specs"] = daemon_specs
         return dict(labels), enabled_cnt, list(daemon_specs)
 
-    def _refresh_agents_status_bg(start_gen: int) -> None:
+    def _refresh_agents_status_bg(start_gen: int, done_ev: threading.Event | None = None) -> None:
         try:
             default_url = "http://127.0.0.1:8765"
             fresh = _call_compat(
@@ -3560,44 +3916,72 @@ def build_channels_and_vault_router(
         finally:
             with agents_status_cache["lock"]:
                 agents_status_cache["refreshing"] = False
+                if agents_status_cache.get("refresh_ev") is done_ev:
+                    agents_status_cache["refresh_ev"] = None
+            if done_ev is not None:
+                done_ev.set()
 
     def _get_agents_status_cached(
         *,
         non_blocking: bool = False,
         workbench_url: str | None = None,
         refresh: bool = False,
+        stale_while_revalidate: bool = False,
     ) -> dict[str, Any] | None:
         now_t = time.monotonic()
         target_url = workbench_url or "http://127.0.0.1:8765"
         disk_paused = is_agent_injection_paused(root)
+        wait_ev: threading.Event | None = None
         with agents_status_cache["lock"]:
             cached = agents_status_cache["data"]
             cached_url = agents_status_cache.get("workbench_url")
             age = now_t - float(agents_status_cache["ts"])
-            if (
-                not refresh
-                and cached is not None
-                and bool(cached.get("paused")) == disk_paused
-                and age < 30.0
-                and (workbench_url is None or cached_url == target_url)
-            ):
+            url_matches = workbench_url is None or cached_url == target_url
+            paused_matches = cached is not None and bool(cached.get("paused")) == disk_paused
+            if not refresh and paused_matches and age < 30.0 and url_matches:
                 return cached
             start_gen = int(agents_status_cache["gen"])
-            if non_blocking and not refresh:
+            # Stale-while-revalidate for hot pollers (/api/menubar/pulse): serve cached immediately
+            # when only TTL expired, kicking off a single-flight background refresh instead of blocking
+            # 600-1200ms on build_agent_visibility_snapshot().
+            if (
+                not refresh
+                and (non_blocking or (stale_while_revalidate and paused_matches and url_matches))
+            ):
                 if not agents_status_cache["refreshing"]:
+                    ev = threading.Event()
                     agents_status_cache["refreshing"] = True
+                    agents_status_cache["refresh_ev"] = ev
                     threading.Thread(
                         target=_refresh_agents_status_bg,
-                        args=(start_gen,),
+                        args=(start_gen, ev),
                         name="agents-status-refresh",
                         daemon=True,
                     ).start()
                 return cached
-            if not refresh and agents_status_cache["refreshing"] and cached is not None and (
-                workbench_url is None or cached_url == target_url
-            ):
-                return cached
-            agents_status_cache["refreshing"] = True
+            if not refresh and agents_status_cache["refreshing"]:
+                if cached is not None and url_matches:
+                    return cached
+                inflight_ev = agents_status_cache.get("refresh_ev")
+                if isinstance(inflight_ev, threading.Event):
+                    wait_ev = inflight_ev
+            if wait_ev is None:
+                ev = threading.Event()
+                agents_status_cache["refreshing"] = True
+                agents_status_cache["refresh_ev"] = ev
+                my_ev: threading.Event | None = ev
+            else:
+                my_ev = None
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=4.0)
+            with agents_status_cache["lock"]:
+                if isinstance(agents_status_cache["data"], dict):
+                    return agents_status_cache["data"]
+                start_gen = int(agents_status_cache["gen"])
+                my_ev = threading.Event()
+                agents_status_cache["refreshing"] = True
+                agents_status_cache["refresh_ev"] = my_ev
 
         try:
             fresh = _call_compat(
@@ -3618,6 +4002,10 @@ def build_channels_and_vault_router(
         finally:
             with agents_status_cache["lock"]:
                 agents_status_cache["refreshing"] = False
+                if agents_status_cache.get("refresh_ev") is my_ev:
+                    agents_status_cache["refresh_ev"] = None
+            if my_ev is not None:
+                my_ev.set()
         return cached
 
     def _read_remote_mcp_pulse_fast(now_ms_val: int) -> tuple[bool, int, str]:
@@ -3808,7 +4196,7 @@ def build_channels_and_vault_router(
                 threading.Thread(target=_bg_scan, name="disk-usage-scan", daemon=True).start()
 
         if wait_ev is not None:
-            wait_ev.wait(timeout=0.35)
+            wait_ev.wait(timeout=0.05)
             with disk_cache["lock"]:
                 if disk_cache["non_db"] is not None:
                     return _format_usage(disk_cache["non_db"])
@@ -4316,7 +4704,17 @@ def build_channels_and_vault_router(
             conn, db_sig = _get_ro_conn_locked(pulse_ro_db, db_path)
             if conn is not None and db_sig is not None:
                 cache_key = (db_sig, day_key)
-                cached_db = pulse_ro_db["cache_data"] if pulse_ro_db["cache_key"] == cache_key else None
+                with pulse_ro_db["state_lock"]:
+                    start_pulse_gen = int(pulse_ro_db["gen"])
+                    stored_key = pulse_ro_db["cache_key"]
+                    prev_db = pulse_ro_db["cache_data"]
+                    dirty_snap = set(pulse_ro_db["dirty_sources"])
+                    force_full_snap = bool(pulse_ro_db["force_full"])
+                cached_db = (
+                    prev_db
+                    if (not force_full_snap and not dirty_snap and stored_key == cache_key)
+                    else None
+                )
                 if cached_db is not None and (is_lite or cached_db.get("recent_loaded")):
                     today_by_src = cached_db["today_by_src"]
                     last_by_src = cached_db["last_by_src"]
@@ -4326,7 +4724,6 @@ def build_channels_and_vault_router(
                 else:
                     # Short read transaction guarantees all SELECTs observe one atomic SQLite snapshot.
                     snap_sig = db_sig
-                    prev_db = pulse_ro_db["cache_data"]
                     cur_max_rowid = 0
                     full_reconciled_at = time.monotonic()
                     in_tx = False
@@ -4347,39 +4744,123 @@ def build_channels_and_vault_router(
                         else:
                             max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                             cur_max_rowid = int(max_row[0] or 0) if max_row else 0
+                            # Cold pulse can seed totals/last_ts from warm inventory_ro_db (avoiding duplicate 850k-row boot scan).
+                            if prev_db is None and not force_full_snap:
+                                with inventory_ro_db["state_lock"]:
+                                    inv_seed_data = inventory_ro_db["cache_data"]
+                                    inv_seed_inode = inventory_ro_db["data_inode"]
+                                    inv_seed_max_rid = int(inventory_ro_db["max_rowid"] or 0)
+                                    inv_seed_full_at = float(inventory_ro_db["full_reconciled_at"] or 0.0)
+                                    inv_seed_clean = (
+                                        not inventory_ro_db["force_full"]
+                                        and not inventory_ro_db["dirty_sources"]
+                                    )
+                                if (
+                                    inv_seed_clean
+                                    and isinstance(inv_seed_data, dict)
+                                    and inv_seed_inode == snap_sig[:2]
+                                    and inv_seed_max_rid > 0
+                                    and cur_max_rowid >= inv_seed_max_rid
+                                    and (cur_max_rowid - inv_seed_max_rid) <= _PULSE_MAX_DELTA_ROWS
+                                    and (full_reconciled_at - inv_seed_full_at) < _PULSE_FULL_RECONCILE_TTL_SEC
+                                ):
+                                    mv3_seed_row = conn.execute(
+                                        "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
+                                    ).fetchone()
+                                    prev_db = {
+                                        "inode": inv_seed_inode,
+                                        "max_rowid": inv_seed_max_rid,
+                                        "full_reconciled_at": inv_seed_full_at,
+                                        "total_by_src": {
+                                            src: int(c.get("total") or 0) for src, c in inv_seed_data.items()
+                                        },
+                                        "last_by_src": {
+                                            src: int(c.get("last_t_start") or 0) for src, c in inv_seed_data.items()
+                                        },
+                                        "mv3_connected": mv3_seed_row is not None,
+                                    }
+                                    if cur_max_rowid == inv_seed_max_rid:
+                                        dirty_snap = set()
                             prev_inode = prev_db.get("inode") if isinstance(prev_db, dict) else None
                             prev_max_rowid = int(prev_db.get("max_rowid") or 0) if isinstance(prev_db, dict) else 0
                             prev_full_at = float(prev_db.get("full_reconciled_at") or 0.0) if isinstance(prev_db, dict) else 0.0
-                            can_incremental = (
-                                isinstance(prev_db, dict)
+                            seeded_exact_match = (
+                                not force_full_snap
+                                and not dirty_snap
+                                and stored_key is None
+                                and isinstance(prev_db, dict)
                                 and prev_inode == snap_sig[:2]
                                 and prev_max_rowid > 0
-                                and cur_max_rowid > prev_max_rowid
-                                and (cur_max_rowid - prev_max_rowid) <= _PULSE_MAX_DELTA_ROWS
+                                and cur_max_rowid == prev_max_rowid
                                 and (full_reconciled_at - prev_full_at) < _PULSE_FULL_RECONCILE_TTL_SEC
+                                and pulse_ro_db["cache_data"] is None
+                            )
+                            can_incremental = (
+                                not force_full_snap
+                                and isinstance(prev_db, dict)
+                                and prev_inode == snap_sig[:2]
+                                and prev_max_rowid > 0
+                                and (full_reconciled_at - prev_full_at) < _PULSE_FULL_RECONCILE_TTL_SEC
+                                and (
+                                    (cur_max_rowid > prev_max_rowid and (cur_max_rowid - prev_max_rowid) <= _PULSE_MAX_DELTA_ROWS)
+                                    or (cur_max_rowid == prev_max_rowid and bool(dirty_snap))
+                                    or seeded_exact_match
+                                )
                             )
                             if can_incremental:
                                 total_by_src = dict(prev_db["total_by_src"])
                                 last_by_src = dict(prev_db["last_by_src"])
                                 mv3_connected = bool(prev_db["mv3_connected"])
                                 full_reconciled_at = prev_full_at
-                                for r in conn.execute(
-                                    """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
-                                       FROM raw_events WHERE rowid > ? AND deleted = 0
-                                       GROUP BY +source""",
-                                    (prev_max_rowid,),
-                                ).fetchall():
-                                    src = str(r["source"] or "")
-                                    total_by_src[src] = total_by_src.get(src, 0) + int(r["cnt"] or 0)
-                                    last_by_src[src] = max(last_by_src.get(src, 0), int(r["last_ts"] or 0))
-                                if not mv3_connected:
-                                    mv3_row = conn.execute(
-                                        """SELECT 1 FROM raw_events
-                                           WHERE rowid > ? AND deleted = 0 AND source = 'browser' AND connector = 'browser-mv3'
-                                           LIMIT 1""",
+                                if cur_max_rowid > prev_max_rowid:
+                                    for r in conn.execute(
+                                        """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+                                           FROM raw_events NOT INDEXED
+                                           WHERE rowid > ? AND deleted = 0
+                                           GROUP BY +source""",
                                         (prev_max_rowid,),
-                                    ).fetchone()
-                                    mv3_connected = mv3_row is not None
+                                    ).fetchall():
+                                        src = str(r["source"] or "")
+                                        if src in dirty_snap:
+                                            continue
+                                        total_by_src[src] = total_by_src.get(src, 0) + int(r["cnt"] or 0)
+                                        last_by_src[src] = max(last_by_src.get(src, 0), int(r["last_ts"] or 0))
+                                    if not mv3_connected:
+                                        mv3_row = conn.execute(
+                                            """SELECT 1 FROM raw_events NOT INDEXED
+                                               WHERE rowid > ? AND deleted = 0 AND source = 'browser' AND connector = 'browser-mv3'
+                                               LIMIT 1""",
+                                            (prev_max_rowid,),
+                                        ).fetchone()
+                                        mv3_connected = mv3_row is not None
+                                if dirty_snap:
+                                    dirty_list = sorted(dirty_snap)
+                                    refreshed_src: dict[str, tuple[int, int]] = {}
+                                    for idx_d in range(0, len(dirty_list), 400):
+                                        chunk_d = dirty_list[idx_d : idx_d + 400]
+                                        ph_d = ",".join("?" for _ in chunk_d)
+                                        for r in conn.execute(
+                                            f"""SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
+                                                FROM raw_events
+                                                WHERE deleted = 0 AND source IN ({ph_d})
+                                                GROUP BY source""",
+                                            chunk_d,
+                                        ).fetchall():
+                                            refreshed_src[str(r["source"] or "")] = (
+                                                int(r["cnt"] or 0),
+                                                int(r["last_ts"] or 0),
+                                            )
+                                    for src in dirty_list:
+                                        if src in refreshed_src:
+                                            total_by_src[src], last_by_src[src] = refreshed_src[src]
+                                        else:
+                                            total_by_src.pop(src, None)
+                                            last_by_src.pop(src, None)
+                                    if "browser" in dirty_snap:
+                                        mv3_row = conn.execute(
+                                            "SELECT 1 FROM raw_events WHERE deleted = 0 AND source = 'browser' AND connector = 'browser-mv3' LIMIT 1"
+                                        ).fetchone()
+                                        mv3_connected = mv3_row is not None
                             else:
                                 for r in conn.execute(
                                     """SELECT source, COUNT(*) AS cnt, MAX(t_start) AS last_ts
@@ -4428,18 +4909,22 @@ def build_channels_and_vault_router(
                             with contextlib.suppress(sqlite3.Error):
                                 conn.execute("COMMIT")
 
-                    pulse_ro_db["cache_key"] = (snap_sig, day_key)
-                    pulse_ro_db["cache_data"] = {
-                        "inode": snap_sig[:2],
-                        "max_rowid": cur_max_rowid,
-                        "full_reconciled_at": full_reconciled_at,
-                        "today_by_src": today_by_src,
-                        "last_by_src": last_by_src,
-                        "total_by_src": total_by_src,
-                        "mv3_connected": mv3_connected,
-                        "recent_raw": raw_rec_rows,
-                        "recent_loaded": recent_loaded,
-                    }
+                    with pulse_ro_db["state_lock"]:
+                        if int(pulse_ro_db["gen"]) == start_pulse_gen:
+                            pulse_ro_db["cache_key"] = (snap_sig, day_key)
+                            pulse_ro_db["cache_data"] = {
+                                "inode": snap_sig[:2],
+                                "max_rowid": cur_max_rowid,
+                                "full_reconciled_at": full_reconciled_at,
+                                "today_by_src": today_by_src,
+                                "last_by_src": last_by_src,
+                                "total_by_src": total_by_src,
+                                "mv3_connected": mv3_connected,
+                                "recent_raw": raw_rec_rows,
+                                "recent_loaded": recent_loaded,
+                            }
+                            pulse_ro_db["dirty_sources"].clear()
+                            pulse_ro_db["force_full"] = False
 
                 if cap_recent > 0:
                     for rid, src, kind, raw_title, tier, t_start in raw_rec_rows[:cap_recent]:
@@ -4850,7 +5335,7 @@ def build_channels_and_vault_router(
             "shareable_memories": 0,
             "shareable_decisions": 0,
         }
-        ag_st = _get_agents_status_cached(non_blocking=is_lite)
+        ag_st = _get_agents_status_cached(non_blocking=is_lite, stale_while_revalidate=True)
         if isinstance(ag_st, dict):
             vis = ag_st.get("visibility") if isinstance(ag_st.get("visibility"), dict) else {}
             ag_clients: list[dict[str, Any]] = []
@@ -4985,7 +5470,15 @@ def build_channels_and_vault_router(
             _should_warm_pulse = False
         if _should_warm_pulse:
             def _warm_menubar_pulse() -> None:
-                time.sleep(0.2)
+                time.sleep(0.05)
+                # Kick off slow background agents_status + disk scans FIRST so they run in parallel
+                # with the cold inventory/pulse SQLite warmup instead of serializing behind it.
+                with contextlib.suppress(Exception):
+                    _get_agents_status_cached(non_blocking=True)
+                with contextlib.suppress(Exception):
+                    _get_disk_usage(allow_scan=True)
+                with contextlib.suppress(Exception):
+                    _get_inventory_by_source_cached(_pulse_db_path)
                 with contextlib.suppress(Exception):
                     menubar_pulse(recent_limit=0, mode="lite")
 
@@ -5219,25 +5712,51 @@ def build_channels_and_vault_router(
     def _invalidate_event_caches(
         *,
         sources: set[str] | None = None,
+        updated_sources: set[str] | None = None,
         has_updates_or_deletes: bool = True,
+        im_session_sources: set[str] | None = None,
+        im_session_updated_sources: set[str] | None = None,
     ) -> None:
         db_path = root / "hub.sqlite3"
-        touches_im = (sources is None) or any(s not in _NON_IM_CORE_SOURCES for s in sources)
-        touches_ai_chat = (sources is None) or ("ai_chat" in sources)
+        cached_im_sources = _get_cached_im_sources() if sources is not None else set()
+        if sources is None:
+            touches_im = True
+            clear_im_global = has_updates_or_deletes
+            touches_feeds = has_updates_or_deletes
+        elif im_session_sources is not None:
+            # Batch ingest already inspected every event's context.session_id: skip IM session
+            # invalidation for non-IM connectors (e.g. dev.github, calendar.local, notes.obsidian)
+            # that neither carry session_id nor overlap known IM sources.
+            touches_im = bool(im_session_sources) or any(s in cached_im_sources for s in sources)
+            eff_upd = updated_sources if updated_sources is not None else (sources if has_updates_or_deletes else set())
+            clear_im_global = bool(im_session_updated_sources) or any(s in cached_im_sources for s in eff_upd)
+            touches_feeds = has_updates_or_deletes and any(s not in _NON_IM_CORE_SOURCES for s in eff_upd)
+        else:
+            touches_im = any(s not in _NON_IM_CORE_SOURCES for s in sources)
+            clear_im_global = has_updates_or_deletes
+            touches_feeds = touches_im and has_updates_or_deletes
         if touches_im:
             # Append-only IM batches keep the global incremental rowid cache warm while marking
             # the short-TTL known-sessions cache dirty so the next read executes a <2ms delta merge.
-            _invalidate_known_sessions_cache(clear_global=has_updates_or_deletes)
-            if has_updates_or_deletes:
-                _invalidate_connector_feeds_cache(db_path)
+            _invalidate_known_sessions_cache(clear_global=clear_im_global)
+        if touches_feeds:
+            _invalidate_connector_feeds_cache(db_path)
+        touches_ai_chat = (sources is None) or ("ai_chat" in sources)
         if touches_ai_chat and has_updates_or_deletes:
             _invalidate_ai_chat_cache(db_path)
         with channels_ro_db["state_lock"]:
             channels_ro_db["cache_key"] = None
             channels_ro_db["inv_key"] = None
-        with pulse_ro_db["lock"]:
-            pulse_ro_db["cache_key"] = None
-            pulse_ro_db["cache_data"] = None
+        _invalidate_inventory_cache(
+            sources=sources,
+            updated_sources=updated_sources,
+            has_updates_or_deletes=has_updates_or_deletes,
+        )
+        _invalidate_pulse_cache(
+            sources=sources,
+            updated_sources=updated_sources,
+            has_updates_or_deletes=has_updates_or_deletes,
+        )
         _invalidate_warehouse_cache(hard=False)
 
     from .workbench_ai_capture import install_ai_capture
@@ -5250,6 +5769,9 @@ def build_channels_and_vault_router(
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         mutated_sources: set[str] = set()
+        updated_sources: set[str] = set()
+        im_session_sources: set[str] = set()
+        im_session_updated_sources: set[str] = set()
         event_ids: list[str] = []
         # Validate the whole delivery before opening chunked L0 writes.
         try:
@@ -5277,7 +5799,17 @@ def build_channels_and_vault_router(
                         st_key = str(res.get("status") or "existing")
                         counts[st_key] = counts.get(st_key, 0) + 1
                         if st_key in ("created", "updated"):
-                            mutated_sources.add(str(sanitized.source))
+                            src_str = str(sanitized.source)
+                            mutated_sources.add(src_str)
+                            if st_key == "updated":
+                                updated_sources.add(src_str)
+                            if src_str not in _NON_IM_CORE_SOURCES:
+                                ev_ctx = sanitized.context if isinstance(sanitized.context, dict) else {}
+                                sid_val = ev_ctx.get("session_id")
+                                if sid_val is not None and str(sid_val) != "":
+                                    im_session_sources.add(src_str)
+                                    if st_key == "updated":
+                                        im_session_updated_sources.add(src_str)
                         counts["links_created"] += res.get("links_created", 0)
                         if res.get("episode_id"):
                             touched_episodes.add(res["episode_id"])
@@ -5288,7 +5820,10 @@ def build_channels_and_vault_router(
             if counts["created"] > 0 or counts["updated"] > 0:
                 _invalidate_event_caches(
                     sources=mutated_sources,
+                    updated_sources=updated_sources,
                     has_updates_or_deletes=(counts["updated"] > 0),
+                    im_session_sources=im_session_sources,
+                    im_session_updated_sources=im_session_updated_sources,
                 )
         payload: dict[str, Any] = {
             **counts,
@@ -5389,11 +5924,7 @@ def build_channels_and_vault_router(
     @router.get("/api/channels/builtin-modules")
     def channels_builtin_modules_list() -> dict[str, Any]:
         db_path = root / "hub.sqlite3"
-        inv: dict[str, dict[str, Any]] = {}
-        with channels_ro_db["lock"]:
-            conn, _db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
-            if conn is not None:
-                inv = _inventory_by_source(db_path, conn=conn)
+        inv = _get_inventory_by_source_cached(db_path)
         plugin_counts_map = {
             src: {
                 "total": int(c.get("total") or 0),
@@ -5463,13 +5994,10 @@ def build_channels_and_vault_router(
             channels_ro_db["cache_key"] = None
             channels_ro_db["inv_key"] = None
             channels_ro_db["im_by_key_sig"] = None
+        _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
 
         db_path = root / "hub.sqlite3"
-        inv: dict[str, dict[str, Any]] = {}
-        with channels_ro_db["lock"]:
-            conn, _db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
-            if conn is not None:
-                inv = _inventory_by_source(db_path, conn=conn)
+        inv = _get_inventory_by_source_cached(db_path)
         plugin_counts_map = {
             src: {
                 "total": int(c.get("total") or 0),
@@ -5537,12 +6065,12 @@ def build_channels_and_vault_router(
                         ch_max_rid = 0
                         ch_src_sig: tuple[tuple[str, str, int], ...] = ()
                         try:
+                            inv = _get_inventory_by_source_cached(db_path, force_refresh=refresh)
                             conn.execute("BEGIN")
                             in_tx = True
                             dv_snap_row = conn.execute("PRAGMA data_version").fetchone()
                             if dv_snap_row:
                                 snap_sig = (db_sig[0], db_sig[1], int(dv_snap_row[0]))
-                            inv = _inventory_by_source(db_path, conn=conn)
                             browser_bk = _browser_breakdown(db_path, conn=conn)
                             im_by_key = _get_im_sessions_by_key(db_path, source_filter=None, conn=conn)
                             max_rid_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
@@ -6237,7 +6765,14 @@ def build_channels_and_vault_router(
             rem = deadline - time.monotonic()
             if rem > 0:
                 t.join(timeout=rem)
-        for ro_slot in (warehouse_ro_db, channels_ro_db, known_sessions_ro_db, pulse_ro_db, health_ro_db):
+        for ro_slot in (
+            warehouse_ro_db,
+            inventory_ro_db,
+            channels_ro_db,
+            known_sessions_ro_db,
+            pulse_ro_db,
+            health_ro_db,
+        ):
             with ro_slot["lock"]:
                 conn_ref = ro_slot.get("conn")
                 if conn_ref is not None:
@@ -7248,32 +7783,9 @@ def build_channels_and_vault_router(
         _invalidate_doctors("chat")
         return {"allowlist": saved, "updated_messages": updated}
 
-    def _probe_known_sources_sig(
-        conn: sqlite3.Connection,
-        known_sources: tuple[str, ...],
-    ) -> tuple[tuple[str, str, int], ...]:
-        """Sub-millisecond covering-index signature over active non-core sources (`idx_raw_active_source_health`)."""
-        if not known_sources:
-            return ()
-        out: list[tuple[str, str, int]] = []
-        for idx in range(0, len(known_sources), 400):
-            chunk = known_sources[idx : idx + 400]
-            ph = ",".join("?" for _ in chunk)
-            for row in conn.execute(
-                f"""SELECT source, privacy_tier, COUNT(*) AS cnt
-                    FROM raw_events
-                    WHERE deleted = 0 AND source IN ({ph})
-                    GROUP BY source, privacy_tier
-                    ORDER BY source ASC, privacy_tier ASC""",
-                chunk,
-            ).fetchall():
-                out.append((str(row[0] or ""), str(row[1] or ""), int(row[2] or 0)))
-        out.sort()
-        return tuple(out)
-
     @router.get("/api/channels/chat/sessions/known")
     def chat_known_sessions(source: str | None = None) -> dict[str, Any]:
-        """Fast (<10ms) known IM session list for connector daemons (isolated RO handle + short-TTL delta guard)."""
+        """Fast (<10ms) known IM session list for connector daemons (isolated RO handle + covering-index delta guard)."""
         db_path = root / "hub.sqlite3"
         chat_al = load_chat_allowlist(allowlist_path)
         display_map = chat_al.get("session_display_names") or {}
@@ -7327,10 +7839,11 @@ def build_channels_and_vault_router(
                 sessions = _materialize_im_sessions(cached_by_key, display_map, source_filter=source)
                 return {"sessions": sessions, "count": len(sessions)}
 
-            # Short-TTL fast guard when SQLite's global data_version moved solely due to core
-            # (browser/window/clipboard/etc.) or non-raw_events writes: verify via O(1) max_rid +
-            # bounded PK delta + covering-index source signature (~0.1-0.2ms, zero full scans).
-            if not cached_dirty and cached_by_key is not None and cached_age < ttl_s:
+            # Fast covering-index guard when SQLite's global data_version moved solely due to core
+            # (browser/window/clipboard/ai_chat) or non-IM connector (dev.github/calendar/obsidian) writes:
+            # O(K log N) skip-scan discovers active IM sources (~0.02ms) + covering-index signature over
+            # IM sources ONLY (~7ms) — zero full-table or 100k-row JSON scans even across large ai_chat bursts.
+            if not cached_dirty and cached_by_key is not None:
                 in_probe_tx = False
                 try:
                     conn.execute("BEGIN")
@@ -7341,33 +7854,53 @@ def build_channels_and_vault_router(
                     )
                     max_rid_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                     cur_max_rid = int(max_rid_row[0] or 0) if max_rid_row else 0
-                    delta_rids = cur_max_rid - cached_max_rid
-                    if 0 <= delta_rids <= _IM_SESSIONS_MAX_DELTA_ROWS:
+                    known_sources = tuple(sorted({src for _, src in cached_by_key}))
+                    cur_str_s, cur_mix_s = _discover_im_session_sources(conn)
+                    cur_im_sources = tuple(sorted(set(cur_str_s) | set(cur_mix_s)))
+                    if cur_im_sources == known_sources:
+                        delta_rids = cur_max_rid - cached_max_rid
                         has_new_im = False
-                        if delta_rids > 0:
+                        if 0 < delta_rids <= 500:
                             has_new_im = (
                                 conn.execute(
                                     """SELECT 1
                                        FROM raw_events NOT INDEXED
                                        WHERE rowid > ? AND deleted = 0
                                          AND source NOT IN ('browser', 'clipboard', 'window', 'voice', 'vault', 'ai_chat', 'notes.manual')
+                                         AND json_extract(event_json, '$.context.session_id') IS NOT NULL
+                                         AND json_extract(event_json, '$.context.session_id') != ''
                                        LIMIT 1""",
                                     (cached_max_rid,),
                                 ).fetchone()
                                 is not None
                             )
                         if not has_new_im:
-                            known_sources = tuple(sorted({src for _, src in cached_by_key}))
                             cur_src_sig = _probe_known_sources_sig(conn, known_sources)
                             if cur_src_sig == cached_src_sig:
+                                schedule_swr = cached_age >= ttl_s
+                                # Pick up fresher background SWR cache if one already completed.
+                                resolved_ck = (str(db_path.resolve()) if db_path.exists() else str(db_path), "")
+                                with _IM_SESSIONS_CACHE_LOCK:
+                                    g_snap = _IM_SESSIONS_CACHE.get(resolved_ck)
+                                if (
+                                    isinstance(g_snap, dict)
+                                    and g_snap.get("inode") == probe_sig[:2]
+                                    and float(g_snap.get("built_at") or 0.0) > cached_built_at
+                                    and isinstance(g_snap.get("by_key"), dict)
+                                ):
+                                    cached_by_key = g_snap["by_key"]
+                                    cached_built_at = float(g_snap["built_at"])
+                                    schedule_swr = (now_mono - cached_built_at) >= ttl_s
                                 with known_sessions_ro_db["state_lock"]:
                                     known_sessions_ro_db["cache_key"] = probe_sig
                                     known_sessions_ro_db["max_rid"] = cur_max_rid
+                                    known_sessions_ro_db["cache_data"] = cached_by_key
+                                    known_sessions_ro_db["src_sig"] = cached_src_sig
+                                    known_sessions_ro_db["built_at"] = now_mono if schedule_swr else cached_built_at
                                     if seeded_from_channels:
-                                        known_sessions_ro_db["cache_data"] = cached_by_key
-                                        known_sessions_ro_db["src_sig"] = cached_src_sig
-                                        known_sessions_ro_db["built_at"] = cached_built_at
                                         known_sessions_ro_db["dirty"] = False
+                                if schedule_swr:
+                                    _schedule_im_sessions_refresh(db_path, resolved_ck, "")
                                 sessions = _materialize_im_sessions(
                                     cached_by_key, display_map, source_filter=source
                                 )
@@ -11228,43 +11761,11 @@ def build_channels_and_vault_router(
     def plugins_list(request: Request) -> dict[str, Any]:
         counts_map: dict[str, dict[str, int]] | None = None
         db_path = root / "hub.sqlite3"
-        cached_inv: dict[str, dict[str, Any]] | None = None
-        with channels_ro_db["state_lock"]:
-            if channels_ro_db["recomputing"]:
-                if channels_ro_db["cache_data"] is not None:
-                    cached_inv = channels_ro_db["cache_data"].get("inv")
-                elif channels_ro_db["inv_data"] is not None:
-                    cached_inv = channels_ro_db["inv_data"]
-        if cached_inv is None:
-            with channels_ro_db["lock"]:
-                conn, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
-                if conn is not None and db_sig is not None:
-                    with channels_ro_db["state_lock"]:
-                        if channels_ro_db["cache_key"] == db_sig and channels_ro_db["cache_data"] is not None:
-                            cached_inv = channels_ro_db["cache_data"].get("inv")
-                        elif channels_ro_db["inv_key"] == db_sig and channels_ro_db["inv_data"] is not None:
-                            cached_inv = channels_ro_db["inv_data"]
-                    if cached_inv is None:
-                        snap_sig = db_sig
-                        in_tx = False
-                        try:
-                            conn.execute("BEGIN")
-                            in_tx = True
-                            dv_row = conn.execute("PRAGMA data_version").fetchone()
-                            if dv_row:
-                                snap_sig = (db_sig[0], db_sig[1], int(dv_row[0]))
-                            cached_inv = _inventory_by_source(db_path, conn=conn)
-                        finally:
-                            if in_tx:
-                                with contextlib.suppress(sqlite3.Error):
-                                    conn.execute("COMMIT")
-                        with channels_ro_db["state_lock"]:
-                            channels_ro_db["inv_key"] = snap_sig
-                            channels_ro_db["inv_data"] = cached_inv
-        if cached_inv is None and db_path.is_file():
+        cached_inv = _get_inventory_by_source_cached(db_path)
+        if not cached_inv and db_path.is_file():
             with contextlib.suppress(OSError, sqlite3.Error):
                 cached_inv = _inventory_by_source(db_path)
-        if cached_inv is not None:
+        if cached_inv:
             counts_map = {
                 src: {
                     "total": int(c.get("total") or 0),
@@ -11273,6 +11774,8 @@ def build_channels_and_vault_router(
                 }
                 for src, c in cached_inv.items()
             }
+        else:
+            counts_map = {}
         detailed = plugin_mgr.list_plugins_detailed(counts_map=counts_map)
         plugins = detailed["plugins"]
         builtin_modules, builtin_cfg_corrupt = list_builtin_modules_state(
@@ -12552,6 +13055,16 @@ def build_channels_and_vault_router(
                 channels_ro_db["cache_key"] = None
                 channels_ro_db["inv_key"] = None
                 channels_ro_db["im_by_key_sig"] = None
+            _invalidate_inventory_cache(
+                sources={manifest.source_namespace},
+                updated_sources={manifest.source_namespace},
+                has_updates_or_deletes=True,
+            )
+            _invalidate_pulse_cache(
+                sources={manifest.source_namespace},
+                updated_sources={manifest.source_namespace},
+                has_updates_or_deletes=True,
+            )
             pl = plugin_mgr.get_plugin(plugin_id)
             return {
                 "ok": True,
@@ -12641,12 +13154,38 @@ def build_channels_and_vault_router(
         try:
             res = plugin_mgr.run_action(plugin_id, action_id, workbench_url=_resolve_workbench_url(request))
             _invalidate_plugin_caches()
-            _invalidate_known_sessions_cache(clear_global=True)
+            action_src: str | None = None
+            action_is_im = True
+            with contextlib.suppress(Exception):
+                act_manifest = plugin_mgr._load_manifest(plugin_mgr._plugin_dir(plugin_id))
+                action_src = str(act_manifest.source_namespace)
+                cached_im = _get_cached_im_sources()
+                action_is_im = (
+                    (action_src in cached_im)
+                    or ("im_threads" in (act_manifest.ui_views or []))
+                    or (not cached_im)
+                )
+            if action_is_im:
+                _invalidate_known_sessions_cache(clear_global=True)
             _invalidate_connector_feeds_cache(root / "hub.sqlite3")
             with channels_ro_db["state_lock"]:
                 channels_ro_db["cache_key"] = None
                 channels_ro_db["inv_key"] = None
                 channels_ro_db["im_by_key_sig"] = None
+            if action_src:
+                _invalidate_inventory_cache(
+                    sources={action_src},
+                    updated_sources={action_src},
+                    has_updates_or_deletes=True,
+                )
+                _invalidate_pulse_cache(
+                    sources={action_src},
+                    updated_sources={action_src},
+                    has_updates_or_deletes=True,
+                )
+            else:
+                _invalidate_inventory_cache(sources=None, has_updates_or_deletes=True)
+                _invalidate_pulse_cache(sources=None, has_updates_or_deletes=True)
             return res
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
