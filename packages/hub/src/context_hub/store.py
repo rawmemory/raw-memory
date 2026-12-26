@@ -15423,7 +15423,9 @@ class HubStore:
             diff_out = self._dream_diff_dict(conn, updated)
 
         if not already_synced_md:
-            self.sync_markdown_memory_layer()
+            # Never render an uncommitted rollback. External reads also need
+            # a fresh, scoped connection once the write batch has closed.
+            self._after_commit(self.sync_markdown_memory_layer)
         return {"ok": True, "action_taken": action_taken, "diff": diff_out}
 
     def unrevert_dream_diff(

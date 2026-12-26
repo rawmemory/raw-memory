@@ -1708,6 +1708,17 @@ def test_mobile_export_409_on_same_ms_profile_edit_and_revert_dream_diff(
                 (ids2["m_commit"], json.dumps([ids2["ev_pub"]]), now_ms()),
             )
         real_render2 = mobile_export._render_snapshot
+        synced_after_commit = []
+        sync_markdown = store2.sync_markdown_memory_layer
+
+        def _verify_after_commit(**options):
+            assert store2._batch.conn is None
+            result = sync_markdown(**options)
+            if not options:
+                synced_after_commit.append(True)
+            return result
+
+        monkeypatch.setattr(store2, "sync_markdown_memory_layer", _verify_after_commit)
 
         def _revert_during_render(*args, **kwargs):
             res = real_render2(*args, **kwargs)
@@ -1720,6 +1731,7 @@ def test_mobile_export_409_on_same_ms_profile_edit_and_revert_dream_diff(
             export_mobile_snapshot(store2, out2)
         assert exc2.value.status == 409
         assert not (out2 / "snapshot_manifest.json").exists()
+        assert synced_after_commit == [True]
         with store2._tx(False) as conn:
             row = conn.execute(
                 "SELECT body, revision FROM memories WHERE id=?", (ids2["m_commit"],)
