@@ -649,6 +649,87 @@ CREATE INDEX IF NOT EXISTS idx_entity_edges_item ON entity_edges(item_kind, item
 CREATE INDEX IF NOT EXISTS idx_entity_edges_kind_entity ON entity_edges(item_kind, entity, item_id);
 """ + cc_relations.RELATIONS_SCHEMA_SQL
 
+_DEPRECATED_STARTUP_INDEXES: frozenset[str] = frozenset(
+    {
+        "idx_raw_active_browser_breakdown",
+        "idx_raw_project_del_priv_time",
+        "idx_entity_edges_entity",
+    }
+)
+_REQUIRED_REPLAY_MIGRATION_VERSIONS: frozenset[int] = frozenset({1, 2})
+_FTS5_SHADOW_SUFFIXES: tuple[str, ...] = ("_data", "_idx", "_content", "_docsize", "_config")
+
+
+@lru_cache(maxsize=1)
+def _schema_sql_statements() -> tuple[str, ...]:
+    """Split `_SCHEMA_SQL` into individual statements safe to execute inside `BEGIN IMMEDIATE`."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    for line in _SCHEMA_SQL.splitlines(keepends=True):
+        buf.append(line)
+        chunk = "".join(buf)
+        if sqlite3.complete_statement(chunk):
+            stripped = chunk.strip()
+            if stripped and any(
+                ln.strip() and not ln.strip().startswith("--") for ln in stripped.splitlines()
+            ):
+                stmts.append(stripped)
+            buf.clear()
+    tail = "".join(buf).strip()
+    if tail and any(ln.strip() and not ln.strip().startswith("--") for ln in tail.splitlines()):
+        stmts.append(tail)
+    return tuple(stmts)
+
+
+@lru_cache(maxsize=1)
+def _expected_startup_schema_signature() -> tuple[
+    frozenset[str],
+    tuple[tuple[str, frozenset[str]], ...],
+    frozenset[str],
+    frozenset[str],
+]:
+    """Derive the canonical startup schema signature once per process from an ephemeral `:memory:` DB."""
+    ref = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        for stmt in _schema_sql_statements():
+            ref.execute(stmt)
+        HubStore._migrate_schema(ref)
+        rows = ref.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        tables: set[str] = set()
+        virtual_tables: set[str] = set()
+        indexes: set[str] = set()
+        triggers: set[str] = set()
+        for obj_type, name, sql in rows:
+            obj_name = str(name)
+            if obj_type == "table":
+                tables.add(obj_name)
+                if str(sql or "").lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    virtual_tables.add(obj_name)
+            elif obj_type == "index" and sql is not None:
+                indexes.add(obj_name)
+            elif obj_type == "trigger":
+                triggers.add(obj_name)
+        shadow_tables = {
+            f"{vt}{suf}" for vt in virtual_tables for suf in _FTS5_SHADOW_SUFFIXES
+        }
+        table_cols: list[tuple[str, frozenset[str]]] = []
+        for tbl in sorted(tables - shadow_tables):
+            cols = frozenset(
+                str(r[1]) for r in ref.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            )
+            if cols:
+                table_cols.append((tbl, cols))
+        return (
+            frozenset(tables),
+            tuple(table_cols),
+            frozenset(indexes),
+            frozenset(triggers),
+        )
+    finally:
+        ref.close()
+
 _HYGIENE_USER_REQUEST_PAIR_RE = re.compile(
     r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>",
     re.IGNORECASE | re.DOTALL,
@@ -883,6 +964,9 @@ class HubStore:
     SQLITE_WAL_PASSIVE_CHECKPOINT_INTERVAL_S: float = 60.0
     SQLITE_WAL_PASSIVE_CHECKPOINT_COOLDOWN_S: float = 15.0
     SQLITE_WAL_PASSIVE_CHECKPOINT_COMMITS: int = 250
+    SQLITE_STARTUP_LOCK_BUDGET_S: float = 45.0
+    SQLITE_STARTUP_LOCK_MAX_ATTEMPTS: int = 24
+    _SCHEMA_USER_VERSION: int = 2
 
     # Truthful context health staleness & daemon degradation constants
     _HIGH_FREQ_STALE_SOURCES: frozenset[str] = frozenset(
@@ -931,6 +1015,7 @@ class HubStore:
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
+        self._startup_write_skipped: bool = False
         if not in_memory and not read_only:
             self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "hub.sqlite3"
@@ -959,25 +1044,255 @@ class HubStore:
             mem.execute("PRAGMA foreign_keys=ON")
             mem.executescript(_SCHEMA_SQL)
             self._migration_dropped_indexes = self._migrate_schema(mem)
+            mem.execute(f"PRAGMA user_version={self._SCHEMA_USER_VERSION}")
             self._mem_conn = mem
-        elif not read_only:
-            init_conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
-            try:
-                init_conn.execute("PRAGMA busy_timeout=30000")
-                init_conn.execute("PRAGMA journal_mode=WAL")
-                self._apply_sqlite_connection_pragmas(
-                    init_conn, write=True, busy_timeout_ms=30000
-                )
-                init_conn.executescript(_SCHEMA_SQL)
-                self._migration_dropped_indexes = self._migrate_schema(init_conn)
-            finally:
-                init_conn.close()
-        if not read_only:
             with self._tx(write=True) as conn:
                 self._seed_default_privacy_rules(conn)
-                if not in_memory:
-                    replay_guards.bootstrap(conn, self.raw_log)
             withdrawal.flush_updates(self)
+        elif not read_only:
+            has_pending_withdrawals = self._init_disk_database()
+            if has_pending_withdrawals:
+                withdrawal.flush_updates(self)
+
+    @classmethod
+    def _is_schema_and_bootstrap_current(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        require_wal: bool = True,
+        require_replay_migrations: bool = True,
+    ) -> bool:
+        """Strictly read-only check proving WAL mode, schema, indexes, triggers, and bootstrap rows are current."""
+        if require_wal:
+            jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+            if jm_row is None or str(jm_row[0] or "").strip().lower() != "wal":
+                return False
+        uv_row = conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(uv_row[0] or 0) if uv_row is not None else 0
+        # Explicit older stamped schema versions (or negative) always trigger migration.
+        # Legacy unstamped DBs (user_version == 0) may still take the zero-write fast path
+        # when EVERY structural, predicate, and bootstrap check below passes.
+        if user_version != 0 and user_version < cls._SCHEMA_USER_VERSION:
+            return False
+
+        expected_tables, expected_table_cols, expected_indexes, expected_triggers = (
+            _expected_startup_schema_signature()
+        )
+        master_rows = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        live_tables: set[str] = set()
+        live_indexes: dict[str, str] = {}
+        live_triggers: set[str] = set()
+        for obj_type, name, sql in master_rows:
+            obj_name = str(name)
+            if obj_type == "table":
+                live_tables.add(obj_name)
+            elif obj_type == "index" and sql is not None:
+                live_indexes[obj_name] = str(sql)
+            elif obj_type == "trigger":
+                live_triggers.add(obj_name)
+
+        if not expected_tables.issubset(live_tables):
+            return False
+        if not expected_indexes.issubset(live_indexes):
+            return False
+        if not expected_triggers.issubset(live_triggers):
+            return False
+        if live_indexes.keys() & _DEPRECATED_STARTUP_INDEXES:
+            return False
+
+        # Verify upgraded partial-index predicates match `_migrate_schema`.
+        if "'calendar.'" not in live_indexes.get("idx_raw_meeting_time", ""):
+            return False
+        if "idx_raw_active_secret_leaks" in expected_indexes:
+            sec_sql = live_indexes.get("idx_raw_active_secret_leaks", "")
+            if any(f"'{tag}'" not in sec_sql for tag in _SECRET_PII_TAGS):
+                return False
+
+        for tbl, req_cols in expected_table_cols:
+            live_cols = {
+                str(r[1]) for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            }
+            if not req_cols.issubset(live_cols):
+                return False
+
+        if (
+            conn.execute(
+                "SELECT 1 FROM context_cursor_key WHERE singleton = 1 LIMIT 1"
+            ).fetchone()
+            is None
+        ):
+            return False
+
+        if require_replay_migrations:
+            if "replay_migrations" not in live_tables:
+                return False
+            replay_versions = {
+                int(r[0])
+                for r in conn.execute("SELECT version FROM replay_migrations").fetchall()
+            }
+            if not _REQUIRED_REPLAY_MIGRATION_VERSIONS.issubset(replay_versions):
+                return False
+
+        pr_rows = conn.execute("SELECT id, scope, match_value FROM privacy_rules").fetchall()
+        existing_rule_ids = {str(r[0]) for r in pr_rows}
+        existing_rule_pairs = {(str(r[1]), str(r[2])) for r in pr_rows}
+        for rule in DEFAULT_CHANNEL_POLICIES:
+            if (
+                rule["id"] not in existing_rule_ids
+                and (rule["scope"], rule["match_value"]) not in existing_rule_pairs
+            ):
+                return False
+
+        return True
+
+    def is_schema_current(self) -> bool:
+        """Return True if the store's SQLite schema, WAL mode, indexes, and bootstrap rows are current."""
+        with self._tx(False) as conn:
+            return self._is_schema_and_bootstrap_current(
+                conn,
+                require_wal=not self.in_memory,
+                require_replay_migrations=not self.in_memory,
+            )
+
+    def _probe_startup_schema_read_only(self) -> tuple[bool, bool]:
+        """Fast read-only startup probe: returns `(is_current, has_pending_withdrawals)` with zero writes."""
+        try:
+            if not self.db_path.is_file() or self.db_path.stat().st_size == 0:
+                return False, True
+        except OSError:
+            return False, True
+        probe_conn = sqlite3.connect(str(self.db_path), timeout=2.0, isolation_level=None)
+        try:
+            probe_conn.execute("PRAGMA busy_timeout=2000")
+            probe_conn.execute("PRAGMA query_only=ON")
+            probe_conn.execute("BEGIN")
+            if not self._is_schema_and_bootstrap_current(probe_conn, require_wal=True):
+                return False, True
+            has_pending = (
+                probe_conn.execute("SELECT 1 FROM withdrawal_jobs LIMIT 1").fetchone()
+                is not None
+            )
+            return True, has_pending
+        except sqlite3.Error:
+            return False, True
+        finally:
+            with suppress(Exception):
+                if probe_conn.in_transaction:
+                    probe_conn.rollback()
+            probe_conn.close()
+
+    @classmethod
+    def _ensure_wal_mode_with_retry(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        budget_s: float = 45.0,
+        max_attempts: int = 24,
+    ) -> None:
+        """Switch DB to WAL mode only when not already in WAL mode, with bounded lock retry."""
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        for attempt in range(max(1, int(max_attempts))):
+            remaining = deadline - time.monotonic()
+            busy_ms = max(50, min(2000, int(max(0.0, remaining) * 1000)))
+            try:
+                conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                if row is not None and str(row[0] or "").strip().lower() == "wal":
+                    return
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - time.monotonic()
+                if (
+                    not cls._is_sqlite_lock_error(exc)
+                    or attempt + 1 >= max_attempts
+                    or remaining <= 0
+                ):
+                    raise
+                delay = min(0.75, 0.08 * (1.6**attempt)) + random.uniform(0.01, 0.06)
+                time.sleep(min(delay, remaining))
+
+    def _run_startup_migration_tx_with_retry(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        budget_s: float = 45.0,
+        max_attempts: int = 24,
+    ) -> None:
+        """Run schema creation, migrations, privacy-rule seeding, and replay bootstrap atomically with lock retry."""
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        for attempt in range(max(1, int(max_attempts))):
+            remaining = deadline - time.monotonic()
+            busy_ms = max(50, min(2000, int(max(0.0, remaining) * 1000)))
+            try:
+                conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("PRAGMA busy_timeout=30000")
+                # Double-check under write lock: another process may have finished
+                # migrating while we waited for BEGIN IMMEDIATE.
+                if self._is_schema_and_bootstrap_current(conn, require_wal=True):
+                    conn.rollback()
+                    self._startup_write_skipped = False
+                    return
+                for stmt in _schema_sql_statements():
+                    conn.execute(stmt)
+                dropped = self._migrate_schema(conn)
+                self._seed_default_privacy_rules(conn)
+                replay_guards.bootstrap(conn, self.raw_log)
+                conn.execute(f"PRAGMA user_version={self._SCHEMA_USER_VERSION}")
+                conn.commit()
+                self._migration_dropped_indexes = dropped
+                self._startup_write_skipped = False
+                return
+            except sqlite3.OperationalError as exc:
+                with suppress(Exception):
+                    if conn.in_transaction:
+                        conn.rollback()
+                remaining = deadline - time.monotonic()
+                if (
+                    not self._is_sqlite_lock_error(exc)
+                    or attempt + 1 >= max_attempts
+                    or remaining <= 0
+                ):
+                    raise
+                delay = min(0.75, 0.08 * (1.6**attempt)) + random.uniform(0.01, 0.06)
+                time.sleep(min(delay, remaining))
+
+    def _init_disk_database(self) -> bool:
+        """Initialize on-disk SQLite DB, skipping all write transactions when already current.
+
+        Returns True when `withdrawal.flush_updates(self)` should run after init.
+        """
+        fast_ready, has_pending_withdrawals = self._probe_startup_schema_read_only()
+        if fast_ready:
+            self._startup_write_skipped = True
+            return has_pending_withdrawals
+        init_conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        try:
+            init_conn.row_factory = sqlite3.Row
+            _register_read_functions(init_conn, blobs=self.blobs)
+            init_conn.execute("PRAGMA busy_timeout=2000")
+            self._ensure_wal_mode_with_retry(
+                init_conn,
+                budget_s=self.SQLITE_STARTUP_LOCK_BUDGET_S,
+                max_attempts=self.SQLITE_STARTUP_LOCK_MAX_ATTEMPTS,
+            )
+            self._apply_sqlite_connection_pragmas(
+                init_conn, write=True, busy_timeout_ms=2000
+            )
+            self._run_startup_migration_tx_with_retry(
+                init_conn,
+                budget_s=self.SQLITE_STARTUP_LOCK_BUDGET_S,
+                max_attempts=self.SQLITE_STARTUP_LOCK_MAX_ATTEMPTS,
+            )
+        finally:
+            with suppress(Exception):
+                if init_conn.in_transaction:
+                    init_conn.rollback()
+            init_conn.close()
+        return True
 
     def resolve_device_id_aliases(self, device_id: str | None) -> list[str]:
         """Resolve local equivalent `device_id`s for cross-channel joins while isolating remote devices."""
