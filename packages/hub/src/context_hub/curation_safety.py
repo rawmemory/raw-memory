@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 from typing import Any
 
 from .dream_checkpoints import digest
@@ -18,12 +19,23 @@ PROPOSAL_SQL = """(CASE WHEN needs_review=1 THEN source_review!='' OR EXISTS(
 ) ELSE 0 END)"""
 
 _REFERENCE = re.compile(r"\b(?:ep|ev|dec|mem)_[0-7][0-9A-HJKMNP-TV-Z]{25}\b")
-_FENCE = re.compile(r"<(?=/?untrusted[_-])", re.I)
+_FENCE = re.compile(
+    r"<(?=\s*/?\s*(?:untrusted(?:[_-]|\b)|raw_memory_headless_dream))",
+    re.I,
+)
+
+
+def _strip_unicode_cf(text: str) -> str:
+    """Strip Unicode Format (`Cf`) zero-width and bidi characters before fence matching."""
+    if not text:
+        return ""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 
 def untrusted_excerpt(text: str) -> str:
-    """A quoted source cannot terminate its own data section."""
-    return _FENCE.sub("&lt;", text)
+    """A quoted source cannot terminate its own data section or spoof headless sentinels."""
+    cleaned = _strip_unicode_cf(str(text or ""))
+    return _FENCE.sub("&lt;", cleaned)
 
 
 def clean_markdown(text: str) -> str:

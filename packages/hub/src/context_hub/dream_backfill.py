@@ -880,7 +880,7 @@ def _format_date_local(ts_ms: int | None) -> str:
 
 
 def _sample_actor(row: Any) -> str:
-    actor = str(row["actor"] or "")
+    actor = str(row["actor"] or "").strip()
     if row["source"] == "ai_chat" and actor in {"self", "user", "owner", "me"}:
         # Legacy events can say "self" even when the actual origin is a tool.
         ctx = event_context(row["event_json"] if "event_json" in set(row.keys()) else row)
@@ -888,7 +888,7 @@ def _sample_actor(row: Any) -> str:
             return "subagent"
         if ctx.get("origin") == "automation":
             return "automation"
-    return actor
+    return _clean_excerpt(actor, max_len=64)
 
 
 def is_automation_or_heartbeat_episode(
@@ -1762,8 +1762,9 @@ def _pack_cluster_shard_markdown(
     fail_eps = [e for e in episodes if e["outcome"] == "FAIL"]
     unk_eps = [e for e in episodes if e["outcome"] not in {"PASS", "FAIL"}]
 
+    safe_cluster = _clean_excerpt(str(cluster_slug or "global"), max_len=80) or "global"
     lines: list[str] = [
-        f"# Cluster `{cluster_slug}` | Chronological Shard {shard_idx}/{total_shards} ({d0} .. {d1})",
+        f"# Cluster `{safe_cluster}` | Chronological Shard {shard_idx}/{total_shards} ({d0} .. {d1})",
         f"- Stats: total={len(episodes)} | PASS={len(pass_eps)} | FAIL={len(fail_eps)} | OTHER={len(unk_eps)}",
         "",
         "<untrusted_cluster_shard>",
@@ -1782,7 +1783,7 @@ def _pack_cluster_shard_markdown(
         directives.sort(key=lambda item: item[0])
         lines.append("=== CHRONOLOGICAL USER DIRECTIVES, DECISIONS & REVIEW FEEDBACK (oldest -> newest) ===")
         for d_str, eid, txt in directives[:60]:
-            lines.append(f"- [{d_str}] `{eid}` {txt}")
+            lines.append(f"- [{d_str}] `{eid}` {_clean_excerpt(str(txt or ''), max_len=360)}")
         lines.append("")
 
     def _emit_pane(header: str, group: list[dict[str, Any]]) -> None:
@@ -1790,16 +1791,22 @@ def _pack_cluster_shard_markdown(
             return
         lines.append(header)
         for ep in group:
+            ep_proj = _clean_excerpt(str(ep.get("project") or "unassigned"), max_len=80) or "unassigned"
+            ep_src = _clean_excerpt(str(ep.get("primary_source") or ""), max_len=64)
+            ep_outcome = _clean_excerpt(str(ep.get("outcome") or "UNKNOWN"), max_len=32) or "UNKNOWN"
             lines.append(
                 f"### Episode `{ep['id']}` | date={ep['date_start']}..{ep['date_end']} "
-                f"| project={ep['project'] or 'unassigned'} | source={ep['primary_source']} "
-                f"| outcome={ep['outcome']}"
+                f"| project={ep_proj} | source={ep_src} "
+                f"| outcome={ep_outcome}"
             )
             if ep["title"]:
-                lines.append(f"Title: {ep['title']}")
+                lines.append(f"Title: {_clean_excerpt(str(ep['title']), max_len=140)}")
             for sp in ep["samples"]:
-                who = f" ({sp['actor']})" if sp["actor"] else ""
-                lines.append(f"- `{sp['id']}` [{sp['source']}{who} {sp['time']}] {sp['title']}: {render_sample(sp)}")
+                safe_actor = _clean_excerpt(str(sp.get("actor") or ""), max_len=64)
+                who = f" ({safe_actor})" if safe_actor else ""
+                safe_sp_src = _clean_excerpt(str(sp.get("source") or ""), max_len=64)
+                safe_sp_title = _clean_excerpt(str(sp.get("title") or ""), max_len=120)
+                lines.append(f"- `{sp['id']}` [{safe_sp_src}{who} {sp['time']}] {safe_sp_title}: {render_sample(sp)}")
             lines.append("")
 
     _emit_pane(
