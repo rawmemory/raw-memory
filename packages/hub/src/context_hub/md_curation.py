@@ -15,6 +15,7 @@ from .md_memory import (
     MarkdownMemoryStore,
     _migrate_project_slug,
     _ms_to_date,
+    _sha256_text,
 )
 from .md_memory_bridge import _map_sqlite_memory_kind, memory_root_dir
 from .models import DecisionCurationIn, MemoryCurationIn
@@ -41,14 +42,15 @@ def review_bound(ms: MarkdownMemoryStore, refs: set[str]) -> set[str]:
     if not refs:
         return set()
     manifest = ms.load_manifest()
-    held = set()
+    dismissed = set(manifest.get("dismissed_source_hashes") or ())
+    held = {ref for ref in refs if dismissed and _sha256_text(ref) in dismissed}
     for rel, entry in manifest["entries"].items():
         matches = refs.intersection(entry.get("evidence_ids") or ())
         if not matches:
             continue
         card = ms.get_card(rel)
         if (
-            entry.get("status") == "needs_review"
+            entry.get("review_bound") or entry.get("status") == "needs_review"
             or not card
             or card.status == "needs_review"
             or {"tentative", "owner_reviewed"}.intersection(t.casefold() for t in card.tags)

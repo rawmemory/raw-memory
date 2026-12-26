@@ -1460,7 +1460,11 @@ class HubStore:
     def _curation_write(self):
         if not self.markdown_authority:
             with self._tx(True) as conn:
+                if self.markdown_authority:
+                    raise HubStoreError("The memory store changed. Retry after migration.", 409)
                 yield conn, None
+                if self.markdown_authority:
+                    raise HubStoreError("The memory store changed during curation. Retry after migration.", 409)
             return
         try:
             with self.batch_write():
@@ -9092,6 +9096,10 @@ class HubStore:
         allow_dialogue_fact: bool | None = None,
     ) -> dict[str, Any]:
         model = mem_in if isinstance(mem_in, MemoryCurationIn) else MemoryCurationIn.model_validate(mem_in)
+        if self.markdown_authority:
+            from .md_actions import save
+
+            return save(self, model, author=author, owner=allow_local_only and author in {"owner", "manual"})
         now = now_ms()
         with self._tx(True) as conn:
             if not allow_local_only:
@@ -9127,6 +9135,13 @@ class HubStore:
         author: str = "owner",
         allow_local_only: bool = True,
     ) -> dict[str, Any]:
+        if self.markdown_authority:
+            from .md_actions import correct
+
+            return correct(
+                self, decision_id, statement=statement, evidence_ids=evidence_ids,
+                authority=authority, author=author, owner=allow_local_only and author == "owner",
+            )
         with self._tx(False) as conn:
             old = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
             if old is None:
@@ -9159,6 +9174,11 @@ class HubStore:
         author: str = "owner",
     ) -> dict[str, Any]:
         """Retract a noisy or invalid decision while preserving immutable L0 logs."""
+        if self.markdown_authority:
+            from .md_actions import archive
+
+            archive(self, decision_id, decision=True, owner=author == "owner")
+            return {"id": decision_id, "status": "retracted", "reason": reason}
         now = now_ms()
         with self._tx(True) as conn:
             row = conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
@@ -9185,6 +9205,11 @@ class HubStore:
 
     def delete_memory(self, memory_id: str, *, sync_md: bool = True) -> dict[str, Any]:
         """Soft-delete a noisy or redundant memory and remove it from FTS & MEMORY.md."""
+        if self.markdown_authority:
+            from .md_actions import archive
+
+            archive(self, memory_id, decision=False, owner=True)
+            return {"id": memory_id, "deleted": True}
         now = now_ms()
         with self._tx(True) as conn:
             row = conn.execute(
@@ -9271,6 +9296,7 @@ class HubStore:
         automated = agent or model.updated_by.strip().casefold() not in {"owner", "manual"}
         with self._curation_write() as (conn, draft):
             if automated:
+                self._verify_evidence_ids(conn, model.evidence_ids, allow_local_only=False)
                 self._check_agent_profile_update(conn, None, model.evidence_ids)
                 _, injected = self._evaluate_evidence_trust(conn, model.evidence_ids, model.model_dump_json())
                 if injected:

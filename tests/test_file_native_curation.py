@@ -280,3 +280,44 @@ def test_product_initialization_fresh_and_legacy_boundaries(tmp_path):
         assert not (legacy / "memory").exists()
     with closing(HubStore(legacy, initialize_memory=True, read_only=True)) as store:
         assert not store.markdown_authority
+
+
+def test_owner_actions_cannot_reach_retired_sql_and_preserve_history(hub):
+    store, ms, ref = hub
+    payload = batch(ref)
+    mem = store.save_manual_memory(payload["memories"][0])
+    edited = store.save_manual_memory({
+        **payload["memories"][0], "id": mem["id"], "body": "Morning departures", "expected_revision": 1,
+    })
+    assert edited["revision"] == 2
+    with pytest.raises(HubStoreError, match="revision"):
+        store.save_manual_memory({**payload["memories"][0], "id": mem["id"], "expected_revision": 1})
+    store.delete_memory(mem["id"])
+    assert ms.get_card(mem["id"]).status == "archived"
+    did = store.commit_curation_batch({**payload, "memories": []})["committed"]["decisions"][0]
+    new = store.correct_decision(did, statement="Use the west gate", evidence_ids=[ref])
+    assert ms.get_card(did).superseded_by == new["id"]
+    assert ms.get_card(did).status == "superseded"
+    assert new["statement"] == "Use the west gate"
+    with pytest.raises(HubStoreError):
+        store.correct_decision(new["id"], statement="Try a guess", evidence_ids=[ref], author="agent")
+    store.retract_decision(new["id"])
+    assert ms.get_card(new["id"]).status == "retracted"
+    assert not store.list_memories(agent=True) and not store.list_decisions(agent=True)
+    with store._tx(False) as conn:
+        assert all(not conn.execute(f"SELECT 1 FROM {table}").fetchall() for table in L3)
+
+
+def test_review_guard_survives_archive_hard_delete_and_reindex(hub):
+    store, ms, ref = hub
+    pending = ms.upsert_card(title="Proposed", body="Verify this", author="agent",
+                             kind="decision", status="needs_review", evidence_ids=[ref])
+    archived = ms.archive_card(pending.id)
+    with store._tx(False) as conn:
+        assert store.review_sources(conn, {ref}) == {ref}
+    ms.delete_card(archived.id)
+    ms.reindex_toc()
+    with store._tx(False) as conn:
+        assert store.review_sources(conn, {ref}) == {ref}
+    with pytest.raises(HubStoreError):
+        store.commit_curation_batch(batch(ref))

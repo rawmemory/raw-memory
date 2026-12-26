@@ -746,6 +746,13 @@ class MarkdownMemoryStore:
             "entries": dict(entries),
         }
         raw_deleted = data.get("deleted_ids")
+        dismissed = data.get("dismissed_source_hashes")
+        if dismissed is not None:
+            if not isinstance(dismissed, list) or not all(
+                isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item) for item in dismissed
+            ):
+                raise ValueError("Invalid dismissed Markdown source receipts")
+            out["dismissed_source_hashes"] = list(dict.fromkeys(dismissed))
         if isinstance(raw_deleted, list):
             cleaned_del = [str(x).strip() for x in raw_deleted if isinstance(x, str) and str(x).strip()]
             if cleaned_del:
@@ -1163,9 +1170,12 @@ class MarkdownMemoryStore:
             manifest["entries"].pop(old_card.rel_path, None)
 
         arch_entry = _manifest_entry_for_card(updated)
-        for keep_key in ("folded_memory_ids", "folded_decision_ids"):
+        for keep_key in ("folded_memory_ids", "folded_decision_ids", "file_native", "manual_edited"):
             if keep_key in prev_entry_dict:
                 arch_entry[keep_key] = prev_entry_dict[keep_key]
+        arch_entry["revision"] = int(prev_entry_dict.get("revision") or prev_entry_dict.get("sqlite_revision") or 1) + 1
+        if old_card.status == "needs_review" or prev_entry_dict.get("review_bound"):
+            arch_entry["review_bound"] = True
         manifest["entries"][arch_rel] = arch_entry
         return updated
 
@@ -1373,6 +1383,7 @@ class MarkdownMemoryStore:
 
             atomic_write_text(target_file, rendered, mode=0o600)
 
+            previous = manifest["entries"].get(existing.rel_path, {}) if existing else {}
             if existing is not None and existing.rel_path != target_rel:
                 old_p = self.root / existing.rel_path
                 if old_p.is_file() and not old_p.is_symlink():
@@ -1381,10 +1392,16 @@ class MarkdownMemoryStore:
 
             new_ent = _manifest_entry_for_card(card)
             if existing is not None:
-                previous = manifest["entries"].get(existing.rel_path, {})
                 new_ent["revision"] = int(previous.get("revision") or previous.get("sqlite_revision") or 1) + 1
+                for key in ("file_native", "folded_memory_ids", "folded_decision_ids"):
+                    if key in previous:
+                        new_ent[key] = previous[key]
             else:
                 new_ent["revision"] = 1
+            if card.status == "needs_review" or previous.get("review_bound") or (
+                existing and existing.status == "needs_review"
+            ):
+                new_ent["review_bound"] = True
             if card.author.strip().casefold() in {"owner", "manual", "external"}:
                 new_ent["manual_edited"] = True
             manifest["entries"][target_rel] = new_ent
@@ -1508,7 +1525,11 @@ class MarkdownMemoryStore:
             target = self.root / card.rel_path
             if target.is_file() and not target.is_symlink():
                 target.unlink()
-            manifest["entries"].pop(card.rel_path, None)
+            prior = manifest["entries"].pop(card.rel_path, {})
+            if card.status == "needs_review" or prior.get("review_bound"):
+                hits = set(manifest.get("dismissed_source_hashes") or ())
+                hits.update(_sha256_text(eid) for eid in card.evidence_ids)
+                manifest["dismissed_source_hashes"] = sorted(hits)
             if card.id:
                 del_ids = list(manifest.get("deleted_ids") or [])
                 if card.id not in del_ids:
@@ -1717,6 +1738,7 @@ class MarkdownMemoryStore:
                 "updated_at": parsed.updated_at or str(prev.get("updated_at") or _now_iso()),
             }
             for mirror_key in (
+                "review_bound",
                 "file_native",
                 "revision",
                 "sqlite_mirror",
