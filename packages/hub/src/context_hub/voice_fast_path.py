@@ -105,6 +105,8 @@ DEFAULT_LOOKBACK_HOURS = 72
 DEFAULT_TIMEOUT_SECONDS = 180
 MAX_VOICE_SNIPPET_LEN = 420
 MAX_RETAINED_RUN_DIRS = 50
+DEFAULT_VOICE_SEMANTIC_LIMIT = 8
+DEFAULT_VOICE_SEMANTIC_TIME_BUDGET_S = 1.0
 
 _STATE_INT_FIELDS = (
     "last_attempt_at_ms",
@@ -720,6 +722,36 @@ def _validate_voice_inputs(store: HubStore, brief: dict[str, Any], *, force: boo
                 raise StaleCurationError("Unexpected non-voice evidence revision in voice fast-path batch.")
 
 
+def _nudge_voice_semantic_index(
+    store: HubStore,
+    *,
+    raw_ids: list[str],
+    limit: int = DEFAULT_VOICE_SEMANTIC_LIMIT,
+    time_budget_s: float = DEFAULT_VOICE_SEMANTIC_TIME_BUDGET_S,
+) -> dict[str, Any] | None:
+    """Best-effort bounded local-only semantic index nudge for newly attributed voice clips."""
+    unique_raw = [rid for rid in dict.fromkeys(raw_ids) if rid]
+    if not unique_raw:
+        return None
+    if is_capture_privacy_paused(store.data_dir):
+        return {
+            "status": "skipped_paused",
+            "total_indexed": 0,
+            "indexed": {"raw": 0},
+        }
+    cap = max(1, int(limit))
+    target_raw = unique_raw[:cap]
+    return store.index_semantic_incremental(
+        kinds=("raw",),
+        limit=cap,
+        time_budget_s=max(0.1, float(time_budget_s)),
+        raw_ids=target_raw,
+        agent=True,
+        cleanup_stale_models=False,
+        offline_only=True,
+    )
+
+
 def _commit_voice_fast_path(
     store: HubStore,
     *,
@@ -743,6 +775,7 @@ def _commit_voice_fast_path(
     moment_ev: set[str] = set()
     updated_revisions: dict[str, int] = {}
 
+    newly_eligible_voice_ids: list[str] = []
     with store.batch_write():
         _validate_voice_inputs(store, brief, force=force)
         with store._tx(True) as conn:
@@ -775,6 +808,7 @@ def _commit_voice_fast_path(
                         dialogue_ids.append(str(row["id"]))
                 else:
                     clips_retried += 1
+            newly_eligible_voice_ids = sorted(set(dialogue_ids + personal_note_ids))
 
             # Keep episodes containing newly-attributed `personal_note` clips open so Slow-Track
             # Nightly AutoDream can still distill L3 memories/decisions from them.
@@ -824,6 +858,20 @@ def _commit_voice_fast_path(
         post_commit_warnings.append(warn_msg)
     clips_reviewed = sum(verdicts_count.values())
 
+    semantic_res: dict[str, Any] | None = None
+    if newly_eligible_voice_ids:
+        try:
+            semantic_res = _nudge_voice_semantic_index(
+                store,
+                raw_ids=newly_eligible_voice_ids,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err_txt = _clean_excerpt(f"{type(exc).__name__}: {exc}", 160)
+            warn_msg = f"voice_semantic_nudge failed: {err_txt}"
+            logger.warning("voice_fast_path post-commit warning: %s", warn_msg)
+            post_commit_warnings.append(warn_msg)
+            semantic_res = {"status": "error", "error": err_txt, "total_indexed": 0}
+
     mobile_res: dict[str, Any] | None = None
     if clips_reviewed > 0 or moments_saved > 0:
         try:
@@ -843,6 +891,7 @@ def _commit_voice_fast_path(
         "moments_saved": moments_saved,
         "moment_drop_reasons": moment_drop_reasons,
         "episodes_finished": episodes_finished,
+        "semantic_index": semantic_res,
         "mobile_sync": mobile_res,
         "post_commit_warnings": post_commit_warnings,
     }
