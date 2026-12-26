@@ -796,7 +796,7 @@ function showClipToast(opts: {
           if (clipToastTimer !== null) window.clearTimeout(clipToastTimer);
           clipToastTimer = window.setTimeout(() => removeClipToast(), 2_000);
         } else if (res?.error === 'permission_denied' || res?.error === 'forbidden') {
-          msgSpan.textContent = '无权撤销，请在工作台删除';
+          msgSpan.textContent = '未确认撤销，请在工作台核对并删除';
           sep.remove();
           undoBtn.remove();
           clipToastTimer = window.setTimeout(removeClipToast, 6000);

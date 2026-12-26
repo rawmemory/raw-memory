@@ -143,7 +143,7 @@ export function beginNoteFeedback(point?: MenuPoint, target?: Element) {
         schedule(0);
         const removed = await revoke().catch(() => false);
         if (host !== current) return;
-        if (removed === 'denied') render('error', '无权撤销，请在工作台删除', 6000);
+        if (removed === 'denied') render('error', '未确认撤销，请在工作台核对并删除', 6000);
         else if (removed) render('undone', '已撤销标记', 800);
         else {
           undo.removeAttribute('aria-disabled');

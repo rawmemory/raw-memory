@@ -194,7 +194,7 @@ it('gives an actionable Workbench fallback when permission to undo is denied', a
   el('undoClipBtn').click();
   await settle();
   expect(el('receipt').hidden).toBe(false);
-  expect(el('feedback').textContent).toContain('无权撤销，请在工作台删除');
+  expect(el('feedback').textContent).toContain('未确认撤销，请在工作台核对并删除');
   expect(el('undoClipBtn').hidden).toBe(true);
   el('settingsBtn').click();
   expect(el('sidebarHint').textContent).toContain('手动配对 Vault');

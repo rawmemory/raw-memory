@@ -643,7 +643,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (lastClip !== clip) return;
     if (res?.error === 'permission_denied' || res?.error === 'forbidden') {
       clipReceipt();
-      return feedback('无权撤销，请在工作台删除这条剪藏');
+      return feedback('未确认撤销，请在工作台核对并删除这条剪藏');
     }
     if (!res?.ok) return clipReceipt('未能撤销，请重试', clip);
     clipReceipt();

@@ -68,7 +68,7 @@ it('directs the user to Workbench for a clip the extension cannot revoke', async
   el('undo').click();
   await tick();
   expect(el('feedback').hidden).toBe(false);
-  expect(el('message').textContent).toContain('Permission denied. Delete this clip in Workbench.');
+  expect(el('message').textContent).toContain('Undo unconfirmed. Check Workbench and delete the clip there if present.');
   expect(el('undo').hidden).toBe(true);
 });
 

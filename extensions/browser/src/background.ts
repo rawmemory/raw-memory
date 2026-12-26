@@ -45,6 +45,7 @@ import { feedSite } from './feed_recipe';
 import { keepPriorRestriction } from './observation_privacy';
 import {
   ownsTabSourceId, protectStorage, recordTabSourceId, releaseTabSourceId, reversible as canUndo, undoHeaders,
+  rememberRetryDestination, retryDestination,
 } from './revocation';
 import { admissible, forgetTab, invalidateLeads, mayDeliver, noteLink, registerDocument, validateObservations } from './observations';
 
@@ -596,6 +597,7 @@ async function sendBatch(
         || counts.reduce((a, b) => a + b, 0) !== events.length) {
       return { ok: false, status: 'unconfirmed' };
     }
+    if (delivery === 'retry' && needsUndo) await rememberRetryDestination(events, base);
     if (counts[3]) return { ok: false, status: 'deleted_skipped', rejected: true };
     const eventId = data.event_id || data.event_ids?.[0] || data.event?.id || undefined;
     const status = counts[0] ? 'created' : counts[1] ? 'updated' : 'existing';
@@ -636,7 +638,7 @@ export async function revokeEventFromHub(params: {
   const { removed: removedFromSpool, needsReceipt } = await params.spool.withdraw(sourceId);
   const fetchFn = params.fetchFn || fetch;
   const endpoints = hubEndpoints(params.settings.hubUrl);
-  const active = (params.activeHubUrl || '').trim().replace(/\/$/, '');
+  const active = await retryDestination(sourceId) || (params.activeHubUrl || '').trim().replace(/\/$/, '');
   if (endpoints.includes(active) && endpoints[0] !== active) endpoints.reverse();
   const payload = {
     source: params.source || 'browser',

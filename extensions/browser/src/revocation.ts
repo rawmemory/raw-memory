@@ -48,7 +48,7 @@ export async function undoHeaders(): Promise<Record<string, string>> {
 // A worker may sleep while a toast is still actionable. Session storage is
 // cleared by Chrome at browser exit and is private to trusted contexts.
 // Never persist full URLs, titles, selections or any other page contents.
-type Owner = { tab: number; id: string; origin: string; document?: string };
+type Owner = { tab: number; id: string; origin: string; document?: string; endpoint?: string };
 let serial = Promise.resolve();
 
 function withOwners(fn: (owners: Owner[]) => Owner[] | boolean): Promise<boolean> {
@@ -82,6 +82,28 @@ export async function recordTabSourceId(
     return [...others.filter(item => tabs.has(item.tab)), ...same.slice(1 - MAX_PER_TAB),
       { tab, id, origin, ...(sender.documentId && { document: sender.documentId }) }];
   });
+}
+
+// A retry may have landed on the second built-in endpoint while the first
+// was offline. Bind the receipt to its delivery so a later 403 never has to
+// trigger a second privileged request. Only retain the built-in endpoint.
+export async function rememberRetryDestination(events: BrowserRawEvent[], endpoint: string) {
+  if (endpoint !== 'http://127.0.0.1:8765' && endpoint !== 'http://127.0.0.1:8741') return;
+  const ids = new Set(events.filter(reversible).map(e => e.provenance.source_id));
+  if (!ids.size) return;
+  await withOwners(owners => {
+    if (!owners.some(o => ids.has(o.id))) return false;
+    return owners.map(o => ids.has(o.id) ? { ...o, endpoint } : o);
+  });
+}
+
+export async function retryDestination(id: string): Promise<string | undefined> {
+  let endpoint: string | undefined;
+  await withOwners(owners => {
+    endpoint = owners.find(o => o.id === id)?.endpoint;
+    return false;
+  });
+  return endpoint;
 }
 
 export function ownsTabSourceId(sender: chrome.runtime.MessageSender, id: string, origin: string) {

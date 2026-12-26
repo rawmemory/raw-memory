@@ -4,6 +4,7 @@ import { buildActiveClipEvent, buildExcerptEvent } from '../src/content';
 import { feedProfiles, type FeedRecipe } from '../src/feed_recipe';
 import { mayDeliver } from '../src/observations';
 import { buildActivity } from '../src/page_evidence';
+import { recordTabSourceId, releaseTabSourceId } from '../src/revocation';
 import { EventSpool, type KeyValueStorage } from '../src/spool';
 import { DEFAULT_SETTINGS, type BrowserRawEvent } from '../src/types';
 
@@ -147,6 +148,47 @@ it.each([{ enabled: false }, { blockedDomains: ['public.example'] }, { recordAct
     expect(send).toHaveBeenCalledWith(settings.hubUrl + '/api/v2/health', expect.objectContaining({ method: 'GET' }));
   },
 );
+
+it('remembers the original destination of a queued clip without falling back after a denial', async () => {
+  const calls: string[] = [];
+  const workbench = 'http://127.0.0.1:8765';
+  const other = 'http://127.0.0.1:8741';
+  const clip = pendingClip();
+  const session = new Map<string, unknown>();
+  vi.stubGlobal('chrome', { storage: { session: {
+    get: async (k: string) => ({ [k]: session.get(k) }),
+    set: async (patch: Record<string, unknown>) => { for (const [k,v] of Object.entries(patch)) session.set(k, v); },
+    remove: async (key: string) => { session.delete(key); },
+  } } });
+  const options = { ...settings, hubUrl: workbench, ownerToken: '' };
+  const send = async (target: RequestInfo | URL) => {
+    const origin = new URL(String(target)).origin;
+    calls.push(origin);
+    return origin === other ? Response.json({ deleted: true }) : new Response(null, { status: 403 });
+  };
+  const withdraw = (hubUrl: string, activeHubUrl?: string) => revokeEventFromHub({
+    settings: { ...settings, hubUrl, ownerToken: '' }, spool: new EventSpool(storage()),
+    sourceId: clip.provenance.source_id, fetchFn: send, activeHubUrl,
+  });
+  try {
+    await recordTabSourceId(clip, { tab: { id: 18 } } as chrome.runtime.MessageSender, 'https://public.example');
+    const retry = await postBatchToHub(options, [clip], async target => {
+      if (String(target).startsWith(workbench)) throw new Error('offline');
+      return String(target).endsWith('/health') ? Response.json({}) : Response.json({ created: 1 });
+    }, 'retry');
+    expect(retry).toMatchObject({ ok: true, activeHubUrl: other });
+    expect(await withdraw(workbench)).toMatchObject({ revokedOnHub: true, activeHubUrl: other });
+    expect(calls.splice(0)).toEqual([other]);
+    const explicit = 'http://127.0.0.1:28701';
+    expect(await withdraw(explicit)).toMatchObject({ ok: false, error: 'permission_denied' });
+    expect(calls.splice(0)).toEqual([explicit]);
+    await releaseTabSourceId(18);
+    expect(await withdraw(workbench)).toMatchObject({ ok: false, error: 'permission_denied' });
+    expect(calls).toEqual([workbench]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it('cancels a same-ID direct write still probing when the previous offline copy is withdrawn', async () => {
   const spool = new EventSpool(storage());

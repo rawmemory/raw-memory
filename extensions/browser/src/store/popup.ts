@@ -199,7 +199,7 @@ action('undo', async () => {
   const result = await emit('REVOKE_EVENT', clip).catch(() => null);
   if (last !== clip) return;
   if (result?.error === 'permission_denied' || result?.error === 'forbidden') {
-    return notice(t('无权撤销，请在工作台删除。', 'Permission denied. Delete this clip in Workbench.'));
+    return notice(t('未确认撤销，请在工作台核对并删除。', 'Undo unconfirmed. Check Workbench and delete the clip there if present.'));
   }
   if (!result?.ok) return notice(t('未确认撤销，请重试。', 'Undo unconfirmed. Please retry.'), clip);
   notice(result.removedFromSpool && !result.revokedOnHub ?
