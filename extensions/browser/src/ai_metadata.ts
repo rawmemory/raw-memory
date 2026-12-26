@@ -4,7 +4,7 @@ export const MAX_METADATA_ROWS = 20_000;
 // Hard upper bound on serialized CustomEvent.detail length from untrusted page replies.
 export const MAX_METADATA_DETAIL_CHARS = 655_360;
 // Maximum parsed entry count: <= MAX_METADATA_ROWS [slot,ms] pairs or [total, ...positions].
-export const MAX_METADATA_ENTRIES = MAX_METADATA_ROWS + 1;
+export const MAX_METADATA_ENTRIES = 20_001;
 
 /** The page is untrusted. A response can only annotate an existing DOM marker
  * with a timestamp or position in a loaded virtual list. It cannot add a session, message, role, body or command.

@@ -167,7 +167,14 @@ export class HistorySync {
 
   async settingsChanged() {
     return this.serial(async () => {
-      await this.init();
+      try {
+        await this.init();
+      } catch (e) {
+        // Even with a corrupt checkpoint, still cancel any in-flight work or tab lease.
+        this.generation++;
+        await this.io.cancel().catch(() => {});
+        throw e;
+      }
       if (!this.job) return;
       this.generation++;
       this.job.phase = 'paused';

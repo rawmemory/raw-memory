@@ -61,8 +61,9 @@ export function validateReader(dist, manifest) {
     throw new Error('Unexpected desktop feature in ai_metadata_main.js');
   }
   const read = file => readFileSync(resolve(dist, file), 'utf8');
+  const forbiddenDesktopMarkers = /\/api\/vault\/|VAULT_(?:PAIR|POLL|BLIND)|APPLY_BLIND_FILL|REPORT_ACTIVE_TAB|browser\/active-tab|X-RawMemory-Extension-Token|vaultExtensionToken|blindGrantToken|vaultSection|\/api\/v2\/ai-chat\/capture|AI_HISTORY_(?:CONTROL|READ|CHECK)|SAVE_AI_TURNS|ai_metadata_main|raw-memory:rendered-times|raw_ai_(?:local_queue|delivery_health|history|discard)_v1|data-accepted-prompt-id|data-chatgpt-assistant-response|cds-user-message-body|user-query-content|ds-assistant-message|flow-markdown-body|qk-markdown|agent-chat__list__item|hyc-component-reasoner|data-sidebar-project-mode|data-app-action-sidebar-project-row|data-virtualized-turn|settings\/archived-chats|https:\/\/chatgpt\.com\//;
   for (const file of storeFiles.filter(name => /\.(?:js|html)$/.test(name))) {
-    if (/\/api\/vault\/|VAULT_(?:PAIR|POLL|BLIND)|APPLY_BLIND_FILL|REPORT_ACTIVE_TAB|browser\/active-tab|X-RawMemory-Extension-Token|vaultExtensionToken|blindGrantToken|vaultSection|\/api\/v2\/ai-chat\/capture|AI_HISTORY_CONTROL|SAVE_AI_TURNS|ai_metadata_main/.test(read(file))) {
+    if (forbiddenDesktopMarkers.test(read(file))) {
       throw new Error('Unexpected desktop feature in ' + file);
     }
   }

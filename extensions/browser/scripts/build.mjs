@@ -29,7 +29,7 @@ await Promise.all([
     outfile: resolve(dist, 'ai_metadata_main.js'),
   })] : []),
   build({
-    entryPoints: [resolve(root, store ? 'src/store/content.ts' : 'src/content.ts')],
+    entryPoints: [resolve(root, store ? 'src/store/content.ts' : 'src/content_desktop.ts')],
     define,
     bundle: true,
     minify: true,

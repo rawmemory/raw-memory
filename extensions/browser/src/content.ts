@@ -1,10 +1,6 @@
-import { aiSite } from './ai_sites';
-import { monitorAiPage } from './ai_observer';
-import { bindHistoryReader } from './ai_history_content';
 import { PendingNavigation } from './navigation';
 import { readerSettings, readerTab } from './store/policy';
 
-let aiStatus: ReturnType<typeof monitorAiPage> | undefined;
 /**
  * Content script:
  * 1. Drives 3-layer effective dwell timer (page visibility ∩ window focus ∩ chrome.idle)
@@ -17,7 +13,7 @@ let aiStatus: ReturnType<typeof monitorAiPage> | undefined;
  *    and refreshes the non-intrusive Shadow-DOM Promnesia Contextual Sidebar.
  */
 
-import { fillFieldsInDocument } from './blind_fill';
+import { handleBlindFillMessage } from './blind_fill_message';
 import { beginNoteFeedback, dismissNoteFeedback, NOTE_FEEDBACK_ID, type MenuPoint } from './note_feedback';
 import { buildContentNote, noteAnchor, type NoteAnchor } from './content_note';
 import { ReadingProgress, readingLength } from './reading';
@@ -298,7 +294,7 @@ function pageRequest(message: object) {
 
 function permitted(s: ExtensionSettings | null = settings, url = currentUrl) {
   if (__READER_STORE__ && (!readerTab.session || s?.readerSession !== readerTab.session)) return false;
-  if (!s?.enabled || incognito || (!__READER_STORE__ && aiSite(url)) || isDomainBlocked(url, s.blockedDomains)) return false;
+  if (!s?.enabled || incognito || isDomainBlocked(url, s.blockedDomains)) return false;
   const site = feedSite(url);
   return !site || (s.trackFeed !== false && feedAllowed(url, site));
 }
@@ -1710,20 +1706,6 @@ if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
 
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (!__READER_STORE__) {
-      if (msg?.type === 'AI_HISTORY_READ') return false; // Dedicated async listener.
-      if (aiSite(location.href) && msg?.type !== 'APPLY_BLIND_FILL') {
-        // Never downgrade an AI conversation to a generic Note or excerpt.
-        if ((msg?.type === 'MARK_NOTE' || msg?.type === 'CLIP_SELECTION') &&
-            msg.pageUrl === location.href && !chrome.extension?.inIncognitoContext) {
-          beginNoteFeedback().fail('此页仅支持通过「AI 对话」保存');
-        }
-        sendResponse(msg?.type === 'GET_PAGE_STATUS'
-          ? { url: location.href, aiStatus: aiStatus?.() }
-          : { ok: false, reason: 'ai_conversation' });
-        return true;
-      }
-    }
     if (msg?.type === 'CLIP_REVOKED') {
       const ok = recordClipUndo(msg.sourceId);
       if (ok && msg.sourceId === visibleClip) removeClipToast();
@@ -1804,29 +1786,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       return true;
     }
     if (!__READER_STORE__ && msg?.type === 'APPLY_BLIND_FILL') {
-      // Navigation can also finish after the worker's last tab check.
-      const boundOrigin = typeof msg.boundOrigin === 'string'
-        ? msg.boundOrigin
-        : (typeof msg.expectedOrigin === 'string' ? msg.expectedOrigin : '');
-      const expectedOrigin = typeof msg.expectedOrigin === 'string' ? msg.expectedOrigin : boundOrigin;
-      if (window.top !== window || _sender.id !== chrome.runtime.id ||
-          document.hidden || !boundOrigin || boundOrigin !== location.origin || expectedOrigin !== location.origin) {
-        sendResponse(null);
-        return true;
-      }
-      const fields = (msg.fields && typeof msg.fields === 'object') ? (msg.fields as Record<string, unknown>) : {};
-      const selMap = (msg.selectorMap && typeof msg.selectorMap === 'object') ? (msg.selectorMap as Record<string, string>) : {};
-      const res = fillFieldsInDocument(document, fields, selMap);
-      sendResponse(res);
-      return true;
+      return handleBlindFillMessage(msg, _sender, sendResponse);
     }
     return false;
   });
 }
 
 if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
-  if (!__READER_STORE__ && aiSite(location.href)) {
-    bindHistoryReader();
-    aiStatus = monitorAiPage();
-  } else void init();
+  void init();
 }

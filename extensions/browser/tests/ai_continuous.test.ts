@@ -321,3 +321,95 @@ it('commits queue revocation before history maintenance, and serializes concurre
     expect(bodies).toHaveLength(0);
   } finally {broken.mockRestore();}
 });
+
+it('never lets corrupt AI queue, health, or history checkpoints block opt-out, BLOCK_DOMAIN, or AI site revocation', async () => {
+  const key = 'context_hub_settings_v1';
+  const healthKey = 'raw_ai_delivery_health_v1';
+  db[key] = cfg;
+  // Malformed queue (duplicate IDs containing private text), malformed health, and corrupt history checkpoint.
+  db[queue] = [
+    { id: 'dup', batch: batch('revoked secret text 1') },
+    { id: 'dup', batch: batch('revoked secret text 2') },
+  ];
+  db[healthKey] = { lastAckAt: -5, issue: 42 };
+  db.raw_ai_history_v1 = { version: 1, phase: 'reading', entries: 'corrupt' };
+  db.raw_ai_history_v1_kimi = 'corrupt-kimi';
+
+  const clearedAlarms: string[] = [];
+  let listener!: (msg: unknown, sender: unknown, resolve: (value: unknown) => void) => void;
+  const runtime = {
+    id: 'synthetic',
+    getURL: (p: string) => `chrome-extension://synthetic/${p}`,
+    onMessage: { addListener: (cb: typeof listener) => { listener = cb; } },
+  };
+  Object.assign(chrome, {
+    runtime,
+    alarms: {
+      get: async () => ({}),
+      clear: vi.fn(async (name: string) => { clearedAlarms.push(name); return true; }),
+    },
+    storage: {
+      local: chrome.storage.local,
+      session: {
+        get: async () => ({}),
+        set: async () => {},
+        remove: async () => {},
+      },
+    },
+  });
+  vi.resetModules();
+  await import('../src/background');
+  const run = (msg: object) => new Promise<Record<string, unknown>>(resolve =>
+    listener(msg, { id: 'synthetic' }, v => resolve(v as Record<string, unknown>)),
+  );
+
+  // 1. Disabling collection must succeed even with corrupt queue, health, and history checkpoints.
+  const disableRes = await run({ type: 'SAVE_CONFIG', patch: { enabled: false } });
+  expect(disableRes.error).toBeUndefined();
+  expect((disableRes.settings as { enabled: boolean }).enabled).toBe(false);
+  expect(db[key].enabled).toBe(false);
+  expect(db[queue]).toEqual([]);
+  expect(db[healthKey]).toEqual({});
+  // Corrupt payloads quarantined safely without retaining revoked conversation text.
+  expect(db[queue + '.corrupt']).toMatchObject({ type: 'array', length: 2 });
+  expect(JSON.stringify(db[queue + '.corrupt'])).not.toContain('revoked secret text');
+  expect(db[healthKey + '.corrupt']).toMatchObject({ type: 'object', value: { lastAckAt: -5, issue: 42 } });
+  expect(clearedAlarms).toContain('raw_ai_history_watch');
+  expect(clearedAlarms).toContain('raw_ai_history_watch_kimi');
+
+  // 2. Corrupt health alone + BLOCK_DOMAIN must succeed.
+  db[healthKey] = 'broken-again';
+  const blockRes = await run({ type: 'BLOCK_DOMAIN', domain: 'sensitive.example' });
+  expect(blockRes.ok).toBe(true);
+  expect(db[key].blockedDomains).toEqual(['sensitive.example']);
+  expect(db[healthKey]).toEqual({});
+
+  // 3. Corrupt queue primitive + AI site revocation must succeed.
+  db[queue] = 10;
+  const revokeRes = await run({ type: 'SAVE_CONFIG', patch: { aiSites: [] } });
+  expect(revokeRes.error).toBeUndefined();
+  expect(db[key].aiSites).toEqual([]);
+  expect(db[queue]).toEqual([]);
+  expect(db[queue + '.corrupt']).toMatchObject({ type: 'number', sample: '10' });
+});
+
+it('still persists SETTINGS_KEY under quota pressure when quarantining corrupt AI queue/health', async () => {
+  const q = await reload();
+  db[queue] = 'corrupt-queue';
+  db.raw_ai_delivery_health_v1 = 'corrupt-health';
+  const origSet = chrome.storage.local.set;
+  let attempts = 0;
+  chrome.storage.local.set = vi.fn(async (items: Record<string, unknown>) => {
+    attempts++;
+    if ('raw_ai_local_queue_v1.corrupt' in items || 'raw_ai_delivery_health_v1.corrupt' in items) {
+      throw new Error('QUOTA_BYTES quota exceeded');
+    }
+    Object.assign(db, structuredClone(items));
+  }) as typeof origSet;
+  const optOut = { ...cfg, enabled: false };
+  await q.pruneAi(optOut, false, { key: 'context_hub_settings_v1', previous: cfg });
+  expect(attempts).toBeGreaterThanOrEqual(2);
+  expect(db.context_hub_settings_v1).toEqual(optOut);
+  expect(db[queue]).toEqual([]);
+  expect(db.raw_ai_delivery_health_v1).toEqual({});
+});
