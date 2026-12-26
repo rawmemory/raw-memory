@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import stat
+import subprocess
+import sys
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -267,3 +269,58 @@ def test_late_owner_publication_wins_over_in_flight_force(legacy, monkeypatch):
     assert (selected / "owner.txt").read_text() == "Existing export"
     assert (legacy / "memory/new-note.md").is_file()
     assert memory_layout.is_markdown_memory_active(legacy)
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_crash_before_or_after_publication_never_reopens_retired_sql(legacy, renamed):
+    # os._exit is deliberate: no exception handler or temporary directory cleanup.
+    program = """
+import os, sys
+from pathlib import Path
+from context_hub.memory_layout import publishing_markdown_owner
+from context_hub.md_memory import migrate_sqlite_to_markdown_memory
+from context_hub.store import HubStore
+root = Path(sys.argv[1])
+stage = root / '.memory-upgrade-crash' / 'memory'
+store = HubStore(root, read_only=True)
+migrate_sqlite_to_markdown_memory(store, output_dir=stage, preserve_card_ids=True)
+with publishing_markdown_owner(root, stage=stage):
+    if sys.argv[2] == 'published':
+        stage.rename(root / 'memory')
+    os._exit(13)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(legacy), "published" if renamed else "preparing"],
+        cwd=legacy, timeout=20,
+    )
+    assert result.returncode == 13
+    assert memory_layout.is_markdown_memory_active(legacy)
+    if renamed:
+        # The volume may go offline immediately after the publisher crashes.
+        (legacy / "memory").rename(legacy / "disconnected")
+    with closing(HubStore(legacy, initialize_memory=True)) as store:
+        assert store.markdown_authority == renamed
+        assert memory_layout.markdown_memory_unavailable(legacy) == renamed
+        assert not (legacy / "memory").exists()
+    if renamed:
+        with closing(HubStore(legacy, read_only=True)) as store, pytest.raises(REFUSED):
+            migrate(store)
+        (legacy / "disconnected").rename(legacy / "memory")
+        assert not memory_layout.markdown_memory_unavailable(legacy)
+    else:
+        _cutover(legacy)
+    assert len(MarkdownMemoryStore(legacy / "memory").list_cards()) == 1
+
+
+def test_adopt_older_generated_index_when_manifest_is_temporarily_missing(legacy):
+    _cutover(legacy)
+    (legacy / RECEIPT).unlink()
+    manifest = legacy / "memory" / memory_layout.MANIFEST_FILENAME
+    manifest.rename(legacy / "missing")
+    with closing(HubStore(legacy, initialize_memory=True)) as store:
+        assert store.markdown_authority and memory_layout.markdown_memory_unavailable(legacy)
+        assert not MarkdownMemoryStore(legacy / "memory").list_cards()
+        (legacy / "missing").rename(manifest)
+        assert len(MarkdownMemoryStore(legacy / "memory").list_cards()) == 1
+        (legacy / "memory").rename(legacy / "disconnected")
+        assert store.markdown_authority and memory_layout.markdown_memory_unavailable(legacy)

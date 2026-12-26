@@ -3045,7 +3045,7 @@ def migrate_sqlite_to_markdown_memory(
                         raise MarkdownConflictError("Library changed during migration")
             _verify_location()
             if owner_target:
-                stack.enter_context(publishing_markdown_owner(store.data_dir))
+                stack.enter_context(publishing_markdown_owner(store.data_dir, stage=stage_dir))
             if force and target_dir.is_dir():
                 t_lock = target_dir / LOCK_FILENAME
                 if t_lock.is_symlink():

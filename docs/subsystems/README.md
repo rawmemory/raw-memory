@@ -695,11 +695,18 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
   (with or without frontmatter) are discovered intact by `list_cards`/`search`/`reindex_toc` without
   overwriting content; programmatic updates support `expected_sha256` optimistic concurrency (`409`
   `MarkdownConflictError`).
-- `migrate_sqlite_to_markdown_memory` reads `hub.sqlite3` read-only, excludes all `local_only`,
-  deleted, expired, and evidence-withdrawn items, deduplicates cross-project identical decisions,
-  builds in a private staging directory, enforces strict `lint(l0_db_path=...)`, and backs up any
-  existing non-empty `memory/` directory before `--force` replacement.
-- Verify with `uv run pytest tests/test_md_memory_core.py tests/test_engineering_guards.py`.
+- The Workbench and `raw-memory migrate-markdown-first` preserve individual card IDs and
+  expiry times during cutover. They read legacy rows without modifying them, exclude restricted,
+  deleted, expired and withdrawn evidence, lint a private stage, then recheck the snapshot under a
+  writer lock before publishing. Use `--dry-run --aggregate-only` to preview.
+- Before cutover, a separate export can fold related project cards and deduplicate identical
+  decisions. Only that independent export accepts `--force`, with a same-volume backup.
+  After cutover the retired database cannot be imported again, including into a separate export.
+- `.raw-memory-markdown-v1` beside the library records ownership. Keep it with the library when
+  moving or backing up the Hub. If storage disappears, restore the original `memory/` directory
+  and manifest. A writable restart can recognize an interrupted, unpublished stage by its
+  original directory identity and linked claim. It never replays an already published migration.
+- Verify with `uv run pytest tests/test_md_memory_core.py tests/test_markdown_remigration_safety.py tests/test_markdown_owner_unavailable.py tests/test_markdown_withdraw_offline.py`.
 
 ### Markdown-First Consumer Rewiring (`REC-306`)
 
@@ -713,7 +720,14 @@ Verify with `uv run pytest tests/test_derivative_visibility.py tests/test_memory
     and CLI (`raw-memory recall`, `raw-memory remember`) read/write `<data_dir>/memory/` directly
     while archiving verbatim `source_quote` to immutable L0 and enforcing `has_private_evidence`.
   - `HubStore.update_raw_privacy(..., "local_only")`, `delete_raw`, and `delete_raw_batch` automatically
-    propagate `withdraw_evidence()` into `<data_dir>/memory/` in real time.
+    propagate `withdraw_evidence()` into `<data_dir>/memory/`. When files are offline, the
+    durable withdrawal ticket and a content-free `.raw-memory-withdrawing-v1` flag keep cached
+    summaries out of hooks and readers. Reconnecting the Workbench or reopening a writable Hub
+    completes pending work before the library becomes available again. SessionStart never writes.
+- The Atlas and channel badges use active, unambiguous cards and their eligible direct evidence.
+  They omit inferred edges, adjacent turns and audio that needs full transcript verification.
+  During an outage the editor keeps its draft in the open window and checks file identity and
+  version before offering to resume. The user can copy an unsaved draft before closing.
 - `context_eval/workbench_md_memory.py` exposes `/api/v2/md-memory/*` (`status`, `index`, `cards`,
   `card` GET/PUT/DELETE, `cards` POST, `card/archive`, `reindex`, `reveal`) and `memory_atlas.js`
   provides the `Markdown` lens for browsing/editing `.md` files with `expected_sha256` `409` guards

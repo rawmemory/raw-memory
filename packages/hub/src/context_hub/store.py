@@ -113,8 +113,10 @@ from .meeting_context import (
 from .memory_layout import (
     is_markdown_memory_active,
     mark_withdrawal_pending,
+    markdown_memory_unavailable,
     markdown_withdrawal_pending,
     memory_root_dir,
+    recover_unpublished_markdown,
     register_managed_markdown,
 )
 from .models import (
@@ -1076,6 +1078,9 @@ class HubStore:
 
     def _initialize_memory(self) -> None:
         """Initialize empty product stores. Never hide an existing legacy library."""
+        if markdown_memory_unavailable(self.data_dir):
+            with self._tx(True):
+                recover_unpublished_markdown(self.data_dir)
         if self.markdown_authority:
             register_managed_markdown(self.data_dir)
             return

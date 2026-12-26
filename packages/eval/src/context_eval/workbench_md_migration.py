@@ -97,7 +97,7 @@ def _publish(store: HubStore, root: Path, preview: _Preview) -> dict[str, Any]:
                 raise _blocked("preview_changed")
             try:
                 # rename on one volume refuses a nonempty destination, including late owner edits.
-                with publishing_markdown_owner(root):
+                with publishing_markdown_owner(root, stage=stage):
                     stage.rename(memory_root_dir(root))
             except OSError:
                 if memory_root_dir(root).exists() or memory_root_dir(root).is_symlink():
