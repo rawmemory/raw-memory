@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/context-instrumentality-project}"
+RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/raw-memory}"
 DEFAULT_RELEASE_TAG="v0.5.0-beta.9"
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-${DEFAULT_RELEASE_TAG}}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}}"

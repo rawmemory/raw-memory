@@ -1683,3 +1683,532 @@ def test_w3i_prune_chunked_in_params_and_explain_query_plan_guards(tmp_path: Pat
             assert int(conn.execute("SELECT COUNT(*) FROM relation_entities").fetchone()[0]) == 50
             assert int(conn.execute("SELECT COUNT(*) FROM relation_edges").fetchone()[0]) == 50
             assert int(conn.execute("SELECT COUNT(*) FROM semantic_vectors").fetchone()[0]) == 50
+
+
+# ----------------------------------------------------------------------
+# 6. Wave 3K-2: Phase-2 Untracked-FTS Exact Parity Short-Circuit & Soundness
+# ----------------------------------------------------------------------
+
+
+def test_w3k_phase2_fts_parity_shortcircuit_post_prune_tight_budget(tmp_path: Path) -> None:
+    """1:1 tracked DB post-prune terminates cleanly (`has_more=False, done=True`) under tight budget."""
+    base_ts = 1_772_800_000_000
+    hub_dir = tmp_path / "hub_w3k_parity"
+
+    with closing(HubStore(hub_dir)) as store:
+        # Bulk-insert 2,000 already-pruned mechanical `tool_trace` rows (both prefix & non-prefix,
+        # NOT in `raw_fts` / `raw_fts_rowids`) + 200 tracked prose rows (1:1 parity in `raw_fts`
+        # and `raw_chunks_fts`).
+        with store._tx(True) as conn:
+            raw_rows = []
+            for i in range(2000):
+                rid = f"w3k_pruned_tool_{i:04d}"
+                if i % 3 == 0:
+                    kind = "tool_call"
+                    body = json.dumps({"type": "tool_use", "name": "exec", "idx": i})
+                elif i % 3 == 1:
+                    kind = "mcp_tool_use"
+                    body = f"opaque non-prefix mechanical payload {i}"
+                else:
+                    kind = "chat_turn"
+                    body = f"[tool_call: exec] echo pruned_{i}"
+                raw_rows.append(
+                    (
+                        rid,
+                        "ai_chat",
+                        "chat-history/codex",
+                        f"sess-w3k:{rid}",
+                        kind,
+                        base_ts + i,
+                        base_ts + i,
+                        base_ts + i,
+                        "dev",
+                        "codex",
+                        "proj-w3k",
+                        None,
+                        "shareable",
+                        1.0,
+                        "tool_trace",
+                        f"[codex] {rid}",
+                        body,
+                        None,
+                        len(body),
+                        None,
+                        "{}",
+                        f"hash_t_{i}",
+                        None,
+                        0,
+                        1,
+                        base_ts,
+                        base_ts,
+                    )
+                )
+            for i in range(200):
+                rid = f"w3k_prose_{i:04d}"
+                body = f"Substantive human design decision #{i} about quartz memory architecture."
+                raw_rows.append(
+                    (
+                        rid,
+                        "ai_chat",
+                        "chat-history/codex",
+                        f"sess-w3k:{rid}",
+                        "chat_turn",
+                        base_ts + 50_000 + i,
+                        base_ts + 50_000 + i,
+                        base_ts + 50_000 + i,
+                        "dev",
+                        "self",
+                        "proj-w3k",
+                        None,
+                        "shareable",
+                        1.0,
+                        None,
+                        f"[codex] {rid}",
+                        body,
+                        None,
+                        len(body),
+                        None,
+                        "{}",
+                        f"hash_p_{i}",
+                        None,
+                        0,
+                        1,
+                        base_ts,
+                        base_ts,
+                    )
+                )
+            conn.executemany(
+                "INSERT INTO raw_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                raw_rows,
+            )
+            # Track all 200 prose rows 1:1 in raw_fts & 20 in raw_chunks_fts
+            for i in range(200):
+                rid = f"w3k_prose_{i:04d}"
+                cur = conn.execute(
+                    "INSERT INTO raw_fts(raw_id, tokens) VALUES (?, ?)",
+                    (rid, f"substantive quartz memory design {i}"),
+                )
+                conn.execute(
+                    "INSERT INTO raw_fts_rowids(raw_id, tbl, fts_rowid) VALUES (?, 'raw_fts', ?)",
+                    (rid, int(cur.lastrowid)),
+                )
+                if i < 20:
+                    ccur = conn.execute(
+                        "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) VALUES (?, 0, 64, ?)",
+                        (rid, f"quartz chunk {i}"),
+                    )
+                    conn.execute(
+                        "INSERT INTO raw_fts_rowids(raw_id, tbl, fts_rowid) VALUES (?, 'raw_chunks_fts', ?)",
+                        (rid, int(ccur.lastrowid)),
+                    )
+            max_rowid = int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0])
+
+            # 1. Exact parity helpers report zero untracked rows for both FTS tables
+            assert store._list_untracked_fts_rowids(conn, "raw_fts") == []
+            assert store._list_untracked_fts_rowids(conn, "raw_chunks_fts") == []
+            assert store._has_untracked_fts_rows(conn, "raw_fts") is False
+            assert store._has_untracked_fts_rows(conn, "raw_chunks_fts") is False
+
+            # 2. EXPLAIN QUERY PLAN guards: parity EXCEPT uses compact *_docsize (no raw_fts/raw_events scan),
+            #    chunk filter uses O(1) FTS5 rowid seek + covering PK index, fallback uses FTS5 keyset range!
+            except_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    """EXPLAIN QUERY PLAN
+                       SELECT id FROM raw_fts_docsize
+                       EXCEPT
+                       SELECT fts_rowid FROM raw_fts_rowids WHERE tbl = ?""",
+                    ("raw_fts",),
+                ).fetchall()
+            ]
+            except_text = " | ".join(except_plan)
+            assert "raw_fts_docsize" in except_text
+            assert "raw_fts_rowids" in except_text
+            assert "VIRTUAL TABLE" not in except_text
+            assert "raw_events" not in except_text
+
+            mech_r = mechanical_ai_tool_sql("r")
+            chunk_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    f"""EXPLAIN QUERY PLAN
+                        SELECT f.rowid AS _rowid, f.raw_id
+                        FROM raw_fts f
+                        CROSS JOIN raw_events r ON r.id = f.raw_id
+                        WHERE f.rowid IN (?, ?)
+                          AND {mech_r}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM raw_fts_rowids m
+                              WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                          )""",
+                    (1, 2, "raw_fts"),
+                ).fetchall()
+            ]
+            chunk_text = " | ".join(chunk_plan)
+            assert "VIRTUAL TABLE INDEX 0:=" in chunk_text, chunk_plan
+            assert "sqlite_autoindex_raw_fts_rowids_1" in chunk_text, chunk_plan
+            assert "sqlite_autoindex_raw_events_1" in chunk_text, chunk_plan
+            assert "TEMP B-TREE" not in chunk_text, chunk_plan
+
+            fallback_plan = [
+                str(r["detail"])
+                for r in conn.execute(
+                    f"""EXPLAIN QUERY PLAN
+                        SELECT f.rowid AS _rowid, f.raw_id
+                        FROM raw_fts f
+                        CROSS JOIN raw_events r ON r.id = f.raw_id
+                        WHERE f.rowid > ? AND f.rowid <= ?
+                          AND {mech_r}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM raw_fts_rowids m
+                              WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                          )
+                        ORDER BY f.rowid ASC
+                        LIMIT ?""",
+                    (0, 1000, "raw_fts", 100),
+                ).fetchall()
+            ]
+            fallback_text = " | ".join(fallback_plan)
+            assert "VIRTUAL TABLE INDEX 64:><" in fallback_text, fallback_plan
+            assert "TEMP B-TREE" not in fallback_text, fallback_plan
+
+        # 3. Phase-2 tail call (mirrors live Passes 36-37) with tight time_budget_s=0.05:
+        #    terminates cleanly with ZERO write transactions, has_more=False, done=True!
+        write_tx_calls = 0
+        orig_tx = store._tx
+
+        def _spy_tx(write: bool = False, *, batch: bool = False):
+            nonlocal write_tx_calls
+            if write:
+                write_tx_calls += 1
+            return orig_tx(write, batch=batch)
+
+        with patch.object(store, "_tx", side_effect=_spy_tx):
+            tail_exec = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=1000,
+                prune_fts=True,
+                max_batches=15,
+                time_budget_s=0.05,
+                start_after_rowid=max_rowid,
+            )
+            full_exec = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=1000,
+                prune_fts=True,
+                max_batches=15,
+                time_budget_s=0.5,
+                start_after_rowid=0,
+            )
+            tail_dry = store.prune_mechanical_tool_derived_bloat(
+                dry_run=True,
+                prune_fts=True,
+                start_after_rowid=max_rowid,
+            )
+
+        assert write_tx_calls == 0
+        for res in (tail_exec, full_exec, tail_dry):
+            assert res["tagged_events"] == 0
+            assert res["deleted_fts_rows"] == 0
+            assert res["batches_written"] == 0
+            assert res["has_more"] is False
+            assert res["done"] is True
+        assert tail_exec["elapsed_ms"] < 50.0
+
+
+def test_w3k_phase2_soundness_orphan_rowids_cannot_mask_untracked_legacy_fts(
+    tmp_path: Path,
+) -> None:
+    """Orphan `raw_fts_rowids` rows (even when total counts match 1:1) MUST NOT hide untracked FTS rows."""
+    base_ts = 1_772_850_000_000
+    hub_dir = tmp_path / "hub_w3k_orphan_soundness"
+
+    with closing(HubStore(hub_dir)) as store:
+        # Seed 3 prose turns + 2 mechanical tool turns (1 prefix, 1 non-prefix JSON tool_call)
+        for i in range(3):
+            store.ingest_event(
+                _ai_turn(
+                    f"keep_prose_{i}",
+                    f"Human discussion note #{i} on emerald consistency invariants.",
+                    role="user",
+                    t_start=base_ts + i * 1_000,
+                    project="proj-emerald",
+                    session_id="sess-em",
+                ),
+                write_l0=False,
+                sync_md=False,
+            )
+        store.ingest_event(
+            _ai_turn(
+                "untracked_prefix_tool",
+                "[tool_call: exec] command=echo emerald_prefix",
+                role="assistant",
+                t_start=base_ts + 10_000,
+                project="proj-emerald",
+                session_id="sess-em",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        store.ingest_event(
+            _ai_turn(
+                "untracked_json_tool",
+                json.dumps({"type": "tool_use", "name": "read_file", "path": "emerald.py"}),
+                role="tool",
+                kind="tool_call",
+                t_start=base_ts + 11_000,
+                project="proj-emerald",
+                session_id="sess-em",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # Create exact count collision:
+        # - Remove tracking rows for BOTH mechanical tool rows (2 genuine untracked FTS rows)
+        # - Inject 2 orphan `raw_fts_rowids` rows (1 synthetic missing rowid + 1 deleted FTS rowid)
+        with store._tx(True) as conn:
+            conn.execute(
+                "DELETE FROM raw_fts_rowids WHERE raw_id IN ('untracked_prefix_tool', 'untracked_json_tool')"
+            )
+            conn.execute("DELETE FROM raw_fts WHERE raw_id = 'keep_prose_2'")  # leaves orphan row in raw_fts_rowids
+            conn.execute(
+                "INSERT INTO raw_fts_rowids(raw_id, tbl, fts_rowid) VALUES ('orphan_ghost_event', 'raw_fts', 999999)"
+            )
+            # Tag mechanical rows as already `tool_trace` so Phase 1 has 0 work and Phase 2 alone catches them
+            conn.execute(
+                "UPDATE raw_events SET curation_tier = 'tool_trace' "
+                "WHERE id IN ('untracked_prefix_tool', 'untracked_json_tool')"
+            )
+
+            fts_cnt = int(conn.execute("SELECT COUNT(*) FROM raw_fts").fetchone()[0])
+            tracked_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM raw_fts_rowids WHERE tbl = 'raw_fts'").fetchone()[0]
+            )
+            # Total counts are IDENTICAL (4 == 4), which would fool naive COUNT == COUNT!
+            assert fts_cnt == tracked_cnt == 4
+            assert store._has_untracked_fts_rows(conn, "raw_fts") is True
+            untracked_fids = store._list_untracked_fts_rowids(conn, "raw_fts")
+            assert untracked_fids is not None and len(untracked_fids) == 2
+
+        # 1. dry_run=True detects both untracked rows with zero mutations
+        dry = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
+        assert dry["tagged_events"] == 0
+        assert dry["deleted_fts_rows"] == 2
+        assert dry["has_more"] is True
+        assert dry["done"] is False
+
+        # 2. Bounded execute (`batch_size=1, max_batches=1`): drains 1 row per call cleanly
+        pass1 = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=1,
+            prune_fts=True,
+            max_batches=1,
+            time_budget_s=10.0,
+        )
+        assert pass1["deleted_fts_rows"] == 1
+        assert pass1["batches_written"] == 1
+        assert pass1["has_more"] is True
+        assert pass1["done"] is False
+
+        pass2 = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=1,
+            prune_fts=True,
+            max_batches=1,
+            time_budget_s=10.0,
+            start_after_rowid=pass1["next_after_rowid"],
+        )
+        assert pass2["deleted_fts_rows"] == 1
+        assert pass2["batches_written"] == 1
+        assert pass2["has_more"] is False
+        assert pass2["done"] is True
+
+        # 3. Post-clean invariants: both mechanical FTS rows deleted, surviving prose intact,
+        #    and remaining orphan rows do NOT cause false-positive work on subsequent runs!
+        with store._tx(False) as conn:
+            remaining_fts_ids = {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts").fetchall()}
+            assert remaining_fts_ids == {"keep_prose_0", "keep_prose_1"}
+            assert store._has_untracked_fts_rows(conn, "raw_fts") is False
+        with store._tx(True) as conn:
+            conn.execute("INSERT INTO raw_fts(raw_fts) VALUES('integrity-check')")
+
+        write_tx_calls = 0
+        orig_tx = store._tx
+
+        def _spy_tx(write: bool = False, *, batch: bool = False):
+            nonlocal write_tx_calls
+            if write:
+                write_tx_calls += 1
+            return orig_tx(write, batch=batch)
+
+        with patch.object(store, "_tx", side_effect=_spy_tx):
+            pass3 = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=10,
+                prune_fts=True,
+                time_budget_s=5.0,
+            )
+        assert write_tx_calls == 0
+        assert pass3["deleted_fts_rows"] == 0
+        assert pass3["batches_written"] == 0
+        assert pass3["has_more"] is False
+        assert pass3["done"] is True
+
+
+def test_w3k_phase2_legacy_untracked_nonprefix_chunks_and_docsize_fallback(tmp_path: Path) -> None:
+    """Legacy untracked non-prefix tool rows (incl. JSON, empty-token, raw_chunks_fts, & fallback) clean cleanly."""
+    base_ts = 1_772_900_000_000
+    hub_dir = tmp_path / "hub_w3k_nonprefix_chunks"
+
+    with closing(HubStore(hub_dir)) as store:
+        # 1. Untracked prose turn (MUST survive!)
+        store.ingest_event(
+            _ai_turn(
+                "untracked_keep_prose",
+                "Human roadmap note about topaz indexing and latency budgets.",
+                role="user",
+                t_start=base_ts,
+                project="proj-topaz",
+                session_id="sess-topaz",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        # 2. Untracked non-prefix JSON tool_use turn (with long payload -> also creates raw_chunks_fts!)
+        long_json = json.dumps(
+            {
+                "type": "tool_use",
+                "name": "read_file",
+                "input": {"path": "topaz.py", "padding": "topaz_payload " * 250},
+            }
+        )
+        store.ingest_event(
+            _ai_turn(
+                "legacy_nonprefix_json",
+                long_json,
+                role="tool",
+                kind="mcp_tool_use",
+                t_start=base_ts + 1_000,
+                project="proj-topaz",
+                session_id="sess-topaz",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        # 3. Untracked non-prefix `kind="tool_call"` with custom body (zero `tool_call` token in text!)
+        store.ingest_event(
+            _ai_turn(
+                "legacy_nonprefix_custom",
+                "opaque binary digest 9f86d081884c7d659a2feaa0c55ad015",
+                role="tool",
+                kind="tool_call",
+                t_start=base_ts + 2_000,
+                project="proj-topaz",
+                session_id="sess-topaz",
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+        # 4. Untracked `tool_trace` row with empty FTS tokens (MATCH probes can never hit it!)
+        store.ingest_event(
+            _ai_turn(
+                "legacy_empty_token_trace",
+                "---",
+                role="tool",
+                t_start=base_ts + 3_000,
+                project="proj-topaz",
+                session_id="sess-topaz",
+                extra_ctx={"curation_tier": "tool_trace"},
+            ),
+            write_l0=False,
+            sync_md=False,
+        )
+
+        # Ensure raw_chunks_fts has at least 1 row for legacy_nonprefix_json, then strip ALL
+        # `raw_fts_rowids` rows so every FTS row is untracked legacy state.
+        with store._tx(True) as conn:
+            chunk_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw_chunks_fts WHERE raw_id = 'legacy_nonprefix_json'"
+                ).fetchone()[0]
+            )
+            if chunk_cnt == 0:
+                conn.execute(
+                    "INSERT INTO raw_chunks_fts(raw_id, chunk_offset, chunk_len, tokens) "
+                    "VALUES ('legacy_nonprefix_json', 0, 256, 'topaz_payload read_file')"
+                )
+                chunk_cnt = 1
+            conn.execute("DELETE FROM raw_fts_rowids")
+            expected_deleted = 3 + chunk_cnt
+
+        dry = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
+        assert dry["deleted_fts_rows"] == expected_deleted
+        assert dry["has_more"] is True
+        assert dry["done"] is False
+
+        exec_res = store.prune_mechanical_tool_derived_bloat(
+            dry_run=False,
+            batch_size=10,
+            prune_fts=True,
+            time_budget_s=10.0,
+        )
+        assert exec_res["deleted_fts_rows"] == expected_deleted
+        assert exec_res["has_more"] is False
+        assert exec_res["done"] is True
+
+        with store._tx(False) as conn:
+            assert {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts").fetchall()} == {
+                "untracked_keep_prose"
+            }
+            assert {r[0] for r in conn.execute("SELECT raw_id FROM raw_chunks_fts").fetchall()} == set()
+            assert int(conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]) == 4  # 0 L0 deletes!
+
+        # 5. Defensive fallback path when `{tbl}_docsize` is unavailable (`_list_untracked_fts_rowids` -> None):
+        #    re-insert 2 untracked non-prefix mechanical rows and verify dry_run + bounded execute clean both!
+        with store._tx(True) as conn:
+            conn.execute(
+                "INSERT INTO raw_fts(raw_id, tokens) VALUES ('legacy_nonprefix_custom', 'opaque fallback 1')"
+            )
+            conn.execute(
+                "INSERT INTO raw_fts(raw_id, tokens) VALUES ('legacy_empty_token_trace', '')"
+            )
+
+        with patch.object(HubStore, "_list_untracked_fts_rowids", return_value=None):
+            fb_dry = store.prune_mechanical_tool_derived_bloat(dry_run=True, prune_fts=True)
+            assert fb_dry["deleted_fts_rows"] == 2
+            assert fb_dry["has_more"] is True
+            assert fb_dry["done"] is False
+
+            fb_p1 = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=1,
+                prune_fts=True,
+                max_batches=1,
+                time_budget_s=10.0,
+            )
+            assert fb_p1["deleted_fts_rows"] == 1
+            assert fb_p1["batches_written"] == 1
+            assert fb_p1["has_more"] is True
+            assert fb_p1["done"] is False
+
+            fb_p2 = store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=1,
+                prune_fts=True,
+                max_batches=2,
+                time_budget_s=10.0,
+                start_after_rowid=fb_p1["next_after_rowid"],
+            )
+            assert fb_p2["deleted_fts_rows"] == 1
+            assert fb_p2["batches_written"] == 1
+            assert fb_p2["has_more"] is False
+            assert fb_p2["done"] is True
+
+        with store._tx(False) as conn:
+            assert {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts").fetchall()} == {
+                "untracked_keep_prose"
+            }
+        with store._tx(True) as conn:
+            conn.execute("INSERT INTO raw_fts(raw_fts) VALUES('integrity-check')")
+            conn.execute("INSERT INTO raw_chunks_fts(raw_chunks_fts) VALUES('integrity-check')")

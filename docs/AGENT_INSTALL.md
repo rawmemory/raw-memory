@@ -1,7 +1,7 @@
 # Raw Memory — Automated Agent Install, First-Time Memory Generation & Ongoing Maintenance Runbook
 
 > Canonical hosted copy: `https://rawmemory.app/agent-install.md`
-> Repository: `https://github.com/rawmemory/context-instrumentality-project` (MIT, local-first)
+> Repository: `https://github.com/rawmemory/raw-memory` (MIT, local-first)
 
 You are helping the user download, install, initialize, generate their first real memories, and set up ongoing maintenance for **Raw Memory** on their local machine.
 
