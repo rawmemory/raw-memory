@@ -2,7 +2,7 @@
 # Raw Memory · All-in-One Core Beta Installer (macOS)
 # Usage:
 #   Verify the installer first. See docs/AGENT_INSTALL.md.
-#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.1/assets
+#   bash install-beta.sh --local-dir ./release-staging/v0.5.0-beta.10/assets
 #
 # Compatible with macOS default Bash 3.2+. Never touches or deletes existing user memory data.
 
@@ -12,11 +12,16 @@ RELEASE_REPO="${RAWMEMORY_RELEASE_REPO:-rawmemory/raw-memory}"
 DEFAULT_RELEASE_TAG="v0.5.0-beta.10"
 RELEASE_TAG="${RAWMEMORY_RELEASE_TAG:-${DEFAULT_RELEASE_TAG}}"
 BASE_URL="${RAWMEMORY_BASE_URL:-https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}}"
-BASE_URL_CLI=0
+BASE_URL_EXPLICIT=0
+if [ -n "${RAWMEMORY_BASE_URL:-}" ]; then
+  BASE_URL="${BASE_URL%/}"
+  BASE_URL_EXPLICIT=1
+fi
 FALLBACK_EXPLICIT=0
 if [ -n "${RAWMEMORY_FALLBACK_BASE_URL+x}" ]; then FALLBACK_EXPLICIT=1; fi
-FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL:-https://rawmemory.app/install-assets}"
-if [ "$RELEASE_TAG" != "$DEFAULT_RELEASE_TAG" ] && [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
+FALLBACK_BASE_URL="${RAWMEMORY_FALLBACK_BASE_URL-https://rawmemory.app/install-assets}"
+FALLBACK_BASE_URL="${FALLBACK_BASE_URL%/}"
+if [ "$FALLBACK_EXPLICIT" -eq 0 ] && { [ "$RELEASE_TAG" != "$DEFAULT_RELEASE_TAG" ] || [ "$BASE_URL_EXPLICIT" -eq 1 ]; }; then
   FALLBACK_BASE_URL=""
 fi
 LOCAL_DIR=""
@@ -81,17 +86,20 @@ derive_mv3_from_local_manifest() {
   elif [ -f "$(dirname "$dir")/MANIFEST.json" ]; then
     manifest_path="$(dirname "$dir")/MANIFEST.json"
   fi
-  if [ -n "$manifest_path" ] && command -v python3 >/dev/null 2>&1; then
+  # The system python3 may dispatch to the developer-tools installer, even in
+  # a dry run. Use the same stock Perl runtime required by macOS shasum.
+  if [ -n "$manifest_path" ]; then
     local found_mv3=""
-    found_mv3="$(python3 - "$manifest_path" <<'PY' 2>/dev/null || true
-import json, pathlib, sys
-data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-for art in data.get("artifacts") or []:
-    if isinstance(art, dict) and art.get("kind") == "browser_mv3_zip" and art.get("path"):
-        print(pathlib.Path(str(art["path"])).name)
-        break
-PY
-)"
+    found_mv3="$(/usr/bin/perl -MJSON::PP -MFile::Basename -e '
+      open my $input, "<", $ARGV[0] or exit 1;
+      local $/;
+      my $manifest = decode_json(<$input>);
+      for my $item (@{$manifest->{artifacts} || []}) {
+        next unless ref($item) eq "HASH" && $item->{kind} eq "browser_mv3_zip" && $item->{path};
+        print basename($item->{path});
+        last;
+      }
+    ' -- "$manifest_path" 2>/dev/null || true)"
     if [ -n "$found_mv3" ] && [[ "$found_mv3" =~ ^read-for-agent-mv3-[A-Za-z0-9._-]+\.zip$ ]]; then
       MV3_FILE="$found_mv3"
     fi
@@ -103,7 +111,7 @@ usage() {
 Raw Memory Core Beta Installer (v0.5.0-beta.10)
 
 Options:
-  --tag <tag>           Release tag to fetch (default: v0.5.0-beta.10)
+  --tag <tag>           Select assets (online dependencies are pinned to v0.5.0-beta.10)
   --base-url <url>      Custom download base URL
   --local-dir <dir>     Install from local staged assets directory (offline-friendly)
   --wheelhouse <dir>    Use only local dependency wheels with --local-dir (requires uv and Python 3.12)
@@ -123,7 +131,7 @@ while [ $# -gt 0 ]; do
     --tag)
       [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       RELEASE_TAG="$2"
-      if [ "$BASE_URL_CLI" -eq 0 ]; then
+      if [ "$BASE_URL_EXPLICIT" -eq 0 ]; then
         BASE_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}"
       fi
       if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
@@ -134,7 +142,7 @@ while [ $# -gt 0 ]; do
     --base-url)
       [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; usage >&2; exit 1; }
       BASE_URL="${2%/}"
-      BASE_URL_CLI=1
+      BASE_URL_EXPLICIT=1
       if [ "$FALLBACK_EXPLICIT" -eq 0 ]; then
         FALLBACK_BASE_URL=""
       fi
@@ -269,6 +277,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ ! -w "$APPS_DIR" ];
   APPS_DIR="$HOME/Applications"
 fi
 
+REGISTER_SERVICES=0
+if [ "$NO_LAUNCH" -eq 0 ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "${DATA_DIR%/}" = "$HOME/.local/share/context-hub-v2" ]; then
+  REGISTER_SERVICES=1
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
   cat <<EOF
 Raw Memory Beta Install Plan (${RELEASE_TAG})
@@ -282,12 +295,26 @@ Raw Memory Beta Install Plan (${RELEASE_TAG})
   Components:
     - Raw Memory Python Core + Workbench + MCP + Vault (${WHEEL_FILE})
     - Read for Agent MV3 Extension (${MV3_FILE}) -> ${DATA_DIR}/extensions/browser/dist
-    - Raw Memory.app (${DMG_FILE}) -> ${APPS_DIR}/Raw Memory.app
-    - Clip for Agent.app ($([ "$SKIP_CLIP" -eq 1 ] && echo "SKIP" || echo "${CLIP_FILE}"))
+EOF
+  if [ "$ARCH" = "arm64" ]; then
+    echo "    - Raw Memory.app (${DMG_FILE}) -> ${APPS_DIR}/Raw Memory.app"
+    echo "    - Clip for Agent.app ($([ "$SKIP_CLIP" -eq 1 ] && echo "SKIP" || echo "${CLIP_FILE}"))"
+  else
+    echo "    - SKIP Raw Memory.app (${DMG_FILE}) and Clip for Agent.app (Apple silicon only)"
+    echo "    - Workbench and collector LaunchAgents: $([ "$REGISTER_SERVICES" -eq 1 ] && echo "register" || echo "SKIP")"
+  fi
+  cat <<EOF
     - Record for Agent Local Skill ($([ "$SKIP_SKILL" -eq 1 ] && echo "SKIP" || echo "${SKILL_FILE}"))
     - Scrubbed Diagnostics Tool (${DIAG_FILE}) -> ${BIN_DIR}/rawmemory-diagnostics
 EOF
   exit 0
+fi
+
+# A standalone installation may own the default port without a CLI runtime.
+if [ "$NO_LAUNCH" -eq 0 ] && [ ! -e "$DATA_DIR/runtime" ] && { [ "$ARCH" = arm64 ] || [ "$REGISTER_SERVICES" -eq 1 ]; }; then
+  if curl -q --noproxy '*' -fsS --max-time 1 -o /dev/null "http://127.0.0.1:8765/api/v2/health" 2>/dev/null; then
+    fail "Another service is already running on port 8765. If you use Raw Memory Standalone, open its Workbench. Quit the active engine before switching installations."
+  fi
 fi
 
 WORK_DIR="$(mktemp -d /tmp/rawmemory-install.XXXXXX)"
@@ -453,10 +480,39 @@ curl_fetch_sha256() {
   fi
 }
 
+USE_MANAGED_PYTHON=0
+create_venv() {
+  if [ "$USE_MANAGED_PYTHON" -eq 1 ]; then
+    # Without this flag uv itself may probe the macOS developer-tools stub.
+    "$UV_BIN" venv --managed-python --python 3.12 "$1"
+  else
+    "$UV_BIN" venv --python 3.12 "$1"
+  fi
+}
+
+# Check every archive before extraction, even without Xcode Command Line Tools.
+# Do not probe /usr/bin/python3 by running it: on a stock Mac it is a GUI stub.
+prepare_archive_python() {
+  ARCHIVE_PY="$(type -P python3.12 || true)"
+  if [ -z "$ARCHIVE_PY" ]; then
+    if [[ "$OSTYPE" == darwin* ]] || command -v xcode-select >/dev/null 2>&1; then
+      if ! xcode-select -p >/dev/null 2>&1; then USE_MANAGED_PYTHON=1; fi
+    fi
+    if [ "$USE_MANAGED_PYTHON" -eq 0 ]; then
+      ARCHIVE_PY="$(type -P python3 || true)"
+    fi
+  fi
+  if [ -z "$ARCHIVE_PY" ]; then
+    # uv can reuse this interpreter for the real runtime. In offline mode,
+    # missing Python must fail before replacing any installed component.
+    create_venv "$WORK_DIR/verify"
+    ARCHIVE_PY="$WORK_DIR/verify/bin/python"
+  fi
+}
+
 inspect_zip_archive() {
   local zip_path="$1"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$zip_path" <<'PY'
+  "$ARCHIVE_PY" -I - "$zip_path" <<'PY'
 import posixpath
 import stat
 import sys
@@ -491,28 +547,6 @@ try:
 except Exception:
     sys.exit(1)
 PY
-    return $?
-  fi
-
-  local entries modes entry mode_line
-  entries="$(unzip -Z -1 "$zip_path" 2>/dev/null)" || return 1
-  while IFS= read -r entry; do
-    [ -n "$entry" ] || continue
-    case "$entry" in
-      /*|*\\*|..|../*|*/..|*/../*) return 1 ;;
-    esac
-  done <<EOF
-$entries
-EOF
-  modes="$(unzip -Z "$zip_path" 2>/dev/null)" || return 1
-  while IFS= read -r mode_line; do
-    case "$mode_line" in
-      [lcbps][rwx-][rwx-][rwxstST-]*) return 1 ;;
-    esac
-  done <<EOF
-$modes
-EOF
-  return 0
 }
 
 safe_unzip() {
@@ -658,6 +692,7 @@ if [ "$MV3_FILE" != "$LEGACY_MV3_FILE" ]; then
 else
   MV3_ZIP="$(fetch_asset "$MV3_FILE" 1)"
 fi
+prepare_archive_python
 EXT_DST="$DATA_DIR/extensions/browser/dist"
 prepare_slot "$EXT_DST"
 EXT_SLOT="$SLOT"
@@ -696,7 +731,7 @@ else
 fi
 if [ ! -x "$RUNTIME_PY" ]; then
   log "Creating isolated Python 3.12 runtime at ${RUNTIME_DIR}..."
-  "$UV_BIN" venv --python 3.12 "$RUNTIME_DIR"
+  create_venv "$RUNTIME_DIR"
 fi
 
 # Keep the verified bootstrap private and inside the runtime rollback slot.
@@ -818,7 +853,7 @@ if [ "$ARCH" = "arm64" ]; then
   codesign --verify --deep --strict "$APPS_DIR/Raw Memory.app"
   ok "Installed & verified: $APPS_DIR/Raw Memory.app"
 else
-  log "Skipping Raw Memory.app (Apple Silicon only); will configure persistent macOS background LaunchAgents (app.rawmemory.workbench + app.rawmemory.collectors)."
+  log "Skipping Raw Memory.app and Clip for Agent.app (Apple silicon only)."
 fi
 
 # 5. Install Clip for Agent.app (optional companion, enabled by default)
@@ -930,11 +965,31 @@ fi
 COMMITTED=1
 
 # 8b. Install nightly AutoDream LaunchAgent on live default macOS installs (non-fatal)
-if [ "$NO_LAUNCH" -eq 0 ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
+if [ "$REGISTER_SERVICES" -eq 1 ]; then
   if "$RUNTIME_PY" -c "import sys; from pathlib import Path; from context_collectors.service import sync_dream_launchagent; sync_dream_launchagent(data_dir=Path(sys.argv[1]), load=True)" "$DATA_DIR" >/dev/null 2>&1; then
     ok "Configured nightly AutoDream schedule (app.rawmemory.dream.plist)"
   fi
 fi
+
+workbench_ready() {
+  # A 200 from another local service or a different library is not proof.
+  curl -q --noproxy '*' -fsS --max-time 1 --max-filesize 65536 \
+    "http://127.0.0.1:8765/api/v2/health" 2>/dev/null | \
+    "$ARCHIVE_PY" -I -c '
+import json, os, sys
+try:
+    h = json.loads(sys.stdin.buffer.read(65537))
+    valid = (
+        h.get("status") == "ok" and h.get("service") == "raw-memory-workbench"
+        and h.get("engine_host_mode") == sys.argv[1]
+        and os.path.samefile(h.get("data_dir", ""), sys.argv[2])
+        and h.get("version") == sys.argv[3].split("-")[1]
+    )
+except Exception:
+    valid = False
+sys.exit(0 if valid else 1)
+' "$1" "$DATA_DIR" "$WHEEL_FILE"
+}
 
 # 9. Launch Raw Memory.app (Apple Silicon) or install persistent LaunchAgents (Intel Mac), wait up to 20s for :8765
 WORKBENCH_LIVE=0
@@ -942,12 +997,14 @@ APP_LAUNCHED=0
 LAUNCHAGENT_LIVE=0
 if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory.app" ]; then
   log "Launching Raw Memory.app (first-time cold start may take 5-15s)..."
-  if open -a "$APPS_DIR/Raw Memory.app" --args --open-workbench 2>/dev/null; then
+  # LaunchServices does not reliably inherit the invoking shell environment.
+  launch_data_dir="$(cd "$DATA_DIR" && pwd -P)"
+  if open -a "$APPS_DIR/Raw Memory.app" --env "CONTEXT_HUB_DATA_DIR=$launch_data_dir" --args --open-workbench 2>/dev/null; then
     APP_LAUNCHED=1
   fi
   sleep 1
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-    if curl -q --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+    if workbench_ready app-owned; then
       WORKBENCH_LIVE=1
       break
     fi
@@ -959,14 +1016,14 @@ if [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" = "arm64" ] && [ -d "$APPS_DIR/Raw Memory
       open "http://127.0.0.1:8765/#agents" 2>/dev/null || true
     fi
   else
-    warn "Raw Memory.app is still starting (:8765). If no window appeared, click the Raw Memory icon in the top-right menu bar -> Open Workbench."
+    warn "Could not verify the installed Workbench at :8765. Check for another running engine, then use the Raw Memory menu bar icon to open Workbench."
   fi
-elif [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" != "arm64" ] && [ "$APPS_DIR_CUSTOM" -eq 0 ] && [ "$DATA_DIR" = "$HOME/.local/share/context-hub-v2" ]; then
+elif [ "$ARCH" != "arm64" ] && [ "$REGISTER_SERVICES" -eq 1 ]; then
   log "Installing & starting persistent macOS background services (app.rawmemory.workbench + app.rawmemory.collectors)..."
   if "$RUNTIME_DIR/bin/raw-collectors" --data-dir "$DATA_DIR" service install --port 8765 >/dev/null 2>&1; then
     sleep 1
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
-      if curl -q --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:8765/api/v2/health" >/dev/null 2>&1; then
+      if workbench_ready standalone; then
         WORKBENCH_LIVE=1
         LAUNCHAGENT_LIVE=1
         break
@@ -977,7 +1034,7 @@ elif [ "$NO_LAUNCH" -eq 0 ] && [ "$ARCH" != "arm64" ] && [ "$APPS_DIR_CUSTOM" -e
       ok "Persistent macOS background services are LIVE at http://127.0.0.1:8765/ (auto-starts on login)"
       open "http://127.0.0.1:8765/#agents" 2>/dev/null || true
     else
-      warn "Background LaunchAgents installed, waiting for :8765 to come up. Check ${DATA_DIR}/logs/workbench.err.log if needed."
+      warn "Background LaunchAgents installed. Could not verify the installed Workbench at :8765. Check ${DATA_DIR}/logs/workbench.err.log if needed."
     fi
   else
     warn "Could not auto-register macOS LaunchAgents. Run: ${BIN_DIR}/raw-collectors service install --port 8765"
@@ -1011,7 +1068,7 @@ echo "     建议在首次引导或菜单栏中开启「登录时自动启动」
 elif [ "$WORKBENCH_LIVE" -eq 1 ] && [ "$LAUNCHAGENT_LIVE" -eq 1 ]; then
 echo "  💡 已配置 macOS 后台常驻服务（LaunchAgent），关闭终端与重启电脑后均会自动保持运行。"
 else
-echo "  💡 如需免终端后台常驻与开机自启，请执行：${BIN_DIR}/raw-collectors service install --port 8765"
+printf '  💡 如需后台常驻与开机自启，请执行：%q --data-dir %q service install --port 8765\n' "${BIN_DIR}/raw-collectors" "$DATA_DIR"
 fi
 echo ""
 echo "  ── 以下均为可选增强，用顺手后再按需开启（现在完全不用管）──"

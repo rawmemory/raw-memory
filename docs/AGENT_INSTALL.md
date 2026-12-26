@@ -39,6 +39,8 @@ Check `uname -s`, `uname -m` and the installation the user actually uses. An app
 
 If the user runs **Raw Memory Standalone.app**, stay in its Workbench. A missing external CLI is expected. Do not install a second engine. The standalone app has no Launch at Login switch. Capture stops on quit and must be selected again on the next launch.
 
+**Standalone route.** Try the built-in sample, follow one citation to its source, and remove the sample when finished. Use **Today** for review and scheduling, and **Connect Agents** only if the user wants a connection. Skip the terminal commands and external runtime paths in Steps 1–8. Continue with Step 9 and report only the checks you completed in Workbench.
+
 Before switching versions, quit the previous app, stop the engine and scheduled writers, then back up the entire library. When moving between machines, preserve the source records, Markdown files and hidden `memory/.raw-memory-manifest.json` together. If references are unavailable, keep the original files and ask the owner to locate the complete backup. Never overwrite a newer library with an older manifest or remove citations to make a card appear active.
 
 If an older timeline and a Markdown folder were used together, the owner can choose **Memory index → Review earlier notes** (记忆目录 → 核对旧版手记). This step is optional. Only the owner can distinguish a missing card from a deliberately removed file. Never approve or dismiss those notes on the owner's behalf.
@@ -68,7 +70,7 @@ RM_BIN="$RM_DATA/runtime/bin"
   setup="$(mktemp -d)" || exit 1
   trap 'rm -rf "$setup"' EXIT
   installer="$setup/install-beta.sh"
-  expected_sha256="9f18febeb152adc0945ebb7e88fbba156a3e12f43858aa12b17ce337e708be43"
+  expected_sha256="4857da99757fd2a01a2afaabb775646404c8194b12a578d9f5bc5d86d4be380b"
   curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 90 \
     -o "$installer" https://rawmemory.app/install || exit 1
   actual="$(shasum -a 256 < "$installer")" || exit 1
@@ -396,7 +398,7 @@ Check `"$RM_BIN/raw-memory" status` afterward to confirm the new memory & decisi
 
 ## Step 8 · Configure Ongoing Memory Maintenance (AutoDream + Everyday Habits)
 
-For the standalone Mac app, set the schedule in Workbench → Today (今天) and verify its status there. A CLI preference alone does not register a nightly job.
+For the standalone Mac app, set the schedule in Workbench → Today (今天) and verify its status there. A CLI preference alone does not register a nightly job. Path A skips schedule registration. If the user wants background operation on Intel Mac, follow Step 2 and check the resulting schedule. Otherwise, use a manual run.
 
 ### If Headless `raw-memory dream` CLI Is Available (`$RM_BIN/raw-memory dream --help` succeeds)
 
@@ -417,11 +419,11 @@ Apply the user's preference from Step 6:
 
 ### On All Versions (Always Available)
 
-Check consolidation health anytime via `"$RM_BIN/raw-memory" dream-status`, and explain the **3 effortless ongoing habits** to the user in plain language:
+Check consolidation status in **Workbench → Today**. On CLI or source installations you can also run `"$RM_BIN/raw-memory" dream-status`. Explain these habits in plain language.
 
 1. **In everyday chats**, ask *"what did we decide last time / 上次我们怎么定的"* to look something up. To save a real preference or decision, explicitly ask a write-enabled agent to *"remember this / 记住"*.
-2. **30-second daily review (`Today` / `今天`)**: Glance at newly remembered items in `Raw Memory.app` (`http://127.0.0.1:8765/`), approve with 1 click, or edit/forget anything inline.
-3. **Zero clutter over time**: Newer decisions cleanly supersede outdated ones, and you can say **"整理一下我的记忆 / consolidate my memory"** anytime to prune duplicates and keep `MEMORY.md` under 200 lines.
+2. **30-second daily review (`Today` / `今天`)**: Open Workbench and review new notes. Follow a citation before accepting a suggestion, or edit or forget it.
+3. **Revisit older notes.** Ask a connected assistant with write access to reconcile outdated decisions. You can say **"整理一下我的记忆 / consolidate my memory"** anytime to prune duplicates and keep `MEMORY.md` under 200 lines.
 
 ---
 

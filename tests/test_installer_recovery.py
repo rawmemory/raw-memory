@@ -135,13 +135,22 @@ def _checksum(path):
     path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n")
 
 
-def _run(root, failure="", online=False, extra_args=(), *, script=SCRIPT):
+def _run(
+    root,
+    failure="",
+    online=False,
+    extra_args=(),
+    *,
+    script=SCRIPT,
+    launch=False,
+    env_overrides=None,
+):
     args = [
         "bash",
         str(script),
         "--tag",
         "v1.2.3-beta.4",
-        "--no-launch",
+        *([] if launch else ["--no-launch"]),
         *(["--skip-clip"] if failure not in ("companion", "optional") else []),
         "--data-dir",
         str(root / "data"),
@@ -160,6 +169,7 @@ def _run(root, failure="", online=False, extra_args=(), *, script=SCRIPT):
         FIXTURE=str(root),
         LC_ALL="C",
     )
+    env.update(env_overrides or {})
     result = subprocess.run(
         [*args, *extra_args], env=env, text=True, capture_output=True, timeout=45
     )
@@ -466,3 +476,190 @@ def test_installer_embedded_runtime_allowlist_is_generated_from_current_lock():
     code = SCRIPT.read_text()
     assert "uv-installer.sh" not in code and "brew install uv" not in code
     assert not re.search(r"curl[^\n]*\|\s*(ba)?sh\b", code)
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_stock_mac_never_executes_developer_tools_stub(tmp_path, oversize):
+    root = _fixture(tmp_path, old=False)
+    tools = root / "tools"
+    # Isolate PATH so the CI host cannot supply its own python3.12.
+    commands = (
+        "awk",
+        "basename",
+        "bash",
+        "cat",
+        "chmod",
+        "cp",
+        "cut",
+        "dirname",
+        "find",
+        "grep",
+        "head",
+        "ln",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "ps",
+        "readlink",
+        "rm",
+        "rmdir",
+        "sed",
+        "sh",
+        "shasum",
+        "sort",
+        "tail",
+        "touch",
+        "tr",
+        "unzip",
+        "wc",
+    )
+    for tool in commands:
+        source = Path("/usr/bin") / tool
+        (tools / tool).symlink_to(source if source.exists() else Path("/bin") / tool)
+    _make_tool(tools / "xcode-select", "exit 1")
+    _make_tool(tools / "python3", 'touch "$FIXTURE/stub-invoked"; exit 1')
+    (tools / "managed").symlink_to(sys.executable)
+    (tools / "uv").rename(tools / "fake-uv")
+    _make_tool(
+        tools / "uv",
+        r"""
+if [ "$1" = "venv" ]; then
+    [ "$2 $3 $4" = "--managed-python --python 3.12" ] || exit 2
+    echo checked >>"$FIXTURE/managed-calls"
+    mkdir -p "$5/bin"
+    ln -s "$FIXTURE/tools/managed" "$5/bin/python"
+    exit 0
+fi
+exec "$FIXTURE/tools/fake-uv" "$@" """,
+    )
+    mv3 = "read-for-agent-mv3-v0.9.8.zip"
+    archive = root / "artifacts" / mv3
+    (root / "artifacts" / EXT).rename(archive)
+    (root / "MANIFEST.json").write_text(
+        json.dumps({"artifacts": [{"kind": "browser_mv3_zip", "path": f"assets/{mv3}"}]})
+    )
+    if oversize:
+        with zipfile.ZipFile(archive, "a") as z:
+            for i in range(4096):
+                z.writestr(f"file-{i}", b"")
+    _checksum(archive)
+    env = {"PATH": str(tools)}
+    preview = _run(root, extra_args=("--dry-run",), env_overrides=env)
+    assert preview.returncode == 0 and mv3 in preview.stdout, preview.stderr
+    assert not (root / "managed-calls").exists()
+    result = _run(root, env_overrides=env)
+    assert not (root / "stub-invoked").exists()
+    if oversize:
+        assert result.returncode and "unsafe or invalid MV3" in result.stderr, result.stderr
+        assert not (root / "data/runtime").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (root / "managed-calls").read_text().splitlines() == ["checked", "checked"]
+        assert (root / "data/extensions/browser/dist/manifest.json").is_file()
+
+
+def test_intel_preview_and_no_launch_describe_actual_scope(tmp_path):
+    root = _fixture(tmp_path, old=False)
+    _make_tool(root / "tools/uname", 'if [ "$1" = "-s" ]; then echo Darwin; else echo x86_64; fi')
+    preview = _run(root, extra_args=("--dry-run",))
+    assert preview.returncode == 0
+    assert "SKIP Raw Memory.app" in preview.stdout
+    assert "LaunchAgents: SKIP" in preview.stdout
+    result = _run(root)
+    assert result.returncode == 0, result.stderr
+    assert "will configure persistent" not in result.stderr + result.stdout
+    assert "--data-dir" in result.stdout
+    assert not (root / "apps/Raw Memory.app").exists()
+
+
+def test_explicit_release_mirror_survives_tag_without_default_fallback(tmp_path):
+    root = _fixture(tmp_path)
+    _make_tool(root / "tools/curl", 'echo "${!#}" >> "$FIXTURE/urls"; exit 22')
+    result = _run(
+        root,
+        online=True,
+        env_overrides={
+            "RAWMEMORY_BASE_URL": "https://mirror.example/downloads/",
+            "RAWMEMORY_FALLBACK_BASE_URL": "",
+        },
+    )
+    assert result.returncode
+    assert (root / "urls").read_text().splitlines() == [f"https://mirror.example/downloads/{WHEEL}"]
+    _assert_unchanged(root)
+
+
+def test_first_launch_stops_before_install_when_another_workbench_is_running(tmp_path):
+    root = _fixture(tmp_path, old=False)
+    _make_tool(root / "tools/curl", '[[ "${!#}" = "http://127.0.0.1:8765/api/v2/health" ]]')
+    result = _run(root, launch=True)
+    assert result.returncode and "Raw Memory Standalone" in result.stderr
+    assert not (root / "calls").exists()
+    assert not (root / "data/runtime").exists()
+
+
+def test_launch_probe_accepts_only_expected_workbench(tmp_path):
+    root = _fixture(tmp_path)
+    _make_tool(root / "tools/curl", 'cat "$FIXTURE/health.json"')
+    script = SCRIPT.read_text().split("workbench_ready() {", 1)[1].split("\n}", 1)[0]
+    probe = "workbench_ready() {" + script + "\n}\nworkbench_ready app-owned"
+    data = root / "data"
+    expected = dict(
+        service="raw-memory-workbench",
+        status="ok",
+        engine_host_mode="app-owned",
+        version="1.2.3b4",
+        data_dir=str(data),
+    )
+    env = dict(
+        PATH=f"{root}/tools:/usr/bin:/bin",
+        DATA_DIR=str(data),
+        ARCHIVE_PY=sys.executable,
+        WHEEL_FILE=WHEEL,
+        FIXTURE=str(root),
+    )
+    for wrong in (
+        {},
+        {"version": "0.4"},
+        {"engine_host_mode": "standalone"},
+        {"data_dir": str(root)},
+        {"service": "different"},
+        {"status": "error"},
+    ):
+        (root / "health.json").write_text(json.dumps({**expected, **wrong}))
+        result = subprocess.run(["bash", "-c", probe], env=env, capture_output=True, timeout=8)
+        assert (result.returncode == 0) == (not wrong), wrong
+
+
+def test_app_launch_targets_selected_library_and_checks_that_endpoint(tmp_path):
+    root = _fixture(tmp_path, old=False)
+    tools = root / "tools"
+    _make_tool(tools / "open", 'printf "%s\\n" "$@" > "$FIXTURE/open-args"')
+    _make_tool(tools / "sleep", "exit 0")
+    (tools / "curl").rename(tools / "fake-curl")
+    _make_tool(
+        tools / "curl",
+        r"""
+if [ "${!#}" = "http://127.0.0.1:8765/api/v2/health" ]; then
+    [ -f "$FIXTURE/open-args" ] || exit 7
+    cat "$FIXTURE/health.json"
+    exit 0
+fi
+exec "$FIXTURE/tools/fake-curl" "$@" """,
+    )
+    data = root / "data"
+    (root / "health.json").write_text(
+        json.dumps(
+            {
+                "service": "raw-memory-workbench",
+                "status": "ok",
+                "engine_host_mode": "app-owned",
+                "version": "1.2.3b4",
+                "data_dir": str(data),
+            }
+        )
+    )
+    result = _run(root, launch=True)
+    assert result.returncode == 0, result.stderr
+    assert "Workbench is LIVE" in result.stderr + result.stdout
+    args = (root / "open-args").read_text().splitlines()
+    assert args[args.index("--env") + 1] == f"CONTEXT_HUB_DATA_DIR={data.resolve()}"
