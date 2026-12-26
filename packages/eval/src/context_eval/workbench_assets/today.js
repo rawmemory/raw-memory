@@ -924,6 +924,23 @@ async function saveDreamSettingsForm() {
     schedule_minute: minute,
     auto_triage_noise: _readDreamSwitch(triageEl, true),
   };
+  const scheduler = DREAM_CTRL_STATE.data?.scheduler;
+  if (scheduler?.app_schedule) {
+    // Bind the action to the form that was rendered, even if another window
+    // saved settings while this form was open.
+    const previous = enabledEl?.dataset;
+    payload.schedule_revision = previous?.scheduleRevision;
+    const wasOn = previous?.scheduleEnabled === "true";
+    if (DREAM_CTRL_STATE.draftEnabled !== null && wasOn !== payload.enabled) {
+      payload.schedule_action = payload.enabled ? "enable" : "pause";
+    } else if (wasOn && timeEl && !timeEl.disabled && previous.scheduleTime !== timeEl.value) {
+      payload.schedule_action = "reschedule";
+    } else {
+      delete payload.enabled;
+      delete payload.schedule_hour;
+      delete payload.schedule_minute;
+    }
+  }
   if (baseUrlEl || modelEl || keyEnvEl) {
     payload.openai_compat = {
       base_url: baseUrlEl ? baseUrlEl.value.trim() : "",
@@ -941,11 +958,17 @@ async function saveDreamSettingsForm() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "保存失败");
+    if (!res.ok) {
+      if (scheduler?.app_schedule && res.status === 409) {
+        DREAM_CTRL_STATE.draftEnabled = null;
+        await loadDreamControlStatus(true);
+      }
+      throw new Error(data.detail || "保存失败");
+    }
     DREAM_CTRL_STATE.data = { ...(DREAM_CTRL_STATE.data || {}), ...data };
     DREAM_CTRL_STATE.draftEnabled = null;
     DREAM_CTRL_STATE.draftAutoTriage = null;
-    showToast("已保存每日自动整理设置");
+    showToast(scheduler?.app_schedule && !payload.schedule_action ? "已保存整理偏好，定时任务未变" : "已保存每日自动整理设置");
     await loadDreamControlStatus(true);
   } catch (err) {
     showToast("保存失败：" + String(err.message || err));
@@ -1124,6 +1147,12 @@ function renderDreamLifecycleSectionHtml() {
     </div>`;
 }
 
+function _appScheduleWarning(sched) {
+  if (sched.app_schedule === "conflict") return "检测到其他版本或已修改的定时任务，请在原安装版本中管理。";
+  if (sched.app_schedule === "unavailable") return "无法验证当前应用或定时任务，请检查安装位置和文件权限。";
+  return "";
+}
+
 function renderDreamHeaderPillHtml() {
   const d = DREAM_CTRL_STATE.data;
   const cfg = (d && d.config) || { enabled: true, schedule_hour: 23, schedule_minute: 30 };
@@ -1140,6 +1169,10 @@ function renderDreamHeaderPillHtml() {
   if (isRunning) {
     dotCls = "accent";
     label = "整理中…";
+  } else if (_appScheduleWarning(sched)) {
+    label = "定时任务待确认";
+  } else if (sched.app_schedule === "off") {
+    label = "未开启定时整理";
   } else if (sched.privacy_paused) {
     label = "自动整理已顺延";
   } else if (!cfg.enabled) {
@@ -1213,6 +1246,7 @@ function renderDreamStatusHtml() {
   }
   const cfg = d.config;
   const sched = d.scheduler || {};
+  const scheduleWarning = _appScheduleWarning(sched);
   const runnersInfo = d.runners || {};
   const runners = Array.isArray(runnersInfo.runners) ? runnersInfo.runners : [];
   const latest = d.latest_run || null;
@@ -1227,6 +1261,10 @@ function renderDreamStatusHtml() {
   if (isRunning) {
     dotCls = "accent";
     statusLine = `正在整理记忆（${esc(activeRunnerLabel)}）…`;
+  } else if (scheduleWarning) {
+    statusLine = "定时任务待确认";
+  } else if (sched.app_schedule === "off") {
+    statusLine = "未开启定时整理";
   } else if (sched.privacy_paused) {
     dotCls = "amber";
     statusLine = "采集处于隐私暂停态，自动整理已顺延";
@@ -1341,6 +1379,8 @@ function renderDreamStatusHtml() {
          <label class="dc-chk-row">
            <button
              id="dc_enabled"
+             ${sched.app_schedule ? `data-schedule-revision="${esc(sched.schedule_revision)}" data-schedule-enabled="${Boolean(cfg.enabled)}" data-schedule-time="${esc(timeVal)}"` : ""}
+             ${scheduleWarning ? "disabled" : ""}
              type="button"
              class="md-switch ${isEnabledOn ? "on" : ""}"
              role="switch"
@@ -1348,7 +1388,7 @@ function renderDreamStatusHtml() {
              aria-label="开启每日定时整理"
              data-dc-action="toggle-switch"
            ></button>
-           <span>开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）</span>
+           <span>${sched.app_schedule ? "开启每日定时整理（退出应用后也会调用所选助手或模型）" : "开启每日定时整理（电脑休眠错过时，唤醒后自动补跑）"}</span>
          </label>
          <label class="dc-chk-row">
            <button
@@ -1364,7 +1404,7 @@ function renderDreamStatusHtml() {
          </label>
          <div class="dc-field">
            <label for="dc_time">每日运行时间</label>
-           <select id="dc_time" aria-label="每日运行时间">
+           <select id="dc_time" aria-label="每日运行时间" ${sched.app_schedule && (!isEnabledOn || scheduleWarning) ? "disabled" : ""}>
              ${_buildDreamTimeOptions(timeVal)}
            </select>
          </div>
@@ -1414,7 +1454,9 @@ function renderDreamStatusHtml() {
          </div>
        </div>
        <div class="dc-drawer-foot">
-         <span class="dc-sched-note">${sched.launchagent_installed && cfg.enabled
+         <span class="dc-sched-note">${sched.app_schedule
+           ? (scheduleWarning || (cfg.enabled ? "已保存定时时间，运行权限可在 macOS 后台项目中查看。" : "打开定时开关并保存后，才会添加后台任务。"))
+           : sched.launchagent_installed && cfg.enabled
            ? "✓ 每日后台定时已生效"
            : (!cfg.enabled
              ? "每日定时整理已暂停（开启上方开关并保存即可启用）"
@@ -1525,7 +1567,11 @@ function bindDreamStatusEvents(host) {
       const nextOn = !btn.classList.contains("on");
       btn.classList.toggle("on", nextOn);
       btn.setAttribute("aria-checked", nextOn ? "true" : "false");
-      if (btn.id === "dc_enabled") DREAM_CTRL_STATE.draftEnabled = nextOn;
+      if (btn.id === "dc_enabled") {
+        DREAM_CTRL_STATE.draftEnabled = nextOn;
+        const time = document.getElementById("dc_time");
+        if (time && btn.dataset.scheduleRevision) time.disabled = !nextOn;
+      }
       else if (btn.id === "dc_auto_triage") DREAM_CTRL_STATE.draftAutoTriage = nextOn;
     } else if (act === "lc-inspect-conflict") {
       const mid = btn.getAttribute("data-mem-id") || "";

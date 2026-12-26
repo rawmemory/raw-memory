@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
+import json
 import math
 import os
 import platform
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from context_hub import aggregate_changes
+from context_hub.atomic_io import exclusive_file_lock
 from context_hub.curation_rules import (
     load_curator_skill,
     reset_curator_skill,
@@ -26,6 +30,7 @@ from context_hub.curation_rules import (
 from context_hub.dream_runner import (
     compute_next_scheduled_run_ms,
     detect_dream_runners,
+    dream_config_path,
     is_capture_privacy_paused,
     load_dream_config,
     run_daily_dream,
@@ -51,6 +56,8 @@ class DreamOpenAICompatIn(BaseModel):
 
 
 class DreamConfigPatchIn(BaseModel):
+    schedule_action: Literal["enable", "pause", "reschedule"] | None = None
+    schedule_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     enabled: bool | None = None
     runner_mode: str | None = None
     model_tier: str | None = None
@@ -103,13 +110,91 @@ class DreamLifecycleSweepIn(BaseModel):
     max_unused_days: int = Field(default=30, ge=1, le=365)
 
 
+def _desktop_runtime() -> bool:
+    # A damaged bundle must not turn into an external-engine installation.
+    root = Path(sys.prefix)
+    return root.parts[-3:] == ("Contents", "Resources", "runtime") and root.parents[2].suffix == ".app"
+
+
+def _app_schedule(data_dir: Path, cfg: dict[str, Any]) -> tuple[Path | None, str, str]:
+    from context_collectors.service import app_dream_state
+
+    from .desktop_setup import _app_runtime_bin
+
+    runtime = None
+    state = "unavailable"
+    stamp = None
+    try:
+        runtime = _app_runtime_bin()
+        if runtime is not None:
+            state = app_dream_state(data_dir, runtime, cfg)
+        path = dream_config_path(data_dir)
+        if path.exists():
+            info = path.lstat()
+            stamp = (info.st_ino, info.st_mtime_ns)
+    except (ValueError, OSError, RuntimeError):
+        state = "unavailable"
+    revision = json.dumps([str(data_dir), str(runtime), state, cfg, stamp], sort_keys=True)
+    return runtime, state, hashlib.sha256(revision.encode()).hexdigest()
+
+
+def _update_app_dream(data_dir: Path, body: DreamConfigPatchIn, patch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    from context_collectors.service import DreamScheduleError, update_app_dream_schedule
+
+    action = body.schedule_action
+    try:
+        lock = data_dir / ".dream-settings.lock"
+        if lock.is_symlink() or (lock.exists() and not lock.is_file()):
+            raise HTTPException(409, "请先检查整理设置锁文件。")
+        with exclusive_file_lock(lock):
+            current = load_dream_config(data_dir)
+            runtime, state, revision = _app_schedule(data_dir, current)
+            if (action or body.schedule_revision) and body.schedule_revision != revision:
+                raise HTTPException(409, "整理设置已在其他窗口更改，请刷新后重新确认。")
+            if dream_config_path(data_dir).is_symlink():
+                raise HTTPException(409, "请先检查整理设置文件。")
+            if not action:
+                # Older Workbench forms post the entire config on every save.
+                for key in ("enabled", "schedule_hour", "schedule_minute"):
+                    patch.pop(key, None)
+                return (save_dream_config(data_dir, patch) if patch else current), False
+            if runtime is None or state not in {"off", "configured"}:
+                raise HTTPException(409, "无法确认任务归属，请在原安装版本中管理定时整理。")
+            if (action == "enable") != (state == "off") or body.enabled is not (action != "pause"):
+                raise HTTPException(409, "定时状态已变化，请刷新后重新确认。")
+            if action == "pause":
+                patch.pop("schedule_hour", None)
+                patch.pop("schedule_minute", None)
+            else:
+                candidate = {**current, **patch}
+                if action == "reschedule" and all(
+                    candidate[k] == current[k] for k in ("schedule_hour", "schedule_minute")
+                ):
+                    raise HTTPException(409, "请选择新的定时时间。")
+                if "openai_compat" in patch:
+                    candidate["openai_compat"] = {**current.get("openai_compat", {}), **patch["openai_compat"]}
+                if not detect_dream_runners(data_dir, config=candidate)["has_automated_runner"]:
+                    raise HTTPException(409, "请先手动连接可用于整理的助手，或选择已配置的模型。")
+            return update_app_dream_schedule(data_dir, runtime, current, patch, action), True
+    except DreamScheduleError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, "无法保存整理设置，请检查本机文件权限。") from exc
+
+
 def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     plist_path = Path.home() / "Library" / "LaunchAgents" / "app.rawmemory.dream.plist"
     host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
+    app = {}
+    if _desktop_runtime():
+        _, state, revision = _app_schedule(data_dir, cfg)
+        app = {"app_schedule": state, "schedule_revision": revision}
+        cfg = {**cfg, "enabled": state == "configured"}
     return {
+        **app,
         "platform": platform.system(),
         "engine_host_mode": host_mode,
-        "launchagent_installed": plist_path.is_file(),
+        "launchagent_installed": cfg["enabled"] if app else plist_path.is_file(),
         "launchagent_plist": str(plist_path),
         "enabled": bool(cfg.get("enabled", True)),
         "schedule_label": f"{int(cfg.get('schedule_hour', 23)):02d}:{int(cfg.get('schedule_minute', 30)):02d}",
@@ -119,7 +204,7 @@ def _scheduler_snapshot(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _try_sync_launchagent(data_dir: Path, cfg: dict[str, Any]) -> dict[str, Any] | None:
-    if platform.system() != "Darwin":
+    if _desktop_runtime() or platform.system() != "Darwin":
         return None
     # Safety: never mutate the user's live ~/Library/LaunchAgents when running against a temp/test data_dir
     try:
@@ -1314,6 +1399,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
     # app-owned desktop installs activate nightly AutoDream scheduling out of the box.
     if (
         platform.system() == "Darwin"
+        and not _desktop_runtime()
         and os.environ.get("RAW_MEMORY_DISABLE_WARMUP") != "1"
         and not os.environ.get("PYTEST_CURRENT_TEST")
     ):
@@ -1498,8 +1584,9 @@ def build_dream_router(store: HubStore) -> APIRouter:
         sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
         skill = load_curator_skill(store.data_dir)
+        scheduler = _scheduler_snapshot(store.data_dir, cfg)
         return {
-            "config": cfg,
+            "config": {**cfg, "enabled": scheduler["enabled"]},
             "runners": runners,
             "curator_skill": {
                 "name": skill["name"],
@@ -1509,7 +1596,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                 "default_goal": skill["default_goal"],
                 "model_policy": skill["model_policy"],
             },
-            "scheduler": _scheduler_snapshot(store.data_dir, cfg),
+            "scheduler": scheduler,
             "latest_run": latest,
             "latest_succeeded_run": latest_ok,
             **_manual_progress(),
@@ -1535,17 +1622,22 @@ def build_dream_router(store: HubStore) -> APIRouter:
 
     @router.post("/api/v1/dream/config")
     def update_dream_config(body: DreamConfigPatchIn) -> dict[str, Any]:
-        patch = body.model_dump(exclude_none=True)
-        cfg = save_dream_config(store.data_dir, patch)
-        synced = _try_sync_launchagent(store.data_dir, cfg)
+        patch = body.model_dump(exclude_none=True, exclude={"schedule_action", "schedule_revision"})
+        if _desktop_runtime():
+            cfg, changed = _update_app_dream(store.data_dir, body, patch)
+            synced = {"loaded": cfg["enabled"], "enabled": cfg["enabled"]} if changed else None
+        else:
+            cfg = save_dream_config(store.data_dir, patch)
+            synced = _try_sync_launchagent(store.data_dir, cfg)
         latest_ok = store.get_latest_dream_run(status="succeeded")
         sticky = str(latest_ok.get("runner_kind") or "") if latest_ok else None
         runners = detect_dream_runners(store.data_dir, config=cfg, preferred_sticky_runner=sticky)
+        scheduler = _scheduler_snapshot(store.data_dir, cfg)
         return {
             "ok": True,
-            "config": cfg,
+            "config": {**cfg, "enabled": scheduler["enabled"]},
             "runners": runners,
-            "scheduler": _scheduler_snapshot(store.data_dir, cfg),
+            "scheduler": scheduler,
             "launchagent_synced": synced,
         }
 
