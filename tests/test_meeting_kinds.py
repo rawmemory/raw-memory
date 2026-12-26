@@ -77,10 +77,41 @@ def test_chinese_weekday_and_half_day_do_not_expand_to_the_entire_week(hub):
     assert plan.window == (_at(1, 12), _at(2, 0))
 
 
+def test_calendar_window_cannot_borrow_a_sibling_task_interval(hub):
+    # These two tasks share an episode. Its aggregate interval ends tomorrow,
+    # but the heading comes from the later-created, undated task.
+    now = now_ms()
+    absent = _add(hub, "undated", "calendar.lark", "task", now)
+    span = _add(hub, "active", "calendar.lark", "task", now - 60_000, _at(1, 18))
+    general = execute_recall(hub, query="FenGate calendar", max_tokens=4000)
+    assert any(r["title"] == "FenGate · undated" for r in general["episodes"])
+    for query in ("FenGate calendar tomorrow", "FenGate 明天的日历"):
+        pack = execute_recall(hub, query=query, max_tokens=4000)
+        assert [r["id"] for r in pack["raw_evidence"]] == [span]
+        assert [r["id"] for r in pack["live_context"]] == [span]
+        assert all(r["title"] == "FenGate · active" for r in pack["episodes"])
+        assert absent not in str(pack)
+
+
+def test_english_half_days_match_local_chinese_windows(hub):
+    for key, hour in (("early", 9), ("midday", 12), ("late", 15)):
+        _add(hub, key, "calendar.local", "calendar_event", _at(1, hour))
+    for phrase, keys in (
+        ("meetings tomorrow morning", ["early"]),
+        ("tomorrow afternoon meetings", ["midday", "late"]),
+        ("明天上午的会议", ["early"]),
+        ("明天下午的会议", ["midday", "late"]),
+    ):
+        pack = execute_recall(hub, query="FenGate " + phrase, max_tokens=4000)
+        expected = ["ev_plan_" + k for k in keys]
+        assert [x["id"] for x in pack["raw_evidence"]] == expected
+        assert [x["id"] for x in pack["live_context"]] == expected
+
+
 def test_ordinary_notes_recaps_and_unparsed_modifiers_keep_normal_search():
     headings = ["Design · spec", "FenGate · studio"]
     for q in ("design notes", "FenGate 昨天会议总结", "FenGate 昨天会议纪要",
-              "FenGate meeting summary yesterday", "FenGate tomorrow afternoon meetings",
+              "FenGate meeting summary yesterday", "FenGate tomorrow afternoon meeting minutes",
               "FenGate 明天中午会议", "FenGate 本周四晚会议"):
         assert parse_overview(q, headings, context_at=now_ms()) is None
 

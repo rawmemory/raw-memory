@@ -355,7 +355,7 @@ def _subject(query: str, text: str, labels: set[str], titles: list[str]) -> str:
 
 
 _DATE = re.compile(
-    r"\b(?:(?:next|this|last) week|tomorrow|today|yesterday|next)\b|"
+    r"\b(?:(?:next|this|last) week|(?:tomorrow|today|yesterday)(?: (?:morning|afternoon))?|next)\b|"
     r"(?:今天|明天|昨天|[本这上下]周[一二三四五六日天])(?:上午|下午)?|[本这上下]周",
     re.ASCII,
 )
@@ -368,6 +368,9 @@ def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
     start = datetime.fromtimestamp(at / 1000).replace(hour=0, minute=0, second=0, microsecond=0)
     half = phrase[-2:] if phrase.endswith(("上午", "下午")) else ""
     phrase = phrase.removesuffix(half)
+    if phrase.endswith((" morning", " afternoon")):
+        phrase, part = phrase.split()
+        half = "上午" if part == "morning" else "下午"
     weekday = phrase[2] if len(phrase) == 3 and phrase[1] == "周" else ""
     phrase = phrase.removesuffix(weekday)
     days = 7 if phrase.endswith(("周", "week")) else 1
