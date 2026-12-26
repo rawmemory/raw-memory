@@ -58,10 +58,42 @@ app-install:
 	  fi; \
 	fi; \
 	SIGN_IDENTITY="$$SIGN_ID" bash native/RawMemoryApp/scripts/build_app.sh
-	osascript -e 'quit app "Raw Memory"' 2>/dev/null || true
-	sleep 1.2
-	killall RawMemoryApp 2>/dev/null || true
-	sleep 0.4
+	@if pgrep -x RawMemoryApp >/dev/null 2>&1; then \
+	  osascript -e 'quit app "Raw Memory"' 2>/dev/null || true; \
+	  i=0; while [ "$$i" -lt 25 ] && pgrep -x RawMemoryApp >/dev/null 2>&1; do sleep 0.2; i=$$((i + 1)); done; \
+	  if pgrep -x RawMemoryApp >/dev/null 2>&1; then \
+	    killall -TERM RawMemoryApp 2>/dev/null || true; \
+	    i=0; while [ "$$i" -lt 15 ] && pgrep -x RawMemoryApp >/dev/null 2>&1; do sleep 0.2; i=$$((i + 1)); done; \
+	  fi; \
+	  if pgrep -x RawMemoryApp >/dev/null 2>&1; then \
+	    killall -KILL RawMemoryApp 2>/dev/null || true; \
+	    i=0; while [ "$$i" -lt 5 ] && pgrep -x RawMemoryApp >/dev/null 2>&1; do sleep 0.2; i=$$((i + 1)); done; \
+	  fi; \
+	fi; \
+	DATA_DIR="$${CONTEXT_HUB_DATA_DIR:-$$HOME/.local/share/context-hub-v2}"; \
+	case "$$DATA_DIR" in "~/"*) DATA_DIR="$$HOME/$${DATA_DIR#~/}" ;; esac; \
+	DATA_DIR="$${DATA_DIR%/}"; \
+	RUNTIME_DIR="$$DATA_DIR/runtime/"; \
+	find_orphans() { \
+	  ps -ww -eo pid=,ppid=,command= | awk -v rt="$$RUNTIME_DIR" '$$2 == 1 && index($$0, rt) > 0 && ((index($$0, "/raw-memory-eval ") > 0 && index($$0, " workbench") > 0) || (index($$0, "/raw-collectors ") > 0 && index($$0, " watch") > 0)) { print $$1 }'; \
+	}; \
+	ORPHANS="$$(find_orphans)"; \
+	if [ -n "$$ORPHANS" ]; then \
+	  echo "[app-install] Stopping orphaned Raw Memory runtime process(es): $$(echo $$ORPHANS)"; \
+	  kill -TERM $$ORPHANS 2>/dev/null || true; \
+	  i=0; while [ "$$i" -lt 10 ] && [ -n "$$(find_orphans)" ]; do sleep 0.2; i=$$((i + 1)); done; \
+	  STILL="$$(find_orphans)"; \
+	  if [ -n "$$STILL" ]; then \
+	    echo "[app-install] Force-stopping stubborn orphaned Raw Memory runtime process(es): $$(echo $$STILL)"; \
+	    kill -KILL $$STILL 2>/dev/null || true; \
+	    i=0; while [ "$$i" -lt 5 ] && [ -n "$$(find_orphans)" ]; do sleep 0.2; i=$$((i + 1)); done; \
+	  fi; \
+	fi; \
+	LEFTOVER="$$(find_orphans)"; \
+	if [ -n "$$LEFTOVER" ]; then \
+	  echo "[app-install] ERROR: orphaned Raw Memory runtime process(es) still alive: $$(echo $$LEFTOVER)" >&2; \
+	  exit 1; \
+	fi
 	rm -rf "/Applications/Raw Memory.app"
 	cp -R "dist/deliverables/macos-app/Raw Memory.app" "/Applications/Raw Memory.app"
 	touch "/Applications/Raw Memory.app"

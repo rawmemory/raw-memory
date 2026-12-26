@@ -851,9 +851,20 @@ def test_p1_8_diagnostics_log_secret_key_redaction_strict_and_export(tmp_path: P
     # End-to-end emit() in default strict mode never writes secret values to disk
     dlog = diagnostics_log.DiagnosticsLogger(tmp_path, component="test")
     dlog.emit("auth_check", detail="checked", extra=raw_extra)
-    disk = dlog.log_path.read_text(encoding="utf-8")
+    lines = [ln for ln in dlog.log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    for k in ("password", "cvv", "passphrase", "api_key"):
+        assert rec[k] == "<REDACTED>"
+    assert rec["safe_metric"] == 42
+    # Strip volatile timestamp fields before checking the 3-digit CVV substring so
+    # epoch-ms / ISO-ms values containing "842" never cause ~1% nondeterministic flakes.
+    stable_disk = json.dumps(
+        {k: v for k, v in rec.items() if k not in {"ts", "ts_ms"}},
+        ensure_ascii=False,
+    )
     for leaked in ("my-plain-password", "842", "correct horse battery staple", "custom-unprefixed-key-value"):
-        assert leaked not in disk
+        assert leaked not in stable_disk
 
 
 # ===========================================================================
