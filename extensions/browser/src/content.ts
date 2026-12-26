@@ -1546,14 +1546,19 @@ async function fetchConfigWithRetry(): Promise<{
 }
 
 async function init(): Promise<void> {
+  const generation = signalGeneration;
   const cfg = await fetchConfigWithRetry();
   if (!cfg?.settings) return;
   incognito = Boolean(cfg.incognito);
   if (incognito) return;
 
-  settings = cfg.settings as ExtensionSettings;
-  lastWindowFocused = Boolean(cfg.windowFocused);
-  lastUserActive = Boolean(cfg.userActive);
+  settings ??= cfg.settings;
+  // Registration can complete after a tab switch or idle transition. The
+  // earlier sender snapshot must not undo a newer signal received meanwhile.
+  if (generation === signalGeneration) {
+    lastWindowFocused = Boolean(cfg.windowFocused);
+    lastUserActive = Boolean(cfg.userActive);
+  }
   // Keep route and signal listeners installed on paused/blocked SPA routes,
   // but never start an extraction or a timer for them.
   const allowed = permitted();
