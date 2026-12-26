@@ -334,8 +334,9 @@ def _scope(
                 project_filter=post_project,
             ),
         )
+    mat = "MATERIALIZED " if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
     return (
-        f"""WITH candidates AS ({" UNION ALL ".join(ranges)}),
+        f"""WITH candidates AS {mat}({" UNION ALL ".join(ranges)}),
         active AS (
             SELECT * FROM candidates
             WHERE (deadline IS NULL OR deadline>:now)
@@ -352,7 +353,10 @@ def brief_rows(
 ) -> tuple[str, dict[str, Any]]:
     """Use the same validity and project rules as recall. Keep deadlines separate from TTL."""
     sql, args = _scope(conn, now, days=1, project=project, agent=True)
-    shareable = "AND r.privacy_tier='shareable'" if shareable_only else ""
+    # Keep unary `+` so SQLite retains `idx_raw_valid_until` / `idx_raw_meeting_time`
+    # instead of pushing `privacy_tier='shareable'` into `candidates` and scanning
+    # `idx_raw_active_source_health`.
+    shareable = "AND +r.privacy_tier='shareable'" if shareable_only else ""
     match = ""
     if query:
         args["query"] = query
