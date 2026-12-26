@@ -109,13 +109,14 @@ def _insert_sem_vector(
     model: str,
     ts: int | None = None,
 ) -> None:
-    vec_bytes = struct.pack("<4f", 0.5, 0.5, 0.5, 0.5)
+    dim = 384
+    vec_bytes = struct.pack(f"<{dim}f", 1.0, *([0.0] * (dim - 1)))
     with store._tx(True) as conn:
         conn.execute(
             """INSERT OR REPLACE INTO semantic_vectors
                (item_kind, item_id, model, dim, text_hash, vec_blob, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (item_kind, item_id, model, 4, f"h_{item_kind}_{item_id}_{model}", vec_bytes, ts or now_ms()),
+            (item_kind, item_id, model, dim, f"h_{item_kind}_{item_id}_{model}", vec_bytes, ts or now_ms()),
         )
 
 
