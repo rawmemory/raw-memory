@@ -14414,6 +14414,293 @@ class HubStore:
         return selected, promoted_ids
 
     @staticmethod
+    def _trim_short_followup_snippet(
+        fup_text: str,
+        query: str | None,
+        *,
+        max_chars: int,
+        opening_guard_chars: int = 24,
+    ) -> str:
+        """Trim a short (`<= 160`-char) adjacent follow-up reply to `max_chars`.
+
+        Preserves the opening clause whenever query-centering would shift past only the first
+        `opening_guard_chars` (default `24`) characters — preventing direct opening answers or
+        verdicts from being chopped by tiny centering offsets while still allowing deep centering.
+        """
+        if len(fup_text) <= max_chars or not (query and query.strip()):
+            return fup_text[:max_chars].rstrip()
+        fup_snip, fup_off = extract_query_centered_snippet(
+            fup_text,
+            query,
+            max_chars=max_chars,
+        )
+        if 0 < fup_off <= opening_guard_chars:
+            return fup_text[:max_chars].rstrip()
+        return fup_snip
+
+    @staticmethod
+    def _snippet_near_dup_shingles(text: str) -> frozenset[str]:
+        """Return compact character 4-gram shingles for conservative same-source near-dup detection."""
+        norm = " ".join(normalize_text(str(text or "")).split())
+        if len(norm) < 40:
+            return frozenset()
+        sample = norm[:240]
+        if len(sample) < 40:
+            return frozenset()
+        return frozenset(sample[i : i + 4] for i in range(len(sample) - 3))
+
+    @staticmethod
+    def _is_near_dup_shingles(
+        a: frozenset[str],
+        b: frozenset[str],
+        *,
+        threshold: float = 0.78,
+    ) -> bool:
+        if len(a) < 24 or len(b) < 24:
+            return False
+        if min(len(a), len(b)) < threshold * max(len(a), len(b)):
+            return False
+        inter = len(a & b)
+        union = len(a) + len(b) - inter
+        return union > 0 and (inter / union) >= threshold
+
+    @classmethod
+    def _rebalance_crowded_pack_candidates(
+        cls,
+        candidates: list[dict[str, Any]],
+        *,
+        query: str,
+        project: str | None = None,
+        and_raw_ids: set[str] | None = None,
+        sem_raw_scores: dict[str, float] | None = None,
+        low_signal_raw_ids: set[str] | None = None,
+        tool_trace_raw_ids: set[str] | None = None,
+        voice_window_ids: set[str] | None = None,
+        full_text_by_id: dict[str, str] | None = None,
+        window: int = 10,
+        crowd_threshold: int = 4,
+        max_per_source_before_diversify: int = 3,
+        max_promotions: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Prevent a single saturated source from crowding out high-relevance distinct sources.
+
+        Runs only when a single non-low-signal source occupies `>= crowd_threshold` slots in the
+        top `window` candidates AND at least one unseen, salience-qualified distinct source sits
+        deeper in the pool. Strictly preserves rank `#0`, `#1`, and the first
+        `max_per_source_before_diversify` (default `3`) hits of the dominant source, and NEVER
+        promotes low-signal browser records, mechanical tool traces, or weak single-term OR noise.
+        """
+        keep_per_src = max(2, int(max_per_source_before_diversify))
+        if len(candidates) <= keep_per_src + 1 or not query or not query.strip():
+            return candidates
+        targets_tool = query_targets_tool_trace(query)
+        low_ids = low_signal_raw_ids or set()
+        tool_ids = tool_trace_raw_ids or set()
+        voice_ids = voice_window_ids or set()
+        and_ids = and_raw_ids or set()
+        sem_map = sem_raw_scores or {}
+        full_map = full_text_by_id or {}
+
+        def _is_ineligible(rec: dict[str, Any]) -> bool:
+            rid = str(rec.get("id") or "")
+            if rid in low_ids or is_low_signal_browser_record(rec):
+                return True
+            return bool(not targets_tool and (rid in tool_ids or is_mechanical_ai_tool_record(rec)))
+
+        eff_win = min(len(candidates), max(keep_per_src + 2, int(window)))
+        top_src_counts: Counter[str] = Counter()
+        all_eligible_srcs: set[str] = set()
+        for idx, rec in enumerate(candidates):
+            if _is_ineligible(rec):
+                continue
+            src = str(rec.get("source") or "").casefold()
+            if not src:
+                continue
+            all_eligible_srcs.add(src)
+            if idx < eff_win:
+                top_src_counts[src] += 1
+        if len(all_eligible_srcs) < 2 or max(top_src_counts.values(), default=0) < crowd_threshold:
+            return candidates
+
+        units = extract_salient_query_units(query, project=project)
+        if not units:
+            return candidates
+
+        metrics_by_id: dict[str, tuple[float, float, float, bool]] = {}
+        best_matched = 0.0
+        for rec in candidates:
+            rid = str(rec.get("id") or "")
+            src = str(rec.get("source") or "").casefold()
+            title = str(rec.get("title") or "")
+            body = full_map.get(rid)
+            if body is None:
+                body = str(rec.get("body_text") or rec.get("snippet") or "")
+            elif len(body) > 3200:
+                snip_off = int(rec.get("offset") or 0)
+                win_start = max(0, snip_off - 800)
+                win_end = snip_off + 2000
+                body = (
+                    f"{body[: min(600, win_start)]}\n{body[win_start:win_end]}"
+                    if win_start > 0
+                    else body[:win_end]
+                )
+            matched_sc, _, cov, _ = score_query_salience(units, title=title, body=body)
+            sem_sc = float(sem_map.get(rid, 0.0))
+            in_and = rid in and_ids or (src == "voice" and rid in voice_ids)
+            metrics_by_id[rid] = (matched_sc, cov, sem_sc, in_and)
+            if not _is_ineligible(rec) and matched_sc > best_matched:
+                best_matched = matched_sc
+
+        pool = list(candidates)
+        selected: list[dict[str, Any]] = []
+        src_counts: Counter[str] = Counter()
+        selected_shingles_by_src: dict[str, list[frozenset[str]]] = defaultdict(list)
+        total_promotions = 0
+
+        def _record_selected(rec: dict[str, Any], rec_src: str, rec_ineligible: bool) -> None:
+            selected.append(rec)
+            if rec_src and not rec_ineligible:
+                src_counts[rec_src] += 1
+                snip = "" if rec.get("content_quality") == "title_only" else str(rec.get("snippet") or "")
+                sh = cls._snippet_near_dup_shingles(snip)
+                if len(sh) >= 24 and len(selected_shingles_by_src[rec_src]) < 12:
+                    selected_shingles_by_src[rec_src].append(sh)
+
+        while pool and len(selected) < eff_win:
+            head = pool[0]
+            head_id = str(head.get("id") or "")
+            head_src = str(head.get("source") or "").casefold()
+            head_ineligible = _is_ineligible(head)
+            head_snip = "" if head.get("content_quality") == "title_only" else str(head.get("snippet") or "")
+            head_sh = (
+                cls._snippet_near_dup_shingles(head_snip)
+                if (len(selected) >= 2 and head_src and not head_ineligible and head_id not in voice_ids)
+                else frozenset()
+            )
+            head_is_near_dup = bool(
+                head_sh
+                and any(
+                    cls._is_near_dup_shingles(head_sh, prev_sh)
+                    for prev_sh in selected_shingles_by_src.get(head_src, ())
+                )
+            )
+            can_promote_distinct = (
+                len(selected) >= 2
+                and total_promotions < max_promotions
+                and not head_ineligible
+                and head_id not in voice_ids
+                and (
+                    (len(selected) >= keep_per_src and src_counts[head_src] >= keep_per_src)
+                    or (head_is_near_dup and src_counts[head_src] >= 2)
+                )
+            )
+            if can_promote_distinct:
+                ref_matched, ref_cov, ref_sem, head_in_and = metrics_by_id.get(
+                    head_id, (0.0, 0.0, 0.0, False)
+                )
+                chosen_idx: int | None = None
+                best_key: tuple[int, int] | None = None
+                for idx in range(1, len(pool)):
+                    cand = pool[idx]
+                    if _is_ineligible(cand):
+                        continue
+                    cand_src = str(cand.get("source") or "").casefold()
+                    if not cand_src or src_counts[cand_src] > 0:
+                        continue
+                    cand_id = str(cand.get("id") or "")
+                    cand_matched, cand_cov, cand_sem, cand_in_and = metrics_by_id.get(
+                        cand_id, (0.0, 0.0, 0.0, False)
+                    )
+                    if (
+                        cand.get("content_quality") == "title_only"
+                        and not cand_in_and
+                        and not (cand_matched >= 2.0 and cand_cov >= 0.50)
+                    ):
+                        continue
+                    sem_ok = (
+                        cand_sem >= 0.55
+                        and cand_sem + 1e-9 >= ref_sem * 0.80
+                    )
+                    if head_in_and and not cand_in_and:
+                        qualified = (
+                            ref_matched >= 2.0
+                            and cand_matched + 1e-9 >= max(2.0, ref_matched * 0.70, best_matched * 0.55)
+                            and cand_cov + 1e-9 >= max(0.55, ref_cov * 0.70)
+                        ) or (cand_sem >= 0.58 and cand_sem + 1e-9 >= ref_sem * 0.80)
+                    else:
+                        if ref_matched >= 2.0:
+                            sal_ok = (
+                                cand_matched + 1e-9
+                                >= max(2.0, ref_matched * 0.65, best_matched * 0.55)
+                                and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
+                            )
+                        elif ref_matched > 0.0:
+                            sal_ok = (
+                                cand_matched + 1e-9 >= max(1.0, ref_matched * 0.80)
+                                and cand_cov + 1e-9 >= max(0.50, ref_cov * 0.80)
+                            )
+                        else:
+                            sal_ok = ref_cov > 0.0 and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
+                        qualified = (cand_in_and and not head_in_and) or sal_ok or sem_ok
+                    if not qualified:
+                        continue
+                    std_strong = int(
+                        cand_in_and
+                        or (ref_matched > 0.0 and cand_matched + 1e-9 >= ref_matched * 0.80)
+                        or sem_ok
+                    )
+                    cand_key = (std_strong, -idx)
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        chosen_idx = idx
+                if chosen_idx is not None:
+                    picked = pool.pop(chosen_idx)
+                    picked_src = str(picked.get("source") or "").casefold()
+                    _record_selected(picked, picked_src, False)
+                    total_promotions += 1
+                    continue
+            # If `head` at slot `#2+` is a same-source near-duplicate echo of an already-selected
+            # hit, let an equally strong non-duplicate turn from the same source take this slot
+            # (never letting weak noise or lower-tier hits jump ahead).
+            if head_is_near_dup and len(selected) >= 2:
+                ref_matched, ref_cov, _, head_in_and = metrics_by_id.get(
+                    head_id, (0.0, 0.0, 0.0, False)
+                )
+                uniq_same_idx: int | None = None
+                for idx in range(1, len(pool)):
+                    cand = pool[idx]
+                    if _is_ineligible(cand):
+                        continue
+                    cand_src = str(cand.get("source") or "").casefold()
+                    if cand_src != head_src:
+                        continue
+                    cand_id = str(cand.get("id") or "")
+                    cand_matched, cand_cov, _, cand_in_and = metrics_by_id.get(
+                        cand_id, (0.0, 0.0, 0.0, False)
+                    )
+                    if head_in_and and not cand_in_and:
+                        continue
+                    if cand_matched + 1e-9 < ref_matched * 0.95 or cand_cov + 1e-9 < ref_cov * 0.95:
+                        continue
+                    cand_snip = "" if cand.get("content_quality") == "title_only" else str(cand.get("snippet") or "")
+                    cand_sh = cls._snippet_near_dup_shingles(cand_snip)
+                    if cand_sh and any(
+                        cls._is_near_dup_shingles(cand_sh, prev_sh)
+                        for prev_sh in selected_shingles_by_src.get(head_src, ())
+                    ):
+                        continue
+                    uniq_same_idx = idx
+                    break
+                if uniq_same_idx is not None:
+                    picked = pool.pop(uniq_same_idx)
+                    _record_selected(picked, head_src, False)
+                    continue
+            picked = pool.pop(0)
+            _record_selected(picked, head_src, head_ineligible)
+        selected.extend(pool)
+        return selected
+
+    @staticmethod
     def _diversify_pack_raw_by_source(
         rows: list[dict[str, Any]],
         *,
@@ -14427,13 +14714,18 @@ class HubStore:
         protected_ids: set[str] | None = None,
         max_promotions_per_source: int = 1,
         max_total_promotions: int = 1,
+        saturated_source_threshold: int = 3,
+        saturated_min_salience_ratio: float = 0.65,
     ) -> list[dict[str, Any]]:
         """Apply conservative per-source diversity to slots `#2+` of `get_context_pack`.
 
         Never displaces rank `#0` or `#1` (or voice-window anchors / MMR unique-coverage winners)
-        with a lower-salience secondary source, and caps total diversity swaps inside the top
-        window to `max_total_promotions` (default `1`) so two lower-salience secondary docs cannot
-        jointly evict a primary-source rank `#2` winner.
+        with a lower-salience secondary source. Before the dominant source already occupies
+        `saturated_source_threshold` (default `3`) slots, caps diversity swaps to at most `1` so
+        two lower-salience secondary docs cannot jointly evict a primary-source rank `#2` winner
+        from top-4. Once a dominant source already holds `>= 3` slots, allows up to
+        `max_total_promotions` swaps (e.g., `2` when `>= 3` distinct sources match) for unseen,
+        salience-qualified sources without admitting weak single-term noise.
         """
         protect_n = max(2, int(protected_prefix))
         if len(rows) <= max(max_per_source, protect_n):
@@ -14444,6 +14736,8 @@ class HubStore:
         promoted_by_src: Counter[str] = Counter()
         total_promotions = 0
         prot_set = protected_ids or set()
+        sat_thresh = max(3, int(saturated_source_threshold))
+        sat_ratio = float(saturated_min_salience_ratio)
         while pool and len(selected) < window:
             head = pool[0]
             head_id = str(head.get("id") or "")
@@ -14451,23 +14745,29 @@ class HubStore:
             head_meta = score_by_id.get(head_id)
             head_in_and = bool(head_meta[4]) if head_meta else False
             head_low = (head_id in low_signal_raw_ids) or is_low_signal_browser_record(head)
+            head_count = src_counts[head_src]
+            head_saturated = head_count >= sat_thresh
+            eff_promo_cap = (
+                max_total_promotions if head_saturated else min(1, max_total_promotions)
+            )
             if (
                 len(selected) >= protect_n
-                and total_promotions < max_total_promotions
+                and total_promotions < eff_promo_cap
                 and not head_low
                 and head_id not in voice_window_ids
                 and head_id not in prot_set
-                and src_counts[head_src] >= max_per_source
+                and head_count >= max_per_source
             ):
                 ref_matched = float(head_meta[1]) if head_meta else 0.0
                 ref_cov = float(head_meta[2]) if head_meta else 0.0
                 ref_sem = float(head_meta[3]) if head_meta else 0.0
                 chosen_idx: int | None = None
+                best_key: tuple[int, int, int] | None = None
                 for idx in range(1, len(pool)):
                     cand = pool[idx]
                     cand_id = str(cand.get("id") or "")
                     cand_src = str(cand.get("source") or "").casefold()
-                    if src_counts[cand_src] >= max_per_source:
+                    if src_counts[cand_src] >= min(max_per_source, max_promotions_per_source):
                         continue
                     if promoted_by_src[cand_src] >= max_promotions_per_source:
                         continue
@@ -14475,11 +14775,10 @@ class HubStore:
                         continue
                     cand_meta = score_by_id.get(cand_id)
                     cand_in_and = bool(cand_meta[4]) if cand_meta else False
-                    if head_in_and and not cand_in_and:
-                        continue
                     cand_matched = float(cand_meta[1]) if cand_meta else 0.0
                     cand_cov = float(cand_meta[2]) if cand_meta else 0.0
                     cand_sem = float(cand_meta[3]) if cand_meta else 0.0
+                    cand_unseen = src_counts[cand_src] == 0
                     salience_ok = (
                         ref_matched > 0.0
                         and cand_matched + 1e-9 >= ref_matched * min_salience_ratio
@@ -14493,14 +14792,55 @@ class HubStore:
                         and cand_sem + 1e-9 >= ref_sem * min_salience_ratio
                         and (ref_matched <= 0.0 or cand_sem >= 0.55)
                     )
-                    competitive = (
-                        (cand_in_and and not head_in_and)
-                        or salience_ok
-                        or sem_ok
+                    std_competitive = (not (head_in_and and not cand_in_and)) and (
+                        (cand_in_and and not head_in_and) or salience_ok or sem_ok
                     )
-                    if competitive:
+                    sat_competitive = False
+                    if head_saturated and cand_unseen and not std_competitive:
+                        if (
+                            cand.get("content_quality") == "title_only"
+                            and not cand_in_and
+                            and not (cand_matched >= 2.0 and cand_cov >= 0.50)
+                        ):
+                            continue
+                        if head_in_and and not cand_in_and:
+                            and_sat_ratio = max(0.70, sat_ratio)
+                            sat_competitive = (
+                                ref_matched >= 2.0
+                                and cand_matched + 1e-9 >= max(2.0, ref_matched * and_sat_ratio)
+                                and cand_cov + 1e-9 >= max(0.55, ref_cov * and_sat_ratio)
+                            ) or (
+                                cand_sem >= 0.58
+                                and cand_sem + 1e-9 >= ref_sem * min_salience_ratio
+                            )
+                        else:
+                            sat_sal_ok = (
+                                (
+                                    ref_matched >= 2.0
+                                    and cand_matched + 1e-9 >= max(2.0, ref_matched * sat_ratio)
+                                    and cand_cov + 1e-9 >= max(0.45, ref_cov * sat_ratio)
+                                )
+                                or (
+                                    0.0 < ref_matched < 2.0
+                                    and cand_matched + 1e-9
+                                    >= max(1.0, ref_matched * min_salience_ratio)
+                                    and cand_cov + 1e-9 >= max(0.50, ref_cov * min_salience_ratio)
+                                )
+                                or (
+                                    ref_matched <= 0.0
+                                    and ref_cov > 0.0
+                                    and cand_cov + 1e-9 >= max(0.45, ref_cov * sat_ratio)
+                                )
+                            )
+                            sat_competitive = (
+                                (cand_in_and and not head_in_and) or sat_sal_ok or sem_ok
+                            )
+                    if not (std_competitive or sat_competitive):
+                        continue
+                    cand_key = (1 if cand_unseen else 0, 1 if std_competitive else 0, -idx)
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
                         chosen_idx = idx
-                        break
                 if chosen_idx is not None:
                     picked = pool.pop(chosen_idx)
                     picked_src = str(picked.get("source") or "").casefold()
@@ -14718,14 +15058,24 @@ class HubStore:
             window=6,
             protected_prefix=2,
         )
+        distinct_non_low_srcs = {
+            str(r.get("source") or "").casefold()
+            for r in ranked
+            if str(r.get("id") or "") not in low_sig_ids
+            and not is_low_signal_browser_record(r)
+            and not _is_mech_tool(r)
+        }
+        pack_div_window = 6 if len(distinct_non_low_srcs) >= 2 else 4
+        pack_max_promos = 2 if len(distinct_non_low_srcs) >= 3 else 1
         return cls._diversify_pack_raw_by_source(
             ranked,
             score_by_id=score_by_id,
             voice_window_ids=voice_ids,
             low_signal_raw_ids=low_sig_ids,
-            window=4,
+            window=pack_div_window,
             max_per_source=2,
             protected_ids=mmr_promoted,
+            max_total_promotions=pack_max_promos,
         )
 
     @staticmethod
@@ -15292,14 +15642,11 @@ class HubStore:
                             fup_text = followup_suffix[3:] if followup_suffix.startswith(" → ") else followup_suffix
                             target_base = min(220, int(chars * 0.78))
                             max_fup_body = min(160, max(48, chars - target_base - 3))
-                            if len(fup_text) > max_fup_body and query and query.strip():
-                                fup_snip, _ = extract_query_centered_snippet(
-                                    fup_text,
-                                    query,
-                                    max_chars=max_fup_body,
-                                )
-                            else:
-                                fup_snip = fup_text[:max_fup_body].rstrip()
+                            fup_snip = self._trim_short_followup_snippet(
+                                fup_text,
+                                query,
+                                max_chars=max_fup_body,
+                            )
                             eff_fup = f" → {fup_snip}" if fup_snip else ""
                             base_chars = max(96, chars - len(eff_fup))
                             base_snip, cur_offset = extract_query_centered_snippet(
@@ -15443,14 +15790,11 @@ class HubStore:
             elif followup_sfx and r.get("content_quality") != "title_only":
                 fup_raw = followup_sfx[3:] if followup_sfx.startswith(" → ") else followup_sfx
                 max_fup_init = 160
-                if len(fup_raw) > max_fup_init and has_q:
-                    fup_init_snip, _ = extract_query_centered_snippet(
-                        fup_raw,
-                        query or "",
-                        max_chars=max_fup_init,
-                    )
-                else:
-                    fup_init_snip = fup_raw[:max_fup_init].rstrip()
+                fup_init_snip = self._trim_short_followup_snippet(
+                    fup_raw,
+                    query if has_q else None,
+                    max_chars=max_fup_init,
+                )
                 eff_init_fup = f" → {fup_init_snip}" if fup_init_snip else ""
                 # Preserve the primary turn's full matched window alongside the concise follow-up;
                 # `_fit_raw_line_to_budget` refits both proportionally when tight.
@@ -16282,6 +16626,11 @@ class HubStore:
                     "raw_events", include_titles=bool(query.strip()),
                 )
             )
+        raw_fetch_limit = (
+            min(50, max(limit, 14))
+            if (agent and not sources and query.strip())
+            else limit
+        )
         with self._tx(False) as conn:
             raw_hits, and_raw_ids, best_chunk_by_raw = self._query_raw_fts_with_chunks(
                 conn,
@@ -16290,7 +16639,7 @@ class HubStore:
                 project=project,
                 since_ms=since_ms,
                 until_ms=until_ms,
-                limit=limit,
+                limit=raw_fetch_limit,
                 agent=agent,
                 active_at_ms=now_ts if agent else None,
                 filter_voice=agent,
@@ -16324,7 +16673,7 @@ class HubStore:
                 [([r["id"] for r in raw_hits], 1.0), ([rid for rid in sem_raw_ids if rid in raw_map], raw_sem_w)],
                 k=20.0,
             )
-            raw_hits = [raw_map[rid] for rid in fused_raw_ids if rid in raw_map][:limit]
+            raw_hits = [raw_map[rid] for rid in fused_raw_ids if rid in raw_map][:raw_fetch_limit]
 
         # 4b. Lightweight 2-Hop Entity-Concept Graph Bridge (when `entity_edges` is indexed)
         from .graph import analyze_query_structure
@@ -16375,7 +16724,7 @@ class HubStore:
                     ],
                     k=20.0,
                 )
-                raw_hits = [raw_map_g[rid] for rid in fused_g_ids if rid in raw_map_g][:limit]
+                raw_hits = [raw_map_g[rid] for rid in fused_g_ids if rid in raw_map_g][:raw_fetch_limit]
 
         # 5. Cross-tier Episode <-> Turn RRF fusion (deduplicated per episode so a single
         #    verbose session with multiple BM25 keyword repeats cannot swamp semantic/temporal hits).
@@ -16431,29 +16780,48 @@ class HubStore:
                 for idx, ep in enumerate(episodes_out[:10])
                 if (ep.get("summary") or "").strip() or ep.get("primary_source") != "notes.obsidian"
             }
-            raw_hits = sorted(
-                enumerate(raw_hits),
-                key=lambda pair: (
-                    (
-                        0.15
-                        if (
-                            is_low_signal_browser_record(pair[1])
-                            or (demote_tool_traces and is_mechanical_ai_tool_record(pair[1]))
-                        )
-                        else 1.0
-                    )
-                    * (
-                        1.0 / (rrf_k + pair[0] + 1)
-                        + (
-                            0.45 / (rrf_k + top_ep_rank[pair[1]["episode_id"]] + 1)
-                            if pair[1].get("episode_id") in top_ep_rank
-                            else 0.0
-                        )
-                    )
-                ),
-                reverse=True,
-            )
-            raw_hits = [item for _, item in raw_hits]
+            # Cap the reverse `episode -> raw` boost at 3 turns per episode and 3 boosted turns
+            # per source (aligned with `max_per_source_before_diversify = 3` / `crowd_threshold = 4`)
+            # so a winning episode's top-3 turns (e.g. Q34's 3rd turn) keep full parity while
+            # trailing turns #4-#10 cannot leapfrog higher-FTS-ranked hits from other threads or channels.
+            ep_boost_seen: Counter[str] = Counter()
+            src_ep_boost_seen: Counter[str] = Counter()
+            distinct_raw_srcs = {
+                str(r.get("source") or "").casefold()
+                for r in raw_hits
+                if not (
+                    is_low_signal_browser_record(r)
+                    or (demote_tool_traces and is_mechanical_ai_tool_record(r))
+                )
+            }
+            cap_ep_boost_by_src = bool(agent and not sources and len(distinct_raw_srcs) >= 2)
+            scored_raw_rrf: list[tuple[float, int, dict[str, Any]]] = []
+            for idx, item in enumerate(raw_hits):
+                is_low_r = is_low_signal_browser_record(item) or (
+                    demote_tool_traces and is_mechanical_ai_tool_record(item)
+                )
+                sig_mult = 0.15 if is_low_r else 1.0
+                base_rrf = 1.0 / (rrf_k + idx + 1)
+                ep_bonus = 0.0
+                ep_id = item.get("episode_id")
+                if ep_id and ep_id in top_ep_rank and not is_low_r:
+                    ep_cnt = ep_boost_seen[ep_id]
+                    ep_decay = 1.0 if ep_cnt < 3 else 0.0
+                    ep_boost_seen[ep_id] = ep_cnt + 1
+                    src_key = str(item.get("source") or "").casefold()
+                    if cap_ep_boost_by_src:
+                        src_cnt = src_ep_boost_seen[src_key]
+                        src_decay = 1.0 if src_cnt < 3 else 0.0
+                        if ep_decay > 0.0:
+                            src_ep_boost_seen[src_key] = src_cnt + 1
+                    else:
+                        src_decay = 1.0
+                    eff_decay = ep_decay * src_decay
+                    if eff_decay > 0.0:
+                        ep_bonus = (0.45 * eff_decay) / (rrf_k + top_ep_rank[ep_id] + 1)
+                scored_raw_rrf.append((sig_mult * (base_rrf + ep_bonus), -idx, item))
+            scored_raw_rrf.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            raw_hits = [item for _, _, item in scored_raw_rrf]
 
         # 6. Optional Local ONNX Cross-Encoder Reranking (confidence-adaptive calibrated blend)
         if use_reranker and query.strip():
@@ -16620,7 +16988,7 @@ class HubStore:
                     raw_hits = (
                         [by_id[rid] for rid in matches if rid in by_id]
                         + [r for r in raw_hits if r["id"] not in by_id]
-                    )[:limit]
+                    )[:raw_fetch_limit]
 
         # Apply token budget progressively: Decisions -> Memories -> Episodes (with raw reserve) -> Raw excerpts
         used = 100
@@ -16672,6 +17040,7 @@ class HubStore:
         pack_soft_dupes: list[dict[str, Any]] = []
         seen_pack_hard: set[tuple[Any, ...]] = set()
         seen_pack_soft: set[tuple[Any, ...]] = set()
+        seen_pack_sources: set[str] = set()
         title_only_ids = {
             r["id"] for r in raw_hits if agent and r.get("source") == "browser"
             and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
@@ -16788,18 +17157,30 @@ class HubStore:
                 blob_sha_by_id[rid] = blob_sha
             is_pack_soft_dup = False
             if agent:
+                r_src = str(r.get("source") or "").strip().casefold()
+                snip_for_dedup = "" if rid in title_only_ids else snippet_text
                 hkeys, skeys = self._raw_dedup_keys(
                     source=r.get("source"),
                     title=eff_title,
                     blob_sha=blob_sha,
-                    text="" if rid in title_only_ids else snippet_text,
+                    text=snip_for_dedup,
                     use_snippet_prefix=True,
                 )
                 if hkeys and any(k in seen_pack_hard for k in hkeys):
                     continue
-                is_pack_soft_dup = bool(skeys and any(k in seen_pack_soft for k in skeys))
+                matched_soft = bool(skeys and any(k in seen_pack_soft for k in skeys))
+                keep_cross_src_and = bool(
+                    matched_soft
+                    and (
+                        rid in voice_window_ids
+                        or (rid in and_raw_ids and r_src and r_src not in seen_pack_sources)
+                    )
+                )
+                is_pack_soft_dup = matched_soft and not keep_cross_src_and
                 seen_pack_hard.update(hkeys)
                 seen_pack_soft.update(skeys)
+                if not is_pack_soft_dup and r_src:
+                    seen_pack_sources.add(r_src)
             compact_r: dict[str, Any] = {
                 "id": r["id"],
                 "source": r["source"],
@@ -16847,14 +17228,28 @@ class HubStore:
                 pack_soft_dupes.append(compact_r)
                 continue
             pack_candidates.append(compact_r)
+        if pack_soft_dupes:
+            pack_candidates.extend(pack_soft_dupes)
+        if agent and not sources and query.strip() and len(pack_candidates) > 4:
+            pack_candidates = self._rebalance_crowded_pack_candidates(
+                pack_candidates,
+                query=query,
+                project=project,
+                and_raw_ids=and_raw_ids,
+                sem_raw_scores=sem_raw_scores,
+                low_signal_raw_ids=low_signal_raw_ids,
+                tool_trace_raw_ids=tool_trace_raw_ids,
+                voice_window_ids=voice_window_ids,
+                full_text_by_id=full_text_by_id,
+                window=min(10, len(pack_candidates)),
+            )
+        for compact_r in pack_candidates:
+            if len(bounded_raw) >= limit:
+                break
             cost = _approx_tokens(compact_r)
-            if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
-                bounded_raw.append(compact_r)
-                used += cost
-        for compact_r in pack_soft_dupes:
-            pack_candidates.append(compact_r)
-            cost = _approx_tokens(compact_r)
-            if used + cost <= max_tokens or (not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw):
+            if used + cost <= max_tokens or (
+                not bounded_dec and not bounded_ep and not bounded_mem and not bounded_raw
+            ):
                 bounded_raw.append(compact_r)
                 used += cost
 
