@@ -880,7 +880,10 @@ class HubStore:
     )
     _HIGH_FREQ_STALE_DAYS: int = 3
     _NARRATIVE_STALE_DAYS: int = 7
+    _KNOWLEDGE_BASE_STALE_PREFIXES: tuple[str, ...] = ("notes.",)
+    _KNOWLEDGE_BASE_STALE_DAYS: int = 30
     _LIVE_STATE_STALE_DAYS: int = 14
+    _DEGRADED_SYNC_HYSTERESIS_COUNT: int = 2
     _DEGRADED_DAEMON_STATUSES: frozenset[str] = frozenset(
         {"degraded", "error", "failed", "permission_required", "unhealthy"}
     )
@@ -18591,12 +18594,16 @@ class HubStore:
         discovered: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         plugins_dir = self.data_dir / "plugins"
-        state_path = self.data_dir / "plugins_state.json"
         state_obj: dict[str, Any] | None = None
-        if state_path.is_file() and not state_path.is_symlink():
-            loaded, is_corrupt = read_json_dict_safe(state_path)
-            if not is_corrupt and isinstance(loaded, dict):
-                state_obj = loaded
+        for state_path in (
+            plugins_dir / "plugins_state.json",
+            self.data_dir / "plugins_state.json",
+        ):
+            if state_path.is_file() and not state_path.is_symlink():
+                loaded, is_corrupt = read_json_dict_safe(state_path)
+                if not is_corrupt and isinstance(loaded, dict):
+                    state_obj = loaded
+                    break
         enabled_map = state_obj.get("enabled") if isinstance(state_obj, dict) else None
         last_syncs = state_obj.get("last_syncs") if isinstance(state_obj, dict) else None
         last_runs = state_obj.get("last_runs") if isinstance(state_obj, dict) else None
@@ -18932,6 +18939,7 @@ class HubStore:
         sources_out: list[dict[str, Any]] = []
         by_source: dict[str, dict[str, Any]] = {}
         failing_plugins: list[dict[str, Any]] = []
+        transient_degraded_plugins: list[dict[str, Any]] = []
         starving_sources: list[dict[str, Any]] = []
         stale_sources: list[dict[str, Any]] = []
 
@@ -18988,6 +18996,35 @@ class HubStore:
             )
             fresh_at = max(last_ev_ms, last_success or 0)
 
+            last_sync_status = (
+                str(last_run.get("status") or ("ok" if last_sync_ok else "error")).strip().lower()
+                if last_run is not None
+                else ("ok" if last_sync_ok else "error")
+            )
+            raw_consec_deg = last_run.get("consecutive_degraded") if last_run is not None else None
+            has_consec_deg = raw_consec_deg is not None and not isinstance(raw_consec_deg, bool)
+            if has_consec_deg:
+                try:
+                    consecutive_degraded = max(0, int(raw_consec_deg))
+                except (TypeError, ValueError):
+                    has_consec_deg = False
+                    consecutive_degraded = 0
+            else:
+                consecutive_degraded = 0
+
+            raw_consec_fail = last_run.get("consecutive_failures") if last_run is not None else None
+            if raw_consec_fail is not None and not isinstance(raw_consec_fail, bool):
+                try:
+                    consecutive_failures = max(0, int(raw_consec_fail))
+                except (TypeError, ValueError):
+                    consecutive_failures = 0 if last_sync_ok else 1
+            elif last_sync_ok:
+                consecutive_failures = 0
+            elif has_consec_deg:
+                consecutive_failures = consecutive_degraded
+            else:
+                consecutive_failures = 1
+
             # Inspect persistent plugin daemon health (`plugin_state/<id>/daemon_health.json`)
             daemon_health_doc: dict[str, Any] | None = None
             if pl and enabled:
@@ -19001,11 +19038,25 @@ class HubStore:
             )
 
             # Staleness uses real last ingested event timestamp (`last_ev_ms`) for continuous
-            # builtins (3d) and narrative channels/plugins (7d) so silent-`ok` stalls cannot hide
-            # behind `last_success`; live_state/hybrid trackers retain 14d observation renewal.
+            # builtins (3d) and continuous narrative channels/plugins (7d) so silent-`ok` stalls
+            # cannot hide behind `last_success`. Low-cadence personal knowledge bases (`notes.*`)
+            # stay fresh when the backing connector reports a healthy sync (`last_sync_ok=True`
+            # with `last_success` within 7d) or fall back to 30d when no sync telemetry exists,
+            # while flagging stale immediately on failed or >7d-stale syncs. live_state/hybrid
+            # trackers retain 14d observation renewal.
             if src in self._HIGH_FREQ_STALE_SOURCES:
                 stale_threshold_days = self._HIGH_FREQ_STALE_DAYS
                 stale_ref_ms = last_ev_ms
+            elif src.startswith(self._KNOWLEDGE_BASE_STALE_PREFIXES) and cmode == "narrative":
+                if not last_run:
+                    stale_threshold_days = self._KNOWLEDGE_BASE_STALE_DAYS
+                    stale_ref_ms = last_ev_ms
+                elif last_sync_ok and last_success is not None:
+                    stale_threshold_days = self._NARRATIVE_STALE_DAYS
+                    stale_ref_ms = max(last_ev_ms, last_success)
+                else:
+                    stale_threshold_days = self._NARRATIVE_STALE_DAYS
+                    stale_ref_ms = last_ev_ms
             elif cmode == "narrative":
                 stale_threshold_days = self._NARRATIVE_STALE_DAYS
                 stale_ref_ms = last_ev_ms
@@ -19016,6 +19067,25 @@ class HubStore:
                 enabled
                 and last_ev_ms > 0
                 and (cur_ms - stale_ref_ms) > stale_threshold_days * 86_400_000
+            )
+
+            # Transient sync hysteresis: hard `error`/`timeout`/etc. and `daemon_degraded`
+            # penalize Ingestion immediately; isolated `status="degraded"` blips require
+            # `consecutive_degraded >= 2` (or missing legacy counter -> fail-closed).
+            is_transient_degraded = bool(
+                pl
+                and enabled
+                and not daemon_degraded
+                and not last_sync_ok
+                and last_sync_status == "degraded"
+                and has_consec_deg
+                and 1 <= consecutive_degraded < self._DEGRADED_SYNC_HYSTERESIS_COUNT
+                and 1 <= consecutive_failures < self._DEGRADED_SYNC_HYSTERESIS_COUNT
+            )
+            is_failing_plugin = bool(
+                pl
+                and enabled
+                and (daemon_degraded or (not last_sync_ok and not is_transient_degraded))
             )
 
             other_curated = any(c > 0 for s2, c in curated_by_src.items() if s2 != src)
@@ -19048,8 +19118,12 @@ class HubStore:
                 "recalled_count": rec_cnt,
                 "last_event_at_ms": last_ev_ms,
                 "last_sync_ok": last_sync_ok,
+                "last_sync_status": last_sync_status,
                 "last_sync_at_ms": last_sync_at,
                 "last_successful_sync_at_ms": last_success,
+                "consecutive_degraded": consecutive_degraded,
+                "consecutive_failures": consecutive_failures,
+                "transient_degraded": is_transient_degraded,
                 "daemon_status": daemon_status,
                 "daemon_degraded": daemon_degraded,
                 "daemon_error_code": daemon_error_code,
@@ -19059,8 +19133,10 @@ class HubStore:
             }
             sources_out.append(entry)
             by_source[src] = entry
-            if pl and enabled and (not last_sync_ok or daemon_degraded):
+            if is_failing_plugin:
                 failing_plugins.append(entry)
+            elif is_transient_degraded:
+                transient_degraded_plugins.append(entry)
             if starving:
                 starving_sources.append(entry)
             if is_stale:
@@ -19157,6 +19233,7 @@ class HubStore:
             else "等待沉淀首批可供 AI 召回的记忆"
         )
 
+        transient_degraded_sources = [tp["source"] for tp in transient_degraded_plugins]
         dimensions = {
             "ingestion": {
                 "key": "ingestion",
@@ -19170,6 +19247,7 @@ class HubStore:
                     "degraded_daemons": [
                         fp["source"] for fp in failing_plugins if fp.get("daemon_degraded")
                     ],
+                    "transient_degraded_plugins": transient_degraded_sources,
                     "total_events": total_raw,
                 },
             },
@@ -19338,5 +19416,6 @@ class HubStore:
             "sources": sources_out,
             "by_source": by_source,
             "live_active_count": live_total,
+            "transient_degraded_plugins": transient_degraded_sources,
             "alerts": alerts,
         }
