@@ -1345,8 +1345,14 @@ function _maApplySelectedTargetFromAtlas(target) {
 
 function navigateToMemoryItem(itemId, artifactKind, opts) {
   _maStateInit();
+  if (STATE.maMdOffline) {
+    if (STATE.tab !== "memory" && typeof switchTab === "function") switchTab("memory");
+    else renderMemory();
+    return;
+  }
   const id = String(itemId || "").trim();
   if (!id) return;
+  if (STATE.maMdOnly && _maMdDirty() && !window.confirm("离开会丢弃还没保存的内容。确定放弃草稿吗？")) return;
   const kind = artifactKind === "decision" || id.startsWith("dec_") ? "decision" : "memory";
   const expandEvidence = Boolean(opts && opts.expandEvidence);
 
@@ -1639,6 +1645,10 @@ async function loadMoreMemoryAtlas() {
 
 async function loadMemoryLibrary(opts) {
   _maStateInit();
+  if (STATE.maMdOffline) {
+    if (STATE.tab === "memory" && !document.querySelector("#tab-memory .mdm-offline")) renderMemory();
+    return;
+  }
   if (!_maInitialFocusConsumed && typeof location !== "undefined") {
     const initFid = _maParseFocusHash(location.hash);
     if (initFid) {
@@ -1656,12 +1666,14 @@ async function loadMemoryLibrary(opts) {
   const shouldProbeMd = STATE.maMdOnly || !STATE.maMdProbeDisabled || Boolean(opts && opts.reprobeMd);
   if (shouldProbeMd) {
     try {
-      const mdRes = await fetch("/api/v2/md-memory/index?include_archived=true");
+      const mdRes = await fetch("/api/v2/md-memory/index?include_archived=true", { cache: "no-store" });
       if (seq !== _maAtlasReqSeq) return;
       if (mdRes && mdRes.ok) {
         const mdIdx = await mdRes.json();
         if (seq !== _maAtlasReqSeq) return;
+        if (_maMdDisconnected(mdIdx)) return _maMdSuspend(mdIdx);
         if (mdIdx && mdIdx.enabled === true) {
+          if (_maMdDraftChangedOnDisk(mdIdx)) return _maMdSuspend(mdIdx, false, true);
           STATE.maMigrationAvailable = false;
           STATE.maMdProbeDisabled = false;
           STATE.maMdOnly = true;
@@ -1672,6 +1684,11 @@ async function loadMemoryLibrary(opts) {
           STATE.maLens = "markdown";
           STATE.maViewMode = "tree";
           _maSyncSidebarFromMdIndex(mdIdx);
+          if (_maMdDirty()) {
+            // A silent refresh must not redirect an in-progress draft to a different project.
+            if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+            return;
+          }
           if (
             STATE.maMdFilterStatus === "needs_review"
             && Number((mdIdx.counts && mdIdx.counts.pending_review) || 0) === 0
@@ -1742,17 +1759,13 @@ async function loadMemoryLibrary(opts) {
         // Valid non-enabled response: disable future probes for legacy sessions
         STATE.maMigrationAvailable = mdIdx?.enabled === false && mdIdx.migration_available === true;
         STATE.maMdProbeDisabled = true;
-      }
+      } else return _maMdSuspend(null, true);
     } catch (_) {
-      // A known file library must never fall back to a retired database on transient failures.
-    }
-    if (seq !== _maAtlasReqSeq) return;
-    if (STATE.maMdOnly) {
-      STATE.maMdLoading = false;
-      STATE.maMdError = "未能读取本地记忆文件。请检查目录是否可用，再点重试。";
-      if (STATE.tab === "memory") renderMemory();
+      if (seq === _maAtlasReqSeq) _maMdSuspend(null, true);
       return;
     }
+    if (seq !== _maAtlasReqSeq) return;
+    if (STATE.maMdOnly) return _maMdSuspend(null, true);
   }
 
   STATE.maMdOnly = false;
@@ -3506,6 +3519,7 @@ function renderMemory() {
   const el = document.getElementById("tab-memory");
   if (!el) return;
 
+  if (STATE.maMdOffline) return _maRenderMdOffline(el, STATE.maMdOffline);
   if (STATE.maMdOnly) {
     _maRenderMarkdownOnlyPage(el);
     return;
@@ -4505,6 +4519,13 @@ function _maOpenMigration(trigger) {
   };
   const fail = (code, confirming) => {
     if (!dialog.isConnected) return;
+    // Another window may have completed the migration while this preview was open.
+    if (code === "memory_unavailable" || code === "already_enabled") {
+      phase = "done";
+      close();
+      _maMdSuspend({ reason: code });
+      return _maRetryMdLibrary();
+    }
     const messages = {
       busy:"正在整理或保存其他修改。请稍后重新预览。",
       preview_changed:"预览后旧记忆或来源已变化。请重新预览，核对最新数量。",
@@ -4515,10 +4536,9 @@ function _maOpenMigration(trigger) {
       storage_unavailable:"无法写入文件。请检查磁盘空间与目录权限后重新预览。",
       verification_failed:"内容或来源未通过校验。请核对旧记忆的原文和项目归属后再试。",
       empty_library:"旧库里没有需要迁移的记忆。请刷新页面。",
-      already_enabled:"已检测到 Markdown 记忆文件。请重新加载，查看当前资料。",
     };
     const unknown = !Object.hasOwn(messages, code);
-    phase = code === "already_enabled" || (confirming && unknown) ? "reload" : "retry";
+    phase = confirming && unknown ? "reload" : "retry";
     status.textContent = unknown
       ? (confirming ? "连接中断，暂时无法确认结果。请重新加载记忆，核对当前状态。" : "无法预览。请检查连接后重试。")
       : messages[code];
@@ -4619,6 +4639,7 @@ function _maOpenMigration(trigger) {
 function _maBindEvents(host) {
   if (!host || host.dataset.maBound === "1") return;
   host.dataset.maBound = "1";
+  window.addEventListener("focus", _maCheckMdOnFocus);
   window.addEventListener("beforeunload", (ev) => {
     if (!host.isConnected || !_maMdDirty()) return;
     ev.preventDefault();
@@ -4647,6 +4668,13 @@ function _maBindEvents(host) {
       return;
     }
     const act = btn.dataset.maAction || "";
+    if (STATE.maMdOffline) {
+      if (act === "md-retry-library") _maRetryMdLibrary();
+      if (act === "md-discard-held") _maRetryMdLibrary(true);
+      if (act === "md-copy-location") _maCopyOfflineText("path", btn);
+      if (act === "md-backup-draft") _maCopyOfflineText("draft", btn);
+      return;
+    }
     const extra = btn.closest(".mdm-extra");
     if (extra) extra.open = false;
     if (act === "md-preview-migration") {
@@ -4667,9 +4695,10 @@ function _maBindEvents(host) {
       const params = new URLSearchParams({
         path: detail.card.rel_path, expected_sha256: detail.card.sha256, expand_evidence: btn.dataset.rawId,
       });
-      fetch(`/api/v2/md-memory/card?${params}`, { cache: "no-store" }).then(async res => {
-        if (!res.ok) throw new Error();
-        const refreshed = await res.json();
+      _maMdRequest(`/api/v2/md-memory/card?${params}`).then(result => {
+        if (!result) return;
+        if (!result.res.ok) throw new Error();
+        const refreshed = result.data;
         if (STATE.maMdCardDetail !== detail || STATE.maMdSelectedPath !== detail.card.rel_path) return;
         STATE.maMdCardDetail = refreshed;
         renderMemory();
@@ -5615,6 +5644,263 @@ let _maMdCardReqSeq = 0;
 let _maMdSearchSeq = 0;
 let _maMdSearchTimer = null;
 
+// Keep interrupted edits in this window only. Never render the old library while it is offline.
+let _maMdGeneration = 0;
+
+function _maMdMissing(data) {
+  return data?.unavailable === true || data?.reason === "memory_unavailable"
+    || data?.detail?.code === "memory_unavailable"
+    || (typeof data?.detail === "string" && data.detail.startsWith("记忆目录暂不可用"));
+}
+
+function _maMdDisconnected(index) {
+  const root = STATE.maMdIndex?.root;
+  return _maMdMissing(index) || (STATE.maMdOnly && (index?.enabled === false
+    || (root && index?.root && index.root !== root)));
+}
+
+function _maMdSameRevision(card, original) {
+  return Boolean(card && original?.id && original?.sha256 && card.id === original.id
+    && card.rel_path === original.rel_path && card.sha256 === original.sha256
+    && Boolean(card.expired) === Boolean(original.expired)
+    && Boolean(card.evidence_withheld) === Boolean(original.evidence_withheld));
+}
+
+function _maMdDraftChangedOnDisk(index) {
+  // A background refresh can see a moved file before the owner notices a brief disconnection.
+  const edited = STATE.maMdCardDetail?.card;
+  return STATE.maMdEditing && edited && _maMdDirty()
+    && !_maFlattenMdCards(index).some(c => _maMdSameRevision(c, edited));
+}
+
+function _maMdSuspend(index, connection = false, conflict = false) {
+  if (STATE.maMdOffline) return;
+  const card = STATE.maMdCardDetail?.card;
+  const selected = card && {
+    id: card.id, rel_path: card.rel_path, sha256: card.sha256,
+    evidence_withheld: card.evidence_withheld, expired: card.expired,
+  };
+  const dirty = _maMdDirty();
+  let draft = null;
+  if (STATE.maMdEditing && dirty) draft = { edit: true, ...STATE.maMdEditDraft };
+  if (STATE.maMdShowCreate && dirty) draft = { edit: false, ...STATE.maMdCreateDraft };
+  const root = String(STATE.maMdIndex?.root || index?.root || "");
+  const unknown = connection && !STATE.maMdOnly;
+  const outage = { selected, draft, root, connection, unknown, checking: false, conflict, message: "" };
+  ++_maMdGeneration;
+  ++_maAtlasReqSeq;
+  ++_maMdCardReqSeq;
+  ++_maMdSearchSeq;
+  clearTimeout(_maMdSearchTimer);
+  clearTimeout(_maSearchTimer);
+  _maPendingFocusHashId = null;
+  _maResetMdEditState();
+  Object.assign(STATE, {
+    maMdOnly: true, maMigrationAvailable: false, maMdProbeDisabled: false,
+    maMdOffline: outage, maMdIndex: null, maMdCardDetail: null, maMdSelectedPath: "",
+    maMdCardLoading: false, maMdLoading: false, maMdError: "", maMdSearchHits: null,
+    maMdBrowsing: false, maMdFilterStatus: "all", maPendingSelectTarget: null,
+    maQuery: "", maLens: "markdown", maLoading: false, maLoadingMore: false,
+    memAtlas: null, memLibrary: null, maProvenanceCache: {},
+    memAtlasGlobalCounts: {}, memAtlasGlobalProfiles: [], memAtlasGlobalActiveTotal: null,
+  });
+  const host = document.getElementById("tab-memory");
+  const wasInside = host?.contains(document.activeElement);
+  document.querySelector("#maMigration[open]")?.dispatchEvent(new Event("cancel", { cancelable: true }));
+  if (STATE.tab === "memory" && typeof dismissNonErrorToast === "function") dismissNonErrorToast();
+  renderMemory();
+  if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+  if (wasInside) host.querySelector('[data-ma-action="md-retry-library"]')?.focus();
+}
+
+// Gate late reads and writes from a previous generation, including a delayed response
+// arriving after the owner has already restored the folder.
+async function _maMdRequest(url, options) {
+  if (STATE.maMdOffline) return null;
+  const generation = _maMdGeneration;
+  try {
+    const res = await fetch(url, { cache: "no-store", ...options });
+    const data = await res.json().catch(error => {
+      if (res.ok) throw error;
+      return {};
+    });
+    if (generation !== _maMdGeneration) return null;
+    if (_maMdMissing(data)) {
+      _maMdSuspend(data);
+      return null;
+    }
+    return { res, data };
+  } catch (error) {
+    if (generation !== _maMdGeneration) return null;
+    if (!STATE.maMdOnly) throw error;
+    _maMdSuspend(null, true);
+    return null;
+  }
+}
+
+let _maMdFocusProbe = null;
+async function _maCheckMdOnFocus() {
+  if (STATE.tab !== "memory" || !STATE.maMdOnly || STATE.maMdOffline || STATE.maMdLoading) return;
+  const generation = _maMdGeneration;
+  if (_maMdFocusProbe === generation) return;
+  _maMdFocusProbe = generation;
+  try {
+    const result = await _maMdRequest("/api/v2/md-memory/status?health_only=true");
+    if (!result) return;
+    if (!result.res.ok) return _maMdSuspend(null, true);
+    if (_maMdDisconnected(result.data)) _maMdSuspend(result.data);
+  } finally {
+    if (_maMdFocusProbe === generation) _maMdFocusProbe = null;
+  }
+}
+
+async function _maCopyOfflineText(kind, button) {
+  const outage = STATE.maMdOffline;
+  if (!outage) return;
+  const text = kind === "path" ? outage.root
+    : [outage.draft?.title, outage.draft?.body].filter(Boolean).join("\n\n");
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (STATE.maMdOffline === outage) showToast(kind === "path" ? "路径已复制" : "草稿已复制");
+  } catch (_) {
+    if (STATE.maMdOffline !== outage || !button.isConnected) return;
+    const field = document.getElementById("maMdOfflineCopy");
+    if (!field) return;
+    field.value = text;
+    field.hidden = false;
+    field.focus();
+    field.select();
+    showToast("已选中文本，请手动复制。");
+  }
+}
+
+async function _maRetryMdLibrary(discard = false) {
+  const outage = STATE.maMdOffline;
+  if (!outage || outage.checking) return;
+  if (discard && (!outage.conflict || !window.confirm("确定放弃这份草稿并回到记忆目录？未复制的内容将丢失。"))) return;
+  outage.checking = true;
+  outage.message = "";
+  renderMemory();
+  const seq = ++_maAtlasReqSeq;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  const options = { cache: "no-store", signal: controller.signal };
+  try {
+    const response = await fetch("/api/v2/md-memory/index?include_archived=true", options);
+    if (!response.ok) throw new Error();
+    const index = await response.json();
+    if (seq !== _maAtlasReqSeq || STATE.maMdOffline !== outage) return;
+    // Only an interrupted first probe may discover a legacy library on retry.
+    if (outage.unknown && index?.enabled === false && !_maMdMissing(index)) {
+      ++_maMdGeneration;
+      Object.assign(STATE, {
+        maMdOffline: null, maMdOnly: false, maMdProbeDisabled: true,
+        maMigrationAvailable: index.migration_available === true, maLens: "about",
+      });
+      return loadMemoryLibrary();
+    }
+    if (index?.enabled === true || _maMdMissing(index)) outage.unknown = false;
+    if (index?.root && !outage.root) outage.root = index.root;
+    if (!index?.enabled || _maMdMissing(index) || !index.groups || (outage.root && index.root !== outage.root)) {
+      outage.connection = false;
+      outage.conflict = false;
+      outage.message = "仍无法读取原目录，请核对位置和文件是否完整。";
+      return;
+    }
+    const held = !discard && outage.draft;
+    let detail = null;
+    if (held?.edit) {
+      // Verify both fresh index and file. Do not rebase a draft onto a new SHA.
+      const hit = _maFlattenMdCards(index).find(c => _maMdSameRevision(c, outage.selected));
+      if (hit) {
+        const res = await fetch(`/api/v2/md-memory/card?path=${encodeURIComponent(hit.rel_path)}`, options);
+        const body = await res.json();
+        if (seq !== _maAtlasReqSeq || STATE.maMdOffline !== outage) return;
+        if (_maMdMissing(body)) {
+          outage.connection = false;
+          outage.conflict = false;
+          outage.message = "目录暂时无法读取，请检查后重试。";
+          return;
+        }
+        if (!res.ok && ![404, 409].includes(res.status)) throw new Error();
+        if (res.ok && _maMdSameRevision(body.card, outage.selected)) detail = body;
+      }
+      if (!detail) {
+        outage.conflict = true;
+        return;
+      }
+    }
+    ++_maMdGeneration;
+    STATE.maMdOffline = null;
+    STATE.maMdIndex = index;
+    STATE.maMdCardDetail = detail;
+    STATE.maMdSelectedPath = detail ? detail.card.rel_path : "MEMORY.md";
+    STATE.maMdEditing = Boolean(held?.edit);
+    STATE.maMdShowCreate = Boolean(held && !held.edit);
+    if (held?.edit) STATE.maMdEditDraft = { title: held.title, body: held.body };
+    if (STATE.maMdShowCreate) STATE.maMdCreateDraft = { ...held };
+    _maSyncSidebarFromMdIndex(index);
+    if (typeof scheduleSidebarRender === "function") scheduleSidebarRender();
+    renderMemory();
+    if (STATE.tab === "memory") {
+      const target = held ? held.edit ? "#ma_md_ed_body" : "#ma_md_new_title" : "#maSearchInput";
+      document.querySelector(target)?.focus({ preventScroll: true });
+      showToast(held ? "草稿已恢复，请核对后再保存。" : "记忆目录已恢复");
+    }
+  } catch (_) {
+    outage.message = "暂时无法连接工作台，请稍后重试。";
+  } finally {
+    clearTimeout(timer);
+    if (STATE.maMdOffline === outage) {
+      outage.checking = false;
+      renderMemory();
+      if (STATE.tab === "memory") document.querySelector('[data-ma-action="md-retry-library"]')?.focus();
+    }
+  }
+}
+
+function _maRenderMdOffline(el, outage) {
+  const { connection, checking, conflict, root, draft } = outage;
+  const title = conflict ? "原文件有变化，草稿已保留" : connection ? "暂时无法连接工作台" : "记忆文件夹暂不可用";
+  const note = conflict ? "文件已修改、移动、删除或状态有变。草稿没有写回，请先复制草稿，再回到目录核对。"
+    : connection ? "已暂停读取和保存。请检查本机工作台是否正在运行，然后重试。"
+    : "请把原来的 memory 文件夹和隐藏的索引文件一起放回原位置。";
+  el.innerHTML = `
+    <div class="ma-shell mv2-shell mdm-only-shell">
+      <header class="ma-topbar mv2-topbar mdm-topbar"><div class="mv2-header-inner">
+        <div class="mv2-title-group"><h1 class="mv2-title">记忆</h1></div>
+      </div></header>
+      <div class="mv2-canvas-scroll mdm-offline-stage">
+        <section class="mdm-offline" aria-labelledby="maMdOfflineTitle">
+          <svg class="mdm-offline-icon" width="48" height="40" viewBox="0 0 48 40" fill="none"
+               stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 15V8a3 3 0 0 1 3-3h10l5 5h15a3 3 0 0 1 3 3v2M24 34H8a3 3 0 0 1-3-3L3 18a3 3 0 0 1 3-3h35a3 3 0 0 1 3 3l-.6 4"/>
+            <circle cx="35" cy="30" r="8"/><path d="M35 26v5m0 3h.01"/>
+          </svg>
+          <h2 id="maMdOfflineTitle">${title}</h2>
+          <p id="maMdOfflineNote">${note}</p>
+          ${root ? `<div class="mdm-offline-path"><div><span>原位置</span><code dir="ltr">${esc(root)}</code></div>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ma-action="md-copy-location">复制路径</button></div>` : ""}
+          ${draft ? `<div class="mdm-offline-draft">
+            <span id="maMdOfflineDraft">草稿暂存在本窗口。关闭前请先复制。</span>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-backup-draft">复制草稿</button>
+          </div>` : ""}
+          <textarea id="maMdOfflineCopy" hidden readonly rows="4" aria-label="手动复制文本"></textarea>
+          <div class="mdm-offline-actions">
+            <button type="button" class="md-btn md-btn--filled" data-ma-action="md-retry-library"
+              aria-describedby="maMdOfflineNote${draft ? " maMdOfflineDraft" : ""} maMdOfflineResponse"
+              aria-busy="${checking}" ${checking ? "disabled" : ""}>${checking ? "正在检查…" : conflict ? "再次检查原文件" : "重新检查"}</button>
+            ${conflict ? `<button type="button" class="md-btn md-btn--text" data-ma-action="md-discard-held" ${checking ? "disabled" : ""}>放弃草稿并返回目录</button>` : ""}
+          </div>
+          <div id="maMdOfflineResponse" class="mdm-offline-response" role="status" aria-live="polite">${esc(outage.message)}</div>
+        </section>
+      </div>
+    </div>`;
+  _maBindEvents(el);
+}
+
+
 const _MD_KIND_LABELS = {
   user_profile: "个人档案",
   project: "项目总览",
@@ -5704,6 +5990,7 @@ function _maRenderMdProse(rawMd, opts) {
 }
 
 function _maMdDirty() {
+  if (STATE.maMdOffline?.draft) return true;
   if (STATE.maMdEditing) {
     _maCaptureMdEditDraft();
     const d = STATE.maMdEditDraft;
@@ -5713,7 +6000,7 @@ function _maMdDirty() {
   if (STATE.maMdShowCreate) {
     _maCaptureMdCreateDraft();
     const d = STATE.maMdCreateDraft;
-    return Boolean(d && (d.title || d.body));
+    return Boolean(d && (d.title || d.body || d.project || (d.kind && d.kind !== "preference")));
   }
   return false;
 }
@@ -5754,11 +6041,11 @@ function _maScheduleMdBodySearch(rawQuery) {
   const seq = ++_maMdSearchSeq;
   _maMdSearchTimer = setTimeout(async () => {
     try {
-      const res = await fetch(
+      const result = await _maMdRequest(
         `/api/v2/md-memory/cards?q=${encodeURIComponent(q)}&include_archived=true&limit=100`,
       );
-      if (!res.ok || seq !== _maMdSearchSeq) return;
-      const data = await res.json();
+      if (!result?.res.ok || seq !== _maMdSearchSeq) return;
+      const data = result.data;
       if (seq !== _maMdSearchSeq || String(STATE.maQuery || "").trim() !== q) return;
       STATE.maMdSearchHits = new Set((data.items || []).map((it) => String(it.rel_path || "")));
       renderMemory();
@@ -5767,16 +6054,19 @@ function _maScheduleMdBodySearch(rawQuery) {
 }
 
 async function _maLoadMdIndex(opts = {}) {
+  if (STATE.maMdOffline) return;
   const seq = ++_maAtlasReqSeq;
   STATE.maMdLoading = true;
   STATE.maMdError = "";
   if (!opts.silent) renderMemory();
   try {
-    const res = await fetch("/api/v2/md-memory/index?include_archived=true");
+    const res = await fetch("/api/v2/md-memory/index?include_archived=true", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const nextIndex = await res.json();
     if (seq !== _maAtlasReqSeq) return;
+    if (_maMdDisconnected(nextIndex)) return _maMdSuspend(nextIndex);
     if (!nextIndex || !nextIndex.enabled) throw new Error("暂时找不到本机记忆目录，请确认文件夹仍在原处。");
+    if (_maMdDraftChangedOnDisk(nextIndex)) return _maMdSuspend(nextIndex, false, true);
     STATE.maMdIndex = nextIndex;
     STATE.maMdError = "";
     if (STATE.maMdIndex && STATE.maMdIndex.enabled) {
@@ -5799,6 +6089,7 @@ async function _maLoadMdIndex(opts = {}) {
     if (!STATE.maMdSelectedPath) STATE.maMdSelectedPath = "MEMORY.md";
   } catch (err) {
     if (seq !== _maAtlasReqSeq) return;
+    if (STATE.maMdOnly) return _maMdSuspend(null, true);
     STATE.maMdError = String((err && err.message) || err || "加载 Markdown 记忆失败");
   } finally {
     if (seq === _maAtlasReqSeq) {
@@ -5814,7 +6105,7 @@ async function _maLoadMdIndex(opts = {}) {
 }
 
 async function _maLoadMdCard(relPath, opts) {
-  if (!relPath || relPath === "MEMORY.md") return;
+  if (!relPath || relPath === "MEMORY.md" || STATE.maMdOffline) return;
   const silent = Boolean(opts && opts.silent);
   const seq = ++_maMdCardReqSeq;
   if (!silent) {
@@ -5823,9 +6114,10 @@ async function _maLoadMdCard(relPath, opts) {
     renderMemory();
   }
   try {
-    const res = await fetch(`/api/v2/md-memory/card?path=${encodeURIComponent(relPath)}`);
+    const result = await _maMdRequest(`/api/v2/md-memory/card?path=${encodeURIComponent(relPath)}`);
+    if (!result) return;
+    const { res, data } = result;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
     if (seq !== _maMdCardReqSeq || STATE.maMdSelectedPath !== relPath || STATE.maMdEditing) return;
     STATE.maMdCardDetail = data;
   } catch (err) {
@@ -5841,15 +6133,14 @@ async function _maLoadMdCard(relPath, opts) {
 
 async function _maRevealMdPath(relPath, mode = "finder") {
   try {
-    const res = await fetch("/api/v2/md-memory/reveal", {
+    const result = await _maMdRequest("/api/v2/md-memory/reveal", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ rel_path: relPath || null, mode }),
     });
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      throw new Error(d.detail || `HTTP ${res.status}`);
-    }
+    if (!result) return;
+    const { res, data } = result;
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     if (typeof showToast === "function") {
       showToast(mode === "editor" ? "已在默认编辑器打开文件" : "已在 Finder 中显示");
     }
@@ -5860,8 +6151,9 @@ async function _maRevealMdPath(relPath, mode = "finder") {
 
 async function _maReindexMdMemory() {
   try {
-    const res = await fetch("/api/v2/md-memory/reindex", { method: "POST" });
-    const data = await res.json().catch(() => ({}));
+    const result = await _maMdRequest("/api/v2/md-memory/reindex", { method: "POST" });
+    if (!result) return;
+    const { res, data } = result;
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     if (typeof showToast === "function") {
       showToast(`已重建 MEMORY.md（${data.memory_md_lines || 0} 行）`);
@@ -5887,7 +6179,7 @@ async function _maSaveMdCardEdit() {
   if (STATE.maMdBusy) return;
   STATE.maMdBusy = true;
   try {
-    const res = await fetch("/api/v2/md-memory/card", {
+    const result = await _maMdRequest("/api/v2/md-memory/card", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -5898,7 +6190,8 @@ async function _maSaveMdCardEdit() {
         expected_sha256: detail.card.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (!result) return;
+    const { res, data } = result;
     if (STATE.maMdSelectedPath !== detail.card.rel_path || STATE.maMdCardDetail?.card?.sha256 !== detail.card.sha256) {
       if (res.ok) await _maLoadMdIndex({ silent: true });
       return;
@@ -5933,7 +6226,7 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
   if (STATE.maMdBusy) return;
   STATE.maMdBusy = true;
   try {
-    const res = await fetch("/api/v2/md-memory/card", {
+    const result = await _maMdRequest("/api/v2/md-memory/card", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -5945,7 +6238,8 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
         expected_sha256: c.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (!result) return;
+    const { res, data } = result;
     if (STATE.maMdSelectedPath !== detail.card.rel_path || STATE.maMdCardDetail?.card?.sha256 !== detail.card.sha256) {
       if (res.ok) await _maLoadMdIndex({ silent: true });
       return;
@@ -5990,12 +6284,13 @@ async function _maCreateMdCard() {
   if (STATE.maMdBusy) return;
   STATE.maMdBusy = true;
   try {
-    const res = await fetch("/api/v2/md-memory/cards", {
+    const result = await _maMdRequest("/api/v2/md-memory/cards", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, body, kind, project }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (!result) return;
+    const { res, data } = result;
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     if (!STATE.maMdShowCreate) {
       await _maLoadMdIndex({ silent: true });
@@ -6021,7 +6316,7 @@ async function _maArchiveMdCard(relPath) {
   if (STATE.maMdBusy) return;
   STATE.maMdBusy = true;
   try {
-    const res = await fetch("/api/v2/md-memory/card/archive", {
+    const result = await _maMdRequest("/api/v2/md-memory/card/archive", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -6030,7 +6325,8 @@ async function _maArchiveMdCard(relPath) {
         expected_sha256: detail.card.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (!result) return;
+    const { res, data } = result;
     if (STATE.maMdSelectedPath !== detail.card.rel_path || STATE.maMdCardDetail?.card?.sha256 !== detail.card.sha256) {
       if (res.ok) await _maLoadMdIndex({ silent: true });
       return;
@@ -6060,7 +6356,7 @@ async function _maDeleteMdCard(relPath) {
   if (STATE.maMdBusy) return;
   STATE.maMdBusy = true;
   try {
-    const res = await fetch("/api/v2/md-memory/card", {
+    const result = await _maMdRequest("/api/v2/md-memory/card", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -6068,7 +6364,8 @@ async function _maDeleteMdCard(relPath) {
         expected_sha256: detail.card.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
+    if (!result) return;
+    const { res, data } = result;
     if (STATE.maMdSelectedPath !== detail.card.rel_path || STATE.maMdCardDetail?.card?.sha256 !== detail.card.sha256) {
       if (res.ok) await _maLoadMdIndex({ silent: true });
       return;

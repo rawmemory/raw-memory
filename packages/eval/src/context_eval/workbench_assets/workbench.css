@@ -15886,6 +15886,48 @@
   }
 
   /* Pure-Markdown Memory View (Markdown-First Single Source) */
+  .mdm-offline-stage { display: flex; flex-direction: column; }
+  .mdm-offline {
+    box-sizing: border-box;
+    flex: none;
+    width: min(100%, 516px);
+    margin: auto;
+    padding: clamp(20px, 4vw, 36px);
+    border-radius: var(--md-sys-shape-corner-md);
+    border: 1px solid var(--md-sys-color-card-border);
+    background: var(--md-sys-color-surface-card);
+    color: var(--fg);
+  }
+  .mdm-offline-icon { display: block; margin: 0 0 18px; color: var(--fg-2); }
+  .mdm-offline h2 { margin: 0; font-size: 21px; line-height: 1.4; font-weight: 600; }
+  .mdm-offline p { margin: 8px 0 20px; font-size: 14px; line-height: 1.65; color: var(--fg-2); }
+  .mdm-offline-path, .mdm-offline-draft, .mdm-offline-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .mdm-offline-path {
+    padding: 12px 14px;
+    background: color-mix(in srgb, var(--fg) 4%, transparent);
+    border-radius: var(--md-sys-shape-corner-sm);
+  }
+  .mdm-offline-path > div, .mdm-offline-draft > span { min-width: min(200px, 100%); flex: 1; }
+  .mdm-offline-path span { font-size: 12px; color: var(--fg-2); }
+  .mdm-offline-path code {
+    display: block;
+    overflow-wrap: anywhere;
+    font: 12.5px/1.6 var(--md-sys-typescale-font-mono);
+    margin-top: 3px;
+    color: var(--fg);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .mdm-offline-draft { margin-top: 16px; font-size: 13px; line-height: 1.6; }
+  .mdm-offline-actions { margin-top: 24px; }
+  .mdm-offline textarea { margin-top: 12px; width: 100%; box-sizing: border-box; font: inherit; }
+  .mdm-offline button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .mdm-offline-response:not(:empty) { margin-top: 14px; font-size: 13px; line-height: 1.6; color: var(--fg-2); }
   .mdm-stage { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 20px; align-items: start; margin-top: 8px; }
   .mdm-rail { position: sticky; top: 8px; background: var(--md-sys-color-surface-card); border: 1px solid var(--md-sys-color-outline-variant); border-radius: 14px; overflow: hidden; }
   .mdm-rail-bar { padding: 12px 14px; border-bottom: 1px solid var(--md-sys-color-outline-variant); display: flex; flex-direction: column; gap: 8px; }
