@@ -25,17 +25,37 @@ def _at(days, hour):
     return int((today + timedelta(days=days)).timestamp() * 1000)
 
 
-def _add(store, key, source, kind, start, end=None):
+def _add(store, key, source, kind, start, end=None, **flags):
     event = RawEventIn(
         id=f"ev_plan_{key}", actor="owner", source=source, kind=kind,
         t_start=start, t_end=end, valid_until=(end or start) + 86_400_000,
         content={"title": f"FenGate · {key}", "text": f"Details for {key}."},
         context={"status": "confirmed" if kind == "calendar_event" else "open",
-                 "consumption_mode": "live_state"},
+                 "consumption_mode": "live_state", **flags},
         provenance={"connector": "fixture", "source_id": key},
         privacy={"tier": "shareable", "device_bound": True},
     )
     return store.ingest_event(event, sync_md=False)["event"]["id"]
+
+
+def test_bare_meetings_honor_lifecycle_and_do_not_treat_holidays_as_meetings(hub):
+    for key, flags in (
+        ("closed", {"status": "cancelled"}), ("cancelled", {"cancelled": True}),
+        ("declined", {"self_rsvp_status": "declined"}), ("inferred", {"start_inferred": True}),
+        ("holiday", {"calendar_kind": "holiday"}), ("birthday", {"calendar_type": "birthday"}),
+    ):
+        _add(hub, key, "calendar.local", "calendar_event", _at(1, 10), **flags)
+    rem = _add(hub, "due", "calendar.local", "reminder", _at(1, 11))
+    span = _add(hub, "span", "calendar.lark", "calendar_event", _at(0, 23), _at(1, 1))
+    _add(hub, "touch", "calendar.lark", "calendar_event", _at(0, 23), _at(1, 0))
+    for query in ("tomorrow meetings", "明天有哪些会议"):
+        pack = execute_recall(hub, query=query, max_tokens=1200)
+        assert [r["id"] for r in pack["raw_evidence"]] == [span]
+        assert [r["id"] for r in pack["live_context"]] == [span]
+    calendar = execute_recall(hub, query="明天的日历", max_tokens=4000)
+    assert {r["id"] for r in calendar["live_context"]} == {
+        span, rem, "ev_plan_holiday", "ev_plan_birthday",
+    }
 
 
 @pytest.mark.parametrize("source,kind", [("calendar.local", "reminder"), ("calendar.lark", "task")])

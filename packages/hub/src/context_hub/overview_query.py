@@ -389,6 +389,42 @@ def _calendar_window(phrase: str, at: int) -> tuple[int, int | None]:
     return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
+@dataclass(frozen=True)
+class Agenda:
+    window: tuple[int, int | None]
+    meetings_only: bool
+
+
+_AGENDA_FILLER = re.compile(
+    r"请问|请|帮我|查一下|看一下|看看|列出|有哪些|有什么|还有|多少|安排|几点|什么时候|"
+    r"时间|告诉我|[我的是有几场个要吗呢啊在]|"
+    r"\b(?:what(?:['’]s)?|when|which|is|are|do|does|i|we|my|our|have|a|the|any|list|please|"
+    r"show|me|on|for|scheduled|time|how|many)\b",
+    re.ASCII,
+)
+
+
+def parse_agenda(query: str, at: int) -> Agenda | None:
+    """A bare, read-only calendar question must have no leftover subject or modifier."""
+    if not 2 <= len(query) <= 160:
+        return None
+    text = " ".join(normalize_text(query).split()).strip(" .?？。")
+    when = _DATE.search(text)
+    if not when:
+        return None
+    rest = text[:when.start()] + " " + re.sub(r"^['’]s\b", "", text[when.end():], flags=re.ASCII)
+    if re.search(r"\bschedule\b", rest) and _MEETING_KIND.search(rest):
+        # "Schedule a meeting" is a request to write, not to read a calendar.
+        return None
+    if not (_MEETING.search(rest) or re.search(_CHANNELS["calendar"], rest, re.ASCII)):
+        return None
+    rest = _MEETING.sub(" ", rest)
+    rest = re.sub(_CHANNELS["calendar"], " ", rest, flags=re.ASCII)
+    if _AGENDA_FILLER.sub(" ", rest).strip(" ,，"):
+        return None
+    return Agenda(_calendar_window(when[0], at), bool(_MEETING_KIND.search(text)))
+
+
 def parse_overview(
     query: str, titles: Iterable[str] = (), *, context_at: int | None = None
 ) -> Overview | None:

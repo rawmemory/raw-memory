@@ -6,7 +6,7 @@ import pytest
 
 from context_hub.mcp_server import execute_recall
 from context_hub.models import RawEventIn, now_ms
-from context_hub.overview_query import parse_overview
+from context_hub.overview_query import parse_agenda, parse_overview
 from context_hub.store import HubStore
 
 
@@ -43,6 +43,46 @@ def _put(hub, key, title, start, *, source="calendar.local", project="port", pri
 
 def _ids(pack, field="raw_evidence"):
     return [item["id"] for item in pack[field]]
+
+
+def test_bare_meeting_request_matches_dates_not_words_in_notes(hub):
+    _put(hub, "memo", "明天有哪些会议 tomorrow meetings", _day(-1), source="notes.manual")
+    _put(hub, "secret", "Restricted", _day(1, 8), private=True)
+    wanted = _put(hub, "art", "Pottery", _day(1, 9))
+    second = _put(hub, "photo", "暗房", _day(1, 14), source="calendar.lark", project="photo")
+    _put(hub, "future", "Future", _day(2, 0))
+    for query in ("明天有哪些会议？", "tomorrow meetings", "What meetings do I have tomorrow?"):
+        pack = execute_recall(hub, query=query, max_tokens=1200)
+        assert _ids(pack) == _ids(pack, "live_context") == [wanted, second]
+        assert not pack["episodes"] and "Restricted" not in str(pack)
+        assert _ids(hub.get_context_pack(query=query, project="port")) == [wanted]
+    assert hub.delete_raw(wanted)["deleted"]
+    pack = execute_recall(hub, query="明天上午有哪些会议", max_tokens=1200)
+    assert not _ids(pack) and not pack["live_context"] and not pack["episodes"]
+    assert not pack["memories"] and not pack["active_decisions"]
+    assert "Pottery" not in str(pack) and "ev_plan_memo" not in str(pack)
+
+
+def test_bare_meetings_apply_window_before_live_page_limit(hub):
+    for n in range(14):
+        _put(hub, f"early{n}", f"Breakfast {n}", _day(1, 6) + n * 60_000)
+    wanted = _put(hub, "late", "Pottery", _day(1, 14))
+    assert wanted not in {row["id"] for row in hub.get_live_working_context(limit=12)}
+    for query in ("明天下午有哪些会议", "tomorrow afternoon meetings"):
+        pack = execute_recall(hub, query=query, max_tokens=1200)
+        assert _ids(pack) == _ids(pack, "live_context") == [wanted]
+
+
+def test_bare_agenda_requires_one_unambiguous_read_only_window():
+    for text in ("tomorrow's meetings", "What’s on my calendar tomorrow?",
+                 "明天的会议", "帮我看看明天的日历"):
+        assert parse_agenda(text, now_ms()).window == (_day(1), _day(2))
+    for text in ("明天会议纪要", "明天不开会", "明天会议或下周会议", "明天只有哪些会议",
+                 "取消明天的会议", "明天设计会议", "calendar", "show meetings",
+                 "tomorrow meetings except reviews", "review tomorrow's meetings",
+                 "please schedule a meeting tomorrow", "tomorrow or next week meetings",
+                 "schedule meetings today", "project tomorrow meetings", "next week’s meeting minutes"):
+        assert parse_agenda(text, now_ms()) is None, text
 
 
 def test_single_named_channel_does_not_repopulate_with_tickets_or_neighbours(hub):

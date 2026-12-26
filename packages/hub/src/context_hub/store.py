@@ -140,7 +140,7 @@ from .models import (
     now_ms,
     strictest_tier,
 )
-from .overview_query import Overview, compact_subject, parse_overview
+from .overview_query import Agenda, Overview, compact_subject, parse_agenda, parse_overview
 from .privacy import (
     DEFAULT_CHANNEL_POLICIES,
     DEVICE_BOUND_CHANNELS,
@@ -17541,6 +17541,7 @@ class HubStore:
         _debug_out: dict[str, Any] | None = None,
         _search_limit: int = 10,
         _overview_out: list[Overview] | None = None,
+        _agenda_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Build a token-budgeted, progressive-disclosure Memory Context Pack for an Agent.
 
@@ -17572,16 +17573,26 @@ class HubStore:
         searched_dec_ids: set[str] = set()
         searched_mem_ids: set[str] = set()
         searched_ep_ids: set[str] = set()
+        agenda = parse_agenda(query or "", now_ms())
         if query and query.strip():
             eff_limit = max(10, int(_search_limit or 10))
-            searched, search_meta = self._search_context_impl(
-                query.strip(),
-                project=normalized_project,
-                limit=eff_limit,
-                agent=agent,
-                max_tokens=max(max_tokens * 2, 4000),
-            )
-            compact = compact_subject(query)
+            if agenda:
+                # "Tomorrow meetings" is a date predicate, not a full-text
+                # phrase. Still apply the same inactive-evidence checks below.
+                rows = self.get_live_working_context(
+                    project=normalized_project, agent=agent, agenda=agenda, limit=max(12, eff_limit)
+                )
+                searched = {"decisions": [], "memories": [], "episodes": [], "raw_matches": rows}
+                search_meta = {"pack_candidates": rows}
+            else:
+                searched, search_meta = self._search_context_impl(
+                    query.strip(),
+                    project=normalized_project,
+                    limit=eff_limit,
+                    agent=agent,
+                    max_tokens=max(max_tokens * 2, 4000),
+                )
+            compact = compact_subject(query) if not agenda else None
             if compact and not search_meta.get("pack_candidates") and not any(
                 searched.get(key) for key in ("decisions", "memories", "episodes")
             ):
@@ -17665,14 +17676,16 @@ class HubStore:
                         }
                         if inactive:
                             raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
-            overview = parse_overview(
+            overview = None if agenda else parse_overview(
                 query, (r.get("title") or "" for r in raw_snippets), context_at=now_ms()
             )
             if overview and not normalized_project:
                 raw_snippets = [r for r in raw_snippets if not names_other_project(overview, r)]
             if overview and overview.meetings_only:
                 raw_snippets = [r for r in raw_snippets if overview.accepts_kind(r.get("kind"))]
-            if raw_snippets:
+            if agenda and _agenda_out is not None:
+                _agenda_out.extend(raw_snippets)
+            if raw_snippets and not agenda:
                 raw_snippets = self._filter_raw_evidence_for_pack(
                     raw_snippets,
                     overview=overview,
@@ -17692,7 +17705,7 @@ class HubStore:
             _debug_out["decisions"] = []
             _debug_out["raw_matches"] = []
 
-        if normalized_project:
+        if normalized_project and not agenda:
             # Project candidates are not yet an Agent read. Only the final
             # context pack knows which items survived the token budget.
             state = self.get_project_state(
@@ -17716,7 +17729,7 @@ class HubStore:
 
         # Always include global manual/preference/procedural memories (strictly project-isolated:
         # NEVER bleed Project B's memories into Project A!)
-        global_mems = self.list_memories(limit=15, agent=agent)
+        global_mems = [] if agenda else self.list_memories(limit=15, agent=agent)
         seen_m = {m["id"] for m in memories}
         has_q = bool(query and query.strip())
         global_auto_kinds = {"preference", "workflow", "procedure", "manual", "commitment"}
@@ -17728,7 +17741,7 @@ class HubStore:
                 memories.append(m)
                 seen_m.add(m["id"])
 
-        if not overview and not episodes and not normalized_project:
+        if not agenda and not overview and not episodes and not normalized_project:
             recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
             episodes = recent["episodes"]
         if not overview and query and episodes:
@@ -17791,13 +17804,13 @@ class HubStore:
                 ]
 
         # Load User Static/Dynamic Profile + Project Profile for Prompt-Cache-friendly Stable Prefix
-        user_profile = self.get_user_profile("self", agent=agent)
+        user_profile = None if agenda else self.get_user_profile("self", agent=agent)
         project_profiles_out: list[dict[str, Any]] = []
-        if normalized_project:
+        if normalized_project and not agenda:
             prof = state["profile"]
             if prof:
                 project_profiles_out.append(prof)
-        elif query and query.strip():
+        elif not agenda and query and query.strip():
             q_low = query.strip().casefold()
             for prof in self.list_project_profiles(agent=agent):
                 hay = " ".join(
@@ -18600,12 +18613,13 @@ class HubStore:
         limit: int = 12,
         project: str | None = None,
         agent: bool = True,
+        agenda: Agenda | None = None,
     ) -> list[dict[str, Any]]:
         """Open work and upcoming events within their validity window."""
         cur_ms = int(now_ms) if now_ms is not None else _current_now_ms()
         with self._tx(False) as conn:
             return live_state.active_page(
-                conn, cur_ms, days=horizon_days, project=project, agent=agent, limit=limit,
+                conn, cur_ms, days=horizon_days, project=project, agent=agent, limit=limit, agenda=agenda,
             )
 
     def what_was_i_doing(

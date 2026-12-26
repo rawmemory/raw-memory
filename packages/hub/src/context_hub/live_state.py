@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .evidence_visibility import raw_scope_sql
+from .overview_query import Agenda
 from .work_lifecycle import (
     TERMINAL_WORK_LIFECYCLE_STAGES,
     delivery_stage,
@@ -347,6 +348,19 @@ def _scope(
     )
 
 
+_EXCLUDED_FLAGS = " OR ".join(
+    f"COALESCE(json_extract(r.event_json,'$.context.{key}'),0)!=0"
+    for key in ("deleted", "completed", "cancelled", "canceled", "merged", "is_draft", "needs_review")
+)
+_DECLINED_RSVP = " OR ".join(
+    f"LOWER(TRIM(COALESCE(json_extract(r.event_json,'$.context.{key}'),''))) IN {_FINISHED}"
+    for key in ("rsvp_status", "self_rsvp_status")
+)
+_EXPLICIT_START = "COALESCE(json_extract(r.event_json,'$.context.start_inferred'),0)=0"
+_APPOINTMENT = """LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_type'),'')) NOT IN ('holiday','birthday')
+    AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_kind'),'')) NOT IN ('holiday','birthday')"""
+
+
 def brief_rows(
     conn: sqlite3.Connection, now: int, *, project: str | None, shareable_only: bool,
     query: str = "",
@@ -376,14 +390,6 @@ def brief_rows(
         ))"""
     # Reject known non-actionable states before the per-bucket limit. A
     # blocked task belongs with recent work, even when it also has a due time.
-    excluded = " OR ".join(
-        f"COALESCE(json_extract(r.event_json,'$.context.{key}'),0)!=0"
-        for key in ("deleted", "completed", "cancelled", "canceled", "merged", "is_draft", "needs_review")
-    )
-    declined = " OR ".join(
-        f"LOWER(TRIM(COALESCE(json_extract(r.event_json,'$.context.{key}'),''))) IN {_FINISHED}"
-        for key in ("rsvp_status", "self_rsvp_status")
-    )
     # Keep independent read limits so a full day of informational entries
     # cannot displace a real appointment or a deadline before ranking.
     free = " OR ".join(
@@ -410,15 +416,13 @@ def brief_rows(
         WHERE (a.deadline IS NULL OR a.deadline>:now) {shareable}
           AND (:project IS NULL OR COALESCE(json_extract(r.event_json,'$.context.project_inferred'),0)=0)
           AND json_type(r.event_json)='object' AND json_type(r.event_json,'$.context')='object'
-          AND NOT ({excluded}) AND NOT ({declined})
+          AND NOT ({_EXCLUDED_FLAGS}) AND NOT ({_DECLINED_RSVP})
           AND a.work_lifecycle NOT IN {_TERMINAL_LIFECYCLE}
           AND (a.state NOT IN {_FINISHED}
                OR (a.kind IN ('workflow_run','ci_run') AND a.state='completed'))
           AND (
             ((a.source >= 'calendar.' AND a.source < 'calendar/') AND a.kind='calendar_event' AND a.t_start<:horizon
-                AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_type'),'')) NOT IN ('holiday','birthday')
-                AND LOWER(COALESCE(json_extract(r.event_json,'$.context.calendar_kind'),'')) NOT IN ('holiday','birthday')
-                AND COALESCE(json_extract(r.event_json,'$.context.start_inferred'),0)=0
+                AND {_APPOINTMENT} AND {_EXPLICIT_START}
                 AND (a.t_start>:now OR r.t_end>:now))
             OR (a.kind IN ('reminder','task') AND ((a.source >= 'calendar.' AND a.source < 'calendar/') OR (a.source >= 'tasks.' AND a.source < 'tasks/'))
                 AND COALESCE(json_extract(r.event_json,'$.context.has_due_date'),-1)!=0
@@ -467,10 +471,32 @@ def active_page(
     project: str | None,
     limit: int,
     agent: bool,
+    agenda: Agenda | None = None,
 ) -> list[dict[str, Any]]:
     sql, args = _scope(conn, now, days=days, project=project, agent=agent)
     args["limit"] = min(50, max(1, int(limit)))
-    sql += f""", ranked AS (
+    # Keep the same active, authorized set. Filter before ranking and LIMIT so
+    # earlier meetings and unrelated work cannot crowd out a requested window.
+    if agenda is not None:
+        lower, upper = agenda.window
+        args["lower"] = lower
+        where = "a.source >= 'calendar.' AND a.source < 'calendar/'"
+        if agenda.meetings_only:
+            where += f" AND a.kind='calendar_event' AND {_APPOINTMENT}"
+        if upper is None:
+            where += " AND a.t_start>=:lower"
+        else:
+            args["upper"] = upper
+            where += " AND a.t_start<:upper AND (a.t_start>=:lower OR r.t_end>:lower)"
+        sql += f""", page AS (
+            SELECT a.*, 0 AS priority, a.t_start AS ordering
+            FROM active a CROSS JOIN raw_events r ON r.id=a.id
+            WHERE {where} AND {_EXPLICIT_START}
+              AND NOT ({_EXCLUDED_FLAGS}) AND NOT ({_DECLINED_RSVP})
+            ORDER BY a.t_start,a.id LIMIT :limit
+        )"""
+    else:
+        sql += f""", ranked AS (
         SELECT *, CASE
             WHEN (source >= 'calendar.' AND source < 'calendar/') AND kind NOT IN {_TASK_KINDS} AND t_start<=:soon THEN 0
             WHEN deadline<=:soon THEN 1
@@ -482,7 +508,8 @@ def active_page(
         SELECT *, CASE WHEN priority IN (0,2) THEN t_start
                        WHEN priority IN (1,3) THEN deadline ELSE -MAX(updated_at,t_start) END AS ordering
         FROM ranked ORDER BY priority,ordering,id LIMIT :limit
-    )
+    )"""
+    sql += f"""
     SELECT r.id,r.source,r.kind,r.project,r.title,substr(r.body_text,1,240) AS snippet,
            r.t_start,r.t_end,p.deadline AS valid_until,r.locator,r.privacy_tier,
            COALESCE(NULLIF(p.state,''), CASE WHEN (p.source >= 'calendar.' AND p.source < 'calendar/') AND p.kind NOT IN {_TASK_KINDS}

@@ -20,7 +20,7 @@ from .models import (
     UserProfileIn,
     now_ms,
 )
-from .overview_query import Overview, parse_overview
+from .overview_query import Agenda, Overview, parse_agenda, parse_overview
 from .paths import default_data_dir as default_data_dir
 from .privacy import redact_agent_payload, redact_sensitive_text
 from .store import HubStore, HubStoreError
@@ -1215,6 +1215,23 @@ def execute_recall(
             )
         return _agent_paused_result() if _agent_paused(store.data_dir) else redacted_vault
 
+    if sc in ("auto", "recent", "project") and q_str and parse_agenda(q_str, now_ms()):
+        # Preserve the explicit date scope even on an empty agenda. In
+        # particular, never fill it with unrelated notes or the latest work.
+        agenda_rows: list[dict[str, Any]] = []
+        agenda_pack = store.get_context_pack(
+            query=q_str, project=p_str or None, agent=True, max_tokens=total_budget,
+            workbench_base_url=wb_url, _agenda_out=agenda_rows,
+        )
+        _compact_pack_for_mcp_wire(agenda_pack)
+        agenda_pack["live_context"] = _trim_live_context_to_budget(
+            agenda_rows, total_budget - _json_tokens(agenda_pack)
+        )
+        return _finish(
+            agenda_pack, enforce_budget=True, protect_evidence_md=True,
+            protect_raw_floor=min(4, len(agenda_pack.get("raw_evidence") or [])),
+        )
+
     _maybe_backfill_historical_relations(store)
 
     if sc == "project" and p_str:
@@ -1504,10 +1521,12 @@ def execute_recall(
         nonlocal live_tokens
         if sc not in ("auto", "recent"):
             return 0
+        dated = resolved[0] if resolved and resolved[0].window else None
         live_items = store.get_live_working_context(
             limit=12,
             project=p_str or None,
             agent=True,
+            **({"agenda": Agenda(dated.window, dated.meetings_only)} if dated and dated.window else {}),
         )
         # Supplemental calendar items must not restore a prefix neighbour
         # discarded by the raw evidence and episode selection.
