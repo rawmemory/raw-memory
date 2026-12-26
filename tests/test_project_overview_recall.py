@@ -1,0 +1,165 @@
+"""Status requests name a project and sometimes the desired *sources* of evidence."""
+
+import pytest
+
+from context_hub.mcp_server import execute_recall
+from context_hub.models import RawEventIn, now_ms
+from context_hub.overview_query import parse_overview
+from context_hub.store import HubStore
+
+
+@pytest.mark.parametrize("subject", ["VioletPier", "白帆计划", "Cobalt Valley"])
+def test_project_overview_uses_titles_and_real_channels_before_budgeting(tmp_path, subject):
+    store = HubStore(tmp_path)
+    clock = now_ms() - 300_000
+
+    def ingest(key, source, title, body, *, project="marine", tier="shareable"):
+        record = RawEventIn(
+            id=f"ev_overview_{key}",
+            t_start=clock + key * 100,
+            actor="self",
+            source=source,
+            kind="note",
+            project=project,
+            content={"title": title, "text": body},
+            provenance={"connector": "fixture", "source_id": str(key)},
+            privacy={"tier": tier, "locked": tier != "shareable"},
+        )
+        return store.ingest_event(record, sync_md=False)["event"]["id"]
+
+    try:
+        wanted = {
+            ingest(1, "email.local", f"{subject} / samples", "The blue material arrived."),
+            ingest(2, "calendar.local", f"{subject} / fitting", "Meet on Tuesday at noon."),
+            ingest(3, "notes.obsidian", f"{subject} / review", "笔记已整理，等待签收。"),
+        }
+        fourth = ingest(4, "files.local", f"{subject} / index", "Item list ready.")
+        ingest(5, "notes.obsidian", "Other news", "邮件、日历和笔记中的原始依据与项目进展")
+        ingest(6, "email.local", f"{subject}Pro / sample", "Latest project progress")
+        ingest(7, "notes.obsidian", f"{subject} / draft", "Hidden", tier="local_only")
+        hidden = ingest(8, "calendar.local", f"{subject} / moved", "Removed")
+        assert store.delete_raw(hidden)["deleted"]
+
+        def ids(q, **kw):
+            pack = store.get_context_pack(
+                query=q, agent=True, record_usage=False, max_tokens=4000, **kw
+            )
+            return {r["id"] for r in pack["raw_evidence"]}
+
+        question = f"{subject} 这个项目最近有什么进展？请给出邮件、日历和笔记中的原始依据。"
+        assert ids(question) == wanted
+        assert ids(f"What is the current status of {subject}?") == wanted | {fourth}
+        assert ids(f"{subject} latest project progress") == wanted | {fourth}
+        assert ids(f"{subject} 邮件 日历 笔记") == wanted
+        assert ids(f"How is {subject} going? Cite emails, calendar and notes.") == wanted
+        assert ids(f"{subject} 海底电缆 承载 测量") == set()
+        assert ids(question, project="unrelated") == set()
+        assert ids(question, project="marine") == wanted
+        recalled = execute_recall(store, query=question, max_tokens=1800)
+        assert {r["id"] for r in recalled["raw_evidence"]} == wanted
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "CobaltPier 育苗 土温 肥料",
+        "CobaltPier 海藻养殖最近有什么进展？",
+        "What is the current status of CobaltPier and PearlBay?",
+        "CobaltPier project progress without emails",
+        "邮件和笔记的项目进展",
+        "CobaltPier 邮件",
+        "最新项目进度",
+        "status of 2026",
+    ],
+)
+def test_other_topics_are_not_overview_requests(query):
+    result = parse_overview(query, ["CobaltPier / sample", "PearlBay / team"])
+    assert result is None or result.topic
+
+
+def test_literal_project_names_do_not_admit_noise_or_prefix_neighbors():
+    rows = [
+        {"id": "yes", "title": "DayPier / poll", "source": "notes.manual"},
+        {"id": "prefix", "title": "DayPierWest", "source": "email.local"},
+        {"id": "unrelated", "title": "邮件和笔记", "source": "email.local"},
+        {"id": "noise", "title": "DayPier / visit", "source": "browser"},
+        {"id": "tool", "title": "DayPier / trace", "source": "ai_chat"},
+    ]
+    result = HubStore._filter_raw_evidence_for_pack(
+        rows,
+        query="DayPier 这个项目最近有什么进展？",
+        low_signal_raw_ids={"noise"},
+        tool_trace_raw_ids={"tool"},
+    )
+    assert [row["id"] for row in result] == ["yes"]
+
+
+@pytest.mark.parametrize(
+    "name", ["栖潮", "文件管理系统", "Mail Caravan", "In-Memory", "Project-42"]
+)
+def test_status_then_followups_distinguish_whole_names_and_neighbours(name):
+    labels = [name + "｜sample", name + "Plus｜sample"]
+    for q in (
+        name,
+        f"{name}项目最近进展怎么样？票价、人数和彩排呢？",
+        f"How is {name} coming along? How many tickets, and when is rehearsal?",
+    ):
+        intent = parse_overview(q, labels)
+        assert intent and not intent.topic and not intent.channels
+        assert intent.matches_title(labels[0])
+        assert not intent.matches_title(labels[1])
+
+
+def test_retired_project_does_not_reintroduce_neighbour_in_recent_episodes(tmp_path):
+    store = HubStore(tmp_path)
+    try:
+        for i, name in enumerate(("ArrowBay", "ArrowBayPlus")):
+            store.ingest_event(
+                RawEventIn(
+                    id=f"ev_neighbor_{i}",
+                    source="notes.obsidian",
+                    kind="note",
+                    t_start=now_ms() - 50_000 + i,
+                    actor="self",
+                    content={"title": f"{name} · update", "text": f"project progress {i}"},
+                    provenance={"connector": "fixture", "source_id": str(i)},
+                    privacy={"tier": "shareable"},
+                ),
+                sync_md=False,
+            )
+        assert store.delete_raw("ev_neighbor_0")["deleted"]
+        pack = store.get_context_pack(query="ArrowBay latest project progress", max_tokens=4000)
+        assert not pack["raw_evidence"]
+        assert not pack["episodes"]
+        assert "ArrowBayPlus" not in pack["rendered_markdown"]
+    finally:
+        store.close()
+
+
+def test_coverage_cutoff_cannot_drop_a_named_source():
+    rows = [
+        {
+            "id": "note",
+            "source": "notes.obsidian",
+            "title": "IronPier / review",
+            "snippet": "IronPier progress emails calendars notes project status",
+        },
+        {
+            "id": "mail",
+            "source": "email.local",
+            "title": "IronPier / material",
+            "snippet": "Bought.",
+        },
+        {
+            "id": "calendar",
+            "source": "calendar.local",
+            "title": "IronPier / talk",
+            "snippet": "Friday.",
+        },
+    ]
+    result = HubStore._filter_raw_evidence_for_pack(
+        rows, query="IronPier project status, cite emails, calendars and notes"
+    )
+    assert {r["id"] for r in result} == {"mail", "calendar", "note"}

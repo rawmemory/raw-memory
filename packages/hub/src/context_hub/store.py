@@ -139,6 +139,7 @@ from .models import (
     now_ms,
     strictest_tier,
 )
+from .overview_query import Overview, parse_overview
 from .privacy import (
     DEFAULT_CHANNEL_POLICIES,
     DEVICE_BOUND_CHANNELS,
@@ -16970,6 +16971,7 @@ class HubStore:
         raw_snippets: list[dict[str, Any]],
         *,
         query: str,
+        overview: Overview | None = None,
         project: str | None = None,
         and_raw_ids: set[str] | None = None,
         sem_raw_scores: dict[str, float] | None = None,
@@ -17044,6 +17046,8 @@ class HubStore:
             return raw_snippets
 
         q_norm = normalize_text(query)
+        overview = overview or parse_overview(query, (r.get("title") or "" for r in raw_snippets))
+        topic_units = extract_salient_query_units(overview.topic) if overview and overview.topic else []
         and_set = and_raw_ids or set()
         sem_map = sem_raw_scores or {}
         low_sig_ids = low_signal_raw_ids or set()
@@ -17066,6 +17070,19 @@ class HubStore:
                     if win_start > 0
                     else body[:win_end]
                 )
+            named_title = False
+            if overview:
+                if not overview.accepts(source):
+                    continue
+                named_title = overview.matches_title(title)
+                if not named_title and not overview.mentions(body):
+                    continue
+                if (
+                    topic_units and rid not in and_set and float(sem_map.get(rid, 0.0)) < 0.42
+                    and score_query_salience(topic_units, title=title, body=body)[0] == 0
+                ):
+                    continue
+                named_title = named_title and not overview.topic
             matched_score, total_weight, coverage, exact_hits = score_query_salience(
                 units, title=title, body=body
             )
@@ -17105,7 +17122,10 @@ class HubStore:
                 scored_non_tool.append((r, matched_score, coverage, sem_score, in_and))
                 continue
 
-            if not in_and:
+            # A direct subject match survives the later relative coverage floor,
+            # even if one result happens to repeat every word of the question.
+            direct = in_and or (named_title and not is_tool and source.partition(".")[0] != "browser")
+            if not direct:
                 if is_tool and targets_tool:
                     # Bilingual tool-intent queries (e.g. Chinese "终端执行了什么命令 <target>"
                     # against English "[tool_call: exec] ...") only match the target entity token.
@@ -17130,7 +17150,7 @@ class HubStore:
             if is_tool and not targets_tool:
                 scored_tool.append((r, matched_score, coverage, sem_score, in_and))
             else:
-                scored_non_tool.append((r, matched_score, coverage, sem_score, in_and))
+                scored_non_tool.append((r, matched_score, coverage, sem_score, direct))
 
         if scored_non_tool:
             scored = scored_non_tool
@@ -17292,6 +17312,7 @@ class HubStore:
         episodes: list[dict[str, Any]] = []
         raw_snippets: list[dict[str, Any]] = []
 
+        overview = None
         searched_dec_ids: set[str] = set()
         searched_mem_ids: set[str] = set()
         searched_ep_ids: set[str] = set()
@@ -17375,9 +17396,11 @@ class HubStore:
                         }
                         if inactive:
                             raw_snippets = [r for r in raw_snippets if r.get("id") not in inactive]
+            overview = parse_overview(query, (r.get("title") or "" for r in raw_snippets))
             if raw_snippets:
                 raw_snippets = self._filter_raw_evidence_for_pack(
                     raw_snippets,
+                    overview=overview,
                     query=query.strip(),
                     project=normalized_project,
                     and_raw_ids=search_meta.get("and_raw_ids"),
@@ -17428,7 +17451,18 @@ class HubStore:
                 memories.append(m)
                 seen_m.add(m["id"])
 
-        if not episodes and not normalized_project:
+        if overview:
+            # Do not put a prefix neighbour back in the rendered pack through
+            # Recent Episodes, including after all direct hits were withdrawn.
+            episodes = [
+                ep for ep in episodes
+                if overview.accepts(str(ep.get("primary_source") or ""))
+                and (
+                    overview.matches_title(ep.get("title") or "")
+                    or overview.mentions(ep.get("summary") or "")
+                )
+            ]
+        elif not episodes and not normalized_project:
             recent = self.what_was_i_doing(minutes=minutes, agent=agent, max_tokens=max_tokens // 2)
             episodes = recent["episodes"]
 
