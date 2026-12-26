@@ -44,6 +44,7 @@ from context_eval.app_update import (
     _summarize_release_notes,
     _write_cache_atomic,
     is_newer_version,
+    is_standalone_runtime,
     parse_version_tuple,
 )
 
@@ -1170,6 +1171,11 @@ def run_cli_upgrade(
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Check, plan, or execute a SHA-256-verified Raw Memory upgrade."""
+    if is_standalone_runtime():
+        raise UpgradeError(
+            "STANDALONE_RUNTIME",
+            "Review the signed standalone Mac release at https://rawmemory.app/zh/beta#standalone.",
+        )
     cur_ver = str(current_version or package_version()).strip()
     root = Path(data_dir).expanduser().resolve()
     manifest = (
@@ -1283,9 +1289,7 @@ def run_cli_upgrade(
                         "latest_version": target_tag,
                         "release_notes": manifest["release_notes"],
                         "release_url": manifest["release_url"],
-                        "install_command": str(
-                            existing_cache.get("install_command") or DEFAULT_INSTALL_COMMAND
-                        ),
+                        "install_command": DEFAULT_INSTALL_COMMAND,
                         "source": manifest["source"],
                         "checked_at_ms": int(time.time() * 1000),
                     },

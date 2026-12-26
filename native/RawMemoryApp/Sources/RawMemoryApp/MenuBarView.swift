@@ -288,8 +288,8 @@ struct MenuBarView: View {
                 ReleaseUpdateBanner(
                     update: state.pulse.update,
                     palette: palette,
-                    onUpdateNow: {
-                        state.launchInstallerUpdateInTerminal()
+                    onOpenGuide: {
+                        state.openUpdateGuide()
                     },
                     onOpenNotes: {
                         state.openUpdateReleaseNotes()
@@ -1602,7 +1602,7 @@ private struct RecentCaptureRow: View {
 private struct ReleaseUpdateBanner: View {
     let update: PulseAppUpdate
     let palette: MenuBarPalette
-    let onUpdateNow: () -> Void
+    let onOpenGuide: () -> Void
     let onOpenNotes: () -> Void
     let onDismiss: () -> Void
 
@@ -1638,8 +1638,8 @@ private struct ReleaseUpdateBanner: View {
             }
 
             HStack(spacing: 6) {
-                Button(action: onUpdateNow) {
-                    Text("立即更新")
+                Button(action: onOpenGuide) {
+                    Text("查看更新步骤")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.ctaInk)
                         .padding(.horizontal, 10)

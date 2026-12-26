@@ -3740,6 +3740,16 @@
     gap: 8px;
     flex-wrap: wrap;
   }
+  .upd-modal-box .upd-cmd-code, .upd-modal-box .upd-notes { overflow-wrap: anywhere; white-space: pre-wrap; }
+  #updateCopyFallback { width: 100%; box-sizing: border-box; line-height: 1.5; resize: vertical; }
+  #updateCopyFallback[hidden], #updateCopyHint[hidden] { display: none; }
+  .upd-actions > a { text-decoration: none; }
+  @media (max-width: 420px) {
+    .upd-actions > :is(a, button) { width: 100%; justify-content: center; min-height: 44px; }
+  }
+  @media (max-width: 375px) {
+    .upd-ver-row .upd-version-label { flex-basis: 100%; }
+  }
   .upd-foot {
     display: flex;
     align-items: center;

@@ -138,7 +138,6 @@ struct PulseAppUpdate: Sendable {
     var dismissed: Bool = false
     var releaseNotes: String = ""
     var releaseUrl: String = "https://rawmemory.app/beta"
-    var installCommand: String = "curl -fsSL https://rawmemory.app/install | bash"
     var checked: Bool = false
     var offline: Bool = false
 }
@@ -1445,7 +1444,6 @@ final class EngineManager {
             dismissed: obj["dismissed"] as? Bool ?? false,
             releaseNotes: obj["release_notes"] as? String ?? "",
             releaseUrl: obj["release_url"] as? String ?? "https://rawmemory.app/beta",
-            installCommand: obj["install_command"] as? String ?? "curl -fsSL https://rawmemory.app/install | bash",
             checked: obj["checked"] as? Bool ?? false,
             offline: obj["offline"] as? Bool ?? false
         )

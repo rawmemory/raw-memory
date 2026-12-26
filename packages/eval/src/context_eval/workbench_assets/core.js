@@ -3050,7 +3050,7 @@ async function reloadAll(announce) {
           scheduleSidebarRender();
           if (STATE.updateModalOpen) renderUpdateModal();
           // Cold-start update check is non-blocking; if background refresh just started, quietly hydrate once.
-          if (!u.checked && !STATE._appUpdateHydrateScheduled) {
+          if (!u.checked && !u.check_disabled && !STATE._appUpdateHydrateScheduled) {
             STATE._appUpdateHydrateScheduled = true;
             setTimeout(() => {
               fetch("/api/v1/app/update")
@@ -3847,7 +3847,9 @@ document.addEventListener("keydown", (ev) => {
     closeTelemetryModal();
   }
   if (ev.key === "Escape" && STATE.updateModalOpen) {
+    ev.preventDefault();
     closeUpdateModal();
+    return;
   }
   if (ev.key === "Escape" && STATE.settingsModalOpen) {
     closeSettingsModal();
@@ -4313,12 +4315,25 @@ function renderTelemetryModal() {
 }
 
 // ==================== Release Update Modal & Actions (REC-212) ====================
-function _copyUpdateText(val, msg) {
-  const text = String(val || "");
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    navigator.clipboard.writeText(text).then(() => showToast(msg || "已复制")).catch(() => showToast("复制失败，请手动复制"));
-  } else {
-    showToast("请手动选中并复制");
+// Release metadata and older cached responses must never become executable text.
+const UPDATE_CHECK_CMD = "raw-memory upgrade --check";
+const UPDATE_AGENT_REQUEST = "请阅读 https://rawmemory.app/agent-install.md，检查当前 Raw Memory 的安装方式和版本。独立版只核对签名发布页，命令行版只检查版本并预览升级计划。请告诉我需要更新哪些文件，等我确认后再安装。";
+const STANDALONE_UPDATE_PAGE = "https://rawmemory.app/zh/beta#standalone";
+let updateModalOpener = null;
+
+async function _copyUpdateText(text, msg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(msg);
+  } catch (_) {
+    const fallback = document.getElementById("updateCopyFallback");
+    if (!fallback || !STATE.updateModalOpen) return;
+    fallback.value = text;
+    fallback.hidden = false;
+    document.getElementById("updateCopyHint").hidden = false;
+    fallback.focus();
+    fallback.select();
+    fallback.scrollTop = 0;
   }
 }
 
@@ -4328,6 +4343,16 @@ function _bindUpdateModalEvents() {
   _upgradeModalHeaderCloseBtn(modal, "data-upd-action", "close");
   if (modal.dataset.updBound === "1") return;
   modal.dataset.updBound = "1";
+  modal.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Tab") return;
+    const controls = Array.from(modal.querySelectorAll("button:enabled,a[href],textarea:not([hidden])"));
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (first && (ev.shiftKey ? ev.target === first : ev.target === last)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first).focus();
+    }
+  });
   modal.addEventListener("click", (ev) => {
     if (ev.target === modal) {
       closeUpdateModal();
@@ -4338,26 +4363,10 @@ function _bindUpdateModalEvents() {
     const act = btn.dataset.updAction;
     if (act === "close") {
       closeUpdateModal();
-    } else if (act === "copy-cmd") {
-      const cmd = (STATE.appUpdate && STATE.appUpdate.install_command) || "curl -fsSL https://rawmemory.app/install | bash";
-      _copyUpdateText(cmd, "已复制更新命令，在终端粘贴运行即可完成升级");
+    } else if (act === "copy-cmd" && STATE.appUpdate?.install_channel !== "standalone") {
+      _copyUpdateText(UPDATE_CHECK_CMD, "已复制版本检查命令，不会安装更新");
     } else if (act === "copy-agent") {
-      const upd = STATE.appUpdate || {};
-      const cmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
-      const targetVer = upd.latest_version ? `（${_formatVersionTag(upd.latest_version)}）` : "";
-      const prompt = `请帮我将本机的 Raw Memory 升级到最新版本${targetVer}：先阅读 https://rawmemory.app/agent-install.md，然后执行 \`${cmd}\`，完成后确认版本号和本地引擎状态。`;
-      _copyUpdateText(prompt, "已复制升级指令，直接粘贴给你的 AI Agent 即可");
-    } else if (act === "native-update") {
-      if (hasNativeActionBridge()) {
-        callNativeAction("runAppUpdate", {}, 5000).then((res) => {
-          if (res && res.ok) {
-            showToast("已在终端启动更新程序，完成后将自动重启 Raw Memory");
-            closeUpdateModal();
-          } else {
-            showToast("未能自动拉起终端，请复制下方命令手动更新");
-          }
-        });
-      }
+      _copyUpdateText(UPDATE_AGENT_REQUEST, "已复制给助手的检查请求");
     } else if (act === "dismiss") {
       dismissAppUpdateNow();
     } else if (act === "recheck") {
@@ -4370,15 +4379,21 @@ function openUpdateModal() {
   _bindUpdateModalEvents();
   const modal = document.getElementById("updateModal");
   if (!modal) return;
+  if (!STATE.updateModalOpen) updateModalOpener = document.activeElement;
   STATE.updateModalOpen = true;
   modal.classList.remove("hidden");
   renderUpdateModal();
+  modal.querySelector('[data-upd-action="close"]')?.focus();
 }
 
 function closeUpdateModal() {
   STATE.updateModalOpen = false;
   const modal = document.getElementById("updateModal");
   if (modal) modal.classList.add("hidden");
+  const opener = updateModalOpener?.isConnected ? updateModalOpener
+    : document.querySelector('[data-sb-action="check-update"]');
+  opener?.focus();
+  updateModalOpener = null;
 }
 
 function renderUpdateModal() {
@@ -4388,39 +4403,50 @@ function renderUpdateModal() {
   const upd = STATE.appUpdate || {};
   const curVer = _formatVersionTag(upd.current_version) || "当前版本";
   const latestVer = _formatVersionTag(upd.latest_version);
-  const avail = Boolean(upd.update_available && latestVer);
-  const installCmd = upd.install_command || "curl -fsSL https://rawmemory.app/install | bash";
-  const releaseUrl = safeExternalUrl(upd.release_url) || "https://rawmemory.app/beta";
-  const notes = upd.release_notes || "包含最新版本改进与问题修复，升级过程会自动保留全部本地记忆库与加密资料。";
-  const isNative = hasNativeActionBridge();
+  const standalone = upd.install_channel === "standalone";
+  const disabled = Boolean(upd.check_disabled);
+  const avail = !standalone && Boolean(upd.update_available && latestVer);
+  const latestKnown = !disabled && !upd.offline && Boolean(latestVer && upd.checked);
+  const badge = standalone ? "独立版" : disabled ? "检查已关闭"
+    : upd.offline ? "离线" : latestKnown ? "已是最新" : "尚未核对";
+  const release = safeExternalUrl(upd.release_url);
+  const isOfficial = /^https:\/\/(?:rawmemory\.app\/|github\.com\/rawmemory\/raw-memory\/releases\/)/.test(release);
+  const releaseUrl = standalone ? STANDALONE_UPDATE_PAGE : isOfficial ? release : "https://rawmemory.app/zh/beta";
+  const notes = standalone
+    ? "请在下载页核对 Raw Memory Standalone 的版本和签名。若没有可用的独立版，请继续使用当前版本。"
+    : upd.offline ? "无法连接发布服务。上次记录的版本可能已经变化。"
+    : disabled ? "当前环境已关闭在线检查。你可以自行查看发布说明。"
+    : upd.release_notes || "请先核对版本和更新内容，再决定是否升级。";
 
-  if (titleEl) {
-    titleEl.textContent = avail ? `发现新版本 ${latestVer}` : "版本与更新";
-  }
+  if (titleEl) titleEl.textContent = avail && latestKnown ? `发现新版本 ${latestVer}` : "版本与更新";
 
   body.innerHTML = `
     <div class="upd-wrap">
       <div class="upd-ver-row">
-        <span>当前版本</span>
+        <span class="upd-version-label">当前版本</span>
         <span class="upd-ver-chip">${esc(curVer)}</span>
-        ${avail ? `<span>→</span><span class="upd-ver-chip latest">${esc(latestVer)}</span>` : `<span class="upd-ver-chip latest">已是最新</span>`}
+        ${avail && latestKnown ? `<span>→</span><span class="upd-ver-chip latest">${esc(latestVer)}</span>` : `<span class="upd-ver-chip">${badge}</span>`}
       </div>
       <div class="upd-notes">${esc(notes)}</div>
-      <div class="upd-cmd-box">
-        <div class="upd-cmd-label">一键覆盖升级命令（自动校验 SHA-256 并保留全部本地数据）</div>
-        <pre class="upd-cmd-code">${esc(installCmd)}</pre>
-      </div>
+      ${standalone ? "" : `<div class="upd-cmd-box">
+        <div class="upd-cmd-label">命令行版 · 只检查版本，不会安装更新</div>
+        <pre class="upd-cmd-code">${UPDATE_CHECK_CMD}</pre>
+        <div class="upd-cmd-label">使用独立版 Mac 应用时，请在下载页核对独立版安装包。</div>
+      </div>`}
       <div class="upd-actions">
-        ${isNative ? `<button type="button" class="md-btn md-btn--filled" data-upd-action="native-update">立即在终端更新</button>` : ""}
-        <button type="button" class="md-btn ${isNative ? "md-btn--outlined" : "md-btn--filled"}" data-upd-action="copy-cmd">复制更新命令</button>
-        <button type="button" class="md-btn md-btn--outlined" data-upd-action="copy-agent">复制给 AI Agent 更新</button>
+        ${standalone
+          ? `<a class="md-btn md-btn--filled" href="${STANDALONE_UPDATE_PAGE}" target="_blank" rel="noopener noreferrer">查看独立版发布页 ↗</a>`
+          : `<button type="button" class="md-btn md-btn--filled" data-upd-action="copy-cmd">复制检查命令</button>`}
+        <button type="button" class="md-btn md-btn--outlined" data-upd-action="copy-agent">请助手检查</button>
       </div>
-      <div class="upd-foot">
+      <span class="upd-cmd-label" id="updateCopyHint" role="status" hidden>剪贴板不可用，已选中文字，请手动复制。</span>
+      <textarea class="upd-cmd-code" id="updateCopyFallback" aria-label="手动复制检查内容" aria-describedby="updateCopyHint" hidden readonly rows="5"></textarea>
+      ${standalone ? "" : `<div class="upd-foot">
         <a class="upd-link" href="${esc(releaseUrl)}" target="_blank" rel="noopener noreferrer">查看发布详情 ↗</a>
-        <div style="display:flex;align-items:center;gap:8px;">
-          ${avail ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="dismiss">忽略此版本</button>` : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="recheck">重新检查</button>`}
-        </div>
-      </div>
+        ${avail && !upd.offline && !disabled
+          ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="dismiss">忽略此版本</button>`
+          : disabled ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-upd-action="recheck">重新检查</button>`}
+      </div>`}
     </div>
   `;
 }
@@ -4434,10 +4460,15 @@ async function checkAppUpdateNow(opts = {}) {
     if (!res || !res.ok) throw new Error("检查更新失败");
     const u = await res.json();
     STATE.appUpdate = u;
-    if (u && u.update_available && u.latest_version) {
+    if (u && (u.install_channel === "standalone" || u.check_disabled)) {
       openUpdateModal();
     } else if (u && u.offline) {
       showToast("当前离线或网络受限，暂时无法检查更新");
+      if (STATE.updateModalOpen) renderUpdateModal();
+    } else if (u && u.update_available && u.latest_version) {
+      openUpdateModal();
+    } else if (!u?.checked || !u.latest_version) {
+      showToast("尚未核对最新版本，请稍后重试");
     } else {
       const verTag = u && u.current_version ? ` (${_formatVersionTag(u.current_version)})` : "";
       showToast(`当前已是最新版本${verTag}`);

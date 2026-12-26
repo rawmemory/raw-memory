@@ -754,7 +754,7 @@ final class AppState: ObservableObject {
     func checkForUpdatesNow() {
         guard !showWelcome else { return }
         if EngineManager.isStandalone {
-            showTransientUpdateNotice("独立版请从原下载渠道检查更新")
+            openUpdateGuide()
             return
         }
         guard !isCheckingUpdate else { return }
@@ -803,56 +803,20 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Launch a detached `.command` script in macOS Terminal so the installer can safely
-    /// quit, replace, and relaunch `/Applications/Raw Memory.app` without killing itself mid-run.
+    /// Always show a review page. No update command or executable comes from release metadata.
     @discardableResult
-    func launchInstallerUpdateInTerminal() -> Bool {
-        // The legacy installer replaces a different app and registers background services.
-        guard !EngineManager.isStandalone else { return false }
-        let defaultCmd = "curl -fsSL https://rawmemory.app/install | bash"
-        let rawCmd = pulse.update.installCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safePattern = #"^curl\s+-[A-Za-z]+\s+https://rawmemory\.app/[A-Za-z0-9._/-]+\s*\|\s*bash$"#
-        let safeCmd: String
-        if let regex = try? NSRegularExpression(pattern: safePattern),
-           regex.firstMatch(in: rawCmd, range: NSRange(rawCmd.startIndex..., in: rawCmd)) != nil
-        {
-            safeCmd = rawCmd
-        } else {
-            safeCmd = defaultCmd
-        }
-
-        let rawVer = pulse.update.latestVersion
-        let sanitizedVer = String(rawVer.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") })
-        let targetVer = sanitizedVer.isEmpty ? "最新版本" : sanitizedVer
-        let script = """
-        #!/bin/bash
-        set -euo pipefail
-        clear
-        echo "============================================"
-        echo "  Raw Memory · 自动更新至 \(targetVer)"
-        echo "  本地记忆库与加密资料库将完整保留"
-        echo "============================================"
-        echo ""
-        \(safeCmd)
-        echo ""
-        echo "更新流程已结束，按任意键关闭终端窗口…"
-        read -n 1 -s || true
-        rm -f "$0"
-        """
-        let scriptURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rawmemory-update-\(Int(Date().timeIntervalSince1970)).command")
-        do {
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
-            let opened = NSWorkspace.shared.open(scriptURL)
-            if opened {
-                showTransientUpdateNotice("已在终端启动更新程序…")
-            }
-            return opened
-        } catch {
-            showTransientUpdateNotice("无法拉起终端，请前往发布页更新")
+    func openUpdateGuide() -> Bool {
+        let page = EngineManager.isStandalone
+            ? "https://rawmemory.app/zh/beta#standalone"
+            : "https://rawmemory.app/agent-install.md"
+        guard let url = URL(string: page), NSWorkspace.shared.open(url) else {
+            showTransientUpdateNotice("无法打开更新说明，请稍后重试")
             return false
         }
+        showTransientUpdateNotice(
+            EngineManager.isStandalone ? "请只选择已签名的独立版应用" : "已打开更新说明，尚未安装更新"
+        )
+        return true
     }
 
     private func maybeRunPeriodicCalendarSync() {

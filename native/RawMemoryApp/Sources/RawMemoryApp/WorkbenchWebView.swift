@@ -470,8 +470,8 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                 onOpenPermissions()
                 deliverNativeResult(["requestId": requestId, "ok": true])
 
-            case "runAppUpdate":
-                let ok = state.launchInstallerUpdateInTerminal()
+            case "runAppUpdate": // Legacy clients can only open the review page.
+                let ok = state.openUpdateGuide()
                 deliverNativeResult(["requestId": requestId, "ok": ok])
 
             case "setLaunchAtLogin":
