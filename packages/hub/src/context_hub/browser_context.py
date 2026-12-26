@@ -1051,6 +1051,125 @@ def _has_blob_column(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _has_index(conn: sqlite3.Connection, name: str) -> bool:
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (name,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.Error:
+        return False
+
+
+_AGENT_DELIBERATE_KINDS_ORDERED: tuple[str, ...] = (
+    "page_pin",
+    "excerpt",
+    "bookmark",
+    "page_read",
+)
+
+
+def _build_high_signal_queries(
+    conn: sqlite3.Connection,
+    *,
+    project: str | None,
+    days: int,
+    cur_ms: int,
+    scan_cap: int,
+    has_blob: bool,
+    exclude_inferred_project: bool,
+) -> tuple[tuple[str, tuple[Any, ...]], tuple[str, tuple[Any, ...]]]:
+    """Build index-backed deliberate + page_visit recall queries without `idx_raw_privacy_time` scans."""
+    target_idx = (
+        "idx_raw_browser_shareable_proj_kind_time"
+        if project
+        else "idx_raw_browser_shareable_kind_time"
+    )
+    use_partial_idx = _has_index(conn, target_idx)
+    use_agent_stats_fallback = (
+        not use_partial_idx
+        and bool(project)
+        and _has_index(conn, "idx_raw_project_active_agent_stats")
+    )
+
+    # Keep exact unmodified partial-index predicate columns when the partial index exists.
+    # On legacy unmigrated read-only DBs, guard against SQLite choosing `idx_raw_privacy_time`.
+    priv_pred = (
+        "r.privacy_tier = 'shareable'"
+        if (use_partial_idx or use_agent_stats_fallback)
+        else "+r.privacy_tier = 'shareable'"
+    )
+    base_where = [
+        "r.deleted = 0",
+        "r.source = 'browser'",
+        priv_pred,
+        "(r.valid_until IS NULL OR r.valid_until > ?)",
+    ]
+    base_args: list[Any] = [cur_ms]
+    if project:
+        base_where.append("r.project = ?")
+        base_where.append("r.project IS NOT NULL")
+        base_args.append(project)
+        if exclude_inferred_project:
+            base_where.append(
+                "(CASE WHEN json_valid(r.event_json) "
+                "THEN COALESCE(json_extract(r.event_json, '$.context.project_inferred'), 0) "
+                "ELSE 1 END) = 0"
+            )
+    if days > 0:
+        base_where.append("r.t_start >= ?")
+        base_args.append(cur_ms - int(days) * 86_400_000)
+
+    where_sql = " AND ".join(base_where)
+    order_sql = (
+        "ORDER BY +r.t_start DESC, r.id DESC"
+        if use_agent_stats_fallback
+        else "ORDER BY r.t_start DESC, r.id DESC"
+    )
+
+    if use_partial_idx:
+        # Equality per deliberate kind lets SQLite seek `(kind, t_start DESC, id DESC)` or
+        # `(project, kind, t_start DESC, id DESC)` with zero TEMP B-TREE and never touch `idx_raw_privacy_time`.
+        delib_branches = []
+        delib_params: list[Any] = []
+        for kind_lit in _AGENT_DELIBERATE_KINDS_ORDERED:
+            delib_branches.append(
+                f"SELECT * FROM (SELECT r.* FROM raw_events r "
+                f"WHERE {where_sql} AND r.kind = '{kind_lit}' "
+                f"ORDER BY r.t_start DESC, r.id DESC LIMIT ?)"
+            )
+            delib_params.extend(base_args)
+            delib_params.append(scan_cap)
+        delib_sql = " UNION ALL ".join(delib_branches)
+        delib_query = (delib_sql, tuple(delib_params))
+    else:
+        delib_sql = (
+            f"SELECT r.* FROM raw_events r "
+            f"WHERE {where_sql} AND r.kind IN ('page_pin', 'excerpt', 'bookmark', 'page_read') "
+            f"{order_sql} LIMIT ?"
+        )
+        delib_query = (delib_sql, (*base_args, scan_cap))
+
+    visit_stub_guard = (
+        "(NULLIF(r.body_blob_sha256, '') IS NOT NULL "
+        "OR r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
+        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+        if has_blob
+        else "(r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
+        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+    )
+    visit_sql = (
+        f"SELECT r.* FROM raw_events r "
+        f"WHERE {where_sql} AND r.kind = 'page_visit' AND {visit_stub_guard} "
+        f"{order_sql} LIMIT ?"
+    )
+    visit_query = (visit_sql, (*base_args, scan_cap))
+    return delib_query, visit_query
+
+
 def recall_high_signal_objects(
     conn: sqlite3.Connection,
     *,
@@ -1081,48 +1200,26 @@ def recall_high_signal_objects(
 
     has_blob = _has_blob_column(conn)
     eff_blobs = blobs if blobs is not None else _blobs_for_conn(conn)
-
-    base_where = [
-        "r.source = 'browser'",
-        "r.deleted = 0",
-        "r.privacy_tier = 'shareable'",
-        "(r.valid_until IS NULL OR r.valid_until > ?)",
-        "json_valid(r.event_json)",
-    ]
-    base_args: list[Any] = [cur_ms]
-    if project:
-        base_where.append("r.project = ?")
-        base_args.append(project)
-        if exclude_inferred_project:
-            base_where.append("COALESCE(json_extract(r.event_json, '$.context.project_inferred'), 0) = 0")
-    if days > 0:
-        base_where.append("r.t_start >= ?")
-        base_args.append(cur_ms - int(days) * 86_400_000)
-
-    where_sql = " AND ".join(base_where)
     scan_cap = max(80, eff_limit * 25)
 
     # Split deliberate/full-read kinds from page_visit so noisy history stubs never starve pins/bookmarks/excerpts.
-    deliberate_rows = conn.execute(
-        f"""SELECT r.* FROM raw_events r
-            WHERE {where_sql} AND r.kind IN ('page_pin', 'excerpt', 'bookmark', 'page_read')
-            ORDER BY r.t_start DESC, r.id DESC LIMIT ?""",
-        (*base_args, scan_cap),
-    ).fetchall()
-    visit_stub_guard = (
-        "(NULLIF(r.body_blob_sha256, '') IS NOT NULL "
-        "OR r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
-        "OR instr(r.event_json, '\"excerpts\"') > 0)"
-        if has_blob
-        else "(r.body_text NOT IN (r.title || char(10) || COALESCE(r.locator, ''), COALESCE(r.locator, '')) "
-        "OR instr(r.event_json, '\"excerpts\"') > 0)"
+    (delib_sql, delib_args), (visit_sql, visit_args) = _build_high_signal_queries(
+        conn,
+        project=project,
+        days=days,
+        cur_ms=cur_ms,
+        scan_cap=scan_cap,
+        has_blob=has_blob,
+        exclude_inferred_project=exclude_inferred_project,
     )
-    visit_rows = conn.execute(
-        f"""SELECT r.* FROM raw_events r
-            WHERE {where_sql} AND r.kind = 'page_visit' AND {visit_stub_guard}
-            ORDER BY r.t_start DESC, r.id DESC LIMIT ?""",
-        (*base_args, scan_cap),
-    ).fetchall()
+    deliberate_rows = conn.execute(delib_sql, delib_args).fetchall()
+    if len(deliberate_rows) > 1:
+        deliberate_rows = sorted(
+            deliberate_rows,
+            key=lambda r: (int(r["t_start"] or 0), str(r["id"])),
+            reverse=True,
+        )[:scan_cap]
+    visit_rows = conn.execute(visit_sql, visit_args).fetchall()
 
     seen_raw_ids: set[str] = set()
     rows: list[sqlite3.Row] = []
