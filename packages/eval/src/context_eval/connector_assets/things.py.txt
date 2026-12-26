@@ -400,6 +400,13 @@ def main() -> int:
             if isinstance(data, list):
                 raw_items.extend(x for x in data if isinstance(x, dict))
     else:
+        if not shutil.which("osascript"):
+            rt.emit_summary(
+                status="cli_missing",
+                ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+                notes=["未找到 macOS 系统工具 osascript。请检查运行环境后重试。"],
+            )
+            return 0
         known_list = sorted(open_tasks)[:200]
         if cfg.get("use_jxa", True) is True:
             jxa_kwargs: Dict[str, Any] = {}

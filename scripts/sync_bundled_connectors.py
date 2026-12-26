@@ -67,6 +67,19 @@ def _driver(slug: str, data: bytes) -> bytes:
         text = _trim(text, "        # 1. JSON inbox drop folder", "        known_list = ")
         text = _trim(text, "        if explicit_db:", 'cfg.get("use_jxa", True)', "        if ")
         text = _replace(text, "import sqlite3\n", "")
+        # The bundled version has one reader. An absent system tool cannot be
+        # interpreted as an empty task list or advance its successful checkpoint.
+        text = _replace(
+            text, "        known_list = sorted(open_tasks)[:200]",
+            '''        if not shutil.which("osascript"):
+            rt.emit_summary(
+                status="cli_missing",
+                ingest={"submitted": 0, "created": 0, "updated": 0, "existing": 0},
+                notes=["未找到 macOS 系统工具 osascript。请检查运行环境后重试。"],
+            )
+            return 0
+        known_list = sorted(open_tasks)[:200]''',
+        )
         text = _replace(
             text, "打开 Things 3 或在插件设置中指定 sqlite_db_path 后重试", "打开 Things 3 后重试"
         )

@@ -233,6 +233,18 @@ def test_chat_without_threads_excludes_inline_replies(sandbox):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS connector")
+def test_things_without_automation_tool_reports_missing_instead_of_empty_success(sandbox):
+    pid = PREFIX + "things"
+    manager = PluginManager(sandbox.store.data_dir)
+    connect_bundled(manager, pid, {})
+    assert not shutil.which("osascript")
+    receipt = manager.run_action(pid, "sync", workbench_url=sandbox.base_url)
+    assert not receipt["ok"] and receipt["status"] == "cli_missing"
+    assert "osascript" in str(receipt["notes"])
+    assert not sandbox.ingested_events
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS connector")
 def test_things_closed_tasks_require_opt_in(sandbox):
     _command(
         "osascript",

@@ -27,7 +27,7 @@
     "releases.py.txt": "c878bf73ae5058cc591c8f389612011c8fcdbfccc2c43a06b48231a7e421a4a2",
     "rm_plugin_sdk.py.txt": "b01498ce4bfa9ff6a9c6813e4da5a0168e9f4074b520bd1fba2d4b47ddbf4d1e",
     "things.json": "f27184a4fc9683152fcbb8b8c2e846a9a0c6a8fc95433e4cec683d98ae581f60",
-    "things.py.txt": "795c19a7ce48df7b2d2a0db468483ff9d43d8720167e4158bb2f68ac9fad6c5e"
+    "things.py.txt": "a58940d330ffb416750198b14654e7cd5c7a19e673c4a156adff13f5036bf6d9"
   },
   "packages": {
     "apple-calendar": "66780e30edd9b57e2a8c9a36c309fec25737a5be8d2447e3b54c284196499093",
@@ -42,7 +42,7 @@
     "mail": "68517923d04226c2a9f2807d999c35f0e795e0eb455846faf61c26b96dd1c700",
     "obsidian": "beff1d43506a86a4814229e34a73d5714fe8ef6ee84cb1c805eca3dade4e16e6",
     "releases": "308ab4bc261c769ba7a8745bd0127c39cb404ced39ab03bc67aa49db6f95e714",
-    "things": "c6f94a9b373d1160c0f7760bf80cfee11668c72fdd4dce15ec0886c8aa2fbbb2"
+    "things": "f438f299af11fcfd024e197521e289ef80a17b781f0ab70375862ffee0634fcf"
   },
   "scope_sha256": "21cd12ed6cbb6d7fa505bfcad3fc73bcdbf94116e5f031392012710b5d3a6b4d",
   "source": "https://github.com/BENZEMA216/rawmemory-connectors",
