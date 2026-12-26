@@ -1525,6 +1525,15 @@ def _emit_paused(args: argparse.Namespace) -> None:
     print('{"paused":true,"items":[]}' if args.as_json else "Agent memory paused.")
 
 
+def _emit_remember_paused(args: argparse.Namespace) -> None:
+    from .agent_pause import paused_result
+
+    if args.as_json:
+        print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
+    else:
+        print("[paused] Agent memory is paused.")
+
+
 def _emit_agent_read(args: argparse.Namespace, text: str, **kwargs: Any) -> None:
     if is_agent_injection_paused(args.data_dir):
         _emit_paused(args)
@@ -1865,6 +1874,10 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
 
     if args.command == "remember":
         root = Path(args.data_dir).expanduser()
+        if is_agent_injection_paused(root):
+            _emit_remember_paused(args)
+            return 0
+
         title = (args.title or "").strip()
         body = (args.body or "").strip()
         quote = (args.quote or "").strip() or None
@@ -1884,17 +1897,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 print(f"Error: {err}", file=sys.stderr)
             return 1
 
-        if args.dry_run and is_agent_injection_paused(root):
-            from .agent_pause import paused_result
-
-            if args.as_json:
-                print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
-            else:
-                print("[paused] Agent memory reads are paused.")
-            return 0
-
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
-        from .privacy import redact_agent_payload
+        from .privacy import redact_agent_payload, redact_sensitive_text
 
         store = HubStore(root, initialize_memory=not args.dry_run)
         try:
@@ -1917,12 +1921,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                         ),
                     }
                     if is_agent_injection_paused(root):
-                        from .agent_pause import paused_result
-
-                        if args.as_json:
-                            print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
-                        else:
-                            print("[paused] Agent memory reads are paused.")
+                        _emit_remember_paused(args)
                         return 0
                     if args.as_json:
                         print(json.dumps(preview, ensure_ascii=False, indent=2))
@@ -1943,6 +1942,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     source_quote=quote,
                     replace_memory_id=args.replace_memory_id,
                     author="agent-cli",
+                    check_agent_pause=True,
                 )
             elif args.dry_run:
                 norm_project, scope, expires_at = store.memory_target(args.project, args.replace_memory_id)
@@ -1982,12 +1982,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     }
                 )
                 if is_agent_injection_paused(root):
-                    from .agent_pause import paused_result
-
-                    if args.as_json:
-                        print(json.dumps({"ok": True, **paused_result()}, ensure_ascii=False, indent=2))
-                    else:
-                        print("[paused] Agent memory reads are paused.")
+                    _emit_remember_paused(args)
                     return 0
                 if args.as_json:
                     print(json.dumps(preview, ensure_ascii=False, indent=2))
@@ -2014,27 +2009,37 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     source_quote=quote,
                     replace_memory_id=args.replace_memory_id,
                     author="agent-cli",
+                    check_agent_pause=True,
                     allow_local_only=False,
                 )
         except HubStoreError as exc:
+            if is_agent_injection_paused(root):
+                _emit_remember_paused(args)
+                return 0
+            safe_err = redact_sensitive_text(str(exc))[0]
             exit_code = 2 if exc.status == 403 else 1
             if args.as_json:
-                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                print(json.dumps({"ok": False, "error": safe_err}, ensure_ascii=False, indent=2))
             else:
-                print(f"Error: {exc}", file=sys.stderr)
+                print(f"Error: {safe_err}", file=sys.stderr)
             return exit_code
         finally:
             store.close()
 
+        if res.get("paused") or is_agent_injection_paused(root):
+            _emit_remember_paused(args)
+            return 0
+        safe_res = redact_agent_payload({"ok": True, **res})
         if args.as_json:
-            print(json.dumps({"ok": True, **res}, ensure_ascii=False, indent=2))
+            print(json.dumps(safe_res, ensure_ascii=False, indent=2))
         else:
-            mem = res.get("memory") or {}
-            print(f"Saved memory [{mem.get('id', '')}] ({mem.get('kind', args.kind)}): {mem.get('title', title)}")
-            if res.get("replaced_memory_id"):
-                print(f"  Superseded: {res['replaced_memory_id']}")
-            if res.get("conflict_hint"):
-                print(f"  Note: {res['conflict_hint']}")
+            mem = safe_res.get("memory") or {}
+            safe_title = str(mem.get("title") or redact_sensitive_text(title)[0])
+            print(f"Saved memory [{mem.get('id', '')}] ({mem.get('kind', args.kind)}): {safe_title}")
+            if safe_res.get("replaced_memory_id"):
+                print(f"  Superseded: {safe_res['replaced_memory_id']}")
+            if safe_res.get("conflict_hint"):
+                print(f"  Note: {safe_res['conflict_hint']}")
         return 0
 
     if args.command == "agent":

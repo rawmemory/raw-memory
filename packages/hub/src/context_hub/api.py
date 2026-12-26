@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import stat
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -1091,9 +1092,15 @@ def create_app(
                 tags=body.tags,
                 evidence_ids=body.evidence_ids,
                 author=role,
+                check_agent_pause=(role == "agent"),
             )
+            if role == "agent" and saved.get("paused"):
+                raise HTTPException(status_code=423, detail="Agent access is paused")
             return paused_result() if role == "agent" and paused(data_dir) else view(saved, role)
-        saved_sql = store.save_manual_memory(body, author=role, allow_local_only=(role == "owner"))
+        # The legacy API writes an existing citation directly, without remember_from_agent.
+        with store.batch_write() if role == "agent" else nullcontext():
+            guard_agent_write(role)
+            saved_sql = store.save_manual_memory(body, author=role, allow_local_only=(role == "owner"))
         return paused_result() if role == "agent" and paused(data_dir) else view(saved_sql, role)
 
     # ---------------- Unified Hybrid Search & Related ----------------

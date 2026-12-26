@@ -1081,6 +1081,7 @@ def remember_to_markdown(
     replace_memory_id: str | None = None,
     author: str = "agent",
     dry_run: bool = False,
+    check_agent_pause: bool = False,
 ) -> dict[str, Any]:
     """Write a durable memory directly into `<data_dir>/memory/` with L0 provenance & full safety checks."""
     from .store import HubStoreError
@@ -1125,15 +1126,15 @@ def remember_to_markdown(
     if replace_id:
         try:
             prev_card = ms.get_card(replace_id)
-        except ValueError as exc:
-            raise HubStoreError(f"Invalid replace_memory_id: {exc}", 400) from exc
+        except ValueError:
+            raise HubStoreError("Invalid replace_memory_id", 400) from None
         if prev_card is None:
-            raise HubStoreError(f"Target memory card not found for replace_memory_id={replace_id!r}", 404)
+            raise HubStoreError("Target memory card not found for replace_memory_id", 404)
         if not prev_card.available():
             raise HubStoreError("Cannot replace a restricted or out-of-date memory card", 403)
         if prev_card.rel_path.startswith(f"{ARCHIVE_DIR}/") or prev_card.status != "active":
             raise HubStoreError(
-                f"Cannot replace inactive or unreviewed card ({prev_card.status}): {replace_id}",
+                "Cannot replace inactive or unreviewed card",
                 409,
             )
         if prev_card.evidence_ids:
@@ -1244,6 +1245,12 @@ def remember_to_markdown(
     if not store.markdown_authority:
         raise HubStoreError("Import the existing library before using Markdown", 409)
     with store._memory_change(), store._curation_write() as (conn, draft):
+        # Recheck after acquiring the writer and draft, before the quote or card changes.
+        if check_agent_pause:
+            from .agent_pause import paused, paused_result
+
+            if paused(store.data_dir):
+                return paused_result()
         if prev_card:
             current = draft.target(prev_card.id, decision=prev_card.kind == "decision", sha=prev_card.sha256)
             if current.project != norm_proj or (current.kind == "decision") != (norm_kind == "decision"):

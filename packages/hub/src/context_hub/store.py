@@ -9826,7 +9826,7 @@ class HubStore:
                    FROM memories WHERE id=? AND deleted=0""", (replace_memory_id,),
             ).fetchone()
             if prior is None:
-                raise HubStoreError(f"Memory to replace not found: {replace_memory_id}", 404)
+                raise HubStoreError("Memory to replace not found", 404)
             if prior["needs_review"]:
                 raise HubStoreError("Cannot replace a memory awaiting review", 409)
             if not allow_local_only:
@@ -9851,6 +9851,7 @@ class HubStore:
         replace_memory_id: str | None = None,
         author: str = "agent",
         allow_local_only: bool = False,
+        check_agent_pause: bool = False,
     ) -> dict[str, Any]:
         """Evidence-gated real-time memory save with automatic L0 quote capture & duplicate detection.
 
@@ -9865,6 +9866,7 @@ class HubStore:
                 self, title=title, body=body, kind=kind, project=project, tags=tags,
                 evidence_ids=evidence_ids, source_quote=source_quote,
                 replace_memory_id=replace_memory_id, author=author,
+                check_agent_pause=check_agent_pause,
             )
         clean_title = (title or "").strip()
         clean_body = (body or "").strip()
@@ -9872,6 +9874,12 @@ class HubStore:
             raise HubStoreError("Both `title` and `body` are required", 400)
 
         with self._memory_change(), self._legacy_memory_write():
+            # A local Agent may have waited behind another writer since the entry check.
+            if check_agent_pause:
+                from .agent_pause import paused, paused_result
+
+                if paused(self.data_dir):
+                    return paused_result()
             replaced_id: str | None = None
             norm_project, scope, expires_at = self.memory_target(
                 project, replace_memory_id, allow_local_only=allow_local_only,

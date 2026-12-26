@@ -1817,6 +1817,8 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                     if paused(data_dir):
                         return paused_result(action)
                 except Exception as exc:
+                    if tool_name in {"remember", "record_memory"} and paused(data_dir):
+                        return paused_result()
                     dur_ms = (time.perf_counter() - t0) * 1000.0
                     exc_type = type(exc).__name__
                     detail = scrub_diagnostic_text(str(exc), max_len=360)
@@ -1837,7 +1839,7 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
                     raise
                 if tool_name in {"recall", "recall_memory"}:
                     record_mcp_daily_counter(data_dir, "mcp_recalls")
-                elif tool_name == "remember":
+                elif tool_name == "remember" and isinstance(res, dict) and not res.get("paused"):
                     record_mcp_daily_counter(data_dir, "mcp_remembers")
                 return res
 
@@ -1915,6 +1917,7 @@ def build_mcp_server(
                         project=project or None,
                         source_quote=quote or None,
                         author="agent",
+                        check_agent_pause=True,
                     )
                 )
             return redact_agent_payload(store.remember_from_agent(
@@ -1924,6 +1927,7 @@ def build_mcp_server(
                 project=project or None,
                 source_quote=quote or None,
                 author="agent",
+                check_agent_pause=True,
                 allow_local_only=allow_local_only_curation,
             ))
 
@@ -2428,6 +2432,7 @@ def build_mcp_server(
                         source_quote=source_quote,
                         replace_memory_id=replace_memory_id,
                         author="agent",
+                        check_agent_pause=True,
                     )
                 )
             return redact_agent_payload(store.remember_from_agent(
@@ -2440,6 +2445,7 @@ def build_mcp_server(
                 source_quote=source_quote,
                 replace_memory_id=replace_memory_id,
                 author="agent",
+                check_agent_pause=True,
                 allow_local_only=allow_local_only_curation,
             ))
 
@@ -3038,6 +3044,7 @@ def build_mcp_server(
                 source_quote=source_quote,
                 replace_memory_id=replace_memory_id,
                 author="agent",
+                check_agent_pause=True,
             )
         else:
             res = store.remember_from_agent(
@@ -3050,8 +3057,11 @@ def build_mcp_server(
                 source_quote=source_quote,
                 replace_memory_id=replace_memory_id,
                 author="agent",
+                check_agent_pause=True,
                 allow_local_only=allow_local_only_curation,
             )
+        if res.get("paused"):
+            return _agent_paused_result()
         # Preserve backward-compatible top-level memory keys while surfacing conflict metadata
         return redact_agent_payload({
             **res["memory"],
