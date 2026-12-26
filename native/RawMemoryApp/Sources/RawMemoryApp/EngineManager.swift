@@ -3,6 +3,12 @@ import CryptoKit
 import Darwin
 import Foundation
 
+@_silgen_name("posix_spawn_file_actions_addchdir_np")
+private func rmPosixSpawnFileActionsAddChdirNP(
+    _ fileActions: UnsafeMutablePointer<posix_spawn_file_actions_t?>,
+    _ path: UnsafePointer<CChar>
+) -> Int32
+
 /// POSIX child process wrapper spawned via `posix_spawn` with `POSIX_SPAWN_SETPGROUP`
 /// (`pgid == childPid != getpgrp()`) so managed daemons (`workbench`, `collectors`) and all
 /// of their grandchildren (such as `cloudflared`) belong to an isolated process group that can
@@ -107,12 +113,7 @@ final class ManagedChildProcess {
         }
 
         if let cwd = currentDirectoryURL {
-            let chdirRC: Int32
-            if #available(macOS 26.0, *) {
-                chdirRC = posix_spawn_file_actions_addchdir(&fileActions, cwd.path)
-            } else {
-                chdirRC = posix_spawn_file_actions_addchdir_np(&fileActions, cwd.path)
-            }
+            let chdirRC = cwd.path.withCString { rmPosixSpawnFileActionsAddChdirNP(&fileActions, $0) }
             guard chdirRC == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: chdirRC) ?? .EIO)
             }
