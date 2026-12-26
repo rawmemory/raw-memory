@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import (
     archive_references,
@@ -648,6 +649,87 @@ CREATE INDEX IF NOT EXISTS idx_entity_edges_item ON entity_edges(item_kind, item
 CREATE INDEX IF NOT EXISTS idx_entity_edges_kind_entity ON entity_edges(item_kind, entity, item_id);
 """ + cc_relations.RELATIONS_SCHEMA_SQL
 
+_DEPRECATED_STARTUP_INDEXES: frozenset[str] = frozenset(
+    {
+        "idx_raw_active_browser_breakdown",
+        "idx_raw_project_del_priv_time",
+        "idx_entity_edges_entity",
+    }
+)
+_REQUIRED_REPLAY_MIGRATION_VERSIONS: frozenset[int] = frozenset({1, 2})
+_FTS5_SHADOW_SUFFIXES: tuple[str, ...] = ("_data", "_idx", "_content", "_docsize", "_config")
+
+
+@lru_cache(maxsize=1)
+def _schema_sql_statements() -> tuple[str, ...]:
+    """Split `_SCHEMA_SQL` into individual statements safe to execute inside `BEGIN IMMEDIATE`."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    for line in _SCHEMA_SQL.splitlines(keepends=True):
+        buf.append(line)
+        chunk = "".join(buf)
+        if sqlite3.complete_statement(chunk):
+            stripped = chunk.strip()
+            if stripped and any(
+                ln.strip() and not ln.strip().startswith("--") for ln in stripped.splitlines()
+            ):
+                stmts.append(stripped)
+            buf.clear()
+    tail = "".join(buf).strip()
+    if tail and any(ln.strip() and not ln.strip().startswith("--") for ln in tail.splitlines()):
+        stmts.append(tail)
+    return tuple(stmts)
+
+
+@lru_cache(maxsize=1)
+def _expected_startup_schema_signature() -> tuple[
+    frozenset[str],
+    tuple[tuple[str, frozenset[str]], ...],
+    frozenset[str],
+    frozenset[str],
+]:
+    """Derive the canonical startup schema signature once per process from an ephemeral `:memory:` DB."""
+    ref = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        for stmt in _schema_sql_statements():
+            ref.execute(stmt)
+        HubStore._migrate_schema(ref)
+        rows = ref.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        tables: set[str] = set()
+        virtual_tables: set[str] = set()
+        indexes: set[str] = set()
+        triggers: set[str] = set()
+        for obj_type, name, sql in rows:
+            obj_name = str(name)
+            if obj_type == "table":
+                tables.add(obj_name)
+                if str(sql or "").lstrip().upper().startswith("CREATE VIRTUAL TABLE"):
+                    virtual_tables.add(obj_name)
+            elif obj_type == "index" and sql is not None:
+                indexes.add(obj_name)
+            elif obj_type == "trigger":
+                triggers.add(obj_name)
+        shadow_tables = {
+            f"{vt}{suf}" for vt in virtual_tables for suf in _FTS5_SHADOW_SUFFIXES
+        }
+        table_cols: list[tuple[str, frozenset[str]]] = []
+        for tbl in sorted(tables - shadow_tables):
+            cols = frozenset(
+                str(r[1]) for r in ref.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            )
+            if cols:
+                table_cols.append((tbl, cols))
+        return (
+            frozenset(tables),
+            tuple(table_cols),
+            frozenset(indexes),
+            frozenset(triggers),
+        )
+    finally:
+        ref.close()
+
 _HYGIENE_USER_REQUEST_PAIR_RE = re.compile(
     r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>",
     re.IGNORECASE | re.DOTALL,
@@ -882,6 +964,9 @@ class HubStore:
     SQLITE_WAL_PASSIVE_CHECKPOINT_INTERVAL_S: float = 60.0
     SQLITE_WAL_PASSIVE_CHECKPOINT_COOLDOWN_S: float = 15.0
     SQLITE_WAL_PASSIVE_CHECKPOINT_COMMITS: int = 250
+    SQLITE_STARTUP_LOCK_BUDGET_S: float = 45.0
+    SQLITE_STARTUP_LOCK_MAX_ATTEMPTS: int = 24
+    _SCHEMA_USER_VERSION: int = 2
 
     # Truthful context health staleness & daemon degradation constants
     _HIGH_FREQ_STALE_SOURCES: frozenset[str] = frozenset(
@@ -930,6 +1015,7 @@ class HubStore:
         self._mem_cols_cache: set[str] | None = None
         self._has_raw_chunks_fts_cache: bool | None = None
         self._migration_dropped_indexes: list[str] = []
+        self._startup_write_skipped: bool = False
         if not in_memory and not read_only:
             self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "hub.sqlite3"
@@ -958,25 +1044,255 @@ class HubStore:
             mem.execute("PRAGMA foreign_keys=ON")
             mem.executescript(_SCHEMA_SQL)
             self._migration_dropped_indexes = self._migrate_schema(mem)
+            mem.execute(f"PRAGMA user_version={self._SCHEMA_USER_VERSION}")
             self._mem_conn = mem
-        elif not read_only:
-            init_conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
-            try:
-                init_conn.execute("PRAGMA busy_timeout=30000")
-                init_conn.execute("PRAGMA journal_mode=WAL")
-                self._apply_sqlite_connection_pragmas(
-                    init_conn, write=True, busy_timeout_ms=30000
-                )
-                init_conn.executescript(_SCHEMA_SQL)
-                self._migration_dropped_indexes = self._migrate_schema(init_conn)
-            finally:
-                init_conn.close()
-        if not read_only:
             with self._tx(write=True) as conn:
                 self._seed_default_privacy_rules(conn)
-                if not in_memory:
-                    replay_guards.bootstrap(conn, self.raw_log)
             withdrawal.flush_updates(self)
+        elif not read_only:
+            has_pending_withdrawals = self._init_disk_database()
+            if has_pending_withdrawals:
+                withdrawal.flush_updates(self)
+
+    @classmethod
+    def _is_schema_and_bootstrap_current(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        require_wal: bool = True,
+        require_replay_migrations: bool = True,
+    ) -> bool:
+        """Strictly read-only check proving WAL mode, schema, indexes, triggers, and bootstrap rows are current."""
+        if require_wal:
+            jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+            if jm_row is None or str(jm_row[0] or "").strip().lower() != "wal":
+                return False
+        uv_row = conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(uv_row[0] or 0) if uv_row is not None else 0
+        # Explicit older stamped schema versions (or negative) always trigger migration.
+        # Legacy unstamped DBs (user_version == 0) may still take the zero-write fast path
+        # when EVERY structural, predicate, and bootstrap check below passes.
+        if user_version != 0 and user_version < cls._SCHEMA_USER_VERSION:
+            return False
+
+        expected_tables, expected_table_cols, expected_indexes, expected_triggers = (
+            _expected_startup_schema_signature()
+        )
+        master_rows = conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        live_tables: set[str] = set()
+        live_indexes: dict[str, str] = {}
+        live_triggers: set[str] = set()
+        for obj_type, name, sql in master_rows:
+            obj_name = str(name)
+            if obj_type == "table":
+                live_tables.add(obj_name)
+            elif obj_type == "index" and sql is not None:
+                live_indexes[obj_name] = str(sql)
+            elif obj_type == "trigger":
+                live_triggers.add(obj_name)
+
+        if not expected_tables.issubset(live_tables):
+            return False
+        if not expected_indexes.issubset(live_indexes):
+            return False
+        if not expected_triggers.issubset(live_triggers):
+            return False
+        if live_indexes.keys() & _DEPRECATED_STARTUP_INDEXES:
+            return False
+
+        # Verify upgraded partial-index predicates match `_migrate_schema`.
+        if "'calendar.'" not in live_indexes.get("idx_raw_meeting_time", ""):
+            return False
+        if "idx_raw_active_secret_leaks" in expected_indexes:
+            sec_sql = live_indexes.get("idx_raw_active_secret_leaks", "")
+            if any(f"'{tag}'" not in sec_sql for tag in _SECRET_PII_TAGS):
+                return False
+
+        for tbl, req_cols in expected_table_cols:
+            live_cols = {
+                str(r[1]) for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            }
+            if not req_cols.issubset(live_cols):
+                return False
+
+        if (
+            conn.execute(
+                "SELECT 1 FROM context_cursor_key WHERE singleton = 1 LIMIT 1"
+            ).fetchone()
+            is None
+        ):
+            return False
+
+        if require_replay_migrations:
+            if "replay_migrations" not in live_tables:
+                return False
+            replay_versions = {
+                int(r[0])
+                for r in conn.execute("SELECT version FROM replay_migrations").fetchall()
+            }
+            if not _REQUIRED_REPLAY_MIGRATION_VERSIONS.issubset(replay_versions):
+                return False
+
+        pr_rows = conn.execute("SELECT id, scope, match_value FROM privacy_rules").fetchall()
+        existing_rule_ids = {str(r[0]) for r in pr_rows}
+        existing_rule_pairs = {(str(r[1]), str(r[2])) for r in pr_rows}
+        for rule in DEFAULT_CHANNEL_POLICIES:
+            if (
+                rule["id"] not in existing_rule_ids
+                and (rule["scope"], rule["match_value"]) not in existing_rule_pairs
+            ):
+                return False
+
+        return True
+
+    def is_schema_current(self) -> bool:
+        """Return True if the store's SQLite schema, WAL mode, indexes, and bootstrap rows are current."""
+        with self._tx(False) as conn:
+            return self._is_schema_and_bootstrap_current(
+                conn,
+                require_wal=not self.in_memory,
+                require_replay_migrations=not self.in_memory,
+            )
+
+    def _probe_startup_schema_read_only(self) -> tuple[bool, bool]:
+        """Fast read-only startup probe: returns `(is_current, has_pending_withdrawals)` with zero writes."""
+        try:
+            if not self.db_path.is_file() or self.db_path.stat().st_size == 0:
+                return False, True
+        except OSError:
+            return False, True
+        probe_conn = sqlite3.connect(str(self.db_path), timeout=2.0, isolation_level=None)
+        try:
+            probe_conn.execute("PRAGMA busy_timeout=2000")
+            probe_conn.execute("PRAGMA query_only=ON")
+            probe_conn.execute("BEGIN")
+            if not self._is_schema_and_bootstrap_current(probe_conn, require_wal=True):
+                return False, True
+            has_pending = (
+                probe_conn.execute("SELECT 1 FROM withdrawal_jobs LIMIT 1").fetchone()
+                is not None
+            )
+            return True, has_pending
+        except sqlite3.Error:
+            return False, True
+        finally:
+            with suppress(Exception):
+                if probe_conn.in_transaction:
+                    probe_conn.rollback()
+            probe_conn.close()
+
+    @classmethod
+    def _ensure_wal_mode_with_retry(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        budget_s: float = 45.0,
+        max_attempts: int = 24,
+    ) -> None:
+        """Switch DB to WAL mode only when not already in WAL mode, with bounded lock retry."""
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        for attempt in range(max(1, int(max_attempts))):
+            remaining = deadline - time.monotonic()
+            busy_ms = max(50, min(2000, int(max(0.0, remaining) * 1000)))
+            try:
+                conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                if row is not None and str(row[0] or "").strip().lower() == "wal":
+                    return
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                remaining = deadline - time.monotonic()
+                if (
+                    not cls._is_sqlite_lock_error(exc)
+                    or attempt + 1 >= max_attempts
+                    or remaining <= 0
+                ):
+                    raise
+                delay = min(0.75, 0.08 * (1.6**attempt)) + random.uniform(0.01, 0.06)
+                time.sleep(min(delay, remaining))
+
+    def _run_startup_migration_tx_with_retry(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        budget_s: float = 45.0,
+        max_attempts: int = 24,
+    ) -> None:
+        """Run schema creation, migrations, privacy-rule seeding, and replay bootstrap atomically with lock retry."""
+        deadline = time.monotonic() + max(0.0, float(budget_s))
+        for attempt in range(max(1, int(max_attempts))):
+            remaining = deadline - time.monotonic()
+            busy_ms = max(50, min(2000, int(max(0.0, remaining) * 1000)))
+            try:
+                conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("PRAGMA busy_timeout=30000")
+                # Double-check under write lock: another process may have finished
+                # migrating while we waited for BEGIN IMMEDIATE.
+                if self._is_schema_and_bootstrap_current(conn, require_wal=True):
+                    conn.rollback()
+                    self._startup_write_skipped = False
+                    return
+                for stmt in _schema_sql_statements():
+                    conn.execute(stmt)
+                dropped = self._migrate_schema(conn)
+                self._seed_default_privacy_rules(conn)
+                replay_guards.bootstrap(conn, self.raw_log)
+                conn.execute(f"PRAGMA user_version={self._SCHEMA_USER_VERSION}")
+                conn.commit()
+                self._migration_dropped_indexes = dropped
+                self._startup_write_skipped = False
+                return
+            except sqlite3.OperationalError as exc:
+                with suppress(Exception):
+                    if conn.in_transaction:
+                        conn.rollback()
+                remaining = deadline - time.monotonic()
+                if (
+                    not self._is_sqlite_lock_error(exc)
+                    or attempt + 1 >= max_attempts
+                    or remaining <= 0
+                ):
+                    raise
+                delay = min(0.75, 0.08 * (1.6**attempt)) + random.uniform(0.01, 0.06)
+                time.sleep(min(delay, remaining))
+
+    def _init_disk_database(self) -> bool:
+        """Initialize on-disk SQLite DB, skipping all write transactions when already current.
+
+        Returns True when `withdrawal.flush_updates(self)` should run after init.
+        """
+        fast_ready, has_pending_withdrawals = self._probe_startup_schema_read_only()
+        if fast_ready:
+            self._startup_write_skipped = True
+            return has_pending_withdrawals
+        init_conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        try:
+            init_conn.row_factory = sqlite3.Row
+            _register_read_functions(init_conn, blobs=self.blobs)
+            init_conn.execute("PRAGMA busy_timeout=2000")
+            self._ensure_wal_mode_with_retry(
+                init_conn,
+                budget_s=self.SQLITE_STARTUP_LOCK_BUDGET_S,
+                max_attempts=self.SQLITE_STARTUP_LOCK_MAX_ATTEMPTS,
+            )
+            self._apply_sqlite_connection_pragmas(
+                init_conn, write=True, busy_timeout_ms=2000
+            )
+            self._run_startup_migration_tx_with_retry(
+                init_conn,
+                budget_s=self.SQLITE_STARTUP_LOCK_BUDGET_S,
+                max_attempts=self.SQLITE_STARTUP_LOCK_MAX_ATTEMPTS,
+            )
+        finally:
+            with suppress(Exception):
+                if init_conn.in_transaction:
+                    init_conn.rollback()
+            init_conn.close()
+        return True
 
     def resolve_device_id_aliases(self, device_id: str | None) -> list[str]:
         """Resolve local equivalent `device_id`s for cross-channel joins while isolating remote devices."""
@@ -4410,6 +4726,103 @@ class HubStore:
     _GENERIC_DEDUP_TITLES: frozenset[str] = frozenset(
         {"note", "notes", "untitled", "new note", "chat", "event", "message", "page", "事件", "笔记", "对话"}
     )
+    _SEARCH_URL_PRIMARY_PARAMS: frozenset[str] = frozenset(
+        {"q", "query", "wd", "word", "keyword", "keywords", "p", "s", "k", "text", "search"}
+    )
+    _SEARCH_URL_EPHEMERAL_PARAMS: frozenset[str] = frozenset(
+        {
+            "aqs",
+            "bih",
+            "biw",
+            "cvid",
+            "dpr",
+            "ei",
+            "f",
+            "form",
+            "ghc",
+            "gs_lcrp",
+            "gs_lp",
+            "ie",
+            "inputt",
+            "lq",
+            "oe",
+            "oq",
+            "pc",
+            "qs",
+            "rlz",
+            "rsv_bp",
+            "rsv_enter",
+            "rsv_iqid",
+            "rsv_pq",
+            "rsv_spt",
+            "rsv_sug",
+            "rsv_sug1",
+            "rsv_sug2",
+            "rsv_sug3",
+            "rsv_sug4",
+            "rsv_t",
+            "sc",
+            "sca_esv",
+            "sclient",
+            "sei",
+            "sk",
+            "source",
+            "sourceid",
+            "sp",
+            "tn",
+            "uact",
+            "usg",
+            "ved",
+        }
+    )
+
+    @classmethod
+    def _dedup_norm_title(cls, title: Any) -> str:
+        """Return normalized non-generic title suitable for dedup/clustering, else empty string."""
+        norm_title = normalize_text(str(title or "")).strip()
+        if norm_title and len(norm_title) >= 4 and norm_title not in cls._GENERIC_DEDUP_TITLES:
+            return norm_title
+        return ""
+
+    @classmethod
+    def _normalize_browser_dedup_url(
+        cls,
+        locator: Any,
+        *,
+        text: Any = "",
+        kind: Any = None,
+    ) -> str:
+        """Return canonical browser URL soft-key (stripping ephemeral telemetry on `search_query`)."""
+        raw_url = str(locator or "").strip()
+        if not raw_url.lower().startswith(("http://", "https://")):
+            raw_url = ""
+            txt = str(text or "").strip()
+            if txt:
+                last_line = txt.splitlines()[-1].strip()
+                if last_line.lower().startswith(("http://", "https://")):
+                    raw_url = last_line
+        if not raw_url:
+            return ""
+        canon = canonicalize_url(raw_url)
+        if not canon or not canon.lower().startswith(("http://", "https://")):
+            return ""
+        if str(kind or "").strip().casefold() == "search_query":
+            try:
+                parts = urlsplit(canon)
+            except ValueError:
+                return canon
+            pairs = parse_qsl(parts.query, keep_blank_values=False)
+            if pairs:
+                has_primary = any(k.lower() in cls._SEARCH_URL_PRIMARY_PARAMS for k, _ in pairs)
+                if has_primary:
+                    filtered = [
+                        (k, v)
+                        for k, v in pairs
+                        if k.lower() not in cls._SEARCH_URL_EPHEMERAL_PARAMS
+                    ]
+                    filtered.sort()
+                    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), ""))
+        return canon
 
     @classmethod
     def _raw_dedup_keys(
@@ -4420,13 +4833,16 @@ class HubStore:
         blob_sha: Any,
         text: Any,
         use_snippet_prefix: bool,
+        locator: Any = None,
+        kind: Any = None,
     ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
         """Return `(hard_keys, soft_keys)` for raw candidate deduplication.
 
         `hard_keys`: exact byte-identical `body_blob_sha256` (safe to hard-drop).
-        `soft_keys`: shared document-source title (`notes.obsidian`/`notes.manual`/`browser`)
-        or identical snippet/body prefix (demoted behind unique hits rather than hard-deleted so
-        small single-cluster fixtures and complementary-excerpt ordering stay intact).
+        `soft_keys`: shared document-source title (`notes.obsidian`/`notes.manual`/`browser`),
+        canonicalized `browser` URL/locator, or identical snippet/body prefix (demoted behind
+        unique hits rather than hard-deleted so small single-cluster fixtures and complementary-
+        excerpt ordering stay intact).
         """
         hard_keys: list[tuple[Any, ...]] = []
         soft_keys: list[tuple[Any, ...]] = []
@@ -4434,14 +4850,13 @@ class HubStore:
         if sha:
             hard_keys.append(("blob", sha))
         src = str(source or "").strip().casefold()
-        norm_title = normalize_text(str(title or "")).strip()
-        if (
-            norm_title
-            and len(norm_title) >= 4
-            and norm_title not in cls._GENERIC_DEDUP_TITLES
-            and src in cls._TITLE_DEDUP_SOURCES
-        ):
+        norm_title = cls._dedup_norm_title(title)
+        if norm_title and src in cls._TITLE_DEDUP_SOURCES:
             soft_keys.append(("title", src, norm_title))
+        if src == "browser":
+            canon_url = cls._normalize_browser_dedup_url(locator, text=text, kind=kind)
+            if canon_url:
+                soft_keys.append(("url", src, canon_url))
         raw_txt = str(text or "").strip()
         if raw_txt:
             norm_txt = normalize_text(raw_txt).strip()
@@ -4463,18 +4878,22 @@ class HubStore:
         use_snippet_prefix: bool = True,
         demote_soft_dupes: bool = True,
         protected_ids: set[str] | None = None,
+        cross_source_protected_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Collapse exact-blob twins and demote soft duplicates behind unique hits in best-first order."""
         if len(candidates) <= 1:
             return list(candidates)
         blob_map = blob_sha_by_id or {}
         prot = protected_ids or set()
+        cross_prot = cross_source_protected_ids or set()
         seen_hard: set[tuple[Any, ...]] = set()
         seen_soft: set[tuple[Any, ...]] = set()
+        seen_sources: set[str] = set()
         unique: list[dict[str, Any]] = []
         soft_dupes: list[dict[str, Any]] = []
         for cand in candidates:
             rid = str(cand.get("id") or "")
+            src = str(cand.get("source") or "").strip().casefold()
             sha = cand.get("body_blob_sha256") or blob_map.get(rid)
             txt = (
                 cand.get("snippet")
@@ -4487,16 +4906,23 @@ class HubStore:
                 blob_sha=sha,
                 text=txt,
                 use_snippet_prefix=use_snippet_prefix,
+                locator=cand.get("locator"),
+                kind=cand.get("kind"),
             )
             if hkeys and any(k in seen_hard for k in hkeys):
                 continue
             is_soft_dup = bool(skeys and any(k in seen_soft for k in skeys))
+            keep_protected = bool(
+                rid in prot or (rid in cross_prot and src and src not in seen_sources)
+            )
             seen_hard.update(hkeys)
-            seen_soft.update(skeys)
-            if is_soft_dup and rid not in prot:
+            if is_soft_dup and not keep_protected:
                 if demote_soft_dupes:
                     soft_dupes.append(cand)
                 continue
+            seen_soft.update(skeys)
+            if src:
+                seen_sources.add(src)
             unique.append(cand)
         return unique + soft_dupes if demote_soft_dupes else unique
 
@@ -5369,44 +5795,107 @@ class HubStore:
                 if rid not in and_scores or sc < and_scores[rid]:
                     and_scores[rid] = sc
 
-        and_ids = set(and_scores.keys())
-        ordered_ids: list[str] = sorted(
-            and_scores.keys(),
-            key=lambda rid: (
-                1
-                if (
-                    is_low_signal_browser_record(row_by_id[rid])
-                    or (demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]))
-                )
-                else 0,
-                and_scores[rid],
-                -int(row_by_id[rid]["t_start"] or 0),
-            ),
+        stage1_max_per_ep = 2
+        stage2_or_max_per_ep = 3
+        stage1_max_ai_title = 2
+
+        def _partition_stage1_and() -> tuple[
+            list[str],
+            list[str],
+            set[tuple[Any, ...]],
+            set[tuple[Any, ...]],
+            Counter[str],
+            Counter[tuple[str, str]],
+        ]:
+            sorted_ids = sorted(
+                and_scores.keys(),
+                key=lambda rid: (
+                    1
+                    if (
+                        is_low_signal_browser_record(row_by_id[rid])
+                        or (demote_tool_traces and is_mechanical_ai_tool_record(row_by_id[rid]))
+                    )
+                    else 0,
+                    1
+                    if (
+                        clean
+                        and row_by_id[rid]["source"] == "browser"
+                        and row_by_id[rid]["kind"] in ("page_visit", "page_read")
+                        and browser_discovery.page_signal(row_by_id[rid]["event_json"]) == 1
+                    )
+                    else 0,
+                    and_scores[rid],
+                    -int(row_by_id[rid]["t_start"] or 0),
+                ),
+            )
+            s_hard: set[tuple[Any, ...]] = set()
+            s_soft: set[tuple[Any, ...]] = set()
+            s_ep: Counter[str] = Counter()
+            s_ai_t: Counter[tuple[str, str]] = Counter()
+            u_and: list[str] = []
+            sf_and: list[str] = []
+            if dedup_candidates and sorted_ids:
+                for rid in sorted_ids:
+                    row = row_by_id[rid]
+                    is_mech_tool = demote_tool_traces and is_mechanical_ai_tool_record(row)
+                    hkeys, skeys = self._raw_dedup_keys(
+                        source=row["source"],
+                        title=row["title"],
+                        blob_sha=row["body_blob_sha256"],
+                        text=row["body_text"],
+                        use_snippet_prefix=False,
+                        locator=row["locator"],
+                        kind=row["kind"],
+                    )
+                    if hkeys and any(k in s_hard for k in hkeys):
+                        continue
+                    is_soft = bool(skeys and any(k in s_soft for k in skeys))
+                    ep_val = str(row["episode_id"] or "").strip()
+                    is_ep_capped = bool(
+                        agent
+                        and not is_mech_tool
+                        and episode_id is None
+                        and ep_val
+                        and s_ep[ep_val] >= stage1_max_per_ep
+                    )
+                    src_cf = str(row["source"] or "").strip().casefold()
+                    ai_title_norm = self._dedup_norm_title(row["title"]) if src_cf == "ai_chat" else ""
+                    is_ai_title_capped = bool(
+                        agent
+                        and not is_mech_tool
+                        and src_cf == "ai_chat"
+                        and ai_title_norm
+                        and s_ai_t[(src_cf, ai_title_norm)] >= stage1_max_ai_title
+                    )
+                    s_hard.update(hkeys)
+                    if is_soft or is_ep_capped or is_ai_title_capped:
+                        sf_and.append(rid)
+                    else:
+                        if not is_mech_tool:
+                            s_soft.update(skeys)
+                            if ep_val:
+                                s_ep[ep_val] += 1
+                            if ai_title_norm:
+                                s_ai_t[(src_cf, ai_title_norm)] += 1
+                        u_and.append(rid)
+            else:
+                u_and = sorted_ids
+            return u_and, sf_and, s_hard, s_soft, s_ep, s_ai_t
+
+        (
+            unique_and,
+            soft_and,
+            seen_hard_dedup,
+            seen_soft_dedup,
+            seen_ep_counts,
+            seen_ai_title_counts,
+        ) = _partition_stage1_and()
+        high_sig_and_cnt = (
+            sum(1 for rid in unique_and if not is_mechanical_ai_tool_record(row_by_id[rid]))
+            if demote_tool_traces
+            else len(unique_and)
         )
-        seen_hard_dedup: set[tuple[Any, ...]] = set()
-        seen_soft_dedup: set[tuple[Any, ...]] = set()
-        if dedup_candidates and ordered_ids:
-            unique_and: list[str] = []
-            soft_and: list[str] = []
-            for rid in ordered_ids:
-                row = row_by_id[rid]
-                hkeys, skeys = self._raw_dedup_keys(
-                    source=row["source"],
-                    title=row["title"],
-                    blob_sha=row["body_blob_sha256"],
-                    text=row["body_text"],
-                    use_snippet_prefix=False,
-                )
-                if hkeys and any(k in seen_hard_dedup for k in hkeys):
-                    continue
-                is_soft = bool(skeys and any(k in seen_soft_dedup for k in skeys))
-                seen_hard_dedup.update(hkeys)
-                seen_soft_dedup.update(skeys)
-                if is_soft:
-                    soft_and.append(rid)
-                else:
-                    unique_and.append(rid)
-            ordered_ids = unique_and + soft_and
+        and_ids = set(and_scores.keys())
 
         def scoped_or_rows(*, chunks: bool) -> list[sqlite3.Row]:
             """Rank in FTS before loading large event rows, with an exact scoped fallback.
@@ -5454,13 +5943,13 @@ class HubStore:
                 rows, fts_or, chunks=chunks, exhausted=(len(rows) < fetch_cap)
             )
 
-        # Stage 2: OR fallback with salience scoring + low-signal demotion
+        # Stage 2: OR fallback with salience scoring + low-signal demotion.
+        # `high_sig_and_cnt` is strictly over `unique_and` (computed above) so soft-duplicate clones
+        # (repeated browser URLs/search queries, bloated same-episode/same-title turns)
+        # NEVER short-circuit Stage-2 OR + salience retrieval.
         or_salience_info: dict[str, tuple[float, int, float]] = {}
-        high_sig_and_cnt = (
-            sum(1 for rid in ordered_ids if not is_mechanical_ai_tool_record(row_by_id[rid]))
-            if demote_tool_traces
-            else len(ordered_ids)
-        )
+        unique_or_ids: list[str] = []
+        soft_or_ids: list[str] = []
         if fts_or and high_sig_and_cnt < offset + limit:
             or_scores: dict[str, float] = {}
             f_or_rows = scoped_or_rows(chunks=False)
@@ -5607,21 +6096,48 @@ class HubStore:
                     unique_or: list[tuple[int, float, float, int, str]] = []
                     for item in scored_or:
                         row = row_by_id[item[4]]
+                        is_mech_tool = demote_tool_traces and is_mechanical_ai_tool_record(row)
                         hkeys, skeys = self._raw_dedup_keys(
                             source=row["source"],
                             title=row["title"],
                             blob_sha=row["body_blob_sha256"],
                             text=row["body_text"],
                             use_snippet_prefix=False,
+                            locator=row["locator"],
+                            kind=row["kind"],
                         )
                         if hkeys and any(k in seen_hard_dedup for k in hkeys):
                             continue
                         is_soft = bool(skeys and any(k in seen_soft_dedup for k in skeys))
+                        ep_val = str(row["episode_id"] or "").strip()
+                        is_ep_capped = bool(
+                            agent
+                            and not is_mech_tool
+                            and episode_id is None
+                            and ep_val
+                            and seen_ep_counts[ep_val] >= stage2_or_max_per_ep
+                        )
+                        src_cf = str(row["source"] or "").strip().casefold()
+                        ai_title_norm = (
+                            self._dedup_norm_title(row["title"]) if src_cf == "ai_chat" else ""
+                        )
+                        is_ai_title_capped = bool(
+                            agent
+                            and not is_mech_tool
+                            and src_cf == "ai_chat"
+                            and ai_title_norm
+                            and seen_ai_title_counts[(src_cf, ai_title_norm)] >= stage1_max_ai_title
+                        )
                         seen_hard_dedup.update(hkeys)
-                        seen_soft_dedup.update(skeys)
-                        if is_soft:
+                        if is_soft or is_ep_capped or is_ai_title_capped:
                             soft_or_dupes.append(item)
                         else:
+                            if not is_mech_tool:
+                                seen_soft_dedup.update(skeys)
+                                if ep_val:
+                                    seen_ep_counts[ep_val] += 1
+                                if ai_title_norm:
+                                    seen_ai_title_counts[(src_cf, ai_title_norm)] += 1
                             unique_or.append(item)
                     scored_or = unique_or
                 mmr_promoted_ids: set[str] = set()
@@ -5640,28 +6156,27 @@ class HubStore:
                         max_per_source=2,
                         protected_ids=mmr_promoted_ids,
                     )
-                if soft_or_dupes:
-                    scored_or = scored_or + soft_or_dupes
-                if demote_tool_traces:
-                    and_non_tool = [
-                        rid for rid in ordered_ids if not is_mechanical_ai_tool_record(row_by_id[rid])
-                    ]
-                    and_tool = [
-                        rid for rid in ordered_ids if is_mechanical_ai_tool_record(row_by_id[rid])
-                    ]
-                    or_non_tool = [
-                        item[4]
-                        for item in scored_or
-                        if not is_mechanical_ai_tool_record(row_by_id[item[4]])
-                    ]
-                    or_tool = [
-                        item[4]
-                        for item in scored_or
-                        if is_mechanical_ai_tool_record(row_by_id[item[4]])
-                    ]
-                    ordered_ids = and_non_tool + or_non_tool + and_tool + or_tool
-                else:
-                    ordered_ids.extend(item[4] for item in scored_or)
+                unique_or_ids = [item[4] for item in scored_or]
+                soft_or_ids = [item[4] for item in soft_or_dupes]
+
+        # Strict priority order: unique_and -> unique scored_or -> soft_and -> soft_or_dupes
+        if demote_tool_traces:
+            tiers = (unique_and, unique_or_ids, soft_and, soft_or_ids)
+            non_tool_merged = [
+                rid
+                for tier in tiers
+                for rid in tier
+                if not is_mechanical_ai_tool_record(row_by_id[rid])
+            ]
+            tool_merged = [
+                rid
+                for tier in tiers
+                for rid in tier
+                if is_mechanical_ai_tool_record(row_by_id[rid])
+            ]
+            ordered_ids = non_tool_merged + tool_merged
+        else:
+            ordered_ids = unique_and + unique_or_ids + soft_and + soft_or_ids
 
         if clean:
             # Within each match-quality tier keep real bodies ahead of title-only
@@ -14547,6 +15062,286 @@ class HubStore:
         return union > 0 and (inter / union) >= threshold
 
     @classmethod
+    def _intra_channel_cluster_profile(
+        cls,
+        rec: dict[str, Any],
+    ) -> tuple[str, tuple[str, str] | None, str, bool]:
+        """Return `(episode_id, (source, norm_title) | None, browser_canon_url, is_browser_search)`."""
+        src = str(rec.get("source") or "").strip().casefold()
+        ep = str(rec.get("episode_id") or "").strip()
+        norm_t = cls._dedup_norm_title(rec.get("title"))
+        tk = (src, norm_t) if (src and norm_t) else None
+        kind = str(rec.get("kind") or "").strip().casefold()
+        is_bsearch = src == "browser" and kind == "search_query"
+        b_url = (
+            cls._normalize_browser_dedup_url(
+                rec.get("locator"),
+                text=rec.get("snippet") or rec.get("body_text") or "",
+                kind=kind,
+            )
+            if src == "browser"
+            else ""
+        )
+        return ep, tk, b_url, is_bsearch
+
+    @classmethod
+    def _interleave_intra_channel_clusters(
+        cls,
+        candidates: list[dict[str, Any]],
+        *,
+        metrics_by_id: dict[str, tuple[float, float, float, bool]],
+        best_matched: float,
+        is_ineligible: Callable[[dict[str, Any]], bool],
+        voice_ids: set[str],
+        protected_ids: set[str] | None = None,
+        window: int = 10,
+        intra_crowd_threshold: int = 3,
+        max_promotions: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Interleave distinct episodes, titles, and browser kinds/URLs after ranks `#0..#1`.
+
+        Triggers when any single `episode_id`, `(source, norm_title)`, or `browser` `search_query`
+        cluster occupies `>= intra_crowd_threshold` (default `3`) slots in top-`window` (or an
+        identical canonical browser URL appears `>= 2` times) while salience-qualified distinct
+        clusters sit deeper in the pool. Strictly preserves ranks `#0..#1`, keeps a winning
+        episode's 3rd distinct turn inside top-4 (Q34 invariant, idempotent across `pack_candidates`
+        and `raw_evidence`), and NEVER promotes weak single-term noise, low-signal feeds, or tools.
+        """
+        eff_win = min(len(candidates), max(4, int(window)))
+        if len(candidates) <= 3:
+            return candidates
+        thresh = max(3, int(intra_crowd_threshold))
+        prot = protected_ids or set()
+
+        profiles: dict[int, tuple[str, tuple[str, str] | None, str, bool]] = {}
+        top_ep_counts: Counter[str] = Counter()
+        top_tk_counts: Counter[tuple[str, str]] = Counter()
+        top_url_counts: Counter[str] = Counter()
+        top_bsearch_count = 0
+        eligible_indices: list[int] = []
+        for idx, rec in enumerate(candidates):
+            if is_ineligible(rec):
+                continue
+            eligible_indices.append(idx)
+            prof = cls._intra_channel_cluster_profile(rec)
+            profiles[idx] = prof
+            if idx < eff_win:
+                ep, tk, b_url, is_bsearch = prof
+                if ep:
+                    top_ep_counts[ep] += 1
+                if tk is not None:
+                    top_tk_counts[tk] += 1
+                if b_url:
+                    top_url_counts[b_url] += 1
+                if is_bsearch:
+                    top_bsearch_count += 1
+
+        crowded_eps = {ep for ep, c in top_ep_counts.items() if c >= thresh}
+        crowded_tks = {tk for tk, c in top_tk_counts.items() if c >= thresh}
+        crowded_urls = {u for u, c in top_url_counts.items() if c >= 2}
+        crowded_bsearch = top_bsearch_count >= thresh and any(
+            not profiles[i][3] for i in eligible_indices
+        )
+        has_ep_escape = bool(crowded_eps) and any(
+            profiles[i][0] not in crowded_eps for i in eligible_indices
+        )
+        has_tk_escape = bool(crowded_tks) and any(
+            profiles[i][1] not in crowded_tks for i in eligible_indices
+        )
+        has_url_escape = bool(crowded_urls) and any(
+            profiles[i][2] not in crowded_urls for i in eligible_indices
+        )
+        if not (has_ep_escape or has_tk_escape or has_url_escape or crowded_bsearch):
+            return candidates
+
+        # Carry original index alongside each item so cached `profiles[orig_idx]` stays O(1)
+        pool: list[tuple[int, dict[str, Any]]] = list(enumerate(candidates))
+        selected: list[dict[str, Any]] = []
+        selected_eps: list[str] = []
+        selected_tks: list[tuple[str, str] | None] = []
+        ep_counts: Counter[str] = Counter()
+        tk_counts: Counter[tuple[str, str]] = Counter()
+        url_counts: Counter[str] = Counter()
+        bsearch_count = 0
+        total_promos = 0
+
+        def _record(orig_idx: int, rec: dict[str, Any], rec_ineligible: bool) -> None:
+            nonlocal bsearch_count
+            selected.append(rec)
+            if rec_ineligible:
+                selected_eps.append("")
+                selected_tks.append(None)
+                return
+            ep, tk, b_url, is_bsearch = profiles.get(
+                orig_idx, cls._intra_channel_cluster_profile(rec)
+            )
+            selected_eps.append(ep)
+            selected_tks.append(tk)
+            if ep:
+                ep_counts[ep] += 1
+            if tk is not None:
+                tk_counts[tk] += 1
+            if b_url:
+                url_counts[b_url] += 1
+            if is_bsearch:
+                bsearch_count += 1
+
+        while pool and len(selected) < eff_win:
+            head_orig, head = pool[0]
+            head_id = str(head.get("id") or "")
+            head_ineligible = is_ineligible(head)
+            if (
+                len(selected) >= 2
+                and total_promos < max_promotions
+                and not head_ineligible
+                and head_id not in voice_ids
+                and head_id not in prot
+            ):
+                head_ep, head_tk, head_url, head_is_bsearch = profiles.get(
+                    head_orig, cls._intra_channel_cluster_profile(head)
+                )
+                head_dup_url = bool(head_url and head_url in crowded_urls and url_counts[head_url] >= 1)
+                head_dup_bsearch = bool(head_is_bsearch and crowded_bsearch and bsearch_count >= 2)
+                head_ep_cnt = ep_counts[head_ep] if (head_ep and head_ep in crowded_eps) else 0
+                head_tk_cnt = tk_counts[head_tk] if (head_tk and head_tk in crowded_tks) else 0
+                # Idempotent interleave: at count==2, break 3-in-a-row only when the two preceding
+                # slots both came from the same episode/title (preserving a winning episode's 3rd
+                # distinct turn inside top-4); at count>=3 (or duplicate browser URL / 3rd+ search
+                # query), always yield to qualified distinct clusters.
+                prev2_same_ep = bool(
+                    head_ep_cnt == 2
+                    and len(selected_eps) >= 2
+                    and selected_eps[-1] == head_ep
+                    and selected_eps[-2] == head_ep
+                )
+                prev2_same_tk = bool(
+                    head_tk_cnt == 2
+                    and head_tk is not None
+                    and len(selected_tks) >= 2
+                    and selected_tks[-1] == head_tk
+                    and selected_tks[-2] == head_tk
+                )
+                head_ai_title_crowded = bool(
+                    head_tk is not None and head_tk[0] == "ai_chat" and head_tk_cnt >= 2
+                )
+                head_crowded = bool(
+                    head_dup_url
+                    or head_dup_bsearch
+                    or head_ep_cnt >= 3
+                    or head_tk_cnt >= 3
+                    or head_ai_title_crowded
+                    or prev2_same_ep
+                    or prev2_same_tk
+                )
+                if head_crowded:
+                    ref_matched, ref_cov, ref_sem, head_in_and = metrics_by_id.get(
+                        head_id, (0.0, 0.0, 0.0, False)
+                    )
+                    need_escape_ep = head_ep_cnt >= 3 or prev2_same_ep
+                    need_escape_tk = head_tk_cnt >= 3 or head_ai_title_crowded or prev2_same_tk
+                    chosen_idx: int | None = None
+                    best_key: tuple[int, int, int, int] | None = None
+                    for idx in range(1, len(pool)):
+                        cand_orig, cand = pool[idx]
+                        if is_ineligible(cand):
+                            continue
+                        cand_ep, cand_tk, cand_url, cand_is_bsearch = profiles.get(
+                            cand_orig, cls._intra_channel_cluster_profile(cand)
+                        )
+                        if head_dup_url and (
+                            cand_url == head_url or (cand_url and url_counts[cand_url] >= 1)
+                        ):
+                            continue
+                        if need_escape_ep and (
+                            cand_ep == head_ep or (cand_ep and ep_counts[cand_ep] >= 2)
+                        ):
+                            continue
+                        if need_escape_tk and (
+                            cand_tk == head_tk or (cand_tk is not None and tk_counts[cand_tk] >= 2)
+                        ):
+                            continue
+                        if (
+                            head_dup_bsearch
+                            and cand_is_bsearch
+                            and not (head_dup_url or need_escape_ep or need_escape_tk)
+                        ):
+                            continue
+                        cand_id = str(cand.get("id") or "")
+                        cand_matched, cand_cov, cand_sem, cand_in_and = metrics_by_id.get(
+                            cand_id, (0.0, 0.0, 0.0, False)
+                        )
+                        if (
+                            cand.get("content_quality") == "title_only"
+                            and not cand_in_and
+                            and not (cand_matched >= 2.0 and cand_cov >= 0.50)
+                        ):
+                            continue
+                        sem_ok = cand_sem >= 0.55 and cand_sem + 1e-9 >= ref_sem * 0.80
+                        if head_dup_url or (head_dup_bsearch and not cand_is_bsearch):
+                            if ref_matched >= 2.0:
+                                sal_ok = (
+                                    cand_matched + 1e-9
+                                    >= max(2.0, ref_matched * 0.50, best_matched * 0.45)
+                                    and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.50)
+                                )
+                            elif ref_matched > 0.0:
+                                sal_ok = (
+                                    cand_matched + 1e-9 >= max(1.0, ref_matched * 0.75)
+                                    and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.75)
+                                )
+                            else:
+                                sal_ok = ref_cov > 0.0 and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.60)
+                            qualified = cand_in_and or sal_ok or sem_ok
+                        elif head_in_and and not cand_in_and:
+                            qualified = (
+                                ref_matched >= 2.0
+                                and cand_matched + 1e-9
+                                >= max(2.0, ref_matched * 0.70, best_matched * 0.55)
+                                and cand_cov + 1e-9 >= max(0.55, ref_cov * 0.70)
+                            ) or (cand_sem >= 0.58 and cand_sem + 1e-9 >= ref_sem * 0.80)
+                        else:
+                            if ref_matched >= 2.0:
+                                sal_ok = (
+                                    cand_matched + 1e-9
+                                    >= max(2.0, ref_matched * 0.65, best_matched * 0.55)
+                                    and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
+                                )
+                            elif ref_matched > 0.0:
+                                sal_ok = (
+                                    cand_matched + 1e-9 >= max(1.0, ref_matched * 0.80)
+                                    and cand_cov + 1e-9 >= max(0.50, ref_cov * 0.80)
+                                )
+                            else:
+                                sal_ok = ref_cov > 0.0 and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
+                            qualified = (cand_in_and and not head_in_and) or sal_ok or sem_ok
+                        if not qualified:
+                            continue
+                        escapes_bsearch = int(head_dup_bsearch and not cand_is_bsearch)
+                        unseen_cluster = int(
+                            (not cand_ep or ep_counts[cand_ep] == 0)
+                            and (cand_tk is None or tk_counts[cand_tk] == 0)
+                        )
+                        std_strong = int(
+                            cand_in_and
+                            or (ref_matched > 0.0 and cand_matched + 1e-9 >= ref_matched * 0.80)
+                            or sem_ok
+                        )
+                        cand_key = (escapes_bsearch, unseen_cluster, std_strong, -idx)
+                        if best_key is None or cand_key > best_key:
+                            best_key = cand_key
+                            chosen_idx = idx
+                    if chosen_idx is not None:
+                        picked_orig, picked = pool.pop(chosen_idx)
+                        _record(picked_orig, picked, False)
+                        total_promos += 1
+                        continue
+            picked_orig, picked = pool.pop(0)
+            _record(picked_orig, picked, head_ineligible)
+
+        selected.extend(rec for _, rec in pool)
+        return selected
+
+    @classmethod
     def _rebalance_crowded_pack_candidates(
         cls,
         candidates: list[dict[str, Any]],
@@ -14563,17 +15358,23 @@ class HubStore:
         crowd_threshold: int = 4,
         max_per_source_before_diversify: int = 3,
         max_promotions: int = 3,
+        intra_crowd_threshold: int = 3,
+        max_intra_promotions: int = 4,
     ) -> list[dict[str, Any]]:
-        """Prevent a single saturated source from crowding out high-relevance distinct sources.
+        """Prevent single-source OR intra-channel cluster monopolies from crowding pack candidates.
 
-        Runs only when a single non-low-signal source occupies `>= crowd_threshold` slots in the
-        top `window` candidates AND at least one unseen, salience-qualified distinct source sits
-        deeper in the pool. Strictly preserves rank `#0`, `#1`, and the first
-        `max_per_source_before_diversify` (default `3`) hits of the dominant source, and NEVER
-        promotes low-signal browser records, mechanical tool traces, or weak single-term OR noise.
+        Phase 1 (cross-source): runs when a single non-low-signal source occupies
+        `>= crowd_threshold` slots in top-`window` AND at least one unseen, salience-qualified
+        distinct source sits deeper in the pool. Strictly preserves rank `#0`, `#1`, and the first
+        `max_per_source_before_diversify` (default `3`) hits of the dominant source.
+        Phase 2 (intra-channel): runs even when only 1 source is present, whenever a single
+        `episode_id`, `(source, norm_title)`, or `browser` `search_query` cluster holds
+        `>= intra_crowd_threshold` (default `3`) slots in top-`window` (or an identical canonical
+        browser URL repeats) while distinct episodes/kinds/titles sit deeper in the pool.
+        NEVER promotes low-signal browser records, mechanical tool traces, or weak single-term OR noise.
         """
         keep_per_src = max(2, int(max_per_source_before_diversify))
-        if len(candidates) <= keep_per_src + 1 or not query or not query.strip():
+        if len(candidates) <= 3 or not query or not query.strip():
             return candidates
         targets_tool = query_targets_tool_trace(query)
         low_ids = low_signal_raw_ids or set()
@@ -14592,16 +15393,54 @@ class HubStore:
         eff_win = min(len(candidates), max(keep_per_src + 2, int(window)))
         top_src_counts: Counter[str] = Counter()
         all_eligible_srcs: set[str] = set()
+        top_ep_counts: Counter[str] = Counter()
+        top_tk_counts: Counter[tuple[str, str]] = Counter()
+        top_url_counts: Counter[str] = Counter()
+        top_bsearch_count = 0
+        all_eligible_eps: set[str] = set()
+        all_eligible_tks: set[tuple[str, str] | None] = set()
+        all_eligible_urls: set[str] = set()
+        has_non_bsearch = False
         for idx, rec in enumerate(candidates):
             if _is_ineligible(rec):
                 continue
             src = str(rec.get("source") or "").casefold()
-            if not src:
-                continue
-            all_eligible_srcs.add(src)
+            if src:
+                all_eligible_srcs.add(src)
+                if idx < eff_win:
+                    top_src_counts[src] += 1
+            ep, tk, b_url, is_bsearch = cls._intra_channel_cluster_profile(rec)
+            all_eligible_eps.add(ep)
+            all_eligible_tks.add(tk)
+            all_eligible_urls.add(b_url)
+            if not is_bsearch:
+                has_non_bsearch = True
             if idx < eff_win:
-                top_src_counts[src] += 1
-        if len(all_eligible_srcs) < 2 or max(top_src_counts.values(), default=0) < crowd_threshold:
+                if ep:
+                    top_ep_counts[ep] += 1
+                if tk is not None:
+                    top_tk_counts[tk] += 1
+                if b_url:
+                    top_url_counts[b_url] += 1
+                if is_bsearch:
+                    top_bsearch_count += 1
+
+        need_cross_src = (
+            len(candidates) > keep_per_src + 1
+            and len(all_eligible_srcs) >= 2
+            and max(top_src_counts.values(), default=0) >= crowd_threshold
+        )
+        intra_thresh = max(3, int(intra_crowd_threshold))
+        crowded_eps = {ep for ep, c in top_ep_counts.items() if c >= intra_thresh}
+        crowded_tks = {tk for tk, c in top_tk_counts.items() if c >= intra_thresh}
+        crowded_urls = {u for u, c in top_url_counts.items() if c >= 2}
+        need_intra = bool(
+            (crowded_eps and any(ep not in crowded_eps for ep in all_eligible_eps))
+            or (crowded_tks and any(tk not in crowded_tks for tk in all_eligible_tks))
+            or (crowded_urls and any(u not in crowded_urls for u in all_eligible_urls))
+            or (top_bsearch_count >= intra_thresh and has_non_bsearch)
+        )
+        if not need_cross_src and not need_intra:
             return candidates
 
         units = extract_salient_query_units(query, project=project)
@@ -14633,154 +15472,168 @@ class HubStore:
             if not _is_ineligible(rec) and matched_sc > best_matched:
                 best_matched = matched_sc
 
-        pool = list(candidates)
-        selected: list[dict[str, Any]] = []
-        src_counts: Counter[str] = Counter()
-        selected_shingles_by_src: dict[str, list[frozenset[str]]] = defaultdict(list)
-        total_promotions = 0
+        if need_cross_src:
+            pool = list(candidates)
+            selected: list[dict[str, Any]] = []
+            src_counts: Counter[str] = Counter()
+            selected_shingles_by_src: dict[str, list[frozenset[str]]] = defaultdict(list)
+            total_promotions = 0
 
-        def _record_selected(rec: dict[str, Any], rec_src: str, rec_ineligible: bool) -> None:
-            selected.append(rec)
-            if rec_src and not rec_ineligible:
-                src_counts[rec_src] += 1
-                snip = "" if rec.get("content_quality") == "title_only" else str(rec.get("snippet") or "")
-                sh = cls._snippet_near_dup_shingles(snip)
-                if len(sh) >= 24 and len(selected_shingles_by_src[rec_src]) < 12:
-                    selected_shingles_by_src[rec_src].append(sh)
+            def _record_selected(rec: dict[str, Any], rec_src: str, rec_ineligible: bool) -> None:
+                selected.append(rec)
+                if rec_src and not rec_ineligible:
+                    src_counts[rec_src] += 1
+                    snip = "" if rec.get("content_quality") == "title_only" else str(rec.get("snippet") or "")
+                    sh = cls._snippet_near_dup_shingles(snip)
+                    if len(sh) >= 24 and len(selected_shingles_by_src[rec_src]) < 12:
+                        selected_shingles_by_src[rec_src].append(sh)
 
-        while pool and len(selected) < eff_win:
-            head = pool[0]
-            head_id = str(head.get("id") or "")
-            head_src = str(head.get("source") or "").casefold()
-            head_ineligible = _is_ineligible(head)
-            head_snip = "" if head.get("content_quality") == "title_only" else str(head.get("snippet") or "")
-            head_sh = (
-                cls._snippet_near_dup_shingles(head_snip)
-                if (len(selected) >= 2 and head_src and not head_ineligible and head_id not in voice_ids)
-                else frozenset()
-            )
-            head_is_near_dup = bool(
-                head_sh
-                and any(
-                    cls._is_near_dup_shingles(head_sh, prev_sh)
-                    for prev_sh in selected_shingles_by_src.get(head_src, ())
+            while pool and len(selected) < eff_win:
+                head = pool[0]
+                head_id = str(head.get("id") or "")
+                head_src = str(head.get("source") or "").casefold()
+                head_ineligible = _is_ineligible(head)
+                head_snip = "" if head.get("content_quality") == "title_only" else str(head.get("snippet") or "")
+                head_sh = (
+                    cls._snippet_near_dup_shingles(head_snip)
+                    if (len(selected) >= 2 and head_src and not head_ineligible and head_id not in voice_ids)
+                    else frozenset()
                 )
-            )
-            can_promote_distinct = (
-                len(selected) >= 2
-                and total_promotions < max_promotions
-                and not head_ineligible
-                and head_id not in voice_ids
-                and (
-                    (len(selected) >= keep_per_src and src_counts[head_src] >= keep_per_src)
-                    or (head_is_near_dup and src_counts[head_src] >= 2)
-                )
-            )
-            if can_promote_distinct:
-                ref_matched, ref_cov, ref_sem, head_in_and = metrics_by_id.get(
-                    head_id, (0.0, 0.0, 0.0, False)
-                )
-                chosen_idx: int | None = None
-                best_key: tuple[int, int] | None = None
-                for idx in range(1, len(pool)):
-                    cand = pool[idx]
-                    if _is_ineligible(cand):
-                        continue
-                    cand_src = str(cand.get("source") or "").casefold()
-                    if not cand_src or src_counts[cand_src] > 0:
-                        continue
-                    cand_id = str(cand.get("id") or "")
-                    cand_matched, cand_cov, cand_sem, cand_in_and = metrics_by_id.get(
-                        cand_id, (0.0, 0.0, 0.0, False)
-                    )
-                    if (
-                        cand.get("content_quality") == "title_only"
-                        and not cand_in_and
-                        and not (cand_matched >= 2.0 and cand_cov >= 0.50)
-                    ):
-                        continue
-                    sem_ok = (
-                        cand_sem >= 0.55
-                        and cand_sem + 1e-9 >= ref_sem * 0.80
-                    )
-                    if head_in_and and not cand_in_and:
-                        qualified = (
-                            ref_matched >= 2.0
-                            and cand_matched + 1e-9 >= max(2.0, ref_matched * 0.70, best_matched * 0.55)
-                            and cand_cov + 1e-9 >= max(0.55, ref_cov * 0.70)
-                        ) or (cand_sem >= 0.58 and cand_sem + 1e-9 >= ref_sem * 0.80)
-                    else:
-                        if ref_matched >= 2.0:
-                            sal_ok = (
-                                cand_matched + 1e-9
-                                >= max(2.0, ref_matched * 0.65, best_matched * 0.55)
-                                and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
-                            )
-                        elif ref_matched > 0.0:
-                            sal_ok = (
-                                cand_matched + 1e-9 >= max(1.0, ref_matched * 0.80)
-                                and cand_cov + 1e-9 >= max(0.50, ref_cov * 0.80)
-                            )
-                        else:
-                            sal_ok = ref_cov > 0.0 and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
-                        qualified = (cand_in_and and not head_in_and) or sal_ok or sem_ok
-                    if not qualified:
-                        continue
-                    std_strong = int(
-                        cand_in_and
-                        or (ref_matched > 0.0 and cand_matched + 1e-9 >= ref_matched * 0.80)
-                        or sem_ok
-                    )
-                    cand_key = (std_strong, -idx)
-                    if best_key is None or cand_key > best_key:
-                        best_key = cand_key
-                        chosen_idx = idx
-                if chosen_idx is not None:
-                    picked = pool.pop(chosen_idx)
-                    picked_src = str(picked.get("source") or "").casefold()
-                    _record_selected(picked, picked_src, False)
-                    total_promotions += 1
-                    continue
-            # If `head` at slot `#2+` is a same-source near-duplicate echo of an already-selected
-            # hit, let an equally strong non-duplicate turn from the same source take this slot
-            # (never letting weak noise or lower-tier hits jump ahead).
-            if head_is_near_dup and len(selected) >= 2:
-                ref_matched, ref_cov, _, head_in_and = metrics_by_id.get(
-                    head_id, (0.0, 0.0, 0.0, False)
-                )
-                uniq_same_idx: int | None = None
-                for idx in range(1, len(pool)):
-                    cand = pool[idx]
-                    if _is_ineligible(cand):
-                        continue
-                    cand_src = str(cand.get("source") or "").casefold()
-                    if cand_src != head_src:
-                        continue
-                    cand_id = str(cand.get("id") or "")
-                    cand_matched, cand_cov, _, cand_in_and = metrics_by_id.get(
-                        cand_id, (0.0, 0.0, 0.0, False)
-                    )
-                    if head_in_and and not cand_in_and:
-                        continue
-                    if cand_matched + 1e-9 < ref_matched * 0.95 or cand_cov + 1e-9 < ref_cov * 0.95:
-                        continue
-                    cand_snip = "" if cand.get("content_quality") == "title_only" else str(cand.get("snippet") or "")
-                    cand_sh = cls._snippet_near_dup_shingles(cand_snip)
-                    if cand_sh and any(
-                        cls._is_near_dup_shingles(cand_sh, prev_sh)
+                head_is_near_dup = bool(
+                    head_sh
+                    and any(
+                        cls._is_near_dup_shingles(head_sh, prev_sh)
                         for prev_sh in selected_shingles_by_src.get(head_src, ())
-                    ):
+                    )
+                )
+                can_promote_distinct = (
+                    len(selected) >= 2
+                    and total_promotions < max_promotions
+                    and not head_ineligible
+                    and head_id not in voice_ids
+                    and (
+                        (len(selected) >= keep_per_src and src_counts[head_src] >= keep_per_src)
+                        or (head_is_near_dup and src_counts[head_src] >= 2)
+                    )
+                )
+                if can_promote_distinct:
+                    ref_matched, ref_cov, ref_sem, head_in_and = metrics_by_id.get(
+                        head_id, (0.0, 0.0, 0.0, False)
+                    )
+                    chosen_idx: int | None = None
+                    best_key: tuple[int, int] | None = None
+                    for idx in range(1, len(pool)):
+                        cand = pool[idx]
+                        if _is_ineligible(cand):
+                            continue
+                        cand_src = str(cand.get("source") or "").casefold()
+                        if not cand_src or src_counts[cand_src] > 0:
+                            continue
+                        cand_id = str(cand.get("id") or "")
+                        cand_matched, cand_cov, cand_sem, cand_in_and = metrics_by_id.get(
+                            cand_id, (0.0, 0.0, 0.0, False)
+                        )
+                        if (
+                            cand.get("content_quality") == "title_only"
+                            and not cand_in_and
+                            and not (cand_matched >= 2.0 and cand_cov >= 0.50)
+                        ):
+                            continue
+                        sem_ok = (
+                            cand_sem >= 0.55
+                            and cand_sem + 1e-9 >= ref_sem * 0.80
+                        )
+                        if head_in_and and not cand_in_and:
+                            qualified = (
+                                ref_matched >= 2.0
+                                and cand_matched + 1e-9 >= max(2.0, ref_matched * 0.70, best_matched * 0.55)
+                                and cand_cov + 1e-9 >= max(0.55, ref_cov * 0.70)
+                            ) or (cand_sem >= 0.58 and cand_sem + 1e-9 >= ref_sem * 0.80)
+                        else:
+                            if ref_matched >= 2.0:
+                                sal_ok = (
+                                    cand_matched + 1e-9
+                                    >= max(2.0, ref_matched * 0.65, best_matched * 0.55)
+                                    and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
+                                )
+                            elif ref_matched > 0.0:
+                                sal_ok = (
+                                    cand_matched + 1e-9 >= max(1.0, ref_matched * 0.80)
+                                    and cand_cov + 1e-9 >= max(0.50, ref_cov * 0.80)
+                                )
+                            else:
+                                sal_ok = ref_cov > 0.0 and cand_cov + 1e-9 >= max(0.45, ref_cov * 0.65)
+                            qualified = (cand_in_and and not head_in_and) or sal_ok or sem_ok
+                        if not qualified:
+                            continue
+                        std_strong = int(
+                            cand_in_and
+                            or (ref_matched > 0.0 and cand_matched + 1e-9 >= ref_matched * 0.80)
+                            or sem_ok
+                        )
+                        cand_key = (std_strong, -idx)
+                        if best_key is None or cand_key > best_key:
+                            best_key = cand_key
+                            chosen_idx = idx
+                    if chosen_idx is not None:
+                        picked = pool.pop(chosen_idx)
+                        picked_src = str(picked.get("source") or "").casefold()
+                        _record_selected(picked, picked_src, False)
+                        total_promotions += 1
                         continue
-                    uniq_same_idx = idx
-                    break
-                if uniq_same_idx is not None:
-                    picked = pool.pop(uniq_same_idx)
-                    _record_selected(picked, head_src, False)
-                    continue
-            picked = pool.pop(0)
-            _record_selected(picked, head_src, head_ineligible)
-        selected.extend(pool)
-        return selected
+                # If `head` at slot `#2+` is a same-source near-duplicate echo of an already-selected
+                # hit, let an equally strong non-duplicate turn from the same source take this slot
+                # (never letting weak noise or lower-tier hits jump ahead).
+                if head_is_near_dup and len(selected) >= 2:
+                    ref_matched, ref_cov, _, head_in_and = metrics_by_id.get(
+                        head_id, (0.0, 0.0, 0.0, False)
+                    )
+                    uniq_same_idx: int | None = None
+                    for idx in range(1, len(pool)):
+                        cand = pool[idx]
+                        if _is_ineligible(cand):
+                            continue
+                        cand_src = str(cand.get("source") or "").casefold()
+                        if cand_src != head_src:
+                            continue
+                        cand_id = str(cand.get("id") or "")
+                        cand_matched, cand_cov, _, cand_in_and = metrics_by_id.get(
+                            cand_id, (0.0, 0.0, 0.0, False)
+                        )
+                        if head_in_and and not cand_in_and:
+                            continue
+                        if cand_matched + 1e-9 < ref_matched * 0.95 or cand_cov + 1e-9 < ref_cov * 0.95:
+                            continue
+                        cand_snip = "" if cand.get("content_quality") == "title_only" else str(cand.get("snippet") or "")
+                        cand_sh = cls._snippet_near_dup_shingles(cand_snip)
+                        if cand_sh and any(
+                            cls._is_near_dup_shingles(cand_sh, prev_sh)
+                            for prev_sh in selected_shingles_by_src.get(head_src, ())
+                        ):
+                            continue
+                        uniq_same_idx = idx
+                        break
+                    if uniq_same_idx is not None:
+                        picked = pool.pop(uniq_same_idx)
+                        _record_selected(picked, head_src, False)
+                        continue
+                picked = pool.pop(0)
+                _record_selected(picked, head_src, head_ineligible)
+            selected.extend(pool)
+            candidates = selected
+
+        if need_intra:
+            candidates = cls._interleave_intra_channel_clusters(
+                candidates,
+                metrics_by_id=metrics_by_id,
+                best_matched=best_matched,
+                is_ineligible=_is_ineligible,
+                voice_ids=voice_ids,
+                window=eff_win,
+                intra_crowd_threshold=intra_thresh,
+                max_promotions=max_intra_promotions,
+            )
+        return candidates
 
     @staticmethod
     def _diversify_pack_raw_by_source(
@@ -14960,8 +15813,29 @@ class HubStore:
             blob_sha_by_id=blob_sha_by_id,
             use_snippet_prefix=True,
             demote_soft_dupes=True,
-            protected_ids=(and_raw_ids or set()) | (voice_window_ids or set()),
+            protected_ids=voice_window_ids or set(),
+            cross_source_protected_ids=and_raw_ids or set(),
         )
+        # Never waste pack raw_evidence slots repeating identical-URL `browser` `search_query` clones
+        # once the highest-ranked representative of that canonical search URL is already kept.
+        seen_search_urls: set[str] = set()
+        deduped_search_snips: list[dict[str, Any]] = []
+        for rec in raw_snippets:
+            if (
+                str(rec.get("source") or "").strip().casefold() == "browser"
+                and str(rec.get("kind") or "").strip().casefold() == "search_query"
+            ):
+                s_url = cls._normalize_browser_dedup_url(
+                    rec.get("locator"),
+                    text=rec.get("snippet") or rec.get("body_text") or "",
+                    kind="search_query",
+                )
+                if s_url:
+                    if s_url in seen_search_urls:
+                        continue
+                    seen_search_urls.add(s_url)
+            deduped_search_snips.append(rec)
+        raw_snippets = deduped_search_snips
         targets_tool = query_targets_tool_trace(query)
         tool_ids = tool_trace_raw_ids or set()
         full_map = full_text_by_id or {}
@@ -15149,7 +16023,7 @@ class HubStore:
         }
         pack_div_window = 6 if len(distinct_non_low_srcs) >= 2 else 4
         pack_max_promos = 2 if len(distinct_non_low_srcs) >= 3 else 1
-        return cls._diversify_pack_raw_by_source(
+        diversified = cls._diversify_pack_raw_by_source(
             ranked,
             score_by_id=score_by_id,
             voice_window_ids=voice_ids,
@@ -15159,6 +16033,30 @@ class HubStore:
             protected_ids=mmr_promoted,
             max_total_promotions=pack_max_promos,
         )
+        if len(diversified) >= 4:
+            pack_metrics_by_id = {
+                rid: (float(item[1]), float(item[2]), float(item[3]), bool(item[4]))
+                for rid, item in score_by_id.items()
+            }
+
+            def _is_pack_ineligible(rec: dict[str, Any]) -> bool:
+                rid = str(rec.get("id") or "")
+                if rid in low_sig_ids or is_low_signal_browser_record(rec):
+                    return True
+                return bool(not targets_tool and _is_mech_tool(rec))
+
+            diversified = cls._interleave_intra_channel_clusters(
+                diversified,
+                metrics_by_id=pack_metrics_by_id,
+                best_matched=best_matched,
+                is_ineligible=_is_pack_ineligible,
+                voice_ids=voice_ids,
+                protected_ids=mmr_promoted,
+                window=min(10, len(diversified)),
+                intra_crowd_threshold=3,
+                max_promotions=3,
+            )
+        return diversified
 
     @staticmethod
     def _adjacent_chat_followup_sql(*, at_ms: int, has_project: bool = False) -> str:
@@ -17170,6 +18068,7 @@ class HubStore:
         seen_pack_hard: set[tuple[Any, ...]] = set()
         seen_pack_soft: set[tuple[Any, ...]] = set()
         seen_pack_sources: set[str] = set()
+        seen_pack_ai_titles: Counter[tuple[str, str]] = Counter()
         title_only_ids = {
             r["id"] for r in raw_hits if agent and r.get("source") == "browser"
             and r.get("kind") in ("page_visit", "page_read") and browser_discovery.signal(r) == 1
@@ -17294,10 +18193,18 @@ class HubStore:
                     blob_sha=blob_sha,
                     text=snip_for_dedup,
                     use_snippet_prefix=True,
+                    locator=r.get("locator"),
+                    kind=r.get("kind"),
                 )
                 if hkeys and any(k in seen_pack_hard for k in hkeys):
                     continue
-                matched_soft = bool(skeys and any(k in seen_pack_soft for k in skeys))
+                ai_title_norm = self._dedup_norm_title(eff_title) if r_src == "ai_chat" else ""
+                is_ai_title_capped = bool(
+                    ai_title_norm and seen_pack_ai_titles[(r_src, ai_title_norm)] >= 2
+                )
+                matched_soft = bool(
+                    (skeys and any(k in seen_pack_soft for k in skeys)) or is_ai_title_capped
+                )
                 keep_cross_src_and = bool(
                     matched_soft
                     and (
@@ -17307,9 +18214,12 @@ class HubStore:
                 )
                 is_pack_soft_dup = matched_soft and not keep_cross_src_and
                 seen_pack_hard.update(hkeys)
-                seen_pack_soft.update(skeys)
-                if not is_pack_soft_dup and r_src:
-                    seen_pack_sources.add(r_src)
+                if not is_pack_soft_dup:
+                    seen_pack_soft.update(skeys)
+                    if r_src:
+                        seen_pack_sources.add(r_src)
+                    if ai_title_norm:
+                        seen_pack_ai_titles[(r_src, ai_title_norm)] += 1
             compact_r: dict[str, Any] = {
                 "id": r["id"],
                 "source": r["source"],
@@ -17359,7 +18269,7 @@ class HubStore:
             pack_candidates.append(compact_r)
         if pack_soft_dupes:
             pack_candidates.extend(pack_soft_dupes)
-        if agent and not sources and query.strip() and len(pack_candidates) > 4:
+        if agent and not sources and query.strip() and len(pack_candidates) >= 4:
             pack_candidates = self._rebalance_crowded_pack_candidates(
                 pack_candidates,
                 query=query,

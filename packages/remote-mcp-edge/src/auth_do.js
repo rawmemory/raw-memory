@@ -20,14 +20,24 @@ const CSRF_TTL_MS = 30 * 60 * 1000;
 const SIGNIN_WINDOW_MS = 15 * 60 * 1000;
 const SIGNIN_MAX_FAILURES = 10;
 const SIGNIN_MAX_IP_FAILURES = 30;
+const SIGNIN_EMAIL_BACKOFF_START = 15;
+const SIGNIN_MAX_EMAIL_FAILURES = 30;
+const SIGNIN_BACKOFF_BASE_MS = 1000;
+const SIGNIN_BACKOFF_MAX_MS = 60 * 1000;
+const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
+const SIGNUP_MAX_PER_IP = 5;
+const DCR_WINDOW_MS = 60 * 60 * 1000;
+const DCR_MAX_PER_IP = 10;
 const OAUTH_CLIENT_STALE_MS = 90 * 24 * 60 * 60 * 1000;
 const MAX_OAUTH_CLIENTS = 5000;
 const MAX_REDIRECT_URIS = 10;
+const DUMMY_PASSWORD_HASH =
+  "pbkdf2_sha256$100000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
   });
 }
 
@@ -106,6 +116,18 @@ export class McpAuthStore {
         client_ip TEXT NOT NULL DEFAULT '',
         attempted_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS rate_limits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL,
+        bucket_key TEXT NOT NULL,
+        attempted_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_rate_limits_lookup
+        ON rate_limits (scope, bucket_key, attempted_at);
+      CREATE INDEX IF NOT EXISTS idx_login_failures_email_time
+        ON login_failures (email, attempted_at);
+      CREATE INDEX IF NOT EXISTS idx_login_failures_ip_time
+        ON login_failures (client_ip, attempted_at);
     `);
     // Handle upgrades of existing DO storage tables safely
     try {
@@ -132,6 +154,8 @@ export class McpAuthStore {
     this.sql.exec("DELETE FROM sessions WHERE expires_at < ?", now);
     this.sql.exec("DELETE FROM tokens WHERE expires_at < ?", now);
     this.sql.exec("DELETE FROM login_failures WHERE attempted_at < ?", now - SIGNIN_WINDOW_MS);
+    this.sql.exec("DELETE FROM rate_limits WHERE scope = 'signup' AND attempted_at < ?", now - SIGNUP_WINDOW_MS);
+    this.sql.exec("DELETE FROM rate_limits WHERE scope = 'dcr' AND attempted_at < ?", now - DCR_WINDOW_MS);
     const clientCutoffSec = Math.floor((now - OAUTH_CLIENT_STALE_MS) / 1000);
     this.sql.exec(
       `DELETE FROM oauth_clients
@@ -141,6 +165,74 @@ export class McpAuthStore {
          AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_requests)`,
       clientCutoffSec,
     );
+  }
+
+  _consumeIpRateLimit(scope, clientIp, maxAttempts, windowMs, now) {
+    const bucketKey = clientIp || "unknown";
+    const cutoff = now - windowMs;
+    this.sql.exec("DELETE FROM rate_limits WHERE scope = ? AND attempted_at < ?", scope, cutoff);
+    const row = this._one(
+      "SELECT COUNT(*) AS cnt, MIN(attempted_at) AS oldest FROM rate_limits WHERE scope = ? AND bucket_key = ? AND attempted_at >= ?",
+      scope,
+      bucketKey,
+      cutoff,
+    );
+    const count = Number(row?.cnt || 0);
+    if (count >= maxAttempts) {
+      const oldest = Number(row?.oldest || now);
+      const retryAfter = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      return { allowed: false, retryAfter };
+    }
+    this.sql.exec(
+      "INSERT INTO rate_limits (scope, bucket_key, attempted_at) VALUES (?, ?, ?)",
+      scope,
+      bucketKey,
+      now,
+    );
+    return { allowed: true, retryAfter: 0 };
+  }
+
+  async _verifyClientAuth(client, clientSecret, providedAuthMethod) {
+    const expectedMethod = client ? String(client.token_endpoint_auth_method || "none") : "none";
+    const actualMethod = providedAuthMethod || (clientSecret ? "client_secret_post" : "none");
+
+    if (expectedMethod === "none") {
+      if (actualMethod !== "none" || clientSecret) {
+        return json(
+          {
+            error: "invalid_client",
+            error_description:
+              "Public client registered with token_endpoint_auth_method 'none' must not send client authentication credentials.",
+          },
+          401,
+        );
+      }
+      return null;
+    }
+
+    if (expectedMethod !== "client_secret_basic" && expectedMethod !== "client_secret_post") {
+      return json(
+        { error: "invalid_client", error_description: "Unsupported registered client authentication method." },
+        401,
+      );
+    }
+
+    if (actualMethod !== expectedMethod) {
+      return json(
+        { error: "invalid_client", error_description: `Client must authenticate using ${expectedMethod}.` },
+        401,
+      );
+    }
+
+    if (!clientSecret) {
+      return json({ error: "invalid_client", error_description: "Missing client_secret." }, 401);
+    }
+
+    const providedHash = await sha256Hex(clientSecret);
+    if (!(await timingSafeEqual(providedHash, String(client.client_secret_hash || "")))) {
+      return json({ error: "invalid_client", error_description: "Invalid client_secret." }, 401);
+    }
+    return null;
   }
 
   async fetch(request) {
@@ -212,7 +304,7 @@ export class McpAuthStore {
         !row ||
         row.used_at !== null ||
         Number(row.expires_at) < now ||
-        !timingSafeEqual(String(row.csrf_cookie_hash || ""), cookieHash)
+        !(await timingSafeEqual(String(row.csrf_cookie_hash || ""), cookieHash))
       ) {
         return json({ valid: false }, 400);
       }
@@ -262,6 +354,22 @@ export class McpAuthStore {
     if (url.pathname === "/users/signup" && request.method === "POST") {
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
+      const clientIp = String(body.client_ip || "").trim().slice(0, 128);
+      const now = Date.now();
+      const rate = this._consumeIpRateLimit(
+        "signup",
+        clientIp,
+        SIGNUP_MAX_PER_IP,
+        SIGNUP_WINDOW_MS,
+        now,
+      );
+      if (!rate.allowed) {
+        return json(
+          { error: "Too many sign-up attempts. Please wait and try again." },
+          429,
+          { "retry-after": String(rate.retryAfter) },
+        );
+      }
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return json({ error: "Please enter a valid email address." }, 400);
       }
@@ -316,11 +424,46 @@ export class McpAuthStore {
           return json({ error: "Too many failed sign-in attempts. Please wait 15 minutes and try again." }, 429);
         }
       }
+      if (email) {
+        const emailFailRow = this._one(
+          "SELECT COUNT(*) AS cnt, MAX(attempted_at) AS last_at, MIN(attempted_at) AS oldest_at FROM login_failures WHERE email = ? AND attempted_at >= ?",
+          email,
+          now - SIGNIN_WINDOW_MS,
+        );
+        const emailFailures = Number(emailFailRow?.cnt || 0);
+        if (emailFailures >= SIGNIN_MAX_EMAIL_FAILURES) {
+          const oldest = Number(emailFailRow?.oldest_at || now);
+          const retryAfter = Math.max(1, Math.ceil((oldest + SIGNIN_WINDOW_MS - now) / 1000));
+          return json(
+            { error: "Too many failed sign-in attempts for this account. Please wait 15 minutes and try again." },
+            429,
+            { "retry-after": String(retryAfter) },
+          );
+        }
+        if (emailFailures >= SIGNIN_EMAIL_BACKOFF_START) {
+          const lastAt = Number(emailFailRow?.last_at || 0);
+          const exponent = Math.min(10, emailFailures - SIGNIN_EMAIL_BACKOFF_START);
+          const backoffMs = Math.min(SIGNIN_BACKOFF_MAX_MS, SIGNIN_BACKOFF_BASE_MS * (2 ** exponent));
+          const remainingMs = lastAt + backoffMs - now;
+          if (remainingMs > 0) {
+            const retryAfter = Math.max(1, Math.ceil(remainingMs / 1000));
+            return json(
+              { error: "Too many failed sign-in attempts for this account. Please wait and try again." },
+              429,
+              { "retry-after": String(retryAfter) },
+            );
+          }
+        }
+      }
       const row = this._one(
         "SELECT id, email, password_hash FROM users WHERE email = ?",
         email,
       );
-      if (!row || !(await verifyPassword(password, String(row.password_hash)))) {
+      const passwordValid = await verifyPassword(
+        password,
+        row ? String(row.password_hash) : DUMMY_PASSWORD_HASH,
+      );
+      if (!row || !passwordValid) {
         if (email || clientIp) {
           this.sql.exec(
             "INSERT INTO login_failures (email, client_ip, attempted_at) VALUES (?, ?, ?)",
@@ -405,6 +548,19 @@ export class McpAuthStore {
     }
 
     if (url.pathname === "/clients/register" && request.method === "POST") {
+      const clientIp = String(body.client_ip || "").trim().slice(0, 128);
+      const nowMs = Date.now();
+      const rate = this._consumeIpRateLimit("dcr", clientIp, DCR_MAX_PER_IP, DCR_WINDOW_MS, nowMs);
+      if (!rate.allowed) {
+        return json(
+          {
+            error: "too_many_requests",
+            error_description: "Too many client registration attempts. Please try again later.",
+          },
+          429,
+          { "retry-after": String(rate.retryAfter) },
+        );
+      }
       const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
       if (
         uris.length === 0 ||
@@ -424,7 +580,6 @@ export class McpAuthStore {
       )
         ? body.token_endpoint_auth_method
         : "none";
-      const nowMs = Date.now();
       this._pruneExpired(nowMs);
       const countRow = this._one("SELECT COUNT(*) AS cnt FROM oauth_clients");
       if (Number(countRow?.cnt || 0) >= MAX_OAUTH_CLIENTS) {
@@ -544,15 +699,12 @@ export class McpAuthStore {
         "SELECT token_endpoint_auth_method, client_secret_hash FROM oauth_clients WHERE client_id = ?",
         clientId,
       );
-      if (client && String(client.token_endpoint_auth_method) !== "none") {
-        if (!clientSecret) {
-          return json({ error: "invalid_client", error_description: "Missing client_secret." }, 401);
-        }
-        const providedHash = await sha256Hex(clientSecret);
-        if (!timingSafeEqual(providedHash, String(client.client_secret_hash || ""))) {
-          return json({ error: "invalid_client", error_description: "Invalid client_secret." }, 401);
-        }
-      }
+      const clientAuthErr = await this._verifyClientAuth(
+        client,
+        clientSecret,
+        body.token_endpoint_auth_method ? String(body.token_endpoint_auth_method) : "",
+      );
+      if (clientAuthErr) return clientAuthErr;
 
       const pkceOk = await verifyPkceS256(codeVerifier, String(row.code_challenge || ""));
       if (!pkceOk) {
@@ -634,15 +786,12 @@ export class McpAuthStore {
         "SELECT token_endpoint_auth_method, client_secret_hash FROM oauth_clients WHERE client_id = ?",
         String(row.client_id),
       );
-      if (client && String(client.token_endpoint_auth_method) !== "none") {
-        if (!clientSecret) {
-          return json({ error: "invalid_client", error_description: "Missing client_secret." }, 401);
-        }
-        const providedHash = await sha256Hex(clientSecret);
-        if (!timingSafeEqual(providedHash, String(client.client_secret_hash || ""))) {
-          return json({ error: "invalid_client", error_description: "Invalid client_secret." }, 401);
-        }
-      }
+      const clientAuthErr = await this._verifyClientAuth(
+        client,
+        clientSecret,
+        body.token_endpoint_auth_method ? String(body.token_endpoint_auth_method) : "",
+      );
+      if (clientAuthErr) return clientAuthErr;
 
       // Atomic conditional single-use refresh token rotation prevents concurrent replay.
       const rotated = this.sql

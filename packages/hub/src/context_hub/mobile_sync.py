@@ -274,15 +274,7 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             report.update(snapshot)
             report["ok"] = previously_ok and snapshot["ok"]
         return report
-    except (
-        OSError,
-        HubStoreError,
-        sqlite3.Error,
-        ValueError,
-        TypeError,
-        RuntimeError,
-        KeyError,
-    ) as exc:
+    except Exception as exc:
         return _safe_error_payload(exc)
     finally:
         if lock.acquired:

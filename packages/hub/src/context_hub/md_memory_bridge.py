@@ -17,11 +17,13 @@ Design guarantees:
 from __future__ import annotations
 
 import contextlib
+import datetime
 import hashlib
 import json
 import logging
 import re
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from typing import Any
 from .curation_safety import review_bound_sources
 from .evidence_visibility import (
     _visible_evidence_ids,
+    citation_reason_sql,
     evidence_sql,
     has_private_evidence,
     lookup_only_ids,
@@ -45,6 +48,8 @@ from .md_memory import (
     MarkdownMemoryStore,
     _assert_no_raw_ev_ids,
     _assert_no_secrets,
+    _dedupe_norm,
+    _extract_markdown_section_bullets,
     _format_bullet_body,
     _is_expired_date,
     _load_user_profile_from_conn,
@@ -54,6 +59,8 @@ from .md_memory import (
     _now_iso,
     _one_line,
     _render_card_markdown,
+    _render_project_readme_body,
+    _render_user_profile_body,
     _safe_project_slug,
     _sanitize_migrated_text,
     _sha256_text,
@@ -1199,15 +1206,36 @@ def _map_sqlite_memory_kind(raw_kind: str | None) -> str:
     return mapped if mapped in VALID_KINDS else "fact"
 
 
+_BOLD_SPAN_RE = re.compile(r"\*\*(.+?)\*\*")
+
+
+def _parse_iso_to_ms(raw: str | None) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return int(dt.timestamp() * 1000)
+
+
 def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
     """Mirror active SQLite L3 memories/decisions/profiles & retractions into `<data_dir>/memory/`.
 
     Guarantees:
     - Idempotent by source ID (`mem_*`, `dec_*`, `user/profile.md`, `projects/<slug>/README.md`).
-    - Preserves external on-disk user edits (manifest `sha256` check) and user archives/deletes.
+    - Preserves external on-disk user edits (manifest `sha256` / `manual_edited` check) and user archives/deletes.
     - Never mirrors `local_only`, `needs_review`, expired, decayed, retracted, or withdrawn items.
     - Propagates SQLite deletions, expiries, decays, retractions, supersessions, and privacy
-      downgrades into `<data_dir>/memory/archive/` (scrubbing body on privacy restriction).
+      downgrades for both `active` and `needs_review` cards into `<data_dir>/memory/archive/`
+      (scrubbing body on privacy restriction).
+    - Preserves pre-migration project memories/decisions folded into `projects/<slug>/README.md`
+      without re-materializing duplicate standalone `.md` files, and renders project READMEs
+      losslessly with all rich sections (`Metadata`, `Active Decisions`, `Standing Rules & Workflows`,
+      `Technical Notes`, `Live Verification Pointers`).
     - Fails closed on corrupt/symlinked manifest without mutating disk.
     """
     if store.read_only or store.in_memory or not is_markdown_memory_active(store.data_dir):
@@ -1216,13 +1244,13 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
     ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
     # Fail-closed manifest probe BEFORE querying SQLite so corrupt manifests never get touched.
     pre_manifest = ms.load_manifest()
-    pre_active_cards = [
+    pre_tracked_cards = [
         c
         for c in ms._scan_all_cards(include_archived=False, manifest=pre_manifest)
-        if c.status == "active" and not c.rel_path.startswith(f"{ARCHIVE_DIR}/")
+        if c.status in {"active", "needs_review"} and not c.rel_path.startswith(f"{ARCHIVE_DIR}/")
     ]
-    tracked_mem_ids = [c.id for c in pre_active_cards if c.id.startswith("mem_")]
-    tracked_dec_ids = [c.id for c in pre_active_cards if c.id.startswith("dec_")]
+    tracked_mem_ids = [c.id for c in pre_tracked_cards if c.id.startswith("mem_")]
+    tracked_dec_ids = [c.id for c in pre_tracked_cards if c.id.startswith("dec_")]
 
     now = now_ms()
     active_memories: list[dict[str, Any]] = []
@@ -1274,10 +1302,18 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 else "'' AS decay_reason"
             )
             exp_sel = "expires_at" if "expires_at" in m_cols else "NULL AS expires_at"
+            mem_reason_sql = citation_reason_sql(now, dialogue_fact_owner="memories")
+            mem_ev_visible_sql = (
+                "(EXISTS (SELECT 1 FROM memory_evidence citation WHERE citation.memory_id=memories.id) "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM memory_evidence citation "
+                "LEFT JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0 "
+                f"WHERE citation.memory_id=memories.id AND ({mem_reason_sql})!=0))"
+            )
             for r in conn.execute(
                 f"""SELECT id, deleted, needs_review, privacy_tier, revision,
                            {decayed_sel}, {decay_reason_sel}, {exp_sel},
-                           CASE WHEN {evidence_sql('memory', at_ms=now)} THEN 1 ELSE 0 END AS visible
+                           CASE WHEN {mem_ev_visible_sql} THEN 1 ELSE 0 END AS visible
                     FROM memories
                     WHERE id IN (SELECT value FROM json_each(?))""",
                 (json.dumps(sorted(set(tracked_mem_ids))),),
@@ -1294,9 +1330,17 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 }
 
         if tracked_dec_ids:
+            dec_reason_sql = citation_reason_sql(now)
+            dec_ev_visible_sql = (
+                "(EXISTS (SELECT 1 FROM decision_evidence citation WHERE citation.decision_id=decisions.id) "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM decision_evidence citation "
+                "LEFT JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0 "
+                f"WHERE citation.decision_id=decisions.id AND ({dec_reason_sql})!=0))"
+            )
             for r in conn.execute(
                 f"""SELECT id, status, superseded_by, privacy_tier, revision,
-                           CASE WHEN {evidence_sql('decision', at_ms=now)} THEN 1 ELSE 0 END AS visible
+                           CASE WHEN {dec_ev_visible_sql} THEN 1 ELSE 0 END AS visible
                     FROM decisions
                     WHERE id IN (SELECT value FROM json_each(?))""",
                 (json.dumps(sorted(set(tracked_dec_ids))),),
@@ -1322,10 +1366,12 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
         cards_by_id: dict[str, MarkdownCard] = {c.id: c for c in all_cards}
         cards_by_rel: dict[str, MarkdownCard] = {c.rel_path: c for c in all_cards}
         deleted_ids: set[str] = set(manifest.get("deleted_ids") or [])
+        migrated_deduped_ids: set[str] = set(manifest.get("migrated_deduped_ids") or [])
 
-        # 1. Propagate SQLite deletions, retractions, supersessions, expiries & privacy downgrades.
+        # 1. Propagate SQLite deletions, retractions, supersessions, expiries & privacy downgrades
+        #    for BOTH active AND needs_review cards.
         for card in list(all_cards):
-            if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
+            if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status not in {"active", "needs_review"}:
                 continue
             if card.id in sql_mem_states:
                 st = sql_mem_states[card.id]
@@ -1343,9 +1389,9 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                     is_ttl = st["decay_reason"] == "ttl_expired" or (
                         st["expires_at"] is not None and int(st["expires_at"]) <= now
                     )
-                    new_status = "expired" if is_ttl else "archived"
+                    new_status = "archived"
                     reason = "TTL expired" if is_ttl else "Decayed by lifecycle sweep"
-                elif st["needs_review"]:
+                elif st["needs_review"] and card.status != "needs_review":
                     new_status = "archived"
                     reason = "Returned to review"
                 if new_status is not None:
@@ -1400,6 +1446,158 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                     touched.append(moved.rel_path)
                     manifest_dirty = True
 
+        # Index existing project README hubs (active & archived) to identify pre-migration folded
+        # project memories/decisions without re-materializing duplicate standalone `.md` files.
+        proj_cards_by_slug: dict[str, MarkdownCard] = {}
+        for c in cards_by_id.values():
+            if c.kind != "project":
+                continue
+            slug = _migrate_project_slug(c.project)
+            if not slug and c.id.startswith("proj_"):
+                slug = _migrate_project_slug(c.id[len("proj_") :])
+            if not slug:
+                continue
+            prev_c = proj_cards_by_slug.get(slug)
+            if prev_c is None or (
+                prev_c.rel_path.startswith(f"{ARCHIVE_DIR}/") and not c.rel_path.startswith(f"{ARCHIVE_DIR}/")
+            ):
+                proj_cards_by_slug[slug] = c
+
+        explicit_folded_mem_ids: set[str] = set()
+        explicit_folded_dec_ids: set[str] = set()
+        proj_has_explicit_mem_fold: set[str] = set()
+        proj_has_explicit_dec_fold: set[str] = set()
+        proj_bold_norms: dict[str, set[str]] = {}
+        proj_body_norms: dict[str, str] = {}
+        for slug, pcard in proj_cards_by_slug.items():
+            pent = (manifest.get("entries") or {}).get(pcard.rel_path) or {}
+            if isinstance(pent.get("folded_memory_ids"), list):
+                proj_has_explicit_mem_fold.add(slug)
+                explicit_folded_mem_ids.update(
+                    str(x).strip() for x in pent["folded_memory_ids"] if isinstance(x, str) and x.strip()
+                )
+            if isinstance(pent.get("folded_decision_ids"), list):
+                proj_has_explicit_dec_fold.add(slug)
+                explicit_folded_dec_ids.update(
+                    str(x).strip() for x in pent["folded_decision_ids"] if isinstance(x, str) and x.strip()
+                )
+            if not pcard.rel_path.startswith(f"{ARCHIVE_DIR}/") and pcard.status == "active":
+                proj_bold_norms[slug] = {
+                    _dedupe_norm(m.group(1))
+                    for m in _BOLD_SPAN_RE.finditer(pcard.body or "")
+                    if _dedupe_norm(m.group(1))
+                }
+                proj_body_norms[slug] = _dedupe_norm(pcard.body or "")
+
+        migration_cutoff_ms: int | None = None
+        raw_mig_ms = manifest.get("migrated_at_ms")
+        if isinstance(raw_mig_ms, (int, float)) and not isinstance(raw_mig_ms, bool) and int(raw_mig_ms) > 0:
+            migration_cutoff_ms = int(raw_mig_ms)
+        else:
+            mig_ts_candidates = [
+                ts
+                for c in all_cards
+                if c.author == "migrated"
+                for ts in (_parse_iso_to_ms(c.updated_at),)
+                if ts is not None
+            ]
+            if mig_ts_candidates:
+                migration_cutoff_ms = min(mig_ts_candidates)
+
+        folded_mems_by_proj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        folded_decs_by_proj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        discovered_folded_mems: dict[str, list[str]] = defaultdict(list)
+        discovered_folded_decs: dict[str, list[str]] = defaultdict(list)
+
+        def _is_folded_project_memory(
+            mem: dict[str, Any],
+            pslug: str | None,
+            clean_title: str,
+            clean_body: str,
+            evs: list[str],
+        ) -> bool:
+            mid = str(mem["id"])
+            if mid in cards_by_id:
+                return False
+            if mid in migrated_deduped_ids:
+                return True
+            if mid in explicit_folded_mem_ids:
+                if pslug:
+                    folded_mems_by_proj[pslug].append(mem)
+                return True
+            if not pslug or pslug not in proj_cards_by_slug:
+                return False
+            pcard = proj_cards_by_slug[pslug]
+            proj_evs = set(pcard.evidence_ids or [])
+            is_active_proj = not pcard.rel_path.startswith(f"{ARCHIVE_DIR}/") and pcard.status == "active"
+            if is_active_proj:
+                t_norm = _dedupe_norm(clean_title)
+                b_norm = _dedupe_norm(clean_body)[:60]
+                title_hit = bool(
+                    (clean_title and f"**{clean_title}**" in (pcard.body or ""))
+                    or (t_norm and t_norm in proj_bold_norms.get(pslug, set()))
+                )
+                if title_hit and (
+                    not evs
+                    or set(evs).issubset(proj_evs)
+                    or (b_norm and b_norm in proj_body_norms.get(pslug, ""))
+                ):
+                    folded_mems_by_proj[pslug].append(mem)
+                    discovered_folded_mems[pslug].append(mid)
+                    return True
+                return False
+            if pslug not in proj_has_explicit_mem_fold and migration_cutoff_ms is not None:
+                created_ms = int(mem.get("created_at") or mem.get("updated_at") or 0)
+                if evs and set(evs).issubset(proj_evs) and 0 < created_ms <= migration_cutoff_ms + 5_000:
+                    discovered_folded_mems[pslug].append(mid)
+                    return True
+            return False
+
+        def _is_folded_project_decision(
+            dec: dict[str, Any],
+            pslug: str | None,
+            clean_topic: str,
+            clean_stmt: str,
+            evs: list[str],
+        ) -> bool:
+            did = str(dec["id"])
+            if did in cards_by_id:
+                return False
+            if did in migrated_deduped_ids:
+                return True
+            if did in explicit_folded_dec_ids:
+                if pslug:
+                    folded_decs_by_proj[pslug].append(dec)
+                return True
+            if not pslug or pslug not in proj_cards_by_slug:
+                return False
+            pcard = proj_cards_by_slug[pslug]
+            proj_evs = set(pcard.evidence_ids or [])
+            is_active_proj = not pcard.rel_path.startswith(f"{ARCHIVE_DIR}/") and pcard.status == "active"
+            if is_active_proj:
+                t_norm = _dedupe_norm(clean_topic)
+                s_norm = _dedupe_norm(clean_stmt)
+                body_norm = proj_body_norms.get(pslug, "")
+                topic_hit = bool(
+                    (clean_topic and f"**{clean_topic}**" in (pcard.body or ""))
+                    or (t_norm and t_norm in proj_bold_norms.get(pslug, set()))
+                )
+                stmt_hit = bool(len(s_norm) >= 20 and s_norm[:80] in body_norm)
+                if stmt_hit or (
+                    topic_hit
+                    and (not evs or set(evs).issubset(proj_evs) or (s_norm[:40] and s_norm[:40] in body_norm))
+                ):
+                    folded_decs_by_proj[pslug].append(dec)
+                    discovered_folded_decs[pslug].append(did)
+                    return True
+                return False
+            if pslug not in proj_has_explicit_dec_fold and migration_cutoff_ms is not None:
+                created_ms = int(dec.get("created_at") or dec.get("valid_at") or 0)
+                if evs and set(evs).issubset(proj_evs) and 0 < created_ms <= migration_cutoff_ms + 5_000:
+                    discovered_folded_decs[pslug].append(did)
+                    return True
+            return False
+
         def _write_mirrored_card(
             *,
             card_id: str,
@@ -1416,6 +1614,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             preload_in_toc: bool,
             sqlite_rev: int,
             explicit_rel_path: str | None = None,
+            summary_override: str | None = None,
             extra_meta: dict[str, Any] | None = None,
         ) -> None:
             nonlocal manifest_dirty
@@ -1435,14 +1634,36 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                     ):
                         return
                 else:
-                    # Preserve non-mirrored user files and externally edited mirrored files.
-                    if explicit_rel_path is not None and entry.get("sqlite_mirror") is not True:
-                        return
+                    is_mirror = entry.get("sqlite_mirror") is True
+                    is_manual = entry.get("manual_edited") is True
                     recorded_sha = entry.get("sqlite_mirror_sha256") or entry.get("sha256")
-                    if recorded_sha and existing.sha256 != recorded_sha:
+                    if is_manual or (recorded_sha and existing.sha256 != recorded_sha):
                         return
+                    if explicit_rel_path is not None and not is_mirror:
+                        # Safely unlock unmodified pre-fix migrated `user/profile.md` &
+                        # `projects/<slug>/README.md` while strictly protecting external/manual edits.
+                        migrated_profile_ok = (
+                            existing.has_frontmatter
+                            and existing.id == card_id
+                            and bool(entry.get("sha256"))
+                            and existing.sha256 == entry.get("sha256")
+                            and (
+                                (kind == "project" and existing.author == "migrated")
+                                or (
+                                    kind == "user_profile"
+                                    and card_id == "user_profile"
+                                    and (
+                                        existing.author in {"migrated", "autodream"}
+                                        or existing.body.startswith("# User Profile\n")
+                                    )
+                                )
+                            )
+                        )
+                        if not migrated_profile_ok:
+                            return
                     if (
-                        entry.get("sqlite_mirror") is True
+                        is_mirror
+                        and existing.status == "active"
                         and int(entry.get("sqlite_revision") or 0) == sqlite_rev
                         and bool(entry.get("preload_in_toc", True)) == bool(preload_in_toc)
                     ):
@@ -1461,6 +1682,11 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             norm_scope = "project" if norm_proj else "global"
             eff_tier = "redacted" if privacy_tier == "redacted" else "shareable"
             eff_evs = list(dict.fromkeys(str(e).strip() for e in evidence_ids if str(e).strip()))
+            eff_summary = (
+                _one_line(_sanitize_migrated_text(summary_override), 110)
+                if summary_override
+                else _one_line(clean_body.splitlines()[0], 110)
+            )
 
             if (
                 existing is not None
@@ -1482,6 +1708,33 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             except ValueError:
                 return
 
+            # Avoid unnecessary disk churn when existing active card already matches rendered content.
+            if (
+                existing is not None
+                and existing.rel_path == target_rel
+                and existing.status == "active"
+                and existing.id == card_id
+                and existing.title == clean_title[:200]
+                and existing.body == clean_body
+                and existing.summary == eff_summary
+                and set(existing.evidence_ids) == set(eff_evs)
+                and existing.privacy_tier == eff_tier
+                and existing.tags == clean_tags
+                and bool(existing.preload_in_toc) == bool(preload_in_toc)
+            ):
+                entry = (manifest.get("entries") or {}).get(target_rel)
+                if isinstance(entry, dict):
+                    desired = {
+                        "sqlite_mirror": True,
+                        "sqlite_revision": int(sqlite_rev),
+                        "sqlite_mirror_sha256": existing.sha256,
+                        **(extra_meta or {}),
+                    }
+                    if any(entry.get(k) != v for k, v in desired.items()):
+                        entry.update(desired)
+                        manifest_dirty = True
+                return
+
             card = MarkdownCard(
                 id=card_id,
                 rel_path=target_rel,
@@ -1494,7 +1747,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 as_of=(as_of or _today_iso())[:10],
                 updated_at=_now_iso(),
                 expires_at=expires_at[:10] if expires_at else None,
-                summary=_one_line(clean_body.splitlines()[0], 110),
+                summary=eff_summary,
                 tags=clean_tags,
                 author=(author or "autodream").strip(),
                 evidence_ids=eff_evs,
@@ -1523,6 +1776,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             m_entry["sqlite_mirror"] = True
             m_entry["sqlite_revision"] = int(sqlite_rev)
             m_entry["sqlite_mirror_sha256"] = card.sha256
+            m_entry["manual_edited"] = False
             if extra_meta:
                 m_entry.update(extra_meta)
             manifest["entries"][target_rel] = m_entry
@@ -1531,9 +1785,15 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             touched.append(target_rel)
             manifest_dirty = True
 
-        # 2. Mirror active visible SQLite memories & decisions.
+        # 2. Mirror active visible SQLite memories & decisions (skipping pre-migration folded project items).
         for mem in active_memories:
             mid = str(mem["id"])
+            pslug = _migrate_project_slug(mem.get("project")) if mem.get("project") else None
+            clean_t = _sanitize_migrated_text(str(mem.get("title") or ""))
+            clean_b = _sanitize_migrated_text(str(mem.get("body") or ""))
+            evs = list(dict.fromkeys(str(e).strip() for e in (mem.get("evidence_ids") or []) if str(e).strip()))
+            if _is_folded_project_memory(mem, pslug, clean_t, clean_b, evs):
+                continue
             exp_iso = _ms_to_date(mem["expires_at"]) if mem.get("expires_at") else None
             _write_mirrored_card(
                 card_id=mid,
@@ -1545,7 +1805,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 expires_at=exp_iso,
                 tags=list(mem.get("tags") or []),
                 author=str(mem.get("curated_by") or mem.get("origin") or "autodream"),
-                evidence_ids=list(mem.get("evidence_ids") or []),
+                evidence_ids=evs,
                 privacy_tier=str(mem.get("privacy_tier") or "shareable"),
                 preload_in_toc=mid not in lookup_only,
                 sqlite_rev=int(mem.get("revision") or 1),
@@ -1553,6 +1813,12 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
 
         for dec in active_decisions:
             did = str(dec["id"])
+            pslug = _migrate_project_slug(dec.get("project")) if dec.get("project") else None
+            clean_t = _sanitize_migrated_text(str(dec.get("topic") or ""))
+            clean_s = _sanitize_migrated_text(str(dec.get("statement") or ""))
+            evs = list(dict.fromkeys(str(e).strip() for e in (dec.get("evidence_ids") or []) if str(e).strip()))
+            if _is_folded_project_decision(dec, pslug, clean_t, clean_s, evs):
+                continue
             _write_mirrored_card(
                 card_id=did,
                 raw_title=str(dec.get("topic") or ""),
@@ -1563,71 +1829,199 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 expires_at=None,
                 tags=[],
                 author=str(dec.get("curated_by") or "autodream"),
-                evidence_ids=list(dec.get("evidence_ids") or []),
+                evidence_ids=evs,
                 privacy_tier=str(dec.get("privacy_tier") or "shareable"),
                 preload_in_toc=did not in lookup_only,
                 sqlite_rev=int(dec.get("revision") or 1),
             )
 
+        # Persist newly discovered legacy folded project item IDs onto their project manifest entries.
+        for slug, new_ids in discovered_folded_mems.items():
+            pcard = proj_cards_by_slug.get(slug)
+            if pcard is None:
+                continue
+            pent = (manifest.get("entries") or {}).get(pcard.rel_path)
+            if isinstance(pent, dict):
+                merged = list(dict.fromkeys([*(pent.get("folded_memory_ids") or []), *new_ids]))
+                if pent.get("folded_memory_ids") != merged:
+                    pent["folded_memory_ids"] = merged
+                    manifest_dirty = True
+        for slug, new_ids in discovered_folded_decs.items():
+            pcard = proj_cards_by_slug.get(slug)
+            if pcard is None:
+                continue
+            pent = (manifest.get("entries") or {}).get(pcard.rel_path)
+            if isinstance(pent, dict):
+                merged = list(dict.fromkeys([*(pent.get("folded_decision_ids") or []), *new_ids]))
+                if pent.get("folded_decision_ids") != merged:
+                    pent["folded_decision_ids"] = merged
+                    manifest_dirty = True
+
         # 3. Mirror visible SQLite user_profile & project_profiles without clobbering user edits.
         if user_profile is not None:
-            traits = [
-                _sanitize_migrated_text(str(t))
-                for t in (user_profile.get("static_traits") or [])
-                if _sanitize_migrated_text(str(t))
-            ]
-            focus_lines: list[str] = []
-            for f in user_profile.get("dynamic_focus") or []:
-                if not isinstance(f, dict):
-                    continue
-                ftopic = _sanitize_migrated_text(str(f.get("topic") or f.get("summary") or ""))
-                fproj = _migrate_project_slug(f.get("project")) if f.get("project") else None
-                if ftopic:
-                    prefix = f"[{fproj}] " if fproj else ""
-                    focus_lines.append(f"- {prefix}{ftopic}")
-            body_parts: list[str] = []
-            if traits:
-                body_parts.extend(["## Standing Traits & Preferences", "", *[f"- {_format_bullet_body(t)}" for t in traits]])
-            if focus_lines:
-                if body_parts:
-                    body_parts.append("")
-                body_parts.extend(["## Current Focus", "", *focus_lines])
-            if body_parts:
-                up_body = "\n".join(body_parts).strip()
-                up_rev = int(hashlib.sha256(up_body.encode("utf-8")).hexdigest()[:8], 16)
+            up_body, up_summary = _render_user_profile_body(user_profile, at_ms=now)
+            if up_body:
+                up_evs = list(
+                    dict.fromkeys(
+                        str(e).strip() for e in (user_profile.get("evidence_ids") or []) if str(e).strip()
+                    )
+                )
+                up_rev = int(
+                    hashlib.sha256(f"{up_body}\0{up_summary}\0{','.join(up_evs)}".encode()).hexdigest()[:8],
+                    16,
+                )
+                up_as_of = (
+                    _ms_to_date(user_profile.get("updated_at"))
+                    if user_profile.get("updated_at")
+                    else _today_iso()
+                )
                 _write_mirrored_card(
-                    card_id="user_profile_self",
+                    card_id="user_profile",
                     raw_title="User Profile",
                     raw_body=up_body,
                     kind="user_profile",
                     project=None,
-                    as_of=_today_iso(),
+                    as_of=up_as_of,
                     expires_at=None,
                     tags=[],
-                    author="autodream",
-                    evidence_ids=list(user_profile.get("evidence_ids") or []),
+                    author=str(user_profile.get("updated_by") or "autodream").strip() or "autodream",
+                    evidence_ids=up_evs,
                     privacy_tier="shareable",
                     preload_in_toc=True,
                     sqlite_rev=up_rev,
                     explicit_rel_path="user/profile.md",
+                    summary_override=up_summary,
                 )
 
         for pp in project_profiles:
             pslug = _migrate_project_slug(pp.get("project"))
             if not pslug:
                 continue
+            existing_proj = cards_by_id.get(f"proj_{pslug}") or cards_by_rel.get(f"projects/{pslug}/README.md")
+            existing_proj_entry = (
+                (manifest.get("entries") or {}).get(existing_proj.rel_path) or {}
+                if existing_proj is not None
+                else {}
+            )
+            is_existing_active_proj = (
+                existing_proj is not None
+                and not existing_proj.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                and existing_proj.status == "active"
+            )
+
+            pdecs = folded_decs_by_proj.get(pslug) or []
+            pmems = folded_mems_by_proj.get(pslug) or []
+
+            dec_lines = [
+                f"**{_sanitize_migrated_text(str(d.get('topic') or 'decision'))}** "
+                f"({_ms_to_date(d.get('valid_at') or d.get('created_at'))}): "
+                f"{_format_bullet_body(_sanitize_migrated_text(str(d.get('statement') or '')))}"
+                for d in pdecs
+                if _sanitize_migrated_text(str(d.get("statement") or ""))
+            ]
+            if not dec_lines and is_existing_active_proj and not existing_proj_entry.get("folded_decision_ids"):
+                dec_lines = _extract_markdown_section_bullets(existing_proj.body, "Active Decisions")
+
+            rule_lines = [
+                f"**{_sanitize_migrated_text(str(m.get('title') or ''))}** "
+                f"({str(m.get('kind') or 'fact').strip().lower()}): "
+                f"{_format_bullet_body(_sanitize_migrated_text(str(m.get('body') or '')))}"
+                for m in pmems
+                if _sanitize_migrated_text(str(m.get("title") or ""))
+                and _sanitize_migrated_text(str(m.get("body") or ""))
+            ]
+            if not rule_lines and is_existing_active_proj and not existing_proj_entry.get("folded_memory_ids"):
+                rule_lines = _extract_markdown_section_bullets(existing_proj.body, "Standing Rules & Workflows")
+
             disp = _sanitize_migrated_text(str(pp.get("display_name") or pslug)) or pslug
-            summary = _sanitize_migrated_text(str(pp.get("summary") or "")) or f"Project workspace for {disp}."
-            p_parts = [f"# {disp}", "", summary]
+            fallback_summary = (
+                _sanitize_migrated_text(str(pdecs[0].get("statement") or ""))
+                if pdecs
+                else (
+                    _sanitize_migrated_text(str(pmems[0].get("title") or ""))
+                    if pmems
+                    else f"Project workspace for {disp}."
+                )
+            )
+            summary = _sanitize_migrated_text(str(pp.get("summary") or "")) or fallback_summary
+            parent_proj = _migrate_project_slug(pp.get("parent_project")) if pp.get("parent_project") else None
+            repos = [
+                _sanitize_migrated_text(str(r))
+                for r in (pp.get("repos") or [])
+                if _sanitize_migrated_text(str(r))
+            ]
+            domains = [
+                _sanitize_migrated_text(str(d))
+                for d in (pp.get("domains") or [])
+                if _sanitize_migrated_text(str(d))
+            ]
+            sanitized_ptrs = [
+                {
+                    "label": _sanitize_migrated_text(str(sp.get("label") or "")),
+                    "how_to_check": _sanitize_migrated_text(str(sp.get("how_to_check") or "")),
+                }
+                for sp in (pp.get("status_pointers") or [])
+                if isinstance(sp, dict) and _sanitize_migrated_text(str(sp.get("label") or ""))
+            ]
             tech = [
                 _sanitize_migrated_text(str(n))
                 for n in (pp.get("tech_notes") or [])
                 if _sanitize_migrated_text(str(n))
             ]
-            if tech:
-                p_parts.extend(["", "## Technical Notes", "", *[f"- {_format_bullet_body(n)}" for n in tech]])
-            p_body = "\n".join(p_parts).strip()
-            pp_rev = int(pp.get("updated_at") or 1)
+
+            p_body, p_summary = _render_project_readme_body(
+                project=pslug,
+                display_name=disp,
+                summary=summary,
+                parent_project=parent_proj,
+                repos=repos,
+                domains=domains,
+                status_pointers=sanitized_ptrs,
+                decisions=dec_lines,
+                rules=rule_lines,
+                tech_notes=tech,
+            )
+            ev_union = list(
+                dict.fromkeys(
+                    [
+                        *(str(e).strip() for e in (pp.get("evidence_ids") or []) if str(e).strip()),
+                        *(
+                            str(e).strip()
+                            for d in pdecs
+                            for e in (d.get("evidence_ids") or [])
+                            if str(e).strip()
+                        ),
+                        *(
+                            str(e).strip()
+                            for m in pmems
+                            for e in (m.get("evidence_ids") or [])
+                            if str(e).strip()
+                        ),
+                    ]
+                )
+            )
+            proj_tier = (
+                "redacted"
+                if any(str(x.get("privacy_tier") or "") == "redacted" for x in (*pdecs, *pmems))
+                else "shareable"
+            )
+            pp_rev = int(
+                hashlib.sha256(f"{disp}\0{p_body}\0{','.join(ev_union)}".encode()).hexdigest()[:8],
+                16,
+            )
+            proj_extra: dict[str, Any] = {}
+            if existing_proj_entry.get("folded_memory_ids") is not None or pmems:
+                proj_extra["folded_memory_ids"] = list(
+                    dict.fromkeys(
+                        [*(existing_proj_entry.get("folded_memory_ids") or []), *(str(m["id"]) for m in pmems)]
+                    )
+                )
+            if existing_proj_entry.get("folded_decision_ids") is not None or pdecs:
+                proj_extra["folded_decision_ids"] = list(
+                    dict.fromkeys(
+                        [*(existing_proj_entry.get("folded_decision_ids") or []), *(str(d["id"]) for d in pdecs)]
+                    )
+                )
             _write_mirrored_card(
                 card_id=f"proj_{pslug}",
                 raw_title=disp,
@@ -1638,11 +2032,13 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 expires_at=None,
                 tags=[],
                 author=str(pp.get("updated_by") or "autodream"),
-                evidence_ids=list(pp.get("evidence_ids") or []),
-                privacy_tier="shareable",
+                evidence_ids=ev_union,
+                privacy_tier=proj_tier,
                 preload_in_toc=True,
                 sqlite_rev=pp_rev,
                 explicit_rel_path=f"projects/{pslug}/README.md",
+                summary_override=p_summary,
+                extra_meta=proj_extra or None,
             )
 
         if manifest_dirty:

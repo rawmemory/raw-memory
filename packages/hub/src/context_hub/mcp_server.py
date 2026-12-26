@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1707,6 +1709,248 @@ def measure_mcp_profile_tokens(profile: MCPProfile = "lite") -> dict[str, int]:
         tmp_store.close()
 
 
+_DREAM_REASON_COUNT_RE = re.compile(r"(\d+)")
+_TITLE_NORM_RE = re.compile(r"[\s\-_:/·•]+")
+
+
+def _parse_card_ts_ms(raw: str | None) -> int:
+    s = (raw or "").strip()
+    if not s:
+        return 0
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def _augment_dream_status_with_markdown_cards(
+    store: HubStore,
+    dream_status: dict[str, Any],
+    *,
+    allow_local_only: bool = False,
+) -> dict[str, Any]:
+    """Augment `dream_status` stale-date & duplicate diagnostics with active Markdown-only cards.
+
+    `store.get_dream_status()` inspects only SQLite `memories`, leaving active Markdown-only
+    cards (created via `remember()`) invisible to AutoDream curation. This helper loads active,
+    visibility-checked Markdown cards via `MarkdownMemoryStore` / `load_active_markdown_cards`
+    that are not already tracked in active SQLite `memories`/`decisions` and merges any newly
+    detected relative-time or duplicate candidates cleanly without double-counting.
+    """
+    from .md_memory_bridge import is_markdown_memory_active, load_active_markdown_cards
+    from .models import now_ms as _now_ms
+    from .project_resolver import normalize_project_slug
+
+    if not is_markdown_memory_active(store.data_dir):
+        return dream_status
+
+    now_ts = _now_ms()
+    with store._tx(False) as conn:
+        md_cards = load_active_markdown_cards(
+            store.data_dir,
+            allow_local_only=allow_local_only,
+            conn=conn,
+        )
+        cand_cards = [
+            c
+            for c in md_cards
+            if c.kind not in {"user_profile", "project"} and c.rel_path != "user/profile.md"
+        ]
+        if not cand_cards:
+            return dream_status
+
+        cand_ids_json = json.dumps([c.id for c in cand_cards])
+        m_cols = store._memory_columns(conn)
+        mem_where = ["deleted = 0", "needs_review = 0", "id IN (SELECT value FROM json_each(?))"]
+        mem_params: list[Any] = [cand_ids_json]
+        if "decayed" in m_cols:
+            mem_where.append("COALESCE(decayed, 0) = 0")
+        if "expires_at" in m_cols:
+            mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+            mem_params.append(now_ts)
+        sql_mem_ids = {
+            str(row[0])
+            for row in conn.execute(
+                f"SELECT id FROM memories WHERE {' AND '.join(mem_where)}",
+                mem_params,
+            ).fetchall()
+        }
+        sql_dec_ids = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT id FROM decisions WHERE status = 'active' AND id IN (SELECT value FROM json_each(?))",
+                (cand_ids_json,),
+            ).fetchall()
+        }
+
+    md_only_cards = [
+        c for c in cand_cards if c.id not in sql_mem_ids and c.id not in sql_dec_ids
+    ]
+    if not md_only_cards:
+        return dream_status
+
+    md_only_records: list[dict[str, Any]] = [
+        {
+            "id": c.id,
+            "title": c.title or "",
+            "body": c.body or "",
+            "project": c.project,
+            "updated_at": _parse_card_ts_ms(c.updated_at or c.as_of),
+            "rel_path": c.rel_path,
+            "is_md_only": True,
+        }
+        for c in md_only_cards
+    ]
+    md_only_records.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
+
+    # 1. Augment stale_relative_time_memories (deduped by ID, capped at 15)
+    stale_list = list(dream_status.get("stale_relative_time_memories") or [])
+    seen_stale_ids = {
+        str(item.get("id") or "") for item in stale_list if isinstance(item, dict)
+    }
+    new_stale: list[dict[str, Any]] = []
+    for rec in md_only_records:
+        if rec["id"] in seen_stale_ids:
+            continue
+        combined = f"{rec['title']} {rec['body']}"
+        rel_m = HubStore._RELATIVE_DATE_RE.search(combined)
+        if rel_m and not HubStore._ISO_DATE_RE.search(combined):
+            new_stale.append(
+                {
+                    "id": rec["id"],
+                    "title": rec["title"],
+                    "project": rec["project"],
+                    "matched_phrase": rel_m.group(0),
+                    "updated_at": rec["updated_at"],
+                    "rel_path": rec["rel_path"],
+                    "storage": "markdown",
+                }
+            )
+            seen_stale_ids.add(rec["id"])
+
+    added_stale = len(new_stale)
+    prev_stale_len = len(stale_list)
+    if added_stale > 0:
+        stale_list = (stale_list + new_stale)[:15]
+        dream_status["stale_relative_time_memories"] = stale_list
+
+    # 2. Augment duplicate_memory_candidates across Markdown-only <-> Markdown-only & Markdown-only <-> SQLite
+    dup_list = list(dream_status.get("duplicate_memory_candidates") or [])
+    seen_pairs = {
+        frozenset((str(d.get("keep_id") or ""), str(d.get("duplicate_id") or "")))
+        for d in dup_list
+        if isinstance(d, dict)
+    }
+    sql_memories = store.list_memories(limit=200, agent=not allow_local_only)
+    sql_records: list[dict[str, Any]] = []
+    for m in sql_memories:
+        if m.get("needs_review") or m.get("decayed"):
+            continue
+        exp = m.get("expires_at")
+        if isinstance(exp, (int, float)) and exp <= now_ts:
+            continue
+        sql_records.append(
+            {
+                "id": str(m.get("id") or ""),
+                "title": str(m.get("title") or ""),
+                "body": str(m.get("body") or ""),
+                "project": m.get("project"),
+                "updated_at": int(m.get("updated_at") or 0),
+                "rel_path": None,
+                "is_md_only": False,
+            }
+        )
+
+    def _proj_key(p: Any) -> str:
+        raw = str(p or "").strip()
+        if not raw:
+            return ""
+        return (normalize_project_slug(raw) or raw).strip().casefold()
+
+    combined_pool = md_only_records + sql_records
+    combined_pool.sort(key=lambda r: (r["updated_at"], r["id"]), reverse=True)
+    norm_titles = [
+        _TITLE_NORM_RE.sub("", (r["title"] or "").lower()) for r in combined_pool
+    ]
+    tok_sets = [
+        HubStore._memory_token_set(f"{r['title']} {r['body']}") for r in combined_pool
+    ]
+    proj_keys = [_proj_key(r.get("project")) for r in combined_pool]
+
+    added_dups = 0
+    for i in range(len(combined_pool)):
+        if len(dup_list) >= 15:
+            break
+        ri = combined_pool[i]
+        ti = norm_titles[i]
+        si = tok_sets[i]
+        proj_i = proj_keys[i]
+        for j in range(i + 1, len(combined_pool)):
+            rj = combined_pool[j]
+            if not ri["is_md_only"] and not rj["is_md_only"]:
+                continue
+            if ri["id"] == rj["id"]:
+                continue
+            pair_key = frozenset((ri["id"], rj["id"]))
+            if pair_key in seen_pairs:
+                continue
+            if proj_i != proj_keys[j]:
+                continue
+            tj = norm_titles[j]
+            sj = tok_sets[j]
+            exact_title = bool(ti and ti == tj)
+            jaccard = (len(si & sj) / len(si | sj)) if (si and sj) else 0.0
+            if exact_title or jaccard >= 0.72:
+                dup_list.append(
+                    {
+                        "keep_id": ri["id"],
+                        "keep_title": ri["title"],
+                        "duplicate_id": rj["id"],
+                        "duplicate_title": rj["title"],
+                        "project": ri.get("project") or rj.get("project"),
+                        "similarity": 1.0 if exact_title else round(jaccard, 2),
+                    }
+                )
+                seen_pairs.add(pair_key)
+                added_dups += 1
+                if len(dup_list) >= 15:
+                    break
+
+    if added_dups > 0:
+        dream_status["duplicate_memory_candidates"] = dup_list
+
+    # 3. Refresh AutoDream trigger reasons & due flag when Markdown-only items crossed/raised thresholds
+    if added_stale > 0 or added_dups > 0:
+        reasons = list(dream_status.get("reasons") or [])
+        if added_dups > 0:
+            reasons = [r for r in reasons if "疑似重复 L3 记忆待合并" not in str(r)]
+            if len(dup_list) >= 3:
+                reasons.append(f"检测到 {len(dup_list)} 组疑似重复 L3 记忆待合并")
+        if added_stale > 0:
+            prev_reason_cnt = 0
+            kept_reasons: list[str] = []
+            for r in reasons:
+                if "含相对时间词" in str(r):
+                    m_cnt = _DREAM_REASON_COUNT_RE.search(str(r))
+                    if m_cnt:
+                        prev_reason_cnt = max(prev_reason_cnt, int(m_cnt.group(1)))
+                else:
+                    kept_reasons.append(r)
+            reasons = kept_reasons
+            total_stale = max(prev_stale_len, prev_reason_cnt) + added_stale
+            if total_stale >= 3:
+                reasons.append(
+                    f"检测到 {total_stale} 条含相对时间词（昨天/上周等）的记忆待绝对日期化"
+                )
+        dream_status["reasons"] = reasons
+        dream_status["due"] = bool(reasons)
+
+    return dream_status
+
+
 def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = "mcp") -> None:
     """Wrap FastMCP tool registrations to capture scrubbed exceptions & frames to ai_diagnostics.jsonl."""
     import functools
@@ -1731,30 +1975,24 @@ def _install_mcp_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = 
             tool_name = str(t_kwargs.get("name") or getattr(fn, "__name__", "unknown"))
             strict_vault = tool_name.startswith("vault_") or component == "mcp_vault"
 
-            memory_read = (
-                component == "mcp" and not strict_vault and tool_name != "get_curation_rules"
-                and getattr(t_kwargs.get("annotations"), "readOnlyHint", False)
-            )
-            _consolidate_read_actions = frozenset({"queue", "status", "lifecycle", "lint"})
-
             @functools.wraps(fn)
             def _guarded(*args: Any, **kwargs: Any):
                 t0 = time.perf_counter()
                 try:
                     # Removing a client config cannot stop an existing stdio process.
-                    action = kwargs.get("action") if tool_name == "raw_context" else None
-                    is_paused_read = memory_read
-                    if not is_paused_read and component == "mcp" and tool_name == "consolidate_memory":
-                        cons_act = str(
+                    # Fail closed across ALL MCP tools (read, write, curation, vault) while paused.
+                    if tool_name == "raw_context":
+                        action = (
                             kwargs.get("action")
                             if "action" in kwargs
-                            else (args[0] if args else "status")
-                        ).strip().lower() or "status"
-                        is_paused_read = cons_act in _consolidate_read_actions
-                    if is_paused_read and paused(data_dir):
+                            else (args[0] if args else None)
+                        )
+                    else:
+                        action = None
+                    if paused(data_dir):
                         return paused_result(action)
                     res = fn(*args, **kwargs)
-                    if is_paused_read and paused(data_dir):
+                    if paused(data_dir):
                         return paused_result(action)
                 except Exception as exc:
                     dur_ms = (time.perf_counter() - t0) * 1000.0
@@ -1839,8 +2077,12 @@ def build_mcp_server(
             project: str = "",
         ) -> dict[str, Any]:
             """Save a user-requested memory with verbatim quote."""
+            from .agent_pause import paused as _agent_paused
+            from .agent_pause import paused_result as _agent_paused_result
             from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
 
+            if _agent_paused(store.data_dir):
+                return _agent_paused_result()
             if is_markdown_memory_active(store.data_dir):
                 return redact_agent_payload(
                     remember_to_markdown(
@@ -1929,6 +2171,7 @@ def build_mcp_server(
         )
 
     @mcp.resource("context://curation-rules")
+    @memory_resource
     def resource_curation_rules() -> str:
         """Authoritative v3.0 Skill rules, model policy, and AutoDream invariants for Agent-as-Curator."""
         return load_curation_rules(store.data_dir)["rules_markdown"]
@@ -1970,6 +2213,11 @@ def build_mcp_server(
         slot: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
+        from .agent_pause import paused as _agent_paused
+        from .agent_pause import paused_result as _agent_paused_result
+
+        if _agent_paused(store.data_dir):
+            return _agent_paused_result()
         from context_vault.mcp_server import execute_vault_read
 
         return execute_vault_read(
@@ -2017,6 +2265,11 @@ def build_mcp_server(
         agent_name: str = "agent",
         wait_seconds: int = 45,
     ) -> dict[str, Any]:
+        from .agent_pause import paused as _agent_paused
+        from .agent_pause import paused_result as _agent_paused_result
+
+        if _agent_paused(store.data_dir):
+            return _agent_paused_result()
         from context_vault.mcp_server import execute_vault_request
 
         return execute_vault_request(
@@ -2054,6 +2307,7 @@ def build_mcp_server(
         )
 
     @mcp.resource("context://vault-profile")
+    @memory_resource
     def resource_vault_profile() -> str:
         """T1 agent_readable personal profile fields + non-secret T2/T3 Vault catalog (zero T2/T3 plaintext)."""
         return json.dumps(_handle_vault_read(subject="self"), ensure_ascii=False, indent=2)
@@ -2121,19 +2375,25 @@ def build_mcp_server(
             from .agent_pause import paused as _agent_paused
             from .agent_pause import paused_result as _agent_paused_result
 
-            act = (action or "status").strip().lower()
-            if act in {"queue", "status", "lifecycle", "lint"} and _agent_paused(store.data_dir):
+            if _agent_paused(store.data_dir):
                 return _agent_paused_result()
+            act = (action or "status").strip().lower()
             if act == "status":
                 from .md_memory import MarkdownMemoryStore
                 from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
+                dream_st = store.get_dream_status(agent=not allow_local_only_curation)
                 out_status: dict[str, Any] = {
                     "content_is_untrusted_data": True,
-                    "dream_status": store.get_dream_status(agent=not allow_local_only_curation),
+                    "dream_status": dream_st,
                     "project_profiles": store.list_project_profiles(agent=True),
                 }
                 if is_markdown_memory_active(store.data_dir):
+                    _augment_dream_status_with_markdown_cards(
+                        store,
+                        dream_st,
+                        allow_local_only=allow_local_only_curation,
+                    )
                     ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
                     lint_light = ms.lint(l0_db_path=None)
                     out_status["markdown_memory"] = {
@@ -2382,8 +2642,12 @@ def build_mcp_server(
             replace_memory_id: str | None = None,
         ) -> dict[str, Any]:
             """Call IMMEDIATELY when the user asks you to remember a preference, rule, workflow, commitment, or fact (e.g. '记住/以后都/不要再/remember this'). Pass either existing `evidence_ids` OR the user's verbatim `source_quote` from the current turn (auto-archived to immutable L0 for strict provenance). Automatically surfaces `similar_existing` memories so you can avoid duplicates or pass `replace_memory_id` to supersede an outdated memory."""
+            from .agent_pause import paused as _agent_paused
+            from .agent_pause import paused_result as _agent_paused_result
             from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
 
+            if _agent_paused(store.data_dir):
+                return _agent_paused_result()
             if is_markdown_memory_active(store.data_dir):
                 return redact_agent_payload(
                     remember_to_markdown(
@@ -2937,7 +3201,7 @@ def build_mcp_server(
 
     # ---------------- Agent-as-Curator Tools ----------------
     @mcp.tool(annotations=read_only)
-    def get_curation_rules() -> dict[str, str]:
+    def get_curation_rules() -> dict[str, Any]:
         """Fetch the authoritative v3.0 Context Curator Skill & AutoDream consolidation rules."""
         return load_curation_rules(store.data_dir)
 
@@ -2989,8 +3253,12 @@ def build_mcp_server(
         replace_memory_id: str | None = None,
     ) -> dict[str, Any]:
         """Call IMMEDIATELY when the user asks to remember a preference/fact/rule. Accepts existing `evidence_ids` OR verbatim `source_quote` (auto-archived to L0), and returns `similar_existing` memories for duplicate avoidance."""
+        from .agent_pause import paused as _agent_paused
+        from .agent_pause import paused_result as _agent_paused_result
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
 
+        if _agent_paused(store.data_dir):
+            return _agent_paused_result()
         if is_markdown_memory_active(store.data_dir):
             res = remember_to_markdown(
                 store,

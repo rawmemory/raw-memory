@@ -21,6 +21,7 @@ Hard security invariants:
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import math
@@ -494,6 +495,64 @@ def _anchor_and_split_scenes(day: dict[str, Any], by_id: dict[str, dict[str, Any
     day["scenes"] = scenes
 
 
+def _parse_iso_timestamp_ms(value: Any) -> int | None:
+    """Parse an ISO-8601 date/datetime string (or numeric epoch) into deterministic epoch ms."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value < 0:
+            return None
+        val = int(value)
+        return val if val >= 1_000_000_000_000 else val * 1000
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        val = int(raw)
+        if val <= 0:
+            return 0
+        return val if val >= 1_000_000_000_000 else val * 1000
+    try:
+        dt = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    ms = int(dt.timestamp() * 1000)
+    return ms if ms >= 0 else 0
+
+
+def _markdown_card_timestamp_ms(card: Any, card_file: Path | None = None) -> int:
+    """Resolve deterministic epoch-ms timestamp for a Markdown card (never wall-clock `now`)."""
+    for candidate in (
+        getattr(card, "updated_at", None),
+        getattr(card, "created_at", None),
+        getattr(card, "as_of", None),
+    ):
+        parsed = _parse_iso_timestamp_ms(candidate)
+        if parsed is not None:
+            return parsed
+    if card_file is not None:
+        try:
+            info = card_file.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                return max(0, int(info.st_mtime_ns // 1_000_000))
+        except OSError:
+            pass
+    return 0
+
+
+def _profile_has_private_evidence(conn: sqlite3.Connection, raw_ev_ids: Any) -> bool:
+    """Allow owner/Markdown profiles with empty evidence_ids=[], while failing closed on listed or malformed IDs."""
+    if raw_ev_ids is None:
+        return False
+    if not isinstance(raw_ev_ids, list):
+        return True
+    if not raw_ev_ids:
+        return False
+    return _has_private_evidence(conn, raw_ev_ids)
+
+
 def _slug(text: str, max_len: int = 48) -> str:
     cleaned = _SLUG_RE.sub("-", (text or "").strip()).strip("-").lower()
     return (cleaned[:max_len].strip("-")) or "unknown"
@@ -729,7 +788,10 @@ def _build_mobile_fts_sqlite(
             conn.executemany("INSERT INTO evidence_index VALUES (?,?,?)", index)
             # FTS rowid is the stable tie-break for common phrases. Assign the
             # lowest IDs to the newest items before building either table.
-            for d in sorted(deduped.values(), key=lambda row: -int(row.get("updated_at") or 0)):
+            for d in sorted(
+                deduped.values(),
+                key=lambda row: (-int(row.get("updated_at") or 0), str(row.get("id") or "")),
+            ):
                 conn.execute(
                     """INSERT INTO docs
                        (id, doc_type, title, body, project, source, evidence_ids_json, updated_at)
@@ -856,6 +918,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 if (
                     card.rel_path.startswith(f"{ARCHIVE_DIR}/")
                     or card.status != "active"
+                    or str(card.privacy_tier or "").strip().lower() == "local_only"
                     or _is_expired_date(card.expires_at)
                 ):
                     continue
@@ -872,7 +935,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                     ).hexdigest()[:8],
                     16,
                 )
-                ts_ms = now
+                ts_ms = _markdown_card_timestamp_ms(card, card_file)
                 if card.rel_path == "user/profile.md" or card.kind == "user_profile":
                     md_profile_card = card
                 elif card.kind == "project" and card.project:
@@ -1015,8 +1078,8 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         # Filter user_profile & project_profiles under the same fail-closed evidence gate
         profile_traits: list[dict[str, Any]] = []
         exported_user_profile_keys: set[str] = set()
-        if isinstance(raw_user_profile, dict) and not _has_private_evidence(
-            conn, list(raw_user_profile.get("evidence_ids") or [])
+        if isinstance(raw_user_profile, dict) and not _profile_has_private_evidence(
+            conn, raw_user_profile.get("evidence_ids")
         ):
             exported_user_profile_keys.add(str(raw_user_profile.get("profile_key") or "self"))
             cited_raw_ids.update(
@@ -1060,7 +1123,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 or pname in withheld_profile_projects
             ):
                 continue
-            if _has_private_evidence(conn, list(pp.get("evidence_ids") or [])):
+            if _profile_has_private_evidence(conn, pp.get("evidence_ids")):
                 continue
             cited_raw_ids.update(str(eid) for eid in (pp.get("evidence_ids") or []) if eid)
             exported_profile_project_slugs.add(pname)

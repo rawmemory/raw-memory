@@ -191,17 +191,57 @@ async function _chubCopyText(text, successMsg) {
   return false;
 }
 
+const _AP_LOCAL_SEQ = {};
+let _agentsAbortCtrl = null;
+let _pluginsAbortCtrl = null;
+let _connectorFeedsAbortCtrl = null;
+let _cmdkAbortCtrl = null;
+
+function _apNextSeq(key) {
+  if (typeof _nextReqSeq === "function") return _nextReqSeq(key);
+  _AP_LOCAL_SEQ[key] = (_AP_LOCAL_SEQ[key] || 0) + 1;
+  return _AP_LOCAL_SEQ[key];
+}
+
+function _apIsLatestSeq(key, seq) {
+  if (typeof _isLatestReqSeq === "function") return _isLatestReqSeq(key, seq);
+  return _AP_LOCAL_SEQ[key] === seq;
+}
+
+async function _apFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    const err = new Error(`HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    throw err;
+  }
+  return res.json();
+}
+
 async function loadAgents(forceRefresh) {
+  const seq = _apNextSeq("agents");
+  if (_agentsAbortCtrl) {
+    try { _agentsAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _agentsAbortCtrl = ctrl;
   try {
     const url = forceRefresh ? "/api/agents/status?refresh=true" : "/api/agents/status";
-    STATE.agents = await fetch(url).then(r => r.json());
+    const data = await _apFetchJson(url, ctrl ? { signal: ctrl.signal } : {});
+    if (!_apIsLatestSeq("agents", seq)) return;
+    STATE.agents = data;
     if (typeof loadConnectOverview === "function") {
       await loadConnectOverview(true);
     }
+    if (!_apIsLatestSeq("agents", seq)) return;
     renderAgents();
     if (STATE.tab === "today" && typeof renderToday === "function") renderToday();
     renderSidebar();
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     console.error(err);
   }
 }
@@ -2355,13 +2395,22 @@ async function loadContextHealthForPlugins() {
 }
 
 async function loadPlugins() {
+  const seq = _apNextSeq("plugins");
+  if (_pluginsAbortCtrl) {
+    try { _pluginsAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _pluginsAbortCtrl = ctrl;
   try {
-    STATE.plugins = await fetch("/api/plugins").then(r => r.json());
+    const data = await _apFetchJson("/api/plugins", ctrl ? { signal: ctrl.signal } : {});
+    if (!_apIsLatestSeq("plugins", seq)) return;
+    STATE.plugins = data;
     renderPlugins();
     renderSidebar();
     loadContextHealthForPlugins();
     await prefetchSubscribedRegistries(false);
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     console.error(err);
   }
 }
@@ -3792,13 +3841,22 @@ function renderPlugins() {
 
 // ==================== Generic Connector Multi-Surface Feeds (Social Feed / Stitched Articles / Favorites) ====================
 async function loadConnectorFeeds(sourceFilter) {
+  const seq = _apNextSeq("connectorFeeds");
+  if (_connectorFeedsAbortCtrl) {
+    try { _connectorFeedsAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _connectorFeedsAbortCtrl = ctrl;
   try {
     const qs = sourceFilter ? `&source=${encodeURIComponent(sourceFilter)}` : "";
-    STATE.connectorFeeds = await fetch("/api/channels/chat/feeds?surface=all&limit=100" + qs).then(r => r.json());
+    const data = await _apFetchJson("/api/channels/chat/feeds?surface=all&limit=100" + qs, ctrl ? { signal: ctrl.signal } : {});
+    if (!_apIsLatestSeq("connectorFeeds", seq)) return;
+    STATE.connectorFeeds = data;
     if (STATE.tab === "channels" || (STATE.tab === "debug" && STATE.debugSub === "raw")) {
       renderChannels();
     }
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     console.error(err);
   }
 }
@@ -3902,13 +3960,19 @@ function onCmdKInput(val) {
 
 async function fetchCmdK(q) {
   const seq = ++_cmdkReqSeq;
+  if (_cmdkAbortCtrl) {
+    try { _cmdkAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _cmdkAbortCtrl = ctrl;
   try {
-    const res = await fetch("/api/command/search?limit=24&q=" + encodeURIComponent(q || "")).then(r => r.json());
+    const res = await _apFetchJson("/api/command/search?limit=24&q=" + encodeURIComponent(q || ""), ctrl ? { signal: ctrl.signal } : {});
     if (seq !== _cmdkReqSeq) return;
-    STATE.cmdkItems = res.items || [];
+    STATE.cmdkItems = Array.isArray(res && res.items) ? res.items : [];
     STATE.cmdkSelectedIdx = 0;
     renderCmdK();
   } catch (err) {
+    if (err && err.name === "AbortError") return;
     console.error(err);
   }
 }

@@ -108,7 +108,18 @@ app-install:
 	rm -rf "/Applications/Raw Memory.app"
 	cp -R "dist/deliverables/macos-app/Raw Memory.app" "/Applications/Raw Memory.app"
 	touch "/Applications/Raw Memory.app"
-	open -a "/Applications/Raw Memory.app"
+	@i=0; while [ "$$i" -lt 3 ]; do \
+	  if open -a "/Applications/Raw Memory.app"; then \
+	    exit 0; \
+	  fi; \
+	  i=$$((i + 1)); \
+	  if [ "$$i" -lt 3 ]; then \
+	    echo "[app-install] LaunchServices busy (attempt $$i/3); retrying in 0.5s..." >&2; \
+	    sleep 0.5; \
+	  fi; \
+	done; \
+	echo "[app-install] ERROR: failed to launch /Applications/Raw Memory.app after 3 attempts" >&2; \
+	exit 1
 
 deploy-local: wheel
 	uv run context-collectors service install --port 8765

@@ -671,6 +671,14 @@ class MarkdownMemoryStore:
             cleaned_del = [str(x).strip() for x in raw_deleted if isinstance(x, str) and str(x).strip()]
             if cleaned_del:
                 out["deleted_ids"] = list(dict.fromkeys(cleaned_del))[-5000:]
+        raw_mig_ts = data.get("migrated_at_ms")
+        if isinstance(raw_mig_ts, (int, float)) and not isinstance(raw_mig_ts, bool) and int(raw_mig_ts) > 0:
+            out["migrated_at_ms"] = int(raw_mig_ts)
+        raw_mig_dedup = data.get("migrated_deduped_ids")
+        if isinstance(raw_mig_dedup, list):
+            cleaned_dedup = [str(x).strip() for x in raw_mig_dedup if isinstance(x, str) and str(x).strip()]
+            if cleaned_dedup:
+                out["migrated_deduped_ids"] = list(dict.fromkeys(cleaned_dedup))[-5000:]
         return out
 
     def _save_manifest(self, manifest: dict[str, Any]) -> None:
@@ -935,64 +943,106 @@ class MarkdownMemoryStore:
         if new_status not in INACTIVE_STATUSES:
             raise ValueError(f"Invalid archive status: {new_status!r}")
         now_s = _now_iso()
-        if scrub_body:
-            if (
-                old_card.rel_path.startswith(f"{ARCHIVE_DIR}/")
-                and f"retracted_{old_card.id}".lower() in Path(old_card.rel_path).stem.lower()
-            ):
-                arch_rel = old_card.rel_path
-            else:
-                stub = MarkdownCard(
-                    id=old_card.id,
-                    rel_path=old_card.rel_path,
-                    title=f"retracted_{old_card.id}",
-                    body="",
-                    as_of=old_card.as_of,
-                )
-                arch_rel = self._archive_rel_path(stub)
-        elif old_card.rel_path.startswith(f"{ARCHIVE_DIR}/"):
-            arch_rel = old_card.rel_path
-        else:
-            arch_rel = self._archive_rel_path(old_card)
-        arch_rel, arch_target = self._resolve_safe_rel(arch_rel)
-        if scrub_body:
-            clean_reason = (reason or "Source L0 evidence withdrawn or restricted").strip()
-            body = f"> Retracted ({_today_iso()}): Derived content removed ({clean_reason})."
-            summary = f"Retracted ({clean_reason})"
-            title = f"Retracted card ({old_card.id})"
-        else:
-            body = old_card.body
-            summary = old_card.summary
-            title = old_card.title
-            if reason and reason.strip():
-                note = f"\n\n> Status note ({_today_iso()}): {reason.strip()}"
-                if reason.strip() not in body:
-                    body = (body + note).strip()
+        prev_entry = manifest.get("entries", {}).get(old_card.rel_path)
+        prev_entry_dict = prev_entry if isinstance(prev_entry, dict) else {}
+        sanitized_reason = _sanitize_migrated_text(reason or "") if reason else ""
 
-        updated = MarkdownCard(
-            id=old_card.id,
-            rel_path=arch_rel,
-            title=title,
-            body=body,
-            kind=old_card.kind,
-            scope=old_card.scope,
-            project=old_card.project,
-            status=new_status,
-            as_of=old_card.as_of or _today_iso(),
-            updated_at=now_s,
-            supersedes=old_card.supersedes,
-            superseded_by=superseded_by or old_card.superseded_by,
-            expires_at=old_card.expires_at,
-            summary=summary,
-            tags=[] if scrub_body else list(old_card.tags),
-            author=old_card.author,
-            evidence_ids=list(old_card.evidence_ids),
-            privacy_tier=old_card.privacy_tier,
-            preload_in_toc=False,
-        )
-        rendered = _render_card_markdown(updated)
-        _assert_no_secrets(rendered)
-        _assert_no_raw_ev_ids(rendered)
+        def _safe_meta_opt(val: str | None) -> str | None:
+            if not val:
+                return None
+            if detect_outbound_sensitive(val) or _RAW_EV_ID_RE.search(val):
+                return None
+            return val
+
+        def _build_candidate(do_scrub: bool) -> tuple[str, Path, MarkdownCard, str]:
+            if do_scrub:
+                stem_tag = "retracted" if new_status == "retracted" else new_status
+                if (
+                    old_card.rel_path.startswith(f"{ARCHIVE_DIR}/")
+                    and f"{stem_tag}_{old_card.id}".lower() in Path(old_card.rel_path).stem.lower()
+                ):
+                    cand_rel = old_card.rel_path
+                else:
+                    stub = MarkdownCard(
+                        id=old_card.id,
+                        rel_path=old_card.rel_path,
+                        title=f"{stem_tag}_{old_card.id}",
+                        body="",
+                        as_of=old_card.as_of,
+                    )
+                    cand_rel = self._archive_rel_path(stub)
+            elif old_card.rel_path.startswith(f"{ARCHIVE_DIR}/"):
+                cand_rel = old_card.rel_path
+            else:
+                cand_rel = self._archive_rel_path(old_card)
+            cand_rel, cand_target = self._resolve_safe_rel(cand_rel)
+            if do_scrub:
+                if scrub_body or new_status == "retracted":
+                    clean_reason = sanitized_reason or "Source L0 evidence withdrawn or restricted"
+                    body = f"> Retracted ({_today_iso()}): Derived content removed ({clean_reason})."
+                    summary = f"Retracted ({clean_reason})"
+                    title = f"Retracted card ({old_card.id})"
+                else:
+                    clean_reason = sanitized_reason or "Sensitive content scrubbed during archival"
+                    label = new_status.capitalize()
+                    body = f"> {label} ({_today_iso()}): Derived content scrubbed during archival ({clean_reason})."
+                    summary = f"{label} ({clean_reason})"
+                    title = f"{label} card ({old_card.id})"
+                eff_tags: list[str] = []
+                eff_author = _sanitize_migrated_text(old_card.author or "") or "owner"
+                eff_proj = _safe_meta_opt(old_card.project)
+                eff_supersedes = _safe_meta_opt(old_card.supersedes)
+                eff_superseded_by = _safe_meta_opt(superseded_by or old_card.superseded_by)
+            else:
+                body = old_card.body
+                summary = old_card.summary
+                title = old_card.title
+                if sanitized_reason:
+                    note = f"\n\n> Status note ({_today_iso()}): {sanitized_reason}"
+                    if sanitized_reason not in body:
+                        body = (body + note).strip()
+                eff_tags = list(old_card.tags)
+                eff_author = old_card.author
+                eff_proj = old_card.project
+                eff_supersedes = old_card.supersedes
+                eff_superseded_by = superseded_by or old_card.superseded_by
+
+            cand = MarkdownCard(
+                id=old_card.id,
+                rel_path=cand_rel,
+                title=title,
+                body=body,
+                kind=old_card.kind,
+                scope=old_card.scope,
+                project=eff_proj,
+                status=new_status,
+                as_of=old_card.as_of or _today_iso(),
+                updated_at=now_s,
+                supersedes=eff_supersedes,
+                superseded_by=eff_superseded_by,
+                expires_at=old_card.expires_at,
+                summary=summary,
+                tags=eff_tags,
+                author=eff_author,
+                evidence_ids=list(old_card.evidence_ids),
+                privacy_tier=old_card.privacy_tier,
+                preload_in_toc=False,
+            )
+            return cand_rel, cand_target, cand, _render_card_markdown(cand)
+
+        arch_rel, arch_target, updated, rendered = _build_candidate(scrub_body)
+        try:
+            _assert_no_secrets(rendered)
+            _assert_no_raw_ev_ids(rendered)
+        except ValueError:
+            if scrub_body:
+                raise
+            # Auto-fallback to scrubbed archive when existing on-disk content fails outbound
+            # secret/raw-ID validation, preventing a single card from aborting batch sync/reindex.
+            arch_rel, arch_target, updated, rendered = _build_candidate(True)
+            _assert_no_secrets(rendered)
+            _assert_no_raw_ev_ids(rendered)
+
         updated.sha256 = _sha256_text(rendered)
         atomic_write_text(arch_target, rendered, mode=0o600)
 
@@ -1002,7 +1052,11 @@ class MarkdownMemoryStore:
                 old_path.unlink()
             manifest["entries"].pop(old_card.rel_path, None)
 
-        manifest["entries"][arch_rel] = _manifest_entry_for_card(updated)
+        arch_entry = _manifest_entry_for_card(updated)
+        for keep_key in ("folded_memory_ids", "folded_decision_ids"):
+            if keep_key in prev_entry_dict:
+                arch_entry[keep_key] = prev_entry_dict[keep_key]
+        manifest["entries"][arch_rel] = arch_entry
         return updated
 
     def upsert_card(
@@ -1206,7 +1260,10 @@ class MarkdownMemoryStore:
                     old_p.unlink()
                 manifest["entries"].pop(existing.rel_path, None)
 
-            manifest["entries"][target_rel] = _manifest_entry_for_card(card)
+            new_ent = _manifest_entry_for_card(card)
+            if card.author.strip().casefold() in {"owner", "manual", "external"}:
+                new_ent["manual_edited"] = True
+            manifest["entries"][target_rel] = new_ent
             self._save_manifest(manifest)
             if reindex:
                 self._reindex_toc_locked(manifest)
@@ -1234,60 +1291,30 @@ class MarkdownMemoryStore:
     ) -> MarkdownCard:
         pslug = _safe_project_slug(project)
         title = (display_name or pslug).strip()
-        overview = (summary or f"Project workspace for {title}.").strip()
-        body_parts: list[str] = [f"# {title}", "", overview]
-
-        meta_lines: list[str] = []
-        if parent_project:
-            meta_lines.append(f"- **Parent Project**: `{_safe_project_slug(parent_project)}`")
-        if repos:
-            meta_lines.append(f"- **Repos**: {', '.join(f'`{r}`' for r in repos if str(r).strip())}")
-        if domains:
-            meta_lines.append(f"- **Domains**: {', '.join(f'`{d}`' for d in domains if str(d).strip())}")
-        if meta_lines:
-            body_parts.extend(["", "## Metadata", "", *meta_lines])
-
-        clean_decs = [str(d).strip() for d in (decisions or []) if str(d).strip()]
-        if clean_decs:
-            body_parts.extend(["", "## Active Decisions", "", *[f"- {d}" for d in clean_decs]])
-
-        clean_rules = [str(r).strip() for r in (rules or []) if str(r).strip()]
-        if clean_rules:
-            body_parts.extend(["", "## Standing Rules & Workflows", "", *[f"- {r}" for r in clean_rules]])
-
-        clean_notes = [str(n).strip() for n in (tech_notes or []) if str(n).strip()]
-        if clean_notes:
-            body_parts.extend(["", "## Technical Notes", "", *[f"- {n}" for n in clean_notes]])
-
-        clean_ptrs = [
-            sp
-            for sp in (status_pointers or [])
-            if isinstance(sp, dict) and str(sp.get("label") or "").strip()
-        ]
-        if clean_ptrs:
-            body_parts.extend(
-                [
-                    "",
-                    "## Live Verification Pointers",
-                    "",
-                    *[
-                        f"- **{str(sp['label']).strip()}**: {str(sp.get('how_to_check') or '').strip()}"
-                        for sp in clean_ptrs
-                    ],
-                ]
-            )
+        body_text, clean_summary = _render_project_readme_body(
+            project=pslug,
+            display_name=title,
+            summary=summary,
+            parent_project=parent_project,
+            repos=repos,
+            domains=domains,
+            status_pointers=status_pointers,
+            decisions=decisions,
+            rules=rules,
+            tech_notes=tech_notes,
+        )
 
         return self.upsert_card(
             card_id=f"proj_{pslug}",
             rel_path=f"projects/{pslug}/README.md",
             title=title,
-            body="\n".join(body_parts).strip(),
+            body=body_text,
             kind="project",
             scope="project",
             project=pslug,
             status="active",
             as_of=as_of,
-            summary=_one_line(overview, 100),
+            summary=clean_summary,
             author=author,
             evidence_ids=evidence_ids,
             privacy_tier=privacy_tier,
@@ -1304,6 +1331,9 @@ class MarkdownMemoryStore:
         reason: str | None = None,
         expected_sha256: str | None = None,
     ) -> MarkdownCard:
+        if reason and reason.strip():
+            _assert_no_secrets(reason)
+            _assert_no_raw_ev_ids(reason)
         with self._writer_lock():
             manifest = self.load_manifest()
             card = self.get_card(card_id_or_path)
@@ -1555,9 +1585,18 @@ class MarkdownMemoryStore:
                 "superseded_by": parsed.superseded_by,
                 "updated_at": parsed.updated_at or str(prev.get("updated_at") or _now_iso()),
             }
-            for mirror_key in ("sqlite_mirror", "sqlite_revision", "sqlite_mirror_sha256"):
+            for mirror_key in (
+                "sqlite_mirror",
+                "sqlite_revision",
+                "sqlite_mirror_sha256",
+                "manual_edited",
+                "folded_memory_ids",
+                "folded_decision_ids",
+            ):
                 if mirror_key in prev:
                     new_entry[mirror_key] = prev[mirror_key]
+            if prev.get("sha256") and prev.get("sha256") != parsed.sha256:
+                new_entry["manual_edited"] = True
             entries[rel] = new_entry
         for stale in list(entries.keys()):
             if stale not in present_rels:
@@ -1758,6 +1797,164 @@ def _format_bullet_body(text: str) -> str:
     return "\n".join([first, *rest]).rstrip()
 
 
+def _is_focus_item_expired(item: dict[str, Any], *, at_ms: int) -> bool:
+    """Return True iff a `dynamic_focus` dict carries an expired `expires_at` (epoch ms or ISO date)."""
+    exp = item.get("expires_at")
+    if exp is None:
+        return False
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+        return int(exp) <= at_ms
+    s = str(exp).strip()
+    if not s:
+        return False
+    try:
+        return int(s) <= at_ms
+    except ValueError:
+        return _is_expired_date(s)
+
+
+def _render_user_profile_body(
+    user_prof: dict[str, Any],
+    *,
+    at_ms: int,
+) -> tuple[str, str]:
+    """Render canonical `(body, summary)` for `user/profile.md` preserving static traits & active dynamic focus."""
+    traits = [
+        _sanitize_migrated_text(str(t))
+        for t in (user_prof.get("static_traits") or [])
+        if _sanitize_migrated_text(str(t))
+    ]
+    active_focus: list[str] = []
+    for item in user_prof.get("dynamic_focus") or []:
+        if not isinstance(item, dict):
+            continue
+        if _is_focus_item_expired(item, at_ms=at_ms):
+            continue
+        raw_txt = item.get("text") or item.get("topic") or item.get("summary") or ""
+        ftxt = _sanitize_migrated_text(str(raw_txt))
+        if not ftxt:
+            continue
+        fproj = _migrate_project_slug(str(item.get("project") or "")) if item.get("project") else None
+        active_focus.append(f"({fproj}) {ftxt}" if fproj else ftxt)
+
+    body_lines: list[str] = []
+    if traits or active_focus:
+        body_lines.append("# User Profile")
+        if traits:
+            body_lines.extend(
+                ["", "## Core Traits & Principles", "", *[f"- {_format_bullet_body(t)}" for t in traits]]
+            )
+        if active_focus:
+            body_lines.extend(
+                ["", "## Current Focus", "", *[f"- {_format_bullet_body(f)}" for f in active_focus]]
+            )
+    body = "\n".join(body_lines).strip()
+    summary_src = traits[0] if traits else (active_focus[0] if active_focus else "Personal profile & working traits")
+    return body, _one_line(summary_src, 100)
+
+
+def _render_project_readme_body(
+    *,
+    project: str,
+    display_name: str | None = None,
+    summary: str = "",
+    parent_project: str | None = None,
+    repos: list[str] | None = None,
+    domains: list[str] | None = None,
+    status_pointers: list[dict[str, str]] | None = None,
+    decisions: list[str] | None = None,
+    rules: list[str] | None = None,
+    tech_notes: list[str] | None = None,
+) -> tuple[str, str]:
+    """Losslessly render canonical `(body, summary)` for `projects/<slug>/README.md`."""
+    pslug = _safe_project_slug(project)
+    title = (display_name or pslug).strip()
+    overview = (summary or f"Project workspace for {title}.").strip()
+    body_parts: list[str] = [f"# {title}", "", overview]
+
+    meta_lines: list[str] = []
+    if parent_project:
+        meta_lines.append(f"- **Parent Project**: `{_safe_project_slug(parent_project)}`")
+    clean_repos = [str(r).strip() for r in (repos or []) if str(r).strip()]
+    if clean_repos:
+        meta_lines.append(f"- **Repos**: {', '.join(f'`{r}`' for r in clean_repos)}")
+    clean_domains = [str(d).strip() for d in (domains or []) if str(d).strip()]
+    if clean_domains:
+        meta_lines.append(f"- **Domains**: {', '.join(f'`{d}`' for d in clean_domains)}")
+    if meta_lines:
+        body_parts.extend(["", "## Metadata", "", *meta_lines])
+
+    clean_decs = [str(d).strip() for d in (decisions or []) if str(d).strip()]
+    if clean_decs:
+        body_parts.extend(["", "## Active Decisions", "", *[f"- {d}" for d in clean_decs]])
+
+    clean_rules = [str(r).strip() for r in (rules or []) if str(r).strip()]
+    if clean_rules:
+        body_parts.extend(["", "## Standing Rules & Workflows", "", *[f"- {r}" for r in clean_rules]])
+
+    clean_notes = [str(n).strip() for n in (tech_notes or []) if str(n).strip()]
+    if clean_notes:
+        body_parts.extend(["", "## Technical Notes", "", *[f"- {n}" for n in clean_notes]])
+
+    clean_ptrs = [
+        sp
+        for sp in (status_pointers or [])
+        if isinstance(sp, dict) and str(sp.get("label") or "").strip()
+    ]
+    if clean_ptrs:
+        body_parts.extend(
+            [
+                "",
+                "## Live Verification Pointers",
+                "",
+                *[
+                    f"- **{str(sp['label']).strip()}**: {str(sp.get('how_to_check') or '').strip()}"
+                    for sp in clean_ptrs
+                ],
+            ]
+        )
+
+    return "\n".join(body_parts).strip(), _one_line(overview, 100)
+
+
+def _extract_markdown_section_bullets(body: str, heading: str) -> list[str]:
+    """Extract top-level bullet items under a `## <heading>` section (preserving multi-line continuations)."""
+    if not body:
+        return []
+    target = heading.strip().casefold()
+    in_section = False
+    bullets: list[str] = []
+    cur: list[str] = []
+
+    def _flush() -> None:
+        if cur:
+            joined = "\n".join(cur).strip()
+            if joined:
+                bullets.append(joined)
+            cur.clear()
+
+    for line in body.splitlines():
+        stripped = line.strip()
+        if re.match(r"^##\s+", stripped):
+            sec_title = re.sub(r"^##\s+", "", stripped).strip().casefold()
+            if in_section:
+                _flush()
+                break
+            if sec_title == target:
+                in_section = True
+            continue
+        if not in_section:
+            continue
+        if line.startswith("- ") or line.startswith("* "):
+            _flush()
+            cur.append(line[2:].rstrip())
+        elif cur and (line.startswith("  ") or not stripped):
+            cur.append(line.rstrip())
+    if in_section:
+        _flush()
+    return bullets
+
+
 def _ms_to_date(ms: Any) -> str:
     try:
         val = int(ms)
@@ -1804,6 +2001,8 @@ def _load_user_profile_from_conn(conn: sqlite3.Connection) -> dict[str, Any] | N
         "static_traits": static_traits if isinstance(static_traits, list) else [],
         "dynamic_focus": filtered_focus,
         "evidence_ids": json.loads(row["evidence_ids_json"] or "[]"),
+        "updated_at": row["updated_at"] if "updated_at" in cols else None,
+        "updated_by": str(row["updated_by"] or "") if "updated_by" in cols else "",
     }
 
 
@@ -1841,6 +2040,7 @@ def migrate_sqlite_to_markdown_memory(
     excluded_local_only = 0
     deduped_decisions = 0
     deduped_memories = 0
+    deduped_ids: list[str] = []
 
     snapshot_ctx = (
         store.read_snapshot() if hasattr(store, "read_snapshot") else store._tx(False)
@@ -2022,6 +2222,7 @@ def migrate_sqlite_to_markdown_memory(
             stmt_norm = _dedupe_norm(stmt)
             if stmt_norm and stmt_norm in seen_active_dec_stmts:
                 deduped_decisions += 1
+                deduped_ids.append(did)
                 continue
             if stmt_norm:
                 seen_active_dec_stmts.add(stmt_norm)
@@ -2055,6 +2256,7 @@ def migrate_sqlite_to_markdown_memory(
         if int(mr["needs_review"] or 0) == 0:
             if norm_key in seen_mem_keys:
                 deduped_memories += 1
+                deduped_ids.append(mid)
                 continue
             seen_mem_keys.add(norm_key)
 
@@ -2124,45 +2326,37 @@ def migrate_sqlite_to_markdown_memory(
         ms = MarkdownMemoryStore(stage_dir)
 
         # 1. User profile
+        migrated_mirror_rels: dict[str, dict[str, Any]] = {}
         if user_prof:
-            traits = [
-                _sanitize_migrated_text(str(t))
-                for t in (user_prof.get("static_traits") or [])
-                if _sanitize_migrated_text(str(t))
-            ]
-            active_focus: list[str] = []
-            for item in user_prof.get("dynamic_focus") or []:
-                if not isinstance(item, dict):
-                    continue
-                exp_ms = item.get("expires_at")
-                if exp_ms is not None and int(exp_ms) <= at_ms:
-                    continue
-                ftxt = _sanitize_migrated_text(str(item.get("text") or ""))
-                if ftxt:
-                    fproj = _sanitize_migrated_text(str(item.get("project") or ""))
-                    active_focus.append(f"({fproj}) {ftxt}" if fproj else ftxt)
-            body_lines = ["# User Profile"]
-            if traits:
-                body_lines.extend(["", "## Core Traits & Principles", "", *[f"- {t}" for t in traits]])
-            if active_focus:
-                body_lines.extend(["", "## Current Focus", "", *[f"- {f}" for f in active_focus]])
+            up_body, up_summary = _render_user_profile_body(user_prof, at_ms=at_ms)
             prof_evs = [str(e) for e in (user_prof.get("evidence_ids") or []) if str(e).strip()]
-            ms.upsert_card(
-                card_id="user_profile",
-                rel_path="user/profile.md",
-                title="User Profile",
-                body="\n".join(body_lines).strip(),
-                kind="user_profile",
-                scope="global",
-                summary=_one_line(traits[0] if traits else "Personal profile & working traits", 100),
-                author="owner",
-                evidence_ids=prof_evs,
-                reindex=False,
-            )
+            if up_body:
+                up_card = ms.upsert_card(
+                    card_id="user_profile",
+                    rel_path="user/profile.md",
+                    title="User Profile",
+                    body=up_body,
+                    kind="user_profile",
+                    scope="global",
+                    summary=up_summary,
+                    author="owner",
+                    evidence_ids=prof_evs,
+                    reindex=False,
+                )
+                up_rev = int(
+                    hashlib.sha256(f"{up_body}\0{up_summary}\0{','.join(prof_evs)}".encode()).hexdigest()[:8],
+                    16,
+                )
+                migrated_mirror_rels[up_card.rel_path] = {
+                    "sqlite_mirror": True,
+                    "sqlite_revision": up_rev,
+                    "sqlite_mirror_sha256": up_card.sha256,
+                    "manual_edited": False,
+                }
 
         # 2. Global memories
         for rec in active_global_mems:
-            ms.upsert_card(
+            gm_card = ms.upsert_card(
                 card_id=rec["id"],
                 title=rec["title"],
                 body=rec["body"],
@@ -2178,6 +2372,12 @@ def migrate_sqlite_to_markdown_memory(
                 preload_in_toc=rec["preload_in_toc"],
                 reindex=False,
             )
+            if rec["author"] == "migrated":
+                migrated_mirror_rels[gm_card.rel_path] = {
+                    "sqlite_mirror": True,
+                    "sqlite_mirror_sha256": gm_card.sha256,
+                    "manual_edited": False,
+                }
 
         # 3. Pending review memories (preserve scope & project; excluded from MEMORY.md)
         for rec in pending_mems:
@@ -2241,7 +2441,7 @@ def migrate_sqlite_to_markdown_memory(
                 if any(x.get("privacy_tier") == "redacted" for x in (*pdecs, *pmems))
                 else "shareable"
             )
-            ms.upsert_project_readme(
+            proj_card = ms.upsert_project_readme(
                 project=pslug,
                 display_name=display,
                 summary=summary or f"Project workspace for {display}.",
@@ -2257,10 +2457,22 @@ def migrate_sqlite_to_markdown_memory(
                 author="migrated",
                 reindex=False,
             )
+            pp_rev = int(
+                hashlib.sha256(f"{display}\0{proj_card.body}\0{','.join(ev_union)}".encode()).hexdigest()[:8],
+                16,
+            )
+            migrated_mirror_rels[proj_card.rel_path] = {
+                "sqlite_mirror": True,
+                "sqlite_revision": pp_rev,
+                "sqlite_mirror_sha256": proj_card.sha256,
+                "manual_edited": False,
+                "folded_memory_ids": [m["id"] for m in pmems],
+                "folded_decision_ids": [d["id"] for d in pdecs],
+            }
 
         # 5. Standalone cross-project active decisions
         for rec in active_global_decs:
-            ms.upsert_card(
+            gd_card = ms.upsert_card(
                 card_id=rec["id"],
                 title=rec["topic"],
                 body=rec["statement"],
@@ -2275,6 +2487,11 @@ def migrate_sqlite_to_markdown_memory(
                 preload_in_toc=rec["preload_in_toc"],
                 reindex=False,
             )
+            migrated_mirror_rels[gd_card.rel_path] = {
+                "sqlite_mirror": True,
+                "sqlite_mirror_sha256": gd_card.sha256,
+                "manual_edited": False,
+            }
 
         # 6. Historical superseded decisions -> physically isolated in archive/
         for rec in archived_decs:
@@ -2297,7 +2514,17 @@ def migrate_sqlite_to_markdown_memory(
                 reindex=False,
             )
 
-        ms.reindex_toc()
+        with ms._writer_lock():
+            st_manifest = ms.load_manifest()
+            st_manifest["migrated_at_ms"] = at_ms
+            if deduped_ids:
+                st_manifest["migrated_deduped_ids"] = list(dict.fromkeys(deduped_ids))[-5000:]
+            for rel, meta_updates in migrated_mirror_rels.items():
+                ent = st_manifest.get("entries", {}).get(rel)
+                if isinstance(ent, dict):
+                    ent.update(meta_updates)
+            ms._save_manifest(st_manifest)
+            ms._reindex_toc_locked(st_manifest)
         l0_path = None if getattr(store, "in_memory", False) else Path(store.db_path)
         lint_res = ms.lint(l0_db_path=l0_path)
         if not lint_res["ok"]:

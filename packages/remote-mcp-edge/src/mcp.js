@@ -3,6 +3,7 @@ import {
   isSafePublicHttpsUrl,
   readBoundedText,
   scrubOutboundText,
+  scrubOutboundValue,
 } from "./security.js";
 import { BRIEF_FIELDS, BRIEF_OUTPUT, PAGE_FIELDS, citedRequest, citedResponse } from "./brief.js";
 
@@ -368,6 +369,7 @@ function normalizeBridgeStructured(toolName, rawPayload, origArgs) {
       ...(Array.isArray(sc?.hits) ? sc.hits : []),
     ];
     for (const r of rawList) {
+      if (!r || typeof r !== "object") continue;
       const evIds = Array.isArray(r.evidence_ids) ? r.evidence_ids : [];
       items.push({
         id: String(r.id || r.memory_id || "mem_local"),
@@ -381,23 +383,23 @@ function normalizeBridgeStructured(toolName, rawPayload, origArgs) {
         updated_at: Number(r.updated_at || Date.now()),
       });
     }
-    return {
+    return scrubOutboundValue({
       memories: items,
       total: items.length,
       backend: "local_bridge",
       untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
-    };
+    });
   }
   if (toolName === "expand_evidence") {
     const recordId = String(origArgs.record_id || "");
     const textFallback = Array.isArray(rawPayload?.content)
-      ? rawPayload.content.map((c) => c.text || "").join("\n")
+      ? rawPayload.content.map((c) => (c && typeof c.text === "string" ? c.text : "")).join("\n")
       : "";
     const quote = scrubOutboundText(
       sc?.evidence?.quote || sc?.raw_text || sc?.text || sc?.body || textFallback,
     );
     const found = Boolean(sc?.found ?? quote);
-    return {
+    return scrubOutboundValue({
       record_id: recordId,
       found,
       evidence: found
@@ -410,28 +412,30 @@ function normalizeBridgeStructured(toolName, rawPayload, origArgs) {
           }
         : null,
       untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
-    };
+    });
   }
   if (toolName === "search_knowledge_vault") {
     const rawNotes = Array.isArray(sc?.notes) ? sc.notes : Array.isArray(sc?.hits) ? sc.hits : [];
-    const notes = rawNotes.map((n, i) => ({
-      id: String(n.id || `note_${i}`),
-      rel_path: String(n.rel_path || n.path || "knowledge/note.md"),
-      title: scrubOutboundText(n.title || n.rel_path || "Knowledge Note"),
-      category: String(n.category || "knowledge"),
-      excerpt: scrubOutboundText(String(n.excerpt || n.snippet || n.summary || "").slice(0, 600)),
-      updated_at: Number(n.updated_at || Date.now()),
-    }));
-    return {
+    const notes = rawNotes
+      .filter((n) => n && typeof n === "object")
+      .map((n, i) => ({
+        id: String(n.id || `note_${i}`),
+        rel_path: String(n.rel_path || n.path || "knowledge/note.md"),
+        title: scrubOutboundText(n.title || n.rel_path || "Knowledge Note"),
+        category: String(n.category || "knowledge"),
+        excerpt: scrubOutboundText(String(n.excerpt || n.snippet || n.summary || "")).slice(0, 600),
+        updated_at: Number(n.updated_at || Date.now()),
+      }));
+    return scrubOutboundValue({
       notes,
       total: notes.length,
       untrusted_data_notice: UNTRUSTED_DATA_NOTICE,
-    };
+    });
   }
   if (toolName === "remember") {
     const mem = sc?.memory && typeof sc.memory === "object" ? sc.memory : {};
     const evId = String(sc?.evidence_id || sc?.auto_created_evidence_id || mem.evidence_id || "ev_local");
-    return {
+    return scrubOutboundValue({
       status: String(sc?.status || (origArgs.replace_memory_id ? "superseded" : "saved")),
       superseded_id: sc?.superseded_id ? String(sc.superseded_id) : (origArgs.replace_memory_id || null),
       evidence_id: evId,
@@ -440,13 +444,13 @@ function normalizeBridgeStructured(toolName, rawPayload, origArgs) {
         title: scrubOutboundText(mem.title || origArgs.title || ""),
         body: scrubOutboundText(mem.body || origArgs.body || ""),
         kind: String(mem.kind || origArgs.kind || "preference"),
-        project: mem.project ? scrubOutboundText(mem.project) : (origArgs.project || null),
+        project: mem.project ? scrubOutboundText(mem.project) : (origArgs.project ? scrubOutboundText(origArgs.project) : null),
         status: String(mem.status || "active"),
         evidence_id: evId,
       },
-    };
+    });
   }
-  return sc;
+  return scrubOutboundValue(sc);
 }
 
 async function callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args, cited) {
@@ -514,21 +518,29 @@ async function callLocalBridgeIfConfigured(workspaceStub, origin, toolName, args
     const payload = JSON.parse(text);
     if (cited) return { configured: true, result: citedResponse(payload, cited) };
     if (payload?.error || payload?.result?.isError) {
+      const contentText = Array.isArray(payload?.result?.content)
+        ? payload.result.content
+            .map((c) => (c && typeof c.text === "string" ? c.text : ""))
+            .filter(Boolean)
+            .join("\n")
+        : "";
       const msg =
         payload?.error?.message ||
-        payload?.result?.content?.[0]?.text ||
+        contentText ||
         "Local Raw Memory bridge rejected the tool call.";
       return {
         configured: true,
         result: { isError: true, content: [{ type: "text", text: scrubOutboundText(msg) }] },
       };
     }
-    const normalized = normalizeBridgeStructured(toolName, payload?.result, args || {});
+    const normalized = scrubOutboundValue(
+      normalizeBridgeStructured(toolName, payload?.result, args || {}),
+    );
     return {
       configured: true,
       result: {
         structuredContent: normalized,
-        content: [{ type: "text", text: summarizeToolResult(toolName, normalized) }],
+        content: [{ type: "text", text: scrubOutboundText(summarizeToolResult(toolName, normalized)) }],
       },
     };
   } catch {
@@ -656,12 +668,13 @@ export async function handleMcpRpcMessage(msg, { workspaceStub, scopes, origin =
     if (!doResp.ok) {
       return rpcResult(id, {
         isError: true,
-        content: [{ type: "text", text: String(data.error || "Tool execution failed.") }],
+        content: [{ type: "text", text: scrubOutboundText(String(data.error || "Tool execution failed.")) }],
       });
     }
+    const safeData = scrubOutboundValue(data);
     return rpcResult(id, {
-      structuredContent: data,
-      content: [{ type: "text", text: summarizeToolResult(toolName, data) }],
+      structuredContent: safeData,
+      content: [{ type: "text", text: scrubOutboundText(summarizeToolResult(toolName, safeData)) }],
     });
   }
 

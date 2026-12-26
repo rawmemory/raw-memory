@@ -48,7 +48,13 @@ def _versions(conn: sqlite3.Connection, ids: Iterable[str]) -> dict[str, sqlite3
 
 def item_stamps(conn: sqlite3.Connection, row: sqlite3.Row, ids: list[str]) -> dict[str, str]:
     visible = _versions(conn, ids)
-    return {eid: _stamp(row["id"], row["revision"], visible[eid]) for eid in ids}
+    stamps: dict[str, str] = {}
+    for eid in ids:
+        source = visible.get(eid)
+        if source is None:
+            return {}
+        stamps[eid] = _stamp(row["id"], row["revision"], source)
+    return stamps
 
 
 def snapshot_index(
@@ -111,6 +117,52 @@ class CommitmentVersion:
         }
 
 
+def _merge_markdown_heads(
+    conn: sqlite3.Connection,
+    tasks: dict[str, dict[str, Any]],
+    heads: dict[str, Any],
+) -> None:
+    """Merge Markdown commitment heads stored in `mobile_receipts` (no FK to SQLite `memories`)."""
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mobile_receipts'"
+    ).fetchone():
+        return
+    for row in conn.execute(
+        """SELECT mh.subject AS memory_id, mh.request_id AS head_json,
+                  r.sent_at_ms, r.request_id
+           FROM json_each(?) x
+           CROSS JOIN mobile_receipts mh ON mh.operation='md_head' AND mh.subject=x.value
+           CROSS JOIN mobile_receipts r ON r.operation='ack' AND r.subject=mh.subject""",
+        (json.dumps(list(tasks)),),
+    ):
+        try:
+            parsed_head = json.loads(row["head_json"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(parsed_head, dict):
+            continue
+        base_rev = parsed_head.get("base_revision")
+        last_rev = parsed_head.get("last_revision")
+        t_ver = parsed_head.get("target_version")
+        if (
+            type(base_rev) is not int
+            or type(last_rev) is not int
+            or not isinstance(t_ver, str)
+        ):
+            continue
+        mid_key = row["memory_id"]
+        existing = heads.get(mid_key)
+        if existing is None or existing["last_revision"] != tasks[mid_key]["revision"]:
+            heads[mid_key] = {
+                "memory_id": mid_key,
+                "base_revision": base_rev,
+                "last_revision": last_rev,
+                "target_version": t_ver,
+                "sent_at_ms": row["sent_at_ms"],
+                "request_id": row["request_id"],
+            }
+
+
 def commitment_versions(
     conn: sqlite3.Connection, items: Iterable[dict[str, Any]]
 ) -> dict[str, CommitmentVersion]:
@@ -138,11 +190,25 @@ def commitment_versions(
         }
     raw = _versions(conn, (eid for item in tasks.values() for eid in item["evidence_ids"]))
     result = {}
+    _merge_markdown_heads(conn, tasks, heads)
     for key, item in tasks.items():
         head = heads.get(key)
         revision = item["revision"]
         same = head is not None and head["last_revision"] == revision
         base = head["base_revision"] if same else revision
+        ev_ids = sorted(item["evidence_ids"])
+        if not ev_ids:
+            continue
+        stamps: list[str] = []
+        missing_evidence = False
+        for eid in ev_ids:
+            source = raw.get(eid)
+            if source is None:
+                missing_evidence = True
+                break
+            stamps.append(_stamp(key, base, source))
+        if missing_evidence:
+            continue
         state = (
             key,
             base,
@@ -150,7 +216,7 @@ def commitment_versions(
             item["body"],
             item["project"],
             [tag for tag in item["tags"] if tag.lower() != "completed"],
-            [_stamp(key, base, raw[eid]) for eid in sorted(item["evidence_ids"])],
+            stamps,
         )
         token = hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()
         if same and head["target_version"] == token:
