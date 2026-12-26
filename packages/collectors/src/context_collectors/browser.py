@@ -1477,6 +1477,7 @@ class BrowserHistoryCollector:
             if late and meta:
                 if meta.get("reset"):
                     late.pending.clear()
+                    late.annotations.clear()
                     late.retries.clear()
                     late.policy = None
                 else:
@@ -1484,7 +1485,11 @@ class BrowserHistoryCollector:
                     # Consume the previous bounded queue before new empty
                     # rows can evict retries already settled in this snapshot.
                     now_us = time.time_ns() // 1000 + _CHROMIUM_EPOCH_OFFSET_MS * 1000
-                    rows = late.lookup(conn, select, meta["last_visit_id"], rows, now_us) + rows
+                    rows = late.lookup(
+                        conn, select, meta["last_visit_id"], rows, now_us,
+                        unique_annotations=bool(ann_join and not group_by and has_transition
+                                                and "originator_cache_guid" in visit_cols),
+                    ) + rows
             kw_map: dict[int, str] = {}
             if (self.include_searches and "keyword_search_terms" in tables and rows
                     and {"url_id", "term"} <= {col[1] for col in conn.execute("PRAGMA table_info(keyword_search_terms)")}):
@@ -1522,13 +1527,19 @@ class BrowserHistoryCollector:
             prev, previous = previous, None
             key = str(r["visit_id"])
             retry = late is not None and key in late.retries
+            annotation_only = retry and late is not None and key in late.annotations
             if retry and late and meta:
                 prev = None  # Never coalesce a delayed row with a later navigation.
                 meta["retried"] = True
-                expected = late.pending.pop(key, None)
-                if not expected or not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
+                if not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
+                    late.pending.pop(key, None)
+                    late.annotations.pop(key, None)
                     continue
-                if not late.matches(r, _chromium_us_to_unix_ms(r["visit_time"]), expected):
+                at = _chromium_us_to_unix_ms(r["visit_time"])
+                if annotation_only:
+                    if not late.annotation_ready(r, at, has_keyword=r["url_id"] in kw_map):
+                        continue
+                elif not (expected := late.pending.pop(key, None)) or not late.matches(r, at, expected):
                     continue
             elif not _record_visit(meta, r, src.engine):
                 continue
@@ -1567,6 +1578,8 @@ class BrowserHistoryCollector:
             elif extract_search_query(url):
                 continue
 
+            if annotation_only:
+                continue  # The page has already been delivered. Never edit or resend it.
             short = 0 < dwell_ms < self.min_dwell_ms and visit_count < 3
             if (late and not search and (not title or short)
                     and _privacy_for_url(url, local_only_domains=local_only_domains)["tier"] == "shareable"):
@@ -1642,6 +1655,8 @@ class BrowserHistoryCollector:
                 },
                 privacy=_privacy_for_url(url, local_only_domains=local_only_domains),
             )
+            if late and not retry and not search and r["url_id"] not in kw_map and ev.privacy.tier == "shareable":
+                late.stage_page(r, t_start)
             previous = None if retry else ev
             events.append(ev)
 
@@ -2181,6 +2196,7 @@ class BrowserHistoryCollector:
                     sink, checkpoints, self._config_path, cursor.get("pending_visits"),
                     src.profile_ref, sig["inode"], namespace, generation, policy,
                     self.include_searches, self.min_dwell_ms, self.since_days,
+                    annotations=cursor.get("pending_annotations"),
                 )
 
             while has_more and pages_run < 4:
@@ -2258,7 +2274,7 @@ class BrowserHistoryCollector:
                         report.errors.append("Browser policy changed during sync. Retry required.")
                         break
                     _scope_events(events, namespace + generation)
-                    if late and late.retries:
+                    if late and (late.retries or late.new_pages):
                         aliases = {
                             _scoped_id(sid, namespace + generation): _scoped_id(old, namespace + generation)
                             for sid, old in page_meta.get("retry_aliases", {}).items()
@@ -2319,6 +2335,8 @@ class BrowserHistoryCollector:
                     cursor_payload.update(floor_ms=floor_ms, floor_raw=floor_raw)
                 if late and late.pending:
                     cursor_payload["pending_visits"] = late.pending
+                if late and (annotations := late.bounded_annotations()):
+                    cursor_payload["pending_annotations"] = annotations
                 if cur_raw is not None:
                     cursor_payload["last_visit_raw"] = cur_raw
                 if sig is not None or cursor_payload != cursor:

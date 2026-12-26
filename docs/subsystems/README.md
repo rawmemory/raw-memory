@@ -250,11 +250,13 @@ evidence where available. A match does not establish full coverage.
 Preserve the old high-water timestamp across resets. An inode change
 alone does not prove native IDs have been reused. The default lookback
 applies at bootstrap. Explicit cutoffs also apply on subsequent passes.
-The direct local sink can retry up to 32 undelivered Chromium observations
-for two minutes, with unchanged policy and native identity. Check for prior
-delivery and withdrawals in the same write transaction as ingest.
-See `tests/test_browser_history_integrity.py`, `tests/test_browser_history_late.py`
-and `tests/test_capture_audit.py`.
+The direct local sink checks up to 32 Chromium candidates within two minutes.
+Undelivered visits take priority. Only a newly created, ungrouped page can
+authorize its own missing visit-level annotation. Recheck the exact receipt,
+device, policy revisions, prior delivery and withdrawals in the ingest
+transaction. Never replay the page or replace a recorded term.
+See `tests/test_browser_history_integrity.py`, `tests/test_browser_history_late.py`,
+`tests/test_browser_late_annotations.py` and `tests/test_capture_audit.py`.
 
 Owner-only POST routes under `/api/todos/sources` keep queries and pins out
 of request URLs. `search` scans current authorized originals independently
