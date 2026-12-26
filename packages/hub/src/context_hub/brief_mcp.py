@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import secrets
+import time
+from pathlib import Path
 from typing import Any
 
 from .context_brief import (
@@ -14,6 +17,65 @@ from .context_brief import (
     read_citation,
 )
 from .store import HubStore, HubStoreError
+
+
+def _install_brief_diagnostics_hook(mcp: Any, data_dir: Path, *, component: str = "mcp") -> None:
+    """Wrap Brief FastMCP tool registrations to capture scrubbed exceptions & frames.
+
+    Preserves `BriefServer`'s typed `CallToolResult` / `ToolError` pause semantics and never
+    writes durable files on normal reads or creates a missing `data_dir` on cold startup.
+    """
+    from .diagnostics_log import (
+        DiagnosticsLogger,
+        compact_traceback_frames,
+        make_signature,
+        scrub_diagnostic_text,
+    )
+
+    root = Path(data_dir).expanduser()
+    diag = DiagnosticsLogger(root, component=component)
+    orig_tool = mcp.tool
+
+    def _wrapped_tool(*t_args: Any, **t_kwargs: Any):
+        reg = orig_tool(*t_args, **t_kwargs)
+
+        def _decorator(fn):
+            tool_name = str(t_kwargs.get("name") or getattr(fn, "__name__", "unknown"))
+
+            @functools.wraps(fn)
+            def _guarded(*args: Any, **kwargs: Any):
+                t0 = time.perf_counter()
+                try:
+                    return fn(*args, **kwargs)
+                except Exception as exc:
+                    if root.is_dir():
+                        dur_ms = (time.perf_counter() - t0) * 1000.0
+                        exc_type = type(exc).__name__
+                        detail = scrub_diagnostic_text(str(exc), max_len=360)
+                        frames = compact_traceback_frames(exc, max_frames=16, scrub=True)
+                        diag.emit(
+                            "mcp_tool_exception",
+                            severity="error",
+                            signature=make_signature("mcp", tool_name, exc_type),
+                            detail=(
+                                f"{tool_name}: {exc_type}: {detail}"
+                                if detail
+                                else f"{tool_name}: {exc_type}"
+                            ),
+                            dur_ms=dur_ms,
+                            extra={
+                                "path": f"mcp://{tool_name}",
+                                "exc": exc_type,
+                                "frames": frames,
+                            },
+                        )
+                    raise
+
+            return reg(_guarded)
+
+        return _decorator
+
+    mcp.tool = _wrapped_tool
 
 
 def build_brief_server(store: HubStore):
@@ -75,6 +137,7 @@ def build_brief_server(store: HubStore):
             "Confirm actions with the user. Refresh stale citations."
         ),
     )
+    _install_brief_diagnostics_hook(server, Path(store.data_dir), component="mcp")
     read = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
     @server.tool(annotations=read)
@@ -88,11 +151,14 @@ def build_brief_server(store: HubStore):
             (f"b{i + 1}", secrets.token_hex(8))
             for i in range(MAX_BRIEF_ITEMS + MAX_BRIEF_BROWSER_ITEMS)
         )
-        result = build_brief(
-            store, project=scope, max_tokens=tokens, transport=True, text_pins=text_pins,
-        )
         if paused(store.data_dir):
-            result = {"paused": True, "items": []}
+            result: dict[str, Any] = {"paused": True, "items": []}
+        else:
+            result = build_brief(
+                store, project=scope, max_tokens=tokens, transport=True, text_pins=text_pins,
+            )
+            if paused(store.data_dir):
+                result = {"paused": True, "items": []}
         reply = _brief_result(result, text_pins=text_pins)
         item_count = len(result["items"])
         for index, item in enumerate(result["items"]):

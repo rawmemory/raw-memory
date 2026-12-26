@@ -1674,39 +1674,44 @@ def measure_mcp_profile_tokens(profile: MCPProfile = "lite") -> dict[str, int]:
         return dict(cached)
 
     import asyncio
+    import tempfile
 
-    tmp_store = HubStore(Path("/tmp/raw-memory-schema-measure"), in_memory=True)
-    try:
-        srv = build_mcp_server(tmp_store, profile=prof_key)  # type: ignore[arg-type]
+    from .atomic_io import ensure_valid_tempdir
 
-        async def _dump_tools() -> list[dict[str, Any]]:
-            tools = await srv.list_tools()
-            return [t.model_dump(mode="json", exclude_none=True) for t in tools]
-
+    ensure_valid_tempdir()
+    with tempfile.TemporaryDirectory(prefix="raw-memory-schema-measure-") as tmp_dir:
+        tmp_store = HubStore(Path(tmp_dir), in_memory=True)
         try:
-            tools_payload = asyncio.run(_dump_tools())
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            try:
-                tools_payload = loop.run_until_complete(_dump_tools())
-            finally:
-                loop.close()
+            srv = build_mcp_server(tmp_store, profile=prof_key)  # type: ignore[arg-type]
 
-        tools_json = json.dumps(tools_payload, ensure_ascii=False, separators=(",", ":"))
-        instructions_text = str(getattr(srv, "instructions", "") or "")
-        tools_tokens = estimate_text_tokens(tools_json)
-        instr_tokens = estimate_text_tokens(instructions_text)
-        measured = {
-            "tool_count": len(tools_payload),
-            "tools_chars": len(tools_json),
-            "tools_tokens": tools_tokens,
-            "instructions_tokens": instr_tokens,
-            "total_tokens": tools_tokens + instr_tokens,
-        }
-        _PROFILE_TOKEN_CACHE[prof_key] = measured
-        return dict(measured)
-    finally:
-        tmp_store.close()
+            async def _dump_tools() -> list[dict[str, Any]]:
+                tools = await srv.list_tools()
+                return [t.model_dump(mode="json", exclude_none=True) for t in tools]
+
+            try:
+                tools_payload = asyncio.run(_dump_tools())
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                try:
+                    tools_payload = loop.run_until_complete(_dump_tools())
+                finally:
+                    loop.close()
+
+            tools_json = json.dumps(tools_payload, ensure_ascii=False, separators=(",", ":"))
+            instructions_text = str(getattr(srv, "instructions", "") or "")
+            tools_tokens = estimate_text_tokens(tools_json)
+            instr_tokens = estimate_text_tokens(instructions_text)
+            measured = {
+                "tool_count": len(tools_payload),
+                "tools_chars": len(tools_json),
+                "tools_tokens": tools_tokens,
+                "instructions_tokens": instr_tokens,
+                "total_tokens": tools_tokens + instr_tokens,
+            }
+            _PROFILE_TOKEN_CACHE[prof_key] = measured
+            return dict(measured)
+        finally:
+            tmp_store.close()
 
 
 _DREAM_REASON_COUNT_RE = re.compile(r"(\d+)")
@@ -2160,46 +2165,11 @@ def build_mcp_server(
 
         return read
 
-    @mcp.resource("context://now")
-    @memory_resource
-    def resource_now() -> str:
-        """Recent personal context activity overview across channels (privacy-filtered)."""
-        return json.dumps(
-            redact_agent_payload(store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)),
-            ensure_ascii=False,
-            indent=2,
-        )
-
     @mcp.resource("context://curation-rules")
     @memory_resource
     def resource_curation_rules() -> str:
         """Authoritative v3.0 Skill rules, model policy, and AutoDream invariants for Agent-as-Curator."""
         return redact_sensitive_text(load_curation_rules(store.data_dir)["rules_markdown"])[0]
-
-    @mcp.resource("context://projects")
-    @memory_resource
-    def resource_projects() -> str:
-        """Active projects, event volumes, and pending curation counts (privacy-filtered)."""
-        return json.dumps(
-            redact_agent_payload({"projects": store.list_projects(agent=True)}),
-            ensure_ascii=False,
-            indent=2,
-        )
-
-    @mcp.resource("context://memory-index")
-    @memory_resource
-    def resource_memory_index() -> str:
-        """Compact Prompt-Cache-stable, privacy-filtered Personal Memory Index."""
-        from .md_memory_bridge import is_markdown_memory_active, render_markdown_hook_context
-
-        if is_markdown_memory_active(store.data_dir):
-            hot_md = render_markdown_hook_context(store.data_dir)
-            if hot_md:
-                return hot_md
-        hot = store.render_hot_memory_index(agent=True, include_dream_hint=True)
-        if hot:
-            return redact_sensitive_text(hot)[0]
-        return "# Raw Memory · Personal Memory Index\n\n_No shareable curated memories yet._\n"
 
     def _vault_dir() -> Path:
         return Path(store.data_dir) / "vault"
@@ -2306,14 +2276,75 @@ def build_mcp_server(
             workbench_url=default_workbench_url(),
         )
 
-    @mcp.resource("context://vault-profile")
-    @memory_resource
-    def resource_vault_profile() -> str:
-        """T1 agent_readable personal profile fields + non-secret T2/T3 Vault catalog (zero T2/T3 plaintext)."""
-        return json.dumps(_handle_vault_read(subject="self"), ensure_ascii=False, indent=2)
+    # Consumption & Vault profile resources are strictly excluded from the `curator` profile
+    # so curator-only sessions never gain access to Vault T1 PII/catalog or general context feeds.
+    if profile != "curator":
+
+        @mcp.resource("context://now")
+        @memory_resource
+        def resource_now() -> str:
+            """Recent personal context activity overview across channels (privacy-filtered)."""
+            return json.dumps(
+                redact_agent_payload(store.what_was_i_doing(minutes=180, agent=True, max_tokens=1000)),
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        @mcp.resource("context://projects")
+        @memory_resource
+        def resource_projects() -> str:
+            """Active projects, event volumes, and pending curation counts (privacy-filtered)."""
+            return json.dumps(
+                redact_agent_payload({"projects": store.list_projects(agent=True)}),
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        @mcp.resource("context://memory-index")
+        @memory_resource
+        def resource_memory_index() -> str:
+            """Compact Prompt-Cache-stable, privacy-filtered Personal Memory Index."""
+            from .md_memory_bridge import is_markdown_memory_active, render_markdown_hook_context
+
+            if is_markdown_memory_active(store.data_dir):
+                hot_md = render_markdown_hook_context(store.data_dir)
+                if hot_md:
+                    return hot_md
+            hot = store.render_hot_memory_index(agent=True, include_dream_hint=True)
+            if hot:
+                return redact_sensitive_text(hot)[0]
+            return "# Raw Memory · Personal Memory Index\n\n_No shareable curated memories yet._\n"
+
+        @mcp.resource("context://vault-profile")
+        @memory_resource
+        def resource_vault_profile() -> str:
+            """T1 agent_readable personal profile fields + non-secret T2/T3 Vault catalog (zero T2/T3 plaintext)."""
+            return json.dumps(_handle_vault_read(subject="self"), ensure_ascii=False, indent=2)
 
     # ---------------- MCP Prompts ----------------
+    _paused_prompt_notice = (
+        "[paused] Raw Memory Agent access is paused. "
+        "Resume Raw Memory before running curation or AutoDream prompts."
+    )
+
+    def memory_prompt(fn):
+        from functools import wraps
+
+        from .agent_pause import paused
+
+        @wraps(fn)
+        def render(*args: Any, **kwargs: Any) -> str:
+            if paused(store.data_dir):
+                return _paused_prompt_notice
+            rendered = fn(*args, **kwargs)
+            if paused(store.data_dir):
+                return _paused_prompt_notice
+            return redact_sensitive_text(str(rendered or ""))[0]
+
+        return render
+
     @mcp.prompt()
+    @memory_prompt
     def curate_pending_context(
         curator_agent: str = "antigravity",
         project: str = "",
@@ -2327,6 +2358,7 @@ def build_mcp_server(
         )
 
     @mcp.prompt()
+    @memory_prompt
     def dream_consolidate_memory(
         curator_agent: str = "antigravity",
         project: str = "",
