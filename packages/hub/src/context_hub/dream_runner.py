@@ -26,6 +26,7 @@ import re
 import selectors
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -4378,6 +4379,214 @@ def _run_post_dream_semantic_index(
         }
 
 
+def _is_safe_live_append_episode(
+    conn: sqlite3.Connection,
+    key: str,
+    snapshot: tuple[int, str],
+    *,
+    expected_rev: int,
+    actual_rev: int,
+) -> bool:
+    """Return True iff `key` changed solely by safe shareable/redacted live appends."""
+    episode = conn.execute("SELECT * FROM episodes WHERE id=?", (key,)).fetchone()
+    if not episode or episode["status"] != "pending_curation":
+        return False
+    through, _ = snapshot
+    if not through or episode_snapshot(conn, episode, through=through) != snapshot:
+        return False
+    now = now_ms()
+    count, safe = conn.execute(
+        """SELECT COUNT(*), MIN(r.episode_id IS ee.episode_id AND r.deleted=0
+                  AND r.privacy_tier IN ('shareable','redacted')
+                  AND (r.valid_until IS NULL OR r.valid_until>?))
+           FROM episode_events ee CROSS JOIN raw_events r ON r.id=ee.raw_id
+           WHERE ee.episode_id=? AND r.rowid>?""",
+        (now, key, through),
+    ).fetchone()
+    if count <= 0 or safe != 1 or (actual_rev - expected_rev) != count:
+        return False
+    tainted = conn.execute(
+        """SELECT 1 FROM raw_events r
+           WHERE r.episode_id=? AND r.rowid>?
+             AND (r.deleted!=0
+                  OR r.privacy_tier NOT IN ('shareable','redacted')
+                  OR (r.valid_until IS NOT NULL AND r.valid_until<=?))
+           LIMIT 1""",
+        (key, through, now),
+    ).fetchone()
+    return tainted is None
+
+
+def _can_retry_stale_curation(
+    store: HubStore,
+    brief: dict[str, Any] | None,
+    exc: StaleCurationError,
+    *,
+    allow_local_only: bool,
+    cfg: dict[str, Any],
+    config_override: dict[str, Any] | None,
+    if_due: bool,
+    force: bool,
+) -> bool:
+    """Allow 1 bounded re-prepare retry ONLY for non-withdrawal concurrent inventory races.
+
+    Strictly fails closed (returns False) on:
+    - Capture privacy pause or any dream config/policy digest change (or corrupt config)
+    - Sampled/unsampled evidence deletion, expiry, edit, or privacy downgrade
+    - Attached meeting context changes or visibility/validity changes
+    - Manual episode edits/status/project changes or non-shareable appends
+    - Memory/decision withdrawal, deletion, retraction, or privacy tightening
+    """
+    if is_capture_privacy_paused(store.data_dir):
+        return False
+    if config_override is None:
+        fresh_cfg = load_dream_config(store.data_dir)
+        if bool(fresh_cfg.get("allow_local_only")) != bool(allow_local_only):
+            return False
+        if (
+            str(fresh_cfg.get("runner_mode") or "").strip().lower() == "manual"
+            and str(cfg.get("runner_mode") or "").strip().lower() != "manual"
+        ):
+            return False
+        if if_due and not force:
+            if not fresh_cfg.get("enabled", True):
+                return False
+            expected_digest = brief.get("_schedule_digest") if brief is not None else None
+            if expected_digest:
+                if digest(fresh_cfg) != expected_digest:
+                    return False
+            elif digest(fresh_cfg) != digest(cfg):
+                return False
+
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "settings changed",
+            "evidence changed",
+            "meeting context",
+            "visibility",
+            "validity",
+        )
+    ):
+        return False
+
+    if brief is None:
+        return False
+
+    now_v = now_ms()
+    with store._tx(False) as conn:
+        # 1. Sampled raw evidence must be completely untouched (zero withdrawal/edit/downgrade).
+        ev_revs = brief.get("evidence_revisions") or {}
+        if set(ev_revs) != set(brief.get("valid_evidence_ids") or ()):
+            return False
+        if ev_revs:
+            try:
+                if evidence_revisions(conn, set(ev_revs)) != ev_revs:
+                    return False
+            except StaleCurationError:
+                return False
+            if not allow_local_only:
+                priv_bad = conn.execute(
+                    """SELECT 1 FROM json_each(?) refs CROSS JOIN raw_events r
+                       WHERE r.id=refs.value
+                         AND (r.deleted!=0
+                              OR r.privacy_tier NOT IN ('shareable','redacted')
+                              OR (r.valid_until IS NOT NULL AND r.valid_until<=?))
+                       LIMIT 1""",
+                    (json.dumps(sorted(ev_revs)), now_v),
+                ).fetchone()
+                if priv_bad is not None:
+                    return False
+
+        # 2. Attached meeting context must be completely untouched.
+        mtg_revs = brief.get("meeting_context_revisions") or {}
+        if mtg_revs:
+            try:
+                if evidence_revisions(conn, set(mtg_revs)) != mtg_revs:
+                    return False
+            except StaleCurationError:
+                return False
+            mtg_rows = conn.execute(
+                """SELECT id, deleted, privacy_tier, valid_until FROM raw_events
+                   WHERE id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(sorted(mtg_revs)),),
+            ).fetchall()
+            if len(mtg_rows) != len(mtg_revs) or any(
+                int(r["deleted"] or 0) != 0
+                or (not allow_local_only and r["privacy_tier"] not in ("shareable", "redacted"))
+                or (r["valid_until"] is not None and int(r["valid_until"]) <= now_v)
+                for r in mtg_rows
+            ):
+                return False
+
+        # 3. Any changed episode must have changed ONLY by pure safe shareable/redacted live appends.
+        ep_revs = brief.get("episode_revisions") or {}
+        append_guards = brief.get("_append_guards") or {}
+        if ep_revs:
+            actual_eps = dict(
+                conn.execute(
+                    """SELECT item.id, item.revision FROM json_each(?) refs CROSS JOIN episodes item
+                       WHERE item.id=refs.value""",
+                    (json.dumps(sorted(ep_revs)),),
+                )
+            )
+            for key, expected_rev in ep_revs.items():
+                actual_rev = actual_eps.get(key)
+                if actual_rev == expected_rev:
+                    continue
+                if (
+                    actual_rev is None
+                    or actual_rev <= expected_rev
+                    or key not in append_guards
+                    or not _is_safe_live_append_episode(
+                        conn,
+                        key,
+                        append_guards[key],
+                        expected_rev=expected_rev,
+                        actual_rev=actual_rev,
+                    )
+                ):
+                    return False
+
+        # 4. Existing memories & decisions in the brief must not have been deleted, retracted, or downgraded.
+        mem_revs = brief.get("memory_revisions") or {}
+        if mem_revs:
+            mem_rows = {
+                str(r["id"]): dict(r)
+                for r in conn.execute(
+                    """SELECT id, deleted, (expires_at IS NULL OR expires_at>?) AS valid_ok
+                       FROM memories WHERE id IN (SELECT value FROM json_each(?))""",
+                    (now_v, json.dumps(sorted(mem_revs))),
+                )
+            }
+            for key in mem_revs:
+                row = mem_rows.get(key)
+                if not row or int(row["deleted"] or 0) != 0 or not int(row["valid_ok"] or 0):
+                    return False
+                if not allow_local_only and not derivative_allowed(conn, "memory", key):
+                    return False
+
+        dec_revs = brief.get("decision_revisions") or {}
+        if dec_revs:
+            dec_rows = {
+                str(r["id"]): dict(r)
+                for r in conn.execute(
+                    """SELECT id, status FROM decisions
+                       WHERE id IN (SELECT value FROM json_each(?))""",
+                    (json.dumps(sorted(dec_revs)),),
+                )
+            }
+            for key in dec_revs:
+                row = dec_rows.get(key)
+                if not row or str(row["status"] or "") != "active":
+                    return False
+                if not allow_local_only and not derivative_allowed(conn, "decision", key):
+                    return False
+
+    return True
+
+
 def run_daily_dream(
     store: HubStore,
     *,
@@ -4389,6 +4598,7 @@ def run_daily_dream(
     runner_override: str | None = None,
     config_override: dict[str, Any] | None = None,
     goal: str | None = None,
+    max_stale_retries: int = 0,
 ) -> dict[str, Any]:
     """Execute one idempotent, locked, sandboxed Daily AutoDream consolidation cycle."""
     data_dir = store.data_dir
@@ -4474,47 +4684,19 @@ def run_daily_dream(
             "message": "另一个 AutoDream 整理任务正在运行中",
         }
 
+    stale_retry_budget = 0 if dry_run else max(0, min(int(max_stale_retries), 1))
     run_id: str | None = None
     cand_kind = selected_runner
-    try:
-        if not dry_run and is_lock_file_active(
-            data_dir / VOICE_FAST_PATH_LOCK_FILENAME,
-            max_stale_seconds=600,
-        ):
-            return {
-                "ok": True,
-                "status": "skipped_voice_running",
-                "run_key": run_key,
-                "message": "语音快轨正在整理中，稍后自动重试",
-            }
-        if not dry_run:
-            # Only the exclusive daily/backfill lock holder can know that a
-            # previous daily process died before recording a terminal state.
-            with store._tx(True) as conn:
-                conn.execute(
-                    """UPDATE dream_runs SET status='failed',finished_at=?,error_code='interrupted',
-                       error_message='上次整理进程中断，未记录完成状态'
-                       WHERE status='running' AND finished_at IS NULL AND run_key GLOB 'daily-????-??-??'""",
-                    (now_ms(),),
-                )
-            if if_due and not force and store.has_successful_dream_run(run_key):
-                return {"ok": True, "status": "skipped_already_done", "run_key": run_key}
-        # The model must see the post-sweep inventory. Otherwise our own
-        # expiry/decay can invalidate a freshly generated prompt.
-        lifecycle = store.sweep_memory_lifecycle(
-            dry_run=dry_run,
-            record_diffs=not dry_run,
-            include_local_only=False,
-            auto_promote_procedural=bool(cfg.get("auto_promote_procedural", False)),
-            actor="autodream:lifecycle",
-        )
-        dream_st_now = store.get_dream_status(agent=not bool(cfg["allow_local_only"]))
-        is_first_dream = int(dream_st_now.get("run_count") or 0) == 0 and latest_ok_run is None
-        scheduled_idle_minutes = (
-            DEFAULT_SCHEDULED_EPISODE_IDLE_MINUTES
-            if (trigger == "scheduled" and not force and target_date is None)
-            else 0
-        )
+    brief: dict[str, Any] | None = None
+    lifecycle: dict[str, Any] = {"dream_diffs": []}
+
+    def _execute_attempt(
+        *,
+        is_first_dream: bool,
+        scheduled_idle_minutes: int,
+        stale_retries_used: int,
+    ) -> dict[str, Any]:
+        nonlocal brief, run_id, cand_kind
         brief = prepare_daily_dream_brief(
             store,
             target_date=target_date,
@@ -4542,12 +4724,24 @@ def run_daily_dream(
             }
 
         if not brief["has_work"] and not force and int(brief.get("active_idle_deferred_count") or 0) > 0:
+            idle_msg = f"当前 {brief['active_idle_deferred_count']} 段待整理会话仍处于 {scheduled_idle_minutes} 分钟活跃窗口，稍后自动重试"
+            if run_id is not None:
+                store.finish_dream_run(
+                    run_id,
+                    status="skipped_active_sessions",
+                    episodes_scanned=0,
+                    episodes_triaged_noise=brief["triaged_noise_count"],
+                    diffs_created=len(lifecycle.get("dream_diffs") or []),
+                    brief_path=brief["brief_path"],
+                    summary=idle_msg,
+                )
+                run_id = None
             return {
                 "ok": True,
                 "status": "skipped_active_sessions",
                 "run_key": run_key,
                 "active_idle_deferred_count": int(brief["active_idle_deferred_count"]),
-                "message": f"当前 {brief['active_idle_deferred_count']} 段待整理会话仍处于 {scheduled_idle_minutes} 分钟活跃窗口，稍后自动重试",
+                "message": idle_msg,
                 "lifecycle": lifecycle,
             }
 
@@ -4556,14 +4750,15 @@ def run_daily_dream(
             if config_override is None:
                 brief["_schedule_digest"] = digest(cfg)
 
-        run_row = store.start_dream_run(
-            run_key=run_key,
-            trigger=trigger,
-            runner_kind=selected_runner,
-            window_start_ms=brief["window_start_ms"],
-            window_end_ms=brief["window_end_ms"],
-        )
-        run_id = str(run_row["id"])
+        if run_id is None:
+            run_row = store.start_dream_run(
+                run_key=run_key,
+                trigger=trigger,
+                runner_kind=selected_runner,
+                window_start_ms=brief["window_start_ms"],
+                window_end_ms=brief["window_end_ms"],
+            )
+            run_id = str(run_row["id"])
 
         lc_expired_n = len(lifecycle.get("ttl_expired_ids") or [])
         lc_decayed_n = len(lifecycle.get("unused_decayed_ids") or [])
@@ -5297,7 +5492,72 @@ def run_daily_dream(
             out_payload["pending_review"] = brief["pending_review"]
         if mobile_export_info is not None:
             out_payload["mobile_export"] = mobile_export_info
+        if stale_retries_used > 0:
+            out_payload["stale_retries"] = stale_retries_used
         return out_payload
+
+    try:
+        if not dry_run and is_lock_file_active(
+            data_dir / VOICE_FAST_PATH_LOCK_FILENAME,
+            max_stale_seconds=600,
+        ):
+            return {
+                "ok": True,
+                "status": "skipped_voice_running",
+                "run_key": run_key,
+                "message": "语音快轨正在整理中，稍后自动重试",
+            }
+        if not dry_run:
+            # Only the exclusive daily/backfill lock holder can know that a
+            # previous daily process died before recording a terminal state.
+            with store._tx(True) as conn:
+                conn.execute(
+                    """UPDATE dream_runs SET status='failed',finished_at=?,error_code='interrupted',
+                       error_message='上次整理进程中断，未记录完成状态'
+                       WHERE status='running' AND finished_at IS NULL AND run_key GLOB 'daily-????-??-??'""",
+                    (now_ms(),),
+                )
+            if if_due and not force and store.has_successful_dream_run(run_key):
+                return {"ok": True, "status": "skipped_already_done", "run_key": run_key}
+        # The model must see the post-sweep inventory. Otherwise our own
+        # expiry/decay can invalidate a freshly generated prompt.
+        lifecycle = store.sweep_memory_lifecycle(
+            dry_run=dry_run,
+            record_diffs=not dry_run,
+            include_local_only=False,
+            auto_promote_procedural=bool(cfg.get("auto_promote_procedural", False)),
+            actor="autodream:lifecycle",
+        )
+        dream_st_now = store.get_dream_status(agent=not bool(cfg["allow_local_only"]))
+        is_first_dream = int(dream_st_now.get("run_count") or 0) == 0 and latest_ok_run is None
+        scheduled_idle_minutes = (
+            DEFAULT_SCHEDULED_EPISODE_IDLE_MINUTES
+            if (trigger == "scheduled" and not force and target_date is None)
+            else 0
+        )
+
+        stale_retries_used = 0
+        while True:
+            try:
+                return _execute_attempt(
+                    is_first_dream=is_first_dream,
+                    scheduled_idle_minutes=scheduled_idle_minutes,
+                    stale_retries_used=stale_retries_used,
+                )
+            except StaleCurationError as stale_exc:
+                if stale_retries_used < stale_retry_budget and _can_retry_stale_curation(
+                    store,
+                    brief,
+                    stale_exc,
+                    allow_local_only=bool(cfg["allow_local_only"]),
+                    cfg=cfg,
+                    config_override=config_override,
+                    if_due=if_due,
+                    force=force,
+                ):
+                    stale_retries_used += 1
+                    continue
+                raise
     except RuntimeError as exc:
         # Never replay stale input or report an unrelated processing failure as stale.
         stale = isinstance(exc, StaleCurationError)
@@ -5330,11 +5590,12 @@ def run_daily_dream(
             return {"ok": False, "status": "failed", "run_key": run_key, "message": message}
         done = store.finish_dream_run(
             run_id, status="failed", runner_kind=cand_kind,
-            episodes_scanned=brief["episodes_count"],
-            episodes_triaged_noise=brief["triaged_noise_count"],
-            brief_path=brief["brief_path"], error_code="stale_inventory" if stale else "failed",
+            episodes_scanned=(brief or {}).get("episodes_count", 0),
+            episodes_triaged_noise=(brief or {}).get("triaged_noise_count", 0),
+            brief_path=(brief or {}).get("brief_path", ""),
+            error_code="stale_inventory" if stale else "failed",
             error_message=message,
-            diffs_created=len(lifecycle["dream_diffs"]),
+            diffs_created=len(lifecycle.get("dream_diffs") or []),
         )
         return {"ok": False, "status": "failed", "run_key": run_key, "run": done, "message": message}
     except Exception as exc:

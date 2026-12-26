@@ -2495,6 +2495,7 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     target_date=args.date,
                     runner_override=args.runner,
                     goal=args.goal,
+                    max_stale_retries=1,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("ok") else 1

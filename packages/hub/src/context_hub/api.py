@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 import secrets
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
@@ -30,6 +32,7 @@ from .curation_rules import (
     reset_curator_skill,
     save_curator_skill,
 )
+from .diagnostics_log import normalize_api_path, scrub_diagnostic_text
 from .dream_runner import (
     compute_next_scheduled_run_ms,
     detect_dream_runners,
@@ -50,6 +53,8 @@ from .models import (
 )
 from .privacy import redact_agent_payload
 from .store import HubStore, HubStoreError
+
+logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -438,6 +443,25 @@ def create_app(
     @app.exception_handler(HubStoreError)
     async def _store_error(_: Request, exc: HubStoreError) -> JSONResponse:
         return JSONResponse(status_code=exc.status, content={"error": str(exc)})
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _sqlite_operational_error_handler(
+        request: Request, exc: sqlite3.OperationalError
+    ) -> JSONResponse:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "database_busy", "retryable": True},
+                headers={"Retry-After": "2"},
+            )
+        logger.error(
+            "Unhandled sqlite3.OperationalError on %s %s: %s",
+            request.method,
+            normalize_api_path(request.url.path),
+            scrub_diagnostic_text(str(exc), max_len=240),
+        )
+        return JSONResponse(status_code=500, content={"detail": "database_error"})
 
     def resolve_role(
         request: Request,
@@ -1179,6 +1203,7 @@ def create_app(
             target_date=req.date,
             runner_override=req.runner,
             goal=req.goal,
+            max_stale_retries=1,
         )
 
     @app.get("/api/v1/dream/lifecycle")
