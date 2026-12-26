@@ -33,6 +33,8 @@ def main(argv=None):
     parser.add_argument("--plugin-source", action="append", default=[], help="Required for plugins. Reported by slot only")
     parser.add_argument("--im-archive", type=Path, help="With --collector im --compare, verify one tracked local export")
     parser.add_argument("--compare", action="store_true", help="Read the selected channels' tracked local evidence")
+    parser.add_argument("--bookmark-snapshot", action="store_true",
+                        help="With browser --compare, check current bookmark checkpoints separately from dated visits")
     parser.add_argument("--daily", action="store_true", help="Include indexed counts per UTC date")
     parser.add_argument("--days", type=int, help="Rolling window, default 7 days, maximum 90")
     parser.add_argument("--settle-minutes", type=int, help="Exclude recent minutes, default 10")
@@ -54,7 +56,7 @@ def main(argv=None):
             result = report(
                 args.source_dir.expanduser(), _split(args.collector), providers=_split(args.provider),
                 plugin_sources=_split(args.plugin_source), compare=args.compare, daily=args.daily,
-                im_archive=args.im_archive,
+                im_archive=args.im_archive, bookmark_snapshot=args.bookmark_snapshot,
                 since_ms=start, through_ms=end,
             )
     except ValueError:

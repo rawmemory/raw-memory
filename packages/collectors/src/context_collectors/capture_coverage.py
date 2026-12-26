@@ -12,7 +12,7 @@ from pathlib import Path
 from context_hub.cloud_files import safe_directory
 
 from . import capture_audit as audit
-from . import capture_messages
+from . import capture_bookmarks, capture_messages
 from .browser import load_browser_config
 from .capture_browser_gaps import GAP_HINTS
 from .capture_conversations import _ALIASES, CONFLICT_FIELDS, PROVIDERS
@@ -104,6 +104,21 @@ def _projection(raw: dict, source: str, provider: str | None, start: int, end: i
         if any(sum(row[k] for row in origins.values()) != kinds["search_query"][k] for k in audit._BUCKETS):
             raise ValueError
         extra["by_search_source"] = origins
+        if "bookmark_snapshot" in raw:
+            current = _numbers(raw["bookmark_snapshot"], capture_bookmarks.FIELDS)
+            if (len(current) != len(capture_bookmarks.FIELDS)
+                    or sum(current[k] for k in capture_bookmarks.ITEMS) != current["items"]
+                    or not current["compared_profiles"] and current["items"]
+                    or sum(current[k] for k in capture_bookmarks.FIELDS[:3]) > stats["profiles"]):
+                raise ValueError
+            # Checkpoint dates are observation times. Never count them as
+            # original bookmark additions inside the requested visit window.
+            extra["bookmark_snapshot"] = current
+            if status == "compared" and (
+                not current["compared_profiles"] or current["unavailable_profiles"] or current["changed_profiles"]
+                or current["pending"] or current["missing"] or current["unverified"]
+            ):
+                status = "partial"
     if source == "ai_chat":
         parts = [stats[k] for k in ("role_matched", "time_matched", "body_matched")]
         if (not sum(parts) - 2 * matched <= stats["fully_matched"] <= min(parts) <= max(parts) <= matched
@@ -227,7 +242,7 @@ def _selections(channels: Iterable[str], providers: Iterable[str], plugin_source
 
 def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = (),
            plugin_sources: Iterable[str] = (), compare: bool = False, daily: bool = False,
-           im_archive: Path | None = None,
+           im_archive: Path | None = None, bookmark_snapshot: bool = False,
            since_ms: int, through_ms: int) -> dict:
     if (type(since_ms) is not int or type(through_ms) is not int
             or not 0 < since_ms <= through_ms <= time.time_ns() // 1_000_000
@@ -235,6 +250,8 @@ def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = ()
         raise ValueError
     selections = list(_selections(channels, providers, plugin_sources))
     if im_archive is not None and not (compare and any(channel == "im" for channel, *_ in selections)):
+        raise ValueError
+    if bookmark_snapshot and not (compare and any(channel == "browser" for channel, *_ in selections)):
         raise ValueError
     result = {"since_ms": since_ms, "through_ms": through_ms}
     rows = []
@@ -260,7 +277,10 @@ def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = ()
                     else:
                         raw = audit.compare_capture(
                             root, channel, provider=provider, since_ms=since_ms, through_ms=through_ms,
+                            **({"bookmark_snapshot": True} if bookmark_snapshot and channel == "browser" else {}),
                         )
+                        if not bookmark_snapshot:
+                            raw.pop("bookmark_snapshot", None)
                     projection = _projection(raw, channel, provider, since_ms, through_ms)
                     if projection["status"] in ("disabled_or_paused", "archive_unavailable", "comparison_failed"):
                         row.update(projection)
@@ -284,6 +304,10 @@ def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = ()
         for row, (_, source, _, _) in zip(rows, selections, strict=True):
             if row["status"] != "disabled_or_paused":
                 _check_selection(root, source)
+                if "bookmark_snapshot" in row and not load_browser_config(
+                    audit.default_browser_config_path(root), read_only=True,
+                ).get("sync_bookmarks"):
+                    raise audit._Blocked
     except audit._Blocked:
         return {**result, "status": "disabled_or_paused"}
     except Exception:

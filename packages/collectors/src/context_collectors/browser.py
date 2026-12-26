@@ -39,7 +39,7 @@ from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.browser_ingest import host_matches_rule as _host_matches_rule
 from context_hub.browser_ingest import load_domain_policy
 from context_hub.browser_quality import preview
-from context_hub.cloud_files import is_placeholder
+from context_hub.cloud_files import is_placeholder, safe_directory
 from context_hub.models import RawEventIn
 from context_hub.privacy import sanitize_http_url, scrub_inline_urls
 
@@ -830,6 +830,19 @@ def _search_event(
     )
 
 
+def _bookmark_stat(path: Path) -> os.stat_result:
+    if not safe_directory(path.parent):
+        raise OSError("Unsafe bookmark directory")
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or is_placeholder(path, st):
+        raise OSError("Unavailable bookmark file")
+    return st
+
+
+def _bookmark_signature(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def _parse_chromium_bookmarks(
     bookmarks_path: Path,
     *,
@@ -845,7 +858,14 @@ def _parse_chromium_bookmarks(
     requested: set[str] | None = None,
 ) -> list[RawEventIn]:
     """Parse Chromium `Bookmarks` JSON into high-intent `kind='bookmark'` RawEventIn records."""
-    raw = json.loads(bookmarks_path.read_text(encoding="utf-8"))
+    before = _bookmark_stat(bookmarks_path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(bookmarks_path, flags), "rb") as reader:
+        if _bookmark_signature(os.fstat(reader.fileno())) != _bookmark_signature(before):
+            raise OSError("Bookmark file replaced")
+        raw = json.loads(reader.read().decode("utf-8"))
+        if _bookmark_signature(os.fstat(reader.fileno())) != _bookmark_signature(before):
+            raise OSError("Bookmark file changed")
     roots = raw.get("roots") if isinstance(raw, dict) else None
     if not isinstance(roots, dict) or not roots:
         raise ValueError("Incomplete bookmark roots")
@@ -870,7 +890,7 @@ def _parse_chromium_bookmarks(
             t_ms = _chromium_us_to_unix_ms(added_us)
             time_source = "bookmark_date_added" if t_ms > 0 else "file_mtime"
             if t_ms <= 0:
-                t_ms = int(bookmarks_path.stat().st_mtime * 1000)
+                t_ms = before.st_mtime_ns // 1_000_000
             bm_id = str(node.get("guid") or node.get("id") or "")
             items.append((t_ms, bm_id, title, url, " / ".join(folder_parts), time_source))
         elif ntype in {"folder", None} and isinstance(node.get("children"), list):
@@ -891,9 +911,13 @@ def _parse_chromium_bookmarks(
     # Keep most recently added bookmarks up to cap
     items.sort(key=lambda x: x[0], reverse=True)
     events: list[RawEventIn] = []
+    seen_ids: set[str] = set()
     for t_ms, bm_id, title, url, folder, time_source in items[:max_bookmarks]:
         url_norm = canonicalize_url(url)
         sid = hashlib.sha256(f"bm:{browser}:{profile}:{bm_id or url_norm}:{url_norm}".encode()).hexdigest()[:24]
+        if sid in seen_ids:
+            raise ValueError("Ambiguous bookmark identity")
+        seen_ids.add(sid)
         if requested is not None and _scoped_id(sid, namespace) not in requested:
             continue
         host = (urlparse(url_norm).hostname or "").casefold()
@@ -1139,6 +1163,13 @@ def _bookmark_digest(*values: Any) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()[:24]
 
 
+def _bookmark_proof(ctx: dict, title: str, tier: str, stamp: int) -> list[str]:
+    return [
+        ctx["page_ref"], _bookmark_digest(ctx["folder"]),
+        _bookmark_digest(title, tier, stamp if ctx["time_source"] == "bookmark_date_added" else None),
+    ]
+
+
 def _bookmark_delta(
     src: BrowserProfileSource, events: list[RawEventIn], before: dict[str, Any] | None, mtime_ns: int,
     *, observed: int, resumed: bool, pending: set[str],
@@ -1153,11 +1184,7 @@ def _bookmark_delta(
     for ev in events:
         key = ev.provenance.source_id
         ctx = ev.context
-        after[key] = [
-            ctx["page_ref"], _bookmark_digest(ctx["folder"]),
-            _bookmark_digest(ev.content["title"], ev.privacy.tier,
-                             ev.t_start if ctx["time_source"] == "bookmark_date_added" else None),
-        ]
+        after[key] = _bookmark_proof(ctx, ev.content["title"], ev.privacy.tier, ev.t_start)
         if before is None or after[key] != before.get(key):
             emitted.append(ev)
     if before is None:
@@ -1892,11 +1919,13 @@ class BrowserHistoryCollector:
                 # Hashes only. Retain scope and roots to reject partial or policy-filtered baselines.
                 checkpoints.put(self.name, bm_key, cursor={**prior, "paused": True})
             return
-        if not src.bookmarks_path.is_file():
-            return
         try:
-            bst = src.bookmarks_path.stat()
-        except OSError:
+            bst = _bookmark_stat(src.bookmarks_path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            report.skipped_errors += 1
+            report.errors.append(f"{src.browser}:{src.profile}:bookmarks: {type(exc).__name__}")
             return
         cursor = (cp or {}).get("cursor") or {}
         signature = _bookmark_digest(policy.get("blocked_domains"), policy.get("local_only_domains"),
@@ -1916,6 +1945,7 @@ class BrowserHistoryCollector:
             and cp.get("inode") == bst.st_ino
             and cp.get("file_size") == bst.st_size
             and cp.get("mtime_ns") == bst.st_mtime_ns
+            and cursor.get("ctime_ns", bst.st_ctime_ns) == bst.st_ctime_ns
         ):
             if not pending:
                 return
@@ -1940,9 +1970,8 @@ class BrowserHistoryCollector:
                 blocked_domains=list(policy.get("blocked_domains") or []),
                 local_only_domains=list(policy.get("local_only_domains") or []),
             )
-            latest = src.bookmarks_path.stat()
-            if ((bst.st_ino, bst.st_size, bst.st_mtime_ns) !=
-                    (latest.st_ino, latest.st_size, latest.st_mtime_ns)):
+            latest = _bookmark_stat(src.bookmarks_path)
+            if _bookmark_signature(bst) != _bookmark_signature(latest):
                 raise ValueError("Bookmark file changed while reading")
         except (OSError, ValueError, RecursionError, TypeError) as exc:
             report.skipped_errors += 1
@@ -2017,7 +2046,7 @@ class BrowserHistoryCollector:
             file_size=bst.st_size,
             mtime_ns=bst.st_mtime_ns,
             cursor={"bookmarks": len(after), "scope": signature, "roots": roots_digest,
-                    "state": after, "pending": pending, "observed_ms": observed},
+                    "state": after, "pending": pending, "observed_ms": observed, "ctime_ns": bst.st_ctime_ns},
         )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> BrowserSyncReport:

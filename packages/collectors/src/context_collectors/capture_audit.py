@@ -23,6 +23,7 @@ from typing import Any
 from context_hub.cloud_files import is_placeholder, safe_directory
 from context_hub.dream_runner import is_capture_privacy_paused
 
+from . import capture_bookmarks as bookmarks
 from .ai_chat import AIChatCollector
 from .ai_chat.parsers import parse_codex_file
 from .browser import (
@@ -482,7 +483,9 @@ def _compare_profile(
     return "changed_during_read" if stale() else failure
 
 
-def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int) -> dict:
+def _browser(
+    root: Path, db: sqlite3.Connection, start: int, end: int, days: int, *, bookmark_snapshot: bool = False,
+) -> dict:
     collector = BrowserHistoryCollector(
         data_dir=root, include_bookmarks=False, max_events_per_source=MAX_VISITS, since_days=days,
         read_only_config=True,
@@ -490,6 +493,9 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
     policy = collector._load_policy()
     if policy.get("config_error"):
         raise _Blocked
+    if bookmark_snapshot and not policy.get("sync_bookmarks"):
+        raise _Blocked
+    bookmark_counts = Counter(dict.fromkeys(bookmarks.FIELDS, 0))
     sources = collector._sources()
     totals = _BrowserCounts()
     stats = totals.stats
@@ -518,7 +524,16 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
             label = f"{src.browser}:{src.profile}" if src.engine != "safari" else "safari"
             owner = _position(db, collector.name, f"browser_profile_owner:{label}")
             ref = json.loads(owner["cursor_json"] or "{}").get("profile_ref") if owner else None
-            namespace = (src.profile_ref if ref and ref != src.profile_ref else "") + (cursor.get("generation") or "")
+            scope = src.profile_ref if ref and ref != src.profile_ref else ""
+            if bookmark_snapshot and src.engine == "chromium":
+                location = src.bookmarks_path or src.db_path.with_name("Bookmarks")
+                key = f"browser_bookmarks:{src.browser}:{src.profile}:{location}"
+                if bookmark_cp := _position(db, collector.name, key):
+                    bookmark_counts.update(bookmarks.snapshot(db, src, bookmark_cp, policy, scope))
+                    _check(root, collector.name)
+                elif src.bookmarks_path:
+                    bookmark_counts["unavailable_profiles"] += 1
+            namespace = scope + (cursor.get("generation") or "")
             failure = _compare_profile(root, src, collector, policy, namespace, index, start, end, pending)
         except _Blocked:
             raise
@@ -545,12 +560,13 @@ def _browser(root: Path, db: sqlite3.Connection, start: int, end: int, days: int
     return {
         "unit": "visit_evidence", "counts": dict(totals.counts), "sources": dict(stats),
         "by_kind": totals.by_kind, "by_search_source": totals.origins, "gap_hints": totals.gap_hints,
+        **({"bookmark_snapshot": dict(bookmark_counts)} if bookmark_snapshot else {}),
     }
 
 
 def compare_capture(
     root: Path, source: str, *, days: int = 7, settle_minutes: int = 10, provider: str | None = None,
-    since_ms: int | None = None, through_ms: int | None = None,
+    since_ms: int | None = None, through_ms: int | None = None, bookmark_snapshot: bool = False,
 ) -> dict:
     """Return only fixed aggregate metrics. Never print exceptions, paths, IDs or content."""
     from functools import partial
@@ -560,8 +576,11 @@ def compare_capture(
 
     if provider is not None and (source != "ai_chat" or provider not in PROVIDERS):
         raise ValueError("Choose one supported local provider with ai_chat")
+    if bookmark_snapshot and source != "browser":
+        raise ValueError("Bookmark snapshots require browser")
     readers = {
-        "browser": _browser, "clipboard": clipboard, "voice": voice,
+        "browser": partial(_browser, bookmark_snapshot=True) if bookmark_snapshot else _browser,
+        "clipboard": clipboard, "voice": voice,
         "ai_chat": partial(compare, provider=provider or "codex", factory=AIChatCollector),
     }
     if source not in readers or not 1 <= days <= 90 or not 0 <= settle_minutes < days * 1440:
