@@ -1306,7 +1306,9 @@ def parse_antigravity_records(
 # ----------------------------------------------------------------------
 _CODEX_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
 _CODEX_DEDUP_WINDOW_MS = 5_000
+_CODEX_SEEN_TURNS_RETENTION_MS = 2 * _CODEX_DEDUP_WINDOW_MS
 _CODEX_MAX_SEEN_TURNS = 4_000
+_CODEX_UNRESOLVED_TOOL_CALL_MAX = 128
 
 
 def _normalize_codex_turn_hash(text: str) -> str:
@@ -1368,6 +1370,7 @@ def parse_codex_file(
         for k, v in (resume_state.get("tool_calls_by_id") or {}).items()
         if isinstance(k, str) and isinstance(v, str)
     }
+    resolved_tool_call_ids: set[str] = set()
     saw_tool_call = bool(resume_state.get("saw_tool_call"))
     last_dialog_role = resume_state.get("last_dialog_role")
     handoff_turn = bool(resume_state.get("handoff_turn"))
@@ -1546,6 +1549,7 @@ def parse_codex_file(
             if call_id and name:
                 tool_calls_by_id.pop(call_id, None)
                 tool_calls_by_id[call_id] = name
+                resolved_tool_call_ids.discard(call_id)
             summary = _format_tool_call_summary(name or "tool", raw_args)
             if summary:
                 ts_ms = rec_ts if rec_ts is not None else last_ts_ms
@@ -1570,6 +1574,8 @@ def parse_codex_file(
             if not call_id and not saw_tool_call and obj.get("timestamp") is None:
                 return
             tool_name = tool_calls_by_id.get(call_id) if call_id else safe_id(p.get("name"))
+            if call_id and call_id in tool_calls_by_id:
+                resolved_tool_call_ids.add(call_id)
             summary, was_filtered = _format_tool_result_summary(
                 p.get("output"),
                 tool_name=tool_name,
@@ -1721,12 +1727,25 @@ def parse_codex_file(
                 ev.context.update(extra_ctx)
             events.append(ev)
 
+    # Time-prune expired dedup fingerprints strictly older than 2x the dedup window
+    # (retaining untimed `-1` sentinels and keeping `_CODEX_MAX_SEEN_TURNS` as defense-in-depth).
+    latest_ts_ms: int | None = last_ts_ms if (last_ts_ms is not None and last_ts_ms >= 0) else None
+    for ts in seen_turns.values():
+        if ts >= 0 and (latest_ts_ms is None or ts > latest_ts_ms):
+            latest_ts_ms = ts
+    if latest_ts_ms is not None:
+        cutoff_ts_ms = latest_ts_ms - _CODEX_SEEN_TURNS_RETENTION_MS
+        seen_turns = {k: ts for k, ts in seen_turns.items() if ts < 0 or ts >= cutoff_ts_ms}
     if len(seen_turns) > _CODEX_MAX_SEEN_TURNS:
         trim_count = len(seen_turns) - _CODEX_MAX_SEEN_TURNS
         for old_key in list(seen_turns.keys())[:trim_count]:
             seen_turns.pop(old_key, None)
-    if len(tool_calls_by_id) > _TOOL_CALL_ID_CACHE_MAX:
-        trim_count = len(tool_calls_by_id) - _TOOL_CALL_ID_CACHE_MAX
+
+    # Drop tool_call IDs already matched by their tool output in this pass and bound unresolved tail.
+    for resolved_cid in resolved_tool_call_ids:
+        tool_calls_by_id.pop(resolved_cid, None)
+    if len(tool_calls_by_id) > _CODEX_UNRESOLVED_TOOL_CALL_MAX:
+        trim_count = len(tool_calls_by_id) - _CODEX_UNRESOLVED_TOOL_CALL_MAX
         for old_cid in list(tool_calls_by_id.keys())[:trim_count]:
             tool_calls_by_id.pop(old_cid, None)
 
