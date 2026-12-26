@@ -1486,6 +1486,50 @@ def test_w3i_prune_batch1_combined_no_phase_starvation_and_keyset_resume(tmp_pat
         assert sweep_t0["done"] is True
         assert sweep_t0["has_more"] is False
 
+        # 7. `prune_fts=True` + mid-table `start_after_rowid`: dry_run == execute and
+        #    untracked legacy FTS sweep NEVER reaches back to delete tracked `rowid <= mid`!
+        mid_hub = tmp_path / "hub_w3i_fts_mid"
+        with closing(HubStore(mid_hub)) as mid_store:
+            for i in range(4):
+                mid_store.ingest_event(
+                    _ai_turn(
+                        f"fts_mid_{i}",
+                        f"[tool_call: exec] echo mid_{i}",
+                        role="assistant",
+                        t_start=base_ts + 50_000 + i * 1_000,
+                        project="proj-w3i",
+                        session_id="sess-w3i",
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+            with mid_store._tx(False) as conn:
+                mid_rowids = {
+                    str(r["id"]): int(r["rowid"])
+                    for r in conn.execute("SELECT rowid, id FROM raw_events ORDER BY rowid ASC").fetchall()
+                }
+            mid_cursor = mid_rowids["fts_mid_1"]
+            dry_mid = mid_store.prune_mechanical_tool_derived_bloat(
+                dry_run=True,
+                prune_fts=True,
+                start_after_rowid=mid_cursor,
+            )
+            exec_mid = mid_store.prune_mechanical_tool_derived_bloat(
+                dry_run=False,
+                batch_size=10,
+                prune_fts=True,
+                start_after_rowid=mid_cursor,
+            )
+            assert dry_mid["deleted_fts_rows"] == 2
+            assert exec_mid["deleted_fts_rows"] == dry_mid["deleted_fts_rows"]
+            assert exec_mid["done"] is True
+            assert exec_mid["has_more"] is False
+            with mid_store._tx(False) as conn:
+                kept_fts = {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts").fetchall()}
+                kept_rowids = {r[0] for r in conn.execute("SELECT raw_id FROM raw_fts_rowids").fetchall()}
+            assert kept_fts == {"fts_mid_0", "fts_mid_1"}
+            assert kept_rowids == {"fts_mid_0", "fts_mid_1"}
+
 
 def test_w3i_prune_chunked_in_params_and_explain_query_plan_guards(tmp_path: Path) -> None:
     """Wave 3I-3: >400-row chunked IN deletes + EXPLAIN QUERY PLAN guarantees (no TEMP B-TREE)."""

@@ -18364,8 +18364,12 @@ class HubStore:
                                 FROM {tbl} f
                                 JOIN raw_events r ON r.id = f.raw_id
                                 WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM raw_fts_rowids m
+                                      WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                                  )
                                 LIMIT ?""",
-                            (bsize,),
+                            (tbl, bsize),
                         ).fetchall()
                     if not legacy:
                         break
@@ -18415,7 +18419,12 @@ class HubStore:
                         f"""SELECT 1 FROM {tbl} f
                             JOIN raw_events r ON r.id = f.raw_id
                             WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
-                            LIMIT 1"""
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM raw_fts_rowids m
+                                  WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                              )
+                            LIMIT 1""",
+                        (tbl,),
                     ).fetchone()
                     is not None
                     or bool(_find_nonprefix_fts_hits(conn, tbl, limit=1))
