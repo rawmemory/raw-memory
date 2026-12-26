@@ -155,11 +155,12 @@ def test_replaying_a_legacy_note_does_not_create_a_deletion_receipt(tmp_path, fa
     {"X-RawMemory-Revoke-Token": "malformed"},
     {"X-RawMemory-Extension-Token": ""},
 ])
-def test_receipt_headers_never_fall_back_to_legacy_undo(tmp_path, headers):
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_receipt_headers_never_fall_back_to_legacy_undo(factory, tmp_path, headers):
     note = _note()
     payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
     batch, revoke = "/api/v2/events/batch", "/api/v2/events/revoke"
-    with TestClient(create_workbench_app(tmp_path)) as client:
+    with TestClient(factory(tmp_path)) as client:
         posted = client.post(batch, json={"events": [note]}, headers={**_ORIGIN, **headers})
         assert posted.json()["created"] == 1
         assert client.post(batch, json={"events": [note]}, headers=_ORIGIN).json()["existing"] == 1
@@ -168,14 +169,15 @@ def test_receipt_headers_never_fall_back_to_legacy_undo(tmp_path, headers):
         assert client.post(revoke, json=payload).json()["deleted"]
 
 
-def test_legacy_undo_can_retry_a_temporary_write_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_legacy_undo_can_retry_a_temporary_write_failure(factory, tmp_path, monkeypatch):
     note = _note()
     payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
 
     def busy(*args):
         raise HubStoreError("temporarily busy", 503)
 
-    with TestClient(create_workbench_app(tmp_path)) as client:
+    with TestClient(factory(tmp_path)) as client:
         assert client.post("/api/v2/events/batch", json={"events": [note]}, headers=_ORIGIN).json()["created"] == 1
         with monkeypatch.context() as patch:
             patch.setattr(HubStore, "undo_recent_browser_capture", busy)
@@ -184,9 +186,10 @@ def test_legacy_undo_can_retry_a_temporary_write_failure(tmp_path, monkeypatch):
         assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).status_code == 403
 
 
-def test_legacy_undo_checks_exact_live_row_and_rejects_receipt_rows(tmp_path):
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_legacy_undo_checks_exact_live_row_and_rejects_receipt_rows(factory, tmp_path):
     notes = [_note(n=i) for i in (1, 2)]
-    with TestClient(create_workbench_app(tmp_path)) as client, closing(HubStore(tmp_path)) as hub:
+    with TestClient(factory(tmp_path)) as client, closing(HubStore(tmp_path)) as hub:
         for note, headers in zip(notes, [_ORIGIN, {**_ORIGIN, "X-RawMemory-Revoke-Token": "ab" * 32}], strict=True):
             assert client.post("/api/v2/events/batch", json={"events": [note]}, headers=headers).json()["created"] == 1
         rows = {row["provenance"]["source_id"]: row["id"] for row in hub.list_raw(agent=False)}
@@ -262,3 +265,52 @@ def test_selection_requires_text_and_complete_item_identity():
             del ev["context"][missing]
         with pytest.raises(HubStoreError):
             validate_capture(RawEventIn.model_validate(ev))
+
+
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_legacy_undo_expires_when_owner_changes_original_row(tmp_path, factory):
+    note = _note()
+    payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+    with TestClient(factory(tmp_path)) as client, closing(HubStore(tmp_path)) as hub:
+        assert client.post("/api/v2/events/batch", json={"events": [note]}, headers=_ORIGIN).json()["created"] == 1
+        raw_id = hub.list_raw(agent=False)[0]["id"]
+        hub.update_raw_privacy(raw_id, "local_only")
+        assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).status_code == 403
+        assert hub.get_raw(raw_id, agent=False)["id"] == raw_id
+        assert not hub.list_raw(agent=True)
+
+
+def test_standalone_single_browser_delivery_accepts_same_receipt_as_batch(tmp_path):
+    note = _note()
+    auth = {**_ORIGIN, "X-RawMemory-Revoke-Token": "2c" * 32}
+    payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+    with TestClient(create_app(tmp_path)) as client:
+        for path in ("/api/v2/events", "/api/v2/events/batch", "/api/v2/events/revoke"):
+            preflight = client.options(path, headers={
+                **_ORIGIN,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,x-rawmemory-revoke-token",
+            })
+            assert preflight.status_code == 200
+            assert "x-rawmemory-revoke-token" in preflight.headers["access-control-allow-headers"].lower()
+        assert client.post("/api/v2/events", json=note, headers=auth).json()["status"] == "created"
+        assert client.post("/api/v2/events/revoke", json=payload, headers=_ORIGIN).status_code == 403
+        assert client.post("/api/v2/events/revoke", json=payload, headers=auth).json()["deleted"]
+        assert client.post("/api/v2/events/revoke", json=payload, headers=auth).json()["deleted"]
+
+
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_original_receipt_can_retry_after_a_temporary_store_failure(tmp_path, factory, monkeypatch):
+    note = _note()
+    headers = {**_ORIGIN, "X-RawMemory-Revoke-Token": "7d" * 32}
+    payload = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+
+    def busy(*args):
+        raise HubStoreError("temporarily busy", 503)
+
+    with TestClient(factory(tmp_path)) as client:
+        assert client.post("/api/v2/events/batch", json={"events": [note]}, headers=headers).json()["created"] == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(HubStore, "undo_browser_capture", busy)
+            assert client.post("/api/v2/events/revoke", json=payload, headers=headers).status_code == 503
+        assert client.post("/api/v2/events/revoke", json=payload, headers=headers).json()["deleted"]

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
+import os
 import re
 import secrets
 import sqlite3
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
@@ -21,8 +25,15 @@ from starlette.responses import Response
 
 from . import __version__
 from .agent_pause import paused, paused_result
-from .atomic_io import atomic_write_text
-from .browser_ingest import EXTENSION_ORIGINS, prepare_events, undo_binding
+from .atomic_io import atomic_write_text, read_json_dict_safe
+from .browser_ingest import (
+    EXTENSION_ORIGINS,
+    REVERSIBLE_KINDS,
+    RecentBrowserUndo,
+    legacy_undo_origin,
+    prepare_events,
+    undo_binding,
+)
 from .context_http import check_query
 from .context_stream import RawContext, Scope
 from .curation_rules import (
@@ -63,6 +74,16 @@ _RETIRED_WEB_SPA_NOTICE: dict[str, str] = {
 }
 
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "testclient"})
+_RAW_MEMORY_LOOPBACK_PORTS = frozenset({8765, 8741})
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_DISALLOWED_SIMPLE_CONTENT_TYPES = frozenset(
+    {
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    }
+)
+_MAX_MARKDOWN_FILE_BYTES = 2 * 1024 * 1024
 _EXTENSION_ORIGIN_RE = re.compile(
     r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.I
 )
@@ -76,45 +97,104 @@ _EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
 )
 
 
-def _extract_host_only(raw_host: str) -> str:
+def _extract_host_and_port(raw_host: str) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host header into `(host, port)`. Returns `None` on malformed host/port."""
     h = raw_host.strip().lower()
     if not h:
-        return ""
+        return ("", None)
     if h.startswith("["):
         end = h.find("]")
-        return h[1:end] if end != -1 else h
+        if end == -1:
+            return None
+        host = h[1:end]
+        rest = h[end + 1 :]
+        if not rest:
+            return (host, None)
+        if not rest.startswith(":"):
+            return None
+        port_str = rest[1:]
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+        return (host, port) if 1 <= port <= 65535 else None
     if ":" in h:
-        return h.rsplit(":", 1)[0]
-    return h
+        if h.count(":") > 1:
+            return None
+        host, port_str = h.split(":", 1)
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+        return (host, port) if 1 <= port <= 65535 else None
+    return (h, None)
 
 
-def _is_loopback_origin(origin: str) -> bool:
+def _extract_host_only(raw_host: str) -> str:
+    parsed = _extract_host_and_port(raw_host)
+    return parsed[0] if parsed is not None else ""
+
+
+def _is_loopback_origin(
+    origin: str,
+    *,
+    host_name: str = "",
+    host_port: int | None = None,
+    scheme: str = "http",
+    allowed_default_ports: frozenset[int] = _RAW_MEMORY_LOOPBACK_PORTS,
+) -> bool:
     try:
         parsed = urlparse(origin)
+        origin_port = parsed.port
     except ValueError:
         return False
     if parsed.scheme not in {"http", "https"}:
         return False
-    host = (parsed.hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        return False
+    origin_host = (parsed.hostname or "").lower()
+    if origin_host not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    effective_origin_port = (
+        origin_port if origin_port is not None else (443 if parsed.scheme == "https" else 80)
+    )
+    if host_port is not None:
+        return effective_origin_port == host_port or (
+            host_port in allowed_default_ports and effective_origin_port in allowed_default_ports
+        )
+    if host_name in {"", "testserver", "testclient"}:
+        return effective_origin_port in allowed_default_ports
+    default_host_port = 443 if scheme == "https" else 80
+    return effective_origin_port == default_host_port
+
+
+def _is_disallowed_simple_content_type(method: str, raw_content_type: str) -> bool:
+    if method not in _MUTATING_METHODS:
+        return False
+    media_type = raw_content_type.split(";", 1)[0].strip().lower()
+    return media_type in _DISALLOWED_SIMPLE_CONTENT_TYPES
 
 
 class LocalhostSecurityMiddleware(BaseHTTPMiddleware):
-    """Self-contained fail-closed Host & Origin guard for standalone Hub HTTP API (L5)."""
+    """Self-contained fail-closed Host, Origin & Content-Type guard for standalone Hub HTTP API (L5)."""
 
     async def dispatch(self, request: Request, call_next) -> Response:  # type: ignore[override]
         raw_host = request.headers.get("host") or ""
+        host_name = ""
+        host_port: int | None = None
         if raw_host:
-            host = _extract_host_only(raw_host)
-            if host not in _ALLOWED_HOSTS:
+            parsed_host = _extract_host_and_port(raw_host)
+            if parsed_host is None or parsed_host[0] not in _ALLOWED_HOSTS:
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Forbidden Host header (localhost DNS rebinding protection)"},
                 )
+            host_name, host_port = parsed_host
 
         path = request.url.path
         origin = request.headers.get("origin")
         if path.startswith("/api/"):
+            method = request.method.upper()
             sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
             if origin is not None:
                 clean_origin = origin.strip()
@@ -123,34 +203,52 @@ class LocalhostSecurityMiddleware(BaseHTTPMiddleware):
                         status_code=403,
                         content={"detail": "Forbidden Origin: null on localhost API"},
                     )
-                if _is_loopback_origin(clean_origin):
-                    return await call_next(request)
-                if _EXTENSION_ORIGIN_RE.match(clean_origin):
-                    method = request.method.upper()
+                if _is_loopback_origin(
+                    clean_origin,
+                    host_name=host_name,
+                    host_port=host_port,
+                    scheme=request.url.scheme,
+                ):
+                    pass
+                elif _EXTENSION_ORIGIN_RE.match(clean_origin):
                     if method == "OPTIONS":
                         req_method = (
                             (request.headers.get("access-control-request-method") or "")
                             .strip()
                             .upper()
                         )
-                        if (req_method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
-                            return await call_next(request)
-                    elif (method, path) in _EXTENSION_ALLOWED_ENDPOINTS:
-                        return await call_next(request)
+                        if (req_method, path) not in _EXTENSION_ALLOWED_ENDPOINTS:
+                            return JSONResponse(
+                                status_code=403,
+                                content={
+                                    "detail": "Browser extension origin is restricted to minimal capture/ingest endpoints"
+                                },
+                            )
+                    elif (method, path) not in _EXTENSION_ALLOWED_ENDPOINTS:
+                        return JSONResponse(
+                            status_code=403,
+                            content={
+                                "detail": "Browser extension origin is restricted to minimal capture/ingest endpoints"
+                            },
+                        )
+                else:
                     return JSONResponse(
                         status_code=403,
-                        content={
-                            "detail": "Browser extension origin is restricted to minimal capture/ingest endpoints"
-                        },
+                        content={"detail": "Forbidden cross-origin request to localhost API"},
                     )
-                return JSONResponse(
-                    status_code=403,
-                    content={"detail": "Forbidden cross-origin request to localhost API"},
-                )
-            if sec_fetch_site == "cross-site":
+            elif sec_fetch_site == "cross-site":
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Forbidden cross-site request to localhost API"},
+                )
+
+            if _is_disallowed_simple_content_type(
+                method,
+                request.headers.get("content-type") or "",
+            ):
+                return JSONResponse(
+                    status_code=415,
+                    content={"detail": "Unsupported Content-Type on mutating localhost API endpoint"},
                 )
 
         return await call_next(request)
@@ -161,13 +259,13 @@ class PrivacyUpdateBody(BaseModel):
 
 
 class DecisionCorrectBody(BaseModel):
-    statement: str
-    evidence_ids: list[str]
-    authority: str = "user_confirmed"
+    statement: str = Field(..., min_length=1, max_length=16_000)
+    evidence_ids: list[str] = Field(..., max_length=200)
+    authority: str = Field(default="user_confirmed", max_length=64)
 
 
 class FeedDiffAnnotateBody(BaseModel):
-    annotation: str
+    annotation: str = Field(..., max_length=4_000)
 
 
 class DreamConfigBody(BaseModel):
@@ -220,13 +318,13 @@ class DreamLifecycleSweepBody(BaseModel):
 
 
 class BatchIngestBody(BaseModel):
-    events: list[RawEventIn]
+    events: list[RawEventIn] = Field(..., max_length=500)
 
 
 class RevokeSourceBody(BaseModel):
-    source: str
-    connector: str
-    source_id: str
+    source: str = Field(..., min_length=1, max_length=128)
+    connector: str = Field(..., min_length=1, max_length=256)
+    source_id: str = Field(..., min_length=1, max_length=2048)
 
 
 def _load_or_create_token(data_dir: Path, name: str) -> str:
@@ -438,9 +536,26 @@ def create_app(
         ],
         allow_origin_regex=r"^(chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$",
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Accept"],
+        allow_headers=[
+            "Authorization", "Content-Type", "Accept", "X-RawMemory-Extension-Token", "X-RawMemory-Revoke-Token",
+        ],
     )
     app.add_middleware(LocalhostSecurityMiddleware)
+
+    @app.exception_handler(RequestValidationError)
+    async def _sanitized_validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # Strip `input` and `ctx` so malformed requests never echo raw secrets or payloads in 422 responses.
+        safe_errors = [
+            {
+                "type": str(err.get("type") or "value_error"),
+                "loc": list(err.get("loc") or ()),
+                "msg": str(err.get("msg") or "Invalid input"),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": safe_errors})
 
     @app.exception_handler(HubStoreError)
     async def _store_error(_: Request, exc: HubStoreError) -> JSONResponse:
@@ -465,17 +580,82 @@ def create_app(
         )
         return JSONResponse(status_code=500, content={"detail": "database_error"})
 
+    recent_browser = RecentBrowserUndo(lambda: now_ms())
+    ext_pairing_path = Path(data_dir).expanduser() / "vault" / "extension_pairing.json"
+
+    def _load_extension_pairing() -> dict[str, Any]:
+        if ext_pairing_path.is_symlink():
+            return {"paired": False}
+        data, corrupt = read_json_dict_safe(ext_pairing_path)
+        if corrupt or not data or not data.get("paired"):
+            return {"paired": False}
+        origin = str(data.get("extension_origin") or "").strip()
+        tok_hash = str(data.get("token_sha256") or "").strip()
+        if not origin or not _EXTENSION_ORIGIN_RE.fullmatch(origin) or len(tok_hash) != 64:
+            return {"paired": False}
+        return {
+            "paired": True,
+            "extension_origin": origin,
+            "token_sha256": tok_hash,
+        }
+
+    def _verify_paired_extension(request: Request) -> str:
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if not origin_hdr or not _EXTENSION_ORIGIN_RE.fullmatch(origin_hdr):
+            raise HTTPException(
+                status_code=403,
+                detail="Extension revoke requires a verified browser extension Origin header",
+            )
+        pairing = _load_extension_pairing()
+        if not pairing.get("paired"):
+            raise HTTPException(
+                status_code=403,
+                detail="Browser extension is not paired and does not own this browser capture",
+            )
+        if origin_hdr.lower() != str(pairing["extension_origin"]).lower():
+            raise HTTPException(
+                status_code=403,
+                detail="Unrecognized browser extension Origin (does not match paired extension)",
+            )
+        raw_tok = (request.headers.get("x-rawmemory-extension-token") or "").strip()
+        if not raw_tok:
+            raise HTTPException(
+                status_code=403,
+                detail="Missing X-RawMemory-Extension-Token header for paired browser extension",
+            )
+        got_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(got_hash, str(pairing["token_sha256"])):
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid X-RawMemory-Extension-Token header",
+            )
+        return origin_hdr
+
     def resolve_role(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> str:
-        if authorization and authorization.startswith("Bearer "):
-            token = authorization[7:].strip()
-            if hmac.compare_digest(token, owner_token):
-                return "owner"
-            if hmac.compare_digest(token, agent_token):
-                return "agent"
+        if authorization is not None and authorization.strip():
+            if authorization.startswith("Bearer "):
+                token = authorization[7:].strip()
+                if hmac.compare_digest(token, owner_token):
+                    return "owner"
+                if hmac.compare_digest(token, agent_token):
+                    return "agent"
             raise HTTPException(status_code=401, detail="Invalid bearer token")
+        origin = request.headers.get("origin")
+        if origin is not None:
+            parsed_host = _extract_host_and_port(request.headers.get("host") or "")
+            if parsed_host is None:
+                raise HTTPException(status_code=403, detail="Forbidden Host header")
+            host_name, host_port = parsed_host
+            if not _is_loopback_origin(
+                origin.strip(),
+                host_name=host_name,
+                host_port=host_port,
+                scheme=request.url.scheme,
+            ):
+                raise HTTPException(status_code=401, detail="Bearer token required")
         client_host = request.client.host if request.client else ""
         if allow_loopback_owner and client_host in ("127.0.0.1", "::1", "testclient", "localhost"):
             return "owner"
@@ -489,14 +669,38 @@ def create_app(
             raise HTTPException(status_code=403, detail="Owner privileges required")
         return role
 
+    def require_owner_or_extension(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> str:
+        if authorization is not None and authorization.strip():
+            role = resolve_role(request, authorization)
+            if role != "owner":
+                raise HTTPException(status_code=403, detail="Owner privileges required")
+            return role
+        origin = request.headers.get("origin")
+        if origin is not None and _EXTENSION_ORIGIN_RE.fullmatch(origin.strip()):
+            client_host = request.client.host if request.client else ""
+            if allow_loopback_owner and client_host in ("127.0.0.1", "::1", "testclient", "localhost"):
+                return "extension"
+            raise HTTPException(status_code=401, detail="Bearer token required")
+        role = resolve_role(request, authorization)
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Owner privileges required")
+        return role
+
+    def guard_agent_write(role: str) -> None:
+        if role == "agent" and paused(data_dir):
+            raise HTTPException(status_code=423, detail="Agent access is paused")
+
     # ---------------- Health & Stats ----------------
     @app.get("/api/v2/health")
     def health() -> dict[str, Any]:
         return {"status": "ok", "version": __version__, "data_dir": str(data_dir), "device_bound_supported": True}
 
     @app.get("/api/v2/context/health")
-    def context_health() -> dict[str, Any]:
-        return store.get_context_health()
+    def context_health(role: str = Depends(resolve_role)) -> dict[str, Any]:
+        return context_read(role, lambda: view(store.get_context_health(), role))
 
     def context_read(role: str, read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         # A scan or blob read may finish after the owner has paused delivery.
@@ -573,14 +777,14 @@ def create_app(
     # ---------------- Raw Events ----------------
     @app.get("/api/v2/events")
     def list_events(
-        q: str = "",
+        q: str = Query(default="", max_length=2000),
         source: Annotated[list[str] | None, Query()] = None,
         project: str | None = None,
         episode_id: str | None = None,
         since_ms: int | None = None,
         until_ms: int | None = None,
-        limit: int = 50,
-        offset: int = 0,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0, le=100_000),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         return context_read(
@@ -607,20 +811,36 @@ def create_app(
     def create_event(
         event: RawEventIn,
         request: Request,
-        _: str = Depends(require_owner),
+        role: str = Depends(require_owner_or_extension),
     ) -> dict[str, Any]:
-        validated = prepare_events([event], store, request.headers.get("origin", ""))
-        return store.ingest_event(validated[0])
+        origin_hdr = request.headers.get("origin", "")
+        validated = prepare_events([event], store, origin_hdr)
+        binding = undo_binding(origin_hdr, request.headers.get("x-rawmemory-revoke-token"))
+        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing) if role == "extension" else ""
+        item = validated[0]
+        res = store.ingest_event(item, _browser_undo=binding)
+        if (legacy_origin and res["status"] == "created" and item.source == "browser"
+                and item.provenance.connector == "browser-mv3" and item.kind in REVERSIBLE_KINDS):
+            recent_browser.record(legacy_origin, [(item.provenance.source_id, res["event"]["id"])])
+        return res
 
     @app.post("/api/v2/events/batch", status_code=201)
     def create_events_batch(
         body: BatchIngestBody,
         request: Request,
-        _: str = Depends(require_owner),
+        role: str = Depends(require_owner_or_extension),
     ) -> dict[str, Any]:
-        validated = prepare_events(body.events, store, request.headers.get("origin", ""))
-        binding = undo_binding(request.headers.get("origin", ""), request.headers.get("x-rawmemory-revoke-token"))
-        return store.ingest_batch(validated, _browser_undo=binding)
+        origin = request.headers.get("origin", "")
+        validated = prepare_events(body.events, store, origin)
+        binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing) if role == "extension" else ""
+        if not legacy_origin:
+            return store.ingest_batch(validated, _browser_undo=binding)
+        created: list[tuple[str, str]] = []
+        try:
+            return store.ingest_batch(validated, _legacy_created=created)
+        finally:
+            recent_browser.record(legacy_origin, created)
 
     @app.get("/api/v2/events/{raw_id}")
     def get_event(raw_id: str, role: str = Depends(resolve_role)) -> dict[str, Any]:
@@ -629,8 +849,8 @@ def create_app(
     @app.get("/api/v2/events/{raw_id}/content")
     def get_event_content(
         raw_id: str,
-        offset: int = 0,
-        limit: int = 8000,
+        offset: int = Query(default=0, ge=0, le=10_000_000),
+        limit: int = Query(default=8000, ge=1, le=200_000),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         return context_read(
@@ -645,19 +865,23 @@ def create_app(
     def revoke_event_by_source(
         body: RevokeSourceBody,
         request: Request,
-        _: str = Depends(require_owner),
+        role: str = Depends(require_owner_or_extension),
     ) -> dict[str, Any]:
         origin = request.headers.get("origin", "").strip().lower()
-        if origin.startswith(EXTENSION_ORIGINS):
+        if role == "extension" or origin.startswith(EXTENSION_ORIGINS):
             if body.source != "browser" or body.connector != "browser-mv3":
                 raise HTTPException(status_code=403, detail="Extension origins can only revoke browser captures")
-            binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
-            if binding and (result := store.undo_browser_capture(body.source_id, binding)):
-                return result
-            # Loopback alone is not an owner credential for an extension.
-            if not request.headers.get("authorization", "").startswith("Bearer "):
+            if "x-rawmemory-extension-token" in request.headers:
+                _verify_paired_extension(request)
+            else:
+                binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
+                if binding and (result := store.undo_browser_capture(body.source_id, binding)):
+                    return result
+                legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing)
+                if result := recent_browser.undo(store, legacy_origin, body.source_id):
+                    return result
                 raise HTTPException(status_code=403, detail="Use the original capture receipt or Workbench to delete.")
-        elif request.headers.get("x-rawmemory-revoke-token") or request.headers.get("x-rawmemory-extension-token"):
+        elif "x-rawmemory-revoke-token" in request.headers or "x-rawmemory-extension-token" in request.headers:
             raise HTTPException(status_code=403, detail="Extension origin required")
         return store.delete_raw_by_source(body.source, body.connector, body.source_id)
 
@@ -681,8 +905,8 @@ def create_app(
         source: str | None = None,
         since_ms: int | None = None,
         until_ms: int | None = None,
-        limit: int = 30,
-        offset: int = 0,
+        limit: int = Query(default=30, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=100_000),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         return context_read(
@@ -733,7 +957,7 @@ def create_app(
     def list_decisions(
         project: str | None = None,
         status: str | None = None,
-        limit: int = 50,
+        limit: int = Query(default=50, ge=1, le=500),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         def _read_decisions() -> dict[str, Any]:
@@ -781,23 +1005,25 @@ def create_app(
         body: DecisionCorrectBody,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view(store.correct_decision(
+        guard_agent_write(role)
+        result = store.correct_decision(
             decision_id,
             statement=body.statement,
             evidence_ids=body.evidence_ids,
             authority=body.authority,
             author=role,
             allow_local_only=(role == "owner"),
-        ), role)
+        )
+        return paused_result() if role == "agent" and paused(data_dir) else view(result, role)
 
     # ---------------- Memories ----------------
     @app.get("/api/v2/memories")
     def list_memories(
-        q: str = "",
+        q: str = Query(default="", max_length=2000),
         project: str | None = None,
         kind: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0, le=100_000),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         def _read_memories() -> dict[str, Any]:
@@ -852,6 +1078,7 @@ def create_app(
         body: MemoryCurationIn,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
+        guard_agent_write(role)
         from .md_memory_bridge import is_markdown_memory_active, remember_to_markdown
 
         if is_markdown_memory_active(data_dir):
@@ -865,19 +1092,20 @@ def create_app(
                 evidence_ids=body.evidence_ids,
                 author=role,
             )
-            return view(saved, role)
-        return view(store.save_manual_memory(body, author=role, allow_local_only=(role == "owner")), role)
+            return paused_result() if role == "agent" and paused(data_dir) else view(saved, role)
+        saved_sql = store.save_manual_memory(body, author=role, allow_local_only=(role == "owner"))
+        return paused_result() if role == "agent" and paused(data_dir) else view(saved_sql, role)
 
     # ---------------- Unified Hybrid Search & Related ----------------
     @app.get("/api/v2/search")
     def search(
-        q: str = "",
+        q: str = Query(default="", max_length=2000),
         source: Annotated[list[str] | None, Query()] = None,
         project: str | None = None,
         since_ms: int | None = None,
         until_ms: int | None = None,
-        limit: int = 15,
-        max_tokens: int = 3000,
+        limit: int = Query(default=15, ge=1, le=200),
+        max_tokens: int = Query(default=3000, ge=100, le=32_000),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         return context_read(
@@ -901,8 +1129,8 @@ def create_app(
     def get_related(
         id: str | None = None,
         url: str | None = None,
-        text: str | None = None,
-        limit: int = 15,
+        text: str | None = Query(default=None, max_length=4000),
+        limit: int = Query(default=15, ge=1, le=200),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         return context_read(
@@ -916,10 +1144,10 @@ def create_app(
     @app.get("/api/v2/context-pack")
     def context_pack(
         request: Request,
-        q: str | None = None,
+        q: str | None = Query(default=None, max_length=2000),
         project: str | None = None,
-        minutes: int = 240,
-        max_tokens: int = 2500,
+        minutes: int = Query(default=240, ge=1, le=43_200),
+        max_tokens: int = Query(default=2500, ge=100, le=32_000),
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
         def _read_pack() -> dict[str, Any]:
@@ -965,20 +1193,28 @@ def create_app(
 
     # ---------------- Agent-as-Curator Endpoints ----------------
     @app.get("/api/v2/curation/rules")
-    def curation_rules(_: str = Depends(resolve_role)) -> dict[str, Any]:
-        rules = load_curation_rules(store.data_dir)
-        return {
-            **rules,
-            "prompts": {
-                "antigravity": build_curator_prompt(curator_agent="antigravity"),
-                "codex": build_curator_prompt(curator_agent="codex"),
-                "workbuddy": build_curator_prompt(curator_agent="workbuddy"),
-            },
-        }
+    def curation_rules(role: str = Depends(resolve_role)) -> dict[str, Any]:
+        def _read_rules() -> dict[str, Any]:
+            rules = dict(load_curation_rules(store.data_dir))
+            if role == "agent":
+                rules.pop("source_path", None)
+            return view(
+                {
+                    **rules,
+                    "prompts": {
+                        "antigravity": build_curator_prompt(curator_agent="antigravity"),
+                        "codex": build_curator_prompt(curator_agent="codex"),
+                        "workbuddy": build_curator_prompt(curator_agent="workbuddy"),
+                    },
+                },
+                role,
+            )
+
+        return context_read(role, _read_rules)
 
     @app.get("/api/v2/curation/queue")
     def curation_queue(
-        limit: int = 5,
+        limit: int = Query(default=5, ge=1, le=100),
         project: str | None = None,
         source: str | None = None,
         include_local_only: bool = False,
@@ -1000,7 +1236,9 @@ def create_app(
         batch: CurationBatchIn,
         role: str = Depends(resolve_role),
     ) -> dict[str, Any]:
-        return view(store.commit_curation_batch(batch, allow_local_only=(role == "owner")), role)
+        guard_agent_write(role)
+        committed = store.commit_curation_batch(batch, allow_local_only=(role == "owner"))
+        return paused_result() if role == "agent" and paused(data_dir) else view(committed, role)
 
     # ---------------- Markdown Artifacts ----------------
     @app.get("/api/v2/markdown")
@@ -1025,26 +1263,61 @@ def create_app(
         from .md_memory import MarkdownMemoryStore
         from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
+        rel = (path or "").strip().lstrip("/")
+        if (
+            not rel
+            or ".." in Path(rel).parts
+            or Path(rel).is_absolute()
+            or not rel.lower().endswith(".md")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid markdown path")
+
         if is_markdown_memory_active(data_dir):
             ms = MarkdownMemoryStore(memory_root_dir(data_dir))
-            rel = (path or "").strip().lstrip("/")
-            if not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
-                raise HTTPException(status_code=400, detail="Invalid markdown path")
             root_resolved = ms.root.resolve()
-            target = (ms.root / rel)
-            if target.is_symlink() or not target.is_file():
-                raise HTTPException(status_code=404, detail=f"Markdown file not found: {rel}")
+            target = ms.root / rel
+            cur_part = ms.root
+            for part in Path(rel).parts:
+                cur_part = cur_part / part
+                if cur_part.is_symlink():
+                    raise HTTPException(status_code=400, detail="Invalid markdown path")
             try:
                 target_resolved = target.resolve()
                 target_resolved.relative_to(root_resolved)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid markdown path") from None
-            content = target_resolved.read_text(encoding="utf-8")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(target_resolved, flags)
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail=f"Markdown file not found: {rel}") from None
+            except OSError:
+                raise HTTPException(status_code=400, detail="Invalid markdown path") from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise HTTPException(status_code=404, detail=f"Markdown file not found: {rel}")
+                if st.st_size > _MAX_MARKDOWN_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Markdown file exceeds maximum allowed size")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw_bytes = fh.read(_MAX_MARKDOWN_FILE_BYTES + 1)
+                if len(raw_bytes) > _MAX_MARKDOWN_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Markdown file exceeds maximum allowed size")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            try:
+                content = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raise HTTPException(status_code=400, detail="Invalid UTF-8 markdown file") from None
             return PlainTextResponse(content, media_type="text/markdown; charset=utf-8")
         try:
-            content = store.markdown.read_file(path)
+            content = store.markdown.read_file(rel)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
+        if len(content.encode("utf-8")) > _MAX_MARKDOWN_FILE_BYTES:
+            raise HTTPException(status_code=413, detail="Markdown file exceeds maximum allowed size")
         return PlainTextResponse(content, media_type="text/markdown; charset=utf-8")
 
     # ---------------- Privacy Rules & Collectors ----------------

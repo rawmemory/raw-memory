@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -279,10 +280,11 @@ def test_parallel_install_fails_before_moving_current_runtime(tmp_path):
     root = _fixture(tmp_path)
     lock = root / "data/.rawmemory-install.lock"
     lock.mkdir()
-    (lock / "pid").write_text("123")
+    live_pid = str(os.getpid())
+    (lock / "pid").write_text(live_pid)
     result = _run(root)
     assert result.returncode
-    assert (lock / "pid").read_text() == "123"
+    assert (lock / "pid").read_text() == live_pid
     assert not (root / "calls").exists()
     _assert_unchanged(root)
 
@@ -394,7 +396,7 @@ def test_private_uv_bootstrap_first_install_and_verified_offline_reuse(tmp_path,
     invocation = (root / "requests").read_text().splitlines()
     assert len(invocation) == 1
     assert invocation[0].endswith(f"_{arch}.whl")
-    assert "-q --proto =https --proto-redir =https" in invocation[0]
+    assert invocation[0].startswith("-q --proto =https --proto-redir =https --tlsv1.2 ")
     assert (root / "executed").read_text().startswith("--version\nvenv ")
     assert not (root / "bin/uv").exists() and not (root / "home/.local/bin/uv").exists()
     assert managed.is_file() and not managed.is_symlink()

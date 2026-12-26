@@ -41,6 +41,9 @@ _DOMAIN_RE = re.compile(
 )
 _VERSION_OR_NUM_RE = re.compile(r"\bv?\d+(?:\.\d+)*(?:\s*(?:GB|MB|KB|MiB|GiB|ms|mm|%))?\b", re.I)
 _IDENT_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.-]{2,}\b")
+_COMPACT_RE = re.compile(r"[\s_-]+")
+_NONWORD_RE = re.compile(r"[\s\W_]+")
+_UPPER_OR_PUNCT_RE = re.compile(r"[A-Z._-]")
 
 # Transient external operational snapshots that belong in L1/L2 logs or Project Profile pointers, not L3 Memory
 _VOLATILE_SNAPSHOT_RE = re.compile(
@@ -124,7 +127,7 @@ def _norm(text: str) -> str:
 
 
 def _char_bigrams(text: str) -> set[str]:
-    compact = re.sub(r"[\s\W_]+", "", _norm(text))
+    compact = _NONWORD_RE.sub("", _norm(text))
     if len(compact) < 2:
         return {compact} if compact else set()
     return {compact[i : i + 2] for i in range(len(compact) - 1)}
@@ -145,10 +148,12 @@ def extract_verifiable_claims(text: str) -> list[str]:
 
     def _add(tok: str) -> None:
         cleaned = tok.strip(".,;:()[]{}\"'`")
-        low = _norm(cleaned)
+        if not cleaned:
+            return
+        low = cleaned.lower() if cleaned.isascii() else _norm(cleaned)
         if not low or low in _GENERIC_CLAIM_WORDS or low in seen:
             return
-        if low.isdigit() and len(low) == 1:
+        if len(low) == 1 and low.isdigit():
             return
         seen.add(low)
         claims.append(cleaned)
@@ -159,21 +164,43 @@ def extract_verifiable_claims(text: str) -> list[str]:
         _add(m.group(0))
     for m in _IDENT_RE.finditer(text):
         tok = m.group(0)
-        if any(ch.isupper() for ch in tok) or any(ch in "-_." for ch in tok):
+        if _UPPER_OR_PUNCT_RE.search(tok):
             _add(tok)
 
     return claims
 
 
-def _claim_supported_in_text(claim: str, evidence_norm: str) -> bool:
-    low = _norm(claim)
+def _claim_supported_in_text(
+    claim: str,
+    evidence_norm: str,
+    evidence_compact: str | None = None,
+) -> bool:
+    low = claim.lower() if claim.isascii() else _norm(claim)
     if low in evidence_norm:
         return True
-    compact_claim = re.sub(r"[\s_-]+", "", low)
-    compact_ev = re.sub(r"[\s_-]+", "", evidence_norm)
-    if len(compact_claim) >= 3 and compact_claim in compact_ev:
-        return True
+    compact_claim = _COMPACT_RE.sub("", low)
+    if len(compact_claim) >= 3:
+        compact_ev = (
+            evidence_compact if evidence_compact is not None else _COMPACT_RE.sub("", evidence_norm)
+        )
+        if compact_claim in compact_ev:
+            return True
     return bool(low.startswith("v") and len(low) > 2 and low[1:] in evidence_norm)
+
+
+def _parse_signal_hints(raw_val: Any) -> list[str]:
+    if not raw_val:
+        return []
+    if isinstance(raw_val, list):
+        return [str(x) for x in raw_val]
+    if isinstance(raw_val, str):
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except ValueError:
+            return []
+    return []
 
 
 def inspect_compression_fidelity(
@@ -181,170 +208,284 @@ def inspect_compression_fidelity(
     *,
     include_quotes: bool = False,
     project: str | None = None,
+    max_episodes: int = 30,
+    max_events_per_episode: int = 200,
+    max_omitted_per_episode: int = 25,
 ) -> FidelityReport:
     """Inspect Claim-to-Evidence precision, Anti-Noise durability hygiene, and Episode omissions."""
     root = Path(data_dir).expanduser()
     db_path = root / "hub.sqlite3"
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
 
     try:
-        def _hydrate_raw_row(r: sqlite3.Row) -> dict[str, Any]:
-            rd = dict(r)
-            ctx_raw = rd.pop("ctx_json", None)
-            if ctx_raw:
-                try:
-                    ctx = json.loads(ctx_raw)
-                    if not isinstance(ctx, dict):
-                        ctx = {}
-                except (TypeError, ValueError):
-                    ctx = {}
-            else:
-                ctx = {}
-            rd["_session_id"] = ctx.get("session_id")
-            rd["_signal_hints"] = ctx.get("signal_hints") or []
-            return rd
-
         if project:
-            dec_rows = conn.execute(
-                "SELECT * FROM decisions WHERE status != 'retracted' AND project = ? ORDER BY valid_at ASC",
+            dec_rows = cur.execute(
+                "SELECT id, status, authority, project, topic, statement "
+                "FROM decisions WHERE status != 'retracted' AND project = ? ORDER BY valid_at ASC",
                 (project,),
             ).fetchall()
-            mem_rows = conn.execute(
-                "SELECT * FROM memories WHERE deleted = 0 AND project = ? ORDER BY created_at ASC",
+            mem_rows = cur.execute(
+                "SELECT id, kind, origin, project, title, body "
+                "FROM memories WHERE deleted = 0 AND project = ? ORDER BY created_at ASC",
                 (project,),
             ).fetchall()
-            ep_rows = conn.execute(
-                "SELECT * FROM episodes WHERE status IN ('curated', 'manual') AND project = ? ORDER BY t_start ASC",
-                (project,),
-            ).fetchall()
+            if max_episodes > 0:
+                ep_rows = cur.execute(
+                    "SELECT id, project, title, summary, overview "
+                    "FROM episodes WHERE status IN ('curated', 'manual') AND project = ? "
+                    "ORDER BY t_end DESC, t_start DESC LIMIT ?",
+                    (project, max_episodes),
+                ).fetchall()
+            else:
+                ep_rows = cur.execute(
+                    "SELECT id, project, title, summary, overview "
+                    "FROM episodes WHERE status IN ('curated', 'manual') AND project = ? "
+                    "ORDER BY t_start ASC",
+                    (project,),
+                ).fetchall()
         else:
-            dec_rows = conn.execute(
-                "SELECT * FROM decisions WHERE status != 'retracted' ORDER BY valid_at ASC"
+            dec_rows = cur.execute(
+                "SELECT id, status, authority, project, topic, statement "
+                "FROM decisions WHERE status != 'retracted' ORDER BY valid_at ASC"
             ).fetchall()
-            mem_rows = conn.execute(
-                "SELECT * FROM memories WHERE deleted = 0 ORDER BY created_at ASC"
+            mem_rows = cur.execute(
+                "SELECT id, kind, origin, project, title, body "
+                "FROM memories WHERE deleted = 0 ORDER BY created_at ASC"
             ).fetchall()
-            ep_rows = conn.execute(
-                "SELECT * FROM episodes WHERE status IN ('curated', 'manual') ORDER BY t_start ASC"
-            ).fetchall()
+            if max_episodes > 0:
+                ep_rows = cur.execute(
+                    "SELECT id, project, title, summary, overview "
+                    "FROM episodes WHERE status IN ('curated', 'manual') "
+                    "ORDER BY t_end DESC, t_start DESC LIMIT ?",
+                    (max_episodes,),
+                ).fetchall()
+            else:
+                ep_rows = cur.execute(
+                    "SELECT id, project, title, summary, overview "
+                    "FROM episodes WHERE status IN ('curated', 'manual') ORDER BY t_start ASC"
+                ).fetchall()
 
         dec_ev: dict[str, list[str]] = defaultdict(list)
-        dec_ids = [str(d["id"]) for d in dec_rows]
+        dec_ids = [str(d[0]) for d in dec_rows]
         for start in range(0, len(dec_ids), 400):
             chunk = dec_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
-            for r in conn.execute(
+            for did, rid in cur.execute(
                 f"SELECT decision_id, raw_id FROM decision_evidence WHERE decision_id IN ({ph})",
                 chunk,
             ):
-                dec_ev[r["decision_id"]].append(r["raw_id"])
+                dec_ev[did].append(rid)
 
         mem_ev: dict[str, list[str]] = defaultdict(list)
-        mem_ids = [str(m["id"]) for m in mem_rows]
+        mem_ids = [str(m[0]) for m in mem_rows]
         for start in range(0, len(mem_ids), 400):
             chunk = mem_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
-            for r in conn.execute(
+            for mid, rid in cur.execute(
                 f"SELECT memory_id, raw_id FROM memory_evidence WHERE memory_id IN ({ph})",
                 chunk,
             ):
-                mem_ev[r["memory_id"]].append(r["raw_id"])
+                mem_ev[mid].append(rid)
 
-        ep_ev: dict[str, list[str]] = defaultdict(list)
-        ep_ids = [str(ep["id"]) for ep in ep_rows]
+        ep_ev_all: dict[str, list[str]] = defaultdict(list)
+        ep_ids = [str(ep[0]) for ep in ep_rows]
         for start in range(0, len(ep_ids), 400):
             chunk = ep_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
-            for r in conn.execute(
+            for epid, rid in cur.execute(
                 f"SELECT episode_id, raw_id FROM episode_events WHERE episode_id IN ({ph})",
                 chunk,
             ):
-                ep_ev[r["episode_id"]].append(r["raw_id"])
+                ep_ev_all[epid].append(rid)
 
-        # Fetch only the exact raw_events referenced by decisions, memories, and curated episodes
-        needed_raw_ids = sorted(
+        ep_ev_sampled: dict[str, list[str]] = {}
+        for epid in ep_ids:
+            eids = ep_ev_all.get(epid, [])
+            if max_events_per_episode > 0 and len(eids) > max_events_per_episode:
+                ep_ev_sampled[epid] = eids[:max_events_per_episode]
+            else:
+                ep_ev_sampled[epid] = eids
+
+        # Fetch cited raw_events (all actors/tiers for claim checks), plus ONLY self &
+        # non-local_only raw_events for episode omission scans (avoiding unnecessary hydration
+        # of assistant/local_only turns and full $.context JSON blobs).
+        cited_raw_ids = sorted(
             {rid for rids in dec_ev.values() for rid in rids}
             | {rid for rids in mem_ev.values() for rid in rids}
-            | {rid for rids in ep_ev.values() for rid in rids}
         )
+        cited_raw_set = set(cited_raw_ids)
+        ep_only_raw_ids = sorted(
+            {rid for rids in ep_ev_sampled.values() for rid in rids} - cited_raw_set
+        )
+
         raw_map: dict[str, dict[str, Any]] = {}
-        for start in range(0, len(needed_raw_ids), 400):
-            chunk = needed_raw_ids[start : start + 400]
+        for start in range(0, len(cited_raw_ids), 400):
+            chunk = cited_raw_ids[start : start + 400]
             ph = ",".join("?" for _ in chunk)
-            for r in conn.execute(
+            for r in cur.execute(
                 f"SELECT id, source, actor, episode_id, t_start, title, body_text, privacy_tier, "
-                f"json_extract(event_json, '$.context') AS ctx_json "
-                f"FROM raw_events WHERE deleted = 0 AND id IN ({ph})",
+                f"json_extract(event_json, '$.context.session_id'), "
+                f"json_extract(event_json, '$.context.signal_hints') "
+                f"FROM raw_events WHERE +deleted = 0 AND id IN ({ph})",
                 chunk,
             ):
-                rd = _hydrate_raw_row(r)
-                raw_map[rd["id"]] = rd
-
-        ep_ordered_raws: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        if include_quotes:
-            needed_ep_ids = sorted(
-                {
-                    str(rd["episode_id"])
-                    for rd in raw_map.values()
-                    if rd.get("episode_id")
-                    and rd["source"] == "ai_chat"
-                    and rd["privacy_tier"] != "local_only"
+                raw_map[r[0]] = {
+                    "id": r[0],
+                    "source": r[1],
+                    "actor": r[2],
+                    "episode_id": r[3],
+                    "t_start": r[4],
+                    "title": r[5],
+                    "body_text": r[6],
+                    "privacy_tier": r[7],
+                    "_session_id": r[8],
+                    "_signal_hints": _parse_signal_hints(r[9]),
                 }
-            )
-            for start in range(0, len(needed_ep_ids), 200):
-                chunk = needed_ep_ids[start : start + 200]
-                ph = ",".join("?" for _ in chunk)
-                for r in conn.execute(
-                    f"SELECT id, source, actor, episode_id, t_start, title, body_text, privacy_tier, "
-                    f"json_extract(event_json, '$.context') AS ctx_json "
-                    f"FROM raw_events "
-                    f"WHERE deleted = 0 AND privacy_tier != 'local_only' AND episode_id IN ({ph}) "
-                    f"ORDER BY t_start ASC, id ASC",
-                    chunk,
-                ):
-                    rd = _hydrate_raw_row(r)
-                    ep_ordered_raws[rd["episode_id"]].append(rd)
+
+        for start in range(0, len(ep_only_raw_ids), 400):
+            chunk = ep_only_raw_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in cur.execute(
+                f"SELECT id, source, actor, episode_id, t_start, body_text, privacy_tier, "
+                f"json_extract(event_json, '$.context.session_id'), "
+                f"json_extract(event_json, '$.context.signal_hints') "
+                f"FROM raw_events "
+                f"WHERE +deleted = 0 AND +privacy_tier != 'local_only' AND actor = 'self' "
+                f"AND id IN ({ph})",
+                chunk,
+            ):
+                raw_map[r[0]] = {
+                    "id": r[0],
+                    "source": r[1],
+                    "actor": r[2],
+                    "episode_id": r[3],
+                    "t_start": r[4],
+                    "title": "",
+                    "body_text": r[5],
+                    "privacy_tier": r[6],
+                    "_session_id": r[7],
+                    "_signal_hints": _parse_signal_hints(r[8]),
+                }
 
         # Count project profiles if table exists (backward compatible with older DBs)
         has_profiles = (
-            conn.execute(
+            cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_profiles'"
             ).fetchone()
             is not None
         )
         profiles_count = (
-            int(conn.execute("SELECT COUNT(*) FROM project_profiles").fetchone()[0])
+            int(cur.execute("SELECT COUNT(*) FROM project_profiles").fetchone()[0])
             if has_profiles
             else 0
         )
 
+        # Targeted B-tree-seekable ±1 neighbor lookup on idx_raw_episode_time(episode_id, t_start ASC)
+        # using unary `+deleted` and `+privacy_tier` so SQLite never regresses to idx_raw_privacy_time
+        # or builds a temp B-tree, and never pulls full body_text or full $.context across huge episodes.
+        _prev_win_sql = (
+            "SELECT id, source, actor, t_start, substr(body_text, 1, 360), "
+            "json_extract(event_json, '$.context.session_id') "
+            "FROM raw_events "
+            "WHERE episode_id = ? AND t_start <= ? AND +deleted = 0 AND +privacy_tier != 'local_only' "
+            "ORDER BY t_start DESC LIMIT 16"
+        )
+        _next_win_sql = (
+            "SELECT id, source, actor, t_start, substr(body_text, 1, 360), "
+            "json_extract(event_json, '$.context.session_id') "
+            "FROM raw_events "
+            "WHERE episode_id = ? AND t_start >= ? AND +deleted = 0 AND +privacy_tier != 'local_only' "
+            "ORDER BY t_start ASC LIMIT 16"
+        )
+        _sess_fallback_sql = (
+            "SELECT id, source, actor, t_start, substr(body_text, 1, 360) "
+            "FROM raw_events "
+            "WHERE source = 'ai_chat' AND json_extract(event_json, '$.context.session_id') = ? "
+            "AND +episode_id = ? AND +deleted = 0 AND +privacy_tier != 'local_only' "
+            "ORDER BY t_end DESC LIMIT 128"
+        )
+        window_cache: dict[str, list[dict[str, str]]] = {}
+
         def _exchange_window(raw_row: dict[str, Any]) -> list[dict[str, str]]:
             ep_id = raw_row.get("episode_id")
-            if not ep_id or raw_row["source"] != "ai_chat":
+            if not ep_id or raw_row["source"] != "ai_chat" or raw_row["privacy_tier"] == "local_only":
                 return []
-            siblings = ep_ordered_raws.get(ep_id, [])
+            row_id = str(raw_row["id"])
+            cached = window_cache.get(row_id)
+            if cached is not None:
+                return cached
+
+            row_ts = int(raw_row["t_start"])
             sess_id = raw_row.get("_session_id")
-            if sess_id:
-                same = [s for s in siblings if s.get("_session_id") == sess_id]
-                if any(s["id"] == raw_row["id"] for s in same):
-                    siblings = same
-            idx = next((i for i, s in enumerate(siblings) if s["id"] == raw_row["id"]), -1)
-            if idx < 0:
-                return []
+            key_self = (row_ts, row_id)
+
+            prev_rows = cur.execute(_prev_win_sql, (ep_id, row_ts)).fetchall()
+            next_rows = cur.execute(_next_win_sql, (ep_id, row_ts)).fetchall()
+
+            prev_turn: tuple[Any, ...] | None = None
+            for r in prev_rows:
+                if sess_id and r[5] != sess_id:
+                    continue
+                rk = (int(r[3]), str(r[0]))
+                if rk < key_self and (prev_turn is None or rk > (int(prev_turn[3]), str(prev_turn[0]))):
+                    prev_turn = r
+
+            next_turn: tuple[Any, ...] | None = None
+            for r in next_rows:
+                if sess_id and r[5] != sess_id:
+                    continue
+                rk = (int(r[3]), str(r[0]))
+                if rk > key_self and (next_turn is None or rk < (int(next_turn[3]), str(next_turn[0]))):
+                    next_turn = r
+
+            # Fallback for heavily interleaved multi-session episodes using idx_raw_source_session
+            if sess_id and (
+                (prev_turn is None and len(prev_rows) >= 16)
+                or (next_turn is None and len(next_rows) >= 16)
+            ):
+                for r in cur.execute(_sess_fallback_sql, (sess_id, ep_id)):
+                    rk = (int(r[3]), str(r[0]))
+                    if rk < key_self and (
+                        prev_turn is None or rk > (int(prev_turn[3]), str(prev_turn[0]))
+                    ):
+                        prev_turn = r
+                    if rk > key_self and (
+                        next_turn is None or rk < (int(next_turn[3]), str(next_turn[0]))
+                    ):
+                        next_turn = r
+
             turns: list[dict[str, str]] = []
-            for pos in range(max(0, idx - 1), min(len(siblings), idx + 2)):
-                sib = siblings[pos]
-                role = "cited" if pos == idx else ("prev_context" if pos < idx else "next_context")
+            if prev_turn is not None:
                 turns.append(
                     {
-                        "role": role,
-                        "raw_id": str(sib["id"]),
-                        "actor": str(sib["actor"]),
-                        "source": str(sib["source"]),
-                        "quote": str(sib["body_text"]).replace("\n", " ").strip()[:280],
+                        "role": "prev_context",
+                        "raw_id": str(prev_turn[0]),
+                        "actor": str(prev_turn[2]),
+                        "source": str(prev_turn[1]),
+                        "quote": str(prev_turn[4] or "").replace("\n", " ").strip()[:280],
                     }
                 )
+            turns.append(
+                {
+                    "role": "cited",
+                    "raw_id": row_id,
+                    "actor": str(raw_row["actor"]),
+                    "source": str(raw_row["source"]),
+                    "quote": str(raw_row["body_text"] or "").replace("\n", " ").strip()[:280],
+                }
+            )
+            if next_turn is not None:
+                turns.append(
+                    {
+                        "role": "next_context",
+                        "raw_id": str(next_turn[0]),
+                        "actor": str(next_turn[2]),
+                        "source": str(next_turn[1]),
+                        "quote": str(next_turn[4] or "").replace("\n", " ").strip()[:280],
+                    }
+                )
+            window_cache[row_id] = turns
             return turns
 
         items: list[ClaimCheckItem] = []
@@ -384,9 +525,12 @@ def inspect_compression_fidelity(
                         }
                     )
             combined_norm = _norm("\n".join(ev_texts))
+            combined_compact = _COMPACT_RE.sub("", combined_norm)
             claim_source = statement if item_kind == "decision" else f"{topic_or_title} {statement}"
             claims = extract_verifiable_claims(claim_source)
-            supported = [c for c in claims if _claim_supported_in_text(c, combined_norm)]
+            supported = [
+                c for c in claims if _claim_supported_in_text(c, combined_norm, combined_compact)
+            ]
             unsupported = [c for c in claims if c not in supported]
             rate = round(len(supported) / len(claims), 4) if claims else 1.0
 
@@ -426,35 +570,45 @@ def inspect_compression_fidelity(
 
         for d in dec_rows:
             _audit_entry(
-                item_id=d["id"],
+                item_id=d[0],
                 item_kind="decision",
-                status=d["status"],
-                authority=d["authority"],
-                proj=d["project"],
-                topic_or_title=d["topic"],
-                statement=d["statement"],
-                ev_ids=dec_ev.get(d["id"], []),
+                status=d[1],
+                authority=d[2],
+                proj=d[3],
+                topic_or_title=d[4],
+                statement=d[5],
+                ev_ids=dec_ev.get(d[0], []),
             )
 
         for m in mem_rows:
             _audit_entry(
-                item_id=m["id"],
+                item_id=m[0],
                 item_kind="memory",
-                status=m["kind"],
-                authority=m["origin"],
-                proj=m["project"],
-                topic_or_title=m["title"],
-                statement=m["body"],
-                ev_ids=mem_ev.get(m["id"], []),
+                status=m[1],
+                authority=m[2],
+                proj=m[3],
+                topic_or_title=m[4],
+                statement=m[5],
+                ev_ids=mem_ev.get(m[0], []),
             )
 
         # Cross-item near-duplicate detection (Decision <-> Memory restating the same fact)
-        active_decs = [it for it in items if it.item_kind == "decision" and it.status == "active"]
-        mems = [it for it in items if it.item_kind == "memory"]
-        for mem in mems:
-            for dec in active_decs:
-                if _bigram_jaccard(mem.statement, dec.statement) >= 0.42:
-                    flag = f"duplicate_of:{dec.item_id}"
+        active_dec_bigrams = [
+            (it.item_id, _char_bigrams(it.statement))
+            for it in items
+            if it.item_kind == "decision" and it.status == "active"
+        ]
+        for mem in items:
+            if mem.item_kind != "memory":
+                continue
+            mem_bg = _char_bigrams(mem.statement)
+            if not mem_bg:
+                continue
+            for dec_id, dec_bg in active_dec_bigrams:
+                if not dec_bg:
+                    continue
+                if (len(mem_bg & dec_bg) / len(mem_bg | dec_bg)) >= 0.42:
+                    flag = f"duplicate_of:{dec_id}"
                     if flag not in mem.noise_flags:
                         mem.noise_flags.append(flag)
                     break
@@ -466,13 +620,16 @@ def inspect_compression_fidelity(
 
         omissions: list[EpisodeOmissionItem] = []
         for ep in ep_rows:
-            if project and ep["project"] != project:
+            ep_id, ep_proj, ep_title, ep_summary, ep_overview = ep
+            if project and ep_proj != project:
                 continue
-            eids = ep_ev.get(ep["id"], [])
+            total_eids = len(ep_ev_all.get(ep_id, []))
+            eids = ep_ev_sampled.get(ep_id, [])
             ep_bundle_norm = _norm(
-                f"{ep['title']}\n{ep['summary']}\n{ep['overview']}\n"
-                + curated_l3_text_by_proj.get(ep["project"] or "", "")
+                f"{ep_title}\n{ep_summary}\n{ep_overview}\n"
+                + curated_l3_text_by_proj.get(ep_proj or "", "")
             )
+            ep_bundle_compact = _COMPACT_RE.sub("", ep_bundle_norm)
             human_turns = 0
             high_sig = 0
             covered = 0
@@ -485,39 +642,43 @@ def inspect_compression_fidelity(
                     continue
                 human_turns += 1
                 hints = r.get("_signal_hints") or []
+                body_str = str(r["body_text"] or "")
                 is_high_sig = bool(
                     set(hints) & {"user_correction", "user_decision"}
-                ) or len(str(r["body_text"]).strip()) >= 35
+                ) or len(body_str.strip()) >= 35
                 if not is_high_sig:
                     continue
                 high_sig += 1
                 if eid in cited_in_l3:
                     covered += 1
                     continue
-                turn_claims = extract_verifiable_claims(str(r["body_text"]))
+                turn_claims = extract_verifiable_claims(body_str)
                 if turn_claims and any(
-                    _claim_supported_in_text(c, ep_bundle_norm) for c in turn_claims
+                    _claim_supported_in_text(c, ep_bundle_norm, ep_bundle_compact)
+                    for c in turn_claims
                 ):
                     covered += 1
+                    continue
+                if max_omitted_per_episode > 0 and len(omitted_list) >= max_omitted_per_episode:
                     continue
                 omitted_item: dict[str, Any] = {
                     "raw_id": eid,
                     "source": r["source"],
                     "hints": hints,
-                    "char_len": len(str(r["body_text"])),
+                    "char_len": len(body_str),
                 }
                 if include_quotes:
-                    omitted_item["quote"] = str(r["body_text"]).replace("\n", " ")[:220]
+                    omitted_item["quote"] = body_str.replace("\n", " ")[:220]
                     omitted_item["exchange_window"] = _exchange_window(r)
                 omitted_list.append(omitted_item)
 
             cov_rate = round(covered / high_sig, 4) if high_sig else 1.0
             omissions.append(
                 EpisodeOmissionItem(
-                    episode_id=ep["id"],
-                    project=ep["project"],
-                    title=ep["title"],
-                    total_events=len(eids),
+                    episode_id=ep_id,
+                    project=ep_proj,
+                    title=ep_title,
+                    total_events=total_eids,
                     human_turns=human_turns,
                     high_signal_human_turns=high_sig,
                     covered_high_signal_turns=covered,

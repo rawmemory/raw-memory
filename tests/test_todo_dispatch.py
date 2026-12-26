@@ -587,10 +587,18 @@ def test_local_workbench_requires_specific_origin_headers_and_methods(owner):
         {"Authorization": "Bearer ignored"},
         {"Sec-Fetch-Site": "cross-site"},
         {"X-Raw-Memory-Workbench": ""},
-        {"Content-Type": "text/plain"},
+        {"Content-Type": "application/xml"},
     ):
         response = client.post("/api/todos/scan", headers={**LOCAL, **patch}, json={})
         assert response.status_code == 403
+    assert (
+        client.post(
+            "/api/todos/scan",
+            headers={**LOCAL, "Content-Type": "text/plain"},
+            json={},
+        ).status_code
+        == 415
+    )
     assert (
         client.post(
             "/api/todos/scan", headers={"X-Raw-Memory-Workbench": "todos"}, json={}

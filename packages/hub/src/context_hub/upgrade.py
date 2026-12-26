@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import platform
+import plistlib
 import re
 import secrets
 import shutil
@@ -79,6 +80,17 @@ _EXPECTED_KIND_SUFFIXES: dict[str, str] = {
     "macos_desktop_dmg": ".dmg",
 }
 _CLI_BIN_NAMES = ("raw-memory", "raw-memory-eval", "raw-collectors", "raw-vault")
+CANONICAL_MACOS_BUNDLE_IDS = frozenset(
+    {
+        "app.rawmemory.desktop",
+        "app.rawmemory.desktop.standalone",
+    }
+)
+REQUIRED_MACOS_ENTITLEMENTS = (
+    "com.apple.security.personal-information.calendars",
+    "com.apple.security.automation.apple-events",
+)
+MAX_INFO_PLIST_BYTES = 1024 * 1024  # 1 MiB cap for app Info.plist
 
 _ALLOWED_REMOTE_MANIFEST_HOSTS = frozenset(
     {
@@ -943,7 +955,8 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         raise UpgradeError("UNSAFE_ARCHIVE", f"Failed to extract archive {zip_path.name}: {exc}") from exc
 
 
-def _install_browser_mv3_zip(zip_path: Path, *, data_dir: Path) -> dict[str, Any]:
+def _stage_browser_mv3_zip(zip_path: Path, *, data_dir: Path) -> dict[str, Any]:
+    """Extract and validate a Browser MV3 ZIP into a same-volume staging directory without mutating live `dist/`."""
     ext_parent = Path(data_dir).expanduser().resolve() / "extensions" / "browser"
     ext_parent.mkdir(parents=True, exist_ok=True)
     target_dist = ext_parent / "dist"
@@ -957,7 +970,11 @@ def _install_browser_mv3_zip(zip_path: Path, *, data_dir: Path) -> dict[str, Any
         extracted_dist = staging / "dist"
         source_dir = (
             extracted_dist
-            if (extracted_dist.is_dir() and not extracted_dist.is_symlink() and (extracted_dist / "manifest.json").is_file())
+            if (
+                extracted_dist.is_dir()
+                and not extracted_dist.is_symlink()
+                and (extracted_dist / "manifest.json").is_file()
+            )
             else staging
         )
         manifest_file = source_dir / "manifest.json"
@@ -966,28 +983,168 @@ def _install_browser_mv3_zip(zip_path: Path, *, data_dir: Path) -> dict[str, Any
                 "INVALID_ARCHIVE",
                 f"Browser MV3 archive '{zip_path.name}' is missing a regular manifest.json.",
             )
-        if os.path.lexists(target_dist):
-            os.replace(target_dist, backup)
-        try:
-            os.replace(source_dir, target_dist)
-        except Exception:
-            if os.path.lexists(backup) and not os.path.lexists(target_dist):
-                with contextlib.suppress(OSError):
-                    os.replace(backup, target_dist)
-            raise
-    finally:
+    except Exception:
         _remove_path(staging)
-        _remove_path(backup)
+        raise
+    return {
+        "target_dist": target_dist,
+        "staging": staging,
+        "source_dir": source_dir,
+        "backup": backup,
+        "had_previous": False,
+        "swapped": False,
+    }
+
+
+def _rollback_staged_browser_mv3(staged: dict[str, Any]) -> None:
+    """Restore previous `extensions/browser/dist` (or remove newly created `dist`) on swap/commit failure."""
+    target_dist: Path = staged["target_dist"]
+    backup: Path = staged["backup"]
+    if staged.get("swapped") and os.path.lexists(target_dist):
+        _remove_path(target_dist)
+        staged["swapped"] = False
+    if staged.get("had_previous") and os.path.lexists(backup) and not os.path.lexists(target_dist):
+        with contextlib.suppress(OSError):
+            os.replace(backup, target_dist)
+
+
+def _cleanup_staged_browser_mv3(staged: dict[str, Any]) -> None:
+    _remove_path(staged["staging"])
+    _remove_path(staged["backup"])
+
+
+def _activate_staged_browser_mv3(staged: dict[str, Any]) -> dict[str, Any]:
+    """Atomically swap a pre-staged, verified MV3 directory into live `extensions/browser/dist`."""
+    target_dist: Path = staged["target_dist"]
+    source_dir: Path = staged["source_dir"]
+    backup: Path = staged["backup"]
+    if os.path.lexists(target_dist):
+        os.replace(target_dist, backup)
+        staged["had_previous"] = True
+    try:
+        os.replace(source_dir, target_dist)
+        staged["swapped"] = True
+    except Exception:
+        _rollback_staged_browser_mv3(staged)
+        raise
     return {"path": str(target_dist)}
 
 
-def _install_macos_dmg(
+def _install_browser_mv3_zip(zip_path: Path, *, data_dir: Path) -> dict[str, Any]:
+    staged = _stage_browser_mv3_zip(zip_path, data_dir=data_dir)
+    try:
+        return _activate_staged_browser_mv3(staged)
+    finally:
+        _cleanup_staged_browser_mv3(staged)
+
+
+def _verify_macos_app_bundle_id(app_bundle: Path) -> str:
+    """Verify `Contents/Info.plist` is a regular plist with Raw Memory's canonical `CFBundleIdentifier`."""
+    info_plist = app_bundle / "Contents" / "Info.plist"
+    fd, _ = _open_local_regular_file(
+        info_plist,
+        max_bytes=MAX_INFO_PLIST_BYTES,
+        missing_code="INVALID_DMG",
+    )
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_INFO_PLIST_BYTES + 1)
+    except OSError as exc:
+        raise UpgradeError("INVALID_APP_BUNDLE", f"Failed to read {info_plist}: {exc}") from exc
+    if len(raw) > MAX_INFO_PLIST_BYTES:
+        raise UpgradeError("INVALID_APP_BUNDLE", f"Info.plist exceeds size cap in {app_bundle.name}")
+    try:
+        info = plistlib.loads(raw)
+    except Exception as exc:
+        raise UpgradeError(
+            "INVALID_APP_BUNDLE",
+            f"Malformed Info.plist in {app_bundle.name}: {exc}",
+        ) from exc
+    bundle_id = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
+    if not isinstance(bundle_id, str) or bundle_id not in CANONICAL_MACOS_BUNDLE_IDS:
+        raise UpgradeError(
+            "INVALID_APP_BUNDLE",
+            f"Unexpected CFBundleIdentifier in {app_bundle.name}: {bundle_id!r}",
+        )
+    return bundle_id
+
+
+def _verify_macos_app_signature_and_entitlements(staging_app: Path) -> None:
+    """Verify strict deep codesign integrity and required embedded macOS entitlements."""
+    try:
+        verify = subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(staging_app)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise UpgradeError("INVALID_APP_SIGNATURE", f"Unable to verify app signature: {exc}") from exc
+    if verify.returncode != 0:
+        raise UpgradeError(
+            "INVALID_APP_SIGNATURE",
+            f"Staged Raw Memory.app failed codesign verification: {(verify.stderr or verify.stdout).strip()}",
+        )
+
+    try:
+        ent_res = subprocess.run(
+            ["codesign", "-d", "--entitlements", "-", "--xml", str(staging_app)],
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise UpgradeError(
+            "INVALID_APP_ENTITLEMENTS",
+            f"Unable to inspect app entitlements: {exc}",
+        ) from exc
+    if ent_res.returncode != 0:
+        err_txt = (
+            ent_res.stderr.decode("utf-8", errors="replace")
+            if isinstance(ent_res.stderr, bytes)
+            else str(ent_res.stderr or "")
+        )
+        raise UpgradeError(
+            "INVALID_APP_ENTITLEMENTS",
+            f"Failed to read embedded entitlements from Raw Memory.app: {err_txt.strip()}",
+        )
+    raw_ent = (
+        ent_res.stdout
+        if isinstance(ent_res.stdout, bytes)
+        else str(ent_res.stdout or "").encode("utf-8")
+    )
+    xml_idx = raw_ent.find(b"<?xml")
+    if xml_idx > 0:
+        raw_ent = raw_ent[xml_idx:]
+    if not raw_ent.strip():
+        raise UpgradeError(
+            "INVALID_APP_ENTITLEMENTS",
+            "Staged Raw Memory.app has no embedded entitlements.",
+        )
+    try:
+        ent_plist = plistlib.loads(raw_ent)
+    except Exception as exc:
+        raise UpgradeError(
+            "INVALID_APP_ENTITLEMENTS",
+            f"Malformed embedded entitlements plist in Raw Memory.app: {exc}",
+        ) from exc
+    missing = [
+        key
+        for key in REQUIRED_MACOS_ENTITLEMENTS
+        if not isinstance(ent_plist, dict) or ent_plist.get(key) is not True
+    ]
+    if missing:
+        raise UpgradeError(
+            "INVALID_APP_ENTITLEMENTS",
+            f"Staged Raw Memory.app missing required entitlements: {', '.join(missing)}",
+        )
+
+
+def _stage_and_verify_macos_dmg(
     dmg_path: Path,
     *,
     apps_dir: Path | None = None,
-    relaunch: bool = True,
 ) -> dict[str, Any]:
-    """Mount verified macOS DMG, verify signature, atomically replace `Raw Memory.app`, and optionally relaunch."""
+    """Mount verified macOS DMG, copy `Raw Memory.app` to staging, and verify Bundle ID, signature, and entitlements."""
     compatible, skip_reason = _is_compatible_macos_dmg(dmg_path.name)
     if not compatible:
         return {"skipped": True, "reason": skip_reason or "incompatible"}
@@ -1043,6 +1200,8 @@ def _install_macos_dmg(
                 ):
                     raise UpgradeError("INVALID_DMG", f"'Raw Memory.app' not found inside {dmg_path.name}")
 
+                _verify_macos_app_bundle_id(src_app)
+
                 try:
                     ditto = subprocess.run(
                         ["ditto", str(src_app), str(staging_app)],
@@ -1066,7 +1225,7 @@ def _install_macos_dmg(
                         timeout=30,
                     )
 
-        # Strip quarantine and verify app bundle signature BEFORE touching a live install.
+        # Strip quarantine and verify Bundle ID, signature, and entitlements BEFORE touching any live install.
         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
             subprocess.run(
                 ["xattr", "-dr", "com.apple.quarantine", str(staging_app)],
@@ -1074,71 +1233,90 @@ def _install_macos_dmg(
                 text=True,
                 timeout=15,
             )
-        try:
-            verify = subprocess.run(
-                ["codesign", "--verify", "--deep", "--strict", str(staging_app)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            raise UpgradeError("INVALID_APP_SIGNATURE", f"Unable to verify app signature: {exc}") from exc
-        if verify.returncode != 0:
-            raise UpgradeError(
-                "INVALID_APP_SIGNATURE",
-                f"Staged Raw Memory.app failed codesign verification: {(verify.stderr or verify.stdout).strip()}",
-            )
+        bundle_id = _verify_macos_app_bundle_id(staging_app)
+        _verify_macos_app_signature_and_entitlements(staging_app)
+    except Exception:
+        _remove_path(staging_app)
+        raise
 
-        # Only quit a live desktop app when replacing the real /Applications or ~/Applications install
-        # AND only when RawMemoryApp is actually running.
-        is_live_system_apps = target_apps.resolve() in {
-            Path("/Applications").resolve(),
-            (Path.home() / "Applications").resolve(),
-        }
-        if is_live_system_apps:
-            is_running = False
+    return {
+        "skipped": False,
+        "target_apps": target_apps,
+        "app_dest": app_dest,
+        "staging_app": staging_app,
+        "backup_app": backup_app,
+        "bundle_id": bundle_id,
+    }
+
+
+def _cleanup_staged_macos_app(staged: dict[str, Any]) -> None:
+    if staged.get("skipped"):
+        return
+    _remove_path(staged["staging_app"])
+    _remove_path(staged["backup_app"])
+
+
+def _activate_staged_macos_app(
+    staged: dict[str, Any],
+    *,
+    relaunch: bool = True,
+) -> dict[str, Any]:
+    """Atomically swap a pre-verified staged `Raw Memory.app` into Applications and optionally relaunch."""
+    if staged.get("skipped"):
+        return {"skipped": True, "reason": staged.get("reason") or "incompatible"}
+
+    target_apps: Path = staged["target_apps"]
+    app_dest: Path = staged["app_dest"]
+    staging_app: Path = staged["staging_app"]
+    backup_app: Path = staged["backup_app"]
+
+    # Only quit a live desktop app when replacing the real /Applications or ~/Applications install
+    # AND only when RawMemoryApp is actually running.
+    is_live_system_apps = target_apps.resolve() in {
+        Path("/Applications").resolve(),
+        (Path.home() / "Applications").resolve(),
+    }
+    if is_live_system_apps:
+        is_running = False
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            is_running = (
+                subprocess.run(["pgrep", "-x", "RawMemoryApp"], capture_output=True, text=True, timeout=5).returncode
+                == 0
+            )
+        if is_running:
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                is_running = (
-                    subprocess.run(["pgrep", "-x", "RawMemoryApp"], capture_output=True, text=True, timeout=5).returncode
-                    == 0
+                subprocess.run(
+                    ["osascript", "-e", 'quit app "Raw Memory"'],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
                 )
-            if is_running:
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            time.sleep(1.0)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                if (
                     subprocess.run(
-                        ["osascript", "-e", 'quit app "Raw Memory"'],
+                        ["pgrep", "-x", "RawMemoryApp"],
                         capture_output=True,
                         text=True,
-                        timeout=10,
-                    )
-                time.sleep(1.0)
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    if (
-                        subprocess.run(
-                            ["pgrep", "-x", "RawMemoryApp"],
-                            capture_output=True,
-                            text=True,
-                            timeout=5,
-                        ).returncode
-                        == 0
-                    ):
-                        subprocess.run(["pkill", "-x", "RawMemoryApp"], capture_output=True, text=True, timeout=5)
-                        time.sleep(0.5)
+                        timeout=5,
+                    ).returncode
+                    == 0
+                ):
+                    subprocess.run(["pkill", "-x", "RawMemoryApp"], capture_output=True, text=True, timeout=5)
+                    time.sleep(0.5)
 
-        if os.path.lexists(app_dest):
-            os.replace(app_dest, backup_app)
-        try:
-            os.replace(staging_app, app_dest)
-        except Exception:
-            if os.path.lexists(backup_app) and not os.path.lexists(app_dest):
-                with contextlib.suppress(OSError):
-                    os.replace(backup_app, app_dest)
-            raise
+    if os.path.lexists(app_dest):
+        os.replace(app_dest, backup_app)
+    try:
+        os.replace(staging_app, app_dest)
+    except Exception:
+        if os.path.lexists(backup_app) and not os.path.lexists(app_dest):
+            with contextlib.suppress(OSError):
+                os.replace(backup_app, app_dest)
+        raise
 
-        with contextlib.suppress(OSError):
-            os.utime(app_dest, None)
-    finally:
-        _remove_path(staging_app)
-        _remove_path(backup_app)
+    with contextlib.suppress(OSError):
+        os.utime(app_dest, None)
 
     launched = False
     if relaunch:
@@ -1151,7 +1329,26 @@ def _install_macos_dmg(
             )
             launched = launch_res.returncode == 0
 
-    return {"skipped": False, "app_path": str(app_dest), "launched": launched}
+    return {
+        "skipped": False,
+        "app_path": str(app_dest),
+        "launched": launched,
+        "bundle_id": staged.get("bundle_id"),
+    }
+
+
+def _install_macos_dmg(
+    dmg_path: Path,
+    *,
+    apps_dir: Path | None = None,
+    relaunch: bool = True,
+) -> dict[str, Any]:
+    """Mount verified macOS DMG, verify bundle ID/signature/entitlements, atomically replace `Raw Memory.app`, and optionally relaunch."""
+    staged = _stage_and_verify_macos_dmg(dmg_path, apps_dir=apps_dir)
+    try:
+        return _activate_staged_macos_app(staged, relaunch=relaunch)
+    finally:
+        _cleanup_staged_macos_app(staged)
 
 
 def run_cli_upgrade(
@@ -1262,22 +1459,43 @@ def run_cli_upgrade(
         # All artifacts passed SHA-256 verification before any live state (including backups/) is mutated.
         root.mkdir(parents=True, exist_ok=True)
         with exclusive_file_lock(root / ".upgrade.lock"):
-            backup_path = _backup_sqlite_if_exists(root, target_tag)
-            results["wheel"] = _install_python_wheel(
-                wheel_file,
-                data_dir=root,
-                bin_dir=bin_dir,
-                offline=local_dir is not None,
-                reinstall=force and not update_available,
-            )
-            if ext_file is not None:
-                results["browser_extension"] = _install_browser_mv3_zip(ext_file, data_dir=root)
-            if dmg_file is not None:
-                results["macos_app"] = _install_macos_dmg(
-                    dmg_file,
-                    apps_dir=apps_dir,
-                    relaunch=not no_launch,
+            staged_ext: dict[str, Any] | None = None
+            staged_app: dict[str, Any] | None = None
+            try:
+                # Phase 1: Pre-stage & verify MV3 archive and macOS DMG (mount, ditto,
+                # CFBundleIdentifier, codesign, entitlements) BEFORE mutating backups,
+                # live runtime venv, browser extension dist, or Raw Memory.app.
+                if ext_file is not None:
+                    staged_ext = _stage_browser_mv3_zip(ext_file, data_dir=root)
+                if dmg_file is not None:
+                    staged_app = _stage_and_verify_macos_dmg(dmg_file, apps_dir=apps_dir)
+
+                # Phase 2: Commit verified components with cross-component rollback on swap failure.
+                backup_path = _backup_sqlite_if_exists(root, target_tag)
+                results["wheel"] = _install_python_wheel(
+                    wheel_file,
+                    data_dir=root,
+                    bin_dir=bin_dir,
+                    offline=local_dir is not None,
+                    reinstall=force and not update_available,
                 )
+                try:
+                    if staged_ext is not None:
+                        results["browser_extension"] = _activate_staged_browser_mv3(staged_ext)
+                    if staged_app is not None:
+                        results["macos_app"] = _activate_staged_macos_app(
+                            staged_app,
+                            relaunch=not no_launch,
+                        )
+                except Exception:
+                    if staged_ext is not None:
+                        _rollback_staged_browser_mv3(staged_ext)
+                    raise
+            finally:
+                if staged_app is not None:
+                    _cleanup_staged_macos_app(staged_app)
+                if staged_ext is not None:
+                    _cleanup_staged_browser_mv3(staged_ext)
 
             # Refresh local update cache (merging existing keys) so CLI & menu bar reflect the upgrade
             with contextlib.suppress(OSError):

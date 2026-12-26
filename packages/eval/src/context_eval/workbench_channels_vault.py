@@ -24,7 +24,6 @@ import threading
 import time
 import unicodedata
 import zipfile
-from collections import OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -72,6 +71,8 @@ from context_hub.browser_evidence import (
 )
 from context_hub.browser_ingest import (
     REVERSIBLE_KINDS,
+    RecentBrowserUndo,
+    legacy_undo_origin,
     load_domain_policy,
     prepare_events,
     rule_domain,
@@ -104,7 +105,7 @@ from context_hub.models import (
     now_ms,
     strictest_tier,
 )
-from context_hub.privacy import sanitize_browser_source_id, sanitize_http_url
+from context_hub.privacy import sanitize_http_url
 from context_hub.store import HubStore, HubStoreError
 from context_hub.tokenizer import index_tokens
 from context_vault import (
@@ -366,7 +367,7 @@ class AppUpdateDismissIn(BaseModel):
 
 class PluginUploadIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=200)
-    content_b64: str = Field(..., min_length=1)
+    content_b64: str = Field(..., min_length=1, max_length=67_108_864)
     expected_sha256: str | None = Field(default=None, max_length=128)
 
 
@@ -5841,68 +5842,7 @@ def build_channels_and_vault_router(
 
     install_ai_capture(router, store, _invalidate_event_caches)
 
-    # Compatibility for legacy Store builds without per-installation undo receipts.
-    # The short-lived grant is for the exact row created, never an update or replay.
-    # A modern receipt or a paired origin never enters this process-local cache.
-    _EXT_SELF_REVOKE_TTL_MS = 900_000
-    _EXT_SELF_REVOKE_MAX_ORIGINS = 16
-    _EXT_SELF_REVOKE_MAX_PER_ORIGIN = 512
-    ext_recent_ingests_lock = threading.Lock()
-    ext_recent_ingests: OrderedDict[str, OrderedDict[str, tuple[int, str]]] = OrderedDict()
-
-    def _legacy_undo_origin(request: Request) -> str:
-        if "x-rawmemory-revoke-token" in request.headers or "x-rawmemory-extension-token" in request.headers:
-            return ""
-        origin = request.headers.get("origin", "").strip().lower()
-        if not _EXT_ORIGIN_RE.fullmatch(origin):
-            return ""
-        pairing = _load_extension_pairing()
-        if pairing.get("paired") and origin == str(pairing.get("extension_origin") or "").strip().lower():
-            return ""
-        return origin
-
-    def _record_recent_ext_browser_ingest(origin: str, created: list[tuple[str, str]]) -> None:
-        with ext_recent_ingests_lock:
-            now_val = now_ms()
-            for key, bucket in list(ext_recent_ingests.items()):
-                while bucket:
-                    stamp, _ = next(iter(bucket.values()))
-                    if 0 <= now_val - stamp < _EXT_SELF_REVOKE_TTL_MS:
-                        break
-                    bucket.popitem(last=False)
-                if not bucket:
-                    del ext_recent_ingests[key]
-            bucket = ext_recent_ingests.setdefault(origin, OrderedDict())
-            for source_id, raw_id in created:
-                sid = sanitize_browser_source_id(source_id)
-                if sid and raw_id:
-                    bucket[sid] = (now_val, raw_id)
-                    bucket.move_to_end(sid)
-            while len(bucket) > _EXT_SELF_REVOKE_MAX_PER_ORIGIN:
-                bucket.popitem(last=False)
-            ext_recent_ingests.move_to_end(origin)
-            while len(ext_recent_ingests) > _EXT_SELF_REVOKE_MAX_ORIGINS:
-                ext_recent_ingests.popitem(last=False)
-
-    def _undo_recent_ext_browser_ingest(origin: str, source_id: str) -> dict[str, Any] | None:
-        sid = sanitize_browser_source_id(source_id)
-        with ext_recent_ingests_lock:
-            entry = ext_recent_ingests.get(origin, {}).get(sid)
-            if not entry or not 0 <= now_ms() - entry[0] < _EXT_SELF_REVOKE_TTL_MS:
-                return None
-        # A failed write must leave the short retry window intact. No cache lock
-        # across SQL. The transaction itself requires a live, unreceipted row.
-        try:
-            result = store.undo_recent_browser_capture(source_id, entry[1])
-        except HubStoreError as exc:
-            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
-        with ext_recent_ingests_lock:
-            bucket = ext_recent_ingests.get(origin)
-            if bucket and bucket.get(sid) == entry:
-                bucket.pop(sid)
-                if not bucket:
-                    del ext_recent_ingests[origin]
-        return result
+    recent_browser = RecentBrowserUndo(lambda: now_ms())
 
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
@@ -5916,7 +5856,7 @@ def build_channels_and_vault_router(
         im_session_updated_sources: set[str] = set()
         event_ids: list[str] = []
         origin_hdr = request.headers.get("origin", "")
-        legacy_origin = _legacy_undo_origin(request)
+        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing)
         # Validate the whole delivery before opening chunked L0 writes.
         try:
             validated_events = prepare_events(body.events, store, origin_hdr)
@@ -5966,7 +5906,7 @@ def build_channels_and_vault_router(
                         if isinstance(ev_obj, dict) and ev_obj.get("id"):
                             event_ids.append(str(ev_obj["id"]))
                 if legacy_created:
-                    _record_recent_ext_browser_ingest(legacy_origin, legacy_created)
+                    recent_browser.record(legacy_origin, legacy_created)
         finally:
             if counts["created"] > 0 or counts["updated"] > 0:
                 _invalidate_event_caches(
@@ -5999,12 +5939,15 @@ def build_channels_and_vault_router(
                 _verify_paired_extension(request)
             else:
                 binding = undo_binding(origin, request.headers.get("x-rawmemory-revoke-token"))
-                if binding and (result := store.undo_browser_capture(body.source_id, binding)):
-                    _note_browser_contact(request)
-                    _invalidate_event_caches()
-                    return {"ok": True, **result}
-                legacy_origin = _legacy_undo_origin(request)
-                if legacy_origin and (result := _undo_recent_ext_browser_ingest(legacy_origin, body.source_id)):
+                try:
+                    if binding:
+                        result = store.undo_browser_capture(body.source_id, binding)
+                    else:
+                        legacy_origin = legacy_undo_origin(request.headers, _load_extension_pairing)
+                        result = recent_browser.undo(store, legacy_origin, body.source_id)
+                except HubStoreError as exc:
+                    raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+                if result:
                     _note_browser_contact(request)
                     _invalidate_event_caches()
                     return {"ok": True, **result}

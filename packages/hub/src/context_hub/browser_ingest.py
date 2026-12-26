@@ -7,6 +7,9 @@ import json
 import math
 import re
 import sqlite3
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
@@ -14,7 +17,7 @@ from urllib.parse import urlsplit
 from .atomic_io import backup_corrupt_file, read_json_dict_safe
 from .cloud_files import local_file_stat, safe_directory
 from .models import Privacy, RawEventIn
-from .privacy import sanitize_http_url, sanitize_raw_event_urls
+from .privacy import sanitize_browser_source_id, sanitize_http_url, sanitize_raw_event_urls
 
 if TYPE_CHECKING:
     from .store import HubStore
@@ -153,6 +156,76 @@ def undo_binding(origin: str, token: str | None) -> str | None:
 
 
 REVERSIBLE_KINDS = ("excerpt", "page_pin", "content_note")
+
+
+def legacy_undo_origin(headers: Mapping[str, str], pairing: Callable[[], dict[str, Any]]) -> str:
+    """Only legacy, unpaired extension builds get a short, process-local undo window."""
+    if "x-rawmemory-revoke-token" in headers or "x-rawmemory-extension-token" in headers:
+        return ""
+    origin = headers.get("origin", "").strip().lower()
+    if not re.fullmatch(r"chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+", origin):
+        return ""
+    state = pairing()
+    if state.get("paired") and origin == str(state.get("extension_origin") or "").strip().lower():
+        return ""
+    return origin
+
+
+class RecentBrowserUndo:
+    """Remember exact inserts until their short undo window closes, never updates or replays."""
+
+    TTL_MS = 900_000
+    MAX_ORIGINS = 16
+    MAX_PER_ORIGIN = 512
+
+    def __init__(self, clock: Callable[[], int]):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._recent: OrderedDict[str, OrderedDict[str, tuple[int, str]]] = OrderedDict()
+
+    def record(self, origin: str, created: list[tuple[str, str]]) -> None:
+        if not origin or not created:
+            return
+        with self._lock:
+            now = self._clock()
+            for key, bucket in list(self._recent.items()):
+                while bucket:
+                    stamp, _ = next(iter(bucket.values()))
+                    if 0 <= now - stamp < self.TTL_MS:
+                        break
+                    bucket.popitem(last=False)
+                if not bucket:
+                    del self._recent[key]
+            bucket = self._recent.setdefault(origin, OrderedDict())
+            for source_id, raw_id in created:
+                sid = sanitize_browser_source_id(source_id)
+                if sid and raw_id:
+                    bucket[sid] = (now, raw_id)
+                    bucket.move_to_end(sid)
+            while len(bucket) > self.MAX_PER_ORIGIN:
+                bucket.popitem(last=False)
+            self._recent.move_to_end(origin)
+            while len(self._recent) > self.MAX_ORIGINS:
+                self._recent.popitem(last=False)
+
+    def undo(self, store: HubStore, origin: str, source_id: str) -> dict[str, Any] | None:
+        if not origin:
+            return None
+        sid = sanitize_browser_source_id(source_id)
+        with self._lock:
+            entry = self._recent.get(origin, {}).get(sid)
+            if not entry or not 0 <= self._clock() - entry[0] < self.TTL_MS:
+                return None
+        # Check the original, unmodified row in the write transaction. A write
+        # failure leaves the short retry window intact. Never hold a lock across SQL.
+        result = store.undo_recent_browser_capture(source_id, entry[1])
+        with self._lock:
+            bucket = self._recent.get(origin)
+            if bucket and bucket.get(sid) == entry:
+                bucket.pop(sid)
+                if not bucket:
+                    del self._recent[origin]
+        return result
 
 
 def pending_undo_key(binding: str, source_id: str) -> str | None:

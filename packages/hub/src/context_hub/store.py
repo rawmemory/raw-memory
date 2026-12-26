@@ -92,6 +92,7 @@ from .evidence_visibility import (
     ordinary_source,
     raw_scope_sql,
     register_evidence_policy,
+    resolve_raw_body,
     visible_event_links,
     visible_profiles,
     withheld_project_refs,
@@ -3448,6 +3449,7 @@ class HubStore:
         *,
         write_l0: bool = True,
         _browser_undo: str | None = None,
+        _legacy_created: list[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
@@ -3460,6 +3462,10 @@ class HubStore:
                     continue
                 raise
             counts[res["status"]] += 1
+            if (_legacy_created is not None and res["status"] == "created" and isinstance(item, RawEventIn)
+                    and item.source == "browser" and item.provenance.connector == "browser-mv3"
+                    and item.kind in browser_ingest.REVERSIBLE_KINDS):
+                _legacy_created.append((item.provenance.source_id, res["event"]["id"]))
             counts["links_created"] += res.get("links_created", 0)
             if res.get("episode_id"):
                 touched_episodes.add(res["episode_id"])
@@ -4907,7 +4913,7 @@ class HubStore:
             row = conn.execute(
                 """SELECT r.id FROM raw_events r
                    WHERE r.id=? AND r.source='browser' AND r.connector='browser-mv3' AND r.source_id=?
-                   AND r.kind IN ('excerpt','page_pin','content_note') AND r.deleted=0
+                   AND r.kind IN ('excerpt','page_pin','content_note') AND r.deleted=0 AND r.revision=1
                    AND NOT EXISTS (SELECT 1 FROM browser_undo_receipts u WHERE u.raw_id=r.id)""",
                 (raw_id, key),
             ).fetchone()
@@ -6423,6 +6429,9 @@ class HubStore:
         stage1_max_per_ep = 2
         stage2_or_max_per_ep = 3
         stage1_max_ai_title = 2
+        stage_max_search_query_per_ep = 1
+        stage_max_search_query_unique = 2
+        stage_max_tool_per_ep = 2
 
         def _partition_stage1_and() -> tuple[
             list[str],
@@ -6432,6 +6441,9 @@ class HubStore:
             HubStore._LazyExactBodyDedup,
             Counter[str],
             Counter[tuple[str, str]],
+            Counter[str],
+            int,
+            Counter[str],
         ]:
             sorted_ids = sorted(
                 and_scores.keys(),
@@ -6459,6 +6471,9 @@ class HubStore:
             s_body = self._LazyExactBodyDedup()
             s_ep: Counter[str] = Counter()
             s_ai_t: Counter[tuple[str, str]] = Counter()
+            s_sq_ep: Counter[str] = Counter()
+            s_sq_total = 0
+            s_tool_ep: Counter[str] = Counter()
             u_and: list[str] = []
             sf_and: list[str] = []
             if dedup_candidates and sorted_ids:
@@ -6479,6 +6494,7 @@ class HubStore:
                     if hkeys and any(k in s_hard for k in hkeys):
                         continue
                     src_cf = str(row["source"] or "").strip().casefold()
+                    kind_cf = str(row["kind"] or "").strip().casefold()
                     raw_body_stripped = ""
                     is_body_dup = False
                     if not str(blob_sha or "").strip():
@@ -6494,6 +6510,13 @@ class HubStore:
                         and ep_val
                         and s_ep[ep_val] >= stage1_max_per_ep
                     )
+                    is_tool_ep_capped = bool(
+                        agent
+                        and is_mech_tool
+                        and episode_id is None
+                        and ep_val
+                        and s_tool_ep[ep_val] >= stage_max_tool_per_ep
+                    )
                     ai_title_norm = self._dedup_norm_title(row["title"]) if src_cf == "ai_chat" else ""
                     is_ai_title_capped = bool(
                         agent
@@ -6502,11 +6525,31 @@ class HubStore:
                         and ai_title_norm
                         and s_ai_t[(src_cf, ai_title_norm)] >= stage1_max_ai_title
                     )
+                    is_search_query = src_cf == "browser" and kind_cf == "search_query"
+                    is_search_query_capped = bool(
+                        agent
+                        and not inspect_raw
+                        and episode_id is None
+                        and is_search_query
+                        and (
+                            s_sq_total >= stage_max_search_query_unique
+                            or (ep_val and s_sq_ep[ep_val] >= stage_max_search_query_per_ep)
+                        )
+                    )
                     s_hard.update(hkeys)
-                    if is_soft or is_ep_capped or is_ai_title_capped:
+                    if (
+                        is_soft
+                        or is_ep_capped
+                        or is_tool_ep_capped
+                        or is_ai_title_capped
+                        or is_search_query_capped
+                    ):
                         sf_and.append(rid)
                     else:
-                        if not is_mech_tool:
+                        if is_mech_tool:
+                            if ep_val:
+                                s_tool_ep[ep_val] += 1
+                        else:
                             s_soft.update(skeys)
                             if raw_body_stripped:
                                 s_body.add(src_cf, raw_body_stripped)
@@ -6514,10 +6557,25 @@ class HubStore:
                                 s_ep[ep_val] += 1
                             if ai_title_norm:
                                 s_ai_t[(src_cf, ai_title_norm)] += 1
+                            if is_search_query:
+                                s_sq_total += 1
+                                if ep_val:
+                                    s_sq_ep[ep_val] += 1
                         u_and.append(rid)
             else:
                 u_and = sorted_ids
-            return u_and, sf_and, s_hard, s_soft, s_body, s_ep, s_ai_t
+            return (
+                u_and,
+                sf_and,
+                s_hard,
+                s_soft,
+                s_body,
+                s_ep,
+                s_ai_t,
+                s_sq_ep,
+                s_sq_total,
+                s_tool_ep,
+            )
 
         (
             unique_and,
@@ -6527,12 +6585,82 @@ class HubStore:
             seen_exact_bodies,
             seen_ep_counts,
             seen_ai_title_counts,
+            seen_sq_ep_counts,
+            seen_sq_total,
+            seen_tool_ep_counts,
         ) = _partition_stage1_and()
         high_sig_and_cnt = (
             sum(1 for rid in unique_and if not is_mechanical_ai_tool_record(row_by_id[rid]))
             if demote_tool_traces
             else len(unique_and)
         )
+        # Bounded Stage-1 saturation supplement: when identical `body_blob_sha256` clones
+        # saturate `fetch_cap` (or the unfiltered prefix) and starve `unique_and` below the
+        # requested page size, run at most 1 bounded query excluding those repeated blob hashes.
+        if (
+            dedup_candidates
+            and high_sig_and_cnt < offset + limit
+            and f_and_rows
+            and has_raw_blob_col(conn)
+        ):
+            sha_cnt: Counter[str] = Counter()
+            for row in f_and_rows:
+                bsha = str(row["body_blob_sha256"] or "").strip()
+                if bsha:
+                    sha_cnt[bsha] += 1
+            dup_shas = [sha for sha, cnt in sha_cnt.most_common() if cnt >= 4][:16]
+            if dup_shas:
+                blob_saturated = len(f_and_rows) >= fetch_cap
+                if not blob_saturated and unfiltered and len(f_and_rows) >= limit + offset:
+                    blob_saturated = (
+                        conn.execute(
+                            "SELECT 1 FROM raw_fts WHERE raw_fts MATCH ? LIMIT 1 OFFSET ?",
+                            (fts_q, sub_cap),
+                        ).fetchone()
+                        is not None
+                    )
+                if blob_saturated:
+                    sha_ph = ",".join("?" for _ in dup_shas)
+                    supp_blob_sql = (
+                        "SELECT r.*, bm25(raw_fts) AS _fts_bm25 "
+                        "FROM raw_fts f JOIN raw_events r ON r.id = f.raw_id "
+                        f"WHERE raw_fts MATCH ? AND {inner_where} "
+                        f"AND COALESCE(r.body_blob_sha256, '') NOT IN ({sha_ph}) "
+                        "ORDER BY bm25(raw_fts), r.t_start DESC LIMIT ?"
+                    )
+                    supp_blob_rows = conn.execute(
+                        supp_blob_sql, [fts_q, *params, *dup_shas, fetch_cap]
+                    ).fetchall()
+                    merged_any = False
+                    for row in supp_blob_rows:
+                        rid = str(row["id"])
+                        row_by_id.setdefault(rid, row)
+                        sc = float(row["_fts_bm25"] or 0.0)
+                        if rid not in and_scores or sc < and_scores[rid]:
+                            and_scores[rid] = sc
+                            merged_any = True
+                    if merged_any:
+                        (
+                            unique_and,
+                            soft_and,
+                            seen_hard_dedup,
+                            seen_soft_dedup,
+                            seen_exact_bodies,
+                            seen_ep_counts,
+                            seen_ai_title_counts,
+                            seen_sq_ep_counts,
+                            seen_sq_total,
+                            seen_tool_ep_counts,
+                        ) = _partition_stage1_and()
+                        high_sig_and_cnt = (
+                            sum(
+                                1
+                                for rid in unique_and
+                                if not is_mechanical_ai_tool_record(row_by_id[rid])
+                            )
+                            if demote_tool_traces
+                            else len(unique_and)
+                        )
         and_ids = set(and_scores.keys())
 
         def scoped_or_rows(*, chunks: bool) -> list[sqlite3.Row]:
@@ -6749,6 +6877,7 @@ class HubStore:
                         if hkeys and any(k in seen_hard_dedup for k in hkeys):
                             continue
                         src_cf = str(row["source"] or "").strip().casefold()
+                        kind_cf = str(row["kind"] or "").strip().casefold()
                         raw_body_stripped = ""
                         is_body_dup = False
                         if not str(blob_sha or "").strip():
@@ -6764,6 +6893,13 @@ class HubStore:
                             and ep_val
                             and seen_ep_counts[ep_val] >= stage2_or_max_per_ep
                         )
+                        is_tool_ep_capped = bool(
+                            agent
+                            and is_mech_tool
+                            and episode_id is None
+                            and ep_val
+                            and seen_tool_ep_counts[ep_val] >= stage_max_tool_per_ep
+                        )
                         ai_title_norm = (
                             self._dedup_norm_title(row["title"]) if src_cf == "ai_chat" else ""
                         )
@@ -6774,11 +6910,34 @@ class HubStore:
                             and ai_title_norm
                             and seen_ai_title_counts[(src_cf, ai_title_norm)] >= stage1_max_ai_title
                         )
+                        is_search_query = src_cf == "browser" and kind_cf == "search_query"
+                        is_search_query_capped = bool(
+                            agent
+                            and not inspect_raw
+                            and episode_id is None
+                            and is_search_query
+                            and (
+                                seen_sq_total >= stage_max_search_query_unique
+                                or (
+                                    ep_val
+                                    and seen_sq_ep_counts[ep_val] >= stage_max_search_query_per_ep
+                                )
+                            )
+                        )
                         seen_hard_dedup.update(hkeys)
-                        if is_soft or is_ep_capped or is_ai_title_capped:
+                        if (
+                            is_soft
+                            or is_ep_capped
+                            or is_tool_ep_capped
+                            or is_ai_title_capped
+                            or is_search_query_capped
+                        ):
                             soft_or_dupes.append(item)
                         else:
-                            if not is_mech_tool:
+                            if is_mech_tool:
+                                if ep_val:
+                                    seen_tool_ep_counts[ep_val] += 1
+                            else:
                                 seen_soft_dedup.update(skeys)
                                 if raw_body_stripped:
                                     seen_exact_bodies.add(src_cf, raw_body_stripped)
@@ -6786,6 +6945,10 @@ class HubStore:
                                     seen_ep_counts[ep_val] += 1
                                 if ai_title_norm:
                                     seen_ai_title_counts[(src_cf, ai_title_norm)] += 1
+                                if is_search_query:
+                                    seen_sq_total += 1
+                                    if ep_val:
+                                        seen_sq_ep_counts[ep_val] += 1
                             unique_or.append(item)
                     scored_or = unique_or
                 mmr_promoted_ids: set[str] = set()
@@ -6809,6 +6972,7 @@ class HubStore:
 
         # Interleave & bound `soft_and` / `soft_or_ids` by episode, browser kind, and `ai_chat`
         # title so demoted clones never dump 5+ consecutive same-episode repeats into top slots.
+        soft_over_set: set[str] = set()
         if agent and dedup_candidates and episode_id is None and (len(soft_and) > 1 or len(soft_or_ids) > 1):
             soft_and_prim, soft_and_over = self._interleave_soft_candidates(
                 soft_and, row_by_id, demote_tool_traces=demote_tool_traces
@@ -6816,6 +6980,7 @@ class HubStore:
             soft_or_prim, soft_or_over = self._interleave_soft_candidates(
                 soft_or_ids, row_by_id, demote_tool_traces=demote_tool_traces
             )
+            soft_over_set = set(soft_and_over) | set(soft_or_over)
             merged_tiers: tuple[list[str], ...] = (
                 unique_and,
                 unique_or_ids,
@@ -6848,7 +7013,12 @@ class HubStore:
         if clean:
             # Within each match-quality tier keep real bodies ahead of title-only
             # browser results before applying the page boundary (never demoting an
-            # exact AND or strong multi-term browser title hit below weaker OR noise).
+            # exact AND or strong multi-term browser title hit below weaker OR noise,
+            # and never promoting soft_and duplicates or soft_or search_query clones
+            # ahead of unique hits).
+            soft_and_set = set(soft_and)
+            soft_or_set = set(soft_or_ids)
+
             def _is_title_only_rid(rid: str) -> bool:
                 row = row_by_id[rid]
                 return (
@@ -6860,7 +7030,7 @@ class HubStore:
             def _rid_tier(rid: str) -> int:
                 row = row_by_id[rid]
                 sal_sc, sal_units, sal_cov = or_salience_info.get(rid, (0.0, 0, 0.0))
-                return self._match_quality_tier(
+                base_tier = self._match_quality_tier(
                     in_and=(rid in and_ids),
                     is_low_sig=is_low_signal_browser_record(row),
                     is_mech_tool=(demote_tool_traces and is_mechanical_ai_tool_record(row)),
@@ -6868,6 +7038,13 @@ class HubStore:
                     matched_units=sal_units,
                     coverage=sal_cov,
                 )
+                if rid in soft_and_set or (
+                    rid in soft_or_set
+                    and row["source"] == "browser"
+                    and row["kind"] == "search_query"
+                ):
+                    return base_tier + (20 if rid in soft_over_set else 10)
+                return base_tier
 
             ordered_ids = self._demote_title_only_within_tier(
                 ordered_ids,
@@ -8339,8 +8516,11 @@ class HubStore:
             and not (row["summary"] or "").strip()
             and not (row["overview"] or "").strip()
         )
-        heading = ",r.title,r.source,r.body_text" if check_voice_title else (
-            ",r.title,r.source" if refresh_browser_title else ""
+        has_blob = check_voice_title and has_raw_blob_col(conn)
+        heading = (
+            f",r.title,r.source,r.body_text{',r.body_blob_sha256' if has_blob else ''}"
+            if check_voice_title
+            else (",r.title,r.source" if refresh_browser_title else "")
         )
         primary_source = row["primary_source"]
         check_import = agent and str(primary_source).partition(".")[0] in DEVICE_BOUND_CHANNELS
@@ -8368,6 +8548,13 @@ class HubStore:
             title = next((agent_episode_title(r["title"][:120], r["source"]) for r in members
                           if not is_placeholder(r["title"])), "浏览器活动")
         elif check_voice_title:
+            def _safe_voice_title(val: str) -> str:
+                raw_val = str(val or "")
+                if not raw_val.strip():
+                    return ""
+                redacted = redact_sensitive_text(raw_val)[0]
+                return re.sub(r"\s+", " ", redacted).strip()[:120]
+
             has_suppressed_voice = (
                 conn.execute(
                     f"""SELECT 1 FROM episode_events ee
@@ -8382,24 +8569,32 @@ class HubStore:
             if has_suppressed_voice:
                 # Auto-generated episode headings often copy the first raw clip; when any
                 # suppressed voice sibling exists, derive the heading strictly from eligible clips.
-                fallback_title = next(
-                    (
-                        str(r["title"] or "").strip()[:120]
-                        for r in members
-                        if str(r["title"] or "").strip() and not is_placeholder(str(r["title"] or ""))
-                    ),
-                    "",
-                )
+                fallback_title = ""
+                for r in members:
+                    cand_raw = str(r["title"] or "").strip()
+                    if not cand_raw or is_placeholder(cand_raw):
+                        continue
+                    safe_cand = _safe_voice_title(cand_raw)
+                    if safe_cand:
+                        fallback_title = safe_cand
+                        break
                 if not fallback_title:
-                    fallback_title = next(
-                        (
-                            re.sub(r"\s+", " ", str(r["body_text"] or "").strip())[:120]
-                            for r in members
-                            if str(r["body_text"] or "").strip()
-                        ),
-                        "",
-                    )
+                    for r in members:
+                        resolved_body = resolve_raw_body(
+                            r["body_text"],
+                            r["body_blob_sha256"] if has_blob else None,
+                            self.blobs,
+                            strict=True,
+                        )
+                        if resolved_body is None:
+                            continue
+                        safe_body = _safe_voice_title(resolved_body)
+                        if safe_body:
+                            fallback_title = safe_body
+                            break
                 title = fallback_title or "语音记录"
+            else:
+                title = _safe_voice_title(title) or "语音记录"
         markdown_path = row["markdown_path"]
         if agent and markdown_path and not self.markdown.matches_generated(
             Path(markdown_path), "episode", id=row["id"],
@@ -9063,12 +9258,32 @@ class HubStore:
                         (ep_in.episode_id,),
                     ).fetchall()
                 ]
+                voice_pred = (
+                    "rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier, r.body_blob_sha256)"
+                    if has_raw_blob_col(conn)
+                    else "rm_voice_allowed(r.event_json, r.body_text, r.privacy_tier)"
+                )
+                has_non_memory_voice = (
+                    conn.execute(
+                        f"""SELECT 1 FROM episode_events ee
+                            CROSS JOIN raw_events r ON r.id = ee.raw_id
+                            WHERE ee.episode_id=? AND r.deleted=0
+                              AND r.source='voice' AND {voice_pred} < 2
+                            LIMIT 1""",
+                        (ep_in.episode_id,),
+                    ).fetchone()
+                    is not None
+                )
                 final_tier = strictest_tier([cited_tier, *all_tiers])
                 project = ep_in.project if ep_in.project is not None else ep_row["project"]
                 entities_json = json.dumps(
                     list(dict.fromkeys(e.strip() for e in ep_in.entities if e.strip())),
                     ensure_ascii=False,
                 )
+                summary_free_voice = ep_row["primary_source"] == "voice" and has_non_memory_voice
+                eff_title = ep_in.title.strip()
+                eff_summary = "" if summary_free_voice else ep_in.summary.strip()
+                eff_overview = "" if summary_free_voice else ep_in.overview.strip()
                 conn.execute(
                     """UPDATE episodes
                        SET title=?, summary=?, overview=?, project=?, entities_json=?,
@@ -9076,9 +9291,9 @@ class HubStore:
                            revision=revision+1, updated_at=?
                        WHERE id=?""",
                     (
-                        ep_in.title.strip(),
-                        ep_in.summary.strip(),
-                        ep_in.overview.strip(),
+                        eff_title,
+                        eff_summary,
+                        eff_overview,
                         project,
                         entities_json,
                         final_tier,
@@ -9087,17 +9302,22 @@ class HubStore:
                         ep_in.episode_id,
                     ),
                 )
+                fts_payload = (
+                    f"{eff_title}\n{project or ''}\n{' '.join(ep_in.entities)}"
+                    if summary_free_voice
+                    else f"{eff_title}\n{eff_summary}\n{eff_overview}\n{project or ''}\n{' '.join(ep_in.entities)}"
+                )
                 conn.execute("DELETE FROM episodes_fts WHERE episode_id=?", (ep_in.episode_id,))
                 conn.execute(
                     "INSERT INTO episodes_fts(episode_id, tokens) VALUES (?, ?)",
                     (
                         ep_in.episode_id,
-                        index_tokens(
-                            f"{ep_in.title}\n{ep_in.summary}\n{ep_in.overview}\n{project or ''}\n{' '.join(ep_in.entities)}"
-                        ),
+                        index_tokens(fts_payload),
                     ),
                 )
-                if final_tier != "shareable":
+                if final_tier != "shareable" or (
+                    has_non_memory_voice and ep_row["primary_source"] != "voice"
+                ):
                     self._purge_semantic_vectors_for_episode_ids(conn, [ep_in.episode_id])
                 results["episodes"].append(ep_in.episode_id)
                 touched_episodes.add(ep_in.episode_id)

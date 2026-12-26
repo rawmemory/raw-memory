@@ -23,10 +23,17 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import time
-from contextlib import asynccontextmanager
+from collections import deque
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -85,32 +92,42 @@ VerdictType = Literal[
 QueryRating = Literal["good", "missed_info", "stale_leak", "noisy"]
 
 
+_MAX_EVAL_JSONL_BYTES = 4 * 1024 * 1024
+_MAX_EVAL_JSONL_RECORDS = 10_000
+
+
 class AdjudicationIn(BaseModel):
     target_kind: Literal["decision", "memory", "episode", "omitted_turn"]
-    target_id: str
+    target_id: str = Field(..., min_length=1, max_length=256)
     verdict: VerdictType
-    note: str = ""
-    project: str | None = None
-    snapshot_summary: str = ""
+    note: str = Field(default="", max_length=4000)
+    project: str | None = Field(default=None, max_length=128)
+    snapshot_summary: str = Field(default="", max_length=1000)
 
 
 class DebugQueryIn(BaseModel):
-    query: str
-    project: str | None = None
+    query: str = Field(..., max_length=4000)
+    project: str | None = Field(default=None, max_length=128)
     max_tokens: int = Field(default=2500, ge=400, le=12000)
     limit: int = Field(default=10, ge=1, le=30)
 
 
 class QueryFeedbackIn(BaseModel):
-    query: str
-    project: str | None = None
+    query: str = Field(..., min_length=1, max_length=4000)
+    project: str | None = Field(default=None, max_length=128)
     rating: QueryRating
-    expected_note: str = ""
-    returned_decision_ids: list[str] = Field(default_factory=list)
-    returned_memory_ids: list[str] = Field(default_factory=list)
-    returned_raw_ids: list[str] = Field(default_factory=list)
-    latency_ms: float = 0.0
-    approx_tokens: int = 0
+    expected_note: str = Field(default="", max_length=4000)
+    returned_decision_ids: list[Annotated[str, Field(max_length=128)]] = Field(
+        default_factory=list, max_length=100
+    )
+    returned_memory_ids: list[Annotated[str, Field(max_length=128)]] = Field(
+        default_factory=list, max_length=100
+    )
+    returned_raw_ids: list[Annotated[str, Field(max_length=128)]] = Field(
+        default_factory=list, max_length=100
+    )
+    latency_ms: float = Field(default=0.0, ge=0.0, le=600_000.0)
+    approx_tokens: int = Field(default=0, ge=0, le=1_000_000)
 
 
 def _eval_dir(data_dir: Path) -> Path:
@@ -119,13 +136,39 @@ def _eval_dir(data_dir: Path) -> Path:
     return d
 
 
-def load_adjudications(data_dir: Path) -> dict[str, dict[str, Any]]:
-    """Load latest human adjudication per `(target_kind, target_id)` from JSONL."""
-    path = _eval_dir(data_dir) / "human_adjudications.jsonl"
-    latest: dict[str, dict[str, Any]] = {}
-    if not path.is_file():
-        return latest
-    for line in path.read_text(encoding="utf-8").splitlines():
+def _read_jsonl_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_EVAL_JSONL_BYTES,
+    max_records: int = _MAX_EVAL_JSONL_RECORDS,
+) -> list[dict[str, Any]]:
+    """Read tail-bounded JSONL records safely (`O_NOFOLLOW`, regular file only, bounded RAM)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            truncated = False
+            if st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+                truncated = True
+            raw = fh.read(max_bytes)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if truncated:
+        nl = raw.find(b"\n")
+        raw = raw[nl + 1 :] if nl != -1 else b""
+
+    rows: deque[dict[str, Any]] = deque(maxlen=max_records)
+    for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -133,6 +176,47 @@ def load_adjudications(data_dir: Path) -> dict[str, dict[str, Any]]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return list(rows)
+
+
+def _append_jsonl_locked(path: Path, record: dict[str, Any]) -> None:
+    """Append one JSONL record under `flock` with `O_NOFOLLOW` and `0o600` permissions."""
+    if path.is_symlink():
+        raise OSError("Refusing to append to symlinked evaluation log")
+    encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("Evaluation log target is not a regular file")
+        if hasattr(os, "fchmod"):
+            with suppress(OSError):
+                os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("Short write appending evaluation log")
+                written += n
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def load_adjudications(data_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load latest human adjudication per `(target_kind, target_id)` from JSONL."""
+    path = _eval_dir(data_dir) / "human_adjudications.jsonl"
+    latest: dict[str, dict[str, Any]] = {}
+    for obj in _read_jsonl_bounded(path):
         key = f"{obj.get('target_kind')}:{obj.get('target_id')}"
         latest[key] = obj
     return latest
@@ -144,24 +228,13 @@ def append_adjudication(data_dir: Path, payload: AdjudicationIn) -> dict[str, An
         **payload.model_dump(),
         "recorded_at_ms": now_ms(),
     }
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    _append_jsonl_locked(path, record)
     return record
 
 
 def load_query_feedback(data_dir: Path) -> list[dict[str, Any]]:
     path = _eval_dir(data_dir) / "human_queries.jsonl"
-    rows: list[dict[str, Any]] = []
-    if not path.is_file():
-        return rows
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+    rows = _read_jsonl_bounded(path)
     return list(reversed(rows))
 
 
@@ -171,8 +244,7 @@ def append_query_feedback(data_dir: Path, payload: QueryFeedbackIn) -> dict[str,
         **payload.model_dump(),
         "recorded_at_ms": now_ms(),
     }
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    _append_jsonl_locked(path, record)
     return record
 
 
@@ -425,7 +497,10 @@ def create_workbench_app(
 
     @app.post("/api/debug/adjudicate")
     def post_adjudicate(body: AdjudicationIn) -> dict[str, Any]:
-        saved = append_adjudication(root, body)
+        try:
+            saved = append_adjudication(root, body)
+        except OSError:
+            raise HTTPException(status_code=400, detail="Unable to persist adjudication record") from None
         return {"saved": saved, "summary": summarize_adjudications(root)}
 
     @app.get("/api/debug/adjudications")
@@ -462,7 +537,10 @@ def create_workbench_app(
 
     @app.post("/api/debug/query-feedback")
     def post_query_feedback(body: QueryFeedbackIn) -> dict[str, Any]:
-        saved = append_query_feedback(root, body)
+        try:
+            saved = append_query_feedback(root, body)
+        except OSError:
+            raise HTTPException(status_code=400, detail="Unable to persist query feedback record") from None
         return {"saved": saved, "summary": summarize_adjudications(root)}
 
     @app.get("/api/debug/benchmarks")
@@ -525,7 +603,7 @@ def create_workbench_app(
         p_bench = default_personal_bench_path(root)
         if not p_bench.is_file():
             return {
-                "error": f"Personal golden set not found at {p_bench}",
+                "error": f"Personal golden set not found ({p_bench.name})",
                 "configured": False,
             }
         p_res_path = _eval_dir(root) / "personal_bench_v1_result.json"
@@ -538,9 +616,13 @@ def create_workbench_app(
         try:
             report = evaluate_personal_golden_set(root, bench_path=p_bench)
         except (KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Personal benchmark evaluation failed: %s",
+                scrub_diagnostic_text(str(exc), max_len=240),
+            )
             return JSONResponse(
                 status_code=400,
-                content={"ok": False, "error": f"个人评测集格式有误：{exc}"},
+                content={"ok": False, "error": "个人评测集格式有误：请检查 JSON 结构与必填字段。"},
             )
         data = report.model_dump()
         atomic_write_json(p_res_path, data)

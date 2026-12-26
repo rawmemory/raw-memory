@@ -76,6 +76,9 @@ from .decision_review import authority, least_authority, review_sources
 from .dream_backfill import (
     VERTEX_DEFAULT_LOCATION,
     VERTEX_DEFAULT_MODEL,
+    _MarkdownHistory,
+    _sanitize_backfill_project_parents,
+    _sanitize_backfill_user_profile_focus,
     call_vertex_ai_json,
     has_vertex_adc_credentials,
     pack_episode_samples,
@@ -4322,29 +4325,84 @@ def _commit_daily_dream(
                         deferred=review_brief.get("audio_review_deferred") or {},
                     )
 
-    # Optional evidence-verified project_profiles & user_profile updates
-    for pp in ([] if deferred else parsed.get("project_profiles") or []):
+    # Optional evidence-verified project_profiles & user_profile updates.
+    # A partial or unverified batch cannot authorize full profile replacement.
+    profiles_blocked = bool(deferred or limited or notes or held)
+    proposed_profiles = [] if profiles_blocked else parsed.get("project_profiles") or []
+    up_obj = None if profiles_blocked else parsed.get("user_profile")
+    history = None
+    file_profiles = {}
+    if (proposed_profiles or isinstance(up_obj, dict)) and store.markdown_authority:
+        from .md_profiles import profile_view
+
+        # Check retained, proposed and configured links against one visible file
+        # inventory. Never consult the old SQL profiles after Markdown activation.
+        with store._tx(False) as conn:
+            history = _MarkdownHistory.read(store, conn)
+        file_profiles = {
+            card.project: profile_view(card)
+            for card in history.cards if card.kind == "project" and card.project
+        }
+    daily_project_profiles: list[ProjectProfileIn] = []
+    for pp in proposed_profiles:
         if not isinstance(pp, dict):
             continue
         slug = normalize_project_slug(str(pp.get("project") or ""))
         pp_evs = citations(pp)
-        if not slug or not pp_evs or (rejected | held).intersection(pp_evs) or notes.keys() & set(pp_evs):
-            continue
-        old_profile = {} if store.markdown_authority else store.get_project_profile(slug) or {}
-        if old_profile and (
-            str(old_profile.get("updated_by") or "").casefold() in {"owner", "manual"}
-            or store.get_project_profile(slug, agent=True) is None
+        if (
+            not slug
+            or not pp_evs
+            or (rejected | held | review_bound).intersection(pp_evs)
+            or notes.keys() & set(pp_evs)
         ):
             continue
+        resolved_slug = store.project_resolver.resolve({"project": slug}) or slug
+        old_profile = (
+            file_profiles.get(resolved_slug) if history is not None
+            else store.get_project_profile(resolved_slug)
+        ) or {}
+        if old_profile and (
+            str(old_profile.get("updated_by") or "").casefold() in {"owner", "manual"}
+            or (history is None and store.get_project_profile(resolved_slug, agent=True) is None)
+        ):
+            continue
+        raw_par = pp.get("parent_project")
+        par_slug: str | None = (
+            normalize_project_slug(str(raw_par))
+            if isinstance(raw_par, str) and raw_par.strip()
+            else None
+        )
+        if par_slug:
+            resolved_par = store.project_resolver.resolve({"project": par_slug}) or par_slug
+            if par_slug in {"global", "none", "null", slug, resolved_slug} or resolved_par in {
+                "global",
+                "none",
+                "null",
+                slug,
+                resolved_slug,
+            }:
+                par_slug = None
+        if not par_slug:
+            existing_par = str(old_profile.get("parent_project") or "").strip()
+            if existing_par:
+                resolved_existing = (
+                    store.project_resolver.resolve({"project": existing_par}) or existing_par
+                )
+                if (
+                    existing_par not in {"global", "none", "null", slug, resolved_slug}
+                    and resolved_existing not in {"global", "none", "null", slug, resolved_slug}
+                ):
+                    par_slug = existing_par
         ptrs = [
             StatusPointerIn(label=str(sp["label"]).strip()[:160], how_to_check=str(sp["how_to_check"]).strip()[:600])
             for sp in (pp.get("status_pointers") or [])
             if isinstance(sp, dict) and str(sp.get("label") or "").strip() and str(sp.get("how_to_check") or "").strip()
         ]
-        store.upsert_project_profile(
+        daily_project_profiles.append(
             ProjectProfileIn(
                 project=slug,
                 display_name=str(pp.get("display_name") or slug).strip()[:160],
+                parent_project=par_slug,
                 summary=str(pp.get("summary") or "").strip()[:1600],
                 repos=[str(x).strip()[:200] for x in (pp.get("repos") or []) if str(x).strip()][:10],
                 domains=[str(x).strip()[:200] for x in (pp.get("domains") or []) if str(x).strip()][:10],
@@ -4354,8 +4412,14 @@ def _commit_daily_dream(
                 updated_by=curator_agent,
             )
         )
+    if daily_project_profiles:
+        with store._tx(False) as conn:
+            daily_project_profiles = _sanitize_backfill_project_parents(
+                store, conn, daily_project_profiles, history=history
+            )
+        for pp_in in daily_project_profiles:
+            store.upsert_project_profile(pp_in)
 
-    up_obj = None if deferred else parsed.get("user_profile")
     if isinstance(up_obj, dict):
         up_evs = citations(up_obj)
         traits = [str(t).strip()[:300] for t in (up_obj.get("static_traits") or []) if str(t).strip()][:16]
@@ -4370,20 +4434,34 @@ def _commit_daily_dream(
             for fc in (up_obj.get("dynamic_focus") or [])
             if isinstance(fc, dict) and str(fc.get("text") or "").strip()
         ]
-        prior_user = {} if store.markdown_authority else store.get_user_profile() or {}
-        if (up_evs and (traits or dyn) and not (rejected | held).intersection(up_evs)
-                and not notes.keys() & set(up_evs)
-                and str(prior_user.get("updated_by") or "").casefold() not in {"owner", "manual"}
-                and (not prior_user or store.get_user_profile(agent=True) is not None)):
-            store.upsert_user_profile(
-                UserProfileIn(
-                    profile_key="self",
-                    static_traits=traits,
-                    dynamic_focus=dyn[:10],
-                    evidence_ids=up_evs,
-                    updated_by=curator_agent,
-                )
+        # File profiles are checked at write time by md_profiles.write_profile.
+        # Use the current draft there so an owner edit or a hidden card is never replaced.
+        prior_user = {} if history is not None else store.get_user_profile() or {}
+        if (
+            up_evs
+            and (traits or dyn)
+            and not (rejected | held | review_bound).intersection(up_evs)
+            and not notes.keys() & set(up_evs)
+            and str(prior_user.get("updated_by") or "").casefold() not in {"owner", "manual"}
+            and (not prior_user or store.get_user_profile(agent=True) is not None)
+        ):
+            user_profile_in: UserProfileIn | None = UserProfileIn(
+                profile_key="self",
+                static_traits=traits,
+                dynamic_focus=dyn,
+                evidence_ids=up_evs,
+                updated_by=curator_agent,
             )
+            with store._tx(False) as conn:
+                user_profile_in = _sanitize_backfill_user_profile_focus(
+                    store, conn, user_profile_in, history=history
+                )
+            if user_profile_in is not None:
+                if len(user_profile_in.dynamic_focus) > 10:
+                    user_profile_in = user_profile_in.model_copy(
+                        update={"dynamic_focus": user_profile_in.dynamic_focus[:10]}
+                    )
+                store.upsert_user_profile(user_profile_in)
 
     delete_mem_ids = [
         str(x) for x in (parsed.get("delete_memory_ids") or []) if str(x) in visible_memories

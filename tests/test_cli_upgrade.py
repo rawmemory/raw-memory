@@ -638,7 +638,22 @@ def test_macos_dmg_install_codesign_ditto_cleanup_rollback_and_intel_arch_skip(
     ditto_rc = {"rc": 0}
     symlink_src_app = {"enabled": False}
 
-    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    new_plist_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict>'
+        "<key>CFBundleIdentifier</key><string>app.rawmemory.desktop</string>"
+        "<key>CFBundleShortVersionString</key><string>NEW_VERSION</string>"
+        "</dict></plist>\n"
+    )
+    entitlements_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<plist version="1.0"><dict>'
+        b"<key>com.apple.security.personal-information.calendars</key><true/>"
+        b"<key>com.apple.security.automation.apple-events</key><true/>"
+        b"</dict></plist>"
+    )
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         invoked_cmds.append(list(cmd))
         if cmd[:2] == ["hdiutil", "attach"]:
             assert "-noautoopen" in cmd
@@ -647,7 +662,7 @@ def test_macos_dmg_install_codesign_ditto_cleanup_rollback_and_intel_arch_skip(
                 os.symlink("/Applications/Fake.app", mnt / "Raw Memory.app")
             else:
                 (mnt / "Raw Memory.app" / "Contents").mkdir(parents=True, exist_ok=True)
-                (mnt / "Raw Memory.app" / "Contents" / "Info.plist").write_text("NEW_VERSION", encoding="utf-8")
+                (mnt / "Raw Memory.app" / "Contents" / "Info.plist").write_text(new_plist_xml, encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[0] == "ditto":
             src, dst = Path(cmd[1]), Path(cmd[2])
@@ -659,6 +674,8 @@ def test_macos_dmg_install_codesign_ditto_cleanup_rollback_and_intel_arch_skip(
                 encoding="utf-8",
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["codesign", "-d"]:
+            return subprocess.CompletedProcess(cmd, codesign_rc["rc"], entitlements_xml, b"")
         if cmd[0] == "codesign":
             return subprocess.CompletedProcess(cmd, codesign_rc["rc"], "", "bad signature" if codesign_rc["rc"] else "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -694,7 +711,7 @@ def test_macos_dmg_install_codesign_ditto_cleanup_rollback_and_intel_arch_skip(
     res = hub_upgrade._install_macos_dmg(dmg, apps_dir=apps_dir, relaunch=False)
     assert res["skipped"] is False
     assert res["launched"] is False
-    assert (old_app / "Contents" / "Info.plist").read_text(encoding="utf-8") == "NEW_VERSION"
+    assert (old_app / "Contents" / "Info.plist").read_text(encoding="utf-8") == new_plist_xml
     assert any(c[:4] == ["codesign", "--verify", "--deep", "--strict"] for c in invoked_cmds)
     assert not any(c[0] in ("osascript", "pkill", "pgrep", "open") for c in invoked_cmds)
     assert not list(apps_dir.glob(".Raw Memory.app.*"))
@@ -712,7 +729,7 @@ def test_macos_dmg_install_codesign_ditto_cleanup_rollback_and_intel_arch_skip(
     monkeypatch.setattr(hub_upgrade.os, "replace", _fail_second_replace)
     with pytest.raises(OSError, match="simulated swap failure"):
         hub_upgrade._install_macos_dmg(dmg, apps_dir=apps_dir, relaunch=False)
-    assert (old_app / "Contents" / "Info.plist").read_text(encoding="utf-8") == "NEW_VERSION"
+    assert (old_app / "Contents" / "Info.plist").read_text(encoding="utf-8") == new_plist_xml
     assert not list(apps_dir.glob(".Raw Memory.app.*"))
     monkeypatch.setattr(hub_upgrade.os, "replace", real_replace)
 
