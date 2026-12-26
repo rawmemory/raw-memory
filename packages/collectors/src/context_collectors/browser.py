@@ -1483,7 +1483,8 @@ class BrowserHistoryCollector:
                     select = f"{fields} {annotation} AS ann_search_terms {source}"
                     # Consume the previous bounded queue before new empty
                     # rows can evict retries already settled in this snapshot.
-                    rows = late.lookup(conn, select, meta["last_visit_id"]) + rows
+                    now_us = time.time_ns() // 1000 + _CHROMIUM_EPOCH_OFFSET_MS * 1000
+                    rows = late.lookup(conn, select, meta["last_visit_id"], rows, now_us) + rows
             kw_map: dict[int, str] = {}
             if (self.include_searches and "keyword_search_terms" in tables and rows
                     and {"url_id", "term"} <= {col[1] for col in conn.execute("PRAGMA table_info(keyword_search_terms)")}):
@@ -1527,7 +1528,7 @@ class BrowserHistoryCollector:
                 expected = late.pending.pop(key, None)
                 if not expected or not isinstance(r["visit_time"], int) or r["visit_time"] <= since_us:
                     continue
-                if late.proof(r, _chromium_us_to_unix_ms(r["visit_time"])) != expected:
+                if not late.matches(r, _chromium_us_to_unix_ms(r["visit_time"]), expected):
                     continue
             elif not _record_visit(meta, r, src.engine):
                 continue

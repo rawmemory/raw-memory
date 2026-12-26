@@ -54,6 +54,7 @@ class LateVisits:
                 and not key.startswith("0") and int(key) < 2**63 and isinstance(value, str) and len(value) == 64
             }
         self.retries: set[str] = set()
+        self.revisits: dict[str, int] = {}
 
     @classmethod
     def local(cls, sink: HubSink, checkpoints: CheckpointBackend, config: Path,
@@ -77,8 +78,11 @@ class LateVisits:
         except OSError:
             return None
 
-    def lookup(self, conn: sqlite3.Connection, select: str, after_id: int) -> list[sqlite3.Row]:
+    def lookup(
+        self, conn: sqlite3.Connection, select: str, after_id: int, fresh: list[sqlite3.Row], now_us: int,
+    ) -> list[sqlite3.Row]:
         self.retries.clear()
+        self.revisits.clear()
         ids = [int(key) for key in self.pending if int(key) <= after_id]
         if not ids:
             return []
@@ -90,19 +94,51 @@ class LateVisits:
         ).fetchall()
         self.retries = {str(row["visit_id"]) for row in rows}
         self.pending = {key: self.pending[key] for key in self.retries}
+        # A URL-level counter is mutable, even after history is cleared.
+        # Require independent new native visits in this very snapshot.
+        for row in rows:
+            count = row["visit_count"]
+            if (type(count) is not int or count not in (2, 3) or type(row["visit_time"]) is not int
+                    or not isinstance(row["title"], str) or not row["title"].strip()
+                    or row["ann_search_terms"]):
+                continue
+            witnesses = {
+                new["visit_id"] for new in fresh
+                if type(new["visit_id"]) is int and new["visit_id"] > after_id
+                and new["url_id"] == row["url_id"] and not new["synced_visit"]
+                and new["url"] == row["url"] and new["title"] == row["title"]
+                and type(new["transition"]) is int and (new["transition"] & 255) not in (3, 4)
+                and type(new["visit_time"]) is int and new["visit_time"] <= now_us
+                and 0 <= new["visit_time"] - row["visit_time"] <= _WINDOW_MS * 1000
+            }
+            if witnesses and count - len(witnesses) in (1, 2):
+                self.revisits[str(row["visit_id"])] = count - len(witnesses)
         return rows
 
-    def proof(self, row: sqlite3.Row, t_start: int) -> str | None:
+    def proof(
+        self, row: sqlite3.Row, t_start: int, *, titled: bool = False, previous_count: int | None = None,
+    ) -> str | None:
         if (not self.policy or row["synced_visit"] or not isinstance(row["url"], str)
+                or (titled and not isinstance(row["title"], str))
                 or not all(isinstance(row[k], int) for k in ("visit_id", "visit_time", "url_id", "transition"))
                 or (row["visit_count"] is not None and not isinstance(row["visit_count"], int))
                 or not 0 <= int(time.time() * 1000) - t_start <= _WINDOW_MS):
             return None
-        return _digest(self.policy, row["visit_id"], row["visit_time"], row["url_id"], row["url"],
-                       row["transition"], row["synced_visit"], row["visit_count"])
+        count = previous_count if previous_count is not None else row["visit_count"]
+        proof = _digest(self.policy, row["visit_id"], row["visit_time"], row["url_id"], row["url"],
+                        row["transition"], row["synced_visit"], count)
+        return _digest("short", proof, row["title"]) if titled else proof
+
+    def matches(self, row: sqlite3.Row, t_start: int, expected: str) -> bool:
+        # Untitled and legacy entries still require an unchanged counter.
+        if self.proof(row, t_start) == expected or self.proof(row, t_start, titled=True) == expected:
+            return True
+        previous = self.revisits.get(str(row["visit_id"]))
+        return previous is not None and self.proof(row, t_start, titled=True, previous_count=previous) == expected
 
     def remember(self, row: sqlite3.Row, t_start: int) -> None:
-        if proof := self.proof(row, t_start):
+        titled = isinstance(row["title"], str) and bool(row["title"].strip())
+        if proof := self.proof(row, t_start, titled=titled):
             self.pending[str(row["visit_id"])] = proof
             if len(self.pending) > _LIMIT:
                 del self.pending[min(self.pending, key=int)]
