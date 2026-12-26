@@ -4710,7 +4710,7 @@ function _aiWebPanel() {
   return `
     <div class="detail-head ch-dhead">
       <div class="ch-dhead-l">
-        <div class="ch-dhead-title"><span class="ch-dhead-title-txt">历史导入</span><span class="chip amber">仅本机</span></div>
+        <div class="ch-dhead-title"><span class="ch-dhead-title-txt">历史导入</span><span class="chip amber">本机解析</span></div>
         <div class="ch-dhead-sub">文件在本机解析。可先核对，再决定是否导入。</div>
       </div>
       <button class="ch-ghost-btn" data-ch-action="ai-sources">返回会话</button>
@@ -4769,13 +4769,26 @@ function _aiArchiveLabel(input) {
   if (label) label.textContent = input.files?.[0]?.name || "尚未选择文件";
 }
 
+function _scrollAiImportIntoView() {
+  if (typeof window === "undefined" || !(window.innerWidth > 0 && window.innerWidth <= 760)) return;
+  const extInput = document.getElementById("aiExtensionId");
+  const target = extInput?.closest(".detail-col, .ch-detail")
+    || extInput?.closest(".ch-import-form")
+    || document.querySelector(".detail-col, .ch-detail, .ch-import");
+  if (target && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
 async function _aiSourceAction(action) {
   const root = "/api/channels/ai_chat/";
+  const openingSources = action === "ai-sources" && !STATE.aiShowSources;
   if (action === "ai-sources") {
     STATE.aiShowSources = !STATE.aiShowSources;
     STATE.showChatConfig = false;
     if (!STATE.aiShowSources || STATE.aiSourceBusy) {
       renderChannels();
+      if (openingSources) _scrollAiImportIntoView();
       return;
     }
   }
@@ -4808,6 +4821,7 @@ async function _aiSourceAction(action) {
       ? (action === "ai-revoke" ? "正在撤销扩展授权…" : "正在保存扩展授权…")
       : "";
   renderChannels();
+  if (openingSources) _scrollAiImportIntoView();
   try {
     const endpoint = compare ? "archive/coverage" : upload ? "archive" : "extension";
     const response = await fetch(root + endpoint, opts);
