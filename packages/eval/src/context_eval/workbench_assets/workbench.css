@@ -10628,8 +10628,8 @@
       min-height: calc(100dvh - 54px);
     }
     .kn-atlas-stage {
-      min-height: max(460px, calc(100dvh - 150px));
-      height: max(460px, calc(100dvh - 150px));
+      min-height: 460px;
+      height: max(460px, calc(100dvh - 184px));
       margin: 8px 12px 12px;
     }
     .kn-atlas-title-hud {

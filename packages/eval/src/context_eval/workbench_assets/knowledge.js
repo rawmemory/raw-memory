@@ -461,6 +461,7 @@ function renderMemoryPillarsBarHtml(activePillar, opts) {
 let _knStatusSeq = 0;
 let _knVaultOverviewSeq = 0;
 let _knVaultOverviewAbortCtrl = null;
+let _knVaultOverviewInFlight = null;
 let _knVaultPageSeq = 0;
 let _knVaultPageAbortCtrl = null;
 let _knLoadSeq = 0;
@@ -523,9 +524,19 @@ async function loadKnowledgeStatusBadge() {
       }
     };
     updateTodayRail();
-    if (stVault && stVault.configured && !KN_STATE.vaultOverview) {
-      const ok = await loadKnowledgeVaultOverview({ skipRender: true });
-      if (ok && seq === _knStatusSeq) updateTodayRail();
+    if (
+      stVault
+      && stVault.configured
+      && !KN_STATE.vaultOverview
+      && STATE.tab !== "knowledge"
+      && !_knVaultOverviewInFlight
+      && !_knVaultOverviewAbortCtrl
+    ) {
+      const ok = await loadKnowledgeVaultOverview({ skipRender: STATE.tab !== "knowledge", background: true });
+      if (ok && seq === _knStatusSeq) {
+        updateTodayRail();
+        if (STATE.tab === "knowledge") renderKnowledge();
+      }
     }
   } catch (_) {}
 }
@@ -533,40 +544,64 @@ async function loadKnowledgeStatusBadge() {
 async function loadKnowledgeVaultOverview(opts) {
   if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return false;
   const options = opts || {};
+  const params = new URLSearchParams();
+  params.set("category", "all");
+  if (KN_STATE.vaultQuery && KN_STATE.vaultQuery.trim()) params.set("q", KN_STATE.vaultQuery.trim());
+  const reqKey = params.toString();
+
+  // Never let a background / skipRender prefetch abort an in-flight load for the same query.
+  if (
+    _knVaultOverviewInFlight
+    && _knVaultOverviewInFlight.key === reqKey
+    && (options.skipRender || options.background)
+  ) {
+    return _knVaultOverviewInFlight.promise;
+  }
+
   const seq = ++_knVaultOverviewSeq;
   if (_knVaultOverviewAbortCtrl) {
     try { _knVaultOverviewAbortCtrl.abort(); } catch (_) {}
   }
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
   _knVaultOverviewAbortCtrl = ctrl;
-  try {
-    const params = new URLSearchParams();
-    params.set("category", "all");
-    if (KN_STATE.vaultQuery && KN_STATE.vaultQuery.trim()) params.set("q", KN_STATE.vaultQuery.trim());
-    const data = await _knFetchJson(
-      "/api/v1/knowledge/vault/overview?" + params.toString(),
-      ctrl ? { signal: ctrl.signal } : {},
-    );
-    if (seq !== _knVaultOverviewSeq) return false;
-    if (!data || typeof data.configured !== "boolean") return false;
-    KN_STATE.vaultAvailable = true;
-    KN_STATE.vaultOverview = data;
-    if (!data.active_run || Number(data.active_run.started_at || 0) !== KN_STATE.vaultStalledRunStartedAt) {
-      KN_STATE.vaultStalledRunStartedAt = 0;
+
+  const task = (async () => {
+    try {
+      const data = await _knFetchJson(
+        "/api/v1/knowledge/vault/overview?" + reqKey,
+        ctrl ? { signal: ctrl.signal } : {},
+      );
+      if (seq !== _knVaultOverviewSeq) return false;
+      if (!data || typeof data.configured !== "boolean") return false;
+      KN_STATE.vaultAvailable = true;
+      KN_STATE.vaultOverview = data;
+      if (!data.active_run || Number(data.active_run.started_at || 0) !== KN_STATE.vaultStalledRunStartedAt) {
+        KN_STATE.vaultStalledRunStartedAt = 0;
+      }
+      _knVaultPageCacheClear();
+      if (data.lint) KN_STATE.vaultLintReport = data.lint;
+      else if (!data.configured) KN_STATE.vaultLintReport = null;
+      if (KN_STATE.status && data.context_config) KN_STATE.status.config = data.context_config;
+      if (!options.skipRender && STATE.tab === "knowledge") renderKnowledge();
+      if (KN_STATE.vaultReaderExpanded && KN_STATE.vaultSelectedPath) {
+        loadVaultPageFull(KN_STATE.vaultSelectedPath, { force: true });
+      }
+      return true;
+    } catch (err) {
+      if (err && err.name === "AbortError") return false;
+      return false;
+    } finally {
+      if (_knVaultOverviewAbortCtrl === ctrl) {
+        _knVaultOverviewAbortCtrl = null;
+      }
+      if (_knVaultOverviewInFlight && _knVaultOverviewInFlight.ctrl === ctrl) {
+        _knVaultOverviewInFlight = null;
+      }
     }
-    _knVaultPageCacheClear();
-    if (data.lint) KN_STATE.vaultLintReport = data.lint;
-    else if (!data.configured) KN_STATE.vaultLintReport = null;
-    if (KN_STATE.status && data.context_config) KN_STATE.status.config = data.context_config;
-    if (!options.skipRender && STATE.tab === "knowledge") renderKnowledge();
-    if (KN_STATE.vaultReaderExpanded && KN_STATE.vaultSelectedPath) {
-      loadVaultPageFull(KN_STATE.vaultSelectedPath, { force: true });
-    }
-    return true;
-  } catch (err) {
-    if (err && err.name === "AbortError") return false;
-    return false;
-  }
+  })();
+
+  _knVaultOverviewInFlight = { key: reqKey, ctrl, promise: task };
+  return task;
 }
 
 async function openVaultInApp(relPath, mode) {
@@ -1326,7 +1361,7 @@ async function loadKnowledge(opts) {
   if (!options.silent) KN_STATE.loading = true;
   if (STATE.tab === "knowledge") renderKnowledge();
   try {
-    const [stData, vaultOk] = await Promise.all([
+    const [stData, initialVaultOk] = await Promise.all([
       _knFetchJson("/api/v1/knowledge/status", sigOpts).catch((err) => {
         if (err && err.name === "AbortError") throw err;
         return null;
@@ -1334,8 +1369,19 @@ async function loadKnowledge(opts) {
       loadKnowledgeVaultOverview({ skipRender: true }),
     ]);
     if (seq !== _knLoadSeq) return;
-    if (stData) KN_STATE.status = stData;
-    if (vaultOk) {
+    if (stData) {
+      KN_STATE.status = stData;
+      const stVault = stData.vault;
+      if (stVault && typeof stVault.configured === "boolean") {
+        KN_STATE.vaultAvailable = true;
+      }
+    }
+    let vaultOk = initialVaultOk;
+    if (!vaultOk && _knVaultOverviewInFlight && _knVaultOverviewInFlight.promise) {
+      vaultOk = await _knVaultOverviewInFlight.promise;
+      if (seq !== _knLoadSeq) return;
+    }
+    if (vaultOk || (KN_STATE.vaultAvailable && KN_STATE.vaultOverview)) {
       KN_STATE.loaded = true;
       KN_STATE.loading = false;
       if (STATE.tab === "knowledge") renderKnowledge();

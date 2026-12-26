@@ -191,7 +191,39 @@ const FEED_DIFF_STATE = {
   busyIds: {},
 };
 
+function _todayErrMsg(err, fallback) {
+  if (err && err.detail) return String(err.detail);
+  if (err && err.message) return String(err.message);
+  return fallback || "请求失败";
+}
+
+async function _todayFetchJson(url, opts) {
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? String(body.detail || body.error || body.message)
+      : "";
+    const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${detail}` : `HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    err.detail = detail;
+    err.body = body;
+    throw err;
+  }
+  return res.json();
+}
+
 async function loadFeedMemoryDiffs(force) {
+  if (typeof fetch !== "function") return;
   if (FEED_DIFF_STATE.loading) {
     if (force) FEED_DIFF_STATE.pendingForce = true;
     return;
@@ -200,9 +232,7 @@ async function loadFeedMemoryDiffs(force) {
   FEED_DIFF_STATE.loading = true;
   FEED_DIFF_STATE.pendingForce = false;
   try {
-    const res = await fetch("/api/v1/feed/memory-diffs?limit_batches=5&include_reverted=false");
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await _todayFetchJson("/api/v1/feed/memory-diffs?limit_batches=5&include_reverted=false");
     FEED_DIFF_STATE.batches = Array.isArray(data.batches) ? data.batches : [];
     FEED_DIFF_STATE.acknowledgedThroughMs = Number(data.acknowledged_through_ms || 0);
     FEED_DIFF_STATE.acknowledgedIds = Array.isArray(data.acknowledged_ids) ? data.acknowledged_ids.map(String) : [];
@@ -237,18 +267,16 @@ async function submitFeedDiffAnnotation(diffId) {
   FEED_DIFF_STATE.busyIds[diffId] = "annotate";
   renderFeedDiffSlot();
   try {
-    const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(diffId)}/annotate`, {
+    await _todayFetchJson(`/api/v1/feed/memory-diffs/${encodeURIComponent(diffId)}/annotate`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ annotation: note }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "批注保存失败");
     FEED_DIFF_STATE.editingNote[diffId] = false;
     showToast("已保存批注");
     await loadFeedMemoryDiffs(true);
   } catch (err) {
-    showToast("批注失败：" + String(err.message || err));
+    showToast("批注失败：" + _todayErrMsg(err, "批注保存失败"));
   } finally {
     delete FEED_DIFF_STATE.busyIds[diffId];
     renderFeedDiffSlot();
@@ -260,13 +288,11 @@ async function revertFeedDiff(diffId) {
   FEED_DIFF_STATE.busyIds[diffId] = "revert";
   renderFeedDiffSlot();
   try {
-    const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(diffId)}/revert`, {
+    const data = await _todayFetchJson(`/api/v1/feed/memory-diffs/${encodeURIComponent(diffId)}/revert`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "撤销失败");
     const toastMap = {
       restored_decayed_memory: "已恢复该记忆",
       restored_expired_memory: "已恢复该到期记忆",
@@ -499,6 +525,8 @@ function _buildDreamTimeOptions(selectedVal) {
 const DREAM_CTRL_STATE = {
   loaded: false,
   loading: false,
+  pendingForce: false,
+  reqSeq: 0,
   data: null,
   runs: [],
   showSettings: false,
@@ -511,6 +539,8 @@ const DREAM_CTRL_STATE = {
   pollVisHandler: null,
   lifecycle: null,
   lifecycleLoading: false,
+  lifecyclePendingForce: false,
+  lifecycleReqSeq: 0,
   showLifecycle: false,
   lifecycleBusyId: "",
   draftEnabled: null,
@@ -519,19 +549,30 @@ const DREAM_CTRL_STATE = {
 };
 
 async function loadDreamLifecycle(force) {
-  if (DREAM_CTRL_STATE.lifecycleLoading) return;
+  if (typeof fetch !== "function") return;
+  if (DREAM_CTRL_STATE.lifecycleLoading) {
+    if (force) DREAM_CTRL_STATE.lifecyclePendingForce = true;
+    return;
+  }
   if (DREAM_CTRL_STATE.lifecycle && !force) return;
   DREAM_CTRL_STATE.lifecycleLoading = true;
+  DREAM_CTRL_STATE.lifecyclePendingForce = false;
+  const seq = ++DREAM_CTRL_STATE.lifecycleReqSeq;
   try {
-    const res = await fetch("/api/v1/dream/lifecycle");
-    if (res.ok) {
-      DREAM_CTRL_STATE.lifecycle = await res.json();
-      renderDreamStatusSlot();
-    }
+    const data = await _todayFetchJson("/api/v1/dream/lifecycle");
+    if (seq !== DREAM_CTRL_STATE.lifecycleReqSeq) return;
+    DREAM_CTRL_STATE.lifecycle = data;
+    renderDreamStatusSlot();
   } catch (_) {
     // Non-blocking: lifecycle drawer degrades quietly if unavailable.
   } finally {
-    DREAM_CTRL_STATE.lifecycleLoading = false;
+    if (seq === DREAM_CTRL_STATE.lifecycleReqSeq) {
+      DREAM_CTRL_STATE.lifecycleLoading = false;
+      if (DREAM_CTRL_STATE.lifecyclePendingForce) {
+        DREAM_CTRL_STATE.lifecyclePendingForce = false;
+        loadDreamLifecycle(true);
+      }
+    }
   }
 }
 
@@ -540,7 +581,7 @@ async function extendDreamLifecycleMemory(memoryId, opts) {
   DREAM_CTRL_STATE.lifecycleBusyId = memoryId;
   renderDreamStatusSlot();
   try {
-    const res = await fetch("/api/v1/dream/lifecycle/extend", {
+    const data = await _todayFetchJson("/api/v1/dream/lifecycle/extend", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -550,8 +591,6 @@ async function extendDreamLifecycleMemory(memoryId, opts) {
         restore: opts.restore !== false,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "更新有效期失败");
     if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
     showToast(opts.clear_ttl ? "已转为长期记忆" : (opts.extend_days ? `已顺延 ${opts.extend_days} 天` : "已恢复该记忆"));
     await Promise.all([
@@ -572,13 +611,11 @@ async function promoteDreamLifecycleMemory(memoryId, promote) {
   DREAM_CTRL_STATE.lifecycleBusyId = memoryId;
   renderDreamStatusSlot();
   try {
-    const res = await fetch("/api/v1/dream/lifecycle/promote", {
+    const data = await _todayFetchJson("/api/v1/dream/lifecycle/promote", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ memory_id: memoryId, promote: Boolean(promote), dry_run: false }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "操作失败");
     if (data.lifecycle) DREAM_CTRL_STATE.lifecycle = data.lifecycle;
     showToast(promote ? "已设为常驻记忆，新对话将自动优先带给 AI" : "已取消常驻，保留为普通记忆按需检索");
     await Promise.all([
@@ -637,12 +674,7 @@ function _startDreamPoll(opts) {
     DREAM_CTRL_STATE.pollInFlight = true;
     DREAM_CTRL_STATE.pollTicks += 1;
     try {
-      const d = typeof fetchJsonChecked === "function"
-        ? await fetchJsonChecked("/api/v1/dream/config", { maxRetries: 1 })
-        : await fetch("/api/v1/dream/config").then((res) => {
-            if (!res || !res.ok) throw new Error("dream poll failed");
-            return res.json();
-          });
+      const d = await _todayFetchJson("/api/v1/dream/config", { maxRetries: 1 });
       if (!DREAM_CTRL_STATE.pollTimer) return;
       DREAM_CTRL_STATE.data = d;
       if (!d.running_now) {
@@ -703,16 +735,23 @@ async function loadDreamControlStatus(force) {
   if (force && typeof loadDreamLifecycle === "function") {
     loadDreamLifecycle(true);
   }
-  if (DREAM_CTRL_STATE.loading) return;
+  if (typeof fetch !== "function") return;
+  if (DREAM_CTRL_STATE.loading) {
+    if (force) DREAM_CTRL_STATE.pendingForce = true;
+    return;
+  }
   if (DREAM_CTRL_STATE.loaded && !force) return;
   DREAM_CTRL_STATE.loading = true;
+  DREAM_CTRL_STATE.pendingForce = false;
+  const seq = ++DREAM_CTRL_STATE.reqSeq;
   try {
-    const [cfgRes, runsRes] = await Promise.all([
-      fetch("/api/v1/dream/config"),
-      fetch("/api/v1/dream/runs?limit=6"),
+    const [cfgRes, runsRes] = await Promise.allSettled([
+      _todayFetchJson("/api/v1/dream/config"),
+      _todayFetchJson("/api/v1/dream/runs?limit=6"),
     ]);
-    if (cfgRes.ok) {
-      DREAM_CTRL_STATE.data = await cfgRes.json();
+    if (seq !== DREAM_CTRL_STATE.reqSeq) return;
+    if (cfgRes.status === "fulfilled" && cfgRes.value) {
+      DREAM_CTRL_STATE.data = cfgRes.value;
       DREAM_CTRL_STATE.loaded = true;
       DREAM_CTRL_STATE.draftEnabled = null;
       DREAM_CTRL_STATE.draftAutoTriage = null;
@@ -720,27 +759,31 @@ async function loadDreamControlStatus(force) {
         _startDreamPoll();
       }
     }
-    if (runsRes.ok) {
-      const rj = await runsRes.json();
-      DREAM_CTRL_STATE.runs = Array.isArray(rj.runs) ? rj.runs : [];
+    if (runsRes.status === "fulfilled" && runsRes.value) {
+      DREAM_CTRL_STATE.runs = Array.isArray(runsRes.value.runs) ? runsRes.value.runs : [];
     }
     renderDreamStatusSlot();
   } catch (_) {
     // Non-blocking: feed stays responsive even if dream control endpoint is unavailable.
   } finally {
-    DREAM_CTRL_STATE.loading = false;
+    if (seq === DREAM_CTRL_STATE.reqSeq) {
+      DREAM_CTRL_STATE.loading = false;
+      if (DREAM_CTRL_STATE.pendingForce) {
+        DREAM_CTRL_STATE.pendingForce = false;
+        loadDreamControlStatus(true);
+      }
+    }
   }
 }
 
 async function loadDreamCuratorSkill(force) {
+  if (typeof fetch !== "function") return;
   if (DREAM_CTRL_STATE.skillLoading) return;
   if (DREAM_CTRL_STATE.skillMarkdown && !force) return;
   DREAM_CTRL_STATE.skillLoading = true;
   renderDreamStatusSlot();
   try {
-    const res = await fetch("/api/v1/dream/skill");
-    if (!res.ok) throw new Error("读取 Skill 失败");
-    const data = await res.json();
+    const data = await _todayFetchJson("/api/v1/dream/skill");
     if (data && data.skill) {
       DREAM_CTRL_STATE.skillMarkdown = String(data.skill.raw_markdown || "");
       if (DREAM_CTRL_STATE.data) {
@@ -785,19 +828,18 @@ async function saveDreamCuratorSkill() {
   DREAM_CTRL_STATE.skillSaving = true;
   renderDreamStatusSlot();
   try {
-    const res = await fetch("/api/v1/dream/skill", {
+    const data = await _todayFetchJson("/api/v1/dream/skill", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ markdown: md }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(_fmtDreamApiErr(data.detail, "保存 Skill 失败"));
     DREAM_CTRL_STATE.skillMarkdown = String((data.skill && data.skill.raw_markdown) || md);
     showToast("已保存整理 Skill，新模型与提取约束立即生效");
     await loadDreamControlStatus(true);
     if (typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
   } catch (err) {
-    showToast("保存 Skill 失败：" + String(err.message || err));
+    const detail = (err && err.body && err.body.detail !== undefined) ? err.body.detail : (err && err.detail);
+    showToast("保存 Skill 失败：" + _fmtDreamApiErr(detail, String((err && err.message) || err || "保存 Skill 失败")));
   } finally {
     DREAM_CTRL_STATE.skillSaving = false;
     renderDreamStatusSlot();
@@ -809,15 +851,13 @@ async function resetDreamCuratorSkill() {
   DREAM_CTRL_STATE.skillSaving = true;
   renderDreamStatusSlot();
   try {
-    const res = await fetch("/api/v1/dream/skill/reset", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "恢复默认失败");
+    const data = await _todayFetchJson("/api/v1/dream/skill/reset", { method: "POST" });
     DREAM_CTRL_STATE.skillMarkdown = String((data.skill && data.skill.raw_markdown) || "");
     showToast("已恢复默认整理 Skill");
     await loadDreamControlStatus(true);
     if (typeof loadSkillsLibrary === "function") loadSkillsLibrary(true);
   } catch (err) {
-    showToast("恢复默认失败：" + String(err.message || err));
+    showToast("恢复默认失败：" + _todayErrMsg(err, "恢复默认失败"));
   } finally {
     DREAM_CTRL_STATE.skillSaving = false;
     renderDreamStatusSlot();
@@ -833,13 +873,11 @@ async function triggerDreamRunNow() {
   try {
     const body = { force: true, dry_run: false };
     if (goalVal) body.goal = goalVal;
-    const res = await fetch("/api/v1/dream/run-now", {
+    const data = await _todayFetchJson("/api/v1/dream/run-now", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "启动整理失败");
     showToast(data.message || "已启动后台记忆整理…");
     if (DREAM_CTRL_STATE.data) DREAM_CTRL_STATE.data.running_now = true;
     _startDreamPoll();
@@ -887,13 +925,11 @@ async function saveDreamSettingsForm() {
   DREAM_CTRL_STATE.saving = true;
   renderDreamStatusSlot();
   try {
-    const res = await fetch("/api/v1/dream/config", {
+    const data = await _todayFetchJson("/api/v1/dream/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "保存失败");
     DREAM_CTRL_STATE.data = { ...(DREAM_CTRL_STATE.data || {}), ...data };
     DREAM_CTRL_STATE.draftEnabled = null;
     DREAM_CTRL_STATE.draftAutoTriage = null;
@@ -1604,7 +1640,7 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
   const noteEl = document.getElementById("tl_fb_note_" + domKey);
   const note = noteOverride !== undefined ? noteOverride : (noteEl ? noteEl.value.trim() : "");
   try {
-    const res = await fetch("/api/timeline/memory/feedback", {
+    const data = await _todayFetchJson("/api/timeline/memory/feedback", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1615,8 +1651,6 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
         apply_action: true,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "反馈提交失败");
     if (openEditAfter && (artifactType === "memory" || artifactType === "decision")) {
       STATE.timelineCardPanel[id] = "edit";
     } else {
@@ -1642,7 +1676,7 @@ async function submitTimelineFeedback(id, artifactType, verdict, noteOverride, o
 async function quickTogglePrivacy(id, artifactType, currentTier) {
   const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
   try {
-    const res = await fetch("/api/timeline/memory/annotate", {
+    await _todayFetchJson("/api/timeline/memory/annotate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1651,8 +1685,6 @@ async function quickTogglePrivacy(id, artifactType, currentTier) {
         privacy_tier: nextTier,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "切换失败");
     showToast(nextTier === "shareable" ? "已放行给 Agent 生效" : "已切为仅本机私密");
     await refreshTimelineAndOverview();
   } catch (err) {
@@ -1696,18 +1728,16 @@ async function saveCardAnnotation(id, artifactType) {
   }
 
   try {
-    const res = await fetch("/api/timeline/memory/annotate", {
+    const data = await _todayFetchJson("/api/timeline/memory/annotate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "保存失败");
     delete STATE.timelineCardPanel[id];
     showToast(data.superseded_from ? "已保存新版决策并保留取代链" : "已保存标注并同步至 Agent 记忆");
     await refreshTimelineAndOverview();
   } catch (err) {
-    showToast("保存失败：" + String(err.message || err));
+    showToast("保存失败：" + _todayErrMsg(err, "保存失败"));
   }
 }
 
@@ -1730,7 +1760,7 @@ async function promoteEpisodeSubmit(epId) {
     return;
   }
   try {
-    const res = await fetch("/api/timeline/memory/create", {
+    await _todayFetchJson("/api/timeline/memory/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1745,13 +1775,11 @@ async function promoteEpisodeSubmit(epId) {
         source_episode_id: epId,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "沉淀失败");
     delete STATE.timelineCardPanel[epId];
     showToast("已沉淀为长期记忆并自动关联原始证据");
     await refreshTimelineAndOverview();
   } catch (err) {
-    showToast("沉淀失败：" + String(err.message || err));
+    showToast("沉淀失败：" + _todayErrMsg(err, "沉淀失败"));
   }
 }
 
@@ -1773,7 +1801,7 @@ async function createQuickMemory() {
     return;
   }
   try {
-    const res = await fetch("/api/timeline/memory/create", {
+    await _todayFetchJson("/api/timeline/memory/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1787,29 +1815,25 @@ async function createQuickMemory() {
         tags,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "保存失败");
     STATE.showQuickMemoryForm = false;
     showToast("已写入时间流并同步至本地记忆库");
     await refreshTimelineAndOverview();
   } catch (err) {
-    showToast("写入失败：" + String(err.message || err));
+    showToast("写入失败：" + _todayErrMsg(err, "保存失败"));
   }
 }
 
 async function restoreTimelineItem(id, artifactType) {
   try {
-    const res = await fetch("/api/timeline/memory/restore", {
+    await _todayFetchJson("/api/timeline/memory/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ artifact_type: artifactType, target_id: id }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "恢复失败");
     showToast("已恢复生效");
     await refreshTimelineAndOverview();
   } catch (err) {
-    showToast("恢复失败：" + String(err.message || err));
+    showToast("恢复失败：" + _todayErrMsg(err, "恢复失败"));
   }
 }
 
@@ -2114,9 +2138,7 @@ async function toggleHomeCardProvenance(rowKey, memoryId, artifactKind) {
       context_window: "1",
       evidence_limit: "10",
     });
-    const res = await fetch(`/api/memory/provenance/${encodeURIComponent(mid)}?${params.toString()}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await _todayFetchJson(`/api/memory/provenance/${encodeURIComponent(mid)}?${params.toString()}`);
     TODAY_PULSE_STATE.provenanceCache[cacheKey] = data;
     delete TODAY_PULSE_STATE.provenanceError[cacheKey];
   } catch (err) {
@@ -2354,6 +2376,7 @@ function _defaultSevenDays() {
 }
 
 async function loadTodayPulse(force) {
+  if (typeof fetch !== "function") return;
   if (TODAY_PULSE_STATE.loading) {
     if (force) TODAY_PULSE_STATE.pendingForce = true;
     return;
@@ -2362,9 +2385,9 @@ async function loadTodayPulse(force) {
   TODAY_PULSE_STATE.loading = true;
   TODAY_PULSE_STATE.pendingForce = false;
   try {
-    const res = await fetch("/api/v1/today/pulse");
-    if (res.ok) {
-      TODAY_PULSE_STATE.data = await res.json();
+    const data = await _todayFetchJson("/api/v1/today/pulse");
+    if (data) {
+      TODAY_PULSE_STATE.data = data;
       TODAY_PULSE_STATE.loaded = true;
       renderTodayTopbarSlots();
       renderTodayFeedSlot();
@@ -2958,17 +2981,24 @@ function renderTodayFeedSlot() {
 const CONTEXT_HEALTH_STATE = {
   loaded: false,
   loading: false,
+  pendingForce: false,
+  reqSeq: 0,
   data: null,
 };
 
 async function loadContextHealth(force) {
-  if (CONTEXT_HEALTH_STATE.loading) return CONTEXT_HEALTH_STATE.data;
+  if (typeof fetch !== "function") return CONTEXT_HEALTH_STATE.data;
+  if (CONTEXT_HEALTH_STATE.loading) {
+    if (force) CONTEXT_HEALTH_STATE.pendingForce = true;
+    return CONTEXT_HEALTH_STATE.data;
+  }
   if (CONTEXT_HEALTH_STATE.loaded && !force) return CONTEXT_HEALTH_STATE.data;
   CONTEXT_HEALTH_STATE.loading = true;
+  CONTEXT_HEALTH_STATE.pendingForce = false;
+  const seq = ++CONTEXT_HEALTH_STATE.reqSeq;
   try {
-    const res = await fetch("/api/v2/context/health");
-    if (!res || !res.ok) return CONTEXT_HEALTH_STATE.data;
-    const data = await res.json().catch(() => null);
+    const data = await _todayFetchJson("/api/v2/context/health");
+    if (seq !== CONTEXT_HEALTH_STATE.reqSeq) return CONTEXT_HEALTH_STATE.data;
     if (data && (data.dimensions || data.by_source || Array.isArray(data.alerts))) {
       CONTEXT_HEALTH_STATE.data = data;
       CONTEXT_HEALTH_STATE.loaded = true;
@@ -2983,7 +3013,13 @@ async function loadContextHealth(force) {
   } catch (_) {
     // Non-blocking: degrades quietly when health endpoint is unavailable.
   } finally {
-    CONTEXT_HEALTH_STATE.loading = false;
+    if (seq === CONTEXT_HEALTH_STATE.reqSeq) {
+      CONTEXT_HEALTH_STATE.loading = false;
+      if (CONTEXT_HEALTH_STATE.pendingForce) {
+        CONTEXT_HEALTH_STATE.pendingForce = false;
+        loadContextHealth(true);
+      }
+    }
   }
   return CONTEXT_HEALTH_STATE.data;
 }
@@ -3539,13 +3575,11 @@ async function confirmHomeRow(rowKey) {
   TODAY_PULSE_STATE.openMenuKey = "";
   renderTodayFeedSlot();
   try {
-    const res = await fetch("/api/v1/feed/memory-diffs/ack", {
+    const data = await _todayFetchJson("/api/v1/feed/memory-diffs/ack", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ids: [ackId] }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "确认失败");
     TODAY_PULSE_STATE.lastAckUndo = {
       previous_through_ms: typeof data.previous_through_ms === "number" ? data.previous_through_ms : prevThrough,
       previous_ids: Array.isArray(data.previous_ids) ? data.previous_ids : prevIds,
@@ -3585,13 +3619,11 @@ async function ackAllHomeDiffs() {
   renderTodayTopbarSlots();
   renderTodayFeedSlot();
   try {
-    const res = await fetch("/api/v1/feed/memory-diffs/ack", {
+    const data = await _todayFetchJson("/api/v1/feed/memory-diffs/ack", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ through_ms: maxTs }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "确认失败");
     TODAY_PULSE_STATE.lastAckUndo = {
       previous_through_ms: typeof data.previous_through_ms === "number" ? data.previous_through_ms : prevThrough,
       previous_ids: Array.isArray(data.previous_ids) ? data.previous_ids : prevIds,
@@ -3625,7 +3657,7 @@ async function undoAckHomeDiffs() {
   renderTodayTopbarSlots();
   renderTodayFeedSlot();
   try {
-    const res = await fetch("/api/v1/feed/memory-diffs/ack", {
+    const data = await _todayFetchJson("/api/v1/feed/memory-diffs/ack", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -3634,8 +3666,6 @@ async function undoAckHomeDiffs() {
         previous_ids: Array.isArray(undo.previous_ids) ? undo.previous_ids : [],
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "撤销失败");
     FEED_DIFF_STATE.acknowledgedThroughMs = typeof data.acknowledged_through_ms === "number"
       ? data.acknowledged_through_ms
       : Number(undo.previous_through_ms || 0);
@@ -3671,13 +3701,11 @@ async function submitHomeRowAnnotation(rowKey) {
   renderTodayFeedSlot();
   try {
     if (row.source === "diff") {
-      const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/annotate`, {
+      await _todayFetchJson(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/annotate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ annotation: note }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "保存失败");
     } else {
       const payload = {
         artifact_type: row.artifactType || "memory",
@@ -3690,27 +3718,29 @@ async function submitHomeRowAnnotation(rowKey) {
       if (row.revision != null && Number.isFinite(Number(row.revision)) && Number(row.revision) >= 1) {
         payload.expected_revision = Number(row.revision);
       }
-      const res = await fetch("/api/timeline/memory/annotate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 409) {
-        TODAY_PULSE_STATE.editingRowKey = rowKey;
-        TODAY_PULSE_STATE.editDraft = note;
-        await Promise.all([loadFeedMemoryDiffs(true), loadTodayPulse(true)]);
-        const refreshedRows = _collectHomeRecentRows();
-        const stillPresent = refreshedRows.some((r) => r.rowKey === rowKey);
-        if (!stillPresent) {
-          TODAY_PULSE_STATE.editingRowKey = "";
-          showToast("原条目已被新版取代或移除，请在新版本上重新补充批注");
-        } else {
-          showToast(String(data.detail || "这条记忆刚被更新，已为你刷新最新正文并保留批注草稿，请确认后再保存"));
+      try {
+        await _todayFetchJson("/api/timeline/memory/annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        if (err && err.status === 409) {
+          TODAY_PULSE_STATE.editingRowKey = rowKey;
+          TODAY_PULSE_STATE.editDraft = note;
+          await Promise.all([loadFeedMemoryDiffs(true), loadTodayPulse(true)]);
+          const refreshedRows = _collectHomeRecentRows();
+          const stillPresent = refreshedRows.some((r) => r.rowKey === rowKey);
+          if (!stillPresent) {
+            TODAY_PULSE_STATE.editingRowKey = "";
+            showToast("原条目已被新版取代或移除，请在新版本上重新补充批注");
+          } else {
+            showToast(String(err.detail || "这条记忆刚被更新，已为你刷新最新正文并保留批注草稿，请确认后再保存"));
+          }
+          return;
         }
-        return;
+        throw err;
       }
-      if (!res.ok) throw new Error(data.detail || "保存失败");
     }
     TODAY_PULSE_STATE.editingRowKey = "";
     TODAY_PULSE_STATE.editDraft = "";
@@ -3734,7 +3764,7 @@ async function toggleHomeRowPrivacy(rowKey) {
   TODAY_PULSE_STATE.openMenuKey = "";
   renderTodayFeedSlot();
   try {
-    const res = await fetch("/api/timeline/memory/annotate", {
+    await _todayFetchJson("/api/timeline/memory/annotate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -3743,8 +3773,6 @@ async function toggleHomeRowPrivacy(rowKey) {
         privacy_tier: nextTier,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "切换失败");
     showToast(nextTier === "local_only" ? "已切换为仅本机" : "已允许 AI 读取");
     await Promise.all([
       loadFeedMemoryDiffs(true),
@@ -3767,13 +3795,11 @@ async function restoreForgottenHomeRow(memoryId, artifactType, diffId) {
       target_id: memoryId || "",
     };
     if (diffId) payload.diff_id = String(diffId);
-    const res = await fetch("/api/timeline/memory/restore", {
+    await _todayFetchJson("/api/timeline/memory/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "恢复失败");
     showToast("已撤销，恢复生效");
     await Promise.all([
       loadFeedMemoryDiffs(true),
@@ -3798,15 +3824,13 @@ async function forgetHomeRow(rowKey) {
   renderTodayFeedSlot();
   try {
     if (row.source === "diff") {
-      const res = await fetch(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
+      await _todayFetchJson(`/api/v1/feed/memory-diffs/${encodeURIComponent(row.diffId)}/revert`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "操作失败");
     } else {
-      const res = await fetch("/api/timeline/memory/feedback", {
+      await _todayFetchJson("/api/timeline/memory/feedback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -3817,8 +3841,6 @@ async function forgetHomeRow(rowKey) {
           apply_action: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "操作失败");
     }
     if (TODAY_PULSE_STATE.editingRowKey === rowKey) {
       TODAY_PULSE_STATE.editingRowKey = "";
@@ -3860,6 +3882,8 @@ async function forgetHomeRow(rowKey) {
 const CONNECT_HUB_STATE = {
   loaded: false,
   loading: false,
+  pendingForce: false,
+  reqSeq: 0,
   overview: null,
   tab: "local",
   installingAll: false,
@@ -3886,13 +3910,18 @@ const CONNECT_HUB_STATE = {
 };
 
 async function loadConnectOverview(force) {
-  if (CONNECT_HUB_STATE.loading) return CONNECT_HUB_STATE.overview;
+  if (typeof fetch !== "function") return CONNECT_HUB_STATE.overview;
+  if (CONNECT_HUB_STATE.loading) {
+    if (force) CONNECT_HUB_STATE.pendingForce = true;
+    return CONNECT_HUB_STATE.overview;
+  }
   if (CONNECT_HUB_STATE.loaded && !force) return CONNECT_HUB_STATE.overview;
   CONNECT_HUB_STATE.loading = true;
+  CONNECT_HUB_STATE.pendingForce = false;
+  const seq = ++CONNECT_HUB_STATE.reqSeq;
   try {
-    const res = await fetch("/api/v1/connect/overview");
-    if (!res || !res.ok) return CONNECT_HUB_STATE.overview;
-    const data = await res.json().catch(() => null);
+    const data = await _todayFetchJson("/api/v1/connect/overview");
+    if (seq !== CONNECT_HUB_STATE.reqSeq) return CONNECT_HUB_STATE.overview;
     if (data && (data.ok === true || data.sources || data.local || data.remote)) {
       CONNECT_HUB_STATE.overview = data;
       CONNECT_HUB_STATE.loaded = true;
@@ -3923,7 +3952,13 @@ async function loadConnectOverview(force) {
   } catch (_) {
     // Non-blocking: legacy mocks or older backends gracefully fall back to STATE.channels & STATE.agents.
   } finally {
-    CONNECT_HUB_STATE.loading = false;
+    if (seq === CONNECT_HUB_STATE.reqSeq) {
+      CONNECT_HUB_STATE.loading = false;
+      if (CONNECT_HUB_STATE.pendingForce) {
+        CONNECT_HUB_STATE.pendingForce = false;
+        loadConnectOverview(true);
+      }
+    }
   }
   return CONNECT_HUB_STATE.overview;
 }

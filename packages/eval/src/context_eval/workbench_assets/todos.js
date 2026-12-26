@@ -72,20 +72,90 @@
   const taskPath = id => "/"+encodeURIComponent(id);
   const fmt = v => Number(v || 0).toLocaleString("zh-CN");
   async function api(path="",body,signal) {
+    if (typeof fetch !== "function") {
+      throw new Error("无法连接本机服务。恢复连接后请先核对状态。");
+    }
     const opts={method:body?"POST":"GET",cache:"no-store",headers:{"X-Raw-Memory-Workbench":"todos"}};
     if (signal) opts.signal=signal;
     if (root.dataset.trial) opts.headers["X-Local-Trial"]=location.hash.slice(1);
     if (body) { opts.headers["Content-Type"]="application/json"; opts.body=JSON.stringify(body); }
-    let response;
-    try { response=await fetch("/api/todos"+path,opts); }
-    catch (_) { throw new Error("无法连接本机服务。恢复连接后请先核对状态。"); }
-    const value=await response.json().catch(()=>null);
-    if (!response.ok || !value) {
-      const message=reasons[value?.detail] || ({403:"无权访问。请从本机工作台打开。",404:"该事项或原文已不可用。",
-        409:"事项或依据有变动，请刷新后再试。",422:"请检查填写的内容和长度。",400:"请检查日期、条件和选择的事项。"}[response.status]);
-      throw new Error(message || "本机读取失败。请检查数据目录并重试。");
+    const mapHttpError = (statusCode, detail) => {
+      const message=reasons[detail] || ({403:"无权访问。请从本机工作台打开。",404:"该事项或原文已不可用。",
+        409:"事项或依据有变动，请刷新后再试。",422:"请检查填写的内容和长度。",400:"请检查日期、条件和选择的事项。",
+        503:"本机服务正忙，请稍后重试。"}[statusCode]);
+      const err=new Error(message || "本机读取失败。请检查数据目录并重试。");
+      err.status=statusCode;
+      return err;
+    };
+    if (typeof fetchJsonChecked === "function") {
+      try {
+        return await fetchJsonChecked("/api/todos"+path, opts);
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        if (signal && signal.aborted) {
+          const ab = new Error("Aborted");
+          ab.name = "AbortError";
+          throw ab;
+        }
+        if (err && typeof err.status === "number" && err.status > 0) {
+          const detail = (err.body && typeof err.body === "object" ? err.body.detail : "") || err.detail || "";
+          throw mapHttpError(err.status, detail);
+        }
+        throw new Error("无法连接本机服务。恢复连接后请先核对状态。");
+      }
     }
-    return value;
+    const maxRetries = body ? 1 : 2;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (signal && signal.aborted) {
+        const ab = new Error("Aborted");
+        ab.name = "AbortError";
+        throw ab;
+      }
+      let response;
+      try { response=await fetch("/api/todos"+path,opts); }
+      catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        if (signal && signal.aborted) {
+          const ab = new Error("Aborted");
+          ab.name = "AbortError";
+          throw ab;
+        }
+        throw new Error("无法连接本机服务。恢复连接后请先核对状态。");
+      }
+      if (response.status === 503 && attempt < maxRetries) {
+        const rawRa = response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("Retry-After")
+          : "";
+        const parsedSec = Number(rawRa);
+        const waitMs = Number.isFinite(parsedSec) && parsedSec >= 0
+          ? Math.min(2500, Math.round(parsedSec * 1000))
+          : Math.min(2500, 150 * (attempt + 1));
+        await new Promise((resolve, reject) => {
+          const onAbort = () => {
+            clearTimeout(tid);
+            const ab = new Error("Aborted");
+            ab.name = "AbortError";
+            reject(ab);
+          };
+          const tid = setTimeout(() => {
+            if (signal && typeof signal.removeEventListener === "function") {
+              signal.removeEventListener("abort", onAbort);
+            }
+            resolve();
+          }, waitMs);
+          if (signal && typeof signal.addEventListener === "function") {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+        continue;
+      }
+      const value=await response.json().catch(()=>null);
+      if (!response.ok || !value) {
+        throw mapHttpError(response.status, value?.detail);
+      }
+      return value;
+    }
+    throw mapHttpError(503, "");
   }
   function notice(message,err=false) {
     const n=$("#td-notice");
@@ -457,10 +527,10 @@
     } else notice(err.message,true);
   }
   async function inspect(q,paired=false) {
-    const path=q.pin?"/sources/read":q.lead?"/leads/"+q.lead+"?answer="+!!q.answer:
+    const path=q.pin?"/sources/read":q.lead?"/leads/"+encodeURIComponent(q.lead)+"?answer="+!!q.answer:
       taskPath(current.id)+"/evidence?handle="+encodeURIComponent(q.id)+"&stamp="+encodeURIComponent(q.stamp);
     const key=modal(paired?"对话前后文":"查看原文",loading("正在核对版本和权限…"),
-      q.pin?button("lookup-back","返回搜索"):q.lead?button("leads","返回查漏","tonal",`data-group="${q.group}" data-offset="${q.offset}"`):"");
+      q.pin?button("lookup-back","返回搜索"):q.lead?button("leads","返回查漏","tonal",`data-group="${e(q.group)}" data-offset="${e(q.offset)}"`):"");
     let offset=0,full="";
     async function readMore() {
       const reply=q.pin?await api(path,{pin:q.pin,offset,nearby:paired}):
@@ -600,12 +670,12 @@
     modal("加入待核实",`<p>核对后可以改标题、选负责人或合并到已有事项。此操作不会派发。</p>
       <label class="td-form">原文摘录<textarea id="td-quote" rows="5" maxlength="1200">${e(x.text)}</textarea></label>
       <p class="td-meta">只选原文中确切出现的文字。已有单次追问或交付记录会沿用原来的依据。</p>`,
-      button("leads","返回查漏","text",`data-group="${leads.group}" data-offset="${leads.offset}"`)+button("lead-add","确认加入","filled",`data-i="${i}"`));
+      button("leads","返回查漏","text",`data-group="${e(leads.group)}" data-offset="${e(leads.offset)}"`)+button("lead-add","确认加入","filled",`data-i="${i}"`));
   }
   async function flagLead(i) {
     const quote=$("#td-quote").value.trim();
     const run=epoch;
-    const result=await api("/leads/"+leads.items[i].key+"/flag",{quote});
+    const result=await api("/leads/"+encodeURIComponent(leads.items[i].key)+"/flag",{quote});
     if (run!==epoch || STATE.tab!=="todos") return;
     dismiss(); selected=result.id; mode="verify"; project=filter=kind=query="";
     root.classList.add("td-picked");
@@ -1031,6 +1101,7 @@
       const result=await api("/sources/compare",body,controller.signal);
       if (key===dialogRun) $(".td-dbody").innerHTML=captureResult(id,days,result);
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       if (key===dialogRun) $(".td-dbody").innerHTML=loading(err.message);
     } finally {
       if (comparison===controller) {

@@ -346,11 +346,27 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+function _chErrMsg(err, fallback) {
+  if (err && err.detail) return String(err.detail);
+  if (err && err.message) return String(err.message);
+  return fallback || "请求失败";
+}
+
 async function _chFetchJson(url, opts) {
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
   if (typeof fetchJsonChecked === "function") {
     return fetchJsonChecked(url, opts);
   }
-  const response = opts ? await fetch(url, opts) : await fetch(url);
+  let fetchOpts = opts;
+  if (opts && typeof opts === "object" && ("maxRetries" in opts || "maxRetryDelayMs" in opts)) {
+    const { maxRetries: _mr, maxRetryDelayMs: _md, ...rest } = opts;
+    fetchOpts = Object.keys(rest).length ? rest : undefined;
+  }
+  const response = fetchOpts ? await fetch(url, fetchOpts) : await fetch(url);
   if (!response || !response.ok) {
     let body = null;
     try { if (response && typeof response.json === "function") body = await response.json(); } catch (_) {}
@@ -360,6 +376,7 @@ async function _chFetchJson(url, opts) {
     const err = new Error(detail ? `HTTP ${response ? response.status : 0}: ${detail}` : `HTTP ${response ? response.status : 0}`);
     err.status = response ? Number(response.status || 0) : 0;
     err.detail = detail;
+    err.body = body;
     throw err;
   }
   return response.json();
@@ -1778,15 +1795,31 @@ async function toggleBrowserPanel() {
   if (STATE.showBrowserPanel) await loadBrowserRecent();
 }
 
+let _browserRecentSeq = 0;
+let _browserRecentAbortCtrl = null;
+
 async function loadBrowserRecent() {
+  if (typeof fetch !== "function") return;
+  const seq = ++_browserRecentSeq;
+  if (_browserRecentAbortCtrl) {
+    try { _browserRecentAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _browserRecentAbortCtrl = ctrl;
   try {
-    const r = await fetch("/api/channels/browser/recent?limit=12");
-    const data = r.ok ? await r.json() : null;
+    const data = await _chFetchJson(
+      "/api/channels/browser/recent?limit=12",
+      ctrl ? { signal: ctrl.signal } : {},
+    );
+    if (seq !== _browserRecentSeq) return;
     if (!Array.isArray(data?.items)) throw new Error();
     STATE.browserRecent = data.items;
     renderChannels();
-  } catch {
+  } catch (err) {
+    if ((err && err.name === "AbortError") || seq !== _browserRecentSeq) return;
     showToast("浏览器记录加载失败，请检查本机服务后重试。");
+  } finally {
+    if (_browserRecentAbortCtrl === ctrl) _browserRecentAbortCtrl = null;
   }
 }
 
@@ -1909,17 +1942,13 @@ async function saveBrowserConfig(panel) {
   _browserBusy(panel, true);
   result.textContent = "正在保存…";
   try {
-    const r = await fetch("/api/channels/browser/config", {
+    const data = await _chFetchJson("/api/channels/browser/config", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     });
-    const data = await r.json().catch(() => null);
     if (!panel.isConnected) return;
-    if (r.status === 409) return _browserConflict(panel);
-    if (r.status === 503 || data?.config?.config_error) {
+    if (data?.config?.config_error) {
       panel.dataset.blocked = "invalid";
       result.textContent = "无法保存。请检查本机服务和隐私配置后重新检测。";
-    } else if (!r.ok) {
-      result.textContent = typeof data?.detail === "string" ? data.detail : "保存失败，请检查输入后重试。";
     } else if (!_validBrowserPolicy(data)) {
       panel.dataset.blocked = "invalid";
       result.textContent = "无法确认保存结果。草稿已保留，请重新检测。";
@@ -1927,9 +1956,20 @@ async function saveBrowserConfig(panel) {
       _applyBrowserPolicy(panel, data);
       panel.querySelector(".wh-br-result").textContent = "已保存，对后续采集生效";
     }
-  } catch {
-    panel.dataset.blocked = "invalid";
-    result.textContent = "无法确认保存结果。请检查本机服务后重新检测。";
+  } catch (err) {
+    if (!panel.isConnected) return;
+    if (err && err.status === 409) return _browserConflict(panel);
+    if (err && (err.status === 503 || err.body?.config?.config_error)) {
+      panel.dataset.blocked = "invalid";
+      result.textContent = "无法保存。请检查本机服务和隐私配置后重新检测。";
+    } else if (err && err.status > 0) {
+      result.textContent = typeof err.body?.detail === "string"
+        ? err.body.detail
+        : (err.detail || "保存失败，请检查输入后重试。");
+    } else {
+      panel.dataset.blocked = "invalid";
+      result.textContent = "无法确认保存结果。请检查本机服务后重新检测。";
+    }
   } finally {
     delete panel.dataset.saving;
     _browserBusy(panel, false);
@@ -2006,14 +2046,12 @@ async function triggerChannelSync(collector, btnEl) {
     btnEl.textContent = "同步中…";
   }
   try {
-    const response = await fetch("/api/channels/sync", {
+    const res = await _chFetchJson("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(channelSyncOptions(collector)),
     });
-    if (!response.ok) throw new Error("HTTP " + response.status);
-    const res = await response.json();
-    const rep = res.report || {};
+    const rep = (res && res.report) || {};
     await loadChannels();
     const issue = channelSyncIssue(rep);
     if (issue) return showToast(issue);
@@ -2042,16 +2080,16 @@ async function uploadChatExport(input) {
     } else {
       payload.content = await file.text();
     }
-    const r = await fetch("/api/channels/chat/upload", {
+    const res = await _chFetchJson("/api/channels/chat/upload", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(payload),
     });
-    const res = await r.json().catch(() => ({}));
-    if (!r.ok) { showToast(`导入失败: ${res.detail || r.status}`); return; }
-    const rep = res.report || {};
+    const rep = (res && res.report) || {};
     await loadChannels();
     showToast(`导入完成 · 新增 ${rep.created || 0} 条（默认仅本机保存）`);
+  } catch (err) {
+    showToast(`导入失败: ${_chErrMsg(err, "导入失败")}`);
   } finally {
     input.value = "";
   }
@@ -2066,16 +2104,18 @@ async function submitConnectorPaste() {
     ? (allowEl.tagName === "INPUT" ? Boolean(allowEl.checked) : (allowEl.getAttribute("aria-checked") === "true" || allowEl.classList.contains("on")))
     : false;
   if (!text.trim()) { showToast("请先粘贴聊天记录文本"); return; }
-  const r = await fetch("/api/channels/chat/paste", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ text, session_name, project, allow_immediately }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "解析失败"); return; }
-  STATE.showChatPaste = false;
-  await loadChannels();
-  showToast(`已导入「${res.session_name}」· 新增 ${res.created || 0} 条（${privacyLabel(res.privacy_tier)}）`);
+  try {
+    const res = await _chFetchJson("/api/channels/chat/paste", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ text, session_name, project, allow_immediately }),
+    });
+    STATE.showChatPaste = false;
+    await loadChannels();
+    showToast(`已导入「${res.session_name}」· 新增 ${res.created || 0} 条（${privacyLabel(res.privacy_tier)}）`);
+  } catch (err) {
+    showToast(_chErrMsg(err, "解析失败"));
+  }
 }
 
 async function savePluginDynamicConfig(pluginId) {
@@ -2106,15 +2146,18 @@ async function savePluginDynamicConfig(pluginId) {
       config[key] = String(inp.value || "").trim();
     }
   });
-  const r = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/config`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ config }),
-  });
-  if (!r.ok) { showToast("保存连接器配置失败"); return; }
-  STATE.showChatConfig = false;
-  await reloadAll(false);
-  showToast("连接器配置已保存（实时生效）");
+  try {
+    await _chFetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/config`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ config }),
+    });
+    STATE.showChatConfig = false;
+    await reloadAll(false);
+    showToast("连接器配置已保存（实时生效）");
+  } catch (err) {
+    showToast(_chErrMsg(err, "保存连接器配置失败"));
+  }
 }
 
 async function previewChatSession(sessionId) {
@@ -2244,18 +2287,22 @@ async function toggleChatAllow(sessionId, allow, projInputId) {
   const inputEl = projInputId ? document.getElementById(projInputId) : null;
   const existingProj = (((STATE.channels || {}).chat_allowlist || {}).project_map || {})[sessionId] || null;
   const project = inputEl ? (inputEl.value.trim() || null) : existingProj;
-  const r = await fetch("/api/channels/chat/allowlist", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      session_id: sessionId,
-      allow,
-      project,
-      tier: allow ? "shareable" : "local_only",
-      source: STATE.selectedChannel || null,
-    }),
-  });
-  if (!r.ok) { showToast("更新会话权限失败"); return; }
+  try {
+    await _chFetchJson("/api/channels/chat/allowlist", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        session_id: sessionId,
+        allow,
+        project,
+        tier: allow ? "shareable" : "local_only",
+        source: STATE.selectedChannel || null,
+      }),
+    });
+  } catch (_) {
+    showToast("更新会话权限失败");
+    return;
+  }
   STATE.editingImProjectSessionId = null;
   STATE.imProjectDraft = "";
   await loadChannels();
@@ -2268,19 +2315,23 @@ async function saveImSessionProject(sessionId, allow, projInputId) {
   const project = inputEl ? (inputEl.value.trim() || null) : ((STATE.imProjectDraft || "").trim() || null);
   const currentTier = _resolveImSessionTier(sessionId);
   const nextTier = allow ? (currentTier === "redacted" ? "redacted" : "shareable") : "local_only";
-  const r = await fetch("/api/channels/chat/allowlist", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      session_id: sessionId,
-      allow: Boolean(allow),
-      project,
-      clear_project: !project,
-      tier: nextTier,
-      source: STATE.selectedChannel || null,
-    }),
-  });
-  if (!r.ok) { showToast("保存归属项目失败"); return; }
+  try {
+    await _chFetchJson("/api/channels/chat/allowlist", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        session_id: sessionId,
+        allow: Boolean(allow),
+        project,
+        clear_project: !project,
+        tier: nextTier,
+        source: STATE.selectedChannel || null,
+      }),
+    });
+  } catch (_) {
+    showToast("保存归属项目失败");
+    return;
+  }
   STATE.editingImProjectSessionId = null;
   STATE.imProjectDraft = "";
   await loadChannels();
@@ -2309,7 +2360,7 @@ async function promoteImMessage(msgId) {
   const firstLn = rawBody.split("\n").find(l => l.trim()) || "对话记录";
   _promotingImMsgIds.add(key);
   try {
-    const r = await fetch("/api/channels/source/event/promote", {
+    const res = await _chFetchJson("/api/channels/source/event/promote", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
@@ -2323,12 +2374,10 @@ async function promoteImMessage(msgId) {
         tags: ["im-message", STATE.selectedChannel].filter(Boolean),
       }),
     });
-    const res = await r.json().catch(() => ({}));
-    if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
     m.derived_count = Number(m.derived_count || 0) + 1;
     m.derived_memory_count = Number(m.derived_memory_count || 0) + 1;
     renderChannels();
-    const resTier = res.privacy_tier || effectiveTier;
+    const resTier = (res && res.privacy_tier) || effectiveTier;
     showToast(resTier === "local_only"
       ? "已沉淀为仅本机私密记忆（继承会话隐私边界）"
       : (resTier === "redacted"
@@ -2336,6 +2385,8 @@ async function promoteImMessage(msgId) {
         : "已绑定原消息证据沉淀为正式记忆"));
     await loadTimeline();
     if (typeof loadMemoryLibrary === "function") await loadMemoryLibrary();
+  } catch (err) {
+    showToast(_chErrMsg(err, "沉淀失败"));
   } finally {
     _promotingImMsgIds.delete(key);
   }
@@ -2383,19 +2434,23 @@ async function applyBatchChatAllow(allow) {
   const ids = Object.entries(STATE.batchSelectedIds || {}).filter(([, v]) => Boolean(v)).map(([k]) => k);
   if (!ids.length) { showToast("请先勾选至少一个会话"); return; }
   const proj = String(document.getElementById("batchProjectInput")?.value ?? STATE.batchProject ?? "").trim() || null;
-  const r = await fetch("/api/channels/chat/batch-allow", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      session_ids: ids,
-      allow,
-      tier: allow ? "shareable" : "local_only",
-      project: proj,
-      source: STATE.selectedChannel || null,
-    }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "批量更新失败"); return; }
+  let res;
+  try {
+    res = await _chFetchJson("/api/channels/chat/batch-allow", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        session_ids: ids,
+        allow,
+        tier: allow ? "shareable" : "local_only",
+        project: proj,
+        source: STATE.selectedChannel || null,
+      }),
+    });
+  } catch (err) {
+    showToast(_chErrMsg(err, "批量更新失败"));
+    return;
+  }
   STATE.batchSelectedIds = {};
   STATE.batchMode = false;
   await loadChannels();
@@ -2404,13 +2459,17 @@ async function applyBatchChatAllow(allow) {
 
 async function runConnectorDedupe(source) {
   showToast("正在扫描并折叠跨通道重复消息…");
-  const r = await fetch("/api/channels/chat/dedupe", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ source: source || null, window_minutes: 60, dry_run: false }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "去重清理失败"); return; }
+  let res;
+  try {
+    res = await _chFetchJson("/api/channels/chat/dedupe", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ source: source || null, window_minutes: 60, dry_run: false }),
+    });
+  } catch (err) {
+    showToast(_chErrMsg(err, "去重清理失败"));
+    return;
+  }
   await loadChannels();
   if (STATE.previewSessionId) openPluginSession(STATE.previewSessionId);
   if ((res.deleted || 0) > 0) {
@@ -2501,13 +2560,17 @@ async function commitDistilledMemories(source) {
     });
   });
   if (!payloadItems.length) { showToast("请先勾选至少一条候选记忆"); return; }
-  const r = await fetch("/api/channels/chat/distill", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ items: payloadItems, mark_episodes_curated: true }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
+  let res;
+  try {
+    res = await _chFetchJson("/api/channels/chat/distill", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ items: payloadItems, mark_episodes_curated: true }),
+    });
+  } catch (err) {
+    showToast(_chErrMsg(err, "沉淀失败"));
+    return;
+  }
   showToast(`已沉淀 ${res.created_count || 0} 条记忆并归档 ${res.curated_episodes || 0} 个情景（已同步至今天时间流与 MCP）`);
   await loadTimeline();
   await loadConnectorDistillCandidates(source);
@@ -2610,16 +2673,14 @@ function _fmtSpanTime(sec) {
 
 async function revealChannelPath(target) {
   try {
-    const r = await fetch("/api/channels/reveal-path", {
+    const d = await _chFetchJson("/api/channels/reveal-path", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({ target }),
     });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.detail || "路径暂不可用");
     showToast(`已在 Finder 中打开：${d.path}`);
   } catch (err) {
-    showToast("打开目录失败：" + String(err.message || err));
+    showToast("打开目录失败：" + _chErrMsg(err, "路径暂不可用"));
   }
 }
 
@@ -2641,13 +2702,11 @@ async function uploadVoiceFile(input) {
       });
       payload.content_b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
     }
-    const r = await fetch("/api/channels/voice/upload", {
+    const d = await _chFetchJson("/api/channels/voice/upload", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(payload),
     });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.detail || "导入失败");
     await loadChannels();
     await loadSourceRawStream("voice");
     if (d.mode === "transcript") {
@@ -2672,15 +2731,13 @@ async function triggerFirstPartyChannelSync(collector, source, btnEl) {
     btnEl.textContent = "同步中…";
   }
   try {
-    const r = await fetch("/api/channels/sync", {
+    const res = await _chFetchJson("/api/channels/sync", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({...channelSyncOptions(collector),
         ...(source === "ai_chat" && btnEl?.dataset.allHistory ? {all_ai_history: true} : {})}),
     });
-    const res = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(res.detail || "同步失败");
-    const rep = res.report || {};
+    const rep = (res && res.report) || {};
     await loadChannels();
     if (source === "ai_chat") {
       STATE.aiLastSync = rep;
@@ -2883,12 +2940,16 @@ function setAIQuery(val) {
 }
 
 async function toggleAIChatSessionPrivacy(sessionId, nextTier) {
-  const r = await fetch("/api/channels/ai_chat/session/privacy", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ session_id: sessionId, tier: nextTier }),
-  });
-  if (!r.ok) { showToast("切换会话隐私边界失败"); return; }
+  try {
+    await _chFetchJson("/api/channels/ai_chat/session/privacy", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ session_id: sessionId, tier: nextTier }),
+    });
+  } catch (_) {
+    showToast("切换会话隐私边界失败");
+    return;
+  }
   showToast(nextTier === "local_only" ? "已将整段 AI 对话切为仅本机私密" : "已放行整段 AI 对话给 Agent");
   await loadChannels();
   await loadAIChatSessions();
@@ -2928,22 +2989,26 @@ async function promoteAIChatTurn(turnId) {
   const t = (STATE.aiSessionTurns || []).find(x => x.id === turnId);
   if (!t) return;
   const firstLn = String(t.body_text || "").split("\n").find(l => l.trim()) || "AI 对话记录";
-  const r = await fetch("/api/channels/source/event/promote", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      event_id: t.id,
-      target_type: "fact",
-      title: firstLn.replace(/^#+\s*/, "").slice(0, 120),
-      body: String(t.body_text || "").slice(0, 4000),
-      scope: t.project ? "project" : "global",
-      project: t.project || null,
-      privacy_tier: t.privacy_tier === "local_only" ? "local_only" : "shareable",
-      tags: ["ai_chat", t.provider].filter(Boolean),
-    }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
+  let res;
+  try {
+    res = await _chFetchJson("/api/channels/source/event/promote", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        event_id: t.id,
+        target_type: "fact",
+        title: firstLn.replace(/^#+\s*/, "").slice(0, 120),
+        body: String(t.body_text || "").slice(0, 4000),
+        scope: t.project ? "project" : "global",
+        project: t.project || null,
+        privacy_tier: t.privacy_tier === "local_only" ? "local_only" : "shareable",
+        tags: ["ai_chat", t.provider].filter(Boolean),
+      }),
+    });
+  } catch (err) {
+    showToast(_chErrMsg(err, "沉淀失败"));
+    return;
+  }
   showToast(res.privacy_tier === "local_only"
     ? "已沉淀为仅本机私密记忆（继承原文隐私边界）"
     : "已绑定原始证据沉淀为正式记忆");
@@ -3022,16 +3087,26 @@ async function loadSourceRawStream(source) {
     if (STATE.rawStreamDays && Number(STATE.rawStreamDays) > 0) params.set("days", String(STATE.rawStreamDays));
     if (STATE.project) params.set("project", STATE.project);
     if (jumpEvId) params.set("focus_event_id", jumpEvId);
-    const resp = await fetch(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString());
-    const res = await resp.json().catch(() => null);
+    let res = null;
+    let respOk = true;
+    let respStatus = 200;
+    try {
+      res = await _chFetchJson(`/api/channels/source/${encodeURIComponent(source)}/events?` + params.toString(), { maxRetries: 0 });
+    } catch (err) {
+      respOk = false;
+      respStatus = Number((err && err.status) || 0);
+      res = (err && err.body && typeof err.body === "object")
+        ? err.body
+        : (err && err.detail ? { detail: err.detail } : null);
+    }
     if (reqSeq === _rawStreamReqSeq && STATE.rawStreamSource === source) {
       const invalidPayload = !res || typeof res !== "object" || res.ok === false || Boolean(res.error);
-      if (!resp || !resp.ok || invalidPayload) {
+      if (!respOk || invalidPayload) {
         const detail = (res && (res.detail || res.error || res.message)) ? String(res.detail || res.error || res.message) : "";
-        const statusTxt = resp && resp.status ? `HTTP ${resp.status}` : "请求异常";
+        const statusTxt = respStatus ? `HTTP ${respStatus}` : "请求异常";
         STATE.rawStreamError = detail
           ? `${statusTxt} · ${detail}`
-          : (resp && resp.ok ? "响应格式异常，请稍后重试。" : `服务返回 ${statusTxt}，请稍后重试。`);
+          : (respOk ? "响应格式异常，请稍后重试。" : `服务返回 ${statusTxt}，请稍后重试。`);
         STATE.rawStreamData = { items: [], total: 0, stats: {} };
         STATE.rawStreamSelectedId = null;
       } else {
@@ -3139,13 +3214,16 @@ function setClipboardBoard(board) {
 async function toggleClipboardStar(eventId, saved) {
   if (!eventId) return;
   if (_closeAllChannelPopovers()) renderChannels();
-  const r = await fetch("/api/channels/clipboard/star", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ event_id: eventId, saved: Boolean(saved) }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "更新收藏状态失败"); return; }
+  try {
+    await _chFetchJson("/api/channels/clipboard/star", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ event_id: eventId, saved: Boolean(saved) }),
+    });
+  } catch (err) {
+    showToast(_chErrMsg(err, "更新收藏状态失败"));
+    return;
+  }
   showToast(saved ? "已加入收藏资料" : "已从收藏资料移除");
   await loadSourceRawStream("clipboard");
 }
@@ -3165,21 +3243,78 @@ function clearRawStreamFilters(source) {
   if (src) loadSourceRawStream(src);
 }
 
+const _RAW_FULLTEXT_CACHE_MAX = 60;
+const _rawFullTextCacheOrder = [];
+
+function _rawFullTextCacheTouch(eventId) {
+  const k = String(eventId);
+  const idx = _rawFullTextCacheOrder.indexOf(k);
+  if (idx >= 0) _rawFullTextCacheOrder.splice(idx, 1);
+  _rawFullTextCacheOrder.push(k);
+}
+
+function _rawFullTextCacheGet(eventId) {
+  const k = String(eventId);
+  const cache = STATE.rawFullTextCache;
+  if (!cache || !Object.prototype.hasOwnProperty.call(cache, k)) return undefined;
+  _rawFullTextCacheTouch(k);
+  return cache[k];
+}
+
+function _rawFullTextCacheSet(eventId, text) {
+  const k = String(eventId);
+  const next = { ...(STATE.rawFullTextCache || {}) };
+  for (let i = _rawFullTextCacheOrder.length - 1; i >= 0; i--) {
+    if (!Object.prototype.hasOwnProperty.call(next, _rawFullTextCacheOrder[i])) {
+      _rawFullTextCacheOrder.splice(i, 1);
+    }
+  }
+  next[k] = text;
+  _rawFullTextCacheTouch(k);
+  while (_rawFullTextCacheOrder.length > _RAW_FULLTEXT_CACHE_MAX) {
+    const oldest = _rawFullTextCacheOrder.shift();
+    if (oldest !== undefined) delete next[oldest];
+  }
+  let extraKeys = Object.keys(next);
+  if (extraKeys.length > _RAW_FULLTEXT_CACHE_MAX) {
+    for (const ek of extraKeys) {
+      if (Object.keys(next).length <= _RAW_FULLTEXT_CACHE_MAX) break;
+      if (ek !== k) {
+        delete next[ek];
+        const oi = _rawFullTextCacheOrder.indexOf(ek);
+        if (oi >= 0) _rawFullTextCacheOrder.splice(oi, 1);
+      }
+    }
+  }
+  STATE.rawFullTextCache = next;
+}
+
+function _rawFullTextCacheDelete(eventId) {
+  const k = String(eventId);
+  if (STATE.rawFullTextCache && Object.prototype.hasOwnProperty.call(STATE.rawFullTextCache, k)) {
+    delete STATE.rawFullTextCache[k];
+  }
+  const idx = _rawFullTextCacheOrder.indexOf(k);
+  if (idx >= 0) _rawFullTextCacheOrder.splice(idx, 1);
+}
+
 async function loadRawEventFullText(eventId) {
   if (!eventId) return "";
-  const cache = STATE.rawFullTextCache || {};
-  if (cache[eventId] !== undefined) return cache[eventId];
+  const cached = _rawFullTextCacheGet(eventId);
+  if (cached !== undefined) return cached;
   STATE.rawFullTextLoading = { ...(STATE.rawFullTextLoading || {}), [eventId]: true };
   renderChannels();
   try {
-    const r = await fetch(`/api/channels/source/event/${encodeURIComponent(eventId)}/full?limit=200000`);
-    const res = await r.json().catch(() => ({}));
-    if (r.ok && typeof res.text === "string") {
-      STATE.rawFullTextCache = { ...(STATE.rawFullTextCache || {}), [eventId]: res.text };
+    const res = await _chFetchJson(`/api/channels/source/event/${encodeURIComponent(eventId)}/full?limit=200000`);
+    if (res && typeof res.text === "string") {
+      _rawFullTextCacheSet(eventId, res.text);
       showToast(`已加载完整原文（共 ${fmtNum(res.total_chars || res.text.length)} 字）`);
       return res.text;
     }
-    showToast(res.detail || "加载完整原文失败");
+    showToast((res && res.detail) || "加载完整原文失败");
+    return "";
+  } catch (err) {
+    showToast(_chErrMsg(err, "加载完整原文失败"));
     return "";
   } finally {
     const nextL = { ...(STATE.rawFullTextLoading || {}) };
@@ -3307,18 +3442,14 @@ async function verifyVoiceTranscript(eventId, { verified = true, verifiedText = 
     payload.verified_text = trimmed;
   }
   try {
-    const r = await fetch(`/api/channels/voice/${encodeURIComponent(eventId)}/verify`, {
+    await _chFetchJson(`/api/channels/voice/${encodeURIComponent(eventId)}/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.detail || "校对更新失败");
     STATE.voiceEditingId = null;
     STATE.voiceEditDraft = "";
-    if (STATE.rawFullTextCache && STATE.rawFullTextCache[eventId] !== undefined) {
-      delete STATE.rawFullTextCache[eventId];
-    }
+    _rawFullTextCacheDelete(eventId);
     showToast(payload.verified ? "已标记为人工校对原文" : "已标回机器转写");
     await loadSourceRawStream("voice");
   } catch (err) {
@@ -3343,12 +3474,12 @@ async function toggleRawEventPrivacy(eventId, nextTier, source, triggerBtn) {
   if (wrap) wrap.title = willAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）";
   let ok = false;
   try {
-    const r = await fetch("/api/channels/source/event/privacy", {
+    await _chFetchJson("/api/channels/source/event/privacy", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({ event_id: eventId, tier: nextTier }),
     });
-    ok = Boolean(r && r.ok);
+    ok = true;
   } catch (_) {
     ok = false;
   }
@@ -3370,8 +3501,12 @@ async function toggleRawEventPrivacy(eventId, nextTier, source, triggerBtn) {
 
 async function deleteRawStreamEvent(eventId, source) {
   if (!confirm("确定从本地索引移除这条记录？")) return;
-  const r = await fetch(`/api/channels/source/event/${encodeURIComponent(eventId)}`, { method: "DELETE" });
-  if (!r.ok) { showToast("删除失败"); return; }
+  try {
+    await _chFetchJson(`/api/channels/source/event/${encodeURIComponent(eventId)}`, { method: "DELETE" });
+  } catch (_) {
+    showToast("删除失败");
+    return;
+  }
   showToast("已移除该记录");
   await loadChannels();
   await loadSourceRawStream(source);
@@ -3382,22 +3517,26 @@ async function promoteRawStreamEvent(eventId, source) {
   const it = items.find(x => x.id === eventId);
   if (!it) return;
   const targetType = (it.kind === "task" || it.kind === "reminder" || it.kind === "calendar_event") ? "commitment" : "fact";
-  const r = await fetch("/api/channels/source/event/promote", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      event_id: it.id,
-      target_type: targetType,
-      title: String(it.title || "").slice(0, 120) || "记忆记录",
-      body: String(it.body_text || it.title || "").slice(0, 4000),
-      scope: it.project ? "project" : "global",
-      project: it.project || null,
-      privacy_tier: it.privacy_tier === "local_only" ? "local_only" : "shareable",
-      tags: Array.isArray(it.tags) ? it.tags.slice(0, 6) : [],
-    }),
-  });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "沉淀失败"); return; }
+  let res;
+  try {
+    res = await _chFetchJson("/api/channels/source/event/promote", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        event_id: it.id,
+        target_type: targetType,
+        title: String(it.title || "").slice(0, 120) || "记忆记录",
+        body: String(it.body_text || it.title || "").slice(0, 4000),
+        scope: it.project ? "project" : "global",
+        project: it.project || null,
+        privacy_tier: it.privacy_tier === "local_only" ? "local_only" : "shareable",
+        tags: Array.isArray(it.tags) ? it.tags.slice(0, 6) : [],
+      }),
+    });
+  } catch (err) {
+    showToast(_chErrMsg(err, "沉淀失败"));
+    return;
+  }
   showToast(res.privacy_tier === "local_only"
     ? "已沉淀为仅本机私密记忆（继承原文隐私边界）"
     : "已绑定原始证据沉淀为正式记忆（同步至记忆与决策及 MCP）");
@@ -4140,11 +4279,10 @@ async function loadBrowserObjects({ filters, objectId, cursor, back } = {}) {
     if (detail && !/^[a-zA-Z0-9_-]{1,128}$/.test(objectId)) throw Error();
     const suffix = detail ? "/" + encodeURIComponent(objectId) : "";
     transient = true;
-    const res = await fetch("/api/channels/browser/objects" + suffix + "?" + params, {
-      signal: request.signal, cache: "no-store",
+    const data = await _chFetchJson("/api/channels/browser/objects" + suffix + "?" + params, {
+      signal: request.signal, cache: "no-store", maxRetries: 0,
     });
-    transient = res.status >= 500;
-    const data = res.ok ? await res.json() : null;
+    transient = false;
     if (pane.request !== request || STATE.browserObjects !== pane) return;
     if (detail) {
       if (!data?.item || data.item.id !== objectId || !Array.isArray(data.history)) throw Error();
@@ -4154,8 +4292,11 @@ async function loadBrowserObjects({ filters, objectId, cursor, back } = {}) {
       if (!Array.isArray(data?.items)) throw Error();
       pane.data = { ...data, ...page };
     }
-  } catch (_) {
+  } catch (err) {
     if (pane.request !== request || STATE.browserObjects !== pane) return;
+    if (err && typeof err.status === "number" && err.status > 0 && err.status < 500) {
+      transient = false;
+    }
     // Only transport / service failures can retain a page. A missing or
     // withdrawn object must never leave a local preview or history behind.
     if (transient && detail) {
@@ -4897,28 +5038,8 @@ async function _aiSourceAction(action) {
   if (openingSources) _scrollAiImportIntoView();
   try {
     const endpoint = compare ? "archive/coverage" : upload ? "archive" : "extension";
-    const response = await fetch(root + endpoint, opts);
-    if (!response.ok) {
-      if (compare) {
-        STATE.aiSourceNotice = response.status === 422
-          ? "无法核对，请检查文件格式、重复项和大小。"
-          : "核对失败，未导入任何记录。请检查本机服务后重试。";
-        return;
-      }
-      if (upload) {
-        STATE.aiSourceNotice = ({
-          403: "当前设置不允许导入。请检查来源域名和本机访问权限。",
-          423: "采集已暂停，恢复后可重新选择文件导入。",
-          422: "没有找到可导入的对话。请检查官方导出文件或手动保存的 JSON。独立清单仅供核对。",
-        })[response.status] || "导入未完成。可用同一文件重试，已保存的消息会去重。";
-        return;
-      }
-      STATE.aiSourceNotice = response.status === 400
-        ? "扩展 ID 无效，请核对 32 位小写字母（a–p）。"
-        : "无法确认扩展授权，请检查本机服务后重试。";
-      return;
-    }
-    const data = await response.json();
+    const reqOpts = upload ? { ...(opts || {}), maxRetries: 0 } : opts;
+    const data = await _chFetchJson(root + endpoint, reqOpts);
     if (compare) {
       if (!Array.isArray(data.providers) || !data.messages || !data.sessions) throw new Error();
       STATE.aiCoverage = data;
@@ -4941,8 +5062,26 @@ async function _aiSourceAction(action) {
           : "已撤销扩展写入权限。";
       }
     }
-  } catch {
-    STATE.aiSourceNotice = "本机服务无响应，请检查连接后重试。";
+  } catch (err) {
+    if (err && typeof err.status === "number" && err.status > 0) {
+      if (compare) {
+        STATE.aiSourceNotice = err.status === 422
+          ? "无法核对，请检查文件格式、重复项和大小。"
+          : "核对失败，未导入任何记录。请检查本机服务后重试。";
+      } else if (upload) {
+        STATE.aiSourceNotice = ({
+          403: "当前设置不允许导入。请检查来源域名和本机访问权限。",
+          423: "采集已暂停，恢复后可重新选择文件导入。",
+          422: "没有找到可导入的对话。请检查官方导出文件或手动保存的 JSON。独立清单仅供核对。",
+        })[err.status] || "导入未完成。可用同一文件重试，已保存的消息会去重。";
+      } else {
+        STATE.aiSourceNotice = err.status === 400
+          ? "扩展 ID 无效，请核对 32 位小写字母（a–p）。"
+          : "无法确认扩展授权，请检查本机服务后重试。";
+      }
+    } else {
+      STATE.aiSourceNotice = "本机服务无响应，请检查连接后重试。";
+    }
   } finally {
     STATE.aiSourceBusy = false;
     renderChannels();
@@ -6578,10 +6717,7 @@ async function loadWarehouse(forceRefresh, opts) {
     params.push(needChannels ? "include_channels=true" : "include_channels=false");
     const qs = `?${params.join("&")}`;
 
-    const whRes = await fetch(`/api/channels/warehouse-summary${qs}`).then(r => {
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    });
+    const whRes = await _chFetchJson(`/api/channels/warehouse-summary${qs}`);
     if (seq !== _whLoadSeq) return;
     if (!hadSnapshot && whRes) _whHydratedFromSkeleton = true;
     STATE.warehouse = whRes;
@@ -6590,7 +6726,7 @@ async function loadWarehouse(forceRefresh, opts) {
     } else if (needChannels && (!STATE.channels || Boolean(forceRefresh))) {
       // Compatibility fallback only if an older/mock server omitted embedded channels_status
       const chQs = forceRefresh ? "?refresh=true" : "";
-      const chRes = await fetch(`/api/channels/status${chQs}`).then(r => r.ok ? r.json() : null).catch(() => null);
+      const chRes = await _chFetchJson(`/api/channels/status${chQs}`).catch(() => null);
       if (seq === _whLoadSeq && chRes) STATE.channels = chRes;
     }
 
@@ -6826,31 +6962,31 @@ async function _warehouseSyncOne(ch) {
   if (ch.is_plugin && ch.plugin_id) {
     const actionId = _warehouseResolvePluginSyncAction(ch);
     try {
-      const r = await fetch(`/api/plugins/${encodeURIComponent(ch.plugin_id)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok || data.ok === false) {
-        const notes = Array.isArray(data.notes) ? data.notes.map(x => String(x || "").trim()).filter(Boolean) : [];
-        const detail = notes[0] || String(data.detail || data.stderr || `HTTP ${r.status}`);
+      const data = await _chFetchJson(`/api/plugins/${encodeURIComponent(ch.plugin_id)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
+      if (!data || data.ok === false) {
+        const notes = Array.isArray(data && data.notes) ? data.notes.map(x => String(x || "").trim()).filter(Boolean) : [];
+        const detail = notes[0] || String((data && (data.detail || data.stderr)) || "插件同步失败");
         return { ok: false, detail };
       }
       return { ok: true, detail: "" };
     } catch (err) {
-      return { ok: false, detail: String((err && err.message) || err || "插件同步失败") };
+      const body = (err && err.body && typeof err.body === "object") ? err.body : null;
+      const notes = Array.isArray(body && body.notes) ? body.notes.map(x => String(x || "").trim()).filter(Boolean) : [];
+      const detail = notes[0] || String((body && (body.detail || body.stderr)) || _chErrMsg(err, "插件同步失败"));
+      return { ok: false, detail };
     }
   }
   if (ch.collector_name) {
     try {
-      const r = await fetch("/api/channels/sync", {
+      const data = await _chFetchJson("/api/channels/sync", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(channelSyncOptions(ch.collector_name)),
       });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) return { ok: false, detail: String(data.detail || `HTTP ${r.status}`) };
-      const issue = channelSyncIssue(data.report);
+      const issue = channelSyncIssue(data && data.report);
       return { ok: !issue, detail: issue };
     } catch (err) {
-      return { ok: false, detail: String((err && err.message) || err || "同步失败") };
+      return { ok: false, detail: _chErrMsg(err, "同步失败") };
     }
   }
   return { ok: false, detail: "该数据源暂不支持手动触发同步" };
@@ -7286,14 +7422,14 @@ function _bindWarehouseConfigEvents() {
       closeWarehouseConfig();
     } else if (act === "toggle-builtin") {
       const nextEnabled = btn.dataset.next === "1";
-      const r = await fetch("/api/channels/builtin-modules", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ source: src, enabled: nextEnabled }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        showToast(`切换失败：${data.detail || `HTTP ${r.status}`}`);
+      try {
+        await _chFetchJson("/api/channels/builtin-modules", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ source: src, enabled: nextEnabled }),
+        });
+      } catch (err) {
+        showToast(`切换失败：${_chErrMsg(err, "切换失败")}`);
         return;
       }
       showToast(nextEnabled ? "已开启数据源采集" : "已暂停数据源采集");
@@ -7302,14 +7438,14 @@ function _bindWarehouseConfigEvents() {
       const pid = btn.dataset.pluginId || "";
       const nextEnabled = btn.dataset.next === "1";
       if (!pid) return;
-      const r = await fetch(`/api/plugins/${encodeURIComponent(pid)}/enable`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ enabled: nextEnabled }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        showToast(`切换失败：${data.detail || `HTTP ${r.status}`}`);
+      try {
+        await _chFetchJson(`/api/plugins/${encodeURIComponent(pid)}/enable`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled: nextEnabled }),
+        });
+      } catch (err) {
+        showToast(`切换失败：${_chErrMsg(err, "切换失败")}`);
         return;
       }
       showToast(nextEnabled ? "已启用该连接器" : "已暂停该连接器");
@@ -7325,20 +7461,20 @@ function _bindWarehouseConfigEvents() {
       if (!sid) return;
       const pmap = (((STATE.channels || {}).chat_allowlist || {}).project_map) || {};
       const existingProj = pmap[sid] || null;
-      const r = await fetch("/api/channels/chat/allowlist", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          session_id: sid,
-          allow: nextAllow,
-          tier: nextAllow ? "shareable" : "local_only",
-          source: src || null,
-          project: existingProj,
-        }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) {
-        showToast(`更新会话权限失败：${data.detail || `HTTP ${r.status}`}`);
+      try {
+        await _chFetchJson("/api/channels/chat/allowlist", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            session_id: sid,
+            allow: nextAllow,
+            tier: nextAllow ? "shareable" : "local_only",
+            source: src || null,
+            project: existingProj,
+          }),
+        });
+      } catch (err) {
+        showToast(`更新会话权限失败：${_chErrMsg(err, "更新会话权限失败")}`);
         return;
       }
       showToast(nextAllow ? "已开启该会话采集" : "已排除该会话");
@@ -7397,17 +7533,16 @@ function _bindWarehouseConfigEvents() {
           payload[k] = String(inp.value || "").trim();
         }
       });
-      const r = await fetch(`/api/plugins/${encodeURIComponent(pid)}/config`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ config: payload }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (r.ok) {
+      try {
+        await _chFetchJson(`/api/plugins/${encodeURIComponent(pid)}/config`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ config: payload }),
+        });
         showToast("已保存同步配置");
         await loadWarehouse(true);
-      } else {
-        showToast(`保存失败：${data.detail || `HTTP ${r.status}`}`);
+      } catch (err) {
+        showToast(`保存失败：${_chErrMsg(err, "保存失败")}`);
       }
     }
   });
@@ -7438,38 +7573,99 @@ function _bindWarehouseConfigEvents() {
   });
 }
 
+const _WH_VOICE_BACKFILL_POLL_MAX_MS = 10 * 60 * 1000;
 let _whVoiceBackfillTimer = null;
+let _whVoiceBackfillPollGen = 0;
+let _whVoiceBackfillPollStartedAt = 0;
+let _whVoiceBackfillPollInFlight = false;
+let _whVoiceBackfillPollVisHandler = null;
 
 function _stopVoiceBackfillPoll() {
+  ++_whVoiceBackfillPollGen;
   if (_whVoiceBackfillTimer) {
     clearTimeout(_whVoiceBackfillTimer);
     _whVoiceBackfillTimer = null;
   }
+  if (_whVoiceBackfillPollVisHandler && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+    document.removeEventListener("visibilitychange", _whVoiceBackfillPollVisHandler);
+    _whVoiceBackfillPollVisHandler = null;
+  }
+  _whVoiceBackfillPollStartedAt = 0;
+  _whVoiceBackfillPollInFlight = false;
 }
 
-function _scheduleVoiceBackfillPoll() {
-  _stopVoiceBackfillPoll();
-  if (STATE.warehouseConfigSource !== "voice") return;
-  const bf = STATE.voiceBackfill;
-  if (!bf || !bf.running) return;
+function _scheduleVoiceBackfillPoll(continueGen) {
+  let gen = continueGen;
+  if (gen === undefined) {
+    _stopVoiceBackfillPoll();
+    if (STATE.warehouseConfigSource !== "voice") return;
+    const bf = STATE.voiceBackfill;
+    if (!bf || !bf.running) return;
+    gen = ++_whVoiceBackfillPollGen;
+    _whVoiceBackfillPollStartedAt = Date.now();
+  } else {
+    if (gen !== _whVoiceBackfillPollGen) return;
+    if (STATE.warehouseConfigSource !== "voice") {
+      _stopVoiceBackfillPoll();
+      return;
+    }
+    const bf = STATE.voiceBackfill;
+    if (!bf || !bf.running) {
+      _stopVoiceBackfillPoll();
+      return;
+    }
+  }
+  if (_whVoiceBackfillPollStartedAt && (Date.now() - _whVoiceBackfillPollStartedAt) >= _WH_VOICE_BACKFILL_POLL_MAX_MS) {
+    _stopVoiceBackfillPoll();
+    return;
+  }
+  if (!_whVoiceBackfillPollVisHandler && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    const activeGen = gen;
+    _whVoiceBackfillPollVisHandler = () => {
+      if (activeGen !== _whVoiceBackfillPollGen) return;
+      if (!document.hidden && !_whVoiceBackfillTimer && !_whVoiceBackfillPollInFlight) {
+        _scheduleVoiceBackfillPoll(activeGen);
+      }
+    };
+    document.addEventListener("visibilitychange", _whVoiceBackfillPollVisHandler);
+  }
+  if (typeof document !== "undefined" && document.hidden) {
+    return;
+  }
+  if (_whVoiceBackfillTimer) {
+    clearTimeout(_whVoiceBackfillTimer);
+    _whVoiceBackfillTimer = null;
+  }
   _whVoiceBackfillTimer = setTimeout(async () => {
     _whVoiceBackfillTimer = null;
-    if (STATE.warehouseConfigSource !== "voice") return;
+    if (gen !== _whVoiceBackfillPollGen || STATE.warehouseConfigSource !== "voice") return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (_whVoiceBackfillPollStartedAt && (Date.now() - _whVoiceBackfillPollStartedAt) >= _WH_VOICE_BACKFILL_POLL_MAX_MS) {
+      _stopVoiceBackfillPoll();
+      return;
+    }
+    if (_whVoiceBackfillPollInFlight) return;
+    _whVoiceBackfillPollInFlight = true;
     try {
-      const r = await fetch("/api/channels/voice/icloud-backfill");
-      const data = await r.json().catch(() => ({}));
-      if (r.ok && data && typeof data === "object") {
+      const data = await _chFetchJson("/api/channels/voice/icloud-backfill");
+      if (gen !== _whVoiceBackfillPollGen || STATE.warehouseConfigSource !== "voice") return;
+      if (data && typeof data === "object") {
         STATE.voiceBackfill = data;
         if (STATE.warehouseConfigSource === "voice") _renderWarehouseConfigModal();
         if (data.running) {
-          _scheduleVoiceBackfillPoll();
+          _scheduleVoiceBackfillPoll(gen);
         } else {
+          _stopVoiceBackfillPoll();
           await _refreshVoiceICloudModalData();
           await loadWarehouse(true);
         }
       }
     } catch (_err) {
       // Ignore transient poll errors; next manual action or modal reopen will refresh.
+    } finally {
+      if (gen === _whVoiceBackfillPollGen) {
+        _whVoiceBackfillPollInFlight = false;
+      }
     }
   }, 1800);
 }
@@ -7479,9 +7675,8 @@ let _voicePolicyReadSeq = 0;
 async function _refreshVoiceICloudModalData() {
   const seq = ++_voicePolicyReadSeq;
   try {
-    const r = await fetch("/api/channels/voice/icloud-policy");
-    const data = await r.json().catch(() => ({}));
-    if (seq !== _voicePolicyReadSeq || !r.ok || !data || typeof data !== "object") return;
+    const data = await _chFetchJson("/api/channels/voice/icloud-policy");
+    if (seq !== _voicePolicyReadSeq || !data || typeof data !== "object") return;
     if (data.voice_icloud && typeof data.voice_icloud === "object") {
       STATE.voiceICloud = { ...(data.policy || {}), ...data.voice_icloud };
     } else if (data.policy && typeof data.policy === "object") {
@@ -7503,16 +7698,11 @@ async function _refreshVoiceICloudModalData() {
 
 async function _saveVoiceICloudPolicy(patch) {
   try {
-    const r = await fetch("/api/channels/voice/icloud-policy", {
+    const data = await _chFetchJson("/api/channels/voice/icloud-policy", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(patch || {}),
     });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      showToast(`保存失败：${data.detail || `HTTP ${r.status}`}`);
-      return;
-    }
     ++_voicePolicyReadSeq;
     if (data.voice_icloud && typeof data.voice_icloud === "object") {
       STATE.voiceICloud = { ...(data.policy || {}), ...data.voice_icloud };
@@ -7526,22 +7716,17 @@ async function _saveVoiceICloudPolicy(patch) {
     if (STATE.warehouseConfigSource === "voice") _renderWarehouseConfigModal();
     await loadWarehouse(true);
   } catch (err) {
-    showToast(`保存失败：${String((err && err.message) || err)}`);
+    showToast(`保存失败：${_chErrMsg(err, "保存失败")}`);
   }
 }
 
 async function _controlVoiceICloudBackfill(action, extra) {
   try {
-    const r = await fetch("/api/channels/voice/icloud-backfill", {
+    const data = await _chFetchJson("/api/channels/voice/icloud-backfill", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action, ...(extra || {}) }),
     });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      showToast(`操作失败：${data.detail || `HTTP ${r.status}`}`);
-      return;
-    }
     STATE.voiceBackfill = data;
     if (action === "start_recent") {
       const days = Number(((STATE.voiceICloud || {}).recent_window_days) || 7);
@@ -7732,9 +7917,7 @@ async function _checkBrowserConnection(panel = document.getElementById("whBrowse
   _browserBusy(panel, true);
   status.textContent = "正在检测扩展…";
   try {
-    const r = await fetch("/api/channels/browser/config", { cache: "no-store" });
-    if (!r.ok) throw new Error();
-    const data = await r.json();
+    const data = await _chFetchJson("/api/channels/browser/config", { cache: "no-store" });
     if (!panel.isConnected) return;
     const last = browserObjectTime(data?.last_contact_ms);
     status.textContent = data?.recent_contact ? "最近已连入" + (last ? " · " + last : "") :

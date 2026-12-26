@@ -92,13 +92,63 @@ function _fmtDebugPillar(slug) {
   return _DEBUG_PILLAR_LABELS[key] || raw.replace(/_/g, " ");
 }
 
+let _debugQuerySeq = 0;
+let _debugQueryAbortCtrl = null;
+
+function _safeDebugDomId(raw) {
+  if (typeof safeDomId === "function") return safeDomId(raw);
+  return String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function _debugErrMsg(err, fallback) {
+  if (err && err.detail) return String(err.detail);
+  if (err && err.message) return String(err.message);
+  return fallback || "请求失败";
+}
+
 async function _safeDebugFetchJson(url, options) {
-  const resp = await fetch(url, options);
-  const rawText = await resp.text();
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
+  if (typeof fetchJsonChecked === "function") {
+    try {
+      return await fetchJsonChecked(url, options);
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      if (err && err.name === "SyntaxError") {
+        const wrapped = new Error("服务返回非 JSON 响应");
+        wrapped.status = Number(err.status || 0);
+        throw wrapped;
+      }
+      if (err && !err.detail) {
+        const st = Number(err.status || 0);
+        const phrases = {
+          500: "Internal Server Error",
+          502: "Bad Gateway",
+          503: "Service Unavailable",
+          504: "Gateway Timeout",
+        };
+        if (phrases[st] && !String(err.message || "").includes(phrases[st])) {
+          err.message = `HTTP ${st} ${phrases[st]}`;
+        }
+      }
+      throw err;
+    }
+  }
+  const resp = options ? await fetch(url, options) : await fetch(url);
+  const rawText = typeof resp.text === "function" ? await resp.text() : "";
   let data = null;
   if (rawText) {
     try {
       data = JSON.parse(rawText);
+    } catch (_) {
+      data = null;
+    }
+  } else if (typeof resp.json === "function") {
+    try {
+      data = await resp.json();
     } catch (_) {
       data = null;
     }
@@ -107,7 +157,11 @@ async function _safeDebugFetchJson(url, options) {
     const errMsg = (data && (data.error || data.detail))
       || (rawText ? rawText.trim().slice(0, 180) : "")
       || `HTTP ${resp.status}`;
-    throw new Error(String(errMsg));
+    const err = new Error(String(errMsg));
+    err.status = Number(resp.status || 0);
+    err.detail = data && (data.detail || data.error) ? String(data.detail || data.error) : "";
+    err.body = data;
+    throw err;
   }
   if (data === null) {
     throw new Error(rawText ? `服务返回非 JSON 响应：${rawText.trim().slice(0, 120)}` : "服务返回空响应");
@@ -349,7 +403,7 @@ function renderFidelityDebug(containerEl) {
       const sup = (it.supported_claims || []).map(c => `<span class="chip ok">${esc(c)}</span>`).join("");
       const noiseChips = (it.noise_flags || []).map(fl => `<span class="chip amber">${esc(fl)}</span>`).join("");
       const quotes = renderMergedExchangeBlocks(it.evidence_quotes || []);
-      const noteId = `note_${it.item_id}`;
+      const noteId = `note_${_safeDebugDomId(it.item_id)}`;
       const kindLbl = _DEBUG_KIND_LABELS[String(it.item_kind || "").toLowerCase()] || it.item_kind;
       const statusLbl = _DEBUG_STATUS_LABELS[String(it.status || "").toLowerCase()] || it.status;
       const btns = verdicts.map(([v, lbl]) =>
@@ -381,7 +435,7 @@ function renderFidelityDebug(containerEl) {
         </div>
         <div class="act-bar">
           ${btns}
-          <input id="${noteId}" class="note-in" type="text" value="${esc(existing ? existing.note : "")}" placeholder="写下纠偏备注或讨论" />
+          <input id="${esc(noteId)}" class="note-in" type="text" value="${esc(existing ? existing.note : "")}" placeholder="写下纠偏备注或讨论" />
         </div>
       </div></div>`;
     }).join("") || `<div class="list"><div class="empty">当前范围暂无已整理的长期记忆。</div></div>`;
@@ -391,7 +445,7 @@ function renderFidelityDebug(containerEl) {
       const turns = (ep.omitted_turns || []).map(t => {
         const key = `omitted_turn:${t.raw_id}`;
         const existing = latest[key];
-        const noteId = `om_${t.raw_id}`;
+        const noteId = `om_${_safeDebugDomId(t.raw_id)}`;
         return `<div class="pane" style="margin-top:10px;">
           <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
             <span class="chip mono">${esc(t.raw_id)} · ${esc(t.source)}</span>
@@ -401,7 +455,7 @@ function renderFidelityDebug(containerEl) {
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px;">
             <button type="button" class="md-btn ${existing && existing.verdict === "must_capture" ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-action="submit-verdict" data-item-kind="omitted_turn" data-item-id="${esc(t.raw_id)}" data-verdict="must_capture" data-note-id="${esc(noteId)}" data-project="${esc(ep.project||"")}" data-title="${esc(ep.title||"")}">漏记了，需补入</button>
             <button type="button" class="md-btn ${existing && existing.verdict === "safe_to_skip" ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-action="submit-verdict" data-item-kind="omitted_turn" data-item-id="${esc(t.raw_id)}" data-verdict="safe_to_skip" data-note-id="${esc(noteId)}" data-project="${esc(ep.project||"")}" data-title="${esc(ep.title||"")}">可忽略</button>
-            <input id="${noteId}" class="note-in" type="text" value="${esc(existing ? existing.note : "")}" placeholder="备注归属个人记忆或项目档案" />
+            <input id="${esc(noteId)}" class="note-in" type="text" value="${esc(existing ? existing.note : "")}" placeholder="备注归属个人记忆或项目档案" />
           </div>
         </div>`;
       }).join("") || `<div style="font-size:12.5px;color:var(--green);margin-top:6px;">无高信号遗漏</div>`;
@@ -423,17 +477,24 @@ function renderFidelityDebug(containerEl) {
 }
 
 async function submitVerdict(kind, id, verdict, noteId, project, summary) {
-  const note = document.getElementById(noteId)?.value || "";
-  await fetch("/api/debug/adjudicate", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ target_kind: kind, target_id: id, verdict, note, project: project || null, snapshot_summary: summary }),
-  });
-  await reloadAll(false);
-  if (STATE.tab === "debug" && STATE.debugSub === "memory") {
-    renderFidelityDebug();
+  const safeNoteId = _safeDebugDomId(noteId);
+  const noteEl = (noteId ? document.getElementById(noteId) : null)
+    || (safeNoteId && safeNoteId !== noteId ? document.getElementById(safeNoteId) : null);
+  const note = noteEl ? noteEl.value || "" : "";
+  try {
+    await _safeDebugFetchJson("/api/debug/adjudicate", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ target_kind: kind, target_id: id, verdict, note, project: project || null, snapshot_summary: summary }),
+    });
+    await reloadAll(false);
+    if (STATE.tab === "debug" && STATE.debugSub === "memory") {
+      renderFidelityDebug();
+    }
+    showToast(`已保存人工裁决：${_fmtDebugVerdict(verdict)}`);
+  } catch (err) {
+    showToast("保存裁决失败：" + _debugErrMsg(err, "保存裁决失败"));
   }
-  showToast(`已保存人工裁决：${_fmtDebugVerdict(verdict)}`);
 }
 
 // ==================== View 4: Project Profiles ====================
@@ -626,16 +687,27 @@ async function runDebugQuery() {
   const selEl = document.getElementById("qProject");
   const projectVal = selEl ? selEl.value : (STATE.debugQueryProject ?? STATE.project ?? "");
   STATE.debugQueryProject = projectVal || "";
+  const seq = ++_debugQuerySeq;
+  if (_debugQueryAbortCtrl) {
+    try { _debugQueryAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _debugQueryAbortCtrl = ctrl;
   try {
     const res = await _safeDebugFetchJson("/api/debug/query", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({ query, project: projectVal || null, max_tokens: 2500, limit: 10 }),
+      ...(ctrl ? { signal: ctrl.signal } : {}),
     });
+    if (seq !== _debugQuerySeq) return;
     STATE.lastQuery = res;
     renderQuery();
   } catch (err) {
-    showToast("检索失败：" + String(err.message || err));
+    if ((err && err.name === "AbortError") || seq !== _debugQuerySeq) return;
+    showToast("检索失败：" + _debugErrMsg(err, "检索失败"));
+  } finally {
+    if (_debugQueryAbortCtrl === ctrl) _debugQueryAbortCtrl = null;
   }
 }
 
@@ -643,23 +715,27 @@ async function saveQueryRating(rating) {
   if (!STATE.lastQuery) return;
   const pack = STATE.lastQuery.pack || {};
   const note = document.getElementById("qNote")?.value || "";
-  await fetch("/api/debug/query-feedback", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      query: STATE.lastQuery.query,
-      project: STATE.lastQuery.project,
-      rating,
-      expected_note: note,
-      returned_decision_ids: (pack.active_decisions || []).map(x => x.id),
-      returned_memory_ids: (pack.memories || []).map(x => x.id),
-      returned_raw_ids: (pack.raw_evidence || []).map(x => x.id),
-      latency_ms: STATE.lastQuery.latency_ms,
-      approx_tokens: pack.approx_tokens,
-    }),
-  });
-  await reloadAll(false);
-  showToast("已保存到 eval/human_queries.jsonl");
+  try {
+    await _safeDebugFetchJson("/api/debug/query-feedback", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        query: STATE.lastQuery.query,
+        project: STATE.lastQuery.project,
+        rating,
+        expected_note: note,
+        returned_decision_ids: (pack.active_decisions || []).map(x => x.id),
+        returned_memory_ids: (pack.memories || []).map(x => x.id),
+        returned_raw_ids: (pack.raw_evidence || []).map(x => x.id),
+        latency_ms: STATE.lastQuery.latency_ms,
+        approx_tokens: pack.approx_tokens,
+      }),
+    });
+    await reloadAll(false);
+    showToast("已保存到 eval/human_queries.jsonl");
+  } catch (err) {
+    showToast("保存评分失败：" + _debugErrMsg(err, "保存评分失败"));
+  }
 }
 
 // ==================== View 6: Benchmarks ====================

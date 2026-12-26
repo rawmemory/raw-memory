@@ -40,6 +40,85 @@ const MA_GROUP_BATCH_SIZE = 50;
 const MA_WINDOWING_TOTAL_THRESHOLD = 200;
 const MA_VISIBLE_EVIDENCE_CAP = 3;
 const MA_PRIMARY_PROJECT_PILLS = 5;
+const _MA_CACHE_MAX = 60;
+const _maProvCacheOrder = [];
+const _maFullTextCacheOrder = [];
+
+function _maErrMsg(err, fallback) {
+  if (err && err.detail) return String(err.detail);
+  if (err && err.message) return String(err.message);
+  return fallback || "请求失败";
+}
+
+async function _maFetchJson(url, opts) {
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? String(body.detail || body.error || body.message)
+      : "";
+    const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${detail}` : `HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    err.detail = detail;
+    err.body = body;
+    throw err;
+  }
+  return res.json();
+}
+
+function _maLruTouch(order, key) {
+  const k = String(key);
+  const idx = order.indexOf(k);
+  if (idx >= 0) order.splice(idx, 1);
+  order.push(k);
+}
+
+function _maLruGet(cacheObj, order, key) {
+  const k = String(key);
+  if (!cacheObj || !Object.prototype.hasOwnProperty.call(cacheObj, k)) return undefined;
+  _maLruTouch(order, k);
+  return cacheObj[k];
+}
+
+function _maLruSet(cacheObj, order, key, val) {
+  const k = String(key);
+  for (let i = order.length - 1; i >= 0; i--) {
+    if (!Object.prototype.hasOwnProperty.call(cacheObj, order[i])) {
+      order.splice(i, 1);
+    }
+  }
+  cacheObj[k] = val;
+  _maLruTouch(order, k);
+  while (order.length > _MA_CACHE_MAX) {
+    const oldest = order.shift();
+    if (oldest !== undefined) delete cacheObj[oldest];
+  }
+  const allKeys = Object.keys(cacheObj);
+  if (allKeys.length > _MA_CACHE_MAX) {
+    for (const ek of allKeys) {
+      if (Object.keys(cacheObj).length <= _MA_CACHE_MAX) break;
+      if (ek !== k) {
+        delete cacheObj[ek];
+        const oi = order.indexOf(ek);
+        if (oi >= 0) order.splice(oi, 1);
+      }
+    }
+  }
+}
+
+function _maClearProvCache() {
+  STATE.maProvenanceCache = {};
+  _maProvCacheOrder.length = 0;
+}
 
 const _MA_SVG = {
   search: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/></svg>`,
@@ -1132,14 +1211,15 @@ async function loadMemoryGraph(opts) {
     if (STATE.maRedactPreview) params.set("redact_preview", "true");
     if (STATE.maQuery && STATE.maQuery.trim()) params.set("q", STATE.maQuery.trim());
 
-    const res = await fetch("/api/memory/graph?" + params.toString());
-    if (!res.ok) {
-      if (res.status === 404 && mode === "ego") {
+    let data;
+    try {
+      data = await _maFetchJson("/api/memory/graph?" + params.toString());
+    } catch (err) {
+      if (err && err.status === 404 && mode === "ego") {
         throw new Error("当前隐私或筛选条件下该聚焦节点不可见，可切换为全局流查看");
       }
-      throw new Error(`HTTP ${res.status}`);
+      throw err;
     }
-    const data = await res.json();
     if (seq !== _maGraphReqSeq) return;
     if (data && Array.isArray(data.nodes)) {
       const atlasById = new Map(_maAllItemsFromAtlas(STATE.memAtlas).map((x) => [x.id, x]));
@@ -1621,9 +1701,7 @@ async function loadMoreMemoryAtlas() {
   renderMemory();
   try {
     const params = _maBuildAtlasQueryParams({ limit: pageLimit, offset: nextOffset });
-    const res = await fetch("/api/memory/atlas?" + params.toString());
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const pageData = await res.json();
+    const pageData = await _maFetchJson("/api/memory/atlas?" + params.toString());
     if (seq !== _maAtlasReqSeq) return;
     STATE.memAtlas = _maMergeAtlasPage(STATE.memAtlas, pageData);
     STATE.memLibrary = STATE.memAtlas;
@@ -1658,19 +1736,16 @@ async function loadMemoryLibrary(opts) {
   const shouldProbeMd = !STATE.maMdProbeDisabled || Boolean(opts && opts.reprobeMd);
   if (shouldProbeMd) {
     try {
-      const mdRes = await fetch("/api/v2/md-memory/index?include_archived=true");
+      const mdIdx = await _maFetchJson("/api/v2/md-memory/index?include_archived=true");
       if (seq !== _maAtlasReqSeq) return;
-      if (mdRes && mdRes.ok) {
-        const mdIdx = await mdRes.json();
-        if (seq !== _maAtlasReqSeq) return;
-        if (mdIdx && mdIdx.enabled === true) {
-          STATE.maMdProbeDisabled = false;
-          STATE.maMdOnly = true;
-          STATE.maMdIndex = mdIdx;
-          STATE.maMdError = "";
-          STATE.maMdLoading = false;
-          STATE.maLoading = false;
-          STATE.maLens = "markdown";
+      if (mdIdx && mdIdx.enabled === true) {
+        STATE.maMdProbeDisabled = false;
+        STATE.maMdOnly = true;
+        STATE.maMdIndex = mdIdx;
+        STATE.maMdError = "";
+        STATE.maMdLoading = false;
+        STATE.maLoading = false;
+        STATE.maLens = "markdown";
           STATE.maViewMode = "tree";
           _maSyncSidebarFromMdIndex(mdIdx);
           if (
@@ -1742,7 +1817,6 @@ async function loadMemoryLibrary(opts) {
         }
         // Valid non-enabled response: disable future probes for legacy sessions
         STATE.maMdProbeDisabled = true;
-      }
     } catch (_) {
       // Fall back to legacy atlas path if md-memory endpoint is unavailable or uninitialized.
     }
@@ -1771,9 +1845,7 @@ async function loadMemoryLibrary(opts) {
   if (STATE.tab === "memory" && !STATE.memAtlas) renderMemory();
   try {
     const params = _maBuildAtlasQueryParams({ limit: 500 });
-    const res = await fetch("/api/memory/atlas?" + params.toString());
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await _maFetchJson("/api/memory/atlas?" + params.toString());
     if (seq !== _maAtlasReqSeq) return;
     _maSearchReloading = false;
     STATE.memAtlas = data;
@@ -1885,7 +1957,10 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
   if (!targetId) return;
   const force = Boolean(opts && opts.force);
   const cacheKey = _maProvCacheKey(targetKind, targetId);
-  if (!force && STATE.maProvenanceCache[cacheKey]) {
+  if (!STATE.maProvenanceCache || typeof STATE.maProvenanceCache !== "object") {
+    STATE.maProvenanceCache = {};
+  }
+  if (!force && _maLruGet(STATE.maProvenanceCache, _maProvCacheOrder, cacheKey)) {
     STATE.maProvenanceLoading = false;
     STATE.maProvenanceError = "";
     renderMemory();
@@ -1904,11 +1979,12 @@ async function loadMemoryProvenance(targetKind, targetId, opts) {
       evidence_limit: "20",
     });
     if (STATE.maRedactPreview) params.set("redact_preview", "true");
-    const res = await fetch(`/api/memory/provenance/${encodeURIComponent(targetId)}?${params.toString()}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await _maFetchJson(`/api/memory/provenance/${encodeURIComponent(targetId)}?${params.toString()}`);
     if (seq !== _maProvReqSeq) return;
-    STATE.maProvenanceCache[cacheKey] = data;
+    if (!STATE.maProvenanceCache || typeof STATE.maProvenanceCache !== "object") {
+      STATE.maProvenanceCache = {};
+    }
+    _maLruSet(STATE.maProvenanceCache, _maProvCacheOrder, cacheKey, data);
     STATE.maProvenanceLoading = false;
     STATE.maProvenanceError = "";
     renderMemory();
@@ -3975,14 +4051,16 @@ async function _maSaveStudioEdit(id, artifactType) {
   STATE.maBusyAction = "save";
   renderMemory();
   try {
-    const res = await fetch("/api/timeline/memory/annotate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast(_maFormatApiError(d.detail || d.error, "保存失败"));
+    let d;
+    try {
+      d = await _maFetchJson("/api/timeline/memory/annotate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      const errBody = err && err.body && typeof err.body === "object" ? err.body : {};
+      showToast(_maFormatApiError(errBody.detail || errBody.error || (err && err.detail), "保存失败"));
       return;
     }
     STATE.maEditingId = null;
@@ -4017,28 +4095,30 @@ async function _maCreateStudioItem() {
   STATE.maBusyAction = "create";
   renderMemory();
   try {
-    const res = await fetch("/api/timeline/memory/create", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        target_type: targetType,
-        title,
-        body,
-        scope,
-        project: scope !== "project" ? null : (project || null),
-        privacy_tier: privacyTier,
-        tags: tagsRaw.split(/[,，\s]+/).map((s) => s.replace(/^#/, "").trim()).filter(Boolean),
-      }),
-    });
-    const d = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast(_maFormatApiError(d.detail || d.error, "创建失败"));
+    let d;
+    try {
+      d = await _maFetchJson("/api/timeline/memory/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_type: targetType,
+          title,
+          body,
+          scope,
+          project: scope !== "project" ? null : (project || null),
+          privacy_tier: privacyTier,
+          tags: tagsRaw.split(/[,，\s]+/).map((s) => s.replace(/^#/, "").trim()).filter(Boolean),
+        }),
+      });
+    } catch (err) {
+      const errBody = err && err.body && typeof err.body === "object" ? err.body : {};
+      showToast(_maFormatApiError(errBody.detail || errBody.error || (err && err.detail), "创建失败"));
       return;
     }
     STATE.maShowCompose = false;
     STATE.maComposeDraft = null;
     STATE.maSelectedProfileKey = null;
-    STATE.maProvenanceCache = {};
+    _maClearProvCache();
     const createdProj = (scope !== "global" && project) ? project : "";
     if (createdProj) {
       STATE.maLens = "projects";
@@ -4080,17 +4160,18 @@ async function _maCreateStudioItem() {
 
 async function _maTogglePrivacy(id, artifactType, currentTier) {
   const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
-  const res = await fetch("/api/timeline/memory/annotate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ artifact_type: artifactType, target_id: id, privacy_tier: nextTier }),
-  });
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    showToast(_maFormatApiError(errData.detail || errData.error, "切换可见性失败"));
+  try {
+    await _maFetchJson("/api/timeline/memory/annotate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ artifact_type: artifactType, target_id: id, privacy_tier: nextTier }),
+    });
+  } catch (err) {
+    const errBody = err && err.body && typeof err.body === "object" ? err.body : {};
+    showToast(_maFormatApiError(errBody.detail || errBody.error || (err && err.detail), "切换可见性失败"));
     return;
   }
-  STATE.maProvenanceCache = {};
+  _maClearProvCache();
   showToast(nextTier === "shareable" ? "已开启：AI 对话时将自动参考" : "已设为仅本机可见");
   await loadMemoryLibrary({ silent: true });
   _maSyncTodayAfterMutation();
@@ -4104,23 +4185,24 @@ async function _maSubmitFeedback(id, artifactType, verdict, note) {
     if (inp && typeof inp.focus === "function") inp.focus();
     return;
   }
-  const res = await fetch("/api/timeline/memory/feedback", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      artifact_type: artifactType,
-      target_id: id,
-      verdict,
-      note: cleanNote,
-      apply_action: true,
-    }),
-  });
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    showToast(_maFormatApiError(errData.detail || errData.error, "操作失败"));
+  try {
+    await _maFetchJson("/api/timeline/memory/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        artifact_type: artifactType,
+        target_id: id,
+        verdict,
+        note: cleanNote,
+        apply_action: true,
+      }),
+    });
+  } catch (err) {
+    const errBody = err && err.body && typeof err.body === "object" ? err.body : {};
+    showToast(_maFormatApiError(errBody.detail || errBody.error || (err && err.detail), "操作失败"));
     return;
   }
-  STATE.maProvenanceCache = {};
+  _maClearProvCache();
   if (STATE.maFeedbackOpen) delete STATE.maFeedbackOpen[id];
   const labels = {
     accurate: "已确认准确",
@@ -4139,30 +4221,33 @@ async function _maWakeItem(id, artifactType) {
   STATE.maWakingId = id;
   renderMemory();
   try {
-    let res = await fetch(`/api/memory/${encodeURIComponent(id)}/wake`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    if (res.status === 404 || res.status === 405) {
-      res = await fetch("/api/timeline/memory/restore", {
+    try {
+      await _maFetchJson(`/api/memory/${encodeURIComponent(id)}/wake`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ artifact_type: artifactType || _maInferKindFromId(id), target_id: id }),
+        body: JSON.stringify({}),
       });
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 405)) {
+        await _maFetchJson("/api/timeline/memory/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ artifact_type: artifactType || _maInferKindFromId(id), target_id: id }),
+        });
+      } else {
+        throw err;
+      }
     }
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      showToast(_maFormatApiError(errData.detail || errData.error, "恢复失败"));
-      return;
-    }
-    STATE.maProvenanceCache = {};
+    _maClearProvCache();
     if (STATE.maHistoryExpandedKey === `${artifactType}:${id}`) {
       STATE.maHistoryExpandedKey = null;
     }
     showToast("已恢复到活跃记忆");
     await loadMemoryLibrary({ silent: true });
     _maSyncTodayAfterMutation();
+  } catch (err) {
+    const errBody = err && err.body && typeof err.body === "object" ? err.body : {};
+    showToast(_maFormatApiError(errBody.detail || errBody.error || (err && err.detail), "恢复失败"));
   } finally {
     STATE.maWakingId = "";
     renderMemory();
@@ -4175,14 +4260,26 @@ async function _maRestoreItem(id, artifactType) {
 
 async function _maLoadRawFullText(rawId) {
   if (!rawId || STATE.maRedactPreview || STATE.maFullTextLoading[rawId]) return;
+  if (!STATE.maFullTextCache || typeof STATE.maFullTextCache !== "object") {
+    STATE.maFullTextCache = {};
+  }
+  const existing = _maLruGet(STATE.maFullTextCache, _maFullTextCacheOrder, rawId);
+  if (existing !== undefined) {
+    if (!STATE.maExpandedExcerpts) STATE.maExpandedExcerpts = {};
+    STATE.maExpandedExcerpts[rawId] = true;
+    renderMemory();
+    return;
+  }
   STATE.maFullTextLoading[rawId] = true;
   renderMemory();
   try {
-    const res = await fetch(`/api/channels/source/event/${encodeURIComponent(rawId)}/full`);
-    const data = await res.json().catch(() => ({}));
+    const data = await _maFetchJson(`/api/channels/source/event/${encodeURIComponent(rawId)}/full`);
     if (STATE.maRedactPreview) return;
-    if (res.ok && data && typeof data.text === "string") {
-      STATE.maFullTextCache[rawId] = data.text;
+    if (data && typeof data.text === "string") {
+      if (!STATE.maFullTextCache || typeof STATE.maFullTextCache !== "object") {
+        STATE.maFullTextCache = {};
+      }
+      _maLruSet(STATE.maFullTextCache, _maFullTextCacheOrder, rawId, data.text);
       if (!STATE.maExpandedExcerpts) STATE.maExpandedExcerpts = {};
       STATE.maExpandedExcerpts[rawId] = true;
     } else {
@@ -4336,13 +4433,25 @@ async function _maOpenProfileReview(btn, nextKey) {
   document.body.appendChild(modal);
   modal.showModal();
   try {
-    const response = await fetch(url + "?" + new URLSearchParams(proposal ? { key } : { kind, key }), { cache: "no-store" });
-    const data = await response.json();
+    let data = null;
+    let responseOk = true;
+    let responseStatus = 200;
+    try {
+      data = await _maFetchJson(url + "?" + new URLSearchParams(proposal ? { key } : { kind, key }), { cache: "no-store" });
+    } catch (err) {
+      if (!err || !err.status) throw err;
+      responseOk = false;
+      responseStatus = Number(err.status || 0);
+      data = (err.body && typeof err.body === "object")
+        ? err.body
+        : { detail: err.detail || "" };
+    }
     if (!modal.open) return;
-    const missing = proposal && data.reason === "missing";
-    const changed = missing || (proposal && data.reason === "changed");
+    const safeData = (data && typeof data === "object") ? data : {};
+    const missing = proposal && safeData.reason === "missing";
+    const changed = missing || (proposal && safeData.reason === "changed");
     const dropLabel = changed ? "移除旧记忆" : "放弃建议";
-    if (proposal && response.ok && data.fingerprint) {
+    if (proposal && responseOk && safeData.fingerprint) {
       discard.textContent = dropLabel;
       discard.hidden = false;
       discard.addEventListener("click", async () => {
@@ -4355,27 +4464,35 @@ async function _maOpenProfileReview(btn, nextKey) {
         saving = true;
         Array.from(form.elements).forEach((el) => { el.disabled = true; });
         try {
-          const res = await fetch(url, {
+          await _maFetchJson(url, {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ key, confirmed: false, dismiss: true, fingerprint: data.fingerprint }),
+            body: JSON.stringify({ key, confirmed: false, dismiss: true, fingerprint: safeData.fingerprint }),
           });
           modal.close();
-          showToast(res.ok
-            ? (changed ? "已移除旧记忆。" : "已放弃建议，原文仍保留。")
-            : "记忆已更新，请重新核对。");
+          showToast(changed ? "已移除旧记忆。" : "已放弃建议，原文仍保留。");
           await loadMemoryLibrary({ silent: true });
-          if (res.ok) _maSyncTodayAfterMutation();
-        } catch (_) {
+          _maSyncTodayAfterMutation();
+        } catch (err) {
           modal.close();
-          showToast("操作结果未确认，请重新打开记忆库查看。");
+          if (err && err.status > 0) {
+            showToast("记忆已更新，请重新核对。");
+            await loadMemoryLibrary({ silent: true });
+          } else {
+            showToast("操作结果未确认，请重新打开记忆库查看。");
+          }
         }
       });
     }
-    if (!response.ok || !data.can_confirm) {
-      area.textContent = data.message || data.detail || "档案已更新，请关闭后重新核对。";
-      if (response.status === 409) loadMemoryLibrary({ silent: true });
+    if (!responseOk || !safeData.can_confirm) {
+      area.textContent = safeData.message || safeData.detail || (
+        responseStatus >= 500
+          ? "未能加载当前原文，稍后可重新打开核对。"
+          : "档案已更新，请关闭后重新核对。"
+      );
+      if (responseStatus === 409) loadMemoryLibrary({ silent: true });
       return;
     }
+    data = safeData;
     area.innerHTML = `
       <p class="ma-review-help">${proposal
         ? (changed
@@ -4441,31 +4558,36 @@ async function _maOpenProfileReview(btn, nextKey) {
       Array.from(form.elements).forEach((el) => { el.disabled = true; });
       error.textContent = "";
       try {
-        const res = await fetch(url, {
+        await _maFetchJson(url, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...(proposal ? target : { kind }), key, confirmed: true, fingerprint: data.fingerprint, values }),
         });
-        if (!res.ok) {
-          const result = await res.json();
-          if (res.status === 403 || res.status === 409) {
+        modal.close();
+        showToast(proposal ? "记忆已确认，Agent 可以读取。" : "档案已保存，Agent 可以读取更新后的版本。");
+        await loadMemoryLibrary({ silent: true });
+        _maSyncTodayAfterMutation();
+      } catch (err) {
+        if (err && typeof err.status === "number" && err.status > 0) {
+          const result = (err.body && typeof err.body === "object") ? err.body : {};
+          const detailStr = typeof result.detail === "string"
+            ? result.detail
+            : (typeof err.detail === "string" && err.detail ? err.detail : "");
+          if (err.status === 403 || err.status === 409) {
             modal.classList.remove("ma-review-open");
-            area.textContent = result.detail || "原文已变化，请重新核对。";
+            area.textContent = detailStr || "原文已变化，请重新核对。";
             consentBox.hidden = true;
             consentBox.innerHTML = "";
             send.hidden = true;
             if (discard) discard.hidden = true;
             loadMemoryLibrary({ silent: true });
+          } else if (err.status >= 500) {
+            error.textContent = detailStr || "服务暂时不可用，请稍后重试。";
           } else {
-            error.textContent = typeof result.detail === "string" ? result.detail : "请检查各项内容。";
+            error.textContent = detailStr || "请检查各项内容。";
           }
-          return;
+        } else {
+          error.textContent = "保存结果未确认，请重新打开核对。";
         }
-        modal.close();
-        showToast(proposal ? "记忆已确认，Agent 可以读取。" : "档案已保存，Agent 可以读取更新后的版本。");
-        await loadMemoryLibrary({ silent: true });
-        _maSyncTodayAfterMutation();
-      } catch (_) {
-        error.textContent = "保存结果未确认，请重新打开核对。";
       } finally {
         saving = false;
         Array.from(form.elements).forEach((el) => { el.disabled = false; });
@@ -5491,11 +5613,9 @@ function _maScheduleMdBodySearch(rawQuery) {
   const seq = ++_maMdSearchSeq;
   _maMdSearchTimer = setTimeout(async () => {
     try {
-      const res = await fetch(
+      const data = await _maFetchJson(
         `/api/v2/md-memory/cards?q=${encodeURIComponent(q)}&include_archived=true&limit=100`,
       );
-      if (!res.ok || seq !== _maMdSearchSeq) return;
-      const data = await res.json();
       if (seq !== _maMdSearchSeq || String(STATE.maQuery || "").trim() !== q) return;
       STATE.maMdSearchHits = new Set((data.items || []).map((it) => String(it.rel_path || "")));
       renderMemory();
@@ -5508,9 +5628,7 @@ async function _maLoadMdIndex(opts = {}) {
   STATE.maMdError = "";
   if (!opts.silent) renderMemory();
   try {
-    const res = await fetch("/api/v2/md-memory/index?include_archived=true");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    STATE.maMdIndex = await res.json();
+    STATE.maMdIndex = await _maFetchJson("/api/v2/md-memory/index?include_archived=true");
     STATE.maMdError = "";
     if (STATE.maMdIndex && STATE.maMdIndex.enabled) {
       STATE.maMdProbeDisabled = false;
@@ -5546,14 +5664,12 @@ async function _maLoadMdCard(relPath, opts) {
     renderMemory();
   }
   try {
-    const res = await fetch(`/api/v2/md-memory/card?path=${encodeURIComponent(relPath)}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await _maFetchJson(`/api/v2/md-memory/card?path=${encodeURIComponent(relPath)}`);
     if (seq !== _maMdCardReqSeq || STATE.maMdSelectedPath !== relPath) return;
     STATE.maMdCardDetail = data;
   } catch (err) {
     if (seq !== _maMdCardReqSeq || STATE.maMdSelectedPath !== relPath) return;
-    STATE.maMdCardDetail = { error: String((err && err.message) || err || "读取卡片失败") };
+    STATE.maMdCardDetail = { error: _maErrMsg(err, "读取卡片失败") };
   } finally {
     if (seq === _maMdCardReqSeq) {
       STATE.maMdCardLoading = false;
@@ -5564,34 +5680,28 @@ async function _maLoadMdCard(relPath, opts) {
 
 async function _maRevealMdPath(relPath, mode = "finder") {
   try {
-    const res = await fetch("/api/v2/md-memory/reveal", {
+    await _maFetchJson("/api/v2/md-memory/reveal", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ rel_path: relPath || null, mode }),
     });
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      throw new Error(d.detail || `HTTP ${res.status}`);
-    }
     if (typeof showToast === "function") {
       showToast(mode === "editor" ? "已在默认编辑器打开文件" : "已在 Finder 中显示");
     }
   } catch (err) {
-    if (typeof showToast === "function") showToast(`打开失败：${err.message || err}`);
+    if (typeof showToast === "function") showToast(`打开失败：${_maErrMsg(err, "打开失败")}`);
   }
 }
 
 async function _maReindexMdMemory() {
   try {
-    const res = await fetch("/api/v2/md-memory/reindex", { method: "POST" });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const data = await _maFetchJson("/api/v2/md-memory/reindex", { method: "POST" });
     if (typeof showToast === "function") {
       showToast(`已重建 MEMORY.md（${data.memory_md_lines || 0} 行）`);
     }
     await _maLoadMdIndex({ silent: true });
   } catch (err) {
-    if (typeof showToast === "function") showToast(`重建失败：${err.message || err}`);
+    if (typeof showToast === "function") showToast(`重建失败：${_maErrMsg(err, "重建失败")}`);
   }
 }
 
@@ -5608,7 +5718,7 @@ async function _maSaveMdCardEdit() {
     return;
   }
   try {
-    const res = await fetch("/api/v2/md-memory/card", {
+    await _maFetchJson("/api/v2/md-memory/card", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -5619,15 +5729,6 @@ async function _maSaveMdCardEdit() {
         expected_sha256: detail.card.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (res.status === 409) {
-      STATE.maMdEditDraft = { title, body };
-      STATE.maMdEditTab = "edit";
-      STATE.maMdConflictMsg = "磁盘上的文件已被外部编辑器修改，请复制当前草稿或点击「重新加载最新版」后再保存。";
-      renderMemory();
-      return;
-    }
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     STATE.maMdEditing = false;
     STATE.maMdEditDraft = null;
     STATE.maMdEditTab = "edit";
@@ -5636,7 +5737,14 @@ async function _maSaveMdCardEdit() {
     await _maLoadMdIndex({ silent: true });
     _maSyncTodayAfterMutation();
   } catch (err) {
-    if (typeof showToast === "function") showToast(`保存失败：${err.message || err}`);
+    if (err && err.status === 409) {
+      STATE.maMdEditDraft = { title, body };
+      STATE.maMdEditTab = "edit";
+      STATE.maMdConflictMsg = "磁盘上的文件已被外部编辑器修改，请复制当前草稿或点击「重新加载最新版」后再保存。";
+      renderMemory();
+      return;
+    }
+    if (typeof showToast === "function") showToast(`保存失败：${_maErrMsg(err, "保存失败")}`);
   }
 }
 
@@ -5645,7 +5753,7 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
   if (!relPath || !detail || !detail.card || detail.card.rel_path !== relPath) return;
   const c = detail.card;
   try {
-    const res = await fetch("/api/v2/md-memory/card", {
+    const data = await _maFetchJson("/api/v2/md-memory/card", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -5657,8 +5765,6 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
         expected_sha256: c.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     if (data.card && data.card.rel_path) {
       STATE.maMdSelectedPath = data.card.rel_path;
     }
@@ -5668,7 +5774,7 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
     await _maLoadMdIndex({ silent: true });
     _maSyncTodayAfterMutation();
   } catch (err) {
-    if (typeof showToast === "function") showToast(`状态更新失败：${err.message || err}`);
+    if (typeof showToast === "function") showToast(`状态更新失败：${_maErrMsg(err, "状态更新失败")}`);
   }
 }
 
@@ -5687,13 +5793,11 @@ async function _maCreateMdCard() {
     return;
   }
   try {
-    const res = await fetch("/api/v2/md-memory/cards", {
+    const data = await _maFetchJson("/api/v2/md-memory/cards", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, body, kind, project }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     STATE.maMdShowCreate = false;
     STATE.maMdCreateDraft = null;
     STATE.maMdCreateTab = "edit";
@@ -5702,7 +5806,7 @@ async function _maCreateMdCard() {
     await _maLoadMdIndex({ silent: true });
     _maSyncTodayAfterMutation();
   } catch (err) {
-    if (typeof showToast === "function") showToast(`创建失败：${err.message || err}`);
+    if (typeof showToast === "function") showToast(`创建失败：${_maErrMsg(err, "创建失败")}`);
   }
 }
 
@@ -5710,7 +5814,7 @@ async function _maArchiveMdCard(relPath) {
   const detail = STATE.maMdCardDetail;
   if (!relPath || !detail || !detail.card) return;
   try {
-    const res = await fetch("/api/v2/md-memory/card/archive", {
+    const data = await _maFetchJson("/api/v2/md-memory/card/archive", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -5719,14 +5823,12 @@ async function _maArchiveMdCard(relPath) {
         expected_sha256: detail.card.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     STATE.maMdSelectedPath = (data.card && data.card.rel_path) || "MEMORY.md";
     if (typeof showToast === "function") showToast("已移入 archive/ 归档");
     await _maLoadMdIndex({ silent: true });
     _maSyncTodayAfterMutation();
   } catch (err) {
-    if (typeof showToast === "function") showToast(`归档失败：${err.message || err}`);
+    if (typeof showToast === "function") showToast(`归档失败：${_maErrMsg(err, "归档失败")}`);
   }
 }
 
@@ -5734,7 +5836,7 @@ async function _maDeleteMdCard(relPath) {
   const detail = STATE.maMdCardDetail;
   if (!relPath || !detail || !detail.card) return;
   try {
-    const res = await fetch("/api/v2/md-memory/card", {
+    await _maFetchJson("/api/v2/md-memory/card", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -5742,15 +5844,13 @@ async function _maDeleteMdCard(relPath) {
         expected_sha256: detail.card.sha256,
       }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     STATE.maMdSelectedPath = "MEMORY.md";
     STATE.maMdCardDetail = null;
     if (typeof showToast === "function") showToast("已删除 Markdown 文件");
     await _maLoadMdIndex({ silent: true });
     _maSyncTodayAfterMutation();
   } catch (err) {
-    if (typeof showToast === "function") showToast(`删除失败：${err.message || err}`);
+    if (typeof showToast === "function") showToast(`删除失败：${_maErrMsg(err, "删除失败")}`);
   }
 }
 
