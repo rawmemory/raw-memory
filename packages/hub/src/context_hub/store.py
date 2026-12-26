@@ -13435,6 +13435,10 @@ class HubStore:
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
         capped = max(1, min(int(limit), 50))
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                from .md_lifecycle import LifecycleInventory
+
+                return LifecycleInventory(self, conn, now_val).conflicts(capped)
             m_cols = self._memory_columns(conn)
             mem_where = ["deleted = 0", "needs_review = 0"]
             mem_params: list[Any] = []
@@ -13459,6 +13463,11 @@ class HubStore:
             ).fetchall()
             decisions = [self._decision_dict(conn, r) for r in dec_rows]
 
+        return self._compare_conflict_candidates(memories, decisions, capped)
+
+    def _compare_conflict_candidates(
+        self, memories: list[dict[str, Any]], decisions: list[dict[str, Any]], capped: int,
+    ) -> list[dict[str, Any]]:
         norm_titles = [
             re.sub(r"[\s\-_:/·•]+", "", (m.get("title") or "").lower()) for m in memories
         ]
@@ -13664,6 +13673,12 @@ class HubStore:
         candidates: list[dict[str, Any]] = []
 
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                from .md_lifecycle import LifecycleInventory
+
+                return LifecycleInventory(self, conn, now_val).candidates(
+                    req_days, req_evs, include_promoted=include_promoted, limit=capped,
+                )
             m_cols = self._memory_columns(conn)
             where = [
                 "deleted = 0",
@@ -13743,6 +13758,8 @@ class HubStore:
         req_evs = max(1, int(min_evidence_count))
 
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                raise HubStoreError("请在记忆库中打开对应 Markdown 文件，核对并编辑类型。", 409)
             row = conn.execute(
                 "SELECT * FROM memories WHERE id = ? AND deleted = 0",
                 (memory_id,),
@@ -13958,6 +13975,12 @@ class HubStore:
         procedural_active: list[dict[str, Any]] = []
 
         with self._tx(False) as conn:
+            if self.markdown_authority:
+                from .md_lifecycle import LifecycleInventory
+
+                return LifecycleInventory(self, conn, now_val).summary(
+                    soon_cutoff, min_distinct_days, min_evidence_count,
+                )
             m_cols = self._memory_columns(conn)
             priv_clause = (
                 f"AND privacy_tier != 'local_only' AND needs_review=0 AND {evidence_sql('memory', at_ms=now_val)}"
@@ -14114,6 +14137,18 @@ class HubStore:
         respects `local_only` privacy boundaries and preserves 100% L0 raw evidence traceability.
         """
         now_val = now_ts_ms if now_ts_ms is not None else now_ms()
+        if self.markdown_authority:
+            # Files enforce expiration at read time. A sweep never edits owner files,
+            # auto-promotes a preference or appends changes from the retired SQL mirror.
+            return {
+                "ok": True, "dry_run": dry_run, "ttl_expired_ids": [], "unused_decayed_ids": [],
+                "procedural_promoted_ids": [], "dream_diffs": [],
+                **self.get_memory_lifecycle_summary(
+                    expiring_within_days=expiring_within_days, recent_days=recent_days,
+                    min_distinct_days=min_distinct_days, min_evidence_count=min_evidence_count,
+                    agent=not include_local_only, now_ts_ms=now_val,
+                ),
+            }
         ttl_expired = self.expire_ttl_memories(
             now_ts_ms=now_val,
             dry_run=dry_run,
@@ -14126,7 +14161,7 @@ class HubStore:
         )
 
         promoted_items: list[dict[str, Any]] = []
-        if auto_promote_procedural:
+        if auto_promote_procedural and not self.markdown_authority:
             candidates = self.detect_procedural_candidates(
                 min_distinct_days=min_distinct_days,
                 min_evidence_count=min_evidence_count,

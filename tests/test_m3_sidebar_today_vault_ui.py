@@ -1317,13 +1317,15 @@ def test_rec179_product_copy_dejargon_and_flat_lifecycle_drawer() -> None:
         "✓ 每日后台定时已生效",
         "记忆维护建议",
         "建议设为常驻记忆",
-        "多天被反复提及，开启后每次新开 AI 对话都会自动带上",
+        "多天被反复提及，可核对后设为常驻。",
+        "打开对应文件，核对内容和原文后可修改类型。",
         "设为常驻",
         "取消常驻",
-        "已常驻的记忆（每次新对话自动带给 AI）",
+        "已常驻的记忆",
         "已过期 / 久未用到",
         "恢复生效",
-        "所有记忆状态良好，暂无待处理建议。",
+        "暂无待处理建议。",
+        "重新加载维护建议",
     ):
         assert expected in today_src, f"Missing plain-Chinese copy {expected!r} in today.js"
 

@@ -511,6 +511,7 @@ const DREAM_CTRL_STATE = {
   pollVisHandler: null,
   lifecycle: null,
   lifecycleLoading: false,
+  lifecycleError: false,
   showLifecycle: false,
   lifecycleBusyId: "",
   draftEnabled: null,
@@ -518,20 +519,65 @@ const DREAM_CTRL_STATE = {
   dismissedConflictKeys: _loadDismissedDreamConflicts(),
 };
 
+function currentDreamLifecycle() {
+  const snapshot = DREAM_CTRL_STATE.lifecycle;
+  return STATE.maMdOnly && snapshot?.storage !== "markdown" ? null : snapshot;
+}
+
 async function loadDreamLifecycle(force) {
   if (DREAM_CTRL_STATE.lifecycleLoading) return;
-  if (DREAM_CTRL_STATE.lifecycle && !force) return;
+  if (currentDreamLifecycle() && !force) return;
   DREAM_CTRL_STATE.lifecycleLoading = true;
+  DREAM_CTRL_STATE.lifecycleError = false;
   try {
-    const res = await fetch("/api/v1/dream/lifecycle");
-    if (res.ok) {
-      DREAM_CTRL_STATE.lifecycle = await res.json();
-      renderDreamStatusSlot();
-    }
+    const res = await fetch("/api/v1/dream/lifecycle", { cache: "no-store" });
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    if (!data || (STATE.maMdOnly && data.storage !== "markdown")) throw new Error();
+    DREAM_CTRL_STATE.lifecycle = data;
   } catch (_) {
-    // Non-blocking: lifecycle drawer degrades quietly if unavailable.
+    DREAM_CTRL_STATE.lifecycle = null;
+    DREAM_CTRL_STATE.lifecycleError = true;
   } finally {
     DREAM_CTRL_STATE.lifecycleLoading = false;
+    renderDreamStatusSlot();
+  }
+}
+
+async function openDreamLifecycleFile(btn) {
+  const { memId, fileHash, filePath } = btn.dataset;
+  const snapshot = DREAM_CTRL_STATE.lifecycle;
+  const fromTab = STATE.tab;
+  if (!memId || !snapshot || snapshot.storage !== "markdown" || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/v2/md-memory/index?include_archived=true", { cache: "no-store" });
+    if (!res.ok) throw new Error();
+    const index = await res.json();
+    if (STATE.tab !== fromTab || snapshot !== DREAM_CTRL_STATE.lifecycle) return;
+    const hit = index.enabled && _maFlattenMdCards(index).find(c => c.id === memId);
+    if (!hit || !hit.agent_visible || hit.status !== "active" || hit.rel_path.startsWith("archive/")
+        || hit.sha256 !== fileHash || hit.rel_path !== filePath) {
+      showToast(!hit || !hit.agent_visible || hit.status !== "active"
+        ? "这份记忆已失效或不可用，请重新核对维护建议。"
+        : "文件已移动或更新，请重新核对维护建议。");
+      DREAM_CTRL_STATE.lifecycle = null;
+      await loadDreamLifecycle(true);
+      return;
+    }
+    if (_maMdDirty()) {
+      showToast("请先在记忆库保存或取消正在编辑的草稿。");
+      return;
+    }
+    STATE.maMdOnly = true;
+    STATE.maMdIndex = index;
+    STATE.maMdCardDetail = null;
+    STATE.maMdBrowsing = false;
+    navigateToMemoryItem(memId, hit.kind === "decision" ? "decision" : "memory");
+  } catch (_) {
+    if (STATE.tab === fromTab) showToast("暂时无法核对文件，请稍后重试。");
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -925,7 +971,8 @@ function _fmtDreamTs(ms) {
 }
 
 function renderDreamLifecycleSectionHtml() {
-  const lc = DREAM_CTRL_STATE.lifecycle;
+  const lc = currentDreamLifecycle();
+  const files = lc && lc.storage === "markdown";
   const counts = (lc && lc.counts) || {};
   const expSoon = (lc && lc.expiring_soon) || [];
   const expRecent = (lc && lc.expired_recent) || [];
@@ -942,16 +989,20 @@ function renderDreamLifecycleSectionHtml() {
   if (counts.expiring_soon) summaryParts.push(`即将到期 ${counts.expiring_soon}`);
   if (counts.expired_recent) summaryParts.push(`已归档 ${counts.expired_recent}`);
   if (visibleConflictCount) summaryParts.push(`冲突 ${visibleConflictCount}`);
-  if (counts.procedural_candidates) summaryParts.push(`建议常驻 ${counts.procedural_candidates}`);
-  if (counts.procedural_active) summaryParts.push(`常驻记忆 ${counts.procedural_active}`);
-  const summaryTxt = DREAM_CTRL_STATE.lifecycleLoading && !lc
-    ? "加载中…"
-    : (summaryParts.length ? summaryParts.join(" · ") : "状态良好");
+  if (counts.procedural_candidates) summaryParts.push(`${files ? "反复提及" : "建议常驻"} ${counts.procedural_candidates}`);
+  if (counts.procedural_active) summaryParts.push(`${files ? "工作流" : "常驻记忆"} ${counts.procedural_active}`);
+  const summaryTxt = DREAM_CTRL_STATE.lifecycleError ? "暂时无法加载"
+    : !lc ? "加载中…" : (summaryParts.length ? summaryParts.join(" · ") : "状态良好");
 
   let bodyHtml = "";
   if (DREAM_CTRL_STATE.showLifecycle) {
     const sections = [];
     const busyId = DREAM_CTRL_STATE.lifecycleBusyId;
+    const fileButton = (m, label = "打开文件") => `<button type="button"
+      class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-open-file"
+      aria-label="${esc(label + " · " + (m.title || "Markdown 记忆"))}"
+      data-mem-id="${esc(m.id || m.memory_id)}" data-file-hash="${esc(m.sha256)}"
+      data-file-path="${esc(m.rel_path)}">${esc(label)}</button>`;
 
     if (expSoon.length) {
       sections.push(`
@@ -964,8 +1015,8 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">剩余 ${Number(m.days_remaining || 0)} 天 · ${esc(_dreamProjectLabel(m.project))}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
-                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>
+                ${files ? fileButton(m) : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-extend" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>延 7 天</button>
+                <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-clear-ttl" data-mem-id="${esc(m.id)}" ${busyId === m.id ? "disabled" : ""}>转长期</button>`}
               </div>
             </div>`).join("")}
         </div>`);
@@ -997,6 +1048,8 @@ function renderDreamLifecycleSectionHtml() {
             const itemB = c.item_b || {};
             const titleA = _homeHumanTitle(itemA.title || "", itemA.snippet || "");
             const titleB = _homeHumanTitle(itemB.title || "", itemB.snippet || "");
+            const matchingTitle = files && titleA === titleB && itemA.snippet && itemB.snippet;
+            const excerpt = item => String(item.snippet).replace(/\s+/g, " ").trim().slice(0, 28);
             const projLbl = _dreamProjectLabel(c.project);
             const cKey = _dreamConflictKey(c);
             const targetId = String(itemA.id || itemB.id || "");
@@ -1004,11 +1057,12 @@ function renderDreamLifecycleSectionHtml() {
             return `
             <div class="dc-lc-row" data-conflict-key="${esc(cKey)}">
               <div class="dc-lc-main">
-                <span class="dc-lc-name">${esc(titleA)} ↔ ${esc(titleB)}</span>
+                <span class="dc-lc-name">${matchingTitle ? esc(titleA) : esc(titleA) + " ↔ " + esc(titleB)}</span>
+                ${matchingTitle ? `<span class="dc-lc-meta">① ${esc(excerpt(itemA))}　② ${esc(excerpt(itemB))}</span>` : ""}
                 <span class="dc-lc-meta">${esc(c.reason || "存在潜在冲突")} · ${esc(projLbl)}</span>
               </div>
               <div class="dc-lc-acts">
-                ${targetId ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-inspect-conflict" data-mem-id="${esc(targetId)}" data-kind="${esc(targetKind)}" data-peer-title="${esc(titleB)}">查看</button>` : ""}
+                ${files ? fileButton(itemA, "第一条") + fileButton(itemB, "第二条") : targetId ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-inspect-conflict" data-mem-id="${esc(targetId)}" data-kind="${esc(targetKind)}" data-peer-title="${esc(titleB)}">查看</button>` : ""}
                 <button type="button" class="md-btn md-btn--text md-btn--compact" data-dc-action="lc-dismiss-conflict" data-conflict-key="${esc(cKey)}">忽略</button>
               </div>
             </div>`;
@@ -1019,8 +1073,8 @@ function renderDreamLifecycleSectionHtml() {
     if (procCands.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">建议设为常驻记忆</div>
-          <div class="dc-lc-hint">多天被反复提及，开启后每次新开 AI 对话都会自动带上</div>
+          <div class="dc-lc-group-title">${files ? "反复提及的偏好" : "建议设为常驻记忆"}</div>
+          <div class="dc-lc-hint">${files ? "打开对应文件，核对内容和原文后可修改类型。" : "多天被反复提及，可核对后设为常驻。"}</div>
           ${procCands.slice(0, 5).map((c) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
@@ -1028,7 +1082,7 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">跨 ${Number(c.distinct_days || 0)} 天出现 · 关联 ${Number(c.distinct_evidence_count || 0)} 条原文</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>设为常驻</button>
+                ${files ? fileButton(c) : `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-dc-action="lc-promote" data-mem-id="${esc(c.memory_id)}" ${busyId === c.memory_id ? "disabled" : ""}>设为常驻</button>`}
               </div>
             </div>`).join("")}
         </div>`);
@@ -1037,7 +1091,7 @@ function renderDreamLifecycleSectionHtml() {
     if (procActive.length) {
       sections.push(`
         <div class="dc-lc-group">
-          <div class="dc-lc-group-title">已常驻的记忆（每次新对话自动带给 AI）</div>
+          <div class="dc-lc-group-title">${files ? "工作流" : "已常驻的记忆"}</div>
           ${procActive.slice(0, 6).map((p) => `
             <div class="dc-lc-row">
               <div class="dc-lc-main">
@@ -1045,13 +1099,16 @@ function renderDreamLifecycleSectionHtml() {
                 <span class="dc-lc-meta">${esc(_dreamProjectLabel(p.project))}</span>
               </div>
               <div class="dc-lc-acts">
-                <button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>取消常驻</button>
+                ${files ? fileButton(p) : `<button type="button" class="md-btn md-btn--danger md-btn--compact" data-dc-action="lc-demote" data-mem-id="${esc(p.memory_id || p.id)}" ${busyId === (p.memory_id || p.id) ? "disabled" : ""}>取消常驻</button>`}
               </div>
             </div>`).join("")}
         </div>`);
     }
 
-    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : '<div class="dc-lc-empty">所有记忆状态良好，暂无待处理建议。</div>'}</div>`;
+    const empty = DREAM_CTRL_STATE.lifecycleError
+      ? '<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-dc-action="lc-retry">重新加载维护建议</button>'
+      : `<div class="dc-lc-empty">${lc ? "暂无待处理建议。" : "正在核对记忆…"}</div>`;
+    bodyHtml = `<div class="dc-lc-body">${sections.length ? sections.join("") : empty}</div>`;
   }
 
   const lcChevSvg = DREAM_CTRL_STATE.showLifecycle
@@ -1452,6 +1509,10 @@ function bindDreamStatusEvents(host) {
       DREAM_CTRL_STATE.showLifecycle = !DREAM_CTRL_STATE.showLifecycle;
       if (DREAM_CTRL_STATE.showLifecycle) loadDreamLifecycle(true);
       renderDreamStatusSlot();
+    } else if (act === "lc-open-file") {
+      openDreamLifecycleFile(btn);
+    } else if (act === "lc-retry") {
+      loadDreamLifecycle(true);
     } else if (act === "lc-extend") {
       extendDreamLifecycleMemory(btn.getAttribute("data-mem-id") || "", { extend_days: 7, restore: true });
     } else if (act === "lc-clear-ttl") {
@@ -4026,7 +4087,7 @@ function renderToday() {
   if (!DREAM_CTRL_STATE.loaded) {
     loadDreamControlStatus(false);
   }
-  if (!DREAM_CTRL_STATE.lifecycle) {
+  if (!currentDreamLifecycle()) {
     loadDreamLifecycle(false);
   }
   if (!FEED_DIFF_STATE.loaded) {
