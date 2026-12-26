@@ -3,10 +3,61 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from .markdown_sync import estimate_text_tokens
 from .project_resolver import ProjectResolver
+
+_USER_PROFILE_EN_RE = re.compile(
+    r"(?<![a-z0-9_])("
+    r"profile|preferences?|prefers?|habits?|bio|identity|persona|traits?|"
+    r"who\s+am\s+i|about\s+me|current\s+focus|working\s+on|"
+    r"my\s+(?:role|background|style|philosophy|values|principles?|focus|workflow|habits?|preferences?)|"
+    r"(?:communication|coding|writing|working)\s+style"
+    r")(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+_USER_PROFILE_ZH_CUES: tuple[str, ...] = (
+    "画像",
+    "偏好",
+    "我的习惯",
+    "按我习惯",
+    "个人习惯",
+    "我的风格",
+    "个人风格",
+    "我的原则",
+    "我的理念",
+    "我的定位",
+    "我的身份",
+    "我的背景",
+    "我是谁",
+    "关于我",
+    "个人简介",
+    "个人资料",
+    "工作重点",
+    "当前重点",
+    "最近在忙",
+    "价值观",
+    "审美",
+    "红线",
+    "口吻",
+    "语感",
+    "我喜欢",
+    "我反感",
+    "我排斥",
+)
+
+
+def query_targets_user_profile(query: str | None) -> bool:
+    """Return True when `query` asks about user identity, profile, preferences, style, or focus."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if _USER_PROFILE_EN_RE.search(q):
+        return True
+    return any(cue in q for cue in _USER_PROFILE_ZH_CUES)
 
 
 def approx_tokens(obj: Any) -> int:
@@ -39,11 +90,15 @@ def fit_profiles(
     normalized_project: str | None,
     resolver: ProjectResolver,
     budget: int,
+    *,
+    omit_user_profile: bool = False,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[str]]:
     """Reserve at least half the brief for answers. Never truncate persisted profiles."""
     user_profile_lines: list[str] = []
     project_profile_lines: list[str] = []
     profile_limit = budget // 2
+    if omit_user_profile:
+        user_profile = None
     if user_profile:
         traits, focus = [], []
         header = "## User Profile (Static & Active Dynamic Focus)"

@@ -13,13 +13,25 @@ DMG_VERSION="${RAW_MEMORY_DMG_VERSION:-0.5.0-beta.9}"
 BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-5009}"
 OUT_DIR="${RAW_MEMORY_APP_OUT_DIR:-${REPO_ROOT}/dist/deliverables/macos-app}"
 MAKE_DMG=0
+STANDALONE=0
 
 for arg in "$@"; do
   case "$arg" in
     --dmg) MAKE_DMG=1 ;;
+    --standalone) STANDALONE=1 ;;
     --out-dir=*) OUT_DIR="${arg#*=}" ;;
   esac
 done
+
+if [[ "$STANDALONE" -eq 1 ]]; then
+  if [[ "$(uname -m)" != "arm64" || "${SIGN_IDENTITY:--}" != "-" ]]; then
+    echo "Standalone preview requires Apple silicon and ad-hoc signing." >&2
+    exit 1
+  fi
+  APP_NAME="Raw Memory Preview"
+  BUNDLE_ID="app.rawmemory.desktop.preview"
+  OUT_DIR="${OUT_DIR}/standalone"
+fi
 
 echo "[RawMemoryApp] Building Swift release binary..."
 (cd "${APP_SRC_DIR}" && swift build -c release)
@@ -115,6 +127,16 @@ cat > "${CONTENTS}/Info.plist" <<EOF
 </plist>
 EOF
 
+if [[ "$STANDALONE" -eq 1 ]]; then
+  /usr/bin/plutil -insert RawMemoryEmbeddedEngine -bool YES "${CONTENTS}/Info.plist"
+  /usr/bin/strip -S "${MACOS_DIR}/${EXECUTABLE_NAME}"
+  (
+    cd "${REPO_ROOT}"
+    PYTHON="$(uv python find --no-project --system --managed-python 3.12)"
+    "$PYTHON" -IB "${SCRIPT_DIR}/bundle_runtime.py" "${APP_BUNDLE}"
+  )
+fi
+
 # Hardened-Runtime TCC entitlements (required so macOS tccd allows EventKit / AppleEvents)
 ENTITLEMENTS_PATH="${APP_SRC_DIR}/RawMemoryApp.entitlements"
 if [[ ! -f "${ENTITLEMENTS_PATH}" ]]; then
@@ -125,7 +147,12 @@ plutil -lint "${ENTITLEMENTS_PATH}" >/dev/null
 
 # Code signing: default to ad-hoc "-" unless SIGN_IDENTITY is explicitly set by release tooling
 IDENTITY="${SIGN_IDENTITY:--}"
-if [[ -n "${IDENTITY}" && "${IDENTITY}" != "-" ]]; then
+if [[ "${STANDALONE}" -eq 1 ]]; then
+  # Nested runtime binaries are already individually ad-hoc signed without entitlements by
+  # bundle_runtime.py; sign only the top-level .app bundle with entitlements (never --deep).
+  echo "[RawMemoryApp] Signing standalone preview ad-hoc (-) with entitlements"
+  codesign --force --entitlements "${ENTITLEMENTS_PATH}" --sign - "${APP_BUNDLE}"
+elif [[ -n "${IDENTITY}" && "${IDENTITY}" != "-" ]]; then
   echo "[RawMemoryApp] Signing with identity: ${IDENTITY}"
   codesign --force --deep --options runtime --entitlements "${ENTITLEMENTS_PATH}" --sign "${IDENTITY}" "${APP_BUNDLE}"
 else
@@ -139,11 +166,18 @@ if [[ "${EMBEDDED_ENTITLEMENTS}" != *"com.apple.security.personal-information.ca
   echo "[RawMemoryApp] ERROR: Signed bundle missing required calendar entitlement" >&2
   exit 1
 fi
+if [[ "${EMBEDDED_ENTITLEMENTS}" != *"com.apple.security.automation.apple-events"* ]]; then
+  echo "[RawMemoryApp] ERROR: Signed bundle missing required AppleEvents entitlement" >&2
+  exit 1
+fi
 echo "[RawMemoryApp] Built & verified: ${APP_BUNDLE}"
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
   ARCH="$(uname -m)"
   DMG_NAME="RawMemory-v${DMG_VERSION}-darwin-${ARCH}.dmg"
+  if [[ "$STANDALONE" -eq 1 ]]; then
+    DMG_NAME="RawMemory-Preview-${ARCH}.dmg"
+  fi
   DMG_PATH="${OUT_DIR}/${DMG_NAME}"
   STAGE_DIR="$(mktemp -d)"
   cp -R "${APP_BUNDLE}" "${STAGE_DIR}/"

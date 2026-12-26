@@ -34,12 +34,14 @@ from .frozen_bench import (
     compute_benchmark_diff,
     default_frozen_suite_path,
     default_personal_bench_path,
+    default_personal_bench_v2_path,
     evaluate_personal_golden_set,
     evaluate_rawmemory_bench,
     personal_aggregate,
     personal_gate_failures,
     render_frozen_markdown,
     render_personal_markdown,
+    scaffold_personal_bench_v2,
 )
 from .memory_judge import audit_curated_memory, render_memory_audit_markdown
 from .miner import default_eval_dir, mine_candidates
@@ -374,10 +376,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     pers_cmd.add_argument("--format", choices=("markdown", "json"), default="markdown")
     pers_cmd.add_argument("--aggregate-only", action="store_true", help="Only numeric JSON and fixed gate names, including for --out and --json-out")
-    pers_cmd.add_argument("--release-gate", action="store_true", help="Check nine channels, Vault, complete sensitive expansions and the 75%% baseline")
+    pers_cmd.add_argument("--release-gate", action="store_true", help="Check ten channels, Vault, complete sensitive expansions and the 75%% baseline")
     pers_cmd.add_argument("--min-pass-rate", type=float, help="Override the minimum pass rate (0..1)")
+    pers_cmd.add_argument("--embed-model", type=str, default=None, help="Optional active embedding model name for per-model semantic index health")
     pers_cmd.add_argument("--out", type=Path, default=None)
     pers_cmd.add_argument("--json-out", type=Path, default=None)
+
+    scaf_v2_cmd = sub.add_parser(
+        "bench-personal-scaffold-v2",
+        help="Read-only local scaffolder writing a 0600 Personal Golden Set v2 draft strictly outside Git (zero PII on stdout)",
+    )
+    scaf_v2_cmd.add_argument("--data-dir", type=Path, default=default_data_dir())
+    scaf_v2_cmd.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Private output JSON path outside Git (default: <data-dir>/eval/personal_bench_v2.json, mode 0600)",
+    )
+    scaf_v2_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing personal_bench_v2.json draft",
+    )
+    scaf_v2_cmd.add_argument(
+        "--embed-model",
+        type=str,
+        default=None,
+        help="Optional active embedding model name for per-model semantic coverage summary",
+    )
 
     e2e_cmd = sub.add_parser(
         "bench-e2e",
@@ -729,13 +755,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.min_pass_rate is not None and not 0 <= args.min_pass_rate <= 1:
             parser.error("--min-pass-rate must be between 0 and 1")
         bpath = args.bench or default_personal_bench_path(args.data_dir)
-        report = evaluate_personal_golden_set(
-            args.data_dir,
-            bench_path=bpath,
-            engine_label=args.engine_label,
-            surface=args.surface,
-            full_corpus_audit=args.full_corpus_audit,
-        )
+        eval_kwargs: dict[str, object] = {
+            "bench_path": bpath,
+            "engine_label": args.engine_label,
+            "surface": args.surface,
+            "full_corpus_audit": args.full_corpus_audit,
+        }
+        if args.embed_model is not None:
+            eval_kwargs["embed_model"] = args.embed_model
+        report = evaluate_personal_golden_set(args.data_dir, **eval_kwargs)  # type: ignore[arg-type]
         failures = personal_gate_failures(
             report, release=args.release_gate, min_pass_rate=args.min_pass_rate
         )
@@ -756,6 +784,21 @@ def main(argv: list[str] | None = None) -> int:
         if failures:
             sys.stderr.write("Personal benchmark failed " + ", ".join(failures) + "\n")
         return 1 if failures else 0
+
+    if args.command == "bench-personal-scaffold-v2":
+        target = args.out or default_personal_bench_v2_path(args.data_dir)
+        try:
+            result = scaffold_personal_bench_v2(
+                args.data_dir,
+                out_path=target,
+                overwrite=bool(args.force),
+                embed_model=args.embed_model,
+            )
+        except (ValueError, FileExistsError, FileNotFoundError, RuntimeError) as exc:
+            sys.stderr.write(f"bench-personal-scaffold-v2 failed: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(result["summary"], indent=2) + "\n")
+        return 0
 
     if args.command == "bench-e2e":
         ds_path = args.dataset or (

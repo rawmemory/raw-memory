@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let shouldAutoOpen = appState.shouldAutoOpenWorkbenchOnLaunch()
         NSApp.setActivationPolicy(shouldAutoOpen ? .regular : .accessory)
         installStandardEditMenuIfNeeded()
-        appState.bootstrap()
+        if !appState.showWelcome { appState.bootstrap() }
         if shouldAutoOpen {
             appState.requestOpenWorkbench()
         }
@@ -110,14 +110,14 @@ struct RawMemoryDesktopApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarView(state: delegate.appState)
+            LaunchSurface(state: delegate.appState, menu: true)
         } label: {
             MenuBarIconView(state: delegate.appState)
         }
         .menuBarExtraStyle(.window)
 
         Window("Raw Memory", id: "workbench") {
-            WorkbenchWindowView(state: delegate.appState)
+            LaunchSurface(state: delegate.appState, menu: false)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
@@ -144,6 +144,32 @@ struct RawMemoryDesktopApp: App {
             OfflineFeedbackWindowView(state: delegate.appState)
         }
         .windowResizability(.contentSize)
+    }
+}
+
+// Do not mount the normal menu or WebView until the user opens Workbench.
+// Both views start polling services on appearance.
+private struct LaunchSurface: View {
+    @ObservedObject var state: AppState
+    let menu: Bool
+
+    var body: some View {
+        if state.showWelcome {
+            if menu {
+                VStack(spacing: 12) {
+                    Button("Raw Memory") { state.requestOpenWorkbench() }
+                    Button(Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "退出" : "Quit") {
+                        NSApp.terminate(nil)
+                    }
+                }.padding()
+            } else {
+                StandaloneWelcomeView(state: state)
+            }
+        } else if menu {
+            MenuBarView(state: state)
+        } else {
+            WorkbenchWindowView(state: state)
+        }
     }
 }
 
