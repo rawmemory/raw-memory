@@ -145,14 +145,20 @@ class MarkdownCard:
         if not allow_local_only and self.privacy_tier not in {"shareable", "redacted"}:
             return False
         ref = today or _today_iso()
-        if not include_scheduled and (
-            (self.valid_at_ms is not None and self.valid_at_ms > now_ms())
-            or (self.as_of and _ISO_DATE_RE.match(self.as_of) and self.as_of > ref)
-        ):
-            return False
-        if not include_expired and self.expires_at_ms is not None and self.expires_at_ms <= now_ms():
-            return False
-        return include_expired or not _is_expired_date(self.expires_at, today=ref)
+        if not include_scheduled:
+            if self.valid_at_ms is not None:
+                if self.valid_at_ms > now_ms():
+                    return False
+            elif self.as_of and _ISO_DATE_RE.match(self.as_of) and self.as_of > ref:
+                return False
+        return include_expired or not self.expired(today=ref)
+
+    def expired(self, *, today: str | None = None) -> bool:
+        # Older mirrors printed a UTC day next to the precise receipt. Comparing
+        # both independently can expire the card early at local midnight.
+        if self.expires_at_ms is not None:
+            return self.expires_at_ms <= now_ms()
+        return _is_expired_date(self.expires_at, today=today)
 
     def current_focus(self) -> MarkdownCard | None:
         """Strip technical expiry annotations and elapsed items from retrieved profile text."""
@@ -1966,7 +1972,7 @@ class MarkdownMemoryStore:
                         errors.append(
                             f"Inactive card ({card.status}) left outside archive/: {card.rel_path}"
                         )
-                    if card.status == "active" and _is_expired_date(card.expires_at, today=today):
+                    if card.status == "active" and card.expired(today=today):
                         warnings.append(f"Expired active card pending cleanup: {card.rel_path}")
                 raw_txt = (self.root / card.rel_path).read_text(encoding="utf-8", errors="replace")
                 if detect_outbound_sensitive(raw_txt):
@@ -2251,13 +2257,14 @@ def _extract_markdown_section_bullets(body: str, heading: str) -> list[str]:
 
 
 def _ms_to_date(ms: Any) -> str:
+    """Render a Markdown display date on the same local calendar as _today_iso."""
     try:
         val = int(ms)
     except (TypeError, ValueError):
         return _today_iso()
     if val <= 0:
         return _today_iso()
-    return datetime.datetime.fromtimestamp(val / 1000.0, tz=datetime.UTC).date().isoformat()
+    return datetime.datetime.fromtimestamp(val / 1000.0).date().isoformat()
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -2398,12 +2405,6 @@ def migrate_sqlite_to_markdown_memory(
             ):
                 raise MarkdownConflictError("Ambiguous project scope in the original library")
         return slug
-
-    def card_date(milliseconds: int) -> str:
-        # Markdown date comparisons use the current local calendar.
-        if preserve_card_ids and milliseconds:
-            return datetime.datetime.fromtimestamp(milliseconds / 1000).date().isoformat()
-        return _ms_to_date(milliseconds)
 
     snapshot_ctx = (
         store.read_snapshot() if hasattr(store, "read_snapshot") else store._tx(False)
@@ -2609,7 +2610,7 @@ def migrate_sqlite_to_markdown_memory(
                 "topic": topic,
                 "statement": stmt,
                 "status": str(dr["status"] or "active"),
-                "as_of": card_date(dr["valid_at"] or dr["updated_at"]),
+                "as_of": _ms_to_date(dr["valid_at"] or dr["updated_at"]),
                 "valid_at_ms": dr["valid_at"],
                 "expires_at_ms": dr["invalid_at"] if dr["status"] == "active" else None,
                 "author": "owner" if str(dr["curated_by"] or "").casefold() in {"owner", "manual"} else "migrated",
@@ -2678,7 +2679,7 @@ def migrate_sqlite_to_markdown_memory(
             for t in (raw_tags if isinstance(raw_tags, list) else [])
             if t is not None and _sanitize_migrated_text(str(t))
         ]
-        exp_iso = card_date(mr["expires_at"]) if mr["expires_at"] else None
+        exp_iso = _ms_to_date(mr["expires_at"]) if mr["expires_at"] else None
         tier = str(mr["privacy_tier"] or "shareable").strip().lower()
         if tier not in {"shareable", "redacted"}:
             tier = "shareable"
@@ -2689,7 +2690,7 @@ def migrate_sqlite_to_markdown_memory(
             "kind": "workflow" if mr["kind"] == "procedure" else str(mr["kind"] or "fact").strip().lower(),
             "scope": scope,
             "project": proj_slug,
-            "as_of": card_date(mr["updated_at"] or mr["created_at"]),
+            "as_of": _ms_to_date(mr["updated_at"] or mr["created_at"]),
             "expires_at": exp_iso,
             "expires_at_ms": mr["expires_at"],
             "revision": mr["revision"],
@@ -2740,7 +2741,7 @@ def migrate_sqlite_to_markdown_memory(
                     deadlines.append(source_end)
             if deadlines:
                 record["expires_at_ms"] = min(deadlines)
-                record["expires_at"] = card_date(record["expires_at_ms"])
+                record["expires_at"] = _ms_to_date(record["expires_at_ms"])
         record_revisions = {record["id"]: record["revision"] for record in all_records}
         if len(record_revisions) != len(all_records):
             raise MarkdownConflictError("Duplicate card identifiers in the original library")

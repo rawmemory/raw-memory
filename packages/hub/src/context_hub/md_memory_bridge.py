@@ -51,7 +51,6 @@ from .md_memory import (
     _dedupe_norm,
     _extract_markdown_section_bullets,
     _format_bullet_body,
-    _is_expired_date,
     _is_local_only_card,
     _load_user_profile_from_conn,
     _manifest_entry_for_card,
@@ -691,7 +690,7 @@ def load_active_markdown_cards(
     for c in cards:
         if c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status != "active":
             continue
-        if _is_expired_date(c.expires_at):
+        if c.expired():
             continue
         if kind_set is not None and c.kind not in kind_set:
             continue
@@ -714,14 +713,17 @@ def _markdown_inventory_items(
     for c in cards:
         entry = entries.get(c.rel_path, {})
         updated = _parse_iso_to_ms(c.updated_at) or _parse_iso_to_ms(c.as_of) or 0
-        created = c.valid_at_ms or _parse_iso_to_ms(c.as_of) or updated
+        created = c.valid_at_ms if c.valid_at_ms is not None else _parse_iso_to_ms(c.as_of) or updated
         manual = protected(c, entry)
         item = {
             **c.to_dict(), "updated_at": updated, "created_at": created,
             "revision": entry.get("revision") or entry.get("sqlite_revision") or 1,
             "curated_by": c.author, "needs_review": c.status == "needs_review",
             "manual_edited": manual, "origin": "manual" if manual else "curated",
-            "expires_at": c.expires_at_ms or _parse_iso_to_ms(c.expires_at),
+            "expires_at": (
+                c.expires_at_ms if c.expires_at_ms is not None
+                else _parse_iso_to_ms(c.expires_at, inclusive_date=True)
+            ),
             "trust_level": "user_direct" if manual else "curated_verified",
         }
         if for_agent:
@@ -1381,17 +1383,22 @@ def _map_sqlite_memory_kind(raw_kind: str | None) -> str:
 _BOLD_SPAN_RE = re.compile(r"\*\*(.+?)\*\*")
 
 
-def _parse_iso_to_ms(raw: str | None) -> int | None:
+def _parse_iso_to_ms(raw: str | None, *, inclusive_date: bool = False) -> int | None:
     s = (raw or "").strip()
     if not s:
         return None
     try:
         dt = datetime.datetime.fromisoformat(s)
-    except ValueError:
+        if len(s) == 10:
+            # Owner dates include the whole local day. Advance the calendar
+            # before converting to an instant, including on 23/25-hour days.
+            if inclusive_date:
+                dt += datetime.timedelta(days=1)
+        elif dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return int(dt.timestamp() * 1000)
+    except (ValueError, OverflowError, OSError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.UTC)
-    return int(dt.timestamp() * 1000)
 
 
 def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
