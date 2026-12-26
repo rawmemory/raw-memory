@@ -57,14 +57,19 @@ from .evidence_visibility import (
     visible_profiles,
     withheld_project_refs,
 )
-from .memory_layout import ACTIVE_DIRS
+from .memory_layout import (
+    ACTIVE_DIRS,
+    MANIFEST_FILENAME,
+    markdown_memory_unavailable,
+    memory_root_dir,
+    publishing_markdown_owner,
+)
 from .models import new_ulid, now_ms
 from .privacy import detect_outbound_sensitive, redact_sensitive_text
 from .project_resolver import normalize_project_slug
 from .tokenizer import extract_salient_query_units, normalize_text, score_query_salience
 
 MEMORY_TOC_MAX_LINES = 200
-MANIFEST_FILENAME = ".raw-memory-manifest.json"
 LOCK_FILENAME = ".md_memory.lock"
 MANIFEST_SCHEMA_VERSION = 1
 LAYOUT_VERSION = "plan-d-shallow"
@@ -720,7 +725,12 @@ class MarkdownMemoryStore:
     def lock_path(self) -> Path:
         return self.root / LOCK_FILENAME
 
+    def _offline(self) -> bool:
+        return self.root.name == "memory" and markdown_memory_unavailable(self.root.parent)
+
     def _ensure_layout(self) -> None:
+        if self._offline():
+            raise ValueError("Restore the original Markdown memory directory and its manifest first")
         if self.root.is_symlink():
             raise ValueError(f"Symlinked memory directory is forbidden: {self.root}")
         if self.root.exists() and not self.root.is_dir():
@@ -738,6 +748,8 @@ class MarkdownMemoryStore:
         if self.lock_path.is_symlink():
             raise ValueError(f"Symlinked memory lock file is forbidden: {self.lock_path}")
         with exclusive_file_lock(self.lock_path):
+            if self._offline():
+                raise ValueError("Markdown memory went offline while waiting for the writer lock")
             yield
 
     def _resolve_safe_rel(self, rel_path: str) -> tuple[str, Path]:
@@ -770,7 +782,7 @@ class MarkdownMemoryStore:
         """Load `.raw-memory-manifest.json` fail-closed (never silently reset corrupt JSON)."""
         if self.manifest_path.is_symlink():
             raise ValueError("Symlinked memory manifest is forbidden")
-        data, is_corrupt = read_json_dict_safe(self.manifest_path)
+        data, is_corrupt = (None, False) if self._offline() else read_json_dict_safe(self.manifest_path)
         if is_corrupt:
             raise ValueError(
                 f"Corrupt memory manifest backed up beside {self.manifest_path}; inspect before mutating."
@@ -814,6 +826,8 @@ class MarkdownMemoryStore:
         return out
 
     def _save_manifest(self, manifest: dict[str, Any]) -> None:
+        if self._offline():
+            raise ValueError("Markdown memory is offline")
         if self.manifest_path.is_symlink():
             raise ValueError("Symlinked memory manifest is forbidden")
         manifest["schema_version"] = MANIFEST_SCHEMA_VERSION
@@ -822,7 +836,7 @@ class MarkdownMemoryStore:
         atomic_write_json(self.manifest_path, manifest, mode=0o600)
 
     def _iter_card_files(self, *, include_archived: bool = False) -> list[tuple[str, Path]]:
-        if not self.root.is_dir():
+        if self._offline() or not self.root.is_dir():
             return []
         subdirs = (*ACTIVE_DIRS, ARCHIVE_DIR) if include_archived else ACTIVE_DIRS
         found: list[tuple[str, Path]] = []
@@ -870,6 +884,8 @@ class MarkdownMemoryStore:
         return cards
 
     def get_card(self, card_id_or_path: str) -> MarkdownCard | None:
+        if self._offline():
+            return None
         key = (card_id_or_path or "").strip()
         if not key:
             return None
@@ -2284,6 +2300,9 @@ def migrate_sqlite_to_markdown_memory(
     )
     if target_dir.is_symlink():
         raise ValueError(f"Symlinked target directory is forbidden: {target_dir}")
+    owner_target = target_dir.resolve() == memory_root_dir(store.data_dir).resolve()
+    if owner_target and markdown_memory_unavailable(store.data_dir):
+        raise ValueError("Cannot migrate again while the active Markdown library is offline")
     if target_dir.exists() and not target_dir.is_dir():
         raise ValueError(f"Target memory path exists and is not a directory: {target_dir}")
 
@@ -2956,14 +2975,15 @@ def migrate_sqlite_to_markdown_memory(
                         shutil.move(str(backup_dir), str(target_dir))
                 raise
 
-        if force and target_dir.is_dir():
-            t_lock = target_dir / LOCK_FILENAME
-            if t_lock.is_symlink():
-                raise ValueError(f"Symlinked lock file inside target memory directory: {t_lock}")
-            with exclusive_file_lock(t_lock):
+        with publishing_markdown_owner(store.data_dir) if owner_target else contextlib.nullcontext():
+            if force and target_dir.is_dir():
+                t_lock = target_dir / LOCK_FILENAME
+                if t_lock.is_symlink():
+                    raise ValueError(f"Symlinked lock file inside target memory directory: {t_lock}")
+                with exclusive_file_lock(t_lock):
+                    _swap_into_place()
+            else:
                 _swap_into_place()
-        else:
-            _swap_into_place()
 
     return {
         **plan,

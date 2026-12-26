@@ -110,7 +110,7 @@ from .meeting_context import (
     is_meeting_candidate_row,
     is_meeting_source,
 )
-from .memory_layout import is_markdown_memory_active, memory_root_dir
+from .memory_layout import is_markdown_memory_active, memory_root_dir, register_managed_markdown
 from .models import (
     CollectorStatusIn,
     CurationBatchIn,
@@ -1071,9 +1071,11 @@ class HubStore:
     def _initialize_memory(self) -> None:
         """Initialize empty product stores. Never hide an existing legacy library."""
         if self.markdown_authority:
+            register_managed_markdown(self.data_dir)
             return
         with self._tx(True) as conn:
             if self.markdown_authority:
+                register_managed_markdown(self.data_dir)
                 return
             if any(conn.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone() for name in (
                 "memories", "decisions", "project_profiles", "user_profiles",
@@ -1084,6 +1086,7 @@ class HubStore:
 
             ms = MarkdownMemoryStore(memory_root_dir(self.data_dir))
             ms.reindex_toc()
+            register_managed_markdown(self.data_dir)
 
     @classmethod
     def _is_schema_and_bootstrap_current(

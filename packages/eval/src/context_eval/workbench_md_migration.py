@@ -16,7 +16,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from context_hub.md_memory import MarkdownConflictError, migrate_sqlite_to_markdown_memory
-from context_hub.memory_layout import is_markdown_memory_active, memory_root_dir
+from context_hub.memory_layout import (
+    is_markdown_memory_active,
+    markdown_memory_unavailable,
+    memory_root_dir,
+    publishing_markdown_owner,
+)
 from context_hub.store import HubStore
 
 _PREFIX = "/api/v2/md-memory/migration"
@@ -56,6 +61,8 @@ def _locations(store: HubStore, root: Path) -> tuple[tuple[int, int], tuple[int,
     if store.in_memory or store.read_only or Path(store.db_path) != db or db.is_symlink() or not db.is_file():
         raise _blocked("database_unavailable")
     target = memory_root_dir(root)
+    if markdown_memory_unavailable(root):
+        raise _blocked("memory_unavailable")
     if target.is_symlink() or (target.exists() and not target.is_dir()):
         raise _blocked("folder_conflict")
     if target.is_dir() and any(target.iterdir()):
@@ -90,7 +97,8 @@ def _publish(store: HubStore, root: Path, preview: _Preview) -> dict[str, Any]:
                 raise _blocked("preview_changed")
             try:
                 # rename on one volume refuses a nonempty destination, including late owner edits.
-                stage.rename(memory_root_dir(root))
+                with publishing_markdown_owner(root):
+                    stage.rename(memory_root_dir(root))
             except OSError:
                 if memory_root_dir(root).exists() or memory_root_dir(root).is_symlink():
                     raise _blocked("folder_conflict") from None
