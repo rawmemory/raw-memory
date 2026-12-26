@@ -4,6 +4,7 @@ import { canonicalizeUrl, isDomainBlocked, stableShortHash } from './sanitizer';
 import { feedAllowed, feedSite } from './feed_recipe';
 import { eligibleObjectUrl } from './object_policy';
 import { NavigationLeads } from './navigation';
+import { hasObservationScope } from './observation_privacy';
 import { DEFAULT_SETTINGS, type BrowserRawEvent, type ExtensionSettings } from './types';
 
 const leads = new NavigationLeads();
@@ -19,9 +20,11 @@ export function admissible(rawUrl: string, settings: ExtensionSettings) {
 
 export function mayDeliver(ev: BrowserRawEvent, settings: ExtensionSettings) {
   if (!admissible(ev.content.url, settings)) return false;
-  // Do not send a full-page fallback or legacy shareable excerpt on scoped sites.
-  if (feedSite(ev.content.url) && (ev.kind === 'page_read' || ev.kind === 'page_pin'
-      || (ev.kind === 'excerpt' && ev.privacy?.tier !== 'local_only'))) return false;
+  // Never allow a whole-page fallback or an unscoped legacy excerpt on a feed.
+  const site = feedSite(ev.content.url);
+  const page = ev.kind === 'page_read' || ev.kind === 'page_pin';
+  if (site && page) return false;
+  if (!page && (site || ev.kind !== 'excerpt') && !hasObservationScope(ev.privacy)) return false;
   switch (ev.kind) {
     case 'page_read':
       // Re-check the short-read policy on immediate delivery and offline retries.
@@ -29,9 +32,8 @@ export function mayDeliver(ev: BrowserRawEvent, settings: ExtensionSettings) {
         (settings.trackReading !== false && settings.minDwellMs === DEFAULT_SETTINGS.minDwellMs
           && eligibleObjectUrl(ev.content.url));
     case 'content_note': {
-      const site = feedSite(ev.content.url);
       const item = ev.context.item_url;
-      if (ev.privacy?.tier !== 'local_only' || ev.context.action !== 'note' ||
+      if (ev.context.action !== 'note' ||
           ev.context.action_source !== 'extension_command') return false;
       if (!site) return !item && ev.context.note_target !== 'post';
       return !!item && ev.context.note_target !== 'page' && feedAllowed(item, site)
@@ -137,7 +139,6 @@ export async function validateObservations(
       if (!registered?.some(b => b.document === sender.documentId && b.page === ev.context.page_ref &&
           b.path === stableShortHash(ev.content.url) && b.visit === ev.context.visit_id)) return false;
     }
-    ev.privacy = { tier: 'local_only' };
     await attributeTab(ev, sender.tab, sender.documentId, settings.browserLabel);
   }
   return true;

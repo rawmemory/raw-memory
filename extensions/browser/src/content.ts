@@ -22,6 +22,7 @@ import { FeedObserver, isFeedSelection } from './feed';
 import { ObjectObserver } from './object_observer';
 import { eligibleObjectUrl } from './object_policy';
 import { feedAllowed, feedSite } from './feed_recipe';
+import { excerptPrivacy } from './observation_privacy';
 import { EffectiveDwellTracker } from './dwell';
 import { buildActivity, captureContext, controlKind, newVisitId, pageRef, scrollProgress } from './page_evidence';
 import { estimateArticle, extractPageArticle, extractPageArticleAsync, isExcludedContentNode, isExcludedInteractionNode, isExcludedSelection } from './extractor';
@@ -538,6 +539,7 @@ function getSelectionContextSnippet(sel: Selection | null): string | undefined {
 }
 
 export function buildExcerptEvent(params: {
+  privacyTier?: ClipPrivacySetting;
   url: string;
   title: string;
   sessionKey: string;
@@ -557,6 +559,7 @@ export function buildExcerptEvent(params: {
     source: 'browser',
     kind: 'excerpt',
     t_start: params.excerpt.captured_at,
+    privacy: excerptPrivacy(params.privacyTier, !!feedSite(params.url)),
     t_end: params.excerpt.captured_at,
     actor: 'self',
     attention: Math.min(1, Number((params.attention + 0.2).toFixed(3))),
@@ -660,9 +663,7 @@ export function buildActiveClipEvent(params: {
       locator: normUrl,
     },
   };
-  if (params.privacyTier === 'local_only' || params.privacyTier === 'shareable') {
-    event.privacy = { tier: params.privacyTier };
-  }
+  event.privacy = excerptPrivacy(params.privacyTier, !!feedSite(params.url));
   return event;
 }
 
@@ -917,11 +918,11 @@ export async function clipActiveSelection(
     note,
     dwellMs: tracker.getDwellMs(),
     scrollDepth: tracker.getScrollDepth(),
-    privacyTier: feedSite(targetUrl) ? 'local_only' : settings.clipPrivacyTier || 'auto',
+    privacyTier: settings.clipPrivacyTier,
     reclipEpoch,
   });
 
-  // Manual clips have a separate privacy choice and can be undone. Never
+  // Manual clips can be undone independently. Never
   // copy them into the next automatic page payload.
   try {
     const resp = await pageRequest({ type: 'INGEST_EVENT', event });
@@ -966,11 +967,11 @@ function captureExcerpt(rawText: string, kind: 'selection' | 'copy'): void {
   if (excerpts.length > 20) excerpts = excerpts.slice(-20);
   // Preserve the observation even if the page closes before dwell or extraction fails.
   const event = buildExcerptEvent({
+    privacyTier: settings?.clipPrivacyTier === 'local_only' ? 'local_only' : undefined,
     url: currentUrl, title: document.title || currentUrl, sessionKey, seq: ++captureSeq,
     excerpt, dwellMs: tracker.getDwellMs(), scrollDepth: tracker.getScrollDepth(),
     attention: tracker.computeAttention(Date.now(), true),
   });
-  if (settings?.clipPrivacyTier === 'local_only' || feedSite(currentUrl)) event.privacy = { tier: 'local_only' };
   void pageRequest({ type: 'INGEST_EVENT', event }).catch(() => {});
   if (!captured && tracker.getDwellMs() >= 3000) void emitPageEvent({ force: true });
 }
@@ -991,7 +992,7 @@ async function emitPageEvent(opts: {
   reason?: string;
 }> {
   const { preview = false, force = false, pinned = false, note, allowUpgrade = false, syncOnly = false } = opts;
-  // Timeline views use individual, local-only items. Never archive the whole
+  // Timeline views use individual items. Never archive the whole
   // scroll buffer (including preloaded posts or private panes) as an article.
   if (feedSite(currentUrl)) return { ok: false, reason: 'scoped_feed' };
   if (incognito || !settings || !settings.enabled) {

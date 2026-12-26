@@ -1,3 +1,4 @@
+import { observationPrivacy } from './observation_privacy';
 import { captureContext, pageRef } from './page_evidence';
 import { canonicalizeUrl, isDomainBlocked } from './sanitizer';
 import type { BrowserRawEvent } from './types';
@@ -46,7 +47,7 @@ export class NavigationLeads {
         target_match: c.target === ref ? 'href' : 'expanded',
       },
       provenance: { connector: 'browser-mv3', locator: norm, source_id: 'mv3:' + visit + '#follow' },
-      privacy: { tier: 'local_only' },
+      privacy: observationPrivacy(),
     };
   }
 }

@@ -136,6 +136,45 @@ it('defers Vault status until expanded and returns from settings', async () => {
   expect(el('overview').hidden).toBe(false);
 });
 
+it.each(['auto', 'shareable'] as const)('explains connected assistants without another visibility layer for %s', async clipPrivacyTier => {
+  const { runtime } = await mount({ settings: { clipPrivacyTier } });
+  el('settingsBtn').click();
+  expect(document.getElementById('clipPrivacyTier')).toBeNull();
+  expect(el('legacyClipLimit').hidden).toBe(true);
+  expect(el('agentNotice').textContent).toMatch(/手动连接的本机助手.*模型提供商.*远程访问需另行授权/);
+  expect(el('settingsView').textContent).not.toMatch(/仅本机可见|内容仅存本机/);
+  el('saveBtn').click();
+  await settle();
+  expect(runtime.mock.calls.filter(([msg]) => msg.type === 'SAVE_CONFIG')).toEqual([]);
+});
+
+it('keeps older clip restrictions through cancel and unrelated edits until an explicit opt-in', async () => {
+  const { runtime } = await mount({ settings: { clipPrivacyTier: 'local_only' } });
+  el('settingsBtn').click();
+  expect(el('legacyClipLimit').hidden).toBe(false);
+  expect(el('legacyClipHint').textContent).toContain('历史和待补传的剪藏不变');
+  const approve = el('allowNewClips') as HTMLInputElement;
+  expect(approve.checked).toBe(false);
+  approve.click();
+  el('backBtn').click();
+  el('settingsBtn').click();
+  expect(approve.checked).toBe(false);
+  el('trackLinks').click();
+  el('saveBtn').click();
+  await settle();
+  el('settingsBtn').click();
+  expect(el('legacyClipLimit').hidden).toBe(false);
+  approve.click();
+  el('saveBtn').click();
+  await settle();
+  expect(runtime.mock.calls.filter(([msg]) => msg.type === 'SAVE_CONFIG')).toEqual([
+    [{ type: 'SAVE_CONFIG', patch: { trackLinks: false } }],
+    [{ type: 'SAVE_CONFIG', patch: { clipPrivacyTier: 'auto' } }],
+  ]);
+  el('settingsBtn').click();
+  expect(el('legacyClipLimit').hidden).toBe(true);
+});
+
 it('saves just the edited switch without resubmitting hidden credentials', async () => {
   const { runtime } = await mount({ settings: { ownerToken: 'fixture-owner', vaultExtensionToken: 'fixture-vault' } });
   el('settingsBtn').click();

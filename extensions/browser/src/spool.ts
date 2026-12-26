@@ -5,6 +5,7 @@
  */
 
 import { storeQueue } from './queue_storage';
+import { keepPriorRestriction } from './observation_privacy';
 import type { BrowserRawEvent } from './types';
 
 export interface KeyValueStorage {
@@ -159,14 +160,15 @@ export class EventSpool {
 
   // A direct POST may commit a newer revision of an already queued source.
   // Keep the queued copy intact and avoid a write for new or marked sources.
-  markPending(sourceId: string): Promise<void> {
+  markPending(sourceId: string): Promise<BrowserRawEvent['privacy']> {
     return this.update(async () => {
       this.provisional.delete(sourceId);
       const entries = await this.entries();
       const entry = entries.find(it => it.provenance.source_id === sourceId);
-      if (!entry || entry._needsReceipt) return;
+      if (!entry || entry._needsReceipt) return entry?.privacy;
       entry._needsReceipt = true;
       await this.storage.set(SPOOL_STORAGE_KEY, entries);
+      return entry.privacy;
     });
   }
 
@@ -193,7 +195,8 @@ export class EventSpool {
       if (before && (before.context.capture_seq ?? 0) > (event.context.capture_seq ?? 0)) continue;
       // An oversize upgrade must not evict the last deliverable revision.
       const needsReceipt = uncertain || before?._needsReceipt || this.sending?.ids.has(id);
-      const entry: Entry = needsReceipt ? { ...event, _needsReceipt: true } : event;
+      const next = keepPriorRestriction(event, before?.privacy);
+      const entry: Entry = needsReceipt ? { ...next, _needsReceipt: true } : next;
       if (sizeOf(entry) + 2 > this.maxBytes) {
         lost++;
         continue;

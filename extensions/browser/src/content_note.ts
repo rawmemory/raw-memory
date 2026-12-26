@@ -1,3 +1,4 @@
+import { observationPrivacy } from './observation_privacy';
 import { isExcludedContentNode, isExcludedInteractionNode, isExcludedSelection } from './extractor';
 import { feedItemUrl, isFeedSelection, readItem } from './feed';
 import { feedOwner } from './feed_controls';
@@ -109,7 +110,7 @@ export function buildContentNote(anchor: NoteAnchor | undefined, params: {
       content_observed_at_ms: now, word_count: size.han_chars + size.latin_words,
       truncated: truncated || clean.length > text.length, dwell_ms: Math.round(params.dwell), scroll_depth: params.depth,
     },
-    privacy: { tier: 'local_only' },
+    privacy: observationPrivacy(),
     provenance: { connector: 'browser-mv3', locator: url, source_id: parent + '#note-' + params.seq },
   };
 }

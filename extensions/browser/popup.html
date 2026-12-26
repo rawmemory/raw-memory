@@ -81,11 +81,16 @@
       </header>
       <div class="settings-scroll">
         <section class="surface group">
+          <p id="agentNotice">开启采集后，你手动连接的本机助手可以使用新记录。助手可能把检索到的内容发送给模型提供商。远程访问需另行授权。</p>
+          <div id="legacyClipLimit" hidden>
+            <label>允许本机助手使用今后的剪藏<input type="checkbox" id="allowNewClips" aria-describedby="legacyClipHint" /></label>
+            <p id="legacyClipHint">你在旧版中限制了剪藏的使用。勾选并保存即可解除这项限制。历史和待补传的剪藏不变。</p>
+          </div>
           <label>自动采集网页与摘录<input id="enabled" type="checkbox" /></label>
           <label>前台停留与阅读进度<input id="trackReading" type="checkbox" /></label>
           <label>关联链接来源<input id="trackLinks" type="checkbox" /></label>
           <label>通用内容与互动（实验）<input id="trackObjects" type="checkbox" /></label>
-          <p>记录可见片段、停留时间、互动和播放，仅本机可见。</p>
+          <p>记录可见片段、停留时间、互动和播放进度。</p>
           <div id="feedSettings" hidden>
             <label>信息流与互动<input id="trackFeed" type="checkbox" /></label>
             <p id="feedSites"></p>
@@ -95,19 +100,14 @@
             <option value="30000">30 秒 · 10 秒预览</option>
             <option value="60000">60 秒</option>
           </select></label>
-          <p>仅计前台停留。阅读进度、链接来源和信息流仅本机可见。网页与摘录沿用各自权限。</p>
+          <p>只计算网页在前台的停留时间。</p>
         </section>
         <div class="surface group">
           <details>
             <summary>更多采集选项</summary>
             <label>显示关联侧边栏<input id="sidebar" type="checkbox" /></label>
             <label>记录滚动、点击和提交<input id="recordActivity" type="checkbox" /></label>
-            <p>仅本机可见，不含按钮文字、输入内容或表单值。</p>
-            <label>主动剪藏权限<select id="clipPrivacyTier">
-              <option value="auto">沿用本机策略</option>
-              <option value="shareable">允许 Agent 召回</option>
-              <option value="local_only">仅本机可见</option>
-            </select></label>
+            <p>不采集按钮文字、输入内容或表单值。</p>
             <label>浏览器标注<select id="browserLabel"><option value="">仅识别内核</option></select></label>
             <p>仅标注当前配置。历史和书签同步由工作台管理。</p>
           </details>
@@ -119,7 +119,7 @@
               <button id="copyAiIdBtn">复制 ID</button>
             </div>
             <input id="aiExtensionId" readonly spellcheck="false" dir="ltr" />
-            <p>勾选并保存后，采集已打开会话中可见的提问和回复。内容仅存本机，未授权或离线时在浏览器中等待补传。</p>
+            <p>勾选并保存后，采集已打开会话中可见的提问和回复。工作台未授权或离线时，记录在浏览器中等待补传。</p>
             <div id="aiSites" role="group" aria-label="允许采集的 AI 站点">
               <label>ChatGPT<input type="checkbox" value="chatgpt" /></label>
               <label>Claude（含 Code 网页版）<input type="checkbox" value="claude-web" /></label>
@@ -131,7 +131,7 @@
               <label>腾讯元宝<input type="checkbox" value="yuanbao" /></label>
             </div>
             <label>保存已加载的图片预览<input type="checkbox" id="aiImages" /></label>
-            <p>仅对已勾选的站点和已授权的历史同步生效。图片可能含隐私信息。只在本机保存可读取的缩略图，无法读取时标记缺口。关闭后清除待传图片，已保存的记录保留。</p>
+            <p>仅对已勾选的站点和已授权的历史同步生效。图片可能含隐私信息。扩展保存可读取的缩略图，无法读取时标记缺口。关闭后清除待传图片，已保存的记录保留。</p>
             <p>取消勾选并保存会清空该站点的待传队列，已保存的记录保留。</p>
             <div class="line" id="aiQueueLine">
               <p id="aiQueueStatus" role="status"></p>
@@ -165,7 +165,7 @@
                 <button id="historyRetry" hidden>重试缺口与失败</button>
               </div>
               <div id="historySetup" hidden>
-                <p>扩展会在后台标签页逐个打开本账号的会话，内容仅存本机。首次同步可能需要几分钟或更久，可关闭弹窗。</p>
+                <p>扩展会在后台标签页逐个打开本账号的会话。首次同步可能需要几分钟或更久，可关闭弹窗。</p>
                 <p id="historyScopeHint" hidden></p>
                 <label>补查普通列表、归档和项目<input id="historyExtended" type="checkbox" aria-describedby="historyExtendedHint" /></label>
                 <p id="historyExtendedHint">额外查询本站列表、展开项目并打开归档管理页。将读取发现的旧会话，可能包含共享项目。不会更改归档状态。</p>

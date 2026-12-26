@@ -42,6 +42,7 @@ import { VaultPairingStore } from './vault_pairing';
 import { changeReader, hasReaderAccess, readerController } from './store/controller';
 import { activeReader, damaged, readerPopup, readerSettings, readerVisibility, WEB_ORIGINS } from './store/policy';
 import { feedSite } from './feed_recipe';
+import { keepPriorRestriction } from './observation_privacy';
 import { admissible, forgetTab, invalidateLeads, mayDeliver, noteLink, registerDocument, validateObservations } from './observations';
 
 const SETTINGS_KEY = 'context_hub_settings_v1';
@@ -277,14 +278,19 @@ function authHeaders(settings: ExtensionSettings): Record<string, string> {
   return headers;
 }
 
-async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch): Promise<boolean | null> {
+async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetch, checkScope = false) {
   const clean = baseUrl.trim().replace(/\/$/, '');
-  if (!isLocalHubUrl(clean)) return false;
+  if (!isLocalHubUrl(clean)) return null;
   try {
     const resp = await fetchFn(`${clean}/api/v2/health`, {
-      method: 'GET', redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(2500),
+      method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(2500),
     });
-    return resp.ok;
+    let deviceBound = false;
+    if (!__READER_STORE__ && checkScope && resp.ok && !resp.redirected) {
+      try { deviceBound = (await resp.json())?.device_bound_supported === true; }
+      catch { /* A legacy health response cannot authorize device-scoped delivery. */ }
+    }
+    return { ok: resp.ok, deviceBound };
   } catch {
     return null;
   }
@@ -292,7 +298,7 @@ async function checkEndpointHealth(baseUrl: string, fetchFn: typeof fetch = fetc
 
 async function resolveActiveHubUrl(settings: ExtensionSettings): Promise<string | null> {
   for (const endpoint of hubEndpoints(settings.hubUrl)) {
-    if (await checkEndpointHealth(endpoint)) return endpoint;
+    if ((await checkEndpointHealth(endpoint))?.ok) return endpoint;
   }
   return null;
 }
@@ -468,19 +474,46 @@ export async function postBatchToHub(
   events: BrowserRawEvent[],
   fetchFn: typeof fetch = fetch,
   delivery?: EventSpool | 'retry',
+  readCurrent?: () => Promise<ExtensionSettings>,
 ): Promise<BatchPostResult> {
   const endpoints = hubEndpoints(settings.hubUrl);
   if (!endpoints.length) return { ok: false, rejected: true, status: 'invalid_endpoint' };
   // A failed fetch cannot distinguish an offline machine from a lost
-  // acknowledgement. Probe only reversible user actions so a truly offline
-  // clip can still be undone locally, without adding requests to passive reads.
+  // acknowledgement. Probe reversible actions before marking their receipt.
+  // A second endpoint may be a different version. Never reuse a scope check.
   const reversible = delivery && events.some(event =>
     ['excerpt', 'content_note', 'page_pin'].includes(event.kind));
+  const scoped = !__READER_STORE__ && events.some(event => event.privacy?.device_bound === true);
   for (const base of endpoints) {
     if (!isLocalHubUrl(base)) continue;
-    if (reversible && (await checkEndpointHealth(base, fetchFn)) === null) continue;
+    const health = reversible || scoped ? await checkEndpointHealth(base, fetchFn, scoped) : undefined;
+    if (health === null) continue;
+    // Capture can be paused or an origin excluded while the probe is pending.
+    // Keep retries queued and don't send credentials to a stale endpoint.
+    if (!__READER_STORE__ && readCurrent && health) {
+      const current = await readCurrent();
+      if (current.hubUrl !== settings.hubUrl || current.ownerToken !== settings.ownerToken ||
+          !events.every(event => allowed(current, event))) {
+        return { ok: false, rejected: true, status: 'disabled' };
+      }
+    }
+    let outgoing = events;
     if (delivery && delivery !== 'retry') {
-      for (const event of events) await delivery.markPending(event.provenance.source_id);
+      outgoing = [];
+      for (const event of events) {
+        const prior = await delivery.markPending(event.provenance.source_id);
+        outgoing.push(keepPriorRestriction(event, prior));
+      }
+    }
+    if (scoped && !health?.deviceBound) {
+      // Restrict only the transport copy. A later retry may reach a newer Hub.
+      outgoing = outgoing.map(event => {
+        if (event.privacy?.device_bound !== true) return event;
+        const privacy = { ...event.privacy, locked: true };
+        if (privacy.tier !== 'redacted') privacy.tier = 'local_only';
+        delete privacy.device_bound;
+        return { ...event, privacy };
+      });
     }
     if (__READER_STORE__) {
       const current = await loadSettings();
@@ -494,7 +527,7 @@ export async function postBatchToHub(
     try {
       resp = await fetchFn(base + '/api/v2/events/batch', {
         method: 'POST', redirect: 'manual', credentials: 'omit', signal: AbortSignal.timeout(8000),
-        headers: authHeaders(settings), body: JSON.stringify({ events }),
+        headers: authHeaders(settings), body: JSON.stringify({ events: outgoing }),
       });
     } catch (error) {
       // An elapsed request can already have committed on the first Hub.
@@ -692,7 +725,7 @@ async function flushSpool(): Promise<{ sent: number; remaining: number }> {
     const latest = await loadSettings();
     if (__READER_STORE__ && (!settings.readerSession || latest.readerSession !== settings.readerSession)) return 'not_sent';
     if (!batch.every(ev => allowed(latest, ev))) return 'not_sent';
-    const result = await postBatchToHub(latest, batch, fetch, 'retry');
+    const result = await postBatchToHub(latest, batch, fetch, 'retry', loadSettings);
     if (result.ok) void confirmPageDeliveries(batch).catch(() => {});
     // Never report a tombstone as a confirmed snapshot.
     if (result.status === 'disabled' || result.status === 'invalid_endpoint') return 'not_sent';
@@ -824,7 +857,7 @@ export async function handleActiveSelectionClipCommand(
   });
   if (!allowed(settings, ev)) return;
   await attributeTab(ev, tab, undefined, settings.browserLabel);
-  const postRes = await postBatchToHub(settings, [ev], fetch, spool);
+  const postRes = await postBatchToHub(settings, [ev], fetch, spool, loadSettings);
   if (postRes.rejected) return flashClipBadge(tab.id, false);
   if (!postRes.ok) {
     const receipt = await queueBatch([ev], settings, needsDeletionReceipt(postRes)).catch(() => undefined);
@@ -1452,12 +1485,17 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
           sendResponse({ ok: false, reason: 'url_mismatch' });
           return;
         }
+        // A document still open across an upgrade can have stale settings.
+        if (!__READER_STORE__ && settings.clipPrivacyTier === 'local_only' &&
+            (ev.kind === 'excerpt' || ev.kind === 'page_pin' ||
+              (ev.kind === 'page_read' && ev.context.curation_tier === 'auto_curated')) &&
+            ev.privacy?.tier !== 'redacted') ev.privacy = { tier: 'local_only' };
         if (!allowed(settings, ev)) {
           sendResponse({ ok: false, reason: 'blocked_domain' });
           return;
         }
         await attributeTab(ev, sender.tab!, sender.documentId, settings.browserLabel);
-        const postRes = await postBatchToHub(settings, [ev], fetch, spool);
+        const postRes = await postBatchToHub(settings, [ev], fetch, spool, loadSettings);
         if (postRes.rejected) {
           sendResponse({ ok: false, reason: postRes.status });
           return;

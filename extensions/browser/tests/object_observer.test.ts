@@ -237,7 +237,7 @@ describe('foreground object lifecycle', () => {
     expect(action.content.text).toBe('');
     expect(results()).toEqual([['like', 'ui_transition']]);
     for (const ev of emitted) {
-      expect(ev.privacy?.tier).toBe('local_only');
+      expect(ev.privacy).toEqual({ tier: 'shareable', device_bound: true, locked: true });
       const on = { ...DEFAULT_SETTINGS, trackObjects: true };
       expect(mayDeliver(ev, DEFAULT_SETTINGS)).toBe(false);
       expect(mayDeliver(ev, on)).toBe(true);
