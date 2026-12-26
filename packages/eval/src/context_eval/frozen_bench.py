@@ -26,6 +26,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from context_hub.agent_catalog import catalog_entries, is_vault_lookup
 from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir
 from context_hub.context_brief import brief_text, build_brief
 from context_hub.conversation_signals import OCRWindow, project_reply
@@ -2407,6 +2408,53 @@ def _extract_payload_eval_view(
     }
 
 
+def _vault_catalog_hit(store: HubStore, case: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """Match returned pointers against live typed receipts, never against free text."""
+    query = str(case.get("query") or "")
+    rows = payload.get("raw_evidence")
+    if (
+        payload.get("vault_catalog_only") is not True
+        or not is_vault_lookup(query)
+        or not isinstance(rows, list)
+        or not rows
+    ):
+        return False
+
+    targets = case.get("evidence_ids", [])
+    if not isinstance(targets, list) or not all(isinstance(eid, str) and eid for eid in targets):
+        return False
+    # Reuse the safe projection and request filters. No titles, values, or labels
+    # from the original records are fetched or added to the benchmark report.
+    project = store.project_resolver.resolve_scope(case.get("project") or None)
+    with store._tx(False) as conn:
+        eligible = {
+            item["id"]: item
+            for item in catalog_entries(conn, query=query, project=project)
+        }
+
+    # Under a tight MCP budget a duplicate snippet may survive only in the
+    # rendered catalog. Still require the corresponding structured receipt ID.
+    lines = set(str(payload.get("rendered_markdown") or "").splitlines())
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("source") != "vault":
+            return False
+        eid = row.get("id")
+        if not isinstance(eid, str) or eid not in eligible:
+            return False
+        expected = eligible[eid]
+        if any(row[key] != expected[key] for key in ("kind", "privacy_tier") if key in row):
+            return False
+        pointer = expected["snippet"]
+        if "snippet" in row:
+            if row["snippet"] != pointer:
+                return False
+        elif f"- {expected['title'].removeprefix('Vault · ')} · {pointer}" not in lines:
+            continue
+        seen.add(eid)
+    return bool(seen) and seen.issuperset(targets)
+
+
 def _classify_personal_failure(
     store: HubStore,
     *,
@@ -3426,10 +3474,7 @@ def evaluate_personal_golden_set(
                     vault_cases_total += 1
                     if passed:
                         vault_cases_passed += 1
-                    raw_items = view["raw_items"]
-                    if any(
-                        isinstance(r, dict) and r.get("source") == "vault" for r in raw_items
-                    ) or "vrec_" in eval_low:
+                    if _vault_catalog_hit(store, case, resp):
                         vault_catalog_hits += 1
                     if forbidden_hits or case_secret_hit:
                         vault_secret_leaks += 1
