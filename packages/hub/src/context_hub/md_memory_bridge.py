@@ -5,7 +5,7 @@ Connects all Raw Memory consumers (`hook-context`, CLI `recall`/`remember`/`expa
 queue) directly to `<data_dir>/memory/` (`plan-d-shallow`) as the single source of truth.
 
 Design guarantees:
-- Zero SQLite open on `hook-context` when `<data_dir>/memory/MEMORY.md` is present (< 1ms).
+- File-only hook reads for uncited notes. Cited cards require current, read-only source checks.
 - Strict outbound redaction (`redact_sensitive_text` / `redact_agent_payload`) on every
   agent-facing read and write response, even for externally edited plain-Markdown files.
 - Strict L0 provenance, privacy, and voice-review enforcement on `remember`: pre-validates
@@ -65,6 +65,8 @@ from .md_memory import (
     _sanitize_migrated_text,
     _sha256_text,
     _today_iso,
+    manifest_evidence_matches,
+    toc_rows_digest,
 )
 from .memory_layout import (
     is_markdown_memory_active,
@@ -151,13 +153,17 @@ def _truncate_hook_markdown(
 
 
 def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
-    """Check only the cached index and its linked files. Never open SQLite or rewrite the index."""
+    """Check linked files and current evidence without walking the whole library."""
     if not ms.toc_path.is_file() or f'as_of: "{_today_iso()}"' not in text[:200]:
         return True
     stamp = ms.toc_path.stat().st_mtime_ns
     if ms.manifest_path.is_file() and ms.manifest_path.stat().st_mtime_ns > stamp:
         return True
-    entries = ms.load_manifest()["entries"]
+    manifest = ms.load_manifest()
+    if manifest.get("toc_rows_sha256") != toc_rows_digest(text):
+        return True
+    entries = manifest["entries"]
+    cited_ids: set[str] = set()
     for rel in re.findall(r"^- \[[^\]]*\]\((.+?\.md)\) — ", text, flags=re.M):
         rel = unquote(rel)
         _, path = ms._resolve_safe_rel(rel)
@@ -166,6 +172,17 @@ def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
         info = entries.get(rel)
         if not isinstance(info, dict) or info.get("privacy_tier", "shareable") not in ("shareable", "redacted"):
             return True
+        # The generated index is a navigation aid, never a receipt for source
+        # access. A cited summary can outlive its source or travel without it.
+        if not manifest_evidence_matches(info):
+            return True
+        if info.get("status") != "active" or not info.get("preload_in_toc", True):
+            return True
+        # A restored file can have an older mtime than a different local
+        # manifest at the same path. Do not reuse a receipt for other bytes.
+        if info.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+            return True
+        cited_ids.update(info["evidence_ids"])
         if "next_expiry_ms" not in info:
             # Older generated indexes did not track in-day deadlines for native cards.
             # Re-render in memory until the owner's next normal reindex updates the receipt.
@@ -174,7 +191,7 @@ def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
             expires = info.get(field)
             if expires is not None and (type(expires) is not int or expires <= now_ms()):
                 return True
-    return False
+    return bool(cited_ids and cited_ids != _current_citations(ms.root.parent, cited_ids, timeout=0.25))
 
 
 def render_markdown_hook_context(
@@ -187,7 +204,7 @@ def render_markdown_hook_context(
     auto_project: bool = False,
     max_tokens: int | None = None,
 ) -> str:
-    """Zero-SQLite SessionStart hook renderer reading `<data_dir>/memory/MEMORY.md` directly."""
+    """Serve an index with currently visible references, checking only cited sources."""
     mem_dir = memory_root_dir(data_dir)
     if (not is_markdown_memory_active(data_dir) or markdown_memory_unavailable(data_dir)
             or markdown_withdrawal_pending(data_dir)):
@@ -197,10 +214,7 @@ def render_markdown_hook_context(
         toc_path = ms.toc_path
         if toc_path.is_symlink():
             return ""
-        if toc_path.is_file():
-            toc_text = toc_path.read_text(encoding="utf-8", errors="replace")
-        else:
-            toc_text = ms.render_memory_toc(max_lines=min(MEMORY_TOC_MAX_LINES, max_lines))
+        toc_text = toc_path.read_text(encoding="utf-8", errors="replace") if toc_path.is_file() else None
     except (ValueError, OSError):
         return ""
 
@@ -209,21 +223,23 @@ def render_markdown_hook_context(
         target_cwd = Path(cwd) if cwd is not None else Path.cwd()
         eff_project = _infer_md_project_from_cwd(ms, target_cwd)
 
-    # A generated global index can contain other project names and summaries.
-    # Respect a newer access manifest even before the next on-disk reindex.
-    if "type: memory_index" in toc_text[:200]:
-        try:
-            if eff_project or _generated_index_stale(ms, toc_text):
-                toc_text = ms.render_memory_toc(project=eff_project, max_lines=max_lines)
-        except (ValueError, OSError):
-            return ""
+    # Use the same visible set for the index and project block. Never rewrite
+    # the owner's files on SessionStart. Plain owner-authored indexes still work.
+    visible: list[MarkdownCard] = []
+    try:
+        rebuild = toc_text is None or (
+            "type: memory_index" in toc_text[:200] and (bool(eff_project) or _generated_index_stale(ms, toc_text))
+        )
+        if rebuild or eff_project:
+            visible = _filter_l0_visible_cards(data_dir, ms.list_cards(), timeout=0.25)
+        if rebuild:
+            toc_text = ms.render_memory_toc(project=eff_project, max_lines=max_lines, cards=visible)
+    except (ValueError, OSError):
+        return ""
 
     proj_block_lines: list[str] = []
     if eff_project:
-        try:
-            proj_cards = ms.list_cards(project=eff_project, kind="project")
-        except (ValueError, OSError):
-            proj_cards = []
+        proj_cards = [c for c in visible if c.kind == "project" and c.project and c.for_project(eff_project)]
         if proj_cards:
             readme = proj_cards[0]
             rel_hint = f"memory/{readme.rel_path}"
@@ -236,7 +252,7 @@ def render_markdown_hook_context(
                 proj_block_lines.append(f"- Summary: {readme.summary}")
 
     eff_lines = max(10, int(max_lines))
-    toc_lines = toc_text.rstrip().splitlines()
+    toc_lines = (toc_text or "").rstrip().splitlines()
     if proj_block_lines:
         reserve = len(proj_block_lines)
         base_cap = max(6, eff_lines - reserve)
@@ -618,50 +634,50 @@ def _card_to_recall_dict(
     return item
 
 
+def _current_citations(
+    data_dir: Path | str,
+    cited_ids: set[str],
+    *,
+    conn: sqlite3.Connection | None = None,
+    timeout: float = 5,
+) -> set[str]:
+    """Check only the requested references. Never create or migrate a missing library."""
+    if not cited_ids:
+        return set()
+    if conn is not None:
+        try:
+            return _visible_evidence_ids(conn, cited_ids)
+        except sqlite3.Error:
+            return set()
+    db_path = Path(data_dir).expanduser() / "hub.sqlite3"
+    if db_path.is_symlink() or not db_path.is_file():
+        # A restore containing only Markdown cannot establish cited evidence.
+        # Independent owner notes remain portable with no database at all.
+        return set()
+    try:
+        with closing(
+            sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)
+        ) as ro_conn:
+            ro_conn.row_factory = sqlite3.Row
+            ro_conn.execute("PRAGMA query_only=ON")
+            register_evidence_policy(ro_conn)
+            return _visible_evidence_ids(ro_conn, cited_ids)
+    except (sqlite3.Error, OSError, ValueError):
+        return set()
+
+
 def _filter_l0_visible_cards(
     data_dir: Path | str,
     cards: list[MarkdownCard],
     *,
     conn: sqlite3.Connection | None = None,
+    timeout: float = 5,
 ) -> list[MarkdownCard]:
-    """Drop cards whose cited L0 `evidence_ids` are passively expired, restricted, deleted, or ineligible."""
-    if not cards:
-        return cards
-    cited_ids = {eid for c in cards for eid in (c.evidence_ids or ()) if eid}
-    if not cited_ids:
-        return cards
-    if conn is not None:
-        try:
-            visible_ids = _visible_evidence_ids(conn, cited_ids)
-        except sqlite3.Error:
-            return [c for c in cards if not c.evidence_ids]
-        return [
-            c
-            for c in cards
-            if not c.evidence_ids or set(c.evidence_ids).issubset(visible_ids)
-        ]
-    db_path = Path(data_dir).expanduser() / "hub.sqlite3"
-    if db_path.is_symlink():
-        # Fail closed: symlinked DB cannot validate citations.
-        return [c for c in cards if not c.evidence_ids]
-    if not db_path.is_file():
-        return cards
-    try:
-        with closing(
-            sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-        ) as ro_conn:
-            ro_conn.row_factory = sqlite3.Row
-            ro_conn.execute("PRAGMA query_only=ON")
-            register_evidence_policy(ro_conn)
-            visible_ids = _visible_evidence_ids(ro_conn, cited_ids)
-    except (sqlite3.Error, OSError, ValueError):
-        # Fail closed on cited cards when L0 DB exists but cannot be read.
-        return [c for c in cards if not c.evidence_ids]
-    return [
-        c
-        for c in cards
-        if not c.evidence_ids or set(c.evidence_ids).issubset(visible_ids)
-    ]
+    """Every citation must still be eligible. Independent Markdown requires no database."""
+    bound = [c for c in cards if not c.binding_missing]
+    cited_ids = {eid for c in bound for eid in c.evidence_ids}
+    visible = _current_citations(data_dir, cited_ids, conn=conn, timeout=timeout)
+    return [c for c in bound if not c.evidence_ids or visible.issuperset(c.evidence_ids)]
 
 
 def load_active_markdown_cards(

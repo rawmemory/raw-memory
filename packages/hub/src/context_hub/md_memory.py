@@ -136,12 +136,15 @@ class MarkdownCard:
     has_frontmatter: bool = True
     valid_at_ms: int | None = None
     expires_at_ms: int | None = None
+    binding_missing: bool = False
 
     def available(
         self, *, today: str | None = None, include_expired: bool = False, allow_local_only: bool = False,
-        include_scheduled: bool = False,
+        include_scheduled: bool = False, include_unbound: bool = False,
     ) -> bool:
         """Apply declared access and precision of the Markdown validity dates."""
+        if self.binding_missing and not include_unbound:
+            return False
         if not allow_local_only and self.privacy_tier not in {"shareable", "redacted"}:
             return False
         ref = today or _today_iso()
@@ -218,7 +221,8 @@ class MarkdownCard:
             "summary": self.summary,
             "tags": list(self.tags),
             "author": self.author,
-            "evidence_ids": list(self.evidence_ids),
+            "evidence_ids": [] if self.binding_missing else list(self.evidence_ids),
+            **({"binding_missing": True} if self.binding_missing else {}),
             "privacy_tier": self.privacy_tier,
             "preload_in_toc": self.preload_in_toc,
             "sha256": self.sha256,
@@ -248,6 +252,11 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _sha256_text(text: str) -> str:
     return _sha256_bytes(text.encode("utf-8"))
+
+
+def toc_rows_digest(text: str) -> str:
+    """Bind generated summaries to their library while preserving appended owner notes."""
+    return _sha256_text("\n".join(line for line in text.splitlines() if line.startswith("- [")))
 
 
 def _slugify(text: str, max_len: int = 48, fallback: str = "item") -> str:
@@ -478,6 +487,68 @@ def _validated_citations(entry: Any) -> list[str]:
     return [ref.strip() for ref in refs]
 
 
+def _evidence_digest(card_id: str, refs: list[str]) -> str:
+    """Stable across edits and reference ordering. Never put raw IDs in Markdown."""
+    payload = json.dumps(
+        ["evidence-v1", card_id, sorted(set(refs))], ensure_ascii=True, separators=(",", ":"),
+    )
+    # A run of 11 decimal digits in a long hex string may resemble a phone
+    # number. Group the digest instead of weakening the Markdown privacy scan.
+    return hashlib.sha256(payload.encode("utf-8")).digest().hex("-", 4)
+
+
+def manifest_evidence_matches(entry: dict[str, Any]) -> bool:
+    """Check a cached receipt without another directory walk. Older ones need a full read."""
+    try:
+        refs = _validated_citations(entry)
+    except InvalidMarkdownCitations:
+        return False
+    cid = entry.get("id")
+    return ("evidence_ids" in entry and isinstance(cid, str) and bool(cid)
+            and entry.get("evidence_digest") == _evidence_digest(cid, refs))
+
+
+_GENERATED_FIELDS = frozenset({"id", "title", "kind", "scope", "status", "as_of", "updated_at", "summary", "author"})
+
+
+def _damaged_generated_header(text: str) -> bool:
+    """A broken first YAML block is not an independent note. Ignore examples in prose."""
+    if not re.match(r"\A\ufeff?---[ \t]*\r?\nid:[ \t]", text):
+        return False
+    fields = set()
+    for line in text.splitlines()[1:]:
+        if not line.strip() or line.strip() == "---" or line.startswith(("```", "~~~")):
+            break
+        key, sep, _ = line.partition(":")
+        if sep:
+            fields.add(key)
+    return fields >= _GENERATED_FIELDS or fields >= {"requires_evidence", "evidence_digest"}
+
+
+def _binding_missing(meta: dict[str, Any], entry: dict[str, Any], refs: list[str]) -> bool:
+    """A copied card must not inherit a different file's receipts at the same path."""
+    if "evidence_digest" in entry and not manifest_evidence_matches(entry):
+        return True
+    if "requires_evidence" in meta or "evidence_digest" in meta:
+        required = meta.get("requires_evidence")
+        if type(required) is not bool or required != bool(refs):
+            return True
+        if required:
+            if not isinstance(meta.get("id"), str) or meta.get("evidence_digest") != _evidence_digest(meta["id"], refs):
+                return True
+        elif "evidence_digest" in meta:
+            return True
+    elif meta.keys() >= _GENERATED_FIELDS:
+        # Older generated cards, including owner notes, had identical headers
+        # with or without citations. Only the matching original entry can tell.
+        if "evidence_ids" not in entry:
+            return True
+    else:
+        # Ordinary handwritten Markdown needs no manifest.
+        return False
+    return bool(entry) and entry.get("id") != meta.get("id")
+
+
 def _parse_markdown_document(
     raw_text: str,
     *,
@@ -652,6 +723,10 @@ def _parse_markdown_document(
         tags=tags,
         author=author,
         evidence_ids=evidence_ids,
+        binding_missing=(
+            _binding_missing(meta, m_entry, evidence_ids)
+            or (not has_fm and _damaged_generated_header(raw_text))
+        ),
         privacy_tier=privacy_tier,
         preload_in_toc=preload_in_toc,
         sha256=sha,
@@ -692,6 +767,10 @@ def _render_card_markdown(card: MarkdownCard) -> str:
         fm["tags"] = list(dict.fromkeys(card.tags))
     if card.author:
         fm["author"] = card.author
+    # Make the dependency portable without embedding raw IDs or evidence.
+    fm["requires_evidence"] = bool(card.evidence_ids) or card.binding_missing
+    if card.evidence_ids:
+        fm["evidence_digest"] = _evidence_digest(card.id, card.evidence_ids)
 
     dumped = yaml.safe_dump(
         fm,
@@ -711,6 +790,7 @@ def _manifest_entry_for_card(card: MarkdownCard) -> dict[str, Any]:
         "status": card.status,
         "sha256": card.sha256,
         "evidence_ids": list(dict.fromkeys(card.evidence_ids)),
+        "evidence_digest": _evidence_digest(card.id, card.evidence_ids),
         "privacy_tier": card.privacy_tier,
         "preload_in_toc": bool(card.preload_in_toc),
         "supersedes": card.supersedes,
@@ -832,6 +912,8 @@ class MarkdownMemoryStore:
             "updated_at": str(data.get("updated_at") or ""),
             "entries": dict(entries),
         }
+        if isinstance(data.get("toc_rows_sha256"), str):
+            out["toc_rows_sha256"] = data["toc_rows_sha256"]
         raw_deleted = data.get("deleted_ids")
         dismissed = data.get("dismissed_source_hashes")
         if dismissed is not None:
@@ -951,6 +1033,7 @@ class MarkdownMemoryStore:
         include_archived: bool = False,
         include_expired: bool = False,
         allow_local_only: bool = False,
+        include_unbound: bool = False,
     ) -> list[MarkdownCard]:
         effective_status: str | None = (
             (None if include_archived else "active") if status == "__default__" else status
@@ -971,7 +1054,7 @@ class MarkdownMemoryStore:
             # active rows). Default listing, search and prompt injection are as of now.
             if not card.available(
                 today=today, include_expired=include_expired, allow_local_only=allow_local_only,
-                include_scheduled=status == "active",
+                include_scheduled=status == "active", include_unbound=include_unbound,
             ):
                 continue
             if kind is not None and card.kind != kind.strip().lower():
@@ -1157,6 +1240,10 @@ class MarkdownMemoryStore:
     ) -> MarkdownCard:
         if new_status not in INACTIVE_STATUSES:
             raise ValueError(f"Invalid archive status: {new_status!r}")
+        if old_card.binding_missing:
+            if scrub_body:
+                raise WithdrawalDeferred("Restore the matching Markdown manifest to complete withdrawal")
+            raise MarkdownConflictError("Restore the original Markdown manifest before archiving this card")
         now_s = _now_iso()
         prev_entry = manifest.get("entries", {}).get(old_card.rel_path)
         prev_entry_dict = prev_entry if isinstance(prev_entry, dict) else {}
@@ -1364,6 +1451,8 @@ class MarkdownMemoryStore:
                     f"conflicting with requested card_id={card_id}"
                 )
             existing = by_id or by_path
+            if existing is not None and existing.binding_missing:
+                raise MarkdownConflictError("Restore the original Markdown manifest before editing this card")
             if batch is not None and existing is not None:
                 raise MarkdownConflictError("A staged card would replace another file")
 
@@ -1718,10 +1807,13 @@ class MarkdownMemoryStore:
         manifest: dict[str, Any] | None = None,
         project: str | None = None,
         allow_local_only: bool = False,
+        cards: list[MarkdownCard] | None = None,
     ) -> str:
         """Render Prompt-Cache-stable `MEMORY.md` strictly capped at `<= max_lines` (default 200)."""
         cap = max(20, min(int(max_lines), 200))
-        all_cards = self._scan_all_cards(include_archived=True, manifest=manifest)
+        # Callers may already have checked evidence against a single snapshot.
+        # Even an empty checked list is final: never rescan and reintroduce a card.
+        all_cards = cards if cards is not None else self._scan_all_cards(include_archived=True, manifest=manifest)
         today = _today_iso()
 
         active_user: list[MarkdownCard] = []
@@ -1734,7 +1826,7 @@ class MarkdownMemoryStore:
         for card in all_cards:
             current = card.current_focus()
             c = current.for_project(project) if current else None
-            if c is None or (not allow_local_only and _is_local_only_card(c)):
+            if c is None or c.binding_missing or (not allow_local_only and _is_local_only_card(c)):
                 continue
             if c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status in INACTIVE_STATUSES:
                 archived_count += 1
@@ -1846,6 +1938,10 @@ class MarkdownMemoryStore:
             present_rels.add(rel)
             raw_text = path.read_text(encoding="utf-8", errors="replace")
             parsed = _parse_markdown_document(raw_text, rel_path=rel, manifest_entry=entries.get(rel))
+            if parsed.binding_missing:
+                # An empty entry could certify a legacy card as uncited on the next read.
+                # Keep the file and any existing receipt untouched for owner recovery.
+                continue
             prev = entries.get(rel) if isinstance(entries.get(rel), dict) else {}
             # A cached summary can become stale before the calendar day changes.
             deadlines = [parsed.expires_at_ms] if parsed.expires_at_ms else []
@@ -1858,6 +1954,7 @@ class MarkdownMemoryStore:
                 "status": parsed.status,
                 "sha256": parsed.sha256,
                 "evidence_ids": list(prev.get("evidence_ids") or parsed.evidence_ids),
+                "evidence_digest": _evidence_digest(parsed.id, parsed.evidence_ids),
                 "privacy_tier": parsed.privacy_tier,
                 "preload_in_toc": bool(
                     prev.get("preload_in_toc") if "preload_in_toc" in prev else parsed.preload_in_toc
@@ -1887,9 +1984,9 @@ class MarkdownMemoryStore:
         for stale in list(entries.keys()):
             if stale not in present_rels:
                 entries.pop(stale, None)
-        self._save_manifest(manifest)
-
         rendered = self.render_memory_toc(manifest=manifest)
+        manifest["toc_rows_sha256"] = toc_rows_digest(rendered)
+        self._save_manifest(manifest)
         atomic_write_text(self.toc_path, rendered, mode=0o600)
         return rendered
 
@@ -1968,6 +2065,8 @@ class MarkdownMemoryStore:
             cards = self._scan_all_cards(include_archived=True, manifest=manifest)
             today = _today_iso()
             for card in cards:
+                if card.binding_missing:
+                    errors.append(f"Missing or mismatched Markdown evidence binding: {card.rel_path}")
                 if _is_local_only_card(card) and card.rel_path not in manifest_tier_flagged:
                     errors.append(f"Forbidden privacy_tier ({card.privacy_tier}) in {card.rel_path}")
                 in_archive = card.rel_path.startswith(f"{ARCHIVE_DIR}/")

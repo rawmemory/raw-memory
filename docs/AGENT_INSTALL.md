@@ -39,7 +39,9 @@ Check `uname -s`, `uname -m` and the installation the user actually uses. An app
 
 If the user runs **Raw Memory Standalone.app**, stay in its Workbench. A missing external CLI is expected. Do not install a second engine. The standalone app has no Launch at Login switch. Capture stops on quit and must be selected again on the next launch.
 
-Before switching versions, back up the entire library and quit its previous app and engine. If an older timeline and a Markdown folder were used together, the owner can choose **Memory index → Review earlier notes** (记忆目录 → 核对旧版手记). This step is optional. Only the owner can distinguish a missing card from a deliberately removed file. Never approve or dismiss those notes on the owner's behalf.
+Before switching versions, quit the previous app, stop the engine and scheduled writers, then back up the entire library. When moving between machines, preserve the source records, Markdown files and hidden `memory/.raw-memory-manifest.json` together. If references are unavailable, keep the original files and ask the owner to locate the complete backup. Never overwrite a newer library with an older manifest or remove citations to make a card appear active.
+
+If an older timeline and a Markdown folder were used together, the owner can choose **Memory index → Review earlier notes** (记忆目录 → 核对旧版手记). This step is optional. Only the owner can distinguish a missing card from a deliberately removed file. Never approve or dismiss those notes on the owner's behalf.
 
 ### Path A · Apple silicon or Intel Mac
 
@@ -442,4 +444,4 @@ Finish with a crisp, welcoming handoff in the user's language:
 4. **Only For Optional Extras They Picked in Step 6** (keep brief):
    - **macOS Permissions**: Accessibility (window focus / clipboard), Full Disk Access (Safari / local Mail), Calendar & Reminders.
    - **Browser Reader (`Read for Agent` MV3)**: Load the folder containing `manifest.json` from the unzipped download or the installer’s `~/.local/share/context-hub-v2/extensions/browser/dist`. New clips and Notes can be undone in the original extension. Use Workbench → Browser for older records. The optional desktop sidebar requires pairing and a separate switch. Connecting an agent requires neither.
-   - **Diagnostics**: Run `"$HOME/.local/bin/rawmemory-diagnostics"` anytime for a privacy-scrubbed diagnostic snapshot.
+   - **Diagnostics**. In Standalone, open Workbench → Feedback → Preview (反馈 → 预览脱敏全文). For a CLI install with the helper in its default location, use `"$HOME/.local/bin/rawmemory-diagnostics" --no-copy`. Review the report locally and remove sensitive details before sharing anything.

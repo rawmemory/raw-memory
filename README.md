@@ -82,7 +82,9 @@ See the [methodology and category weights](benchmarks/README.md). The published 
 
 On Apple silicon with macOS 14 or later, download [Raw Memory Standalone](https://rawmemory.app/beta) when available. Drag **Raw Memory Standalone.app** to Applications, eject the disk image and open the app. The engine is included. Start with the sample, then select sources and connect an assistant when ready.
 
-Already have a library? Back it up before upgrading. Quit the earlier app and its engine before opening the same library. If you used both Markdown and the old timeline, check **Memory index → Review earlier notes**. Some of these originals may have been removed on purpose. Only the notes you confirm become new Markdown cards.
+Upgrading or moving to another Mac? Quit the earlier app and stop the engine and scheduled writers before backing up the whole library. Keep the Markdown files, hidden `memory/.raw-memory-manifest.json` and source records in the same backup. You can read a copied `.md` file on its own. An assistant needs the original evidence to use a cited card. Restore the complete backup together and keep it separate from any newer library.
+
+If you used both Markdown and the old timeline, check **Memory index → Review earlier notes**. Some of these originals may have been removed on purpose. Only the notes you confirm become new Markdown cards.
 
 ### CLI option 1 · Paste 1 Prompt to Your AI Agent
 

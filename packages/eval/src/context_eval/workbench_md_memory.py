@@ -414,7 +414,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             else ms.render_memory_toc()
         )
         try:
-            cards = ms.list_cards(include_archived=include_archived, include_expired=True)
+            cards = ms.list_cards(include_archived=include_archived, include_expired=True, include_unbound=True)
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -433,7 +433,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             eligible = _visible_evidence_ids(conn, cited) if cited else set()
             review_available = not (store.in_memory or store.read_only) and may_have_legacy_notes(conn, ms)
         for c in cards:
-            restricted = not set(c.evidence_ids).issubset(eligible)
+            restricted = c.binding_missing or not set(c.evidence_ids).issubset(eligible)
             active = c.status == "active" and c.available() and not restricted
             item = {
                 "id": c.id,
@@ -448,7 +448,8 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 "updated_at": c.updated_at,
                 "tags": list(c.tags),
                 "author": c.author,
-                "evidence_count": len(c.evidence_ids),
+                "evidence_count": 0 if c.binding_missing else len(c.evidence_ids),
+                "binding_missing": c.binding_missing,
                 "agent_visible": active,
                 "evidence_withheld": restricted,
                 "expired": not c.available(include_scheduled=True) and c.available(include_expired=True, include_scheduled=True),
@@ -465,19 +466,19 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                     active_cnt += 1
                     if c.kind == "project":
                         proj_cnt += 1
-                elif c.status == "needs_review":
+                elif c.status == "needs_review" and not c.binding_missing:
                     pending_cnt += 1
             elif c.rel_path.startswith("decisions/"):
                 groups["decisions"].append(item)
                 if active:
                     active_cnt += 1
-                elif c.status == "needs_review":
+                elif c.status == "needs_review" and not c.binding_missing:
                     pending_cnt += 1
             else:
                 groups["user"].append(item)
                 if active:
                     active_cnt += 1
-                elif c.status == "needs_review":
+                elif c.status == "needs_review" and not c.binding_missing:
                     pending_cnt += 1
 
         return {
@@ -553,13 +554,14 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
         if card is None:
             raise HTTPException(status_code=404, detail=f"Markdown card not found: {key}")
         raw_file = ms.root / card.rel_path
+        refs = [] if card.binding_missing else card.evidence_ids
         if expand_evidence:
             if expected_sha256 != card.sha256:
                 raise HTTPException(status_code=409, detail="文件已更新，请重新读取。")
-            if expand_evidence not in card.evidence_ids[:12]:
+            if expand_evidence not in refs[:12]:
                 raise HTTPException(status_code=404, detail="未找到关联依据。")
         with store._tx(False) as conn:
-            restricted = bool(card.evidence_ids and has_private_evidence(conn, card.evidence_ids))
+            restricted = card.binding_missing or bool(refs and has_private_evidence(conn, refs))
         markdown_raw = (
             raw_file.read_text(encoding="utf-8", errors="replace")
             if raw_file.is_file() and not raw_file.is_symlink()
@@ -575,7 +577,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             },
             "markdown_raw": markdown_raw,
             "abs_path": str(raw_file),
-            "evidence": _resolve_evidence_summaries(store, card.evidence_ids, expand=expand_evidence),
+            "evidence": _resolve_evidence_summaries(store, refs, expand=expand_evidence),
         }
 
     @router.post("/api/v2/md-memory/cards", status_code=201)

@@ -5535,7 +5535,7 @@ function _maBindEvents(host) {
       if (nextFilter === "needs_review" && STATE.maMdIndex) {
         const projFilter = String(STATE.project || "").trim();
         const pendingCards = _maFlattenMdCards(STATE.maMdIndex).filter((c) => (
-          c.status === "needs_review"
+          _maMdPending(c)
           && (!projFilter || String(c.project || "").trim() === projFilter)
         ));
         const curStillPending = pendingCards.some((c) => c.rel_path === STATE.maMdSelectedPath);
@@ -5570,6 +5570,7 @@ function _maBindEvents(host) {
       STATE.maMdConflictMsg = "";
       _maLoadMdCard(STATE.maMdSelectedPath || "");
     } else if (act === "md-start-edit") {
+      if (_maMdBindingMissing(STATE.maMdCardDetail?.card)) return;
       STATE.maMdEditing = true;
       STATE.maMdEditDraft = null;
       STATE.maMdEditTab = "edit";
@@ -5841,18 +5842,32 @@ function _maMdDisconnected(index) {
     || (root && index?.root && index.root !== root)));
 }
 
+function _maMdBindingMissing(card, index = STATE.maMdIndex) {
+  // Index and detail are fetched separately. An older response must not re-enable writes.
+  return Boolean(card && (card.binding_missing || _maFlattenMdCards(index).some(
+    item => item.rel_path === card.rel_path && item.binding_missing,
+  )));
+}
+
+function _maMdPending(card) {
+  return card.status === "needs_review" && !card.binding_missing;
+}
+
 function _maMdSameRevision(card, original) {
   return Boolean(card && original?.id && original?.sha256 && card.id === original.id
     && card.rel_path === original.rel_path && card.sha256 === original.sha256
     && Boolean(card.expired) === Boolean(original.expired)
+    && Boolean(card.binding_missing) === Boolean(original.binding_missing)
     && Boolean(card.evidence_withheld) === Boolean(original.evidence_withheld));
 }
 
 function _maMdDraftChangedOnDisk(index) {
   // A background refresh can see a moved file before the owner notices a brief disconnection.
   const edited = STATE.maMdCardDetail?.card;
-  return STATE.maMdEditing && edited && _maMdDirty()
-    && !_maFlattenMdCards(index).some(c => _maMdSameRevision(c, edited));
+  if (!STATE.maMdEditing || !edited) return false;
+  if (_maMdDirty()) return !_maFlattenMdCards(index).some(c => _maMdSameRevision(c, edited));
+  if (_maMdBindingMissing(edited, index)) _maResetMdEditState();
+  return false;
 }
 
 function _maMdSuspend(index, connection = false, conflict = false) {
@@ -5860,7 +5875,7 @@ function _maMdSuspend(index, connection = false, conflict = false) {
   const card = STATE.maMdCardDetail?.card;
   const selected = card && {
     id: card.id, rel_path: card.rel_path, sha256: card.sha256,
-    evidence_withheld: card.evidence_withheld, expired: card.expired,
+    evidence_withheld: card.evidence_withheld, binding_missing: card.binding_missing, expired: card.expired,
   };
   const dirty = _maMdDirty();
   let draft = null;
@@ -6256,7 +6271,7 @@ async function _maLoadMdIndex(opts = {}) {
       STATE.maMdProbeDisabled = false;
       _maSyncSidebarFromMdIndex(STATE.maMdIndex);
       if (STATE.maMdFilterStatus === "needs_review" && !STATE.maMdEditing && !STATE.maMdShowCreate) {
-        const pending = _maFlattenMdCards(STATE.maMdIndex).filter(c => c.status === "needs_review"
+        const pending = _maFlattenMdCards(STATE.maMdIndex).filter(c => _maMdPending(c)
           && (!STATE.project || STATE.project === c.project));
         if (!pending.length) {
           STATE.maMdFilterStatus = "all";
@@ -6350,6 +6365,7 @@ async function _maReindexMdMemory() {
 async function _maSaveMdCardEdit() {
   const detail = STATE.maMdCardDetail;
   if (!detail?.card || detail.card.rel_path !== STATE.maMdSelectedPath) return;
+  if (_maMdBindingMissing(detail.card)) return;
   const titleEl = document.getElementById("ma_md_ed_title");
   const bodyEl = document.getElementById("ma_md_ed_body");
   const draft = STATE.maMdEditDraft || {};
@@ -6406,7 +6422,7 @@ async function _maSetMdCardStatus(relPath, nextStatus) {
   const detail = STATE.maMdCardDetail;
   if (!relPath || !detail || !detail.card || detail.card.rel_path !== relPath || STATE.maMdSelectedPath !== relPath) return;
   const c = detail.card;
-  if (STATE.maMdBusy) return;
+  if (STATE.maMdBusy || _maMdBindingMissing(c)) return;
   STATE.maMdBusy = true;
   try {
     const result = await _maMdRequest("/api/v2/md-memory/card", {
@@ -6496,7 +6512,7 @@ async function _maCreateMdCard() {
 async function _maArchiveMdCard(relPath) {
   const detail = STATE.maMdCardDetail;
   if (!relPath || !detail?.card || detail.card.rel_path !== relPath || STATE.maMdSelectedPath !== relPath) return;
-  if (STATE.maMdBusy) return;
+  if (STATE.maMdBusy || _maMdBindingMissing(detail.card)) return;
   STATE.maMdBusy = true;
   try {
     const result = await _maMdRequest("/api/v2/md-memory/card/archive", {
@@ -6608,7 +6624,7 @@ function _maRenderMarkdownOnlyPage(el) {
   const counts = idx.counts || {};
   const scoped = STATE.project ? _maFlattenMdCards(idx).filter(c => c.project === STATE.project) : null;
   const activeCnt = scoped ? scoped.filter(c => c.status === "active" && c.agent_visible !== false).length : Number(counts.active || 0);
-  const pendingCnt = scoped ? scoped.filter(c => c.status === "needs_review").length : Number(counts.pending_review || 0);
+  const pendingCnt = scoped ? scoped.filter(_maMdPending).length : Number(counts.pending_review || 0);
   const countText = `${fmtNum(activeCnt)} 条生效`;
 
   const headerHtml = `
@@ -6721,9 +6737,16 @@ function _maRenderMarkdownView(opts) {
   const selPath = STATE.maMdSelectedPath || "MEMORY.md";
   const readMode = STATE.maMdReadMode === "source" ? "source" : "rendered";
   const groups = idx.groups || { user: [], projects: [], decisions: [], archive: [] };
+  const isEnUi = _maIsEnglishUi();
+  const unlinkedLabel = isEnUi ? "Unlinked" : "依据未关联";
+  const detailCard = STATE.maMdCardDetail?.card;
+  const isUnlinked = c => c.binding_missing || (detailCard?.binding_missing && c.rel_path === detailCard.rel_path);
+  const unlinkedNote = isEnUi
+    ? "No matching evidence manifest was found. You can still read this memory, but you can’t edit or archive it, and agents can’t use it. Back up your current data, then restore the original library from one complete backup."
+    : "找不到与这条记忆匹配的依据清单。你仍可阅读，暂时无法编辑或归档，Agent 也无法使用。请先备份当前资料，再从同一份完整备份恢复原资料库。";
 
   const matchCard = (c) => {
-    if (statusFilter === "needs_review" && c.status !== "needs_review") return false;
+    if (statusFilter === "needs_review" && !_maMdPending(c)) return false;
     if (projFilter && String(c.project || "").trim() !== projFilter) return false;
     if (!q) return true;
     if (bodyHits && bodyHits.has(String(c.rel_path || ""))) return true;
@@ -6751,10 +6774,10 @@ function _maRenderMarkdownView(opts) {
   };
   const infoLine = (c) => {
     const kind = _MD_KIND_LABELS[c.kind] || "笔记";
-    const scope = c.project || (c.status === "active" ? "通用" : _MD_STATUS_LABELS[c.status]);
-    return [kind, scope, c.evidence_count ? `${c.evidence_count} 条依据` : ""].filter(Boolean).join(" · ");
+    const scope = c.project || (c.status === "active" || isUnlinked(c) ? "通用" : _MD_STATUS_LABELS[c.status]);
+    return [kind, scope, c.evidence_count && !isUnlinked(c) ? `${c.evidence_count} 条依据` : ""].filter(Boolean).join(" · ");
   };
-  const reviewFlag = (c) => c.status === "needs_review" ? "待核对"
+  const reviewFlag = (c) => isUnlinked(c) ? unlinkedLabel : c.status === "needs_review" ? "待核对"
     : c.expired ? "已过期" : c.evidence_withheld ? "依据受限" : "";
   const renderGroup = (label, items) => {
     const filtered = (items || []).filter(matchCard);
@@ -6883,9 +6906,10 @@ function _maRenderMarkdownView(opts) {
       ? _parseYamlFrontmatter(idx.memory_md || "").body
       : String(idx.memory_md || "").replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, "");
     const tocBody = _maLocalizeTocBody(_maStripDuplicateLeadingH1(strippedToc, "Memory"));
-    const isEnUi = _maIsEnglishUi();
     const layoutChipLabel = isEnUi ? "Markdown Index" : "纯 Markdown 目录";
-    const pending = _maFlattenMdCards(idx).filter((card) => card.status === "needs_review" && (!projFilter || card.project === projFilter));
+    const scoped = _maFlattenMdCards(idx).filter(card => !projFilter || card.project === projFilter);
+    const unlinked = scoped.filter(card => card.binding_missing);
+    const pending = scoped.filter(_maMdPending);
     const first = pending[0];
     const empty = !_maFlattenMdCards(idx).some((card) => card.status === "active" && card.agent_visible !== false);
     detailHtml = `
@@ -6913,12 +6937,18 @@ function _maRenderMarkdownView(opts) {
           </button>` : ""}
         ${readMode === "source"
           ? `<pre class="mdm-pre">${esc(idx.memory_md || "")}</pre>`
-          : `${first ? `<button type="button" class="mdm-checkline" data-ma-action="md-select-file" data-path="${esc(first.rel_path)}">
+          : `${unlinked.length ? `
+              <button type="button" class="mdm-checkline" data-ma-action="md-select-file" data-path="${esc(unlinked[0].rel_path)}">
+                <span><b>${isEnUi ? `Memories with unlinked evidence · ${unlinked.length}` : `${unlinked.length} 条记忆未关联到原始依据`}</b>
+                <small>${isEnUi ? "You can read them, but agents can’t use them." : "你仍可阅读，Agent 暂时无法使用。"}</small></span>
+                <strong>${isEnUi ? "How to restore" : "查看恢复方法"} ${_MA_SVG.chevronRight}</strong>
+              </button>` : ""}
+              ${first ? `<button type="button" class="mdm-checkline" data-ma-action="md-select-file" data-path="${esc(first.rel_path)}">
                 <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>
                 <span><b>${pending.length} 条记忆待核对</b><small>${esc(first.title || first.rel_path)} · 确认前 Agent 不会使用</small></span>
                 <strong>去核对 ${_MA_SVG.chevronRight}</strong>
               </button>` : ""}
-              ${empty ? `<div class="mdm-blank">
+              ${empty && unlinked.length ? "" : empty ? `<div class="mdm-blank">
                 ${typeIcon({kind:"preference"})}
                 <h3>${pending.length ? "核对后，记忆会出现在这里" : "写下第一条记忆"}</h3>
                 <p>把常用偏好、项目决定或工作步骤写成 Markdown。文件保存在这台 Mac 上，可随时编辑。</p>
@@ -6941,21 +6971,22 @@ function _maRenderMarkdownView(opts) {
     `;
   } else if (STATE.maMdCardDetail && STATE.maMdCardDetail.card) {
     const c = STATE.maMdCardDetail.card;
-    const evs = STATE.maMdCardDetail.evidence || [];
+    const unlinked = _maMdBindingMissing(c, idx);
+    const evs = unlinked ? [] : STATE.maMdCardDetail.evidence || [];
     const inArchive = String(c.rel_path || "").startsWith("archive/");
     const draftTitle = STATE.maMdEditDraft ? STATE.maMdEditDraft.title : (c.title || "");
     const draftBody = STATE.maMdEditDraft ? STATE.maMdEditDraft.body : (c.body || "");
     const confirmDel = STATE.maMdConfirmDeletePath === c.rel_path;
     const kindLbl = _MD_KIND_LABELS[c.kind] || c.kind || "记忆";
     const review = c.status === "needs_review";
-    const canActivate = c.can_activate !== false && !c.evidence_withheld && !c.expired;
-    const statusLbl = c.expired ? "已过期" : c.evidence_withheld ? "依据受限"
+    const canActivate = !unlinked && c.can_activate !== false && !c.evidence_withheld && !c.expired;
+    const statusLbl = unlinked ? unlinkedLabel : c.expired ? "已过期" : c.evidence_withheld ? "依据受限"
       : _MD_STATUS_LABELS[c.status] || c.status || "生效中";
-    const actionNote = !canActivate
+    const actionNote = unlinked ? unlinkedNote : !canActivate
       ? (c.evidence_withheld ? "原始依据已撤回或受限，Agent 无法使用。" : "这条记忆已过期、尚未生效或受限，Agent 无法使用。")
       : inArchive ? "归档后 Agent 不再使用。恢复后会重新加入记忆目录。"
       : review ? "请对照下方依据核对内容。确认后，已连接的 Agent 才能使用。" : "";
-    if (STATE.maMdEditing) {
+    if (STATE.maMdEditing && !unlinked) {
       const editTab = STATE.maMdEditTab === "preview" ? "preview" : "edit";
       const liveTitle = draftTitle || c.title || c.rel_path;
       detailHtml = `
@@ -7001,20 +7032,20 @@ function _maRenderMarkdownView(opts) {
               <h2 class="mdm-doc-title">${esc(c.title || c.rel_path)}</h2>
               <div class="mdm-meta-chips">
                 <span class="mdm-chip">${esc(kindLbl)}</span>
-                <span class="mdm-chip ${c.status === "needs_review" ? "mdm-chip--warn" : ""}">${esc(statusLbl)}</span>
+                <span class="mdm-chip ${review || unlinked ? "mdm-chip--warn" : ""}">${esc(statusLbl)}</span>
                 ${c.project ? `<span class="mdm-chip">${esc(c.project)}</span>` : ""}
                 ${c.as_of ? `<span class="mdm-chip tnum">${esc(c.as_of)}</span>` : ""}
               </div>
             </div>
             <div class="mdm-sheet-acts">
               ${renderModeSeg()}
-              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-start-edit">编辑</button>
+              ${unlinked ? "" : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-start-edit">编辑</button>`}
               <details class="mdm-extra" ${confirmDel ? "hidden" : ""}>
                 <summary class="md-btn md-btn--outlined md-btn--compact">更多 ${_MA_SVG.chevronDown}</summary>
                 <div class="mdm-extra-choices">
                   <button type="button" data-ma-action="md-copy-raw">复制 Markdown</button>
-                  <button type="button" data-ma-action="md-reveal" data-path="${esc(c.rel_path)}" data-mode="editor">用编辑器打开</button>
-                  ${!inArchive && !review ? `<button type="button" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
+                  ${unlinked ? "" : `<button type="button" data-ma-action="md-reveal" data-path="${esc(c.rel_path)}" data-mode="editor">用编辑器打开</button>`}
+                  ${!unlinked && !inArchive && !review ? `<button type="button" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
                   <button type="button" class="mdm-remove" data-ma-action="md-delete-card" data-path="${esc(c.rel_path)}">删除文件…</button>
                 </div>
               </details>
@@ -7029,14 +7060,15 @@ function _maRenderMarkdownView(opts) {
           </div>` : actionNote ? `<div class="mdm-action-note">
             <span>${esc(actionNote)}</span>
             <div>
-              ${review && !inArchive ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
+              ${unlinked ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-reload-index">${isEnUi ? "Check again" : "重新检查"}</button>` : ""}
+              ${!unlinked && review && !inArchive ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="md-archive-card" data-path="${esc(c.rel_path)}">归档</button>` : ""}
               ${canActivate && (review || inArchive) ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-ma-action="${inArchive ? "md-restore-card" : "md-approve-card"}" data-path="${esc(c.rel_path)}">${inArchive ? "恢复生效" : "核对通过"}</button>` : ""}
             </div>
           </div>` : ""}
           ${readMode === "source"
             ? `<pre class="mdm-pre">${esc(rawSource)}</pre>`
             : `<article class="md-prose mdm-prose">${_maRenderMdProse(displayBody)}</article>`}
-          ${evs.length ? `
+          ${unlinked ? "" : evs.length ? `
             <details class="mdm-ev-box" ${review || evs.some(e => e.expanded) ? "open" : ""}>
               <summary>原始依据 · ${evs.length} 条${c.evidence_ids?.length > evs.length ? "（前 12 条）" : ""}</summary>
               <ol class="mdm-ev-list">

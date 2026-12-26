@@ -284,21 +284,32 @@ def test_security_privacy_firewalls_corrupt_manifest_and_withdrawal(tmp_path: Pa
         evidence_ids=["ev_keep_1", "ev_withdraw_me"],
     )
     manifest_path = mem_dir / ".raw-memory-manifest.json"
+    manifest_backup = manifest_path.read_bytes()
+    original_card = (mem_dir / c1.rel_path).read_bytes()
     manifest_path.write_text("{not valid json", encoding="utf-8")
     with pytest.raises(ValueError, match="(?i)corrupt"):
         ms.load_manifest()
     assert list(mem_dir.glob(".raw-memory-manifest.json.corrupt-*"))
 
-    # Restore manifest via reindex and verify withdraw_evidence archives affected card.
+    # A caller resubmitting IDs cannot prove the list is complete. Reindexing
+    # must not certify an incomplete set and make a later withdrawal ineffective.
     manifest_path.unlink()
-    ms.upsert_card(
-        card_id=c1.id,
-        title="Grounded Rule",
-        body="Rule backed by L0 evidence.",
-        kind="preference",
-        scope="global",
-        evidence_ids=["ev_keep_1", "ev_withdraw_me"],
-    )
+    for refs in ([], ["ev_keep_1"], ["ev_keep_1", "ev_withdraw_me"]):
+        with pytest.raises(MarkdownConflictError):
+            ms.upsert_card(
+                card_id=c1.id,
+                title="Grounded Rule",
+                body="Rule backed by L0 evidence.",
+                kind="preference",
+                scope="global",
+                evidence_ids=refs,
+            )
+        assert (mem_dir / c1.rel_path).read_bytes() == original_card
+        assert not manifest_path.exists()
+    manifest_path.write_bytes(manifest_backup)
+    ms.reindex_toc()
+    assert (mem_dir / c1.rel_path).read_bytes() == original_card
+    assert ms.get_card(c1.id).evidence_ids == ["ev_keep_1", "ev_withdraw_me"]
     w_res = ms.withdraw_evidence({"ev_withdraw_me"})
     assert c1.id in w_res["archived_ids"]
     after_w = ms.get_card(c1.id)
