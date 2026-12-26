@@ -39,6 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from context_collectors.registry import (
@@ -273,6 +274,35 @@ _LEGACY_SAFE_CONFIG_FILES: frozenset[str] = frozenset(
         "inbox/chat/chat_allowlist.json",
     }
 )
+# Published v0.4.0–v0.4.6 chat connectors bumped schema_version to 2 before
+# migrating config_file into plugin_configs/ in v0.4.7. Keep core strictly
+# platform-neutral (zero vendor names) while confining the v2 compatibility
+# exception strictly to pre-0.4.7 chat/im_threads connector manifests.
+_LEGACY_V2_CHAT_MIN_VERSION = (0, 4, 0)
+_LEGACY_V2_CHAT_MAX_EXCLUSIVE_VERSION = (0, 4, 7)
+
+
+def _is_legacy_v2_chat_manifest(
+    *,
+    version: str | None,
+    icon: str | None,
+    ui_views: list[str] | tuple[str, ...] | None,
+) -> bool:
+    if icon != "chat":
+        return False
+    if not ui_views or "im_threads" not in ui_views:
+        return False
+    ver_str = version.strip().lstrip("vV") if isinstance(version, str) else ""
+    if not ver_str:
+        return False
+    try:
+        parsed = Version(ver_str)
+    except InvalidVersion:
+        return False
+    if parsed.epoch != 0:
+        return False
+    release_triplet = (parsed.major, parsed.minor, parsed.micro)
+    return _LEGACY_V2_CHAT_MIN_VERSION <= release_triplet < _LEGACY_V2_CHAT_MAX_EXCLUSIVE_VERSION
 
 
 def _is_legacy_safe_config_file(
@@ -280,12 +310,17 @@ def _is_legacy_safe_config_file(
     norm_posix: str,
     *,
     schema_version: int,
+    version: str | None = None,
+    icon: str | None = None,
+    ui_views: list[str] | tuple[str, ...] | None = None,
 ) -> bool:
-    return (
-        schema_version == 1
-        and norm_posix in _LEGACY_SAFE_CONFIG_FILES
-        and raw_parts == norm_posix.split("/")
-    )
+    if raw_parts != norm_posix.split("/") or norm_posix not in _LEGACY_SAFE_CONFIG_FILES:
+        return False
+    if schema_version == 1:
+        return True
+    if schema_version == 2:
+        return _is_legacy_v2_chat_manifest(version=version, icon=icon, ui_views=ui_views)
+    return False
 
 
 class ConnectorManifest(BaseModel):
@@ -376,7 +411,17 @@ class ConnectorManifest(BaseModel):
         norm = p.as_posix()
         raw_sv = info.data.get("schema_version")
         schema_ver = raw_sv if isinstance(raw_sv, int) and not isinstance(raw_sv, bool) else 0
-        if _is_legacy_safe_config_file(raw_parts, norm, schema_version=schema_ver):
+        raw_ver = info.data.get("version")
+        raw_icon = info.data.get("icon")
+        raw_views = info.data.get("ui_views")
+        if _is_legacy_safe_config_file(
+            raw_parts,
+            norm,
+            schema_version=schema_ver,
+            version=raw_ver if isinstance(raw_ver, str) else None,
+            icon=raw_icon if isinstance(raw_icon, str) else None,
+            ui_views=raw_views if isinstance(raw_views, (list, tuple)) else None,
+        ):
             return norm
         if len(raw_parts) < 2 or raw_parts[0] != "plugin_configs":
             raise ValueError(
@@ -1034,7 +1079,14 @@ class PluginManager:
                     f"Unsafe config_file '{manifest.config_file}': must stay strictly inside 'plugin_configs/'"
                 )
             norm = p.as_posix()
-            if _is_legacy_safe_config_file(raw_parts, norm, schema_version=manifest.schema_version):
+            if _is_legacy_safe_config_file(
+                raw_parts,
+                norm,
+                schema_version=manifest.schema_version,
+                version=manifest.version,
+                icon=manifest.icon,
+                ui_views=manifest.ui_views,
+            ):
                 cur = self.root
                 for part in p.parts:
                     cur = cur / part
@@ -3140,7 +3192,12 @@ class PluginManager:
                     or any(part in {"", ".", ".."} for part in cfg_p.parts)
                     or (
                         not _is_legacy_safe_config_file(
-                            raw_cfg_parts, cfg_norm, schema_version=manifest.schema_version
+                            raw_cfg_parts,
+                            cfg_norm,
+                            schema_version=manifest.schema_version,
+                            version=manifest.version,
+                            icon=manifest.icon,
+                            ui_views=manifest.ui_views,
                         )
                         and (len(raw_cfg_parts) < 2 or raw_cfg_parts[0] != "plugin_configs")
                     )
