@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import RawMemoryApp
 
@@ -143,17 +144,167 @@ final class NativeCaptureTests: XCTestCase {
         XCTAssertFalse(NativeFocusSensor.canReplay([:]))
     }
 
+    private func fixtureDirectory() throws -> URL {
+        let fm = FileManager.default
+        let tmp = ProcessInfo.processInfo.environment["TMPDIR"] ?? fm.temporaryDirectory.path
+        let dir = URL(fileURLWithPath: tmp).appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir.appendingPathComponent("logs"), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try fm.removeItem(at: dir) }
+        return dir
+    }
+
+    private func focusPayload(_ index: Int) -> [String: Any] {
+        [
+            "source": "window", "kind": "window_focus", "privacy": NativeFocusSensor.capturePrivacy,
+            "context": ["app_name": "Mail", "app_bundle": "com.apple.mail",
+                        "window_title": "Meeting {\(index)} \"]\" \\ 讨论"],
+            "t_start": index,
+        ]
+    }
+
     func testFocusQueueRetainsEveryUnacknowledgedCaptureAcrossRestarts() throws {
-        let original: [[String: Any]] = (0..<245).map { index in
-            [
-                "source": "window", "kind": "window_focus", "privacy": NativeFocusSensor.capturePrivacy,
-                "context": ["app_name": "Mail", "app_bundle": "com.apple.mail", "window_title": "Meeting \(index)"],
-                "t_start": index,
-            ]
+        let dir = try fixtureDirectory()
+        let legacy = dir.appendingPathComponent("logs/focus_pending_queue.json")
+        var excluded = focusPayload(-1)
+        excluded["privacy"] = ["tier": "shareable"] // Old Mail records were never allowed.
+        let original = try JSONSerialization.data(withJSONObject: [excluded] + (0..<5_000).map(focusPayload))
+        try original.write(to: legacy)
+        var spool = FocusSpool(dataDir: dir)
+        let first = try spool.head()
+        XCTAssertEqual(first.count, 200)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        // Simulate a restart with no receipt, and a crash after migration commit but before unlink.
+        try original.write(to: legacy)
+        spool = FocusSpool(dataDir: dir)
+        XCTAssertEqual(try spool.head().map(\.seq), first.map(\.seq))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+        try spool.append(focusPayload(5_000))
+        try spool.acknowledge(through: XCTUnwrap(first.last?.seq))
+        var next = 200
+        while true {
+            spool = FocusSpool(dataDir: dir)
+            let rows = try spool.head()
+            if rows.isEmpty { break }
+            XCTAssertLessThanOrEqual(rows.count, 200)
+            XCTAssertEqual(rows.compactMap { $0.payload["t_start"] as? Int }, Array(next..<(next + rows.count)))
+            next += rows.count
+            try spool.acknowledge(through: XCTUnwrap(rows.last?.seq))
+            if next > 5_001 { XCTFail("duplicated queued events"); break }
         }
-        let data = try JSONSerialization.data(withJSONObject: original)
-        let rows = try XCTUnwrap(NativeFocusSensor.replayablePayloads(data))
-        XCTAssertEqual(rows.compactMap { $0["t_start"] as? Int }, Array(0..<245))
-        XCTAssertNil(NativeFocusSensor.replayablePayloads(Data("[".utf8)))
+        XCTAssertEqual(next, 5_001)
+        try spool.append(focusPayload(next))
+        try spool.acknowledge(through: XCTUnwrap(first.last?.seq))
+        XCTAssertEqual(try spool.head().first?.payload["t_start"] as? Int, next)
+    }
+
+    func testFocusSpoolMalformedTailRollsBackAndPreservesOriginalOnRetry() throws {
+        let dir = try fixtureDirectory()
+        let legacy = dir.appendingPathComponent("logs/focus_pending_queue.json")
+        let blob = try JSONSerialization.data(withJSONObject: [focusPayload(1)])
+        let broken = blob.dropLast() + Data(",{".utf8)
+        try broken.write(to: legacy)
+        let spool = FocusSpool(dataDir: dir)
+        XCTAssertThrowsError(try spool.append(focusPayload(2)))
+        XCTAssertEqual(try Data(contentsOf: legacy), broken)
+        try blob.write(to: legacy)
+        try spool.flush()
+        XCTAssertEqual(try spool.head().compactMap { $0.payload["t_start"] as? Int }, [1, 2])
+    }
+
+    #if DEBUG
+    func testFocusSpoolFullDuringMigrationKeepsArchiveAndDoesNotDuplicateRows() throws {
+        let dir = try fixtureDirectory()
+        let archive = dir.appendingPathComponent("logs/focus_pending_queue.json")
+        let original = try JSONSerialization.data(withJSONObject: (0..<500).map(focusPayload))
+        try original.write(to: archive)
+        let spool = FocusSpool(dataDir: dir)
+        try spool.limitPagesForTest(1)
+        XCTAssertThrowsError(try spool.head()) { error in
+            XCTAssertEqual(error as? FocusSpool.Failure, .storage(SQLITE_FULL))
+        }
+        XCTAssertEqual(try Data(contentsOf: archive), original)
+        try spool.limitPagesForTest(8192)
+        for count in [200, 200, 100] {
+            let rows = try spool.head()
+            XCTAssertEqual(rows.count, count)
+            try spool.acknowledge(through: XCTUnwrap(rows.last?.seq))
+        }
+        XCTAssertTrue(try spool.head().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+    }
+
+    func testFocusSpoolSQLiteFullRetainsNewPayloadAndRetriesWithoutLosingExistingRows() throws {
+        let dir = try fixtureDirectory()
+        let spool = FocusSpool(dataDir: dir)
+        try spool.append(focusPayload(1))
+        try spool.limitPagesForTest(1)
+        var large = focusPayload(2)
+        large["content"] = ["text": String(repeating: "x", count: 512 * 1024)]
+        XCTAssertThrowsError(try spool.append(large)) { error in
+            XCTAssertEqual(error as? FocusSpool.Failure, .storage(SQLITE_FULL))
+        }
+        XCTAssertEqual(try FocusSpool(dataDir: dir).head().compactMap { $0.payload["t_start"] as? Int }, [1])
+        try spool.limitPagesForTest(8192)
+        try spool.flush()
+        XCTAssertEqual(try FocusSpool(dataDir: dir).head().compactMap { $0.payload["t_start"] as? Int }, [1, 2])
+    }
+    #endif
+
+    func testFocusSpoolRejectsRedirectedDirectoriesDatabasesAndLegacyQueues() throws {
+        let fm = FileManager.default
+        let dir = try fixtureDirectory()
+        let location = dir.appendingPathComponent("focus-pending")
+        let target = try fixtureDirectory()
+        let rootLink = dir.appendingPathComponent("redirect")
+        try fm.createSymbolicLink(at: rootLink, withDestinationURL: target)
+        XCTAssertThrowsError(try FocusSpool(dataDir: rootLink).head())
+        try fm.createSymbolicLink(at: location, withDestinationURL: target)
+        XCTAssertThrowsError(try FocusSpool(dataDir: dir).head())
+        XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("queue.sqlite3").path))
+        try fm.removeItem(at: location)
+        let victim = target.appendingPathComponent("preserve")
+        let sentinel = Data("fixture".utf8)
+        try sentinel.write(to: victim)
+        try fm.createDirectory(at: location, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let hardLink = location.appendingPathComponent("queue.sqlite3")
+        try fm.linkItem(at: victim, to: hardLink)
+        XCTAssertThrowsError(try FocusSpool(dataDir: dir).head())
+        try fm.removeItem(at: hardLink)
+        for path in ["focus-pending/queue.sqlite3", "focus-pending/queue.sqlite3-journal",
+                     "focus-pending/queue.sqlite3-wal", "focus-pending/queue.sqlite3-shm",
+                     "logs/focus_pending_queue.json"] {
+            let link = dir.appendingPathComponent(path)
+            try fm.createSymbolicLink(at: link, withDestinationURL: victim)
+            XCTAssertThrowsError(try FocusSpool(dataDir: dir).head(), path)
+            try fm.removeItem(at: link)
+            XCTAssertEqual(try Data(contentsOf: victim), sentinel)
+        }
+    }
+
+    func testFocusSpoolPrivatePermissionsAndFailedAckRetry() throws {
+        let dir = try fixtureDirectory()
+        let fm = FileManager.default
+        let location = dir.appendingPathComponent("focus-pending")
+        let database = location.appendingPathComponent("queue.sqlite3")
+        let spool = FocusSpool(dataDir: dir)
+        try spool.append(focusPayload(1))
+        try spool.append(focusPayload(2))
+        let first = try XCTUnwrap(spool.head().first)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: location.path)[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: database.path)[.posixPermissions] as? Int, 0o600)
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(database.path, &handle, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close_v2(handle) }
+        XCTAssertEqual(sqlite3_exec(handle, "BEGIN IMMEDIATE; DELETE FROM pending", nil, nil, nil), SQLITE_OK)
+        let journal = try fm.attributesOfItem(atPath: database.path + "-journal")
+        XCTAssertEqual(journal[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: location.path)
+        XCTAssertThrowsError(try spool.acknowledge(through: first.seq))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: location.path)
+        XCTAssertEqual(try FocusSpool(dataDir: dir).head().count, 2)
+        try spool.flush()
+        XCTAssertEqual(try spool.head().compactMap { $0.payload["t_start"] as? Int }, [2])
     }
 }

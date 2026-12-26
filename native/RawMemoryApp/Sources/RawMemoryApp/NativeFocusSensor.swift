@@ -24,14 +24,10 @@ final class NativeFocusSensor {
         var containsSecureInput = false
     }
 
-    private struct QueuedFocusEvent {
-        let seq: UInt64
-        let payload: [String: Any]
-    }
-
     private let engine: EngineManager
     private let isPaused: () -> Bool
     private let onEventsIngested: (Int) -> Void
+    private let onSpoolBlocked: (Bool) -> Void
     private let axQueue = DispatchQueue(label: "app.rawmemory.desktop.focus-ax", qos: .utility)
 
     private var observer: NSObjectProtocol?
@@ -61,13 +57,12 @@ final class NativeFocusSensor {
     /// the same trailing idle stretch twice.
     private var ongoingIdleMs: Int64 = 0
     private var sessionGeneration: UInt64 = 0
-    private var nextQueueSeq: UInt64 = 1
-    private var pendingQueue: [QueuedFocusEvent] = []
+    static let legacySpoolFilename = "focus_pending_queue.json"
+    private let spool: FocusSpool
+    private let spoolQueue = DispatchQueue(label: "app.rawmemory.desktop.focus-spool", qos: .utility)
+    private var pendingQueue: [FocusSpool.Record] = []
+    private var spoolBlocked = false
     private var isDrainingQueue: Bool = false
-
-    private var spoolFileURL: URL {
-        engine.dataDir.appendingPathComponent("logs/focus_pending_queue.json")
-    }
 
     private static let heartbeatIntervalSec: TimeInterval = 15.0
     private static let heartbeatToleranceSec: TimeInterval = 3.0
@@ -159,16 +154,18 @@ final class NativeFocusSensor {
     init(
         engine: EngineManager,
         isPaused: @escaping () -> Bool,
-        onEventsIngested: @escaping (Int) -> Void
+        onEventsIngested: @escaping (Int) -> Void,
+        onSpoolBlocked: @escaping (Bool) -> Void = { _ in }
     ) {
         self.engine = engine
         self.isPaused = isPaused
         self.onEventsIngested = onEventsIngested
-        loadSpoolFromDisk()
+        self.onSpoolBlocked = onSpoolBlocked
+        self.spool = FocusSpool(dataDir: engine.dataDir)
     }
 
     private var isTrackingInactive: Bool {
-        isPaused() || isSystemSleeping || isScreenLocked
+        isPaused() || isSystemSleeping || isScreenLocked || spoolBlocked
     }
 
     private var shouldRunHeartbeatTimer: Bool {
@@ -750,10 +747,16 @@ final class NativeFocusSensor {
         ) {
             enqueueEvent(evt)
         }
-        saveSpoolToDisk()
+        // Wait for queued writes before teardown, including the final interval.
+        do { try spoolQueue.sync { try spool.flush() } }
+        catch {
+            setSpoolBlocked(true)
+            NSLog("Raw Memory: 窗口采集停止前仍有记录未能存盘，请检查可用空间和目录权限。")
+        }
     }
 
     private func handleHeartbeatTick() {
+        if spoolBlocked || !pendingQueue.isEmpty { drainPendingQueueAsync() }
         if isTrackingInactive {
             resetActiveSessionState()
             return
@@ -1004,30 +1007,55 @@ final class NativeFocusSensor {
             includeOngoingIdle: includeOngoingIdle
         ) {
             enqueueEvent(evt)
-            saveSpoolToDisk()
-            drainPendingQueueAsync()
         } else if !isPaused() && !pendingQueue.isEmpty {
             drainPendingQueueAsync()
         }
     }
 
     private func enqueueEvent(_ evt: [String: Any]) {
-        let seq = nextQueueSeq
-        nextQueueSeq &+= 1
-        pendingQueue.append(QueuedFocusEvent(seq: seq, payload: evt))
+        spoolQueue.async { [weak self, spool] in
+            do {
+                try spool.append(evt)
+                DispatchQueue.main.async { [weak self] in self?.drainPendingQueueAsync() }
+            } catch {
+                DispatchQueue.main.async { [weak self] in self?.setSpoolBlocked(true) }
+            }
+        }
+    }
+
+    private func setSpoolBlocked(_ blocked: Bool) {
+        if blocked { resetActiveSessionState() }
+        if blocked || spoolBlocked != blocked { onSpoolBlocked(blocked) }
+        spoolBlocked = blocked
     }
 
     private func drainPendingQueueAsync() {
-        guard !isDrainingQueue, !pendingQueue.isEmpty else { return }
+        guard isRunning, !isDrainingQueue, spoolBlocked || !isTrackingInactive else { return }
         isDrainingQueue = true
+        if !pendingQueue.isEmpty && !spoolBlocked {
+            sendPendingBatch()
+            return
+        }
+        spoolQueue.async { [weak self, spool] in
+            let rows = try? spool.head()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.setSpoolBlocked(rows == nil)
+                self.pendingQueue = rows ?? []
+                self.sendPendingBatch()
+            }
+        }
+    }
+
+    private func sendPendingBatch() {
         // A legacy engine cannot acknowledge device-bound events. Limit each
         // delivery attempt without evicting unacknowledged records on disk.
         let snapshot = pendingQueue.prefix(200)
-        guard let maxSentSeq = snapshot.last?.seq else {
+        guard isRunning, !isTrackingInactive, let maxSentSeq = snapshot.last?.seq else {
             isDrainingQueue = false
             return
         }
-        let batch = snapshot.map(\.payload)
+        let batch = snapshot.map(\.payload).filter(Self.canReplay)
         let eng = engine
         let onIngested = onEventsIngested
         Task { [weak self] in
@@ -1038,20 +1066,32 @@ final class NativeFocusSensor {
 
     @MainActor
     private func finishDrain(
-        maxSentSeq: UInt64,
+        maxSentSeq: Int64,
         stats: BatchIngestStats,
         onIngested: @escaping @MainActor (Int) -> Void
     ) {
-        isDrainingQueue = false
-        if stats.ok {
-            pendingQueue.removeAll { $0.seq <= maxSentSeq }
-            saveSpoolToDisk()
-            if stats.created > 0 {
-                onIngested(stats.created)
-            }
-            if !pendingQueue.isEmpty && !isPaused() {
-                drainPendingQueueAsync()
-            }
+        guard stats.ok else {
+            isDrainingQueue = false
+            return
+        }
+        if stats.created > 0 { onIngested(stats.created) }
+        saveAcknowledgement(through: maxSentSeq) { [weak self] saved in
+            guard let self else { return }
+            self.isDrainingQueue = false
+            self.setSpoolBlocked(!saved)
+            guard saved else { return }
+            self.pendingQueue.removeAll { $0.seq <= maxSentSeq }
+            self.drainPendingQueueAsync()
+        }
+    }
+
+    private func saveAcknowledgement(
+        through maxSentSeq: Int64,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        spoolQueue.async { [spool] in
+            let saved = (try? spool.acknowledge(through: maxSentSeq)) != nil
+            DispatchQueue.main.async { completion(saved) }
         }
     }
 
@@ -1075,32 +1115,4 @@ final class NativeFocusSensor {
             && !legacyExcludedBundleIDs.contains(bundle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
-    static func replayablePayloads(_ data: Data) -> [[String: Any]]? {
-        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-        return arr.filter(Self.canReplay)
-    }
-
-    private func loadSpoolFromDisk() {
-        guard FileManager.default.fileExists(atPath: spoolFileURL.path),
-              let data = try? Data(contentsOf: spoolFileURL),
-              let arr = Self.replayablePayloads(data)
-        else { return }
-        pendingQueue = arr.map { payload in
-            let seq = nextQueueSeq
-            nextQueueSeq &+= 1
-            return QueuedFocusEvent(seq: seq, payload: payload)
-        }
-    }
-
-    private func saveSpoolToDisk() {
-        let dir = spoolFileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if pendingQueue.isEmpty {
-            try? FileManager.default.removeItem(at: spoolFileURL)
-            return
-        }
-        let rawPayloads = pendingQueue.map(\.payload)
-        guard let data = try? JSONSerialization.data(withJSONObject: rawPayloads) else { return }
-        try? data.write(to: spoolFileURL, options: .atomic)
-    }
 }

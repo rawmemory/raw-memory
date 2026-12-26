@@ -118,6 +118,14 @@ final class AppState: ObservableObject {
             isPaused: { [weak self] in self?.isPrivacyPaused ?? false },
             onEventsIngested: { [weak self] created in
                 self?.sessionCapturedCount += created
+            },
+            onSpoolBlocked: { [weak self] blocked in
+                let warning = "窗口采集已暂停，记录暂时无法保存。请检查磁盘空间和目录权限，保持应用打开以便自动重试。"
+                if blocked {
+                    self?.statusNote = warning
+                } else if self?.statusNote == warning {
+                    self?.statusNote = "窗口记录已恢复保存"
+                }
             }
         )
         self.focusSensor = focus
