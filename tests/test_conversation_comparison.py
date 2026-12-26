@@ -207,6 +207,8 @@ def _completed(store, key, path):
 def test_reused_steps_match_the_archived_occurrence_regardless_of_file_order(archive, existing_last):
     hub, instance, root = archive
     log = next((root / "brain").rglob("transcript.jsonl"))
+    orig_cp = hub.get_collector_checkpoint("ai_chat", f"antigravity:{log}")
+    assert orig_cp is not None
     old = json.loads(log.read_text())
     other = {**old, "content": "Second question", "created_at": old["created_at"] + 222}
     _write(log, *((other, old) if existing_last else (old, other)))
@@ -220,6 +222,20 @@ def test_reused_steps_match_the_archived_occurrence_regardless_of_file_order(arc
         with hub._tx(True) as db:
             db.execute("""UPDATE raw_events SET event_json=json_set(event_json,'$.context.turn_index',1)
                         WHERE connector='chat-history/antigravity'""")
+    # Restore the real pre-rewrite checkpoint (removed only to enroll the spoofed audit above)
+    # so sync detects the in-place rewrite via its verified boundary rather than relying on
+    # legacy boundary-less replay.
+    hub.set_collector_checkpoint(
+        "ai_chat",
+        f"antigravity:{log}",
+        device_id=orig_cp["device_id"],
+        inode=orig_cp["inode"],
+        file_size=orig_cp["file_size"],
+        mtime_ns=orig_cp["mtime_ns"],
+        byte_offset=orig_cp["byte_offset"],
+        content_sha256=orig_cp["content_sha256"],
+        cursor=orig_cp["cursor"],
+    )
     instance.sync(DirectHubSink(hub), HubCheckpointStore(hub))
     after = _audit(hub, "antigravity")
     assert after["counts"]["matched"] == after["sources"]["fully_matched"] == 2
