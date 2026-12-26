@@ -3111,9 +3111,16 @@ class HubStore:
                     )
                 if old_tier != tier:
                     self._propagate_evidence_privacy(conn, raw_id, now)
-                if (event["source"] == "browser" and event["kind"] == "bookmark"
-                        and (old_tier != tier or existing["valid_until"] != valid_until)):
-                    self._restrict_bookmark_receipts(conn, now, [raw_id], record=write_l0)
+                if event["source"] == "browser" and event["kind"] == "bookmark":
+                    # A legacy ID can survive a change of device or profile. Recheck
+                    # its receipts now, but never against an intermediate L0 revision.
+                    identity_changed = (
+                        existing["device_id"] != event.get("device_id")
+                        or old_ctx.get("profile_ref") != context.get("profile_ref")
+                    )
+                    if (old_tier != tier or existing["valid_until"] != valid_until
+                            or (identity_changed and (write_l0 or not _defer_generated_links))):
+                        self._restrict_bookmark_receipts(conn, now, [raw_id], record=write_l0)
                 if write_l0 and (
                     old_tier != tier or privacy_is_locked(event.get("privacy")) != old_lock
                 ):

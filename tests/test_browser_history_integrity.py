@@ -454,6 +454,71 @@ def test_bookmark_delta_requires_live_original_after_ingest_and_rebuild(tmp_path
     assert copy.get_raw(child, agent=False)["privacy"]["locked"]
 
 
+@pytest.mark.parametrize("change", ["device", "profile", "unchanged"])
+def test_bookmark_revisions_recheck_observations_before_rebuild(tmp_path, monkeypatch, change):
+    from context_collectors.runtime import StandaloneCheckpointStore
+
+    monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-a")
+    monkeypatch.setenv("RAW_MEMORY_LOCAL_DEVICE_ALIASES", "fixture-a,fixture-b")
+    store = HubStore(tmp_path / "hub")
+    cfg = store.data_dir / "browser_config.json"
+    original = _source(tmp_path / "first")
+    src, checkpoints = original, HubCheckpointStore(store)
+
+    def sync(title=None):
+        nodes = [{"type": "url", "id": "1", "name": title, "url": _PAGE}] if title else []
+        src.bookmarks_path.write_text(json.dumps({"roots": {"bar": {"children": nodes}}}))
+        collector = browser.BrowserHistoryCollector(sources=[src], data_dir=store.data_dir)
+        result = collector.sync(DirectHubSink(store), checkpoints)
+        assert not result.skipped_errors
+
+    sync()
+    sync("Original")
+    browser.save_browser_config(cfg, {"sync_bookmarks": False})
+    sync()
+    browser.save_browser_config(cfg, {"sync_bookmarks": True})
+    sync()
+    rows = {r["kind"]: r["id"] for r in store.list_raw(agent=True)}
+    parent = rows.pop("bookmark")
+    assert set(rows) == {"bookmark_change", "bookmark_reconcile"}
+    old = set(rows.values())
+
+    if change == "device":
+        monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-b")
+    elif change == "profile":
+        # A new checkpoint database can reuse legacy unscoped IDs for a different profile.
+        src = _source(tmp_path / "second")
+        checkpoints = StandaloneCheckpointStore(tmp_path / "other.sqlite3")
+        sync()
+    sync("Revised")
+    current, = {r["id"] for r in store.list_raw(agent=False)} - old - {parent}
+
+    def check(hub, latest, prior):
+        visible = {parent, latest} | (prior if change == "unchanged" else set())
+        assert {r["id"] for r in hub.list_raw(agent=True)} == visible
+        assert {r["id"] for r in hub.list_raw(agent=False)} == {parent, latest} | prior
+        for rid in prior - visible:
+            privacy = hub.get_raw(rid, agent=False)["privacy"]
+            assert privacy["tier"] == "local_only" and privacy["locked"]
+        with external_delivery():
+            assert all(r["kind"] == "bookmark" for r in hub.list_raw(agent=True))
+
+    check(store, current, old)
+    store.rebuild_from_l0()
+    check(store, current, old)
+    # Returning to the first identity cannot reopen receipts locked on the first switch.
+    monkeypatch.setenv("CONTEXT_HUB_DEVICE_ID", "fixture-a")
+    src, checkpoints = original, HubCheckpointStore(store)
+    sync("Restored")
+    restored, = {r["id"] for r in store.list_raw(agent=False)} - old - {parent, current}
+    check(store, restored, old | {current})
+    with closing(HubStore(tmp_path / "copy")) as copy:
+        shutil.copytree(store.raw_log.root, copy.raw_log.root, dirs_exist_ok=True)
+        copy.rebuild_from_l0()
+        check(copy, restored, old | {current})
+    store.close()
+
+
 def test_bookmark_differences_preserve_snapshots_and_local_observations(tmp_path: Path) -> None:
     src = _source(tmp_path)
     hub = tmp_path / "hub"
