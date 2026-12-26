@@ -1962,7 +1962,7 @@ async function saveBrowserConfig(panel) {
     if (err && (err.status === 503 || err.body?.config?.config_error)) {
       panel.dataset.blocked = "invalid";
       result.textContent = "无法保存。请检查本机服务和隐私配置后重新检测。";
-    } else if (err && err.status > 0) {
+    } else if (err && (err.status > 0 || typeof err.body?.detail === "string")) {
       result.textContent = typeof err.body?.detail === "string"
         ? err.body.detail
         : (err.detail || "保存失败，请检查输入后重试。");

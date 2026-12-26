@@ -1145,7 +1145,7 @@ const dom = new JSDOM(data.html, {
         }
         if (failNextWarehouse) {
           failNextWarehouse = false;
-          return { ok: false, status: 503, json: async () => ({ detail: 'busy' }), text: async () => 'busy' };
+          return { ok: false, status: 500, json: async () => ({ detail: 'busy' }), text: async () => 'busy' };
         }
         const respObj = swrQueue.length ? swrQueue.shift() : warehousePayload;
         return { ok: true, status: 200, json: async () => respObj, text: async () => JSON.stringify(respObj) };
