@@ -5,7 +5,7 @@ import {
   utimesSync, writeFileSync,
 } from 'node:fs';
 import { resolve } from 'node:path';
-import { files, releaseManifest, validateManifest, validateReader } from './release_manifest.mjs';
+import { files, releaseManifest, storeFiles, validateManifest, validateReader } from './release_manifest.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const store = process.argv.includes('--store');
@@ -17,7 +17,8 @@ const outDir = resolve(root, 'dist-release');
 // Always build the archive from reviewed inputs, even if dist/ holds a development build.
 execFileSync(process.execPath, [resolve(root, 'scripts/build.mjs'), '--release', ...(store ? ['--store'] : [])], { cwd: root, stdio: 'inherit' });
 
-const manifest = releaseManifest(dist);
+const baseFiles = store ? storeFiles : files;
+const manifest = releaseManifest(dist, baseFiles);
 if (store) validateReader(dist, manifest);
 const zipName = `read-for-agent-${store ? 'store' : visible ? 'visible' : 'mv3'}-v${manifest.version}.zip`;
 mkdirSync(outDir, { recursive: true });
@@ -25,10 +26,10 @@ const stage = mkdtempSync(resolve(outDir, '.mv3-'));
 try {
   // Only normalize scratch copies. Do not change a developer's unpacked extension.
   mkdirSync(resolve(stage, 'icons'));
-  for (const file of files) {
+  for (const file of baseFiles) {
     copyFileSync(resolve(dist, file), resolve(stage, file));
   }
-  const members = [...files];
+  const members = [...baseFiles];
   if (visible) {
     const { addManualSaving } = await import('./visible-chat.mjs');
     members.push(...await addManualSaving(root, stage));

@@ -10,7 +10,12 @@ export async function addManualSaving(root, stage) {
   const write = (file, data) => writeFileSync(resolve(stage, file), data);
   const manifest = JSON.parse(read('manifest.json'));
   const hosts = Object.values(JSON.parse(readFileSync(resolve(src, 'hosts.json'), 'utf8'))).flat();
-  if (manifest.content_scripts?.length !== 1 || !manifest.content_scripts[0].matches.includes('https://*/*')
+  const scripts = manifest.content_scripts;
+  const hasExpectedScripts = Array.isArray(scripts) &&
+    (scripts.length === 1 || (scripts.length === 2 &&
+      scripts[1]?.js?.length === 1 && scripts[1].js[0] === 'ai_metadata_main.js' && scripts[1].world === 'MAIN')) &&
+    scripts[0]?.matches?.includes('https://*/*');
+  if (!hasExpectedScripts
     || manifest.externally_connectable || manifest.optional_host_permissions
     || !hosts.length || hosts.some(h => !/^[a-z0-9.-]+\.[a-z]+$/.test(h))) {
     throw new Error('Review desktop origins for manual saving');

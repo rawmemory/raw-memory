@@ -91,6 +91,7 @@ footer { min-height: 48px; justify-content: space-between; margin: 0 -5px; }
 }
 #queueDetails:hover { background: var(--tonal); }
 #queueDetails svg { flex: none; }
+.notice { font-size: 12px; color: var(--warn); margin: 6px 4px 0; }
 #receipt {
   border-top: 1px solid var(--rule); justify-content: space-between;
   padding: 10px 3px 12px; overflow-wrap: anywhere; max-height: 90px; overflow-y: auto;
@@ -130,6 +131,33 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .group { padding: 5px 13px; }
 .group + .group { margin-top: 10px; }
 .group p { font-size: 12px; margin: 2px 0 8px; }
+#aiExtensionId { font: 11.5px ui-monospace, monospace; margin-bottom: 8px; }
+#aiIdLine { margin-bottom: 5px; justify-content: space-between; }
+#aiSites { display: grid; grid-template-columns: 1fr 1fr; column-gap: 18px; }
+#aiSites label { min-height: 32px; }
+#aiQueueLine { border-top: 1px solid var(--rule); padding-top: 9px; justify-content: space-between; }
+#aiQueueStatus { margin: 0; }
+#aiQueueStatus[data-issue] { color: var(--warn); }
+.page:has(#historyBtn:not([hidden])) .actions button { padding-inline: 7px; }
+#historySection { font-variant-numeric: tabular-nums; }
+#historyPhase { color: var(--ink); font-weight: 550; }
+#historyHint, #historyGaps[data-issue], #historyReasons { color: var(--warn); }
+#historyReport dl {
+  display: grid; grid-template-columns: repeat(3, 1fr); text-align: center;
+  background: var(--base); border-radius: 10px; padding: 8px 0; margin: 6px 0 9px;
+}
+#historyReport dl > div + div { border-left: 1px solid var(--rule); }
+#historyReport dt { color: var(--secondary); font-size: 11.5px; }
+#historyReport dd { font-size: 17px; font-weight: 550; margin: 0; }
+#historyReport p { margin-block: 3px; }
+#historyUpdated { padding-bottom: 5px; }
+#historyControls { margin: 0; padding: 0; border: 0; min-width: 0; }
+#historyControls .line { flex-wrap: wrap; }
+#historySetup { margin-top: 9px; }
+#historySetup p { margin-bottom: 0; }
+#historyStart { width: 100%; }
+#historyDisable { margin-top: 11px; border-top: 1px solid var(--rule); padding-top: 3px; }
+#historyStop { color: var(--error); margin-left: -8px; }
 label, summary { min-height: 37px; display: flex; align-items: center; justify-content: space-between; }
 label[for] { min-height: 28px; margin-top: 5px; }
 summary { font-weight: 550; list-style: none; }

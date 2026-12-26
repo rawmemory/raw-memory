@@ -1,6 +1,10 @@
+import { aiSession, aiSite } from './ai_routes';
+import { backfillSite } from './ai_backfill';
+import { isHistoryStart } from './ai_history';
+import { bindHistoryPanel } from './history_panel';
 import { feedAllowed, feedProfiles, feedSite } from './feed_recipe';
 import { BROWSER_LABELS, pageRef } from './page_evidence';
-import { extractDomain, isDomainBlocked } from './sanitizer';
+import { extractDomain, isAiDomainBlocked, isDomainBlocked } from './sanitizer';
 import { DEFAULT_SETTINGS, isLocalHubUrl, type ClipPrivacySetting, type ClipSelectionResult, type ExtensionSettings, type PageLiveStatus } from './types';
 
 const el = (id: string) => document.getElementById(id)!;
@@ -8,7 +12,8 @@ const input = (id: string) => el(id) as HTMLInputElement;
 const select = (id: string) => el(id) as HTMLSelectElement;
 const button = (id: string) => el(id) as HTMLButtonElement;
 const vault = () => el('vaultSection') as HTMLDetailsElement;
-const switches = ['enabled', 'trackReading', 'trackLinks', 'trackObjects', 'trackFeed', 'recordActivity', 'sidebarEnabled'] as const;
+const aiSiteInputs = () => [...document.querySelectorAll<HTMLInputElement>('#aiSites input')];
+const switches = ['enabled', 'trackReading', 'trackLinks', 'trackObjects', 'trackFeed', 'recordActivity', 'sidebarEnabled', 'aiImages'] as const;
 const toggle = (key: typeof switches[number]) => input(key === 'sidebarEnabled' ? 'sidebar' : key);
 
 let settings: ExtensionSettings;
@@ -80,6 +85,43 @@ function showBlockAction(blocked: boolean) {
   el('blockLabel').textContent = label;
 }
 
+const aiLabels = {
+  waiting: '等待对话内容稳定',
+  saved: '本机已确认收到对话批次',
+  queued: '对话待补传到本机',
+  error: '对话保存失败，请检查云端接入',
+  disabled: '对话采集未启用',
+  paused: '本机暂停采集，本次对话未写入',
+  excluded: '此页不采集对话',
+};
+type AiStatus = { state: keyof typeof aiLabels; count: number };
+
+async function showAiPage(tabId: number, url: string, provider: string, version: number) {
+  el('aiSettingsBtn').hidden = false;
+  el('historyBtn').hidden = !isHistoryStart(url) && !backfillSite(url);
+  const meta = el('pageMeta');
+  const session = aiSession(url);
+  if (!session) {
+    meta.textContent = aiLabels.excluded;
+    return;
+  }
+  if (!settings.aiSites?.includes(provider)) {
+    meta.textContent = '本站对话采集已关闭';
+    return;
+  }
+  const page: { url: string; aiStatus?: AiStatus } | null =
+    await chrome.tabs.sendMessage(tabId, { type: 'GET_PAGE_STATUS' }).catch(() => null);
+  if (version !== refreshVersion) return;
+  const ai = page?.aiStatus;
+  if (!ai || !page?.url || aiSite(page.url) !== provider || aiSession(page.url) !== session) {
+    meta.textContent = '未连接到此对话，可刷新网页后重试';
+    return;
+  }
+  // The counter covers detected messages, including those still streaming.
+  const label = ai.state === 'queued' && queueDrained ? '本机已回执，当前无待补传批次' : aiLabels[ai.state];
+  meta.textContent = label + (ai.count > 0 ? ' · 页面可见 ' + ai.count + ' 条' : '');
+}
+
 // The popup describes only what this extension can confirm. A saved snapshot
 // and the time the page was in front are independent of video playback.
 async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
@@ -103,6 +145,7 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
   const block = button('blockDomainBtn');
   pin.hidden = pin.disabled = block.hidden = block.disabled = true;
   el('noteBtn').hidden = el('selectionClipBox').hidden = true;
+  el('aiSettingsBtn').hidden = el('historyBtn').hidden = true;
   showNote(false);
   button('clipSelectionBtn').disabled = true;
   el('selectionPreview').textContent = '';
@@ -117,9 +160,11 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
     return;
   }
   const site = feedSite(url);
+  const provider = aiSite(url);
   const userBlocked = settings.blockedDomains.includes(domain);
   const otherRules = settings.blockedDomains.filter(d => d !== domain);
-  if (isDomainBlocked(url, otherRules) || (site && !feedAllowed(url, site))) {
+  const blockedByRule = provider ? isAiDomainBlocked(url, otherRules) : isDomainBlocked(url, otherRules);
+  if (blockedByRule || (site && !feedAllowed(url, site))) {
     meta.textContent = '根据隐私规则，此页面不采集';
     return;
   }
@@ -132,6 +177,7 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
     showBlockAction(true);
     return;
   }
+  if (provider) return showAiPage(tab.id, url, provider, version);
   const page: PageLiveStatus | null = await chrome.tabs.sendMessage(tab.id, {
     type: 'GET_PAGE_STATUS',
   }).catch(() => null);
@@ -172,6 +218,45 @@ async function showPage(tab?: chrome.tabs.Tab, version = refreshVersion) {
     el('selectionPreview').textContent = page.selectionPreview || '';
     el('selectionClipBox').hidden = false;
   }
+}
+
+const aiIssues = {
+  approval: '请在工作台授权扩展 ID',
+  paused: '请检查本机隐私暂停与 AI 对话开关',
+  blocked: '工作台拒绝接收，请检查站点授权',
+  invalid: '已隔离被拒消息，可手动重试',
+  receipt: '工作台回执不完整，已保留待补传批次',
+  destination: '旧批次仅补传到原本机地址，请切回后重试',
+  storage: '本机队列读写失败，请检查浏览器存储空间',
+  unsupported: '请连接新版本机工作台（默认端口 8765）',
+  offline: '本机工作台离线',
+  '': '',
+};
+
+let queueDrained = false;
+function showAiQueue(queue?: {
+  pending: number; issue: keyof typeof aiIssues; rejected?: number; lastAckAt?: number;
+  filtered?: number; writeFailedAt?: number;
+}) {
+  const pending = queue?.pending || 0;
+  const issue = aiIssues[queue?.issue || ''];
+  queueDrained = !!queue?.lastAckAt && !pending && !issue && !queue.writeFailedAt;
+  const date = (t: number) => new Date(t).toLocaleString('zh-CN', { hour12: false });
+  const text = [
+    pending && pending + ' 条 AI 消息待补传',
+    queue?.rejected && '其中 ' + queue.rejected + ' 条被拒',
+    issue,
+  ].filter(Boolean).join(' · ');
+  el('aiNotice').hidden = !text;
+  el('aiNotice').textContent = text;
+  el('aiQueueStatus').textContent = [
+    text || (queue ? '暂无待补传的对话' : '无法确认队列状态'),
+    queue?.lastAckAt && '最近收到回执 ' + date(queue.lastAckAt),
+    queue?.filtered && '回执累计过滤 ' + queue.filtered + ' 条次',
+    queue?.writeFailedAt && date(queue.writeFailedAt) + ' 曾入队失败，请复核该时段对话',
+  ].filter(Boolean).join(' · ');
+  el('aiQueueStatus').toggleAttribute('data-issue', !!issue || !!queue?.writeFailedAt);
+  button('flushAiBtn').disabled = !settings.enabled || !pending;
 }
 
 function showQueue(total: number, lost: number, held = 0) {
@@ -226,6 +311,7 @@ async function refresh() {
       }
     }
     showQueue(res.queuedCount ?? 0, res.lostCount ?? 0, held);
+    showAiQueue(res.aiQueue);
     await showPage(tab, version);
     if (version !== refreshVersion) return;
     button('settingsBtn').disabled = false;
@@ -241,6 +327,7 @@ async function refresh() {
     el('pageMeta').textContent = '无法确认采集状态，请重试';
     button('settingsBtn').disabled = true;
     el('queueDetails').hidden = true;
+    el('aiNotice').hidden = true;
   }
   if (focused && !el('overview').hidden &&
       (document.activeElement === document.body || document.activeElement === focused)) {
@@ -252,6 +339,9 @@ async function refresh() {
 
 function renderSettings() {
   for (const key of switches) toggle(key).checked = settings[key] === true;
+  for (const site of aiSiteInputs()) site.checked = !!settings.aiSites?.includes(site.value);
+  input('aiExtensionId').value = chrome.runtime.id || '';
+  button('copyAiIdBtn').disabled = !chrome.runtime.id;
   el('feedSettings').hidden = !feedProfiles.length;
   el('feedSites').textContent = '仅适用于 ' + feedProfiles.map(p => p.hosts[0]).join('、') + ' 的指定页面。';
   const browser = select('browserLabel');
@@ -290,6 +380,10 @@ function switchView(editing: boolean) {
 
 async function saveSettings() {
   const patch: Partial<ExtensionSettings> = {};
+  const sites = aiSiteInputs();
+  if (sites.some(site => site.checked !== !!settings.aiSites?.includes(site.value))) {
+    patch.aiSites = sites.filter(site => site.checked).map(site => site.value);
+  }
   for (const key of switches) {
     if (key === 'trackFeed' && !feedProfiles.length) continue;
     if (toggle(key).checked !== settings[key]) patch[key] = toggle(key).checked;
@@ -378,7 +472,7 @@ async function capture(clip: boolean) {
   const draft = note.value;
   const text = el('noteBox').hidden ? '' : draft.trim();
   const tab = await activeTab();
-  if (tab?.id === undefined || note.value !== draft || (text && el('noteBox').hidden)) return;
+  if (tab?.id === undefined || aiSite(tab.url || '') || note.value !== draft || (text && el('noteBox').hidden)) return;
   const res: ClipSelectionResult | null = await chrome.tabs.sendMessage(tab.id, {
     type: clip ? 'CLIP_SELECTION' : 'CAPTURE_NOW', pageUrl: tab.url, note: text,
   }).catch(() => null);
@@ -462,6 +556,15 @@ function action(id: string, run: () => Promise<void>) {
 document.addEventListener('DOMContentLoaded', () => {
   void refresh();
   button('settingsBtn').addEventListener('click', () => switchView(true));
+  bindHistoryPanel(() => settings, () => currentTab, activeTab);
+  for (const [id, target] of [['aiSettingsBtn', 'aiSection'], ['historyBtn', 'historySection']]) {
+    button(id).addEventListener('click', () => {
+      switchView(true);
+      const section = el(target) as HTMLDetailsElement;
+      section.open = true;
+      section.querySelector('summary')?.focus();
+    });
+  }
   button('backBtn').addEventListener('click', () => switchView(false));
   button('queueDetails').addEventListener('click', () => {
     switchView(true);
@@ -508,7 +611,23 @@ document.addEventListener('DOMContentLoaded', () => {
     else if (el('status').dataset.state === 'offline') feedback('请打开本机 Raw Memory 后重试');
   });
   action('openBtn', async () => {
-    await chrome.tabs.create({ url: workbench + '/#channels/browser' });
+    const channel = aiSite(currentTab?.url || '') ? 'ai_chat' : 'browser';
+    await chrome.tabs.create({ url: workbench + '/#channels/' + channel });
+  });
+  action('copyAiIdBtn', async () => {
+    try {
+      await navigator.clipboard.writeText(chrome.runtime.id);
+      feedback('已复制扩展 ID');
+    } catch {
+      input('aiExtensionId').select();
+      feedback('请手动复制选中的扩展 ID');
+    }
+  });
+  action('flushAiBtn', async () => {
+    const queue = await chrome.runtime.sendMessage({ type: 'FLUSH_AI' });
+    if (typeof queue?.pending !== 'number') return feedback('无法确认补传结果，请重试');
+    feedback(queue.issue || queue.pending ? '仍有对话未补传，请检查队列状态' : 'AI 对话队列已清空');
+    await refresh();
   });
   action('saveBtn', saveSettings);
   action('blockDomainBtn', changeDomain);
