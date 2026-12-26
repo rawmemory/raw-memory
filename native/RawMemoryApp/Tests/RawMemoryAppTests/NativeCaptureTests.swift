@@ -7,11 +7,13 @@ private final class SyntheticWorkbench: URLProtocol {
     private static let lock = NSLock()
     private static var supportsDeviceBound: [Bool] = []
     private static var requests: [String] = []
+    private static var receipt: [String: Any] = [:]
 
-    static func reset(_ support: [Bool]) {
+    static func reset(_ support: [Bool], receipt: [String: Any]? = nil) {
         lock.withLock {
             supportsDeviceBound = support
             requests = []
+            Self.receipt = receipt ?? ["created": 1, "existing": 0, "updated": 0, "deleted_skipped": 0]
         }
     }
 
@@ -32,7 +34,7 @@ private final class SyntheticWorkbench: URLProtocol {
                 }
                 return reply
             }
-            return ["created": 1, "existing": 0]
+            return Self.receipt
         }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -102,6 +104,42 @@ final class NativeCaptureTests: XCTestCase {
         let retry = await engine.ingestBatchWithStats([payload])
         XCTAssertTrue(retry.ok)
         XCTAssertEqual(SyntheticWorkbench.paths, ["/api/v2/health", "/api/v2/events/batch"])
+    }
+
+    func testFocusReceiptRequiresCompleteIntegerCountsAndRejectsFalseSuccess() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SyntheticWorkbench.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let dir = try fixtureDirectory()
+        let engine = EngineManager(dataDir: dir, port: 0, session: session)
+        let events = (0..<4).map(focusPayload)
+        let complete: [String: Any] = ["created": 1, "updated": 1, "existing": 1, "deleted_skipped": 1]
+        SyntheticWorkbench.reset([true], receipt: ["created": 1])
+        let partial = await engine.ingestBatchWithStats(events)
+        XCTAssertFalse(partial.ok)
+        SyntheticWorkbench.reset([true], receipt: complete)
+        let retry = await engine.ingestBatchWithStats(events)
+        XCTAssertTrue(retry.ok)
+        for (key, value) in [
+            ("ok", false as Any), ("ok", 1), ("failed", 1), ("status", "partial"), ("dropped", 1),
+            ("submitted", 5), ("accepted", 3), ("error", "partial"), ("existing", true),
+            ("updated", -1), ("created", "1"), ("existing", 0), ("existing", 2),
+            ("deleted_skipped", NSNull()), ("created", Int.max), ("spooled", 1),
+        ] {
+            var receipt = complete
+            receipt[key] = value
+            XCTAssertFalse(BatchIngestStats.confirmsWindowBatch(receipt, expected: 4), key)
+        }
+        var missing = complete
+        missing.removeValue(forKey: "updated")
+        XCTAssertFalse(BatchIngestStats.confirmsWindowBatch(missing, expected: 3))
+        var fractional = complete
+        fractional["existing"] = NSNumber(value: 1.0)
+        XCTAssertFalse(BatchIngestStats.confirmsWindowBatch(fractional, expected: 4))
+        SyntheticWorkbench.reset([true], receipt: ["created": 1])
+        let calendar = await engine.ingestBatchWithStats([["source": "calendar.local"]])
+        XCTAssertTrue(calendar.ok)
     }
 
     func testExclusionsApplyBeforeCaptureAndToQueuedWindows() {

@@ -31,6 +31,37 @@ struct BatchIngestStats {
     let ok: Bool
     let created: Int
     let existing: Int
+
+    /// Both the standalone Hub and Workbench report these four disjoint outcomes.
+    /// A 2xx response alone is insufficient to release an offline focus batch.
+    static func confirmsWindowBatch(_ receipt: [String: Any], expected: Int) -> Bool {
+        func count(_ key: String) -> Int? {
+            guard let value = receipt[key] as? NSNumber,
+                  CFGetTypeID(value) == CFNumberGetTypeID(), !CFNumberIsFloatType(value),
+                  let n = value as? Int, n >= 0, n <= expected else { return nil }
+            return n
+        }
+        if let ok = receipt["ok"] {
+            guard let value = ok as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID(),
+                  value.boolValue else { return false }
+        }
+        if let status = receipt["status"] {
+            guard let text = status as? String, ["ok", "success"].contains(text) else { return false }
+        }
+        guard receipt["error"] == nil, receipt["errors"] == nil else { return false }
+        for key in ["accepted", "submitted"] where receipt[key] != nil && count(key) != expected {
+            return false
+        }
+        for key in ["failed", "rejected", "dropped", "spooled"] where receipt[key] != nil && count(key) != 0 {
+            return false
+        }
+        var remaining = expected
+        for key in ["created", "updated", "existing", "deleted_skipped"] {
+            guard let n = count(key), n <= remaining else { return false }
+            remaining -= n
+        }
+        return remaining == 0
+    }
 }
 
 struct PulseChannelItem: Identifiable, Sendable {
@@ -1975,6 +2006,10 @@ final class EngineManager {
                 else {
                     allOK = false
                     continue
+                }
+                if slice.contains(where: { $0["source"] as? String == "window" }),
+                   !BatchIngestStats.confirmsWindowBatch(obj, expected: slice.count) {
+                    return BatchIngestStats(ok: false, created: totalCreated, existing: totalExisting)
                 }
                 totalCreated += obj["created"] as? Int ?? 0
                 totalExisting += obj["existing"] as? Int ?? 0
