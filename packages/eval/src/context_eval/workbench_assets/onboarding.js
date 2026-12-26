@@ -24,6 +24,7 @@ const ONBOARDING_STATE = {
     loading: false,
     loaded: false,
     importing: false,
+    needsRescan: false,
     data: null,
     selected: {},
     result: null,
@@ -214,12 +215,34 @@ function _obLeaveForSubpage(stepNum) {
   _obRenderReturnBar();
 }
 
+let _obStateReqSeq = 0;
+let _obDiscoverSeq = 0;
+let _obTelemetrySeq = 0;
+let _obPreviewSeq = 0;
+
+// A write can have completed even if its response was lost. Never replay it
+// after a busy response. Polling has its own bounded, receipt-specific loop.
+async function _obFetchJson(url, opts = {}) {
+  if (typeof fetchJsonChecked === "function") {
+    const read = !opts.method || opts.method === "GET";
+    return fetchJsonChecked(url, read ? opts : { ...opts, maxRetries: 0 });
+  }
+  if (typeof fetch !== "function") throw new Error("暂时无法连接工作台");
+  const response = await fetch(url, opts);
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || typeof data !== "object") {
+    throw new Error(data?.detail || data?.error || "请求未得到有效回执");
+  }
+  return data;
+}
+
 async function loadOnboardingState(force = false) {
   if (ONBOARDING_STATE.loaded && !force) return ONBOARDING_STATE;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return ONBOARDING_STATE;
+  const seq = ++_obStateReqSeq;
   try {
-    const res = await fetch("/api/v1/onboarding/state");
-    if (!res.ok) return ONBOARDING_STATE;
-    const data = await res.json();
+    const data = await _obFetchJson("/api/v1/onboarding/state");
+    if (seq !== _obStateReqSeq || !data || typeof data !== "object") return ONBOARDING_STATE;
     ONBOARDING_STATE.loaded = true;
     ONBOARDING_STATE.completed = Boolean(data.completed);
     ONBOARDING_STATE.dismissed = Boolean(data.dismissed);
@@ -233,8 +256,9 @@ async function loadOnboardingState(force = false) {
 }
 
 async function _persistOnboardingState(patch) {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   try {
-    await fetch("/api/v1/onboarding/state", {
+    await _obFetchJson("/api/v1/onboarding/state", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
@@ -305,42 +329,49 @@ async function _obToggleLaunchAtLogin(enabled) {
 
 async function _obDiscoverAgentMemories(force = false) {
   const ai = ONBOARDING_STATE.agentImport;
-  if (ai.loading) return ai.data;
+  if (ai.loading || ai.importing) return ai.data;
   if (ai.loaded && !force) return ai.data;
+  const seq = ++_obDiscoverSeq;
   ai.loading = true;
   ai.error = "";
-  if (force) { ai.result = null; ai.status = ""; }
+  if (force) { ai.result = null; ai.status = ""; ai.selected = {}; }
   if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) {
     renderOnboardingOverlay();
   }
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/discover");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
+    const data = await _obFetchJson("/api/v1/connect/agent-memories/discover");
+    if (seq !== _obDiscoverSeq) return ai.data;
+    if (data.ok === false) {
       throw new Error(data.detail || data.error || "扫描本机已有记忆失败");
     }
     ai.data = data;
+    ai.needsRescan = false;
     // A scan only offers sources. Re-scanning cannot carry approval across file changes.
     ai.selected = {};
     ai.loaded = true;
   } catch (err) {
-    ai.error = String((err && err.message) || err || "扫描失败");
+    if (seq !== _obDiscoverSeq) return ai.data;
+    ai.error = String((err && (err.detail || err.message)) || err || "扫描失败");
     ai.loaded = true;
   } finally {
-    ai.loading = false;
-    if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) {
-      renderOnboardingOverlay();
+    if (seq === _obDiscoverSeq) {
+      ai.loading = false;
+      if (ONBOARDING_STATE.open && ONBOARDING_STATE.step === 4) {
+        renderOnboardingOverlay();
+      }
     }
   }
   return ai.data;
 }
 
 async function _obRefreshDiscoverDataSilently() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   const ai = ONBOARDING_STATE.agentImport;
+  if (ai.loading) return;
+  const seq = ++_obDiscoverSeq;
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/discover");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) return;
+    const data = await _obFetchJson("/api/v1/connect/agent-memories/discover");
+    if (seq !== _obDiscoverSeq || !data || data.ok === false) return;
     ai.data = data;
     ai.loaded = true;
     const sources = Array.isArray(data.sources) ? data.sources : [];
@@ -356,7 +387,8 @@ async function _obRefreshDiscoverDataSilently() {
 
 async function _obImportSelectedAgentMemories() {
   const ai = ONBOARDING_STATE.agentImport;
-  if (!ai || ai.importing) return;
+  if (!ai || ai.importing || ai.loading || ai.needsRescan || !ONBOARDING_STATE.open) return;
+  const dialog = _obDialogId;
   const keys = Object.entries(ai.selected || {})
     .filter(([, checked]) => Boolean(checked))
     .map(([k]) => k);
@@ -364,18 +396,21 @@ async function _obImportSelectedAgentMemories() {
     showToast("请先勾选至少一个要导入的记忆来源");
     return;
   }
+  let acknowledged = false;
   ai.importing = true;
+  ai.result = null;
   ai.status = "";
   ai.error = "";
   renderOnboardingOverlay();
   try {
-    const res = await fetch("/api/v1/connect/agent-memories/import", {
+    const data = await _obFetchJson("/api/v1/connect/agent-memories/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ authorized: true, source_keys: keys }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
+    acknowledged = data.ok !== false && Boolean(data.summary);
+    if (dialog !== _obDialogId) return;
+    if (data.ok === false) {
       throw new Error(data.detail || data.error || "导入失败");
     }
     ai.result = data;
@@ -397,6 +432,7 @@ async function _obImportSelectedAgentMemories() {
       loadOnboardingState(true),
       _obRefreshDiscoverDataSilently(),
     ]);
+    if (dialog !== _obDialogId) return;
     if (typeof loadMemoryLibrary === "function") loadMemoryLibrary({ silent: true });
     if (typeof loadTodayPulse === "function") loadTodayPulse(true);
     if (typeof loadTimeline === "function") loadTimeline();
@@ -405,11 +441,20 @@ async function _obImportSelectedAgentMemories() {
       : (added > 0 ? `已导入 ${added} 条长期记忆` : "所选记忆已同步完成");
     showToast(toastMsg);
   } catch (err) {
-    ai.error = String((err && err.message) || err || "导入失败");
+    if (dialog !== _obDialogId) return;
+    ai.error = String((err && (err.detail || err.message)) || err || "导入失败");
     showToast("导入失败：" + ai.error);
   } finally {
     ai.importing = false;
-    renderOnboardingOverlay();
+    if (dialog !== _obDialogId) {
+      // The write can complete after close. Discard old details and require
+      // a fresh, explicit scan before offering another import.
+      ai.result = null;
+      ai.selected = {};
+      ai.needsRescan = true;
+      ai.status = (acknowledged ? "上次导入完成。" : "未能确认上次导入结果。") + "请重新扫描，核对来源后再导入。";
+    }
+    if (ONBOARDING_STATE.open) renderOnboardingOverlay();
   }
 }
 
@@ -434,7 +479,9 @@ async function openOnboardingOverlay(startStep) {
       telemetryPreviewJson: "", telemetryErrorPreviewJson: "", telemetryPreviewTab: "usage",
     });
   }
+  const dialog = _obDialogId;
   await loadOnboardingState(true);
+  if (dialog !== _obDialogId) return;
   if (typeof loadSkillsLibrary === "function" && (!SKILLS_CENTER_STATE || !SKILLS_CENTER_STATE.loaded)) {
     loadSkillsLibrary(false);
   }
@@ -470,12 +517,22 @@ async function openOnboardingOverlay(startStep) {
 
 function closeOnboardingOverlay(markDismissed = false) {
   if (ONBOARDING_STATE.extractPollTimer) {
-    clearInterval(ONBOARDING_STATE.extractPollTimer);
+    clearTimeout(ONBOARDING_STATE.extractPollTimer);
     ONBOARDING_STATE.extractPollTimer = null;
+  }
+  if (ONBOARDING_STATE.extractRunning) {
+    ONBOARDING_STATE.extractStatusText = "请先到「今天」核对上次提取的进度和结果，再决定是否重试。";
   }
   ONBOARDING_STATE.extractRunning = false;
   ++_obExtractGeneration;
   ++_obDialogId;
+  ++_obStateReqSeq;
+  ++_obPreviewSeq;
+  ++_obDiscoverSeq;
+  ONBOARDING_STATE.agentImport.loading = false;
+  ONBOARDING_STATE.agentImport.selected = {};
+  _obProgressRequest?.abort();
+  _obProgressRequest = null;
   ONBOARDING_STATE.open = false;
   document.body.classList.toggle("has-ob-open", false);
   if (markDismissed) {
@@ -504,8 +561,7 @@ async function _obLoadRunnerNotice() {
   if (!(Number(ONBOARDING_STATE.summary?.total_events || 0) > 0)) return;
   let message = "提取前可在设置中确认整理模型。";
   try {
-    const response = await fetch("/api/v1/dream/runners");
-    const info = response.ok ? await response.json() : null;
+    const info = await _obFetchJson("/api/v1/dream/runners");
     const active = info?.active_runner;
     const runner = Array.isArray(info?.runners) && info.runners.find((item)=>item?.kind===active);
     if (active === "manual" || info?.has_automated_runner === false) {
@@ -524,10 +580,9 @@ async function _obLoadRunnerNotice() {
 async function _obLoadTelemetryPreview() {
   const id = _obDialogId;
   try {
-    const res = await fetch("/api/v1/telemetry/status?preview=1");
-    if (!res.ok) return;
-    const data = await res.json();
-    if (id === _obDialogId && data && data.ok) {
+    const seq = ++_obTelemetrySeq;
+    const data = await _obFetchJson("/api/v1/telemetry/status?preview=1");
+    if (id === _obDialogId && seq === _obTelemetrySeq && data?.ok) {
       ONBOARDING_STATE.telemetryPreviewJson = String(data.preview_json || "");
       ONBOARDING_STATE.telemetryErrorPreviewJson = String(data.error_preview_json || "");
       ONBOARDING_STATE.telemetryErrorPreviewIsSample = data.error_preview_is_sample !== false;
@@ -555,7 +610,7 @@ async function finishOnboardingFlow() {
     renderOnboardingOverlay();
     const chosen = ONBOARDING_STATE.telemetryChoice;
     try {
-      const r = await fetch("/api/v1/telemetry/config", {
+      const d = await _obFetchJson("/api/v1/telemetry/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -564,8 +619,7 @@ async function finishOnboardingFlow() {
           auto_error_reports: chosen,
         }),
       });
-      const d = await r.json().catch(() => null);
-      if (!r.ok || !d?.ok) throw new Error("telemetry_not_saved");
+      if (!d?.ok) throw new Error("telemetry_not_saved");
       if (id !== _obDialogId) return;
       if (typeof STATE !== "undefined" && STATE) STATE.telemetry = d;
       ONBOARDING_STATE.telemetryChanged = false;
@@ -626,13 +680,12 @@ async function _obSyncAiChatNow() {
   ONBOARDING_STATE.syncingAiChat = true;
   renderOnboardingOverlay();
   try {
-    const res = await fetch("/api/channels/sync", {
+    const data = await _obFetchJson("/api/channels/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ collector: "ai_chat", since_days: 14.0 }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "同步失败");
+    if (data?.ok === false) throw new Error(data.detail || "同步失败");
     const created = Number((data.report && data.report.created) || 0);
     await loadOnboardingState(true);
     if (typeof loadChannels === "function") loadChannels();
@@ -641,7 +694,7 @@ async function _obSyncAiChatNow() {
     showToast("同步失败：" + String(err.message || err));
   } finally {
     ONBOARDING_STATE.syncingAiChat = false;
-    renderOnboardingOverlay();
+    if (ONBOARDING_STATE.open) renderOnboardingOverlay();
   }
 }
 
@@ -677,8 +730,14 @@ async function _obCopySkillById(skillId) {
 }
 
 let _obExtractGeneration=0;
+let _obProgressRequest = null;
 async function _obRunFirstExtraction() {
-  if (ONBOARDING_STATE.extractRunning) return;
+  if (!ONBOARDING_STATE.open || ONBOARDING_STATE.extractRunning) return;
+  if (typeof fetch !== "function") {
+    ONBOARDING_STATE.extractStatusText = "暂时无法连接工作台，未开始提取。";
+    renderOnboardingOverlay();
+    return;
+  }
   if (Number(ONBOARDING_STATE.summary?.total_events||0)<=0) {
     showToast("还没有可整理的记录。请先检查数据源。");
     return;
@@ -698,12 +757,10 @@ async function _obRunFirstExtraction() {
   renderOnboardingOverlay();
   let accepted;
   try {
-    const res=await fetch("/api/v1/dream/run-now", {
+    accepted=await _obFetchJson("/api/v1/dream/run-now", {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify({force:true,dry_run:false,goal:null}),
     });
-    if (!res.ok) throw new Error();
-    accepted=await res.json();
   } catch (_) {
     finish("无法确认是否启动。请先到「今天」核对整理状态。");
     return;
@@ -724,10 +781,16 @@ async function _obRunFirstExtraction() {
       finish("整理仍在后台进行。请到「今天」查看本次结果。");
       return;
     }
+    if (document.hidden) {
+      ONBOARDING_STATE.extractPollTimer=setTimeout(poll,2500);
+      return;
+    }
+    const request = typeof AbortController === "function" ? new AbortController() : null;
+    _obProgressRequest = request;
     try {
-      const res=await fetch("/api/v1/dream/manual-progress",{cache:"no-store"});
-      if (!res.ok) throw new Error();
-      const data=await res.json();
+      const data=await _obFetchJson("/api/v1/dream/manual-progress", {
+        cache:"no-store", maxRetries:0, signal:request?.signal,
+      });
       if (!live()) return;
       failures=0;
       if (data.manual_request_id!==accepted.manual_request_id) {
@@ -755,6 +818,8 @@ async function _obRunFirstExtraction() {
         finish("暂时无法获取进度。请到「今天」核对结果，再决定是否重试。");
         return;
       }
+    } finally {
+      if (_obProgressRequest === request) _obProgressRequest = null;
     }
     if (live()) ONBOARDING_STATE.extractPollTimer=setTimeout(poll,2500);
   }
@@ -762,11 +827,12 @@ async function _obRunFirstExtraction() {
 }
 
 async function _obFetchLatestPreviewMemories() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
+  const seq = ++_obPreviewSeq;
   try {
-    const res = await fetch("/api/memory/atlas?limit=5");
-    if (!res.ok) return;
-    const data = await res.json();
-    const mems = Array.isArray(data.memories) ? data.memories : [];
+    const data = await _obFetchJson("/api/memory/atlas?limit=5");
+    if (seq !== _obPreviewSeq) return;
+    const mems = Array.isArray(data && data.memories) ? data.memories : [];
     ONBOARDING_STATE.previewMemories = mems.slice(0, 3);
   } catch (_) {}
 }
@@ -895,9 +961,22 @@ function _bindOnboardingEvents(host) {
       const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(activeEl && activeEl.isContentEditable);
       if (ev.key === "Tab") {
         const group=document.getElementById("onboardingOverlay");
-        const all=Array.from(group.querySelectorAll("button:enabled, input:enabled, a[href], select:enabled, summary, textarea:enabled, [tabindex='0']"))
-          .filter(item=>item.getClientRects().length>0);
-        if (!all.length) return;
+        if (!group || group.classList.contains("hidden")) return;
+        const all=Array.from(group.querySelectorAll("button:enabled, input:enabled, a[href], select:enabled, summary, textarea:enabled, [tabindex]"))
+          .filter(item => {
+            if (item.tabIndex < 0 || item.disabled || item.closest("[hidden], [inert], .hidden, [aria-hidden='true']")) return false;
+            if (typeof item.checkVisibility === "function") return item.checkVisibility({ checkVisibilityCSS: true });
+            for (let node = item; node && node !== group; node = node.parentElement) {
+              const style = getComputedStyle(node);
+              if (style.display === "none" || style.visibility === "hidden") return false;
+              if (node.tagName === "DETAILS" && !node.open && !node.querySelector(":scope > summary")?.contains(item)) return false;
+            }
+            return true;
+          });
+        if (!all.length) {
+          ev.preventDefault();
+          return;
+        }
         if (!group.contains(activeEl) || (ev.shiftKey && (activeEl===all[0] || activeEl?.classList?.contains("ob-h1")))
             || (!ev.shiftKey && activeEl===all.at(-1))) {
           ev.preventDefault();
@@ -974,6 +1053,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     .filter((s) => s && ai.selected && ai.selected[s.source_key])
     .reduce((acc, s) => acc + Number(s.new_entry_count || 0), 0);
   const hasExternalSources = impSources.length > 0;
+  const selectionLocked = ai.importing || ai.needsRescan || ai.loading;
   const hasImportError = Boolean(ai.error && !hasExternalSources);
   const hasUnimportedExternal = Number(impTotals.new_entries || 0) > 0;
   const hasEvents = totalEvCnt > 0;
@@ -1018,9 +1098,9 @@ function _obRenderStep4Html(sum, totalEvCnt) {
             <p class="ob-cold-desc">只读取你勾选的来源，保留原文件。重复内容自动跳过，冲突项留待核对。</p>
           </div>
           <div class="ob-cold-head-acts">
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="imp-select-all">全选</button>
-            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="imp-select-none">清空</button>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="rescan-agent-memories" ${ai.loading ? "disabled" : ""}>${ai.loading ? "扫描中…" : "重新扫描"}</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="imp-select-all" ${selectionLocked ? "disabled" : ""}>全选</button>
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="imp-select-none" ${selectionLocked ? "disabled" : ""}>清空</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="rescan-agent-memories" ${ai.loading || ai.importing ? "disabled" : ""}>${ai.loading ? "扫描中…" : "重新扫描"}</button>
           </div>
         </div>
         ${agentPills ? `<div class="ob-imp-agents">${agentPills}</div>` : ""}
@@ -1037,7 +1117,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
             const totalCnt = Number(s.entry_count || 0);
             return `
               <label class="ob-imp-row ${checked ? "is-checked" : ""}">
-                <input type="checkbox" data-ob-imp-source="${esc(s.source_key)}" ${checked ? "checked" : ""} />
+                <input type="checkbox" data-ob-imp-source="${esc(s.source_key)}" ${selectionLocked ? "disabled" : ""} ${checked ? "checked" : ""} />
                 <div class="ob-imp-row-main">
                   <div class="ob-imp-row-top">
                     <span class="ob-imp-row-title">${esc(s.title || s.display_path)}</span>
@@ -1052,7 +1132,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         </div>
         <div class="ob-cold-foot">
           <span role="status" class="ob-status-txt">${esc(ai.status || (hasUnimportedExternal ? "请选择要导入的来源。" : "暂无新增记忆。可以勾选来源重新核对。"))}</span>
-          <button type="button" class="md-btn ${hasMemories ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-ob-action="import-agent-memories" ${(!selectedKeys.length || ai.importing) ? "disabled" : ""}>
+          <button type="button" class="md-btn ${hasMemories ? "md-btn--tonal" : "md-btn--filled"} md-btn--compact" data-ob-action="import-agent-memories" ${(!selectedKeys.length || selectionLocked) ? "disabled" : ""}>
             ${ai.importing ? "正在导入…" : (selectedNewCount > 0 ? `导入所选记忆（${fmtNum(selectedNewCount)} 条）` : (selectedKeys.length ? `重新核对所选来源（${fmtNum(selectedKeys.length)} 份）` : "导入所选来源"))}
           </button>
         </div>

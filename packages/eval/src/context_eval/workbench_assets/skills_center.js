@@ -96,13 +96,56 @@ async function _skcCopyText(text, successMsg) {
   }
 }
 
+let _skcLoadSeq = 0;
+let _skcLoadAbortCtrl = null;
+
+async function _skcFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? body.detail || body.error || body.message
+      : "";
+    const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${_skcFmtApiErr(detail, "")}` : `HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    err.detail = typeof detail === "string" ? detail : _skcFmtApiErr(detail, "");
+    err.body = body;
+    throw err;
+  }
+  return res.json();
+}
+
+function _skcErrDetail(err, fallback) {
+  if (err && err.body && err.body.detail !== undefined) {
+    return _skcFmtApiErr(err.body.detail, fallback);
+  }
+  if (err && err.detail) return _skcFmtApiErr(err.detail, fallback);
+  if (err && err.message) return String(err.message);
+  return fallback;
+}
+
 async function loadSkillsLibrary(force = false) {
   if (SKILLS_CENTER_STATE.loading && !force) return SKILLS_CENTER_STATE.items;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return SKILLS_CENTER_STATE.items;
+  const seq = ++_skcLoadSeq;
+  if (_skcLoadAbortCtrl) {
+    try { _skcLoadAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _skcLoadAbortCtrl = ctrl;
   SKILLS_CENTER_STATE.loading = true;
   try {
-    const res = await fetch("/api/v1/skills");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await _skcFetchJson("/api/v1/skills", ctrl ? { signal: ctrl.signal } : {});
+    if (seq !== _skcLoadSeq) return SKILLS_CENTER_STATE.items;
     SKILLS_CENTER_STATE.items = Array.isArray(data.items) ? data.items : [];
     SKILLS_CENTER_STATE.skillsDir = String(data.skills_dir || "");
     SKILLS_CENTER_STATE.connectedClients = Array.isArray(data.connected_clients) ? data.connected_clients : [];
@@ -114,14 +157,18 @@ async function loadSkillsLibrary(force = false) {
       SKILLS_CENTER_STATE.selectedId = SKILLS_CENTER_STATE.items[0].id;
     }
   } catch (err) {
-    if (force) showToast("加载 Skills 列表失败：" + String(err.message || err));
+    if ((err && err.name === "AbortError") || seq !== _skcLoadSeq) return SKILLS_CENTER_STATE.items;
+    if (force) showToast("加载 Skills 列表失败：" + _skcErrDetail(err, "加载失败"));
   } finally {
-    SKILLS_CENTER_STATE.loading = false;
-    if (STATE.tab === "agents" && typeof renderAgents === "function") {
-      renderAgents();
-    }
-    if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && typeof renderOnboardingOverlay === "function") {
-      renderOnboardingOverlay();
+    if (seq === _skcLoadSeq) {
+      SKILLS_CENTER_STATE.loading = false;
+      if (_skcLoadAbortCtrl === ctrl) _skcLoadAbortCtrl = null;
+      if (STATE.tab === "agents" && typeof renderAgents === "function") {
+        renderAgents();
+      }
+      if (typeof ONBOARDING_STATE !== "undefined" && ONBOARDING_STATE && ONBOARDING_STATE.open && typeof renderOnboardingOverlay === "function") {
+        renderOnboardingOverlay();
+      }
     }
   }
   return SKILLS_CENTER_STATE.items;
@@ -369,13 +416,11 @@ async function _saveEditedSkill() {
   SKILLS_CENTER_STATE.saving = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
-    const res = await fetch(`/api/v1/skills/${encodeURIComponent(item.id)}`, {
+    const data = await _skcFetchJson(`/api/v1/skills/${encodeURIComponent(item.id)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ markdown: md }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "保存失败"));
     SKILLS_CENTER_STATE.mode = "preview";
     showToast(`已保存 ${item.id}/SKILL.md，新规则立即生效`);
     if (item.id === "context-curator") {
@@ -394,7 +439,7 @@ async function _saveEditedSkill() {
         : Promise.resolve(),
     ]);
   } catch (err) {
-    showToast("保存失败：" + String(err.message || err));
+    showToast("保存失败：" + _skcErrDetail(err, "保存失败"));
   } finally {
     SKILLS_CENTER_STATE.saving = false;
     if (typeof renderAgents === "function") renderAgents();
@@ -416,14 +461,12 @@ async function _createImportedSkill() {
   SKILLS_CENTER_STATE.saving = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
-    const res = await fetch("/api/v1/skills", {
+    const data = await _skcFetchJson("/api/v1/skills", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ slug: slug || null, markdown: md }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "创建失败"));
-    const createdId = (data.skill && data.skill.id) || slug;
+    const createdId = (data && data.skill && data.skill.id) || slug;
     SKILLS_CENTER_STATE.selectedId = createdId;
     SKILLS_CENTER_STATE.mode = "preview";
     SKILLS_CENTER_STATE.createSlug = "";
@@ -432,7 +475,7 @@ async function _createImportedSkill() {
     showToast(`已添加自定义 Skill：${createdId}`);
     await loadSkillsLibrary(true);
   } catch (err) {
-    showToast("创建失败：" + String(err.message || err));
+    showToast("创建失败：" + _skcErrDetail(err, "创建失败"));
   } finally {
     SKILLS_CENTER_STATE.saving = false;
     if (typeof renderAgents === "function") renderAgents();
@@ -446,9 +489,7 @@ async function _resetSelectedSkill() {
   SKILLS_CENTER_STATE.saving = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
-    const res = await fetch(`/api/v1/skills/${encodeURIComponent(item.id)}/reset`, { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "恢复默认失败"));
+    const data = await _skcFetchJson(`/api/v1/skills/${encodeURIComponent(item.id)}/reset`, { method: "POST" });
     SKILLS_CENTER_STATE.mode = "preview";
     showToast(`已将 ${item.id} 恢复为系统默认`);
     if (item.id === "context-curator") {
@@ -467,7 +508,7 @@ async function _resetSelectedSkill() {
         : Promise.resolve(),
     ]);
   } catch (err) {
-    showToast("恢复默认失败：" + String(err.message || err));
+    showToast("恢复默认失败：" + _skcErrDetail(err, "恢复默认失败"));
   } finally {
     SKILLS_CENTER_STATE.saving = false;
     if (typeof renderAgents === "function") renderAgents();
@@ -481,15 +522,13 @@ async function _deleteSelectedCustomSkill() {
   SKILLS_CENTER_STATE.saving = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
-    const res = await fetch(`/api/v1/skills/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "删除失败"));
+    await _skcFetchJson(`/api/v1/skills/${encodeURIComponent(item.id)}`, { method: "DELETE" });
     SKILLS_CENTER_STATE.mode = "preview";
     SKILLS_CENTER_STATE.selectedId = "context-curator";
     showToast(`已删除自定义 Skill：${item.id}`);
     await loadSkillsLibrary(true);
   } catch (err) {
-    showToast("删除失败：" + String(err.message || err));
+    showToast("删除失败：" + _skcErrDetail(err, "删除失败"));
   } finally {
     SKILLS_CENTER_STATE.saving = false;
     if (typeof renderAgents === "function") renderAgents();
@@ -503,13 +542,11 @@ async function _syncAllSkillsToAgents() {
   SKILLS_CENTER_STATE.syncing = true;
   if (typeof renderAgents === "function") renderAgents();
   try {
-    const res = await fetch("/api/v1/skills/sync-agents", {
+    const data = await _skcFetchJson("/api/v1/skills/sync-agents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(currentSlug ? { slug: currentSlug } : {}),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(_skcFmtApiErr(data.detail, "同步失败"));
     const syncedArr = Array.isArray(data.synced) ? data.synced : [];
     const singleCnt = typeof data.single_mode_agents === "number"
       ? data.single_mode_agents
@@ -532,7 +569,7 @@ async function _syncAllSkillsToAgents() {
     await loadSkillsLibrary(true);
     if (typeof loadAgents === "function") loadAgents();
   } catch (err) {
-    showToast("同步失败：" + String(err.message || err));
+    showToast("同步失败：" + _skcErrDetail(err, "同步失败"));
   } finally {
     SKILLS_CENTER_STATE.syncing = false;
     if (typeof renderAgents === "function") renderAgents();

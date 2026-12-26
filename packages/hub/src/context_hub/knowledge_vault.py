@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -72,7 +74,7 @@ from .knowledge_cards import (
 )
 from .markdown_sync import _slug
 from .models import new_ulid, now_ms
-from .privacy import redact_sensitive_text
+from .privacy import detect_outbound_sensitive, redact_sensitive_text
 
 VAULT_CONFIG_FILENAME = "knowledge_vault_config.json"
 VAULT_TRIGGER_RUNS_FILENAME = "vault_trigger_runs.jsonl"
@@ -104,9 +106,26 @@ _DAILY_DATE_STEM_RE = re.compile(r"^\d{4}[-_/.]\d{2}[-_/.]\d{2}(?:\b|[-_\s].*)?$
 _FULL_MARKDOWN_MAX_CHARS = 200_000
 _PREVIEW_MARKDOWN_MAX_CHARS = 4000
 _LOCAL_NOTE_PREFIX_BYTES = 4096
+_MAX_VAULT_MARKDOWN_READ_BYTES = 2 * 1024 * 1024
+_MAX_FRONTMATTER_PARSE_BYTES = 32 * 1024
+_TRIGGER_STAGING_SCAN_BYTES = 64 * 1024
 _READABLE_MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
+_OPENABLE_VAULT_TEXT_SUFFIXES = frozenset({".md", ".markdown", ".txt"})
+_NON_SHAREABLE_PRIVACY_TIERS = frozenset(
+    {"local_only", "private", "restricted", "secret", "confidential", "internal_only"}
+)
+_SHAREABLE_PRIVACY_TIERS = frozenset({"shareable", "redacted", "public"})
+_BLOCKED_VAULT_ROOT_BUNDLE_SUFFIXES = frozenset(
+    {".app", ".bundle", ".framework", ".pkg", ".dmg", ".scptd", ".workflow", ".action", ".prefpane"}
+)
+_MACOS_SYSTEM_SYMLINK_DIRS = frozenset({"/tmp", "/var", "/etc"})
 _MAX_EXTRA_NOTE_PATHS = 8
 _MAX_LOCAL_NOTES = 2500
+
+_STORAGE_INSPECT_CACHE_TTL_S = 20.0
+_STORAGE_INSPECT_CACHE_MAX = 16
+_STORAGE_INSPECT_CACHE_LOCK = threading.Lock()
+_STORAGE_INSPECT_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 
 _MAX_INDEXED_VAULT_PAGES = 2500
 _VAULT_PAGES_CACHE_MAX = 16
@@ -158,6 +177,26 @@ _BULLET_RE = re.compile(r"^[-*•]\s+(.+)$")
 _FRONTMATTER_SOURCE_KEY_RE = re.compile(
     r"^raw_memory_source_key\s*:\s*['\"]?([^'\"\r\n]+?)['\"]?\s*$",
     re.MULTILINE,
+)
+_FRONTMATTER_BLOCK_RE = re.compile(
+    r"^\ufeff?---[ \t]*\r?\n(.*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)",
+    re.DOTALL,
+)
+_PRIVACY_TIER_LINE_RE = re.compile(
+    r"^\s*privacy_tier\s*:\s*['\"]?([A-Za-z0-9_\- ]+?)['\"]?\s*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PRIVACY_SIMPLE_LINE_RE = re.compile(
+    r"^\s*(?:privacy|visibility)\s*:\s*['\"]?([A-Za-z0-9_\- ]+?)['\"]?\s*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PRIVACY_BOOL_LINE_RE = re.compile(
+    r"^\s*(local_only|private|restricted)\s*:\s*(true|yes|1)\s*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NON_SHAREABLE_MARKER_RE = re.compile(
+    r"^\s*privacy_tier\s*:\s*['\"]?(?:local[_ -]?only|private|restricted|secret|confidential|internal[_ -]?only)['\"]?\s*(?:#.*)?$",
+    re.IGNORECASE | re.MULTILINE,
 )
 _SKIP_DIR_NAMES = frozenset(
     {
@@ -299,14 +338,302 @@ def save_vault_config(data_dir: Path, patch: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
-def _resolve_vault_root(vault_path: str) -> Path | None:
+def _normalize_privacy_tier_value(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    s = re.sub(r"[\s\-]+", "_", s)
+    return s
+
+
+def _is_shareable_privacy_tier(tier: str | None) -> bool:
+    if tier is None:
+        return True
+    norm = _normalize_privacy_tier_value(tier)
+    if not norm:
+        return True
+    if norm in _NON_SHAREABLE_PRIVACY_TIERS:
+        return False
+    return norm in _SHAREABLE_PRIVACY_TIERS
+
+
+def _read_regular_text_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_VAULT_MARKDOWN_READ_BYTES,
+) -> tuple[str, os.stat_result, bool]:
+    """Open a regular file once via `O_NOFOLLOW | O_NONBLOCK` and read at most `max_bytes`."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Refusing non-regular file: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max(1, int(max_bytes)) + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+    return raw.decode("utf-8", errors="replace"), st, truncated
+
+
+def _extract_frontmatter_and_privacy(text: str) -> tuple[str, str]:
+    """Strip optional YAML frontmatter and extract normalized `privacy_tier` (fail-closed on non-shareable)."""
+    if not text:
+        return "", "shareable"
+    match = _FRONTMATTER_BLOCK_RE.match(text)
+    if match is None:
+        return text, "shareable"
+    fm_raw = match.group(1)
+    body = text[match.end() :]
+    if len(fm_raw) > _MAX_FRONTMATTER_PARSE_BYTES:
+        return body, "local_only"
+
+    parsed: Any = None
+    yaml_error = False
+    try:
+        parsed = yaml.safe_load(fm_raw)
+    except Exception:
+        yaml_error = True
+
+    tier_val = ""
+    if isinstance(parsed, dict):
+        if parsed.get("local_only") is True:
+            tier_val = "local_only"
+        elif parsed.get("private") is True:
+            tier_val = "private"
+        elif parsed.get("restricted") is True:
+            tier_val = "restricted"
+        else:
+            raw_tier = parsed.get("privacy_tier")
+            if raw_tier is None:
+                priv_obj = parsed.get("privacy")
+                if isinstance(priv_obj, dict):
+                    raw_tier = priv_obj.get("tier") or priv_obj.get("privacy_tier")
+                elif isinstance(priv_obj, str):
+                    raw_tier = priv_obj
+            if raw_tier is None and isinstance(parsed.get("visibility"), str):
+                raw_tier = parsed.get("visibility")
+            if raw_tier is not None:
+                tier_val = _normalize_privacy_tier_value(raw_tier)
+    else:
+        m_tier = _PRIVACY_TIER_LINE_RE.search(fm_raw)
+        if m_tier:
+            tier_val = _normalize_privacy_tier_value(m_tier.group(1))
+        else:
+            m_bool = _PRIVACY_BOOL_LINE_RE.search(fm_raw)
+            if m_bool:
+                tier_val = _normalize_privacy_tier_value(m_bool.group(1))
+            else:
+                m_simple = _PRIVACY_SIMPLE_LINE_RE.search(fm_raw)
+                if m_simple:
+                    tier_val = _normalize_privacy_tier_value(m_simple.group(1))
+                elif yaml_error and re.search(
+                    r"\b(?:privacy_tier|local_only|private|restricted)\b", fm_raw, re.IGNORECASE
+                ):
+                    tier_val = "local_only"
+
+    if not tier_val:
+        return body, "shareable"
+    return body, tier_val
+
+
+def _has_non_shareable_privacy_marker(text: str) -> bool:
+    """Return True if frontmatter OR bounded file content declares a non-shareable privacy tier."""
+    if not text:
+        return False
+    _body, tier = _extract_frontmatter_and_privacy(text)
+    if not _is_shareable_privacy_tier(tier):
+        return True
+    return bool(_NON_SHAREABLE_MARKER_RE.search(text))
+
+
+def _sanitize_mcp_text(text: str, max_len: int) -> tuple[str, list[str]]:
+    """Redact structural secrets & PII before truncating for MCP exposure (fail-closed)."""
+    raw = str(text or "")
+    if not raw:
+        return "", []
+    redacted, tags = redact_sensitive_text(raw)
+    residual = detect_outbound_sensitive(redacted)
+    if residual:
+        return "[REDACTED:sensitive]", sorted(set(tags) | set(residual))
+    return redacted[:max_len], tags
+
+
+def _has_non_system_symlink_component(path: Path) -> bool:
+    """Return True if `path` itself or any non-OS-standard ancestor component is a symlink."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    cur = path
+    while True:
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+        if str(cur) in _MACOS_SYSTEM_SYMLINK_DIRS:
+            continue
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _vault_root_block_reason(resolved: Path, *, data_dir: Path | None = None) -> str | None:
+    """Return a non-empty rejection reason if `resolved` is a sensitive system/user/Raw-Memory root."""
+    res = resolved.resolve()
+    if res.suffix.lower() in _BLOCKED_VAULT_ROOT_BUNDLE_SUFFIXES:
+        return "Refusing executable/application bundle directory as Vault root"
+
+    home = Path.home().resolve()
+    exact_blocked: set[Path] = {
+        Path("/"),
+        Path("/private"),
+        Path("/var"),
+        Path("/private/var"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/Users"),
+        Path("/home"),
+        Path("/Volumes"),
+        Path("/Applications"),
+        Path("/Library"),
+        home,
+        home / "Library",
+    }
+    if res in exact_blocked:
+        return f"Refusing sensitive root directory as Vault: {res}"
+
+    subtree_blocked: list[Path] = [
+        Path("/System"),
+        Path("/etc"),
+        Path("/private/etc"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/usr"),
+        Path("/dev"),
+        Path("/proc"),
+        Path("/sys"),
+        Path("/var/db"),
+        Path("/var/root"),
+        Path("/var/log"),
+        Path("/var/run"),
+        Path("/var/mail"),
+        Path("/var/spool"),
+        Path("/var/audit"),
+        Path("/private/var/db"),
+        Path("/private/var/root"),
+        Path("/private/var/log"),
+        Path("/private/var/run"),
+        Path("/private/var/mail"),
+        Path("/private/var/spool"),
+        Path("/private/var/audit"),
+        Path("/private/var/protected"),
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".aws",
+        home / ".config",
+        home / ".kube",
+        home / ".docker",
+        home / ".gemini",
+        home / ".claude",
+        home / ".codex",
+        home / "Library" / "Keychains",
+        home / "Library" / "Cookies",
+        home / "Library" / "Mail",
+        home / "Library" / "Messages",
+        home / "Library" / "Application Support",
+        home / ".local" / "share" / "context-hub-v2",
+        home / ".local" / "share" / "raw-memory",
+    ]
+    for blocked in subtree_blocked:
+        if res == blocked or res.is_relative_to(blocked):
+            return f"Refusing sensitive system/user directory as Vault: {res}"
+
+    env_data_dir = (os.environ.get("CONTEXT_HUB_DATA_DIR") or "").strip()
+    if env_data_dir:
+        with contextlib.suppress(OSError):
+            env_dd = Path(env_data_dir).expanduser().resolve()
+            if res == env_dd or env_dd.is_relative_to(res):
+                return "Refusing CONTEXT_HUB_DATA_DIR (or its ancestor) as Vault root"
+
+    if data_dir is not None:
+        dd = Path(data_dir).expanduser().resolve()
+        if res == dd or dd.is_relative_to(res):
+            return "Refusing Raw Memory data_dir (or its ancestor) as Vault root"
+
+    if (res / "hub.sqlite3").exists() or (res / "vault.sqlite3").exists() or (res / "vault.db").exists():
+        return "Refusing Raw Memory internal database directory as Vault root"
+
+    return None
+
+
+def _validate_vault_root(
+    vault_path: str,
+    *,
+    data_dir: Path | None = None,
+    must_exist: bool = True,
+    allow_symlink: bool = False,
+) -> Path:
+    s = (vault_path or "").strip()
+    if not s:
+        raise ValueError("Vault 目录路径不能为空")
+    if "\x00" in s:
+        raise ValueError("Vault 目录路径包含非法空字符")
+    p = Path(s).expanduser()
+    if not allow_symlink and _has_non_system_symlink_component(p):
+        raise ValueError(f"不允许将符号链接目录绑定为 Vault：{p}")
+    if must_exist:
+        if not p.is_dir():
+            raise ValueError(f"目录不存在：{p}")
+    elif p.exists() and not p.is_dir():
+        raise ValueError(f"目标路径不是目录：{p}")
+    resolved = p.resolve()
+    reason = _vault_root_block_reason(resolved, data_dir=data_dir)
+    if reason:
+        raise ValueError(reason)
+    return resolved
+
+
+def _resolve_vault_root(vault_path: str, *, data_dir: Path | None = None) -> Path | None:
     s = (vault_path or "").strip()
     if not s:
         return None
-    p = Path(s).expanduser()
-    if not p.is_dir():
+    try:
+        return _validate_vault_root(s, data_dir=data_dir, must_exist=True, allow_symlink=False)
+    except (ValueError, OSError):
         return None
-    return p.resolve()
+
+
+def _assert_no_symlink_components_under(root: Path, rel_subpath: str) -> Path:
+    """Validate `rel_subpath` stays under `root` with zero `..` or symlink path components."""
+    root_res = root.resolve()
+    raw = (rel_subpath or "").strip()
+    if "\x00" in raw:
+        raise ValueError("Invalid null byte in vault path")
+    raw_clean = raw.lstrip("/")
+    if not raw_clean:
+        return root_res
+    rel_p = Path(raw_clean)
+    if rel_p.is_absolute():
+        raise ValueError("Path escapes configured vault directory")
+    cur = root_res
+    for part in rel_p.parts:
+        if part in {"", ".", ".."}:
+            raise ValueError("Path escapes configured vault directory")
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                raise ValueError("Refusing to follow symlink inside vault")
+        except OSError as exc:
+            raise ValueError(f"Unable to inspect vault path: {exc}") from exc
+    return cur
 
 
 def _resolve_vault_subpath(vault_root: Path, rel_path: str) -> Path:
@@ -368,8 +695,13 @@ def _is_covered_by_seen_roots(
     return any(cand_norm == existing or cand_norm.startswith(existing + os.sep) for existing in seen_roots_norm)
 
 
-def _assert_readable_markdown_path(target: Path, owning_root: Path) -> None:
-    """Strictly allow reading only non-hidden Markdown (`.md` / `.markdown`) files inside `owning_root`."""
+def _assert_readable_markdown_path(
+    target: Path,
+    owning_root: Path,
+    *,
+    allowed_suffixes: frozenset[str] = _READABLE_MARKDOWN_SUFFIXES,
+) -> None:
+    """Strictly allow only non-hidden allowlisted text/Markdown files inside `owning_root`."""
     root_res = owning_root.resolve()
     target_res = target.resolve()
     if not target_res.is_relative_to(root_res):
@@ -377,13 +709,16 @@ def _assert_readable_markdown_path(target: Path, owning_root: Path) -> None:
     rel_parts = target_res.relative_to(root_res).parts
     if not rel_parts or any(part.startswith(".") for part in rel_parts):
         raise ValueError("Refusing to read hidden file or hidden directory")
-    if target_res.suffix.lower() not in _READABLE_MARKDOWN_SUFFIXES:
-        raise ValueError("Only Markdown (.md / .markdown) files can be read")
+    if target_res.suffix.lower() not in allowed_suffixes:
+        allowed_lbl = " / ".join(sorted(allowed_suffixes))
+        raise ValueError(f"Only allowlisted text files ({allowed_lbl}) are permitted")
 
 
 def _resolve_mounted_extra_vaults(
     vault_root: Path,
     extra_note_paths: list[str] | None,
+    *,
+    data_dir: Path | None = None,
 ) -> tuple[list[tuple[str, Path]], list[str]]:
     """Canonicalize extra read-only Obsidian note directories and auto-deduplicate against primary vault (inode/APFS safe)."""
     primary_res = vault_root.resolve()
@@ -395,10 +730,10 @@ def _resolve_mounted_extra_vaults(
         s = str(raw_p or "").strip()
         if not s:
             continue
-        cand = Path(s).expanduser()
-        if not cand.is_dir():
+        try:
+            cand_res = _validate_vault_root(s, data_dir=data_dir, must_exist=True, allow_symlink=True)
+        except (ValueError, OSError):
             continue
-        cand_res = cand.resolve()
         # Deduplicate exact canonical/inode matches and subdirs already covered by an existing mounted vault root
         if _is_covered_by_seen_roots(cand_res, seen_root_keys, seen_roots_norm):
             deduplicated.append(str(cand_res))
@@ -602,29 +937,38 @@ def _resolve_page_wikilinks(
     out = dict(page)
     raw_summary = str(out.pop("_raw_summary", out.get("summary") or ""))
     raw_bullets = out.pop("_raw_bullets", out.get("bullets") or [])
-    out["summary"] = _clean_plain(_humanize_wikilinks(raw_summary, title_lookup), 240)
-    out["bullets"] = [
-        _clean_plain(_humanize_wikilinks(str(b or ""), title_lookup), 150)
-        for b in list(raw_bullets)[:4]
-    ]
+    human_summary = _humanize_wikilinks(raw_summary, title_lookup)
+    if len(human_summary) > 200 and detect_outbound_sensitive(human_summary):
+        human_summary, _ = redact_sensitive_text(human_summary)
+    out["summary"] = _clean_plain(human_summary, 240)
+    clean_bullets: list[str] = []
+    for b in list(raw_bullets)[:4]:
+        hb = _humanize_wikilinks(str(b or ""), title_lookup)
+        if len(hb) > 130 and detect_outbound_sensitive(hb):
+            hb, _ = redact_sensitive_text(hb)
+        clean_bullets.append(_clean_plain(hb, 150))
+    out["bullets"] = clean_bullets
     return out
 
 
 def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dict[str, Any]:
     rel = path.relative_to(vault_root).as_posix()
-    stat = path.stat()
-    mtime_ms = int(stat.st_mtime * 1000)
+    text = ""
+    mtime_ms = 0
+    privacy_tier = "shareable"
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text, st, _truncated = _read_regular_text_nofollow(
+            path, max_bytes=_MAX_VAULT_MARKDOWN_READ_BYTES
+        )
+        mtime_ms = int(st.st_mtime * 1000)
+        body, privacy_tier = _extract_frontmatter_and_privacy(text)
     except OSError:
+        # Fail closed on symlinks (`ELOOP`), non-regular files, or unreadable files
         text = ""
-
-    # Strip optional YAML frontmatter
-    body = text
-    if body.startswith("---"):
-        parts = body.split("---", 2)
-        if len(parts) == 3:
-            body = parts[2]
+        body = ""
+        privacy_tier = "local_only"
+        with contextlib.suppress(OSError):
+            mtime_ms = int(path.lstat().st_mtime * 1000)
 
     lines = body.splitlines()
     title = path.stem.replace("-", " ")
@@ -702,6 +1046,7 @@ def _parse_markdown_overview(path: Path, vault_root: Path, category: str) -> dic
             "connection": "跨主题关联",
             "note": "笔记",
         }.get(category, category),
+        "privacy_tier": privacy_tier,
         "title": title,
         "summary": summary,
         "bullets": clean_bullets,
@@ -766,17 +1111,52 @@ def _parse_wiki_log(vault_root: Path, *, limit: int = 25) -> list[dict[str, Any]
     return entries[:limit]
 
 
+def invalidate_storage_inspect_cache(vault_root: Path | None = None) -> None:
+    """Invalidate `_inspect_storage` TTL cache (all entries or one specific `vault_root`)."""
+    with _STORAGE_INSPECT_CACHE_LOCK:
+        if vault_root is None:
+            _STORAGE_INSPECT_CACHE.clear()
+            return
+        target_str = str(vault_root.resolve())
+        for k in [key for key in _STORAGE_INSPECT_CACHE if key and key[0] == target_str]:
+            _STORAGE_INSPECT_CACHE.pop(k, None)
+
+
+def _safe_mtime_ns(p: Path) -> int:
+    try:
+        return int(p.stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
 def _inspect_storage(vault_root: Path) -> dict[str, Any]:
-    path_str = str(vault_root)
-    has_git = (vault_root / ".git").exists()
-    has_obsidian = (vault_root / ".obsidian").is_dir()
-    has_agents_md = (vault_root / "AGENTS.md").is_file()
-    has_claude_md = (vault_root / "CLAUDE.md").is_file()
+    root_res = vault_root.resolve()
+    path_str = str(root_res)
+    git_dir = root_res / ".git"
+    has_git = git_dir.exists()
+    cache_key = (
+        path_str,
+        _safe_mtime_ns(root_res),
+        _safe_mtime_ns(git_dir) if has_git else 0,
+        _safe_mtime_ns(git_dir / "HEAD") if has_git else 0,
+        _safe_mtime_ns(git_dir / "index") if has_git else 0,
+        _safe_mtime_ns(git_dir / "config") if has_git else 0,
+    )
+    now_mono = time.monotonic()
+    with _STORAGE_INSPECT_CACHE_LOCK:
+        cached = _STORAGE_INSPECT_CACHE.get(cache_key)
+        if cached is not None and now_mono < cached[0]:
+            cached_val = cached[1]
+            return {**cached_val, "kb_skills": list(cached_val.get("kb_skills") or [])}
+
+    has_obsidian = (root_res / ".obsidian").is_dir()
+    has_agents_md = (root_res / "AGENTS.md").is_file()
+    has_claude_md = (root_res / "CLAUDE.md").is_file()
 
     kb_skills: list[str] = []
     for op in ("ingest", "compile", "lint", "query"):
-        if (vault_root / ".agents" / "skills" / f"source-command-kb-{op}" / "SKILL.md").is_file() or (
-            vault_root / ".claude" / "commands" / f"kb-{op}.md"
+        if (root_res / ".agents" / "skills" / f"source-command-kb-{op}" / "SKILL.md").is_file() or (
+            root_res / ".claude" / "commands" / f"kb-{op}.md"
         ).is_file():
             kb_skills.append(f"kb-{op}")
 
@@ -794,9 +1174,10 @@ def _inspect_storage(vault_root: Path) -> dict[str, Any]:
     if has_git:
         storage_type = "git"
         storage_label = "Git 仓库"
+        git_safe = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
         with contextlib.suppress(Exception):
             r_rem = subprocess.run(
-                ["git", "-C", path_str, "remote", "get-url", "origin"],
+                [*git_safe, "-C", path_str, "remote", "get-url", "origin"],
                 capture_output=True,
                 text=True,
                 timeout=2.0,
@@ -807,7 +1188,7 @@ def _inspect_storage(vault_root: Path) -> dict[str, Any]:
                     storage_type = "github"
                     storage_label = "GitHub 仓库"
             r_br = subprocess.run(
-                ["git", "-C", path_str, "rev-parse", "--abbrev-ref", "HEAD"],
+                [*git_safe, "-C", path_str, "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True,
                 text=True,
                 timeout=2.0,
@@ -815,7 +1196,7 @@ def _inspect_storage(vault_root: Path) -> dict[str, Any]:
             if r_br.returncode == 0:
                 git_branch = r_br.stdout.strip()
             r_st = subprocess.run(
-                ["git", "-C", path_str, "status", "--porcelain"],
+                [*git_safe, "--no-optional-locks", "-C", path_str, "status", "--porcelain"],
                 capture_output=True,
                 text=True,
                 timeout=2.5,
@@ -829,8 +1210,8 @@ def _inspect_storage(vault_root: Path) -> dict[str, Any]:
                     else:
                         git_dirty += 1
 
-    return {
-        "name": vault_root.name,
+    result = {
+        "name": root_res.name,
         "path": path_str,
         "storage_type": storage_type,
         "storage_label": storage_label,
@@ -843,6 +1224,18 @@ def _inspect_storage(vault_root: Path) -> dict[str, Any]:
         "has_claude_md": has_claude_md,
         "kb_skills": kb_skills,
     }
+    with _STORAGE_INSPECT_CACHE_LOCK:
+        # Evict stale entries for this vault_root when mtime changed, and keep cache bounded
+        for old_k in [k for k in _STORAGE_INSPECT_CACHE if k and k[0] == path_str and k != cache_key]:
+            _STORAGE_INSPECT_CACHE.pop(old_k, None)
+        if len(_STORAGE_INSPECT_CACHE) >= _STORAGE_INSPECT_CACHE_MAX and cache_key not in _STORAGE_INSPECT_CACHE:
+            oldest_key = next(iter(_STORAGE_INSPECT_CACHE))
+            _STORAGE_INSPECT_CACHE.pop(oldest_key, None)
+        _STORAGE_INSPECT_CACHE[cache_key] = (
+            time.monotonic() + _STORAGE_INSPECT_CACHE_TTL_S,
+            {**result, "kb_skills": list(kb_skills)},
+        )
+    return result
 
 
 def _build_vault_file_lookup(vault_root: Path) -> set[str]:
@@ -1268,10 +1661,14 @@ class KnowledgeVaultManager:
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         patch_copy = dict(patch or {})
         if "vault_path" in patch_copy and str(patch_copy.get("vault_path") or "").strip():
-            cand = Path(str(patch_copy["vault_path"])).expanduser()
-            if not cand.is_dir():
-                raise ValueError(f"目录不存在：{cand}")
-            patch_copy["vault_path"] = str(cand.resolve())
+            resolved_vault = _validate_vault_root(
+                str(patch_copy["vault_path"]),
+                data_dir=self.root,
+                must_exist=True,
+                allow_symlink=False,
+            )
+            patch_copy["vault_path"] = str(resolved_vault)
+            invalidate_storage_inspect_cache(resolved_vault)
         if "extra_note_paths" in patch_copy and patch_copy["extra_note_paths"] is not None:
             raw_extras = patch_copy["extra_note_paths"]
             if isinstance(raw_extras, str):
@@ -1282,10 +1679,12 @@ class KnowledgeVaultManager:
                 s = str(ep or "").strip()
                 if not s:
                     continue
-                cand = Path(s).expanduser()
-                if not cand.is_dir():
-                    raise ValueError(f"附加只读笔记目录不存在：{cand}")
-                cand_res = cand.resolve()
+                cand_res = _validate_vault_root(
+                    s,
+                    data_dir=self.root,
+                    must_exist=True,
+                    allow_symlink=True,
+                )
                 id_key = _path_identity_key(cand_res)
                 if id_key not in seen_extra_keys:
                     seen_extra_keys.add(id_key)
@@ -1298,9 +1697,12 @@ class KnowledgeVaultManager:
         raw = (target_dir or "").strip()
         if not raw:
             raise ValueError("请提供要初始化的目标目录路径")
-        root = Path(raw).expanduser()
-        if root.exists() and not root.is_dir():
-            raise ValueError(f"目标路径不是目录：{root}")
+        root = _validate_vault_root(
+            raw,
+            data_dir=self.root,
+            must_exist=False,
+            allow_symlink=False,
+        )
         root.mkdir(parents=True, exist_ok=True)
         root = root.resolve()
 
@@ -1338,6 +1740,7 @@ class KnowledgeVaultManager:
                 created_files.append(rel)
 
         cfg = save_vault_config(self.root, {"vault_path": str(root)})
+        invalidate_storage_inspect_cache(root)
         return {"ok": True, "vault_path": str(root), "created_files": created_files, "config": cfg}
 
     def list_trigger_runs(self, *, limit: int = 12) -> list[dict[str, Any]]:
@@ -1746,7 +2149,7 @@ class KnowledgeVaultManager:
     def get_overview(self, *, query: str = "", category: str = "all") -> dict[str, Any]:
         """Return lightweight Vault overview, Wiki summary cards, pending queues, 0-token lint, and trigger state."""
         cfg = self.get_config()
-        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "", data_dir=self.root)
         dream_cfg = load_dream_config(self.root)
         runners = detect_dream_runners(self.root, config=dream_cfg)
         budget = self.get_daily_trigger_budget()
@@ -1802,6 +2205,7 @@ class KnowledgeVaultManager:
         extra_roots, deduplicated_paths = _resolve_mounted_extra_vaults(
             vault_root,
             cfg.get("extra_note_paths") or [],
+            data_dir=self.root,
         )
         vault_mode = "dual" if extra_roots else "unified"
         mounted_vaults: list[dict[str, Any]] = [
@@ -1993,12 +2397,15 @@ class KnowledgeVaultManager:
         cfg = self.get_config()
         if not cfg.get("mcp_recall_enabled", True):
             return None
-        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "", data_dir=self.root)
         if vault_root is None:
             return None
 
         all_pages = self._scan_all_wiki_pages(vault_root)
-        if not all_pages:
+        shareable_pages = [
+            p for p in all_pages if _is_shareable_privacy_tier(str(p.get("privacy_tier") or "shareable"))
+        ]
+        if not shareable_pages:
             return None
 
         q_primary = (query or "").strip()
@@ -2006,31 +2413,41 @@ class KnowledgeVaultManager:
         q_raw = q_primary or p_extra
         q_cf = q_raw.casefold()
         if not q_cf:
-            top_maps = [p["title"] for p in all_pages if p["category"] == "map"][:4]
-            if not top_maps:
-                top_maps = [p["title"] for p in all_pages[:4]]
+            raw_topics = [p["title"] for p in shareable_pages if p["category"] == "map"][:4]
+            if not raw_topics:
+                raw_topics = [p["title"] for p in shareable_pages[:4]]
+            top_maps = [_sanitize_mcp_text(t, 160)[0] for t in raw_topics]
             return {
                 "vault_name": vault_root.name,
                 "vault_path": str(vault_root),
-                "total_pages": len(all_pages),
+                "total_pages": len(shareable_pages),
                 "top_topics": top_maps,
                 "hits": [],
             }
 
-        # Hybrid CJK/EN term + substring scoring across title, slug, summary, bullets, links
+        # Hybrid CJK/EN term + substring scoring across redacted title, slug, summary, bullets, links
         combined_for_terms = f"{q_primary} {p_extra}".strip() if (q_primary and p_extra) else q_raw
         q_terms = {t.casefold() for t in _salient_terms(combined_for_terms, limit=20) if len(t) >= 2}
         # Add whitespace tokens (e.g. "MCP", "KAN", "HITL") even if short
         for tok in re.findall(r"[A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,}", combined_for_terms):
             q_terms.add(tok.casefold())
 
-        scored: list[tuple[float, dict[str, Any]]] = []
-        for p in all_pages:
-            title_cf = str(p.get("title") or "").casefold()
+        scored: list[tuple[float, dict[str, Any], str, str, list[str]]] = []
+        for p in shareable_pages:
+            safe_title, _ = _sanitize_mcp_text(str(p.get("title") or ""), 240)
+            safe_summary, _ = _sanitize_mcp_text(str(p.get("summary") or ""), 220)
+            safe_bullets = [
+                _sanitize_mcp_text(str(b or ""), 160)[0] for b in (p.get("bullets") or [])[:4]
+            ]
+            safe_links = [
+                _sanitize_mcp_text(str(lk or ""), 160)[0] for lk in (p.get("links") or [])
+            ]
+
+            title_cf = safe_title.casefold()
             slug_cf = str(p.get("slug") or "").replace("-", " ").casefold()
-            summ_cf = str(p.get("summary") or "").casefold()
-            bullets_cf = " ".join(str(b or "") for b in (p.get("bullets") or [])).casefold()
-            links_cf = " ".join(str(lk or "") for lk in (p.get("links") or [])).casefold()
+            summ_cf = safe_summary.casefold()
+            bullets_cf = " ".join(safe_bullets).casefold()
+            links_cf = " ".join(safe_links).casefold()
 
             score = 0.0
             if q_cf in title_cf or q_cf in slug_cf:
@@ -2053,7 +2470,7 @@ class KnowledgeVaultManager:
             if score >= 2.0:
                 if p.get("category") == "map":
                     score += 0.4
-                scored.append((score, p))
+                scored.append((score, p, safe_title, safe_summary, safe_bullets))
 
         scored.sort(
             key=lambda item: (
@@ -2064,16 +2481,17 @@ class KnowledgeVaultManager:
             reverse=True,
         )
         hits: list[dict[str, Any]] = []
-        for sc, p in scored[: max(1, min(limit, 8))]:
+        for sc, p, safe_title, safe_summary, safe_bullets in scored[: max(1, min(limit, 8))]:
             abs_p = str((vault_root / str(p["rel_path"])).resolve())
             hits.append(
                 {
-                    "title": p["title"],
+                    "title": safe_title,
                     "category": p["category"],
+                    "privacy_tier": str(p.get("privacy_tier") or "shareable"),
                     "rel_path": p["rel_path"],
                     "abs_path": abs_p,
-                    "summary": p["summary"][:220],
-                    "bullets": [b[:160] for b in (p.get("bullets") or [])[:2]],
+                    "summary": safe_summary[:220],
+                    "bullets": [b[:160] for b in safe_bullets[:2]],
                     "updated_date": p["updated_date"],
                     "score": round(sc, 2),
                 }
@@ -2084,18 +2502,19 @@ class KnowledgeVaultManager:
         return {
             "vault_name": vault_root.name,
             "vault_path": str(vault_root),
-            "total_pages": len(all_pages),
+            "total_pages": len(shareable_pages),
             "hits": hits,
         }
 
     def get_page_summary(self, rel_path: str, *, full: bool = False) -> dict[str, Any]:
         cfg = self.get_config()
-        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "", data_dir=self.root)
         if vault_root is None:
             raise ValueError("尚未绑定 Vault 目录")
         extra_roots, _dedup = _resolve_mounted_extra_vaults(
             vault_root,
             cfg.get("extra_note_paths") or [],
+            data_dir=self.root,
         )
         target, owning_root, rel_id, display_rel, is_extra = _resolve_any_vault_subpath(
             vault_root,
@@ -2119,10 +2538,19 @@ class KnowledgeVaultManager:
             cat = "daily"
         title_lookup = _build_wiki_title_lookup(self._scan_all_wiki_pages(vault_root))
         ov = _resolve_page_wikilinks(_parse_markdown_overview(target, owning_root, cat), title_lookup)
-        raw_text = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw_text, _st, _byte_truncated = _read_regular_text_nofollow(
+                target, max_bytes=_MAX_VAULT_MARKDOWN_READ_BYTES
+            )
+        except FileNotFoundError:
+            raise FileNotFoundError(f"文件不存在：{rel_path}") from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError("Refusing to read symlinked file inside vault") from None
+            raise ValueError(f"无法读取文件：{exc}") from None
         total_chars = len(raw_text)
         max_chars = _FULL_MARKDOWN_MAX_CHARS if full else _PREVIEW_MARKDOWN_MAX_CHARS
-        truncated = total_chars > max_chars
+        truncated = total_chars > max_chars or _byte_truncated
         ov["rel_path"] = rel_id
         ov["display_path"] = display_rel
         ov["excerpt_markdown"] = raw_text[:_PREVIEW_MARKDOWN_MAX_CHARS]
@@ -2148,7 +2576,7 @@ class KnowledgeVaultManager:
     ) -> dict[str, Any]:
         """Export one cleaned, high-signal Raw Memory context into `<vault>/raw/rawmemory/` (immutable raw drop)."""
         cfg = self.get_config()
-        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "", data_dir=self.root)
         if vault_root is None:
             raise ValueError("尚未绑定 Vault 目录，请先在设置中绑定或初始化 Vault")
 
@@ -2183,7 +2611,11 @@ class KnowledgeVaultManager:
         clean_events = _filter_relevant_events(events)
         t_ref = max(int(e.get("t_end") or e.get("t_start") or 0) for e in clean_events) or now_ms()
         day_str = _fmt_local_date(t_ref)
-        title = _clean_plain(str(meta.get("title") or "context-capture"), 72)
+        raw_title = str(meta.get("title") or "context-capture")
+        redacted_title, _ = redact_sensitive_text(raw_title)
+        if detect_outbound_sensitive(redacted_title):
+            redacted_title = "context-capture"
+        title = _clean_plain(redacted_title, 72) or "context-capture"
         src = str(meta.get("primary_source") or clean_events[0].get("source") or "mixed")
         ev_ids = [str(e["id"]) for e in clean_events]
 
@@ -2241,6 +2673,7 @@ class KnowledgeVaultManager:
         fm_yaml = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
         full_md = f"---\n{fm_yaml}\n---\n\n" + "\n".join(sections).strip() + "\n"
         atomic_write_text(target_path, full_md)
+        invalidate_storage_inspect_cache(vault_root)
         rel_out = target_path.relative_to(vault_root).as_posix()
         self._record_staged_source(
             vault_root,
@@ -2270,7 +2703,7 @@ class KnowledgeVaultManager:
         if action not in VALID_TRIGGER_ACTIONS:
             raise ValueError(f"不支持的 Trigger 动作：{action}")
         cfg = self.get_config()
-        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "", data_dir=self.root)
         if vault_root is None:
             return {"ok": False, "error": "vault_not_configured"}
 
@@ -2281,39 +2714,113 @@ class KnowledgeVaultManager:
         if trigger_source != "manual" and budget["remaining"] <= 0:
             return {"ok": True, "skipped": True, "reason": "daily_budget_reached", "budget": budget}
 
-        # Validate target paths stay strictly inside vault_root and block any local_only staged content
-        # from being dispatched to remote cloud CLI runners.
-        def _file_is_local_only(fp: Path) -> bool:
+        # Fail closed on pre-existing symlinked control files before dispatching any CLI runner
+        pre_control_snap = _snapshot_vault_control_files(vault_root)
+        symlinked_controls = sorted(
+            k for k, fp_val in pre_control_snap.items() if fp_val and fp_val[0] == "symlink"
+        )
+        if symlinked_controls:
+            return {
+                "ok": False,
+                "error": "control_file_tampered",
+                "control_files_tampered": symlinked_controls,
+                "detail": "Blocked dispatching CLI runner with symlinked control file(s): "
+                + ", ".join(symlinked_controls[:10]),
+            }
+
+        # Validate target paths stay strictly inside vault_root, reject symlinks fail-closed,
+        # and scan up to 64 KiB via O_NOFOLLOW to block any non-shareable/local_only staged content.
+        def _staging_file_block_reason(fp: Path) -> str | None:
             try:
-                if not fp.is_file() or fp.is_symlink():
-                    return False
-                head = fp.read_text(encoding="utf-8", errors="replace")[:1200]
-            except OSError:
-                return False
-            return bool(
-                re.search(r"^\s*privacy_tier\s*:\s*['\"]?local_only['\"]?\s*$", head, re.I | re.M)
-            )
+                if fp.is_symlink():
+                    return "symlink"
+                text, _st, _trunc = _read_regular_text_nofollow(
+                    fp, max_bytes=_TRIGGER_STAGING_SCAN_BYTES
+                )
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return "symlink"
+                return "unreadable"
+            if _has_non_shareable_privacy_marker(text):
+                return "local_only"
+            return None
 
         safe_targets: list[str] = []
         for tp in target_paths or []:
-            resolved = _resolve_vault_subpath(vault_root, tp)
-            if resolved.exists():
-                if _file_is_local_only(resolved):
+            raw_tp = (tp or "").strip()
+            if not raw_tp:
+                continue
+            try:
+                checked_raw = _assert_no_symlink_components_under(vault_root, raw_tp)
+            except ValueError as exc:
+                if "symlink" in str(exc).lower():
                     return {
                         "ok": False,
                         "error": "privacy_blocked",
-                        "detail": "Blocked dispatching cloud CLI runner over local_only vault content",
+                        "reason": "symlink_blocked",
+                        "detail": "Blocked dispatching cloud CLI runner over symlinked vault target",
+                    }
+                raise
+            resolved = _resolve_vault_subpath(vault_root, raw_tp)
+            if checked_raw.exists() or checked_raw.is_symlink():
+                block_reason = _staging_file_block_reason(checked_raw)
+                if block_reason is not None:
+                    return {
+                        "ok": False,
+                        "error": "privacy_blocked",
+                        **({"reason": "symlink_blocked"} if block_reason == "symlink" else {}),
+                        "detail": (
+                            "Blocked dispatching cloud CLI runner over symlinked or unreadable vault target"
+                            if block_reason in {"symlink", "unreadable"}
+                            else "Blocked dispatching cloud CLI runner over local_only vault content"
+                        ),
                     }
                 safe_targets.append(resolved.relative_to(vault_root).as_posix())
-        if not safe_targets:
-            raw_rm_dir = vault_root / "raw" / "rawmemory"
-            if raw_rm_dir.is_dir():
-                for staged_fp in raw_rm_dir.rglob("*.md"):
-                    if _file_is_local_only(staged_fp):
+
+        raw_dir = vault_root / "raw"
+        raw_rm_dir = raw_dir / "rawmemory"
+        if raw_dir.is_symlink() or raw_rm_dir.is_symlink():
+            return {
+                "ok": False,
+                "error": "privacy_blocked",
+                "reason": "symlink_blocked",
+                "detail": "Blocked dispatching cloud CLI runner over symlinked raw/rawmemory directory",
+            }
+        if raw_rm_dir.is_dir():
+            for walk_root, walk_dirs, walk_files in os.walk(raw_rm_dir, followlinks=False):
+                cur_walk = Path(walk_root)
+                for dname in walk_dirs:
+                    if (cur_walk / dname).is_symlink():
                         return {
                             "ok": False,
                             "error": "privacy_blocked",
-                            "detail": "Blocked dispatching cloud CLI runner while local_only staged files exist in raw/rawmemory/",
+                            "reason": "symlink_blocked",
+                            "detail": "Blocked dispatching cloud CLI runner over symlinked staging subdirectory in raw/rawmemory/",
+                        }
+                for fname in walk_files:
+                    staged_fp = cur_walk / fname
+                    if staged_fp.is_symlink():
+                        return {
+                            "ok": False,
+                            "error": "privacy_blocked",
+                            "reason": "symlink_blocked",
+                            "detail": "Blocked dispatching cloud CLI runner over symlinked staged file in raw/rawmemory/",
+                        }
+                    if not fname.lower().endswith(".md"):
+                        continue
+                    block_reason = _staging_file_block_reason(staged_fp)
+                    if block_reason is not None:
+                        return {
+                            "ok": False,
+                            "error": "privacy_blocked",
+                            **({"reason": "symlink_blocked"} if block_reason == "symlink" else {}),
+                            "detail": (
+                                "Blocked dispatching cloud CLI runner over symlinked or unreadable staged file in raw/rawmemory/"
+                                if block_reason in {"symlink", "unreadable"}
+                                else "Blocked dispatching cloud CLI runner while local_only staged files exist in raw/rawmemory/"
+                            ),
                         }
 
         # Fast 0-token lint path when lint is run in dry_run or as preflight
@@ -2568,6 +3075,7 @@ class KnowledgeVaultManager:
             "post_broken_links": post_lint["broken_links_count"],
         }
         self._append_trigger_run(receipt)
+        invalidate_storage_inspect_cache(vault_root)
 
         return {
             **receipt,
@@ -2582,22 +3090,61 @@ class KnowledgeVaultManager:
         rel_path: str = "",
         mode: Literal["auto", "obsidian", "default", "reveal"] = "auto",
     ) -> dict[str, Any]:
-        """Safely open the Vault folder or a specific file inside it using user's preferred app, Obsidian, default app, or Finder."""
+        """Safely open the Vault folder or a specific allowlisted text/Markdown file inside it."""
         cfg = self.get_config()
-        vault_root = _resolve_vault_root(cfg.get("vault_path") or "")
+        vault_root = _resolve_vault_root(cfg.get("vault_path") or "", data_dir=self.root)
         if vault_root is None:
             raise ValueError("尚未绑定 Vault 目录")
         extra_roots, _dedup = _resolve_mounted_extra_vaults(
             vault_root,
             cfg.get("extra_note_paths") or [],
+            data_dir=self.root,
         )
-        target, _owning_root, rel_id, _display_rel, _is_extra = _resolve_any_vault_subpath(
-            vault_root,
-            rel_path,
-            extra_roots,
-        )
-        if not target.exists():
-            raise FileNotFoundError(f"文件不存在：{rel_path or str(vault_root)}")
+        raw_rel = (rel_path or "").strip()
+        if not raw_rel:
+            target = vault_root
+            rel_id = ""
+            if not target.is_dir() or target.is_symlink():
+                raise ValueError("Vault 目录不可用")
+        else:
+            if raw_rel.startswith("@ext/"):
+                rest = raw_rel[5:]
+                parts = rest.split("/", 1)
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    raise ValueError("Invalid attached vault path format")
+                mount_id, sub_rel = parts[0], parts[1]
+                ext_root = dict(extra_roots).get(mount_id)
+                if ext_root is None:
+                    raise ValueError(f"Unknown attached vault mount: {mount_id}")
+                raw_candidate = _assert_no_symlink_components_under(ext_root, sub_rel)
+            else:
+                raw_candidate = _assert_no_symlink_components_under(vault_root, raw_rel)
+
+            target, owning_root, rel_id, _display_rel, _is_extra = _resolve_any_vault_subpath(
+                vault_root,
+                raw_rel,
+                extra_roots,
+            )
+            _assert_readable_markdown_path(
+                target,
+                owning_root,
+                allowed_suffixes=_OPENABLE_VAULT_TEXT_SUFFIXES,
+            )
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                fd = os.open(str(raw_candidate), flags)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"文件不存在：{rel_path}") from None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError("Refusing to open symlinked file inside vault") from None
+                raise ValueError(f"无法打开文件：{exc}") from None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("Refusing to open non-regular file inside vault")
+            finally:
+                os.close(fd)
 
         eff_mode = str(cfg.get("open_mode") or "default") if mode == "auto" else mode
         if eff_mode not in VALID_OPEN_MODES:

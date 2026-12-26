@@ -20,6 +20,12 @@ let _VAULT_SAVING_FORM = false;
 let _VAULT_SAVING_ATT_META = false;
 const _vaultObjectUrls = new Set();
 const _vaultThumbCache = new Map();
+const _VAULT_THUMB_MAX_CONCURRENT = 4;
+const _VAULT_THUMB_CACHE_MAX = 80;
+let _vaultThumbInFlight = 0;
+const _vaultThumbQueue = [];
+const _vaultThumbQueuedOrActive = new Set();
+let _vaultAutofillAbortCtrl = null;
 const _VAULT_BUSY_REQ = {};
 const _VAULT_BUSY_API_KEY_PROP = {};
 let _VAULT_NATIVE_CAPS = { checked: false, hasKeychainPassphrase: false };
@@ -55,6 +61,11 @@ async function _vaultFetchJson(url, opts) {
   if (typeof fetchJsonChecked === "function") {
     return fetchJsonChecked(url, opts);
   }
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
   const res = await fetch(url, opts);
   if (!res || !res.ok) {
     let body = null;
@@ -65,9 +76,35 @@ async function _vaultFetchJson(url, opts) {
     const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${detail}` : `HTTP ${res ? res.status : 0}`);
     err.status = res ? Number(res.status || 0) : 0;
     err.detail = detail;
+    err.body = body;
     throw err;
   }
   return res.json();
+}
+
+function _vaultThumbCacheGet(attId) {
+  if (!attId || !_vaultThumbCache.has(attId)) return "";
+  const url = _vaultThumbCache.get(attId);
+  _vaultThumbCache.delete(attId);
+  _vaultThumbCache.set(attId, url);
+  return url;
+}
+
+function _vaultThumbCacheSet(attId, objUrl) {
+  if (!attId || !objUrl) return;
+  if (_vaultThumbCache.has(attId)) {
+    const prev = _vaultThumbCache.get(attId);
+    if (prev && prev !== objUrl) _revokeTrackedObjectUrl(prev);
+    _vaultThumbCache.delete(attId);
+  }
+  _vaultThumbCache.set(attId, objUrl);
+  while (_vaultThumbCache.size > _VAULT_THUMB_CACHE_MAX) {
+    const oldestKey = _vaultThumbCache.keys().next().value;
+    if (oldestKey === undefined || oldestKey === attId) break;
+    const oldestUrl = _vaultThumbCache.get(oldestKey);
+    _vaultThumbCache.delete(oldestKey);
+    if (oldestUrl) _revokeTrackedObjectUrl(oldestUrl);
+  }
 }
 
 function _vaultOwnerHeaders() {
@@ -135,6 +172,13 @@ function _revokeAllVaultObjectUrls() {
   }
   _vaultObjectUrls.clear();
   _vaultThumbCache.clear();
+  _vaultThumbQueue.length = 0;
+  _vaultThumbQueuedOrActive.clear();
+  _vaultThumbInFlight = 0;
+  if (_vaultAutofillAbortCtrl) {
+    try { _vaultAutofillAbortCtrl.abort(); } catch (_) {}
+    _vaultAutofillAbortCtrl = null;
+  }
   _vaultModalBlobUrl = "";
   _vaultPendingUploads = [];
   _VAULT_EDITING_ATT_ID = null;
@@ -522,6 +566,10 @@ function _bindVaultEvents(host) {
     } else if (t.id === "vaultDiscQuery" && ev.key === "Enter") {
       ev.preventDefault();
       runVaultDocDiscovery();
+    } else if ((ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") && t.closest(".vault-dropzone")) {
+      ev.preventDefault();
+      const inp = document.getElementById("vaultFormFileInput");
+      if (inp && typeof inp.click === "function") inp.click();
     }
   });
   if (typeof document !== "undefined" && !document.documentElement.dataset.vaultPasteBound) {
@@ -1747,6 +1795,61 @@ function renderVault() {
   _hydrateVaultThumbnails();
 }
 
+function _applyVaultThumbToDom(attId, objUrl) {
+  if (typeof document === "undefined" || !attId || !objUrl) return;
+  for (const img of document.querySelectorAll(".vault-att-thumb-img[data-v-thumb-id]")) {
+    if (img.dataset.vThumbId === attId && img.isConnected) {
+      if (img.getAttribute("src") !== objUrl) img.setAttribute("src", objUrl);
+      delete img.dataset.vThumbLoading;
+    }
+  }
+}
+
+function _pumpVaultThumbQueue() {
+  if (typeof fetch !== "function") {
+    _vaultThumbQueue.length = 0;
+    _vaultThumbQueuedOrActive.clear();
+    return;
+  }
+  while (_vaultThumbInFlight < _VAULT_THUMB_MAX_CONCURRENT && _vaultThumbQueue.length > 0) {
+    const job = _vaultThumbQueue.shift();
+    if (!job) continue;
+    if (job.epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault)) {
+      _vaultThumbQueuedOrActive.delete(job.attId);
+      continue;
+    }
+    const existing = _vaultThumbCacheGet(job.attId);
+    if (existing) {
+      _vaultThumbQueuedOrActive.delete(job.attId);
+      _applyVaultThumbToDom(job.attId, existing);
+      continue;
+    }
+    _vaultThumbInFlight += 1;
+    fetch(job.url, { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" })
+      .then(r => {
+        if (!r || !r.ok || typeof r.blob !== "function") return null;
+        return r.blob();
+      })
+      .then(blob => {
+        if (!blob || job.epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault)) return;
+        const objUrl = _createTrackedObjectUrl(blob);
+        if (!objUrl) return;
+        _vaultThumbCacheSet(job.attId, objUrl);
+        _applyVaultThumbToDom(job.attId, objUrl);
+      })
+      .catch(() => {
+        // Ignore preview fetch failures gracefully
+      })
+      .finally(() => {
+        if (job.epoch === _vaultUrlEpoch) {
+          _vaultThumbInFlight = Math.max(0, _vaultThumbInFlight - 1);
+          _vaultThumbQueuedOrActive.delete(job.attId);
+          _pumpVaultThumbQueue();
+        }
+      });
+  }
+}
+
 function _hydrateVaultThumbnails() {
   if (!STATE.vault?.unlocked || _needsVaultOwnerReauth(STATE.vault) || typeof document === "undefined") return;
   const imgs = Array.from(document.querySelectorAll(".vault-att-thumb-img[data-v-thumb-id]"));
@@ -1754,34 +1857,18 @@ function _hydrateVaultThumbnails() {
     const attId = img.dataset.vThumbId || "";
     const url = img.dataset.vThumbUrl || "";
     if (!attId || !url) continue;
-    const cached = _vaultThumbCache.get(attId);
+    const cached = _vaultThumbCacheGet(attId);
     if (cached) {
       if (img.getAttribute("src") !== cached) img.setAttribute("src", cached);
       continue;
     }
-    if (img.dataset.vThumbLoading === "1") continue;
+    if (typeof fetch !== "function") continue;
+    if (img.dataset.vThumbLoading === "1" || _vaultThumbQueuedOrActive.has(attId)) continue;
     img.dataset.vThumbLoading = "1";
-    const epoch = _vaultUrlEpoch;
-    fetch(url, { headers: _vaultOwnerAuthHeaders(), credentials: "same-origin" })
-      .then(r => {
-        if (!r || !r.ok || typeof r.blob !== "function") return null;
-        return r.blob();
-      })
-      .then(blob => {
-        if (!blob || epoch !== _vaultUrlEpoch || !STATE.vault?.unlocked) return;
-        const objUrl = _createTrackedObjectUrl(blob);
-        if (!objUrl) return;
-        const prev = _vaultThumbCache.get(attId);
-        if (prev && prev !== objUrl) _revokeTrackedObjectUrl(prev);
-        _vaultThumbCache.set(attId, objUrl);
-        if (img.isConnected && epoch === _vaultUrlEpoch && STATE.vault?.unlocked) {
-          img.setAttribute("src", objUrl);
-        }
-      })
-      .catch(() => {
-        // Ignore preview fetch failures gracefully
-      });
+    _vaultThumbQueuedOrActive.add(attId);
+    _vaultThumbQueue.push({ attId, url, epoch: _vaultUrlEpoch });
   }
+  _pumpVaultThumbQueue();
 }
 
 function toggleVaultForm() {
@@ -1897,13 +1984,12 @@ function _renderVaultPendingUploads() {
 async function editVaultRec(recordId) {
   if (!recordId) return;
   try {
-    const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}`, {
+    const j = await _vaultFetchJson(`/api/vault/record/${encodeURIComponent(recordId)}`, {
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
     });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.record) {
-      showToast("读取记录失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+    if (!j || !j.record) {
+      showToast("读取记录失败：" + _localizeVaultError(j && j.detail, "未返回有效记录"));
       return;
     }
     _VAULT_EDITING_REC = j.record;
@@ -1916,7 +2002,7 @@ async function editVaultRec(recordId) {
     }
     if (STATE.vault?.unlocked) loadAutofillPreview();
   } catch (err) {
-    showToast("读取记录失败：" + _localizeVaultError(err && err.message));
+    showToast("读取记录失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
   }
 }
 
@@ -2177,27 +2263,13 @@ async function saveVaultForm() {
   };
   if (_VAULT_SAVING_FORM) return;
   _VAULT_SAVING_FORM = true;
-  let r;
   try {
-    r = await fetch("/api/vault/record", {
+    const savedJson = await _vaultFetchJson("/api/vault/record", {
       method: "POST",
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
       body: JSON.stringify(reqBody),
     });
-  } catch (err) {
-    _VAULT_SAVING_FORM = false;
-    showToast("保存失败：" + _localizeVaultError(err && err.message, "网络异常"));
-    return;
-  }
-  try {
-    if (!r.ok) {
-      const j = await r.json().catch(() => null);
-      const errDetail = (j && j.detail) || await r.text().catch(() => "");
-      showToast("保存失败：" + _localizeVaultError(errDetail, `HTTP ${r.status}`));
-      return;
-    }
-    const savedJson = await r.json().catch(() => ({}));
     const savedRecId = (savedJson && savedJson.record && savedJson.record.id) || (editing && editing.id) || "";
     if (!savedRecId) {
       showToast("保存失败：服务端未返回有效记录");
@@ -2232,6 +2304,8 @@ async function saveVaultForm() {
     } else {
       openVaultSaveConfirmModal(wasEditing ? "更新后的内容已加密保存到本地 Vault。" : "内容已加密保存到本地 Vault。");
     }
+  } catch (err) {
+    showToast("保存失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : "网络异常"));
   } finally {
     _VAULT_SAVING_FORM = false;
   }
@@ -2337,7 +2411,7 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
   }
   const isImage = String(mimeType || "").startsWith("image/");
   if (isImage) {
-    const cached = meta.attId ? _vaultThumbCache.get(meta.attId) : "";
+    const cached = meta.attId ? _vaultThumbCacheGet(meta.attId) : "";
     const metaText = [meta.dims, filename].filter(Boolean).join(" · ");
     const metaLine = metaText ? `<div class="vault-preview-meta mono">${esc(metaText)}</div>` : "";
     if (cached) {
@@ -2360,9 +2434,7 @@ function openPreviewModal(url, filename, mimeType, downloadUrl, meta = {}) {
           const objUrl = _createTrackedObjectUrl(blob);
           if (!objUrl) return;
           if (meta.attId) {
-            const prev = _vaultThumbCache.get(meta.attId);
-            if (prev && prev !== objUrl) _revokeTrackedObjectUrl(prev);
-            _vaultThumbCache.set(meta.attId, objUrl);
+            _vaultThumbCacheSet(meta.attId, objUrl);
           } else {
             if (_vaultModalBlobUrl && _vaultModalBlobUrl !== objUrl) _revokeTrackedObjectUrl(_vaultModalBlobUrl);
             _vaultModalBlobUrl = objUrl;
@@ -2522,15 +2594,15 @@ document.addEventListener("keydown", e => {
 });
 
 async function setVaultGlobalFieldTier(fieldKey, tier, label = "") {
-  const r = await fetch("/api/vault/policy/field", {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify({ field_key: fieldKey, tier }),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("切换失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson("/api/vault/policy/field", {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify({ field_key: fieldKey, tier }),
+    });
+  } catch (err) {
+    showToast("切换失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     await loadVault();
     return;
   }
@@ -2542,15 +2614,15 @@ async function setVaultGlobalFieldTier(fieldKey, tier, label = "") {
 }
 
 async function setVaultRecordFieldTier(recordId, fieldKey, tier, label = "") {
-  const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/tier`, {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify({ field_key: fieldKey, tier }),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("切换失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson(`/api/vault/record/${encodeURIComponent(recordId)}/tier`, {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify({ field_key: fieldKey, tier }),
+    });
+  } catch (err) {
+    showToast("切换失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     await loadVault();
     return;
   }
@@ -2562,15 +2634,15 @@ async function setVaultRecordFieldTier(recordId, fieldKey, tier, label = "") {
 }
 
 async function toggleVaultRecordAutoBlind(recordId, enabled, label = "") {
-  const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/auto-blind`, {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify({ enabled: Boolean(enabled) }),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("切换失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson(`/api/vault/record/${encodeURIComponent(recordId)}/auto-blind`, {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify({ enabled: Boolean(enabled) }),
+    });
+  } catch (err) {
+    showToast("切换失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     await loadVault();
     return;
   }
@@ -2592,15 +2664,15 @@ async function removeVaultTrustedHost(originToRemove) {
     ? STATE.vault.blind_settings.trusted_hosts
     : [];
   const nextHosts = curHosts.filter(h => String(h || "").trim() !== target);
-  const r = await fetch("/api/vault/blind-settings", {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify({ trusted_hosts: nextHosts }),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("撤销失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson("/api/vault/blind-settings", {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify({ trusted_hosts: nextHosts }),
+    });
+  } catch (err) {
+    showToast("撤销失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     await loadVault();
     return;
   }
@@ -2613,15 +2685,15 @@ async function setVaultBlindApprovalMode(mode) {
     showToast("请先在本窗口解锁，或直接在 Raw Memory 桌面端切换");
     return;
   }
-  const r = await fetch("/api/vault/blind-settings", {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify({ blind_approval_mode: mode }),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("切换失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson("/api/vault/blind-settings", {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify({ blind_approval_mode: mode }),
+    });
+  } catch (err) {
+    showToast("切换失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     await loadVault();
     return;
   }
@@ -2657,15 +2729,15 @@ async function approveExtensionPairing(pairId, approve) {
   }
   const body = { pair_id: pairId, approve: Boolean(approve) };
   if (passphrase) body.passphrase = passphrase;
-  const r = await fetch("/api/vault/extension/pair/approve", {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast((approve ? "授权失败：" : "拒绝失败：") + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson("/api/vault/extension/pair/approve", {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    showToast((approve ? "授权失败：" : "拒绝失败：") + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     return;
   }
   await loadVault();
@@ -2674,14 +2746,14 @@ async function approveExtensionPairing(pairId, approve) {
 
 async function revokeExtensionPairing() {
   if (!confirm("确定解除浏览器自动填表绑定？")) return;
-  const r = await fetch("/api/vault/extension/pair", {
-    method: "DELETE",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("解除失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson("/api/vault/extension/pair", {
+      method: "DELETE",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+    });
+  } catch (j) {
+    showToast("解除失败：" + _localizeVaultError(j.detail || j.message, j && j.status ? `HTTP ${j.status}` : undefined));
     return;
   }
   await loadVault();
@@ -2720,22 +2792,17 @@ async function decideVaultRequest(reqId, approve) {
   _VAULT_BUSY_REQ[reqId] = approve ? "approve" : "deny";
   renderVault();
   try {
-    const r = await fetch(`/api/vault/requests/${encodeURIComponent(reqId)}/decide`, {
+    await _vaultFetchJson(`/api/vault/requests/${encodeURIComponent(reqId)}/decide`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
       body: JSON.stringify(body),
     });
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      showToast((approve ? "批准失败：" : "拒绝失败：") + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-      return;
-    }
     delete _VAULT_BUSY_REQ[reqId];
     await loadVault();
     showToast(approve ? (trust_origin ? "已放行并永久信任该网站" : "已确认放行") : "已拒绝请求");
   } catch (err) {
-    showToast((approve ? "批准失败：" : "拒绝失败：") + _localizeVaultError(err && err.message));
+    showToast((approve ? "批准失败：" : "拒绝失败：") + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
   } finally {
     if (_VAULT_BUSY_REQ[reqId]) {
       delete _VAULT_BUSY_REQ[reqId];
@@ -2785,15 +2852,15 @@ async function toggleSubjectFieldAccess(fieldKey, allowDirect, label = "") {
   const matched = _lookupSubjectFieldEntries(STATE.vaultSubject, fieldKey);
   if (matched.length > 0) {
     for (const m of matched) {
-      const r = await fetch(`/api/vault/record/${encodeURIComponent(m.record_id)}/tier`, {
-        method: "POST",
-        headers: _vaultOwnerHeaders(),
-        credentials: "same-origin",
-        body: JSON.stringify({ field_key: fieldKey, tier }),
-      });
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        showToast("切换失败: " + (j.detail || r.status));
+      try {
+        await _vaultFetchJson(`/api/vault/record/${encodeURIComponent(m.record_id)}/tier`, {
+          method: "POST",
+          headers: _vaultOwnerHeaders(),
+          credentials: "same-origin",
+          body: JSON.stringify({ field_key: fieldKey, tier }),
+        });
+      } catch (err) {
+        showToast("切换失败: " + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
         await loadVault();
         return;
       }
@@ -2821,16 +2888,29 @@ function _lookupRecordFieldTier(recordId, fieldKey, fallbackTier) {
 async function loadAutofillPreview() {
   const box = document.getElementById("autofillView");
   if (!box || !STATE.vault?.unlocked) return;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
   const reqSeq = ++_vaultAutofillSeq;
+  if (_vaultAutofillAbortCtrl) {
+    try { _vaultAutofillAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _vaultAutofillAbortCtrl = ctrl;
   const subj = STATE.vaultSubject;
   const masked = Boolean(STATE.vaultMasked);
-  const resp = await fetch(`/api/vault/autofill/${encodeURIComponent(subj)}?masked=${masked}`, {
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-  });
-  if (resp && resp.ok === false) return;
-  const res = await resp.json();
-  if (reqSeq !== _vaultAutofillSeq || !STATE.vault?.unlocked || STATE.vaultSubject !== subj || Boolean(STATE.vaultMasked) !== masked) {
+  let res;
+  try {
+    res = await _vaultFetchJson(`/api/vault/autofill/${encodeURIComponent(subj)}?masked=${masked}`, {
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    return;
+  } finally {
+    if (_vaultAutofillAbortCtrl === ctrl) _vaultAutofillAbortCtrl = null;
+  }
+  if (!res || reqSeq !== _vaultAutofillSeq || !STATE.vault?.unlocked || STATE.vaultSubject !== subj || Boolean(STATE.vaultMasked) !== masked) {
     return;
   }
   const policy = res.tier_policy || {};
@@ -2998,15 +3078,19 @@ async function vaultAuth(mode) {
   const pw = document.getElementById("vaultPw")?.value || "";
   const saveKeychain = Boolean(document.getElementById("vaultSaveKeychainCb")?.checked);
   const err = document.getElementById("vaultAuthErr");
-  const r = await fetch(`/api/vault/${mode}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "same-origin",
-    body: JSON.stringify({ passphrase: pw }),
-  });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) { if (err) err.textContent = _localizeVaultError(j.detail, "主口令不正确，请重试"); return; }
-  _VAULT_OWNER_TOKEN = j.owner_token || "";
+  let j;
+  try {
+    j = await _vaultFetchJson(`/api/vault/${mode}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ passphrase: pw }),
+    });
+  } catch (e) {
+    if (err) err.textContent = _localizeVaultError(e && (e.detail || e.message), "主口令不正确，请重试");
+    return;
+  }
+  _VAULT_OWNER_TOKEN = (j && j.owner_token) || "";
   _VAULT_DISCOVERY_STATE = null;
   _vaultDiscoverySeq += 1;
   if (saveKeychain && pw && typeof hasNativeActionBridge === "function" && hasNativeActionBridge()) {
@@ -3059,7 +3143,7 @@ async function runVaultDocDiscovery() {
   renderVault();
   if (STATE.vault?.unlocked) loadAutofillPreview();
   try {
-    const r = await fetch("/api/vault/discover-docs", {
+    const j = await _vaultFetchJson("/api/vault/discover-docs", {
       method: "POST",
       headers: { "Content-Type": "application/json", ..._vaultOwnerAuthHeaders() },
       credentials: "same-origin",
@@ -3069,21 +3153,15 @@ async function runVaultDocDiscovery() {
         limit: 20,
       }),
     });
-    const j = await r.json().catch(() => ({}));
     if (reqSeq !== _vaultDiscoverySeq || !_VAULT_DISCOVERY_STATE || !STATE.vault?.unlocked) return;
-    if (!r.ok) {
-      _VAULT_DISCOVERY_STATE.error = _localizeVaultError(j.detail, `HTTP ${r.status}`);
-      _VAULT_DISCOVERY_STATE.candidates = [];
-    } else {
-      _VAULT_DISCOVERY_STATE.candidates = Array.isArray(j.candidates) ? j.candidates : [];
-      _VAULT_DISCOVERY_STATE.totalCandidates = Number(j.total_candidates || _VAULT_DISCOVERY_STATE.candidates.length);
-      _VAULT_DISCOVERY_STATE.slotOverrides = {};
-      _VAULT_DISCOVERY_STATE.importingTokens = {};
-      _VAULT_DISCOVERY_STATE.importedTokens = {};
-    }
+    _VAULT_DISCOVERY_STATE.candidates = Array.isArray(j && j.candidates) ? j.candidates : [];
+    _VAULT_DISCOVERY_STATE.totalCandidates = Number((j && j.total_candidates) || _VAULT_DISCOVERY_STATE.candidates.length);
+    _VAULT_DISCOVERY_STATE.slotOverrides = {};
+    _VAULT_DISCOVERY_STATE.importingTokens = {};
+    _VAULT_DISCOVERY_STATE.importedTokens = {};
   } catch (err) {
     if (reqSeq === _vaultDiscoverySeq && _VAULT_DISCOVERY_STATE) {
-      _VAULT_DISCOVERY_STATE.error = _localizeVaultError(err && err.message, "扫描失败，请重试");
+      _VAULT_DISCOVERY_STATE.error = _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : "扫描失败，请重试");
       _VAULT_DISCOVERY_STATE.candidates = [];
     }
   } finally {
@@ -3104,7 +3182,7 @@ async function importDiscoveredVaultDoc(candidateToken) {
   renderVault();
   if (STATE.vault?.unlocked) loadAutofillPreview();
   try {
-    const r = await fetch("/api/vault/discover-docs/import", {
+    const j = await _vaultFetchJson("/api/vault/discover-docs/import", {
       method: "POST",
       headers: { "Content-Type": "application/json", ..._vaultOwnerAuthHeaders() },
       credentials: "same-origin",
@@ -3116,20 +3194,13 @@ async function importDiscoveredVaultDoc(candidateToken) {
         access_tier: "approval_required",
       }),
     });
-    const j = await r.json().catch(() => ({}));
     if (reqSeq !== _vaultDiscoverySeq || !_VAULT_DISCOVERY_STATE || !STATE.vault?.unlocked) return;
     delete _VAULT_DISCOVERY_STATE.importingTokens[candidateToken];
-    if (!r.ok) {
-      showToast("导入失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-      renderVault();
-      if (STATE.vault?.unlocked) loadAutofillPreview();
-      return;
-    }
     _VAULT_DISCOVERY_STATE.importedTokens[candidateToken] = true;
     const cand = (_VAULT_DISCOVERY_STATE.candidates || []).find(x => x.candidate_token === candidateToken);
     if (cand) cand.already_in_vault = true;
     await loadVault();
-    if (j.status === "skipped_duplicate") {
+    if (j && j.status === "skipped_duplicate") {
       showToast("该证件照已在资料库中");
     } else {
       openVaultSaveConfirmModal("所选证件或图片已加密保存到本地 Vault。");
@@ -3140,7 +3211,7 @@ async function importDiscoveredVaultDoc(candidateToken) {
       renderVault();
       if (STATE.vault?.unlocked) loadAutofillPreview();
     }
-    showToast("导入失败：" + _localizeVaultError(err && err.message));
+    showToast("导入失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
   }
 }
 
@@ -3159,13 +3230,17 @@ async function vaultLock(fullLock = false) {
   _revokeAllVaultObjectUrls();
   const box = document.getElementById("autofillView");
   if (box) box.innerHTML = "";
-  const r = await fetch("/api/vault/lock", {
-    method: "POST",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-    body: JSON.stringify({ full_lock: Boolean(fullLock) }),
-  });
-  if (!r.ok) { showToast("锁定请求失败，请重试"); return; }
+  try {
+    await _vaultFetchJson("/api/vault/lock", {
+      method: "POST",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+      body: JSON.stringify({ full_lock: Boolean(fullLock) }),
+    });
+  } catch (_) {
+    showToast("锁定请求失败，请重试");
+    return;
+  }
   await loadVault();
   showToast("资料库已锁定");
 }
@@ -3199,7 +3274,7 @@ async function _uploadSingleFileToRecord(recordId, file, opts = {}) {
       fr.readAsDataURL(file);
     });
     const content_b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
-    const r = await fetch(`/api/vault/record/${encodeURIComponent(recordId)}/attach`, {
+    await _vaultFetchJson(`/api/vault/record/${encodeURIComponent(recordId)}/attach`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
@@ -3213,14 +3288,9 @@ async function _uploadSingleFileToRecord(recordId, file, opts = {}) {
         access_tier: opts.access_tier || "approval_required",
       }),
     });
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      showToast("加密上传失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-      return false;
-    }
     return true;
   } catch (err) {
-    showToast("加密上传失败：" + _localizeVaultError(err && err.message));
+    showToast("加密上传失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     return false;
   }
 }
@@ -3254,22 +3324,17 @@ async function saveVaultAttachmentMeta(attId) {
   const access_tier = document.getElementById(`vAttTier_${attId}`)?.value || "approval_required";
   _VAULT_SAVING_ATT_META = true;
   try {
-    const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
+    await _vaultFetchJson(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
       method: "PATCH",
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
       body: JSON.stringify({ slot, label, access_tier }),
     });
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      showToast("更新标注失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-      return;
-    }
     _VAULT_EDITING_ATT_ID = null;
     await loadVault();
     openVaultSaveConfirmModal("原件标注已加密保存到本地 Vault。");
   } catch (err) {
-    showToast("更新标注失败：" + _localizeVaultError(err && err.message, "网络异常"));
+    showToast("更新标注失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : "网络异常"));
   } finally {
     _VAULT_SAVING_ATT_META = false;
   }
@@ -3308,14 +3373,14 @@ async function deleteVaultAttachment(attId, displayName = "") {
     _revokeTrackedObjectUrl(cached);
     _vaultThumbCache.delete(attId);
   }
-  const r = await fetch(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
-    method: "DELETE",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-  });
-  if (!r.ok) {
-    const j = await r.json().catch(() => ({}));
-    showToast("删除原件失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
+  try {
+    await _vaultFetchJson(`/api/vault/attachment/${encodeURIComponent(attId)}`, {
+      method: "DELETE",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+    });
+  } catch (err) {
+    showToast("删除原件失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
     return;
   }
   if (_VAULT_EDITING_ATT_ID === attId) _VAULT_EDITING_ATT_ID = null;
@@ -3339,13 +3404,18 @@ async function replaceVaultAttachment(recordId, oldAttId, slot, label, input, ac
       _revokeTrackedObjectUrl(cached);
       _vaultThumbCache.delete(oldAttId);
     }
-    const delResp = await fetch(`/api/vault/attachment/${encodeURIComponent(oldAttId)}`, {
-      method: "DELETE",
-      headers: _vaultOwnerHeaders(),
-      credentials: "same-origin",
-    });
+    let delOk = true;
+    try {
+      await _vaultFetchJson(`/api/vault/attachment/${encodeURIComponent(oldAttId)}`, {
+        method: "DELETE",
+        headers: _vaultOwnerHeaders(),
+        credentials: "same-origin",
+      });
+    } catch (_) {
+      delOk = false;
+    }
     await loadVault();
-    if (!delResp.ok) {
+    if (!delOk) {
       showToast(`已上传新原件 ${file.name}，但旧原件删除失败，请手动移除`);
       return;
     }
@@ -3357,11 +3427,16 @@ async function replaceVaultAttachment(recordId, oldAttId, slot, label, input, ac
 
 async function deleteVaultRec(recordId) {
   if (!confirm("确定删除该加密记录并擦除密文附件？")) return;
-  await fetch(`/api/vault/record/${encodeURIComponent(recordId)}`, {
-    method: "DELETE",
-    headers: _vaultOwnerHeaders(),
-    credentials: "same-origin",
-  });
+  try {
+    await _vaultFetchJson(`/api/vault/record/${encodeURIComponent(recordId)}`, {
+      method: "DELETE",
+      headers: _vaultOwnerHeaders(),
+      credentials: "same-origin",
+    });
+  } catch (err) {
+    showToast("删除失败：" + _localizeVaultError(err && (err.detail || err.message), err && err.status ? `HTTP ${err.status}` : undefined));
+    return;
+  }
   await loadVault();
   showToast("已删除加密记录");
 }
@@ -3383,34 +3458,33 @@ async function confirmVaultApiKeyProposal(proposalId, action = "create_new", tar
     if (targetRecordId) body.target_record_id = targetRecordId;
     if (label) body.label = label;
     if (hasHostsInput) body.allowed_hosts = allowedHosts;
-    const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/confirm`, {
+    const j = await _vaultFetchJson(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/confirm`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
       body: JSON.stringify(body),
     });
-    const j = await r.json().catch(() => ({}));
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
-    if (!r.ok) {
-      showToast("存入失败：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-      await loadVault().catch(() => renderVault());
-      return;
-    }
     await loadVault().catch(() => renderVault());
-    if (j.status === "duplicate") {
+    if (j && j.status === "duplicate") {
       showToast(`该 API Key 已存在于「${j.existing_record_label || "Vault"}」，已跳过重复写入`);
       return;
     }
-    const recLabel = (j.record && j.record.label) || label || "API Key";
-    const preview = j.masked_preview ? `（${j.masked_preview}）` : "";
-    const detail = j.status === "rotated"
+    const recLabel = (j && j.record && j.record.label) || label || "API Key";
+    const preview = (j && j.masked_preview) ? `（${j.masked_preview}）` : "";
+    const detail = (j && j.status === "rotated")
       ? `已原地轮换更新「${recLabel}」${preview}，按 T3 仅盲用加密保存，原内存候选已擦除。`
       : `已将「${recLabel}」${preview}按 T3 仅盲用加密存入 Vault，明文永不向 AI 暴露。`;
     openVaultSaveConfirmModal(detail);
-  } catch (_err) {
+  } catch (err) {
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
-    renderVault();
-    showToast("存入失败：无法连接本地 Raw Memory 服务");
+    if (err && err.status) {
+      showToast("存入失败：" + _localizeVaultError(err.detail || err.message, `HTTP ${err.status}`));
+      await loadVault().catch(() => renderVault());
+    } else {
+      renderVault();
+      showToast("存入失败：无法连接本地 Raw Memory 服务");
+    }
   } finally {
     if (_VAULT_BUSY_API_KEY_PROP[proposalId]) {
       delete _VAULT_BUSY_API_KEY_PROP[proposalId];
@@ -3424,25 +3498,26 @@ async function dismissVaultApiKeyProposal(proposalId) {
   _VAULT_BUSY_API_KEY_PROP[proposalId] = "dismiss";
   renderVault();
   try {
-    const r = await fetch(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
+    await _vaultFetchJson(`/api/vault/api-key/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
       method: "POST",
       headers: _vaultOwnerHeaders(),
       credentials: "same-origin",
     });
-    const j = await r.json().catch(() => ({}));
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
     await loadVault().catch(() => renderVault());
-    if (r.ok) {
-      showToast("已忽略并从内存擦除候选 API Key");
-    } else if (r.status === 401 || r.status === 403) {
-      showToast("请先解锁资料库后再忽略候选 API Key：" + _localizeVaultError(j.detail, `HTTP ${r.status}`));
-    } else {
-      showToast("候选 API Key 已过期并清除");
-    }
-  } catch (_err) {
+    showToast("已忽略并从内存擦除候选 API Key");
+  } catch (r) {
     delete _VAULT_BUSY_API_KEY_PROP[proposalId];
-    renderVault();
-    showToast("操作失败：无法连接本地 Raw Memory 服务");
+    if (r && (r.status === 401 || r.status === 403)) {
+      showToast("请先解锁资料库后再忽略候选 API Key：" + _localizeVaultError(r.detail || r.message, `HTTP ${r.status}`));
+      await loadVault().catch(() => renderVault());
+    } else if (r && r.status) {
+      showToast("候选 API Key 已过期并清除");
+      await loadVault().catch(() => renderVault());
+    } else {
+      renderVault();
+      showToast("操作失败：无法连接本地 Raw Memory 服务");
+    }
   } finally {
     if (_VAULT_BUSY_API_KEY_PROP[proposalId]) {
       delete _VAULT_BUSY_API_KEY_PROP[proposalId];

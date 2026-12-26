@@ -149,6 +149,54 @@ _LEADING_META_COLON_RE = re.compile(
 )
 
 
+def _resolve_safe_archive_dir(root: Path, archive_subdir: str) -> Path:
+    """Resolve `archive_subdir` strictly inside `root` with zero traversal or symlink escape."""
+    root_res = root.resolve()
+    raw_sub = (archive_subdir or "knowledge").strip()
+    if not raw_sub or "\x00" in raw_sub:
+        raise ValueError("Invalid archive_subdir")
+    sub_p = Path(raw_sub)
+    if sub_p.is_absolute():
+        raise ValueError("archive_subdir must be relative to data_dir")
+    cur = root_res
+    for part in sub_p.parts:
+        if part in {"", ".", ".."}:
+            raise ValueError("archive_subdir escapes data_dir")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("archive_subdir must not traverse symlinks")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_res):
+        raise ValueError("archive_subdir escapes data_dir")
+    return resolved
+
+
+def _resolve_safe_archive_markdown_path(archive_root: Path, rel_path: Path) -> tuple[Path, Path]:
+    """Validate an archive `markdown_path` stays strictly inside `archive_root` with zero symlinks or traversal."""
+    if archive_root.is_symlink():
+        raise ValueError("Archive root must not be a symlink")
+    root_res = archive_root.resolve()
+    raw_str = str(rel_path)
+    if not raw_str or "\x00" in raw_str or rel_path.is_absolute():
+        raise ValueError("Archive markdown_path must be a relative path inside archive_root")
+    parts = rel_path.parts
+    if not parts:
+        raise ValueError("Archive markdown_path cannot be empty")
+    cur = root_res
+    for part in parts:
+        if part in {"", ".", ".."} or part.startswith("."):
+            raise ValueError("Archive markdown_path contains forbidden segment")
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("Archive markdown_path must not traverse symlinks")
+    if cur.suffix.lower() not in {".md", ".markdown"}:
+        raise ValueError("Archive markdown_path must be a Markdown (.md / .markdown) file")
+    resolved = cur.resolve()
+    if resolved == root_res or not resolved.is_relative_to(root_res):
+        raise ValueError("Archive markdown_path escapes archive_root")
+    return resolved, resolved.relative_to(root_res)
+
+
 def _normalize_card_type(raw: str | None) -> str:
     val = str(raw or "").strip().lower()
     return val if val in _CARD_TYPE_LABELS else ""
@@ -1093,47 +1141,135 @@ class KnowledgeCardStore:
         allow_local_only: bool,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         now = now_ms()
-        priv_sql = "" if allow_local_only else "AND privacy_tier != 'local_only'"
-        # Narrow to indexed `source = 'ai_chat'` first to avoid full 2GB table scans on `raw_events`
+        # Unary `+` on `privacy_tier` prevents SQLite from abandoning `idx_raw_source_session`
+        # for `idx_raw_privacy_time` when querying by `(source, $.context.session_id)`.
+        priv_sql = "" if allow_local_only else "AND +privacy_tier != 'local_only'"
+        # 1. Primary indexed lookup on `ai_chat` via `idx_raw_source_session(source, $.context.session_id, t_end DESC)`
+        #    (`ORDER BY t_end ASC` walks the index in reverse with ZERO temp B-tree and stops at LIMIT 260).
         rows = hub_conn.execute(
             f"""SELECT id, source, kind, actor, project, privacy_tier,
                        t_start, t_end, valid_until, title, body_text,
                        body_blob_sha256, body_char_len, event_json, episode_id
                 FROM raw_events
                 WHERE source = 'ai_chat'
+                  AND json_extract(event_json, '$.context.session_id') = ?
                   AND deleted = 0
                   AND (valid_until IS NULL OR valid_until > ?)
-                  AND (
-                    json_extract(event_json, '$.context.session_id') = ?
-                    OR json_extract(event_json, '$.meta.session_id') = ?
-                    OR json_extract(event_json, '$.session_id') = ?
-                  )
                   {priv_sql}
-                ORDER BY t_start ASC, id ASC
+                ORDER BY t_end ASC
                 LIMIT 260""",
-            (now, session_id, session_id, session_id),
+            (session_id, now),
         ).fetchall()
+
+        # 2. Secondary indexed lookup across other non-excluded sources using O(K log N) recursive
+        #    skip-scan for distinct sources + `idx_raw_source_session` per source (no full-table scan).
+        other_sources: list[str] = []
+        if not rows:
+            src_rows = hub_conn.execute(
+                """WITH RECURSIVE srcs(s) AS (
+                       SELECT MIN(source) FROM raw_events
+                       UNION ALL
+                       SELECT (SELECT MIN(source) FROM raw_events WHERE source > s)
+                       FROM srcs WHERE s IS NOT NULL
+                   )
+                   SELECT s FROM srcs WHERE s IS NOT NULL"""
+            ).fetchall()
+            other_sources = [
+                str(r[0])
+                for r in src_rows
+                if r[0]
+                and str(r[0]) not in {"window", "vault", "notes.manual", "browser", "ai_chat"}
+                and str(r[0]).lower() != "vault"
+                and not str(r[0]).lower().startswith("vault.")
+            ]
+            collected: list[sqlite3.Row] = []
+            for src_name in other_sources:
+                remaining = 260 - len(collected)
+                if remaining <= 0:
+                    break
+                part = hub_conn.execute(
+                    f"""SELECT id, source, kind, actor, project, privacy_tier,
+                               t_start, t_end, valid_until, title, body_text,
+                               body_blob_sha256, body_char_len, event_json, episode_id
+                        FROM raw_events
+                        WHERE source = ?
+                          AND json_extract(event_json, '$.context.session_id') = ?
+                          AND deleted = 0
+                          AND (valid_until IS NULL OR valid_until > ?)
+                          {priv_sql}
+                        ORDER BY t_end ASC
+                        LIMIT ?""",
+                    (src_name, session_id, now, remaining),
+                ).fetchall()
+                if part:
+                    collected.extend(part)
+            rows = collected
+
+        # 3. Strictly bounded legacy fallback for `$.meta.session_id` / `$.session_id` on recent rows
+        #    (never performs an unindexed full-table `OR` scan across multi-GB `raw_events`).
         if not rows:
             rows = hub_conn.execute(
-                f"""SELECT id, source, kind, actor, project, privacy_tier,
+                f"""WITH recent AS (
+                        SELECT id, source, kind, actor, project, privacy_tier,
+                               t_start, t_end, valid_until, title, body_text,
+                               body_blob_sha256, body_char_len, event_json, episode_id
+                        FROM raw_events
+                        WHERE source = 'ai_chat'
+                          AND deleted = 0
+                        ORDER BY t_start DESC
+                        LIMIT 80
+                    )
+                    SELECT id, source, kind, actor, project, privacy_tier,
                            t_start, t_end, valid_until, title, body_text,
                            body_blob_sha256, body_char_len, event_json, episode_id
-                    FROM raw_events
-                    WHERE deleted = 0
-                      AND source NOT IN ('window', 'vault', 'notes.manual', 'browser', 'ai_chat')
-                      AND source != 'vault' COLLATE NOCASE
-                      AND source NOT LIKE 'vault.%'
-                      AND (valid_until IS NULL OR valid_until > ?)
+                    FROM recent
+                    WHERE (valid_until IS NULL OR valid_until > ?)
                       AND (
-                        json_extract(event_json, '$.context.session_id') = ?
-                        OR json_extract(event_json, '$.meta.session_id') = ?
+                        json_extract(event_json, '$.meta.session_id') = ?
                         OR json_extract(event_json, '$.session_id') = ?
                       )
                       {priv_sql}
                     ORDER BY t_start ASC, id ASC
                     LIMIT 260""",
-                (now, session_id, session_id, session_id),
+                (now, session_id, session_id),
             ).fetchall()
+        if not rows and other_sources:
+            collected_legacy: list[sqlite3.Row] = []
+            for src_name in other_sources:
+                remaining = 260 - len(collected_legacy)
+                if remaining <= 0:
+                    break
+                part = hub_conn.execute(
+                    f"""WITH recent AS (
+                            SELECT id, source, kind, actor, project, privacy_tier,
+                                   t_start, t_end, valid_until, title, body_text,
+                                   body_blob_sha256, body_char_len, event_json, episode_id
+                            FROM raw_events
+                            WHERE source = ?
+                              AND deleted = 0
+                            ORDER BY t_start DESC
+                            LIMIT 40
+                        )
+                        SELECT id, source, kind, actor, project, privacy_tier,
+                               t_start, t_end, valid_until, title, body_text,
+                               body_blob_sha256, body_char_len, event_json, episode_id
+                        FROM recent
+                        WHERE (valid_until IS NULL OR valid_until > ?)
+                          AND (
+                            json_extract(event_json, '$.meta.session_id') = ?
+                            OR json_extract(event_json, '$.session_id') = ?
+                          )
+                          {priv_sql}
+                        ORDER BY t_start ASC, id ASC
+                        LIMIT ?""",
+                    (src_name, now, session_id, session_id, remaining),
+                ).fetchall()
+                if part:
+                    collected_legacy.extend(part)
+            rows = collected_legacy
+
+        if rows:
+            rows = sorted(rows, key=lambda r: (int(r["t_start"] or 0), str(r["id"])))
         cleaned = self._filter_clean_events(rows, allow_local_only=allow_local_only, now_ts_ms=now)
         if not cleaned:
             return None, []
@@ -1447,8 +1583,11 @@ class KnowledgeCardStore:
             web_covered_ep_ids: set[str] = set()
 
             # Channel 1: Independent 15-min Voice Clusters (never swallowed into neighboring ai_chat episodes!)
+            # Bound `t_start` with a 24h buffer so SQLite range-seeks `idx_raw_active_source_time_privacy` /
+            # `idx_raw_source_time` instead of scanning the full historical voice corpus.
+            since_t_start = since_ms - 86_400_000
             if cfg.get("include_voice_clusters", True):
-                v_priv_sql = "" if allow_lo else "AND privacy_tier != 'local_only'"
+                v_priv_sql = "" if allow_lo else "AND +privacy_tier != 'local_only'"
                 v_rows_raw = hub_conn.execute(
                     f"""SELECT id, episode_id, t_start, t_end, project, privacy_tier, title,
                                body_text, body_blob_sha256, body_char_len, event_json,
@@ -1456,12 +1595,13 @@ class KnowledgeCardStore:
                         FROM raw_events
                         WHERE source IN ('voice', 'audio')
                           AND deleted = 0
+                          AND t_start >= ?
                           AND (valid_until IS NULL OR valid_until > ?)
                           AND t_end >= ?
                           {v_priv_sql}
                         ORDER BY t_start ASC, id ASC
                         LIMIT 240""",
-                    (now, since_ms),
+                    (since_t_start, now, since_ms),
                 ).fetchall()
                 v_rows = [
                     vr
@@ -1525,23 +1665,31 @@ class KnowledgeCardStore:
                     )
 
             # Channel 2: Independent Deep Browser Articles (0-token >= browser_min_chars filter)
+            # Align with `idx_raw_source_time(source, t_start DESC)` so SQLite walks recent browser
+            # history with ZERO TEMP B-TREE and stops immediately once qualifying reads are found.
             if cfg.get("include_browser_reads", True):
                 b_min = int(cfg.get("browser_min_chars", 500))
-                b_priv_sql = "" if allow_lo else "AND privacy_tier != 'local_only'"
+                b_priv_sql = "" if allow_lo else "AND +privacy_tier != 'local_only'"
                 b_rows = hub_conn.execute(
                     f"""SELECT id, episode_id, t_start, t_end, project, privacy_tier, title,
                                COALESCE(body_char_len, length(body_text)) AS blen
                         FROM raw_events
                         WHERE source = 'browser'
                           AND deleted = 0
+                          AND t_start >= ?
                           AND (valid_until IS NULL OR valid_until > ?)
                           AND t_end >= ?
                           AND COALESCE(body_char_len, length(body_text)) >= ?
                           {b_priv_sql}
-                        ORDER BY t_end DESC
+                        ORDER BY t_start DESC
                         LIMIT 40""",
-                    (now, since_ms, b_min),
+                    (since_t_start, now, since_ms, b_min),
                 ).fetchall()
+                b_rows = sorted(
+                    b_rows,
+                    key=lambda br: int(br["t_end"] or br["t_start"] or 0),
+                    reverse=True,
+                )
                 seen_web_titles: set[str] = set()
                 for br in b_rows:
                     raw_id = str(br["id"])
@@ -1617,23 +1765,28 @@ class KnowledgeCardStore:
                           AND e.primary_source != 'vault' COLLATE NOCASE
                           AND e.primary_source NOT LIKE 'vault.%'
                           {priv_sql}
+                    ),
+                    top_eps AS (
+                        SELECT r.id, r.title, r.summary, r.project, r.primary_source,
+                               r.t_start, r.t_end, r.created_at, r.privacy_tier
+                        FROM ranked r
+                        WHERE r.src_rn <= ?
+                        ORDER BY CASE
+                            WHEN COALESCE(r.created_at, 0) > COALESCE(r.t_end, 0) THEN r.created_at
+                            ELSE COALESCE(r.t_end, r.created_at)
+                        END DESC
+                        LIMIT ?
                     )
-                    SELECT r.id, r.title, r.summary, r.project, r.primary_source,
-                           r.t_start, r.t_end, r.privacy_tier,
+                    SELECT t.id, t.title, t.summary, t.project, t.primary_source,
+                           t.t_start, t.t_end, t.privacy_tier,
                            (SELECT COUNT(*) FROM episode_events ee
                             JOIN raw_events rv ON rv.id = ee.raw_id
-                            WHERE ee.episode_id = r.id AND rv.deleted = 0
+                            WHERE ee.episode_id = t.id AND rv.deleted = 0
                               AND rv.source != 'vault' COLLATE NOCASE
                               AND rv.source NOT LIKE 'vault.%'
                               AND (rv.valid_until IS NULL OR rv.valid_until > ?)) AS ev_cnt
-                    FROM ranked r
-                    WHERE r.src_rn <= ?
-                    ORDER BY CASE
-                        WHEN COALESCE(r.created_at, 0) > COALESCE(r.t_end, 0) THEN r.created_at
-                        ELSE COALESCE(r.t_end, r.created_at)
-                    END DESC
-                    LIMIT ?""",
-                (since_ms, since_ms, now, per_src_cap, max(limit * 3, 80)),
+                    FROM top_eps t""",
+                (since_ms, since_ms, per_src_cap, max(limit * 3, 80), now),
             ).fetchall()
 
             for ep in ep_rows:
@@ -3402,7 +3555,7 @@ class KnowledgeCardStore:
             return {"written": False, "reason": "not_found"}
 
         cfg = load_knowledge_config(self.root)
-        archive_root = self.root / str(cfg.get("archive_subdir") or "knowledge")
+        archive_root = _resolve_safe_archive_dir(self.root, str(cfg.get("archive_subdir") or "knowledge"))
         archive_root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         t_ref = int(card.get("t_end") or card.get("created_at") or now_ms())
@@ -3410,12 +3563,12 @@ class KnowledgeCardStore:
         short_id = card_id[-8:]
         existing_rel = str(card.get("markdown_path") or "").strip()
         if existing_rel:
-            rel_path = Path(existing_rel)
+            candidate_rel = Path(existing_rel)
         else:
             filename = f"{dt.strftime('%Y-%m-%d')}-{_slug(card['title'], 42)}-{short_id}.md"
-            rel_path = Path(f"{dt.year:04d}") / f"{dt.month:02d}" / filename
+            candidate_rel = Path(f"{dt.year:04d}") / f"{dt.month:02d}" / filename
 
-        target_path = archive_root / rel_path
+        target_path, rel_path = _resolve_safe_archive_markdown_path(archive_root, candidate_rel)
         target_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         accepted = [it for it in card["items"] if it["state"] == "accepted"]
@@ -3555,6 +3708,15 @@ class KnowledgeCardStore:
         git_bin = shutil.which("git")
         if not git_bin:
             return False
+        if archive_root.is_symlink() or (archive_root / ".git").is_symlink():
+            return False
+        git_base = [
+            git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]
         env = {
             **os.environ,
             "GIT_AUTHOR_NAME": "Raw Memory",
@@ -3565,7 +3727,7 @@ class KnowledgeCardStore:
         try:
             if not (archive_root / ".git").exists():
                 subprocess.run(
-                    [git_bin, "init", "-q"],
+                    [*git_base, "init", "-q"],
                     cwd=str(archive_root),
                     env=env,
                     capture_output=True,
@@ -3573,7 +3735,7 @@ class KnowledgeCardStore:
                     check=False,
                 )
             subprocess.run(
-                [git_bin, "add", "--", rel_path.as_posix()],
+                [*git_base, "add", "--", rel_path.as_posix()],
                 cwd=str(archive_root),
                 env=env,
                 capture_output=True,
@@ -3581,7 +3743,7 @@ class KnowledgeCardStore:
                 check=False,
             )
             diff_chk = subprocess.run(
-                [git_bin, "diff", "--cached", "--quiet"],
+                [*git_base, "diff", "--cached", "--quiet"],
                 cwd=str(archive_root),
                 env=env,
                 capture_output=True,
@@ -3591,7 +3753,7 @@ class KnowledgeCardStore:
             if diff_chk.returncode == 0:
                 return False
             res = subprocess.run(
-                [git_bin, "commit", "-q", "-m", message],
+                [*git_base, "commit", "--no-verify", "-q", "-m", message],
                 cwd=str(archive_root),
                 env=env,
                 capture_output=True,

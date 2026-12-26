@@ -41,6 +41,7 @@ const KN_STATE = {
   vaultSelectedTargets: {},
   vaultSelectedRawKeys: {},
   vaultOrganizing: null,      // { action, phase, phaseLabel, startedAt, targetPaths, rawKeys, runner }
+  vaultStalledRunStartedAt: 0, // startedAt timestamp of server active_run marked stalled after max duration
   vaultLastResult: null,      // { ok, message, at }
   vaultSelectedPath: "",      // currently inspected wiki page or local note rel_path
   vaultReaderExpanded: false, // strictly read-only full Markdown reader expansion state
@@ -64,10 +65,15 @@ const KN_STATE = {
 // Persistent Canvas Physics & Camera State for the Editorial Monochrome Knowledge Atlas
 const _KN_ATLAS = {
   dataKey: "",
+  allPages: [],
   pages: [],
+  totalPageCount: 0,
+  truncatedCount: 0,
   edges: [],
   neighbors: [],
   nodes: [],
+  remainingSettleIters: 0,
+  settleFocus: null,
   scale: 1,
   targetScale: 1,
   panX: 0,
@@ -84,14 +90,80 @@ const _KN_ATLAS = {
   rafId: 0,
 };
 
+const _KN_VAULT_PAGE_CACHE_MAX = 60;
+const _knVaultPageCacheOrder = [];
+const _KN_ORG_MAX_STALL_MS = 10 * 60 * 1000;
+const _KN_ATLAS_MAX_NODES = 160;
+const _KN_ATLAS_SETTLE_BUDGET_MS = 24;
+const _KN_ATLAS_SETTLE_MAX_ITERS = 180;
+const _KN_ATLAS_FRAME_SETTLE_BUDGET_MS = 8;
+
 let _knSearchTimer = null;
 let _knOrgTickTimer = null;
 let _knOrgPollTimer = null;
+let _knOrgPollInFlight = false;
+let _knOrgVisHandler = null;
 let _knAtlasResizeBound = false;
 let _knAtlasResizeObserver = null;
 let _knAtlasObservedStage = null;
 let _knAtlasResizeTimer = null;
 let _knAtlasLastStageSize = { w: 0, h: 0 };
+
+function _knVaultPageCacheTouch(rp) {
+  const idx = _knVaultPageCacheOrder.indexOf(rp);
+  if (idx >= 0) _knVaultPageCacheOrder.splice(idx, 1);
+  _knVaultPageCacheOrder.push(rp);
+}
+
+function _knVaultPageCacheGet(rp) {
+  if (!rp || !Object.prototype.hasOwnProperty.call(KN_STATE.vaultPageCache, rp)) return null;
+  _knVaultPageCacheTouch(rp);
+  return KN_STATE.vaultPageCache[rp];
+}
+
+function _knVaultPageCacheSet(rp, data) {
+  if (!rp) return;
+  KN_STATE.vaultPageCache[rp] = data;
+  _knVaultPageCacheTouch(rp);
+  while (_knVaultPageCacheOrder.length > _KN_VAULT_PAGE_CACHE_MAX) {
+    const oldest = _knVaultPageCacheOrder.shift();
+    if (oldest && oldest !== rp) {
+      delete KN_STATE.vaultPageCache[oldest];
+      delete KN_STATE.vaultPageError[oldest];
+    }
+  }
+  const keys = Object.keys(KN_STATE.vaultPageCache);
+  if (keys.length > _KN_VAULT_PAGE_CACHE_MAX) {
+    for (let i = 0; i < keys.length; i += 1) {
+      if (Object.keys(KN_STATE.vaultPageCache).length <= _KN_VAULT_PAGE_CACHE_MAX) break;
+      const k = keys[i];
+      if (k === rp) continue;
+      delete KN_STATE.vaultPageCache[k];
+      delete KN_STATE.vaultPageError[k];
+      const ki = _knVaultPageCacheOrder.indexOf(k);
+      if (ki >= 0) _knVaultPageCacheOrder.splice(ki, 1);
+    }
+  }
+}
+
+function _knVaultPageCacheClear() {
+  KN_STATE.vaultPageCache = {};
+  KN_STATE.vaultPageError = {};
+  _knVaultPageCacheOrder.length = 0;
+}
+
+function _knResetAtlasState() {
+  _KN_ATLAS.dataKey = "";
+  _KN_ATLAS.allPages = [];
+  _KN_ATLAS.pages = [];
+  _KN_ATLAS.totalPageCount = 0;
+  _KN_ATLAS.truncatedCount = 0;
+  _KN_ATLAS.nodes = [];
+  _KN_ATLAS.edges = [];
+  _KN_ATLAS.neighbors = [];
+  _KN_ATLAS.remainingSettleIters = 0;
+  _KN_ATLAS.settleFocus = null;
+}
 
 function _knSourceDisplayLabel(rawLabel, rawSource) {
   const label = String(rawLabel || "").trim();
@@ -203,6 +275,10 @@ function _knGetActiveOrganizing(ov) {
   }
   const ar = ov && ov.active_run;
   if (!ar) return null;
+  const startedAt = Number(ar.started_at || Date.now());
+  if (KN_STATE.vaultStalledRunStartedAt && startedAt === KN_STATE.vaultStalledRunStartedAt) {
+    return null;
+  }
   const actMap = {
     ingest: "正在调用本机 Agent 整理归档…",
     compile: "正在刷新知识库索引…",
@@ -212,7 +288,7 @@ function _knGetActiveOrganizing(ov) {
     action: ar.action || "ingest",
     phase: ar.phase || "running",
     phaseLabel: actMap[ar.action] || "正在调用本机 Agent 整理归档…",
-    startedAt: Number(ar.started_at || Date.now()),
+    startedAt,
     targetPaths: Array.isArray(ar.target_paths) ? ar.target_paths : [],
     rawKeys: [],
     runner: String(ar.runner || ""),
@@ -220,47 +296,110 @@ function _knGetActiveOrganizing(ov) {
   };
 }
 
+function _knStopOrganizingTimers() {
+  if (_knOrgTickTimer) {
+    clearInterval(_knOrgTickTimer);
+    _knOrgTickTimer = null;
+  }
+  if (_knOrgPollTimer) {
+    clearInterval(_knOrgPollTimer);
+    _knOrgPollTimer = null;
+  }
+  _knOrgPollInFlight = false;
+  if (_knOrgVisHandler && typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", _knOrgVisHandler);
+    _knOrgVisHandler = null;
+  }
+}
+
+function _knHandleOrganizingStalled(cur) {
+  _knStopOrganizingTimers();
+  const startedAt = Number((cur && cur.startedAt) || Date.now());
+  KN_STATE.vaultStalledRunStartedAt = startedAt;
+  KN_STATE.vaultOrganizing = null;
+  const msg = "整理任务已运行超过 10 分钟仍未返回，已暂停自动轮询，可点击「重新加载目录」查看最新状态。";
+  KN_STATE.vaultLastResult = { ok: false, message: msg, canCopyPrompt: false, at: Date.now() };
+  if (typeof showToast === "function") showToast(msg);
+  if (STATE.tab === "knowledge") renderKnowledge();
+}
+
+function _knIsOrganizingStalled(cur) {
+  if (!cur || !Number.isFinite(Number(cur.startedAt))) return false;
+  return (Date.now() - Number(cur.startedAt)) >= _KN_ORG_MAX_STALL_MS;
+}
+
 function _knSyncOrganizingTimers(activeOrg) {
   if (!activeOrg || STATE.tab !== "knowledge") {
-    if (_knOrgTickTimer) {
-      clearInterval(_knOrgTickTimer);
-      _knOrgTickTimer = null;
-    }
-    if (_knOrgPollTimer) {
-      clearInterval(_knOrgPollTimer);
-      _knOrgPollTimer = null;
-    }
+    _knStopOrganizingTimers();
     return;
   }
-  if (!_knOrgTickTimer) {
-    _knOrgTickTimer = setInterval(() => {
-      const cur = _knGetActiveOrganizing(KN_STATE.vaultOverview);
-      if (!cur || STATE.tab !== "knowledge") {
-        clearInterval(_knOrgTickTimer);
-        _knOrgTickTimer = null;
-        return;
+  if (_knIsOrganizingStalled(activeOrg)) {
+    _knHandleOrganizingStalled(activeOrg);
+    return;
+  }
+  const updateElapsedDom = () => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    const cur = _knGetActiveOrganizing(KN_STATE.vaultOverview);
+    if (!cur || STATE.tab !== "knowledge") {
+      _knStopOrganizingTimers();
+      return;
+    }
+    if (_knIsOrganizingStalled(cur)) {
+      _knHandleOrganizingStalled(cur);
+      return;
+    }
+    const elapsed = _knFormatElapsedSec(cur.startedAt);
+    const btnText = document.getElementById("knOrgBtnText");
+    if (btnText) btnText.textContent = `整理中 · ${elapsed}`;
+    const popElapsed = document.getElementById("knOrgPopElapsed");
+    if (popElapsed) popElapsed.textContent = `已用 ${elapsed}`;
+  };
+  const pollOnce = async () => {
+    if (STATE.tab !== "knowledge") {
+      _knStopOrganizingTimers();
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    const cur = _knGetActiveOrganizing(KN_STATE.vaultOverview);
+    if (!cur || !cur.isServerOnly) {
+      if (_knOrgPollTimer) {
+        clearInterval(_knOrgPollTimer);
+        _knOrgPollTimer = null;
       }
-      const elapsed = _knFormatElapsedSec(cur.startedAt);
-      const btnText = document.getElementById("knOrgBtnText");
-      if (btnText) btnText.textContent = `整理中 · ${elapsed}`;
-      const popElapsed = document.getElementById("knOrgPopElapsed");
-      if (popElapsed) popElapsed.textContent = `已用 ${elapsed}`;
-    }, 1000);
+      return;
+    }
+    if (_knIsOrganizingStalled(cur)) {
+      _knHandleOrganizingStalled(cur);
+      return;
+    }
+    if (_knOrgPollInFlight) return;
+    _knOrgPollInFlight = true;
+    try {
+      await loadKnowledgeVaultOverview();
+    } finally {
+      _knOrgPollInFlight = false;
+    }
+  };
+  if (!_knOrgTickTimer) {
+    _knOrgTickTimer = setInterval(updateElapsedDom, 1000);
   }
   if (activeOrg.isServerOnly) {
     if (!_knOrgPollTimer) {
-      _knOrgPollTimer = setInterval(() => {
-        if (STATE.tab !== "knowledge") {
-          clearInterval(_knOrgPollTimer);
-          _knOrgPollTimer = null;
-          return;
-        }
-        loadKnowledgeVaultOverview();
-      }, 2500);
+      _knOrgPollTimer = setInterval(() => { pollOnce(); }, 2500);
     }
   } else if (_knOrgPollTimer) {
     clearInterval(_knOrgPollTimer);
     _knOrgPollTimer = null;
+    _knOrgPollInFlight = false;
+  }
+  if (!_knOrgVisHandler && typeof document !== "undefined") {
+    _knOrgVisHandler = () => {
+      if (document.hidden || STATE.tab !== "knowledge") return;
+      updateElapsedDom();
+      const cur = _knGetActiveOrganizing(KN_STATE.vaultOverview);
+      if (cur && cur.isServerOnly) pollOnce();
+    };
+    document.addEventListener("visibilitychange", _knOrgVisHandler);
   }
 }
 
@@ -321,11 +460,59 @@ function renderMemoryPillarsBarHtml(activePillar, opts) {
   `;
 }
 
+let _knStatusSeq = 0;
+let _knVaultOverviewSeq = 0;
+let _knVaultOverviewAbortCtrl = null;
+let _knVaultPageSeq = 0;
+let _knVaultPageAbortCtrl = null;
+let _knLoadSeq = 0;
+let _knLoadAbortCtrl = null;
+let _knDetailSeq = 0;
+let _knDetailAbortCtrl = null;
+let _knEgoSeq = 0;
+let _knEvidenceSeq = 0;
+let _knEvidenceAbortCtrl = null;
+let _knCandSeq = 0;
+let _knPrivChanSeq = 0;
+
+function _knErrMsg(err, fallback) {
+  if (err && err.detail) return String(err.detail);
+  if (err && err.message) return String(err.message);
+  return fallback || "请求失败";
+}
+
+async function _knFetchJson(url, opts) {
+  if (typeof fetchJsonChecked === "function") {
+    return fetchJsonChecked(url, opts);
+  }
+  if (typeof fetch !== "function") {
+    const err = new Error("fetch unavailable");
+    err.status = 0;
+    throw err;
+  }
+  const res = opts ? await fetch(url, opts) : await fetch(url);
+  if (!res || !res.ok) {
+    let body = null;
+    try { if (res && typeof res.json === "function") body = await res.json(); } catch (_) {}
+    const detail = (body && typeof body === "object" && (body.detail || body.error || body.message))
+      ? String(body.detail || body.error || body.message)
+      : "";
+    const err = new Error(detail ? `HTTP ${res ? res.status : 0}: ${detail}` : `HTTP ${res ? res.status : 0}`);
+    err.status = res ? Number(res.status || 0) : 0;
+    err.detail = detail;
+    err.body = body;
+    throw err;
+  }
+  return res.json();
+}
+
 async function loadKnowledgeStatusBadge() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
+  const seq = ++_knStatusSeq;
   try {
-    const res = await fetch("/api/v1/knowledge/status");
-    if (!res.ok) return;
-    KN_STATE.status = await res.json();
+    const data = await _knFetchJson("/api/v1/knowledge/status");
+    if (seq !== _knStatusSeq || !data || typeof data !== "object") return;
+    KN_STATE.status = data;
     const stVault = KN_STATE.status && KN_STATE.status.vault;
     if (stVault && typeof stVault.configured === "boolean") {
       KN_STATE.vaultAvailable = true;
@@ -340,35 +527,13 @@ async function loadKnowledgeStatusBadge() {
     updateTodayRail();
     if (stVault && stVault.configured && !KN_STATE.vaultOverview) {
       const ok = await loadKnowledgeVaultOverview({ skipRender: true });
-      if (ok) updateTodayRail();
+      if (ok && seq === _knStatusSeq) updateTodayRail();
     }
   } catch (_) {}
 }
 
-let _knVaultOverviewSeq = 0;
-let _knVaultOverviewAbortCtrl = null;
-let _knLoadSeq = 0;
-let _knLoadAbortCtrl = null;
-let _knDetailSeq = 0;
-let _knDetailAbortCtrl = null;
-let _knEgoSeq = 0;
-let _knEvidenceSeq = 0;
-let _knEvidenceAbortCtrl = null;
-
-async function _knFetchJson(url, opts) {
-  if (typeof fetchJsonChecked === "function") {
-    return fetchJsonChecked(url, opts);
-  }
-  const res = opts ? await fetch(url, opts) : await fetch(url);
-  if (!res || !res.ok) {
-    const err = new Error(`HTTP ${res ? res.status : 0}`);
-    err.status = res ? Number(res.status || 0) : 0;
-    throw err;
-  }
-  return res.json();
-}
-
 async function loadKnowledgeVaultOverview(opts) {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return false;
   const options = opts || {};
   const seq = ++_knVaultOverviewSeq;
   if (_knVaultOverviewAbortCtrl) {
@@ -388,8 +553,10 @@ async function loadKnowledgeVaultOverview(opts) {
     if (!data || typeof data.configured !== "boolean") return false;
     KN_STATE.vaultAvailable = true;
     KN_STATE.vaultOverview = data;
-    KN_STATE.vaultPageCache = {};
-    KN_STATE.vaultPageError = {};
+    if (!data.active_run || Number(data.active_run.started_at || 0) !== KN_STATE.vaultStalledRunStartedAt) {
+      KN_STATE.vaultStalledRunStartedAt = 0;
+    }
+    _knVaultPageCacheClear();
     if (data.lint) KN_STATE.vaultLintReport = data.lint;
     else if (!data.configured) KN_STATE.vaultLintReport = null;
     if (KN_STATE.status && data.context_config) KN_STATE.status.config = data.context_config;
@@ -407,18 +574,16 @@ async function loadKnowledgeVaultOverview(opts) {
 async function openVaultInApp(relPath, mode) {
   try {
     const reqMode = mode || "auto";
-    const res = await fetch("/api/v1/knowledge/vault/open", {
+    const data = await _knFetchJson("/api/v1/knowledge/vault/open", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ rel_path: relPath || "", mode: reqMode }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "打开失败");
     const eff = String((data && data.mode) || reqMode);
     const lbl = eff === "reveal" ? "已在 Finder 中定位" : (eff === "obsidian" ? "已打开原文件（Obsidian）" : "已打开原文件");
     showToast(lbl);
   } catch (err) {
-    showToast("打开失败：" + String((err && err.message) || err));
+    showToast("打开失败：" + _knErrMsg(err, "打开失败"));
   }
 }
 
@@ -429,6 +594,11 @@ function _knFindAnyVaultItem(ov, relPath) {
   const atlasIdx = atlasPages.findIndex((p) => p && p.rel_path === rp);
   if (atlasIdx >= 0) {
     return { item: atlasPages[atlasIdx], atlasIdx, isLocalOnlyNote: false };
+  }
+  const allPages = _KN_ATLAS.allPages.length ? _KN_ATLAS.allPages : ((ov && Array.isArray(ov.pages)) ? ov.pages : []);
+  const allHit = allPages.find((p) => p && p.rel_path === rp);
+  if (allHit) {
+    return { item: allHit, atlasIdx: -1, isLocalOnlyNote: false };
   }
   const localNotes = (ov && Array.isArray(ov.local_notes)) ? ov.local_notes : [];
   const noteHit = localNotes.find((n) => n && n.rel_path === rp);
@@ -470,7 +640,9 @@ function _knBuildWikiTitleIndex(ov) {
       if (k && !map.has(k)) map.set(k, item);
     });
   };
-  const pages = _KN_ATLAS.pages.length ? _KN_ATLAS.pages : ((ov && Array.isArray(ov.pages)) ? ov.pages : []);
+  const pages = _KN_ATLAS.allPages.length
+    ? _KN_ATLAS.allPages
+    : (_KN_ATLAS.pages.length ? _KN_ATLAS.pages : ((ov && Array.isArray(ov.pages)) ? ov.pages : []));
   pages.forEach(addEntry);
   const localNotes = (ov && Array.isArray(ov.local_notes)) ? ov.local_notes : [];
   localNotes.forEach(addEntry);
@@ -492,25 +664,45 @@ async function loadVaultPageFull(relPath, opts) {
   const rp = String(relPath || "").trim();
   if (!rp) return null;
   const options = opts || {};
-  if (!options.force && KN_STATE.vaultPageCache[rp] && KN_STATE.vaultPageCache[rp].full_loaded) {
-    return KN_STATE.vaultPageCache[rp];
+  const cached = !options.force ? _knVaultPageCacheGet(rp) : null;
+  if (cached && cached.full_loaded) {
+    ++_knVaultPageSeq;
+    if (_knVaultPageAbortCtrl) {
+      try { _knVaultPageAbortCtrl.abort(); } catch (_) {}
+      _knVaultPageAbortCtrl = null;
+    }
+    KN_STATE.vaultPageLoading = {};
+    return cached;
   }
-  KN_STATE.vaultPageLoading[rp] = true;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return null;
+  const seq = ++_knVaultPageSeq;
+  if (_knVaultPageAbortCtrl) {
+    try { _knVaultPageAbortCtrl.abort(); } catch (_) {}
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  _knVaultPageAbortCtrl = ctrl;
+  KN_STATE.vaultPageLoading = { [rp]: true };
   delete KN_STATE.vaultPageError[rp];
   _knRefreshAtlasInspectorOnly();
   try {
     const qs = new URLSearchParams({ path: rp, full: "1" });
-    const res = await fetch("/api/v1/knowledge/vault/page?" + qs.toString());
-    const data = await res.json();
-    if (!res.ok) throw new Error((data && data.detail) || "加载全文失败");
-    KN_STATE.vaultPageCache[rp] = data;
+    const data = await _knFetchJson(
+      "/api/v1/knowledge/vault/page?" + qs.toString(),
+      ctrl ? { signal: ctrl.signal } : {},
+    );
+    if (seq !== _knVaultPageSeq) return null;
+    _knVaultPageCacheSet(rp, data);
     return data;
   } catch (err) {
-    KN_STATE.vaultPageError[rp] = String((err && err.message) || err);
+    if ((err && err.name === "AbortError") || seq !== _knVaultPageSeq) return null;
+    KN_STATE.vaultPageError[rp] = _knErrMsg(err, "加载全文失败");
     return null;
   } finally {
-    delete KN_STATE.vaultPageLoading[rp];
-    if (STATE.tab === "knowledge") _knRefreshAtlasInspectorOnly();
+    if (seq === _knVaultPageSeq) {
+      delete KN_STATE.vaultPageLoading[rp];
+      if (_knVaultPageAbortCtrl === ctrl) _knVaultPageAbortCtrl = null;
+      if (STATE.tab === "knowledge") _knRefreshAtlasInspectorOnly();
+    }
   }
 }
 
@@ -619,13 +811,11 @@ async function unbindVault() {
   KN_STATE.busyAction = "vault-unbind";
   renderKnowledge();
   try {
-    const res = await fetch("/api/v1/knowledge/vault/config", {
+    await _knFetchJson("/api/v1/knowledge/vault/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ vault_path: "" }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "解除绑定失败");
     KN_STATE.showSettings = false;
     KN_STATE.vaultShowInbox = false;
     KN_STATE.vaultShowLintDetails = false;
@@ -637,6 +827,8 @@ async function unbindVault() {
     KN_STATE.vaultSettingsDraft = null;
     KN_STATE.vaultPathDraft = "";
     KN_STATE.vaultQuery = "";
+    KN_STATE.vaultStalledRunStartedAt = 0;
+    _knVaultPageCacheClear();
     if (KN_STATE.status && KN_STATE.status.vault) {
       KN_STATE.status.vault = {
         ...KN_STATE.status.vault,
@@ -658,15 +850,12 @@ async function unbindVault() {
         raw_candidates: [],
       };
     }
-    _KN_ATLAS.dataKey = "";
-    _KN_ATLAS.nodes = [];
-    _KN_ATLAS.pages = [];
-    _KN_ATLAS.edges = [];
+    _knResetAtlasState();
     showToast("已解除本地知识库目录绑定（本地文件未受影响）");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
-    showToast("解除绑定失败：" + String((err && err.message) || err));
+    showToast("解除绑定失败：" + _knErrMsg(err, "解除绑定失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -679,7 +868,7 @@ async function runVaultFastLint() {
   KN_STATE.busyAction = "trigger-lint";
   renderKnowledge();
   try {
-    const res = await fetch("/api/v1/knowledge/vault/trigger", {
+    const data = await _knFetchJson("/api/v1/knowledge/vault/trigger", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -688,8 +877,6 @@ async function runVaultFastLint() {
         dry_run: true,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "断链检查失败");
     const lint = data.lint || (KN_STATE.vaultOverview && KN_STATE.vaultOverview.lint) || null;
     if (lint) {
       KN_STATE.vaultLintReport = lint;
@@ -704,7 +891,7 @@ async function runVaultFastLint() {
       showToast("本地快速检查完成（不消耗 AI 额度）：暂无异常");
     }
   } catch (err) {
-    showToast("断链检查失败：" + String((err && err.message) || err));
+    showToast("断链检查失败：" + _knErrMsg(err, "断链检查失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -722,20 +909,18 @@ async function bindOrInitVault(pathStr, isInit) {
   try {
     const endpoint = isInit ? "/api/v1/knowledge/vault/init" : "/api/v1/knowledge/vault/config";
     const body = isInit ? { target_dir: clean } : { vault_path: clean };
-    const res = await fetch(endpoint, {
+    await _knFetchJson(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "配置失败");
     KN_STATE.vaultPathDraft = "";
     KN_STATE.showSettings = false;
     showToast(isInit ? "已创建标准知识库结构并绑定" : "已绑定你的本地知识库目录");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
-    showToast("操作失败：" + String((err && err.message) || err));
+    showToast("操作失败：" + _knErrMsg(err, "配置失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -753,6 +938,7 @@ async function stageRawCandidateToVault(opts) {
 
   const rk = String(options.sourceKey || options.voiceClusterId || options.rawId || options.episodeId || "");
   KN_STATE.vaultLastResult = null;
+  KN_STATE.vaultStalledRunStartedAt = 0;
   KN_STATE.busyAction = options.triggerIngest ? "trigger-ingest" : "vault-stage";
   KN_STATE.vaultOrganizing = {
     action: options.triggerIngest ? "ingest" : "stage",
@@ -766,13 +952,11 @@ async function stageRawCandidateToVault(opts) {
   renderKnowledge();
   showToast(options.triggerIngest ? "正在写入素材并调用本机 Agent 整理归档…" : "正在将素材保存到本地知识库 raw/rawmemory/…");
   try {
-    const res = await fetch("/api/v1/knowledge/vault/stage", {
+    const data = await _knFetchJson("/api/v1/knowledge/vault/stage", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "投递失败");
     if (options.triggerIngest && data.trigger) {
       const tr = data.trigger;
       const changed = (tr.files_added || []).length + (tr.files_modified || []).length;
@@ -796,7 +980,7 @@ async function stageRawCandidateToVault(opts) {
     KN_STATE.vaultOrganizing = null;
     await loadKnowledgeVaultOverview();
   } catch (err) {
-    const msg = "投递失败：" + String((err && err.message) || err);
+    const msg = "投递失败：" + _knErrMsg(err, "投递失败");
     KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
     showToast(msg);
   } finally {
@@ -831,6 +1015,7 @@ async function organizeSelectedInboxItems() {
 
   const rawKeys = rawToStage.map((rc) => _knRawCandidateKey(rc)).filter(Boolean);
   KN_STATE.vaultLastResult = null;
+  KN_STATE.vaultStalledRunStartedAt = 0;
   KN_STATE.busyAction = "trigger-ingest";
   KN_STATE.vaultOrganizing = {
     action: "ingest",
@@ -860,13 +1045,11 @@ async function organizeSelectedInboxItems() {
       else if (rc.episode_id) payload.episode_id = rc.episode_id;
       else continue;
 
-      const sRes = await fetch("/api/v1/knowledge/vault/stage", {
+      const sData = await _knFetchJson("/api/v1/knowledge/vault/stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const sData = await sRes.json();
-      if (!sRes.ok) throw new Error(sData.detail || `写入「${rc.title || "素材"}」失败`);
       if (sData.staged && sData.staged.rel_path) {
         combinedTargets.push(sData.staged.rel_path);
       }
@@ -879,7 +1062,7 @@ async function organizeSelectedInboxItems() {
       renderKnowledge();
     }
 
-    const res = await fetch("/api/v1/knowledge/vault/trigger", {
+    const data = await _knFetchJson("/api/v1/knowledge/vault/trigger", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -888,8 +1071,6 @@ async function organizeSelectedInboxItems() {
         trigger_source: "manual",
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "触发整理失败");
     if (data.busy) {
       const msg = "已有整理任务正在进行中";
       KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
@@ -915,7 +1096,7 @@ async function organizeSelectedInboxItems() {
     KN_STATE.vaultOrganizing = null;
     await loadKnowledgeVaultOverview();
   } catch (err) {
-    const msg = "整理失败：" + String((err && err.message) || err);
+    const msg = "整理失败：" + _knErrMsg(err, "触发整理失败");
     KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
     showToast(msg);
   } finally {
@@ -933,6 +1114,7 @@ async function runVaultAgentTrigger(action, explicitTargets) {
   const labelMap = { ingest: "收录新素材", compile: "增量更新索引", lint: "检查断链与未索引页面" };
   const phaseMap = { ingest: "正在调用本机 Agent 整理归档…", compile: "正在刷新知识库索引…", lint: "正在检查断链与质量…" };
   KN_STATE.vaultLastResult = null;
+  KN_STATE.vaultStalledRunStartedAt = 0;
   KN_STATE.busyAction = `trigger-${action}`;
   KN_STATE.vaultOrganizing = {
     action,
@@ -946,7 +1128,7 @@ async function runVaultAgentTrigger(action, explicitTargets) {
   renderKnowledge();
   showToast(`正在调用本机 Agent 执行 ${labelMap[action] || action}…`);
   try {
-    const res = await fetch("/api/v1/knowledge/vault/trigger", {
+    const data = await _knFetchJson("/api/v1/knowledge/vault/trigger", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -955,8 +1137,6 @@ async function runVaultAgentTrigger(action, explicitTargets) {
         trigger_source: "manual",
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "触发失败");
     if (data.busy) {
       const msg = "已有整理任务正在进行中";
       KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
@@ -993,7 +1173,7 @@ async function runVaultAgentTrigger(action, explicitTargets) {
     KN_STATE.vaultOrganizing = null;
     await loadKnowledgeVaultOverview();
   } catch (err) {
-    const msg = "触发失败：" + String((err && err.message) || err);
+    const msg = "触发失败：" + _knErrMsg(err, "触发失败");
     KN_STATE.vaultLastResult = { ok: false, message: msg, at: Date.now() };
     showToast(msg);
   } finally {
@@ -1074,21 +1254,18 @@ async function saveVaultTriggerAndContextSettings() {
   };
 
   try {
-    const [vRes, cRes] = await Promise.all([
-      fetch("/api/v1/knowledge/vault/config", {
+    await Promise.all([
+      _knFetchJson("/api/v1/knowledge/vault/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(vaultPatch),
       }),
-      fetch("/api/v1/knowledge/config", {
+      _knFetchJson("/api/v1/knowledge/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(ctxPatch),
       }),
     ]);
-    const vData = await vRes.json();
-    if (!vRes.ok) throw new Error(vData.detail || "本地知识库设置保存失败");
-    if (!cRes.ok) throw new Error("采集来源设置保存失败");
     KN_STATE.showSettings = false;
     KN_STATE.confirmUnbindVault = false;
     KN_STATE.vaultTriggerModeDraft = "";
@@ -1104,6 +1281,8 @@ async function saveVaultTriggerAndContextSettings() {
       KN_STATE.vaultShowLintDetails = false;
       KN_STATE.vaultLintReport = null;
       KN_STATE.vaultQuery = "";
+      KN_STATE.vaultStalledRunStartedAt = 0;
+      _knVaultPageCacheClear();
       if (KN_STATE.status && KN_STATE.status.vault) {
         KN_STATE.status.vault = {
           ...KN_STATE.status.vault,
@@ -1125,16 +1304,13 @@ async function saveVaultTriggerAndContextSettings() {
           raw_candidates: [],
         };
       }
-      _KN_ATLAS.dataKey = "";
-      _KN_ATLAS.nodes = [];
-      _KN_ATLAS.pages = [];
-      _KN_ATLAS.edges = [];
+      _knResetAtlasState();
     }
     showToast(isUnbinding ? "已解除本地知识库目录绑定（本地文件未受影响）" : "已保存本地知识库、定时整理与采集来源设置");
     await loadKnowledgeVaultOverview();
     loadKnowledgeStatusBadge();
   } catch (err) {
-    showToast("保存失败：" + String((err && err.message) || err));
+    showToast("保存失败：" + _knErrMsg(err, "设置保存失败"));
   }
 }
 
@@ -1210,21 +1386,23 @@ async function loadKnowledge(opts) {
 }
 
 async function loadKnowledgeCandidates() {
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
+  const seq = ++_knCandSeq;
   try {
-    const res = await fetch("/api/v1/knowledge/candidates?limit=24&include_drafted=false");
-    if (!res.ok) return;
-    const data = await res.json();
-    KN_STATE.candidates = Array.isArray(data.items) ? data.items : [];
+    const data = await _knFetchJson("/api/v1/knowledge/candidates?limit=24&include_drafted=false");
+    if (seq !== _knCandSeq) return;
+    KN_STATE.candidates = Array.isArray(data && data.items) ? data.items : [];
   } catch (_) {}
 }
 
 async function loadKnowledgePrivateChannels(force) {
   if (KN_STATE.privateChannelsLoaded && !force) return;
+  if (typeof fetchJsonChecked !== "function" && typeof fetch !== "function") return;
+  const seq = ++_knPrivChanSeq;
   try {
-    const res = await fetch("/api/v1/knowledge/private-channels?lookback_days=14&limit=40");
-    if (!res.ok) return;
-    const data = await res.json();
-    KN_STATE.privateChannels = Array.isArray(data.items) ? data.items : [];
+    const data = await _knFetchJson("/api/v1/knowledge/private-channels?lookback_days=14&limit=40");
+    if (seq !== _knPrivChanSeq) return;
+    KN_STATE.privateChannels = Array.isArray(data && data.items) ? data.items : [];
     KN_STATE.privateChannelsLoaded = true;
   } catch (_) {}
 }
@@ -1326,7 +1504,7 @@ async function openKnowledgeForSession(sessionId) {
         if (STATE.tab === "knowledge") renderKnowledge();
         return;
       }
-      const res = await fetch("/api/v1/knowledge/vault/stage", {
+      const data = await _knFetchJson("/api/v1/knowledge/vault/stage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1334,8 +1512,7 @@ async function openKnowledgeForSession(sessionId) {
           trigger_ingest: false,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.staged) throw new Error(data.detail || "该会话暂无可投递内容");
+      if (!data || !data.staged) throw new Error((data && data.detail) || "该会话暂无可投递内容");
       const relPath = String(data.staged.rel_path || "");
       if (relPath) KN_STATE.vaultSelectedTargets[relPath] = true;
       KN_STATE.vaultShowInbox = true;
@@ -1351,13 +1528,12 @@ async function openKnowledgeForSession(sessionId) {
       return;
     }
 
-    const res = await fetch("/api/v1/knowledge/generate", {
+    const data = await _knFetchJson("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: true }),
     });
-    const data = await res.json();
-    if (!res.ok || !data.card) throw new Error(data.detail || "该会话暂无可提炼内容");
+    if (!data || !data.card) throw new Error((data && data.detail) || "该会话暂无可提炼内容");
     KN_STATE.cardCache[data.card.id] = data.card;
     KN_STATE.selectedCardId = data.card.id;
     KN_STATE.showCandidates = false;
@@ -1365,7 +1541,7 @@ async function openKnowledgeForSession(sessionId) {
     showToast("已生成重点知识图卡，点图即可勾选收纳");
     await loadKnowledge({ silent: true, selectCardId: data.card.id, forceDetail: true });
   } catch (err) {
-    showToast("操作失败：" + String((err && err.message) || err));
+    showToast("操作失败：" + _knErrMsg(err, "操作失败"));
   } finally {
     KN_STATE.busyAction = "";
     if (STATE.tab === "knowledge") renderKnowledge();
@@ -1384,13 +1560,12 @@ async function openKnowledgeForCandidate(opts) {
   KN_STATE.busyAction = "generate";
   if (STATE.tab === "knowledge") renderKnowledge();
   try {
-    const res = await fetch("/api/v1/knowledge/generate", {
+    const data = await _knFetchJson("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok || !data.card) throw new Error(data.detail || "该上下文暂无足够信号");
+    if (!data || !data.card) throw new Error((data && data.detail) || "该上下文暂无足够信号");
     KN_STATE.cardCache[data.card.id] = data.card;
     KN_STATE.selectedCardId = data.card.id;
     KN_STATE.showCandidates = false;
@@ -1398,7 +1573,7 @@ async function openKnowledgeForCandidate(opts) {
     showToast("已生成重点知识草稿图");
     await loadKnowledge({ silent: true, selectCardId: data.card.id, forceDetail: true });
   } catch (err) {
-    showToast("生成失败：" + String((err && err.message) || err));
+    showToast("生成失败：" + _knErrMsg(err, "生成失败"));
   } finally {
     KN_STATE.busyAction = "";
     if (STATE.tab === "knowledge") renderKnowledge();
@@ -1417,13 +1592,11 @@ async function triggerKnowledgeScan(reason) {
   try {
     const cfg = (KN_STATE.status && KN_STATE.status.config) || {};
     const batchMax = Math.max(1, Math.min(6, Number(cfg.batch_size || 4)));
-    const res = await fetch("/api/v1/knowledge/scan", {
+    const data = await _knFetchJson("/api/v1/knowledge/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ trigger_reason: reason || "idle_timeout", use_runner: true, max_cards: batchMax }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "扫描失败");
     if (KN_STATE.status && data.budget) KN_STATE.status.budget = data.budget;
     if (data.skipped && data.reason === "disabled") {
       showToast("自动提炼已暂停，可在「收口设置」开启，或点「+ 选取上下文」手动生成");
@@ -1455,7 +1628,7 @@ async function triggerKnowledgeScan(reason) {
       KN_STATE.showCandidates = true;
     }
   } catch (err) {
-    showToast("扫描失败：" + String((err && err.message) || err));
+    showToast("扫描失败：" + _knErrMsg(err, "扫描失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -1472,15 +1645,12 @@ async function toggleKnowledgeItemState(cardId, itemId) {
   card.accepted_count = (card.items || []).filter((x) => x.state === "accepted").length;
   renderKnowledge();
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/items`, {
+    const data = await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/items`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ item_states: { [itemId]: nextState } }),
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.card) KN_STATE.cardCache[cardId] = data.card;
-    }
+    if (data && data.card) KN_STATE.cardCache[cardId] = data.card;
   } catch (_) {}
 }
 
@@ -1498,15 +1668,12 @@ async function bulkSelectKnowledgeItems(cardId, mode) {
   card.accepted_count = (card.items || []).filter((x) => x.state === "accepted").length;
   renderKnowledge();
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/items`, {
+    const data = await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/items`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ item_states: patch }),
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.card) KN_STATE.cardCache[cardId] = data.card;
-    }
+    if (data && data.card) KN_STATE.cardCache[cardId] = data.card;
   } catch (_) {}
 }
 
@@ -1522,7 +1689,7 @@ async function archiveActiveKnowledgeCard(cardId) {
   KN_STATE.busyAction = "archive";
   renderKnowledge();
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/archive`, {
+    const data = await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/archive`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1532,8 +1699,6 @@ async function archiveActiveKnowledgeCard(cardId) {
         sync_to_ai: Boolean(KN_STATE.syncToAiDraft),
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "收纳失败");
     if (data && data.card) {
       KN_STATE.cardCache[cardId] = data.card;
       delete KN_STATE.egoCache[cardId];
@@ -1548,7 +1713,7 @@ async function archiveActiveKnowledgeCard(cardId) {
     await loadKnowledge({ silent: true, selectCardId: cardId, forceDetail: true });
     loadKnowledgeStatusBadge();
   } catch (err) {
-    showToast("收纳失败：" + String((err && err.message) || err));
+    showToast("收纳失败：" + _knErrMsg(err, "收纳失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -1561,16 +1726,15 @@ async function resynthesizeActiveKnowledgeCard(cardId) {
   renderKnowledge();
   showToast("正在调用本机 AI 重新提炼这张图卡…");
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/resynthesize`, {
+    const data = await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/resynthesize`, {
       method: "POST",
     });
-    const data = await res.json();
-    if (!res.ok || !data.card) throw new Error(data.detail || "重新提炼失败");
+    if (!data || !data.card) throw new Error((data && data.detail) || "重新提炼失败");
     KN_STATE.cardCache[cardId] = data.card;
     showToast(`已由 ${data.card.extractor || "AI"} 重新提炼为清晰重点图`);
     await loadKnowledge({ silent: true, selectCardId: cardId, forceDetail: true });
   } catch (err) {
-    showToast("重新提炼失败：" + String((err && err.message) || err));
+    showToast("重新提炼失败：" + _knErrMsg(err, "重新提炼失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -1582,16 +1746,14 @@ async function reopenActiveKnowledgeCard(cardId) {
   KN_STATE.busyAction = "reopen";
   renderKnowledge();
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/reopen`, {
+    const data = await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}/reopen`, {
       method: "POST",
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "切换失败");
     if (data && data.card) KN_STATE.cardCache[cardId] = data.card;
     showToast("已切回草稿态，可重新调整勾选");
     await loadKnowledge({ silent: true, selectCardId: cardId, forceDetail: true });
   } catch (err) {
-    showToast("操作失败：" + String((err && err.message) || err));
+    showToast("操作失败：" + _knErrMsg(err, "切换失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -1603,10 +1765,9 @@ async function dismissActiveKnowledgeCard(cardId) {
   KN_STATE.busyAction = "dismiss";
   renderKnowledge();
   try {
-    const res = await fetch(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}`, {
+    await _knFetchJson(`/api/v1/knowledge/cards/${encodeURIComponent(cardId)}`, {
       method: "DELETE",
     });
-    if (!res.ok) throw new Error("忽略失败");
     delete KN_STATE.cardCache[cardId];
     delete KN_STATE.egoCache[cardId];
     KN_STATE.selectedCardId = null;
@@ -1614,7 +1775,7 @@ async function dismissActiveKnowledgeCard(cardId) {
     await loadKnowledge({ silent: true });
     loadKnowledgeStatusBadge();
   } catch (err) {
-    showToast("操作失败：" + String((err && err.message) || err));
+    showToast("操作失败：" + _knErrMsg(err, "忽略失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -1627,22 +1788,20 @@ async function clearAllKnowledgeDrafts() {
   KN_STATE.confirmClearDrafts = false;
   renderKnowledge();
   try {
-    const res = await fetch("/api/v1/knowledge/prune-drafts", {
+    const data = await _knFetchJson("/api/v1/knowledge/prune-drafts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ drop_all_drafts: true }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "清空失败");
     KN_STATE.cardCache = {};
     KN_STATE.egoCache = {};
     KN_STATE.selectedCardId = null;
     KN_STATE.showSettings = false;
-    showToast(`已清空 ${fmtNum(data.removed_count || 0)} 张待收口草稿（已收纳图卡不受影响）`);
+    showToast(`已清空 ${fmtNum((data && data.removed_count) || 0)} 张待收口草稿（已收纳图卡不受影响）`);
     await loadKnowledge({ silent: true });
     loadKnowledgeStatusBadge();
   } catch (err) {
-    showToast("清空失败：" + String((err && err.message) || err));
+    showToast("清空失败：" + _knErrMsg(err, "清空失败"));
   } finally {
     KN_STATE.busyAction = "";
     renderKnowledge();
@@ -1676,14 +1835,12 @@ async function saveKnowledgeSettingsForm() {
     runner_mode: runnerEl ? String(runnerEl.value || "auto") : "auto",
   };
   try {
-    const res = await fetch("/api/v1/knowledge/config", {
+    const data = await _knFetchJson("/api/v1/knowledge/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "保存失败");
-    if (KN_STATE.status && data.config) KN_STATE.status.config = data.config;
+    if (KN_STATE.status && data && data.config) KN_STATE.status.config = data.config;
     KN_STATE.showSettings = false;
     KN_STATE.settingsDraftPrivateEnabled = null;
     KN_STATE.settingsDraftAllowlist = null;
@@ -1693,7 +1850,7 @@ async function saveKnowledgeSettingsForm() {
     if (KN_STATE.showCandidates) await loadKnowledgeCandidates();
     renderKnowledge();
   } catch (err) {
-    showToast("保存设置失败：" + String((err && err.message) || err));
+    showToast("保存设置失败：" + _knErrMsg(err, "保存失败"));
   }
 }
 
@@ -2044,6 +2201,7 @@ function _knAtlasStepPhysics(damping) {
 }
 
 function _knAtlasFitAll(canvas, immediate) {
+  _KN_ATLAS.settleFocus = null;
   if (!_KN_ATLAS.nodes.length) return;
   const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 1080, height: 660 };
   const w = rect.width > 40 ? rect.width : 1080;
@@ -2088,46 +2246,134 @@ function _knAtlasFlyTo(idx) {
   const rect = canvas && canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: 1080 };
   const w = rect.width > 40 ? rect.width : 1080;
   const inspEl = document.querySelector("#knAtlasInspectorSlot .kn-atlas-inspector");
-  const inspW = (inspEl && inspEl.getBoundingClientRect) ? inspEl.getBoundingClientRect().width : 0;
+  const preview = inspEl?.getBoundingClientRect?.();
+  const inspW = preview?.width || 0;
   let offset = 0;
-  if (w > 540) {
+  let offsetY = 0;
+  if (inspW > w * 0.75 && preview.height > 0 && rect.height > 0) {
+    // On narrow screens the preview sits above the bottom controls. Aim
+    // between its top and the title, not at the covered canvas midpoint.
+    const header = canvas.closest(".kn-atlas-stage")?.querySelector(".kn-atlas-title-hud");
+    const top = Math.max(0, (header?.getBoundingClientRect().bottom || rect.top) - rect.top);
+    const bottom = Math.max(top, preview.top - rect.top);
+    offsetY = Math.round((top + bottom - rect.height) / 2);
+  } else if (w > 540) {
     const effectiveInspW = inspW > 0 ? inspW + 20 : (w > 960 ? 380 : 336);
-    offset = -Math.round(Math.min(effectiveInspW / 2, w * 0.24));
+    offset = -Math.round(Math.min(effectiveInspW / 2, w * 0.34));
   }
   _KN_ATLAS.targetScale = Math.max(1.22, Math.min(1.55, _KN_ATLAS.targetScale < 1.15 ? 1.32 : _KN_ATLAS.targetScale));
+  _KN_ATLAS.settleFocus = _KN_ATLAS.remainingSettleIters > 0 ? { idx, offset, offsetY } : null;
   _KN_ATLAS.targetPanX = -n.x * _KN_ATLAS.targetScale + offset;
-  _KN_ATLAS.targetPanY = -n.y * _KN_ATLAS.targetScale;
+  _KN_ATLAS.targetPanY = -n.y * _KN_ATLAS.targetScale + offsetY;
   _knAtlasStartLoop();
+}
+
+function _knAtlasNowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function _knAtlasCenterNodes() {
+  if (!_KN_ATLAS.nodes.length) return;
+  let mx = 0;
+  let my = 0;
+  _KN_ATLAS.nodes.forEach((n) => { mx += n.x; my += n.y; });
+  mx /= _KN_ATLAS.nodes.length;
+  my /= _KN_ATLAS.nodes.length;
+  _KN_ATLAS.nodes.forEach((n) => {
+    n.x -= mx;
+    n.y -= my;
+    n.vx = 0;
+    n.vy = 0;
+  });
 }
 
 function _knAtlasSyncData(ov) {
   const pages = Array.isArray(ov && ov.pages) ? ov.pages : [];
   const rawEdges = (ov && ov.graph && Array.isArray(ov.graph.edges)) ? ov.graph.edges : [];
-  const edges = _knAtlasResolveEdges(pages, rawEdges);
+  const allEdges = _knAtlasResolveEdges(pages, rawEdges);
   const vPath = (ov && ov.storage && ov.storage.path) || (ov && ov.config && ov.config.vault_path) || "";
-  const dataKey = `${vPath}|${pages.length}|${edges.length}|${pages.slice(0, 6).map((p) => p.rel_path).join(",")}`;
-  if (_KN_ATLAS.dataKey === dataKey && _KN_ATLAS.nodes.length === pages.length) {
+  const isTruncatedInput = pages.length > _KN_ATLAS_MAX_NODES;
+  const focusedRel = isTruncatedInput ? String(KN_STATE.vaultSelectedPath || "").trim() : "";
+  // Selection is a view concern. Rebuild only if the new focus lies outside
+  // the current slice or the actual graph data changed, even at equal counts.
+  const dataKey = JSON.stringify([vPath, pages.map((p) => [
+    p.rel_path, p.category, p.title, p.mtime_ms, p.privacy_tier,
+  ]), allEdges]);
+  const expectedVisibleLen = Math.min(pages.length, _KN_ATLAS_MAX_NODES);
+  if (_KN_ATLAS.dataKey === dataKey && _KN_ATLAS.nodes.length === expectedVisibleLen &&
+      (!focusedRel || _KN_ATLAS.pages.some((p) => p.rel_path === focusedRel) ||
+       !pages.some((p) => p.rel_path === focusedRel))) {
     return false;
   }
-  const neighbors = pages.map(() => []);
-  edges.forEach((e) => {
-    neighbors[e[0]].push(e[1]);
-    neighbors[e[1]].push(e[0]);
+
+  const allNeighbors = pages.map(() => []);
+  allEdges.forEach((e) => {
+    allNeighbors[e[0]].push(e[1]);
+    allNeighbors[e[1]].push(e[0]);
   });
-  const enriched = pages.map((p, idx) => ({
+  const allEnriched = pages.map((p, idx) => ({
     ...p,
     _idx: idx,
     _short: _knAtlasShortTitle(p.title),
-    _deg: neighbors[idx].length,
+    _deg: allNeighbors[idx].length,
   }));
-  _knAtlasDisambiguateShortTitles(enriched);
+  _knAtlasDisambiguateShortTitles(allEnriched);
+
+  let visibleOrigIndices = allEnriched.map((_p, i) => i);
+  if (allEnriched.length > _KN_ATLAS_MAX_NODES) {
+    const focusOrigIdx = focusedRel
+      ? allEnriched.findIndex((p) => p && p.rel_path === focusedRel)
+      : -1;
+    const focusNbSet = new Set(focusOrigIdx >= 0 ? (allNeighbors[focusOrigIdx] || []) : []);
+    const rankedIndices = allEnriched.map((_p, i) => i).sort((ia, ib) => {
+      if (ia === focusOrigIdx) return -1;
+      if (ib === focusOrigIdx) return 1;
+      const aNear = focusNbSet.has(ia);
+      const bNear = focusNbSet.has(ib);
+      if (aNear !== bNear) return aNear ? -1 : 1;
+      const pa = allEnriched[ia];
+      const pb = allEnriched[ib];
+      const aHubScore = (pa._deg || 0) + (pa.category === "map" ? 1000 : 0);
+      const bHubScore = (pb._deg || 0) + (pb.category === "map" ? 1000 : 0);
+      if (aHubScore !== bHubScore) return bHubScore - aHubScore;
+      if ((pa._deg || 0) !== (pb._deg || 0)) return (pb._deg || 0) - (pa._deg || 0);
+      return ia - ib;
+    });
+    visibleOrigIndices = rankedIndices.slice(0, _KN_ATLAS_MAX_NODES).sort((a, b) => a - b);
+  }
+
+  const oldToNew = new Map();
+  const visiblePages = visibleOrigIndices.map((origIdx, newIdx) => {
+    oldToNew.set(origIdx, newIdx);
+    return { ...allEnriched[origIdx], _idx: newIdx };
+  });
+  const visibleEdges = [];
+  allEdges.forEach((e) => {
+    const na = oldToNew.get(e[0]);
+    const nb = oldToNew.get(e[1]);
+    if (na !== undefined && nb !== undefined && na !== nb) {
+      visibleEdges.push([na, nb]);
+    }
+  });
+  const visibleNeighbors = visiblePages.map(() => []);
+  visibleEdges.forEach((e) => {
+    visibleNeighbors[e[0]].push(e[1]);
+    visibleNeighbors[e[1]].push(e[0]);
+  });
+
+  _KN_ATLAS.settleFocus = null;
   _KN_ATLAS.dataKey = dataKey;
-  _KN_ATLAS.pages = enriched;
-  _KN_ATLAS.edges = edges;
-  _KN_ATLAS.neighbors = neighbors;
+  _KN_ATLAS.allPages = allEnriched;
+  _KN_ATLAS.pages = visiblePages;
+  _KN_ATLAS.totalPageCount = allEnriched.length;
+  _KN_ATLAS.truncatedCount = Math.max(0, allEnriched.length - visiblePages.length);
+  _KN_ATLAS.edges = visibleEdges;
+  _KN_ATLAS.neighbors = visibleNeighbors;
   _KN_ATLAS.hoverIdx = -1;
   _KN_ATLAS.dragIdx = -1;
-  _KN_ATLAS.nodes = enriched.map((p, i) => {
+  _KN_ATLAS.nodes = visiblePages.map((p, i) => {
     const a = i * 2.3999632;
     const r = p.category === "map" ? 132 + (i % 5) * 28 : 72 + Math.sqrt(i + 1) * 42;
     return {
@@ -2140,24 +2386,20 @@ function _knAtlasSyncData(ov) {
       alpha: 1,
     };
   });
-  // Pre-settle ForceAtlas2 deterministically so graph opens immediately calm & balanced
-  const iters = enriched.length > 180 ? 120 : 280;
-  for (let it = 0; it < iters; it += 1) {
-    _knAtlasStepPhysics(it < Math.floor(iters * 0.55) ? 0.86 : 0.72);
+
+  // Time-sliced pre-paint ForceAtlas2 settling (<= 24ms sync budget; remainder settles smoothly in rAF)
+  const targetIters = visiblePages.length > 100 ? 120 : _KN_ATLAS_SETTLE_MAX_ITERS;
+  const settleStart = _knAtlasNowMs();
+  let doneIters = 0;
+  for (let it = 0; it < targetIters; it += 1) {
+    _knAtlasStepPhysics(it < Math.floor(targetIters * 0.55) ? 0.86 : 0.72);
+    doneIters += 1;
+    if ((_knAtlasNowMs() - settleStart) >= _KN_ATLAS_SETTLE_BUDGET_MS) {
+      break;
+    }
   }
-  if (_KN_ATLAS.nodes.length) {
-    let mx = 0;
-    let my = 0;
-    _KN_ATLAS.nodes.forEach((n) => { mx += n.x; my += n.y; });
-    mx /= _KN_ATLAS.nodes.length;
-    my /= _KN_ATLAS.nodes.length;
-    _KN_ATLAS.nodes.forEach((n) => {
-      n.x -= mx;
-      n.y -= my;
-      n.vx = 0;
-      n.vy = 0;
-    });
-  }
+  _KN_ATLAS.remainingSettleIters = Math.max(0, targetIters - doneIters);
+  _knAtlasCenterNodes();
   return true;
 }
 
@@ -2199,6 +2441,31 @@ function _knAtlasDrawFrame() {
     }
   } else {
     needsMore = true;
+  }
+  if (_KN_ATLAS.remainingSettleIters > 0) {
+    const frameStart = _knAtlasNowMs();
+    let steps = 0;
+    while (_KN_ATLAS.remainingSettleIters > 0 && steps < 4) {
+      _knAtlasStepPhysics(0.74);
+      _KN_ATLAS.remainingSettleIters -= 1;
+      steps += 1;
+      if ((_knAtlasNowMs() - frameStart) >= _KN_ATLAS_FRAME_SETTLE_BUDGET_MS) break;
+    }
+    if (_KN_ATLAS.remainingSettleIters === 0) {
+      _knAtlasCenterNodes();
+    } else {
+      needsMore = true;
+    }
+    // Follow the selected node through the final recenter. A pointer or
+    // wheel gesture gives control back to the user immediately.
+    const focus = _KN_ATLAS.settleFocus;
+    if (focus) {
+      const node = _KN_ATLAS.nodes[focus.idx];
+      _KN_ATLAS.targetPanX = -node.x * _KN_ATLAS.targetScale + focus.offset;
+      _KN_ATLAS.targetPanY = -node.y * _KN_ATLAS.targetScale + focus.offsetY;
+      needsMore = true;
+      if (!_KN_ATLAS.remainingSettleIters) _KN_ATLAS.settleFocus = null;
+    }
   }
   if (_KN_ATLAS.energy > 0.02) {
     _knAtlasStepPhysics(0.76);
@@ -2437,7 +2704,7 @@ function _knAtlasRenderInspectorHtml(ov) {
     : [];
   const deg = Number(pg._deg ?? pg.degree ?? (pg.links ? pg.links.length : 0) ?? pg.link_count ?? 0);
   const expanded = Boolean(KN_STATE.vaultReaderExpanded);
-  const fullData = KN_STATE.vaultPageCache[pg.rel_path] || null;
+  const fullData = _knVaultPageCacheGet(pg.rel_path) || null;
   const isLoadingFull = Boolean(KN_STATE.vaultPageLoading[pg.rel_path]);
   const loadErr = KN_STATE.vaultPageError[pg.rel_path] || "";
   const catLabel = pg.category_label
@@ -2646,6 +2913,7 @@ function _knAtlasBindCanvas() {
   };
 
   canvas.addEventListener("pointerdown", (e) => {
+    _KN_ATLAS.settleFocus = null;
     if (typeof canvas.setPointerCapture === "function") {
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     }
@@ -2708,8 +2976,8 @@ function _knAtlasBindCanvas() {
       KN_STATE.vaultSelectedPath = nextRp;
       KN_STATE.vaultShowInbox = false;
       KN_STATE.showSettings = false;
-      _knAtlasFlyTo(clicked);
       _knRefreshAtlasInspectorOnly();
+      _knAtlasFlyTo(clicked);
       if (KN_STATE.vaultReaderExpanded) loadVaultPageFull(nextRp);
     } else if (clickedBg && KN_STATE.vaultSelectedPath) {
       KN_STATE.vaultSelectedPath = "";
@@ -2721,6 +2989,7 @@ function _knAtlasBindCanvas() {
   });
 
   canvas.addEventListener("wheel", (e) => {
+    _KN_ATLAS.settleFocus = null;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     _KN_ATLAS.targetScale = Math.max(0.45, Math.min(2.5, _KN_ATLAS.targetScale * factor));
@@ -2824,12 +3093,13 @@ function renderKnowledgeVaultView(el) {
                 type="button"
                 class="md-btn ${isOrg ? "md-btn--outlined kn-btn-organizing" : (totalPending > 0 ? "md-btn--filled" : "md-btn--outlined")} md-btn--compact"
                 data-kn-action="vault-toggle-inbox"
+                aria-expanded="${KN_STATE.vaultShowInbox ? "true" : "false"}"
                 aria-busy="${isOrg ? "true" : "false"}"
               >${isOrg
                 ? `<span class="kn-live-dot" aria-hidden="true"></span><span id="knOrgBtnText" class="tnum">整理中 · ${esc(orgElapsedText)}</span>`
                 : (totalPending > 0 ? `待整理 ${fmtNum(totalPending)}` : "待整理")}</button>
               ${KN_STATE.vaultShowInbox ? `
-                <div class="pop-menu kn-inbox-pop" role="dialog" aria-label="待整理新素材队列">
+                <div class="pop-menu kn-inbox-pop" role="dialog" aria-label="待整理新素材队列" tabindex="-1">
                   <div class="kn-pop-title">待整理新素材</div>
                   ${isOrg ? `
                     <div class="kn-org-banner" role="status" aria-live="polite">
@@ -2915,9 +3185,9 @@ function renderKnowledgeVaultView(el) {
             </div>
           ` : ""}
           <div class="pop-wrap">
-            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">设置</button>
+            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings" aria-expanded="${KN_STATE.showSettings ? "true" : "false"}">设置</button>
             ${KN_STATE.showSettings ? `
-              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识库与定时整理设置">
+              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识库与定时整理设置" tabindex="-1">
                 <div class="kn-pop-title">知识库与定时整理设置</div>
                 <label class="kn-pop-field">
                   <span>主知识库目录（支持 Obsidian Vault / GitHub / iCloud 本地目录）</span>
@@ -3099,9 +3369,10 @@ function renderKnowledgeVaultView(el) {
       return ` · ${fmtNum(d)} 天未整理`;
     })();
     const hudMetaHtml = `${fmtNum(totalPagesCnt)} 篇知识 · ${fmtNum(edgeCount)} 条关联${freshnessLabel}${vcfg.mcp_recall_enabled !== false ? " · Agent 已接入" : ""}${isOrg ? ` · <span class="kn-atlas-meta-live"><span class="kn-live-dot" aria-hidden="true"></span>正在整理</span>` : ""}`;
+    const listSourcePages = _KN_ATLAS.allPages.length ? _KN_ATLAS.allPages : _KN_ATLAS.pages;
     const listFiltered = KN_STATE.vaultCategory === "logs"
       ? []
-      : _KN_ATLAS.pages.filter((p) => KN_STATE.vaultCategory === "all" || p.category === KN_STATE.vaultCategory)
+      : listSourcePages.filter((p) => KN_STATE.vaultCategory === "all" || p.category === KN_STATE.vaultCategory)
           .slice()
           .sort((a, b) => (b._deg || 0) - (a._deg || 0));
     const localNotes = Array.isArray(ov.local_notes) ? ov.local_notes : [];
@@ -3256,6 +3527,7 @@ function renderKnowledgeVaultView(el) {
             <div class="kn-atlas-title-row">
               <h1 class="kn-atlas-serif kn-atlas-name">${esc(vaultTitle)}</h1>
               <span class="kn-atlas-meta tnum">${hudMetaHtml}</span>
+              ${_KN_ATLAS.truncatedCount > 0 ? `<span class="kn-atlas-overflow-badge tnum" data-kn-overflow-badge="1" title="星图优先展示核心高关联节点，完整内容可在列表查看">星图展示核心 ${fmtNum(_KN_ATLAS.pages.length)} / ${fmtNum(_KN_ATLAS.totalPageCount)} 篇</span>` : ""}
               ${KN_STATE.vaultQuery ? `<button type="button" class="ma-active-chip" style="pointer-events:auto;" data-kn-action="vault-clear-search" title="清空知识库搜索筛选"><span>筛选：${esc(KN_STATE.vaultQuery)}</span><span aria-hidden="true">×</span></button>` : ""}
             </div>
           </div>
@@ -3413,9 +3685,9 @@ function renderKnowledge() {
           </div>
           <button type="button" class="md-btn ${KN_STATE.showCandidates ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-candidates">+ 选取上下文</button>
           <div class="pop-wrap">
-            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings">${cfg.enabled === false ? "自动整理 · 已暂停" : `自动整理 · ${fmtNum(cfg.idle_minutes || 20)} 分钟`}</button>
+            <button type="button" class="md-btn ${KN_STATE.showSettings ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-kn-action="toggle-settings" aria-expanded="${KN_STATE.showSettings ? "true" : "false"}">${cfg.enabled === false ? "自动整理 · 已暂停" : `自动整理 · ${fmtNum(cfg.idle_minutes || 20)} 分钟`}</button>
             ${KN_STATE.showSettings ? `
-              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识自动收口设置">
+              <div class="pop-menu kn-settings-pop" role="dialog" aria-label="知识自动收口设置" tabindex="-1">
                 <div class="kn-pop-title">自动收口、省流合批与输入范围</div>
                 <label class="kn-pop-check">
                   <input id="knCfgEnabled" type="checkbox" ${cfg.enabled !== false ? "checked" : ""} />
@@ -3671,7 +3943,38 @@ function renderKnowledge() {
   _knBindEvents(el);
 }
 
+function _knDismissOpenPopovers(restoreFocus = true) {
+  if (!KN_STATE.vaultShowInbox && !KN_STATE.showSettings) return false;
+  const restoreSel = KN_STATE.vaultShowInbox
+    ? '[data-kn-action="vault-toggle-inbox"]'
+    : '[data-kn-action="toggle-settings"]';
+  KN_STATE.vaultShowInbox = false;
+  KN_STATE.showSettings = false;
+  KN_STATE.confirmClearDrafts = false;
+  KN_STATE.confirmUnbindVault = false;
+  renderKnowledge();
+  if (restoreFocus && typeof document !== "undefined") {
+    const tabEl = document.getElementById("tab-knowledge");
+    const triggerBtn = tabEl ? tabEl.querySelector(restoreSel) : null;
+    if (triggerBtn && typeof triggerBtn.focus === "function") {
+      try { triggerBtn.focus(); } catch (_) {}
+    }
+  }
+  return true;
+}
+
 function _knBindEvents(host) {
+  if (typeof document !== "undefined" && !document.__knPopoverEscBound) {
+    document.__knPopoverEscBound = true;
+    document.addEventListener("keydown", (ev) => {
+      if (STATE.tab !== "knowledge" || ev.key !== "Escape") return;
+      if (KN_STATE.vaultShowInbox || KN_STATE.showSettings) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        _knDismissOpenPopovers(true);
+      }
+    });
+  }
   if (!host || host.dataset.knBound === "1") return;
   host.dataset.knBound = "1";
 
@@ -3734,6 +4037,12 @@ function _knBindEvents(host) {
 
   host.addEventListener("keydown", (ev) => {
     if (STATE.tab !== "knowledge") return;
+    if (ev.key === "Escape" && (KN_STATE.vaultShowInbox || KN_STATE.showSettings)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _knDismissOpenPopovers(true);
+      return;
+    }
     const t = ev.target;
     if (t instanceof Element && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) {
       if (t.id === "knNoteInput" && (ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && KN_STATE.selectedCardId) {
@@ -3920,10 +4229,14 @@ function _knBindEvents(host) {
         KN_STATE.showSettings = false;
         const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === rp);
         if (KN_STATE.vaultViewMode === "graph" && idx >= 0) {
-          _knAtlasFlyTo(idx);
           _knRefreshAtlasInspectorOnly();
+          _knAtlasFlyTo(idx);
         } else {
           renderKnowledge();
+          if (KN_STATE.vaultViewMode === "graph") {
+            const nextIdx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === rp);
+            if (nextIdx >= 0) _knAtlasFlyTo(nextIdx);
+          }
         }
         if (KN_STATE.vaultReaderExpanded) {
           loadVaultPageFull(rp);
@@ -3950,7 +4263,7 @@ function _knBindEvents(host) {
     } else if (act === "vault-copy-markdown") {
       ev.stopPropagation();
       const rp = actEl.dataset.relPath || KN_STATE.vaultSelectedPath || "";
-      const fullData = rp ? KN_STATE.vaultPageCache[rp] : null;
+      const fullData = rp ? _knVaultPageCacheGet(rp) : null;
       const mdSrc = fullData ? (fullData.markdown !== undefined ? fullData.markdown : (fullData.excerpt_markdown || "")) : "";
       if (mdSrc) {
         if (typeof copyTextVal === "function") copyTextVal(mdSrc, "已复制 Markdown 原文");
@@ -3972,10 +4285,14 @@ function _knBindEvents(host) {
         KN_STATE.showSettings = false;
         const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === hit.rel_path);
         if (KN_STATE.vaultViewMode === "graph" && idx >= 0) {
-          _knAtlasFlyTo(idx);
           _knRefreshAtlasInspectorOnly();
+          _knAtlasFlyTo(idx);
         } else {
           renderKnowledge();
+          if (KN_STATE.vaultViewMode === "graph") {
+            const nextIdx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === hit.rel_path);
+            if (nextIdx >= 0) _knAtlasFlyTo(nextIdx);
+          }
         }
         if (KN_STATE.vaultReaderExpanded) {
           loadVaultPageFull(hit.rel_path);

@@ -27,11 +27,24 @@ from pathlib import Path
 from typing import Any
 
 from .audio_narrative import classify_ambient_media_signal
+from .blob_store import BlobStore
 from .conversation_signals import OCRWindow, project_reply
 from .conversation_signals import is_garbled_or_duplicate_ocr as is_garbled_or_duplicate_ocr
 from .conversation_signals import is_pseudo_self_turn as is_pseudo_self_turn
+from .evidence_visibility import (
+    _voice_allowed,
+    evidence_sql,
+    has_raw_blob_col,
+    register_evidence_policy,
+    resolve_raw_body,
+)
 from .markdown_ownership import file_version
-from .markdown_sync import MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_MAX_LINES, _atomic_write
+from .markdown_sync import (
+    MEMORY_INDEX_MAX_BYTES,
+    MEMORY_INDEX_MAX_LINES,
+    _atomic_write,
+    cap_markdown_index,
+)
 from .models import now_ms
 from .privacy import detect_outbound_sensitive
 from .project_resolver import _GENERIC_DIRS, normalize_project_slug
@@ -59,6 +72,14 @@ PLATITUDE_RE = re.compile(
     r"(强实证|反水分|重验证的评估风格|追求卓越|注重代码质量|注重可维护性|善于思考|结果导向|精益求精)",
     re.I,
 )
+
+def _default_as_of_date(tz_offset_hours: int = 8) -> str:
+    return (
+        datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=tz_offset_hours)))
+        .date()
+        .isoformat()
+    )
+
 
 def _to_tz_dt(val: int | float | str | None, tz_offset_hours: int = 8) -> datetime.datetime | None:
     if val is None:
@@ -160,32 +181,51 @@ def run_stage1_prescreen(
     Includes all `privacy_tier='shareable'` channels PLUS safe `source='vault' AND
     privacy_tier='redacted' AND kind='vault_receipt'` pointers. Strictly excludes `local_only`.
     """
+    blobs = BlobStore(db_path.resolve().parent / "blobs", create=False)
+    now_ts = now_ms()
+
     def iter_rows():
-        # Stream one row at a time, loading context only when needed.
+        # Stream one row at a time via index-aligned queries (zero MULTI-INDEX OR / TEMP B-TREE).
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             fields = {r[1] for r in db.execute("PRAGMA table_info(raw_events)")}
             expiry = "AND (valid_until IS NULL OR valid_until>?)" if "valid_until" in fields else ""
             episode = "episode_id" if "episode_id" in fields else "NULL"
+            has_blob = "body_blob_sha256" in fields
+            blob_col = "body_blob_sha256" if has_blob else "NULL"
             receipt_origin = "AND connector='vault-for-agent'" if "connector" in fields else ""
+            ai_chat_json_cond = (
+                "(body_text GLOB '[QA]: *' OR body_blob_sha256 IS NOT NULL)"
+                if has_blob
+                else "body_text GLOB '[QA]: *'"
+            )
+            exp_params = (now_ts,) if expiry else ()
+            # Branch 1: all shareable non-vault rows streamed off idx_raw_privacy_time(privacy_tier, deleted, t_start DESC)
             yield from db.execute(
                 f"""SELECT id, source, actor, project, kind, privacy_tier, t_start, title, body_text,
-                           {episode}, CASE WHEN source IN ('voice','dev.github')
+                           {blob_col}, {episode}, CASE WHEN source IN ('voice','dev.github')
                              OR kind IN ('ocr','chat_ocr','screen_ocr','visible_message')
-                             OR (source='ai_chat' AND body_text GLOB '[QA]: *') THEN event_json END
+                             OR (source='ai_chat' AND {ai_chat_json_cond}) THEN event_json END
                     FROM raw_events
-                    WHERE deleted=0 {expiry} AND (
-                        (privacy_tier='shareable' AND source!='vault' AND source NOT LIKE 'vault.%')
-                        OR (source='vault' AND privacy_tier='redacted' AND kind='vault_receipt' {receipt_origin})
-                    ) ORDER BY t_start ASC""",
-                (now_ms(),) if expiry else (),
+                    WHERE privacy_tier='shareable' AND deleted=0 {expiry}
+                      AND source!='vault' COLLATE NOCASE AND source NOT LIKE 'vault.%'
+                    ORDER BY t_start ASC""",
+                exp_params,
+            )
+            # Branch 2: redacted vault_receipt pointers streamed off idx_raw_active_source_time_privacy / idx_raw_source_time
+            yield from db.execute(
+                f"""SELECT id, source, actor, project, kind, privacy_tier, t_start, title, body_text,
+                           {blob_col}, {episode}, NULL
+                    FROM raw_events
+                    WHERE source='vault' AND deleted=0 AND +privacy_tier='redacted'
+                      AND kind='vault_receipt' {receipt_origin} {expiry}
+                    ORDER BY t_start ASC""",
+                exp_params,
             )
 
     if as_of_date:
         as_of_dt = datetime.date.fromisoformat(as_of_date)
     else:
-        as_of_dt = datetime.datetime.now(
-            datetime.timezone(datetime.timedelta(hours=tz_offset_hours))
-        ).date()
+        as_of_dt = datetime.date.fromisoformat(_default_as_of_date(tz_offset_hours))
     recent_cutoff = (as_of_dt - datetime.timedelta(days=recent_days)).isoformat()
 
     source_totals: Counter[str] = Counter()
@@ -195,6 +235,7 @@ def run_stage1_prescreen(
     pseudo_counts: Counter[str] = Counter()
     ocr_noise_counts: Counter[str] = Counter()
     voice_noise_counts: Counter[str] = Counter()
+    corrupt_blob_counts: Counter[str] = Counter()
     frames = OCRWindow()
     human_ai_turns: list[tuple[str, int | None, int, bool]] = []
     vault_catalog: list[dict[str, str]] = []
@@ -215,8 +256,29 @@ def run_stage1_prescreen(
         }
     )
 
-    for eid, src, actor, proj, kind, tier, t_start, title, body, episode_id, ev_json in iter_rows():
-        body = body or ""
+    for (
+        eid,
+        src,
+        actor,
+        proj,
+        kind,
+        tier,
+        t_start,
+        title,
+        body,
+        blob_sha,
+        episode_id,
+        ev_json,
+    ) in iter_rows():
+        resolved_body = resolve_raw_body(
+            body, blob_sha, blobs, event_json=ev_json, strict=True
+        )
+        if resolved_body is None:
+            corrupt_blob_counts[src] += 1
+            if src == "voice":
+                voice_noise_counts["missing_or_corrupt_blob"] += 1
+            continue
+        body = resolved_body
         title = title or ""
         dt = _to_tz_dt(t_start, tz_offset_hours)
         day = dt.strftime("%Y-%m-%d") if dt else "unknown"
@@ -232,13 +294,21 @@ def run_stage1_prescreen(
 
         if src == "voice":
             try:
-                ctx = json.loads(ev_json).get("context", {})
+                payload = json.loads(ev_json)
+                ctx = payload.get("context", {}) if isinstance(payload, dict) else None
             except (TypeError, ValueError, AttributeError):
+                voice_noise_counts["malformed_metadata"] += 1
+                continue
+            if not isinstance(ctx, dict):
                 voice_noise_counts["malformed_metadata"] += 1
                 continue
             signal = classify_ambient_media_signal({"body_text": body, "context": ctx})
             if signal["is_low_signal"]:
                 voice_noise_counts[signal["reason"]] += 1
+                continue
+            va = _voice_allowed(ev_json, body, tier, None, blobs=None)
+            if va < 2:
+                voice_noise_counts["dialogue_only" if va == 1 else "unverified_or_suppressed"] += 1
                 continue
 
         if src == "vault" and tier == "redacted" and kind == "vault_receipt":
@@ -404,6 +474,7 @@ def run_stage1_prescreen(
         "total_sensitive_in_corpus": sum(sensitive_hits.values()),
         "excluded_ocr_noise": dict(ocr_noise_counts),
         "excluded_voice_noise": dict(voice_noise_counts),
+        "excluded_corrupt_blobs": dict(corrupt_blob_counts),
         "vault_redacted_pointers": vault_catalog,
         "communication_fingerprint": comm_fingerprint,
         "project_membership_gate": {
@@ -416,10 +487,17 @@ def run_stage1_prescreen(
     }
 
 
-def render_memory_md_v6(wiki_dir: Path, *, include_only: set[str] | None = None) -> str:
+def render_memory_md_v6(
+    wiki_dir: Path,
+    *,
+    include_only: set[str] | None = None,
+    as_of_date: str | None = None,
+    max_lines: int = MEMORY_INDEX_MAX_LINES,
+    max_bytes: int = MEMORY_INDEX_MAX_BYTES,
+) -> str:
     """Deterministically project a Claude-style minimalist `MEMORY.md` TOC from v6 cards."""
     buckets: dict[str, list[tuple[int, str, str]]] = {t: [] for t, _ in TYPE_ORDER_V6}
-    as_of = "2026-12-03"
+    card_as_of: str | None = None
     recipe = "wiki-first-v6-multichannel"
 
     rank_map = {
@@ -446,13 +524,19 @@ def render_memory_md_v6(wiki_dir: Path, *, include_only: set[str] | None = None)
         t = str(fm.get("type") or "")
         if t not in buckets:
             continue
-        as_of = str(fm.get("as_of") or as_of)
+        fm_as_of = str(fm.get("as_of") or "").strip()
+        if fm_as_of:
+            card_as_of = fm_as_of
         desc = str(fm.get("description") or fm.get("name") or md.stem)
         status = str(fm.get("status") or "confirmed")
         tag = tag_map.get(status, "")
         buckets[t].append((rank_map.get(status, 2), md.name, f"{desc}{tag}"))
 
-    lines: list[str] = [
+    as_of = (as_of_date or "").strip() or card_as_of or _default_as_of_date()
+    eff_max_lines = max(1, int(max_lines))
+    eff_max_bytes = max(1, int(max_bytes))
+
+    header_lines: list[str] = [
         "---",
         "type: memory_index",
         f"recipe: {recipe}",
@@ -466,21 +550,117 @@ def render_memory_md_v6(wiki_dir: Path, *, include_only: set[str] | None = None)
         "> 全 9 通道极简索引目录（由幕后脚本自动生成，无需手改）。需要细节按文件名读取对应卡片；需追查原始记录按 frontmatter 的 `sources` 调 `expand_evidence`。",
     ]
 
+    ordered_sections: list[tuple[str, list[tuple[int, str, str]]]] = []
     for t_key, heading in TYPE_ORDER_V6:
         items = sorted(buckets[t_key], key=lambda x: (x[0], x[1]))
-        if not items:
-            continue
-        lines += ["", f"## {heading}"]
-        for _, fname, desc in items:
-            lines.append(f"- [{fname}]({fname}) — {desc}")
+        if items:
+            ordered_sections.append((heading, items))
 
-    if (wiki_dir / "_dream_audit.md").is_file():
-        lines += [
+    audit_footer = (
+        [
             "",
             "---",
             "_全通道覆盖率遥测、噪音拦截与底层隐患见 [_dream_audit.md](_dream_audit.md)（常规会话无需加载）。_",
         ]
-    return "\n".join(lines).rstrip() + "\n"
+        if (wiki_dir / "_dream_audit.md").is_file()
+        else []
+    )
+
+    lines = list(header_lines)
+    for heading, items in ordered_sections:
+        lines += ["", f"## {heading}"]
+        for _, fname, desc in items:
+            lines.append(f"- [{fname}]({fname}) — {desc}")
+    lines += audit_footer
+    rendered = "\n".join(lines).rstrip() + "\n"
+    if (
+        len(rendered.splitlines()) <= eff_max_lines
+        and len(rendered.encode("utf-8")) <= eff_max_bytes
+    ):
+        return rendered
+
+    # Fair round-robin section allocation matching md_memory.py when exceeding line or byte cap.
+    use_audit_footer = bool(
+        audit_footer and eff_max_lines >= len(header_lines) + len(audit_footer) + 5
+    )
+    footer_reserve = 2 + (len(audit_footer) if use_audit_footer else 0)
+    budget_total = max(0, eff_max_lines - len(header_lines) - footer_reserve)
+    header_bytes = sum(len(ln.encode("utf-8")) + 1 for ln in header_lines)
+    audit_bytes = (
+        sum(len(ln.encode("utf-8")) + 1 for ln in audit_footer) if use_audit_footer else 0
+    )
+    overflow_reserve_bytes = 128
+    byte_budget = max(0, eff_max_bytes - header_bytes - audit_bytes - overflow_reserve_bytes)
+
+    rendered_entries: dict[str, list[tuple[str, int]]] = {}
+    heading_bytes: dict[str, int] = {}
+    for heading, items in ordered_sections:
+        heading_line = f"## {heading}"
+        heading_bytes[heading] = 1 + len(heading_line.encode("utf-8")) + 1
+        rendered_entries[heading] = [
+            (line, len(line.encode("utf-8")) + 1)
+            for _, fname, desc in items
+            for line in (f"- [{fname}]({fname}) — {desc}",)
+        ]
+
+    quotas: dict[str, int] = {h: 0 for h, _ in ordered_sections}
+    used = 0
+    used_bytes = 0
+    for heading, _ in ordered_sections:
+        entries = rendered_entries[heading]
+        if not entries:
+            continue
+        first_bytes = heading_bytes[heading] + entries[0][1]
+        if used + 3 <= budget_total and used_bytes + first_bytes <= byte_budget:
+            quotas[heading] = 1
+            used += 3
+            used_bytes += first_bytes
+    progressed = True
+    while progressed and used < budget_total and used_bytes < byte_budget:
+        progressed = False
+        for heading, _ in ordered_sections:
+            q = quotas[heading]
+            entries = rendered_entries[heading]
+            if q > 0 and q < len(entries):
+                nxt_bytes = entries[q][1]
+                if used + 1 <= budget_total and used_bytes + nxt_bytes <= byte_budget:
+                    quotas[heading] = q + 1
+                    used += 1
+                    used_bytes += nxt_bytes
+                    progressed = True
+
+    body_lines: list[str] = []
+    overflow = 0
+    for heading, _ in ordered_sections:
+        entries = rendered_entries[heading]
+        take = quotas.get(heading, 0)
+        if take <= 0:
+            overflow += len(entries)
+            continue
+        body_lines += ["", f"## {heading}"]
+        for line, _ in entries[:take]:
+            body_lines.append(line)
+        overflow += max(0, len(entries) - take)
+
+    capped_lines = [*header_lines, *body_lines]
+    if overflow > 0 and len(capped_lines) + 2 <= eff_max_lines:
+        capped_lines += [
+            "",
+            f"> +{overflow} more active cards omitted by index cap; open card files directly or use `recall_memory`.",
+        ]
+    if use_audit_footer and len(capped_lines) + len(audit_footer) <= eff_max_lines:
+        capped_lines += audit_footer
+
+    candidate = "\n".join(capped_lines[:eff_max_lines]).rstrip() + "\n"
+    if (
+        len(candidate.splitlines()) <= eff_max_lines
+        and len(candidate.encode("utf-8")) <= eff_max_bytes
+    ):
+        return candidate
+    final_md, _ = cap_markdown_index(
+        candidate, max_lines=eff_max_lines, max_bytes=eff_max_bytes
+    )
+    return final_md
 
 
 def lint_wiki_v6(
@@ -588,7 +768,7 @@ def lint_wiki_v6(
 
         if fm.get("expires_at"):
             exp = datetime.date.fromisoformat(str(fm["expires_at"]))
-            as_of = datetime.date.fromisoformat(str(fm.get("as_of") or "2026-12-03"))
+            as_of = datetime.date.fromisoformat(str(fm.get("as_of") or _default_as_of_date()))
             if fm.get("status") == "active" and exp < as_of:
                 errors.append(f"EXPIRED_ACTIVE_CARD: {f.name} ({fm['expires_at']})")
 
@@ -598,21 +778,25 @@ def lint_wiki_v6(
             if m_rel:
                 warnings.append(f"RELATIVE_DATE `{m_rel.group(0)}` in {f.name}:{idx}")
 
-    from contextlib import closing
-
-    from .blob_store import BlobStore
-    from .evidence_visibility import has_raw_blob_col, resolve_raw_body
-
     blobs = BlobStore(db_path.resolve().parent / "blobs", create=False)
+    now_ts = now_ms()
     verified_clean = 0
     sources_by_channel: Counter[str] = Counter()
     verified_decs = 0
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        register_evidence_policy(conn, blobs=blobs)
+        raw_fields = {r[1] for r in conn.execute("PRAGMA table_info(raw_events)")}
         has_blob = has_raw_blob_col(conn)
+        has_valid_until = "valid_until" in raw_fields
+        has_connector = "connector" in raw_fields
         blob_col = ", body_blob_sha256" if has_blob else ", NULL AS body_blob_sha256"
+        valid_until_col = ", valid_until" if has_valid_until else ", NULL AS valid_until"
+        connector_col = ", connector" if has_connector else ", NULL AS connector"
+
         for eid in sorted(all_evs):
             row = conn.execute(
-                f"SELECT source, privacy_tier, deleted, kind, body_text{blob_col}, event_json "
+                f"SELECT source, privacy_tier, deleted, kind, body_text{blob_col}, event_json"
+                f"{valid_until_col}{connector_col} "
                 "FROM raw_events WHERE id=?",
                 (eid,),
             ).fetchone()
@@ -621,9 +805,19 @@ def lint_wiki_v6(
             elif int(row[2] or 0) != 0:
                 errors.append(f"DELETED_SOURCE: {eid}")
             else:
-                src, tier, _, kind, body_text, blob_sha, ev_json = row
-                allowed_vault = src == "vault" and tier == "redacted" and kind == "vault_receipt"
-                if tier != "shareable" and not allowed_vault:
+                src, tier, _, kind, body_text, blob_sha, ev_json, valid_until, connector = row
+                if valid_until is not None and int(valid_until) <= now_ts:
+                    errors.append(f"EXPIRED_SOURCE: {eid}")
+                    continue
+                src_str = str(src or "")
+                is_vault_src = src_str.strip().partition(".")[0].casefold() == "vault"
+                allowed_vault = (
+                    src_str.casefold() == "vault"
+                    and tier == "redacted"
+                    and kind == "vault_receipt"
+                    and (not has_connector or connector == "vault-for-agent")
+                )
+                if (is_vault_src and not allowed_vault) or (not is_vault_src and tier != "shareable"):
                     errors.append(f"DISALLOWED_PRIVACY_TIER: {eid} ({src}/{tier})")
                 else:
                     full_body = resolve_raw_body(
@@ -631,18 +825,50 @@ def lint_wiki_v6(
                     )
                     if full_body is None:
                         errors.append(f"MISSING_OR_CORRUPT_BLOB: {eid}")
+                    elif src_str == "voice" and _voice_allowed(
+                        ev_json, full_body, tier, None, blobs=None
+                    ) < 2:
+                        errors.append(f"INELIGIBLE_VOICE_SOURCE: {eid}")
                     elif detect_outbound_sensitive(full_body):
                         errors.append(f"SENSITIVE_L0_SOURCE: {eid}")
                     else:
                         verified_clean += 1
                         sources_by_channel[src] += 1
 
+        dec_fields = {r[1] for r in conn.execute("PRAGMA table_info(decisions)")}
+        has_dec_privacy = "privacy_tier" in dec_fields
+        has_dec_ev = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_evidence'"
+            ).fetchone()
+            is not None
+        )
+        dec_ev_sql = evidence_sql("decision", "d", at_ms=now_ts) if has_dec_ev else ""
         for did in sorted(all_decs):
-            row = conn.execute("SELECT status FROM decisions WHERE id=?", (did,)).fetchone()
-            if row is None or row[0] != "active":
-                errors.append(f"INACTIVE_OR_MISSING_DECISION: {did}")
+            if has_dec_privacy:
+                row = conn.execute(
+                    "SELECT status, privacy_tier FROM decisions WHERE id=?", (did,)
+                ).fetchone()
+                if row is None or row[0] != "active":
+                    errors.append(f"INACTIVE_OR_MISSING_DECISION: {did}")
+                    continue
+                if row[1] not in ("shareable", "redacted"):
+                    errors.append(f"DISALLOWED_DECISION_PRIVACY_TIER: {did} ({row[1]})")
+                    continue
             else:
-                verified_decs += 1
+                row = conn.execute("SELECT status FROM decisions WHERE id=?", (did,)).fetchone()
+                if row is None or row[0] != "active":
+                    errors.append(f"INACTIVE_OR_MISSING_DECISION: {did}")
+                    continue
+            if has_dec_ev:
+                ev_ok = conn.execute(
+                    f"SELECT 1 FROM decisions d WHERE d.id=? AND {dec_ev_sql}",
+                    (did,),
+                ).fetchone()
+                if ev_ok is None:
+                    errors.append(f"INELIGIBLE_DECISION_EVIDENCE: {did}")
+                    continue
+            verified_decs += 1
 
     mem_text = mem_path.read_text(encoding="utf-8") if (mem_path.is_file() and not mem_path.is_symlink()) else ""
     mem_lines = len(mem_text.splitlines())

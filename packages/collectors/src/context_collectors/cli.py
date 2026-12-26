@@ -110,7 +110,8 @@ _WATCH_HOOK_ERROR_COOLDOWN_SECONDS = 300.0
 _DREAM_LOG_ROTATE_INTERVAL_SECONDS = 300.0
 _SEMANTIC_BACKFILL_INTERVAL_SECONDS = 150.0
 _SEMANTIC_BACKFILL_DEFAULT_LIMIT = 32
-_SEMANTIC_BACKFILL_DEFAULT_BUDGET_S = 2.0
+_SEMANTIC_BACKFILL_DEFAULT_BUDGET_S = 4.5
+_SEMANTIC_BACKFILL_PURGE_INTERVAL_SECONDS = 900.0
 
 
 def _existing_ancestor(path: Path) -> Path:
@@ -592,8 +593,11 @@ class _SemanticBackfillStepper:
     - Silently skips when local ONNX runtime or cached model files are unavailable.
     - Respects `agent_pause`, `privacy_pause`, active `dream.lock` / `voice_fast_path.lock`,
       `read_only`, SQLite lock contention, and cooldown intervals (150s default).
-    - Bounded per step (`limit=32`, `time_budget_s=2.0`, configurable via env) and gated
+    - Bounded per step (`limit=32`, `time_budget_s=4.5`, configurable via env) and gated
       by `_DiskSpaceGuard` (`< 1 GiB` pause) inside `watch:_on_tick`.
+    - Alternates `episode` and `raw` ordering across ticks for fair-share progress and runs
+      full ineligible/stale vector purges on a periodic cadence (`900s` default) while
+      shift-left write mutations continue purging synchronously.
     """
 
     def __init__(
@@ -603,6 +607,7 @@ class _SemanticBackfillStepper:
         limit: int | None = None,
         time_budget_s: float | None = None,
         interval_seconds: float | None = None,
+        purge_interval_seconds: float | None = None,
         ready_check: Callable[[], bool] | None = None,
         index_fn: Callable[..., dict[str, Any]] | None = None,
         pause_check: Callable[[], bool] | None = None,
@@ -639,11 +644,23 @@ class _SemanticBackfillStepper:
                 high=3600.0,
             )
         )
+        self._purge_interval_seconds = (
+            max(0.0, float(purge_interval_seconds))
+            if purge_interval_seconds is not None
+            else _env_float(
+                "RAW_MEMORY_SEMANTIC_BACKFILL_PURGE_INTERVAL_SECONDS",
+                _SEMANTIC_BACKFILL_PURGE_INTERVAL_SECONDS,
+                low=0.0,
+                high=86400.0,
+            )
+        )
         self._ready_check = ready_check
         self._index_fn = index_fn
         self._pause_check = pause_check
         self._monotonic_fn = monotonic_fn or time.monotonic
         self._next_run_mono: float = 0.0
+        self._next_purge_mono: float = 0.0
+        self._tick_count: int = 0
 
     def _is_paused(self) -> bool:
         if self._pause_check is not None:
@@ -698,17 +715,27 @@ class _SemanticBackfillStepper:
 
         self._next_run_mono = now_mono + self._interval_seconds
         fn = self._index_fn or self._store.index_semantic_incremental
+        kinds = (
+            ("memory", "episode", "raw")
+            if (self._tick_count % 2 == 0)
+            else ("memory", "raw", "episode")
+        )
+        run_purge = now_mono >= self._next_purge_mono
         try:
             res = fn(
-                kinds=("memory", "episode", "raw"),
+                kinds=kinds,
                 limit=self._limit,
                 time_budget_s=self._time_budget_s,
                 agent=True,
-                cleanup_stale_models=True,
+                cleanup_stale_models=run_purge,
+                purge_ineligible=run_purge,
                 offline_only=True,
             )
         except sqlite3.OperationalError:
             return {"ok": False, "skipped": "locked", "total_indexed": 0}
+        self._tick_count += 1
+        if run_purge:
+            self._next_purge_mono = now_mono + self._purge_interval_seconds
         if isinstance(res, dict):
             return res
         return {"ok": False, "skipped": "invalid_result", "total_indexed": 0}

@@ -411,13 +411,15 @@ def evidence_sql(
     )
     voice_ep_exists = ""
     if kind == "episode" and not for_index:
+        # CROSS JOIN locks the correlated EXISTS to `episode_events` first so SQLite
+        # never reorders it to scan all voice rows via `idx_raw_warehouse_stats`.
         voice_ep_exists = (
             f" AND (NOT ({owner}.primary_source='voice' "
             f"AND TRIM(COALESCE({owner}.summary,''))='' "
             f"AND TRIM(COALESCE({owner}.overview,''))='') "
             f"OR EXISTS ("
             f"SELECT 1 FROM {links} citation "
-            f"JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0 "
+            f"CROSS JOIN raw_events premise ON premise.id=citation.raw_id AND premise.deleted=0 "
             f"WHERE {link} AND premise.source='voice' "
             f"AND rm_voice_allowed(premise.event_json,premise.body_text,premise.privacy_tier)>=1"
             f"))"
