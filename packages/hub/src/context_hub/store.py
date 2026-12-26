@@ -880,7 +880,10 @@ class HubStore:
     )
     _HIGH_FREQ_STALE_DAYS: int = 3
     _NARRATIVE_STALE_DAYS: int = 7
+    _KNOWLEDGE_BASE_STALE_PREFIXES: tuple[str, ...] = ("notes.",)
+    _KNOWLEDGE_BASE_STALE_DAYS: int = 30
     _LIVE_STATE_STALE_DAYS: int = 14
+    _DEGRADED_SYNC_HYSTERESIS_COUNT: int = 2
     _DEGRADED_DAEMON_STATUSES: frozenset[str] = frozenset(
         {"degraded", "error", "failed", "permission_required", "unhealthy"}
     )
@@ -17966,17 +17969,25 @@ class HubStore:
         prune_fts: bool = False,
         max_batches: int | None = None,
         time_budget_s: float = 20.0,
+        start_after_rowid: int = 0,
     ) -> dict[str, Any]:
         """Reversibly prune derived index bloat for mechanical AI tool turns with zero L0 deletion.
 
-        Preserves every L0 `raw_events` row intact while executing up to `batch_size`-row bounded
-        transactions (with `PRAGMA wal_checkpoint(PASSIVE)` between write batches):
-          1. Tags untagged mechanical AI tool rows with `curation_tier = 'tool_trace'`.
-          2. Purges their derived `relation_entities`, `relation_edges`, and `semantic_vectors` rows.
-          3. When `prune_fts=True`, removes their derived `raw_fts` / `raw_chunks_fts` and
-             `raw_fts_rowids` rows cleanly by exact FTS5 `rowid`.
+        Preserves every L0 `raw_events` row intact while executing single-pass keyset-paginated
+        (`r.rowid > ?` with `NOT INDEXED`, zero `TEMP B-TREE`) bounded transactions (with
+        `PRAGMA wal_checkpoint(PASSIVE)` between write batches). Each batch combines:
+          1. Tagging untagged mechanical AI tool rows with `curation_tier = 'tool_trace'`
+             (preserving `curated` / `manual` / `pinned` tiers).
+          2. Immediately purging their derived `relation_entities`, `relation_edges`, and
+             `semantic_vectors` rows via indexed `IN (...)` chunks (`<= 400` params/chunk) —
+             also catching already-tagged `tool_trace` rows that still carry leftover derived rows.
+          3. When `prune_fts=True`, removing tracked `raw_fts` / `raw_chunks_fts` and
+             `raw_fts_rowids` rows per batch, followed by a bounded untracked legacy FTS sweep
+             once the keyset scan reaches the high-water `rowid`.
 
-        Strictly idempotent: acquires zero write locks and performs zero writes when already clean.
+        Pass `start_after_rowid=result["next_after_rowid"]` to resume multi-call bounded runs in
+        O(1) B-tree seek time. Strictly idempotent: acquires zero write locks and performs zero
+        writes when already clean.
         """
         start_mono = time.monotonic()
         if not dry_run and self.read_only:
@@ -17994,6 +18005,10 @@ class HubStore:
             if time_budget_s is not None
             else None
         )
+        cursor_rowid = max(0, int(start_after_rowid or 0))
+        in_chunk_size = 400
+        window_step = max(bsize * 25, 50_000)
+        protected_tiers = frozenset({"tool_trace", "curated", "manual", "pinned"})
         mech_r = mechanical_ai_tool_sql("r")
         trimmed_body_r = "LTRIM(COALESCE(r.body_text,''), ' ' || char(9) || char(10) || char(13))"
         non_prefix_mech_r = (
@@ -18014,20 +18029,39 @@ class HubStore:
             )
             has_chunks_fts = self._has_raw_chunks_fts(conn)
             fts_tables = ("raw_fts", "raw_chunks_fts") if has_chunks_fts else ("raw_fts",)
+            max_rowid = int(
+                conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()[0] or 0
+            )
 
         def _find_nonprefix_fts_hits(
-            conn: sqlite3.Connection, tbl: str, *, limit: int | None
+            conn: sqlite3.Connection,
+            tbl: str,
+            *,
+            limit: int | None,
+            min_rowid: int = 0,
         ) -> list[tuple[int, str]]:
-            cand_rows = conn.execute(
-                f"""SELECT r.id, r.title, r.body_text, r.project
-                    FROM raw_events r
-                    WHERE {non_prefix_mech_r}
-                      AND NOT EXISTS (
-                          SELECT 1 FROM raw_fts_rowids m
-                          WHERE m.raw_id = r.id AND m.tbl = ?
-                      )""",
-                (tbl,),
-            ).fetchall()
+            if min_rowid > 0:
+                cand_rows = conn.execute(
+                    f"""SELECT r.id, r.title, r.body_text, r.project
+                        FROM raw_events r NOT INDEXED
+                        WHERE r.rowid > ? AND {non_prefix_mech_r}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM raw_fts_rowids m
+                              WHERE m.raw_id = r.id AND m.tbl = ?
+                          )""",
+                    (min_rowid, tbl),
+                ).fetchall()
+            else:
+                cand_rows = conn.execute(
+                    f"""SELECT r.id, r.title, r.body_text, r.project
+                        FROM raw_events r NOT INDEXED
+                        WHERE {non_prefix_mech_r}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM raw_fts_rowids m
+                              WHERE m.raw_id = r.id AND m.tbl = ?
+                          )""",
+                    (tbl,),
+                ).fetchall()
             if not cand_rows:
                 return []
             hits: list[tuple[int, str]] = []
@@ -18067,51 +18101,40 @@ class HubStore:
             return hits
 
         if dry_run:
+            rel_ent_expr = (
+                "COALESCE(SUM((SELECT COUNT(*) FROM relation_entities re WHERE re.event_id = r.id)), 0)"
+                if has_rel
+                else "0"
+            )
+            rel_edge_expr = (
+                "COALESCE(SUM((SELECT COUNT(*) FROM relation_edges rg WHERE rg.evidence_raw_id = r.id)), 0)"
+                if has_rel
+                else "0"
+            )
+            sem_vec_expr = (
+                "COALESCE(SUM((SELECT COUNT(*) FROM semantic_vectors sv WHERE sv.item_kind = 'raw' AND sv.item_id = r.id)), 0)"
+                if has_sem
+                else "0"
+            )
+            rowid_prefix = "r.rowid > ? AND " if cursor_rowid > 0 else ""
+            rowid_params: tuple[Any, ...] = (cursor_rowid,) if cursor_rowid > 0 else ()
             with self._tx(False) as conn:
-                tagged_events = int(
-                    conn.execute(
-                        f"""SELECT COUNT(*) FROM raw_events r
-                            WHERE {mech_r}
-                              AND COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')"""
-                    ).fetchone()[0]
-                    or 0
-                )
-                deleted_relation_entities = (
-                    int(
-                        conn.execute(
-                            f"""SELECT COUNT(*) FROM relation_entities re
-                                JOIN raw_events r ON r.id = re.event_id
-                                WHERE {mech_r}"""
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    if has_rel
-                    else 0
-                )
-                deleted_relation_edges = (
-                    int(
-                        conn.execute(
-                            f"""SELECT COUNT(*) FROM relation_edges rg
-                                JOIN raw_events r ON r.id = rg.evidence_raw_id
-                                WHERE {mech_r}"""
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    if has_rel
-                    else 0
-                )
-                deleted_semantic_vectors = (
-                    int(
-                        conn.execute(
-                            f"""SELECT COUNT(*) FROM semantic_vectors sv
-                                JOIN raw_events r ON r.id = sv.item_id
-                                WHERE sv.item_kind = 'raw' AND {mech_r}"""
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    if has_sem
-                    else 0
-                )
+                summary = conn.execute(
+                    f"""SELECT
+                            COALESCE(SUM(CASE
+                                WHEN COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')
+                                THEN 1 ELSE 0 END), 0),
+                            {rel_ent_expr},
+                            {rel_edge_expr},
+                            {sem_vec_expr}
+                        FROM raw_events r NOT INDEXED
+                        WHERE {rowid_prefix}{mech_r}""",
+                    rowid_params,
+                ).fetchone()
+                tagged_events = int(summary[0] or 0)
+                deleted_relation_entities = int(summary[1] or 0)
+                deleted_relation_edges = int(summary[2] or 0)
+                deleted_semantic_vectors = int(summary[3] or 0)
                 deleted_fts_rows = 0
                 if prune_fts:
                     for tbl in fts_tables:
@@ -18120,8 +18143,8 @@ class HubStore:
                                 f"""SELECT COUNT(*) FROM raw_fts_rowids m
                                     JOIN raw_events r ON r.id = m.raw_id
                                     CROSS JOIN {tbl} f ON f.rowid = m.fts_rowid AND f.raw_id = m.raw_id
-                                    WHERE m.tbl = ? AND {mech_r}""",
-                                (tbl,),
+                                    WHERE m.tbl = ? AND {rowid_prefix}{mech_r}""",
+                                (tbl, *rowid_params),
                             ).fetchone()[0]
                             or 0
                         )
@@ -18129,16 +18152,18 @@ class HubStore:
                             conn.execute(
                                 f"""SELECT COUNT(*) FROM {tbl} f
                                     JOIN raw_events r ON r.id = f.raw_id
-                                    WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                                    WHERE {tbl} MATCH 'tool_call OR tool_result' AND {rowid_prefix}{mech_r}
                                       AND NOT EXISTS (
                                           SELECT 1 FROM raw_fts_rowids m
                                           WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
                                       )""",
-                                (tbl,),
+                                (*rowid_params, tbl),
                             ).fetchone()[0]
                             or 0
                         )
-                        deleted_fts_rows += len(_find_nonprefix_fts_hits(conn, tbl, limit=None))
+                        deleted_fts_rows += len(
+                            _find_nonprefix_fts_hits(conn, tbl, limit=None, min_rowid=cursor_rowid)
+                        )
 
             total_pending = (
                 tagged_events
@@ -18155,7 +18180,9 @@ class HubStore:
                 "deleted_semantic_vectors": deleted_semantic_vectors,
                 "deleted_fts_rows": deleted_fts_rows,
                 "batches_written": 0,
+                "next_after_rowid": cursor_rowid,
                 "has_more": total_pending > 0,
+                "done": total_pending == 0,
                 "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
             }
 
@@ -18166,6 +18193,7 @@ class HubStore:
         deleted_fts_rows = 0
         batches_written = 0
         stopped_early = False
+        last_rowid = cursor_rowid
 
         def _budget_available() -> bool:
             nonlocal stopped_early
@@ -18187,152 +18215,124 @@ class HubStore:
                 finally:
                     ck_conn.close()
 
-        # 1. Tag untagged mechanical tool rows `curation_tier = 'tool_trace'` (zero L0 deletion).
-        while _budget_available():
-            with self._tx(False) as conn:
-                ids = [
-                    str(r[0])
-                    for r in conn.execute(
-                        f"""SELECT r.id FROM raw_events r
-                            WHERE {mech_r}
-                              AND COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')
-                            ORDER BY r.rowid ASC
-                            LIMIT ?""",
-                        (bsize,),
-                    ).fetchall()
-                ]
-            if not ids:
-                break
-            with self._tx(True) as conn:
-                for start in range(0, len(ids), 400):
-                    chunk = ids[start : start + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    cur = conn.execute(
-                        f"""UPDATE raw_events
-                            SET curation_tier = 'tool_trace'
-                            WHERE id IN ({ph})
-                              AND COALESCE(curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')""",
-                        chunk,
-                    )
-                    tagged_events += max(0, int(cur.rowcount or 0))
-            batches_written += 1
-            _passive_wal_checkpoint()
-            if len(ids) < bsize:
-                break
-
-        # 2a. Purge derived `relation_entities`.
+        work_clauses = [
+            "COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')"
+        ]
         if has_rel:
-            while _budget_available():
-                with self._tx(False) as conn:
-                    rowids = [
-                        int(r[0])
-                        for r in conn.execute(
-                            f"""SELECT re.rowid FROM relation_entities re
-                                JOIN raw_events r ON r.id = re.event_id
-                                WHERE {mech_r}
-                                LIMIT ?""",
-                            (bsize,),
-                        ).fetchall()
-                    ]
-                if not rowids:
-                    break
-                with self._tx(True) as conn:
-                    for start in range(0, len(rowids), 400):
-                        chunk = rowids[start : start + 400]
+            work_clauses.append(
+                "EXISTS (SELECT 1 FROM relation_entities re WHERE re.event_id = r.id)"
+            )
+            work_clauses.append(
+                "EXISTS (SELECT 1 FROM relation_edges rg WHERE rg.evidence_raw_id = r.id)"
+            )
+        if has_sem:
+            work_clauses.append(
+                "EXISTS (SELECT 1 FROM semantic_vectors sv WHERE sv.item_kind = 'raw' AND sv.item_id = r.id)"
+            )
+        if prune_fts:
+            work_clauses.append(
+                "EXISTS (SELECT 1 FROM raw_fts_rowids m WHERE m.raw_id = r.id AND m.tbl IN ('raw_fts', 'raw_chunks_fts'))"
+            )
+        needs_work_sql = " OR ".join(work_clauses)
+
+        # 1. Single-pass keyset combined batch prune:
+        #    Scans forward along `raw_events` rowid B-tree (`NOT INDEXED`, zero `TEMP B-TREE`),
+        #    tagging untagged mechanical tool rows AND immediately deleting their derived
+        #    relation_entities, relation_edges, semantic_vectors (and tracked FTS rows) in the
+        #    same bounded write transaction. Also catches already-tagged `tool_trace` rows that
+        #    still have leftover derived rows while opening zero write transactions on clean DBs.
+        while last_rowid < max_rowid and _budget_available():
+            window_end = min(max_rowid, last_rowid + window_step)
+            with self._tx(False) as conn:
+                rows = conn.execute(
+                    f"""SELECT r.rowid AS _rowid, r.id, r.curation_tier
+                        FROM raw_events r NOT INDEXED
+                        WHERE r.rowid > ? AND r.rowid <= ?
+                          AND {mech_r}
+                          AND ({needs_work_sql})
+                        ORDER BY r.rowid ASC
+                        LIMIT ?""",
+                    (last_rowid, window_end, bsize),
+                ).fetchall()
+                if not rows:
+                    last_rowid = window_end
+                    if last_rowid < max_rowid:
+                        next_row = conn.execute(
+                            "SELECT rowid FROM raw_events WHERE rowid > ? ORDER BY rowid ASC LIMIT 1",
+                            (last_rowid,),
+                        ).fetchone()
+                        if next_row is None:
+                            last_rowid = max_rowid
+                        else:
+                            next_rid = int(next_row[0])
+                            if next_rid > last_rowid + 1:
+                                last_rowid = next_rid - 1
+                    continue
+
+            ids = [str(row["id"]) for row in rows]
+            untagged_ids = [
+                str(row["id"])
+                for row in rows
+                if str(row["curation_tier"] or "") not in protected_tiers
+            ]
+            batch_last_rowid = int(rows[-1]["_rowid"])
+            batch_sem_deleted = 0
+
+            with self._tx(True) as conn:
+                if untagged_ids:
+                    for start in range(0, len(untagged_ids), in_chunk_size):
+                        chunk = untagged_ids[start : start + in_chunk_size]
                         ph = ",".join("?" for _ in chunk)
                         cur = conn.execute(
-                            f"DELETE FROM relation_entities WHERE rowid IN ({ph})",
+                            f"""UPDATE raw_events
+                                SET curation_tier = 'tool_trace'
+                                WHERE id IN ({ph})
+                                  AND COALESCE(curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')""",
+                            chunk,
+                        )
+                        tagged_events += max(0, int(cur.rowcount or 0))
+
+                if has_rel:
+                    for start in range(0, len(ids), in_chunk_size):
+                        chunk = ids[start : start + in_chunk_size]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM relation_entities WHERE event_id IN ({ph})",
                             chunk,
                         )
                         deleted_relation_entities += max(0, int(cur.rowcount or 0))
-                batches_written += 1
-                _passive_wal_checkpoint()
-                if len(rowids) < bsize:
-                    break
-
-            # 2b. Purge derived `relation_edges`.
-            while _budget_available():
-                with self._tx(False) as conn:
-                    rowids = [
-                        int(r[0])
-                        for r in conn.execute(
-                            f"""SELECT rg.rowid FROM relation_edges rg
-                                JOIN raw_events r ON r.id = rg.evidence_raw_id
-                                WHERE {mech_r}
-                                LIMIT ?""",
-                            (bsize,),
-                        ).fetchall()
-                    ]
-                if not rowids:
-                    break
-                with self._tx(True) as conn:
-                    for start in range(0, len(rowids), 400):
-                        chunk = rowids[start : start + 400]
-                        ph = ",".join("?" for _ in chunk)
                         cur = conn.execute(
-                            f"DELETE FROM relation_edges WHERE rowid IN ({ph})",
+                            f"DELETE FROM relation_edges WHERE evidence_raw_id IN ({ph})",
                             chunk,
                         )
                         deleted_relation_edges += max(0, int(cur.rowcount or 0))
-                batches_written += 1
-                _passive_wal_checkpoint()
-                if len(rowids) < bsize:
-                    break
 
-        # 3. Purge derived `semantic_vectors`.
-        if has_sem:
-            while _budget_available():
-                with self._tx(False) as conn:
-                    rowids = [
-                        int(r[0])
-                        for r in conn.execute(
-                            f"""SELECT sv.rowid FROM semantic_vectors sv
-                                JOIN raw_events r ON r.id = sv.item_id
-                                WHERE sv.item_kind = 'raw' AND {mech_r}
-                                LIMIT ?""",
-                            (bsize,),
-                        ).fetchall()
-                    ]
-                if not rowids:
-                    break
-                batch_deleted = 0
-                with self._tx(True) as conn:
-                    for start in range(0, len(rowids), 400):
-                        chunk = rowids[start : start + 400]
+                if has_sem:
+                    for start in range(0, len(ids), in_chunk_size):
+                        chunk = ids[start : start + in_chunk_size]
                         ph = ",".join("?" for _ in chunk)
                         cur = conn.execute(
-                            f"DELETE FROM semantic_vectors WHERE rowid IN ({ph})",
+                            f"DELETE FROM semantic_vectors WHERE item_kind = 'raw' AND item_id IN ({ph})",
                             chunk,
                         )
-                        batch_deleted += max(0, int(cur.rowcount or 0))
-                deleted_semantic_vectors += batch_deleted
-                if batch_deleted:
-                    self._invalidate_semantic_cache()
-                batches_written += 1
-                _passive_wal_checkpoint()
-                if len(rowids) < bsize:
-                    break
+                        batch_sem_deleted += max(0, int(cur.rowcount or 0))
 
-        # 4. Optional derived `raw_fts` / `raw_chunks_fts` / `raw_fts_rowids` cleanup.
-        if prune_fts:
-            # 4a. Tracked FTS rows (O(1) by exact tracked rowid).
-            while _budget_available():
-                with self._tx(False) as conn:
-                    tracked = conn.execute(
-                        f"""SELECT m.raw_id, m.tbl, m.fts_rowid
-                            FROM raw_fts_rowids m
-                            JOIN raw_events r ON r.id = m.raw_id
-                            WHERE m.tbl IN ('raw_fts', 'raw_chunks_fts') AND {mech_r}
-                            LIMIT ?""",
-                        (bsize,),
-                    ).fetchall()
-                if not tracked:
-                    break
-                with self._tx(True) as conn:
-                    for trow in tracked:
-                        rid = str(trow["raw_id"])
-                        tbl = str(trow["tbl"])
-                        fts_rid = int(trow["fts_rowid"])
+                if prune_fts:
+                    tracked_rows: list[tuple[str, str, int]] = []
+                    for start in range(0, len(ids), in_chunk_size):
+                        chunk = ids[start : start + in_chunk_size]
+                        ph = ",".join("?" for _ in chunk)
+                        for trow in conn.execute(
+                            f"""SELECT raw_id, tbl, fts_rowid
+                                FROM raw_fts_rowids
+                                WHERE raw_id IN ({ph})
+                                  AND tbl IN ('raw_fts', 'raw_chunks_fts')""",
+                            chunk,
+                        ).fetchall():
+                            tracked_rows.append(
+                                (str(trow["raw_id"]), str(trow["tbl"]), int(trow["fts_rowid"]))
+                            )
+                    for rid, tbl, fts_rid in tracked_rows:
                         if tbl == "raw_fts":
                             cur = conn.execute(
                                 "DELETE FROM raw_fts WHERE rowid=? AND raw_id=?",
@@ -18349,12 +18349,16 @@ class HubStore:
                             "DELETE FROM raw_fts_rowids WHERE raw_id=? AND tbl=? AND fts_rowid=?",
                             (rid, tbl, fts_rid),
                         )
-                batches_written += 1
-                _passive_wal_checkpoint()
-                if len(tracked) < bsize:
-                    break
 
-            # 4b. Untracked legacy FTS rows containing tool_call/tool_result prefixes.
+            if batch_sem_deleted:
+                deleted_semantic_vectors += batch_sem_deleted
+                self._invalidate_semantic_cache()
+            batches_written += 1
+            _passive_wal_checkpoint()
+            last_rowid = batch_last_rowid if len(rows) == bsize else window_end
+
+        # 2. Optional untracked legacy FTS cleanup (pre-`raw_fts_rowids` rows) once keyset reaches `max_rowid`.
+        if prune_fts and last_rowid >= max_rowid:
             for tbl in fts_tables:
                 while _budget_available():
                     with self._tx(False) as conn:
@@ -18363,8 +18367,12 @@ class HubStore:
                                 FROM {tbl} f
                                 JOIN raw_events r ON r.id = f.raw_id
                                 WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM raw_fts_rowids m
+                                      WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                                  )
                                 LIMIT ?""",
-                            (bsize,),
+                            (tbl, bsize),
                         ).fetchall()
                     if not legacy:
                         break
@@ -18386,7 +18394,6 @@ class HubStore:
                     if len(legacy) < bsize:
                         break
 
-                # 4c. Rare untracked non-prefix mechanical rows (e.g., kind='tool_call' with custom text).
                 while _budget_available():
                     with self._tx(False) as conn:
                         nonprefix_hits = _find_nonprefix_fts_hits(conn, tbl, limit=bsize)
@@ -18408,72 +18415,67 @@ class HubStore:
                     if len(nonprefix_hits) < bsize:
                         break
 
-        def _has_remaining_work(conn: sqlite3.Connection) -> bool:
-            if (
-                conn.execute(
-                    f"""SELECT 1 FROM raw_events r
-                        WHERE {mech_r}
-                          AND COALESCE(r.curation_tier, '') NOT IN ('tool_trace', 'curated', 'manual', 'pinned')
-                        LIMIT 1"""
-                ).fetchone()
-                is not None
-            ):
-                return True
-            if has_rel and (
-                conn.execute(
-                    f"""SELECT 1 FROM relation_entities re
-                        JOIN raw_events r ON r.id = re.event_id
-                        WHERE {mech_r} LIMIT 1"""
-                ).fetchone()
-                is not None
-                or conn.execute(
-                    f"""SELECT 1 FROM relation_edges rg
-                        JOIN raw_events r ON r.id = rg.evidence_raw_id
-                        WHERE {mech_r} LIMIT 1"""
-                ).fetchone()
-                is not None
-            ):
-                return True
-            if (
-                has_sem
-                and conn.execute(
-                    f"""SELECT 1 FROM semantic_vectors sv
-                        JOIN raw_events r ON r.id = sv.item_id
-                        WHERE sv.item_kind = 'raw' AND {mech_r}
-                        LIMIT 1"""
-                ).fetchone()
-                is not None
-            ):
-                return True
-            if prune_fts:
+        def _has_remaining_untracked_fts(conn: sqlite3.Connection) -> bool:
+            for tbl in fts_tables:
                 if (
                     conn.execute(
-                        f"""SELECT 1 FROM raw_fts_rowids m
-                            JOIN raw_events r ON r.id = m.raw_id
-                            WHERE m.tbl IN ('raw_fts', 'raw_chunks_fts') AND {mech_r}
-                            LIMIT 1"""
+                        f"""SELECT 1 FROM {tbl} f
+                            JOIN raw_events r ON r.id = f.raw_id
+                            WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM raw_fts_rowids m
+                                  WHERE m.raw_id = f.raw_id AND m.tbl = ? AND m.fts_rowid = f.rowid
+                              )
+                            LIMIT 1""",
+                        (tbl,),
                     ).fetchone()
                     is not None
+                    or bool(_find_nonprefix_fts_hits(conn, tbl, limit=1))
                 ):
                     return True
-                for tbl in fts_tables:
-                    if (
-                        conn.execute(
-                            f"""SELECT 1 FROM {tbl} f
-                                JOIN raw_events r ON r.id = f.raw_id
-                                WHERE {tbl} MATCH 'tool_call OR tool_result' AND {mech_r}
-                                LIMIT 1"""
-                        ).fetchone()
-                        is not None
-                        or bool(_find_nonprefix_fts_hits(conn, tbl, limit=1))
-                    ):
-                        return True
             return False
 
         has_more = False
         if stopped_early:
-            with self._tx(False) as conn:
-                has_more = _has_remaining_work(conn)
+            deadline_hit = deadline is not None and time.monotonic() >= deadline
+            if last_rowid < max_rowid:
+                if deadline_hit:
+                    has_more = True
+                else:
+                    probe_end = min(max_rowid, last_rowid + window_step)
+                    with self._tx(False) as conn:
+                        found = conn.execute(
+                            f"""SELECT 1
+                                FROM raw_events r NOT INDEXED
+                                WHERE r.rowid > ? AND r.rowid <= ?
+                                  AND {mech_r}
+                                  AND ({needs_work_sql})
+                                LIMIT 1""",
+                            (last_rowid, probe_end),
+                        ).fetchone()
+                        if found is not None:
+                            has_more = True
+                        elif probe_end < max_rowid:
+                            last_rowid = probe_end
+                            next_row = conn.execute(
+                                "SELECT rowid FROM raw_events WHERE rowid > ? ORDER BY rowid ASC LIMIT 1",
+                                (last_rowid,),
+                            ).fetchone()
+                            if next_row is None:
+                                last_rowid = max_rowid
+                            else:
+                                next_rid = int(next_row[0])
+                                if next_rid > last_rowid + 1:
+                                    last_rowid = next_rid - 1
+                                has_more = True
+                        else:
+                            last_rowid = max_rowid
+            if not has_more and prune_fts:
+                if deadline_hit:
+                    has_more = True
+                else:
+                    with self._tx(False) as conn:
+                        has_more = _has_remaining_untracked_fts(conn)
 
         return {
             "dry_run": False,
@@ -18483,7 +18485,9 @@ class HubStore:
             "deleted_semantic_vectors": deleted_semantic_vectors,
             "deleted_fts_rows": deleted_fts_rows,
             "batches_written": batches_written,
+            "next_after_rowid": last_rowid,
             "has_more": has_more,
+            "done": not has_more,
             "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
         }
 
@@ -18591,12 +18595,16 @@ class HubStore:
         discovered: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         plugins_dir = self.data_dir / "plugins"
-        state_path = self.data_dir / "plugins_state.json"
         state_obj: dict[str, Any] | None = None
-        if state_path.is_file() and not state_path.is_symlink():
-            loaded, is_corrupt = read_json_dict_safe(state_path)
-            if not is_corrupt and isinstance(loaded, dict):
-                state_obj = loaded
+        for state_path in (
+            plugins_dir / "plugins_state.json",
+            self.data_dir / "plugins_state.json",
+        ):
+            if state_path.is_file() and not state_path.is_symlink():
+                loaded, is_corrupt = read_json_dict_safe(state_path)
+                if not is_corrupt and isinstance(loaded, dict):
+                    state_obj = loaded
+                    break
         enabled_map = state_obj.get("enabled") if isinstance(state_obj, dict) else None
         last_syncs = state_obj.get("last_syncs") if isinstance(state_obj, dict) else None
         last_runs = state_obj.get("last_runs") if isinstance(state_obj, dict) else None
@@ -18932,6 +18940,7 @@ class HubStore:
         sources_out: list[dict[str, Any]] = []
         by_source: dict[str, dict[str, Any]] = {}
         failing_plugins: list[dict[str, Any]] = []
+        transient_degraded_plugins: list[dict[str, Any]] = []
         starving_sources: list[dict[str, Any]] = []
         stale_sources: list[dict[str, Any]] = []
 
@@ -18988,6 +18997,35 @@ class HubStore:
             )
             fresh_at = max(last_ev_ms, last_success or 0)
 
+            last_sync_status = (
+                str(last_run.get("status") or ("ok" if last_sync_ok else "error")).strip().lower()
+                if last_run is not None
+                else ("ok" if last_sync_ok else "error")
+            )
+            raw_consec_deg = last_run.get("consecutive_degraded") if last_run is not None else None
+            has_consec_deg = raw_consec_deg is not None and not isinstance(raw_consec_deg, bool)
+            if has_consec_deg:
+                try:
+                    consecutive_degraded = max(0, int(raw_consec_deg))
+                except (TypeError, ValueError):
+                    has_consec_deg = False
+                    consecutive_degraded = 0
+            else:
+                consecutive_degraded = 0
+
+            raw_consec_fail = last_run.get("consecutive_failures") if last_run is not None else None
+            if raw_consec_fail is not None and not isinstance(raw_consec_fail, bool):
+                try:
+                    consecutive_failures = max(0, int(raw_consec_fail))
+                except (TypeError, ValueError):
+                    consecutive_failures = 0 if last_sync_ok else 1
+            elif last_sync_ok:
+                consecutive_failures = 0
+            elif has_consec_deg:
+                consecutive_failures = consecutive_degraded
+            else:
+                consecutive_failures = 1
+
             # Inspect persistent plugin daemon health (`plugin_state/<id>/daemon_health.json`)
             daemon_health_doc: dict[str, Any] | None = None
             if pl and enabled:
@@ -19001,11 +19039,25 @@ class HubStore:
             )
 
             # Staleness uses real last ingested event timestamp (`last_ev_ms`) for continuous
-            # builtins (3d) and narrative channels/plugins (7d) so silent-`ok` stalls cannot hide
-            # behind `last_success`; live_state/hybrid trackers retain 14d observation renewal.
+            # builtins (3d) and continuous narrative channels/plugins (7d) so silent-`ok` stalls
+            # cannot hide behind `last_success`. Low-cadence personal knowledge bases (`notes.*`)
+            # stay fresh when the backing connector reports a healthy sync (`last_sync_ok=True`
+            # with `last_success` within 7d) or fall back to 30d when no sync telemetry exists,
+            # while flagging stale immediately on failed or >7d-stale syncs. live_state/hybrid
+            # trackers retain 14d observation renewal.
             if src in self._HIGH_FREQ_STALE_SOURCES:
                 stale_threshold_days = self._HIGH_FREQ_STALE_DAYS
                 stale_ref_ms = last_ev_ms
+            elif src.startswith(self._KNOWLEDGE_BASE_STALE_PREFIXES) and cmode == "narrative":
+                if not last_run:
+                    stale_threshold_days = self._KNOWLEDGE_BASE_STALE_DAYS
+                    stale_ref_ms = last_ev_ms
+                elif last_sync_ok and last_success is not None:
+                    stale_threshold_days = self._NARRATIVE_STALE_DAYS
+                    stale_ref_ms = max(last_ev_ms, last_success)
+                else:
+                    stale_threshold_days = self._NARRATIVE_STALE_DAYS
+                    stale_ref_ms = last_ev_ms
             elif cmode == "narrative":
                 stale_threshold_days = self._NARRATIVE_STALE_DAYS
                 stale_ref_ms = last_ev_ms
@@ -19016,6 +19068,25 @@ class HubStore:
                 enabled
                 and last_ev_ms > 0
                 and (cur_ms - stale_ref_ms) > stale_threshold_days * 86_400_000
+            )
+
+            # Transient sync hysteresis: hard `error`/`timeout`/etc. and `daemon_degraded`
+            # penalize Ingestion immediately; isolated `status="degraded"` blips require
+            # `consecutive_degraded >= 2` (or missing legacy counter -> fail-closed).
+            is_transient_degraded = bool(
+                pl
+                and enabled
+                and not daemon_degraded
+                and not last_sync_ok
+                and last_sync_status == "degraded"
+                and has_consec_deg
+                and 1 <= consecutive_degraded < self._DEGRADED_SYNC_HYSTERESIS_COUNT
+                and 1 <= consecutive_failures < self._DEGRADED_SYNC_HYSTERESIS_COUNT
+            )
+            is_failing_plugin = bool(
+                pl
+                and enabled
+                and (daemon_degraded or (not last_sync_ok and not is_transient_degraded))
             )
 
             other_curated = any(c > 0 for s2, c in curated_by_src.items() if s2 != src)
@@ -19048,8 +19119,12 @@ class HubStore:
                 "recalled_count": rec_cnt,
                 "last_event_at_ms": last_ev_ms,
                 "last_sync_ok": last_sync_ok,
+                "last_sync_status": last_sync_status,
                 "last_sync_at_ms": last_sync_at,
                 "last_successful_sync_at_ms": last_success,
+                "consecutive_degraded": consecutive_degraded,
+                "consecutive_failures": consecutive_failures,
+                "transient_degraded": is_transient_degraded,
                 "daemon_status": daemon_status,
                 "daemon_degraded": daemon_degraded,
                 "daemon_error_code": daemon_error_code,
@@ -19059,8 +19134,10 @@ class HubStore:
             }
             sources_out.append(entry)
             by_source[src] = entry
-            if pl and enabled and (not last_sync_ok or daemon_degraded):
+            if is_failing_plugin:
                 failing_plugins.append(entry)
+            elif is_transient_degraded:
+                transient_degraded_plugins.append(entry)
             if starving:
                 starving_sources.append(entry)
             if is_stale:
@@ -19157,6 +19234,7 @@ class HubStore:
             else "等待沉淀首批可供 AI 召回的记忆"
         )
 
+        transient_degraded_sources = [tp["source"] for tp in transient_degraded_plugins]
         dimensions = {
             "ingestion": {
                 "key": "ingestion",
@@ -19170,6 +19248,7 @@ class HubStore:
                     "degraded_daemons": [
                         fp["source"] for fp in failing_plugins if fp.get("daemon_degraded")
                     ],
+                    "transient_degraded_plugins": transient_degraded_sources,
                     "total_events": total_raw,
                 },
             },
@@ -19338,5 +19417,6 @@ class HubStore:
             "sources": sources_out,
             "by_source": by_source,
             "live_active_count": live_total,
+            "transient_degraded_plugins": transient_degraded_sources,
             "alerts": alerts,
         }

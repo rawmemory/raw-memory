@@ -319,6 +319,7 @@ def test_fts_recovery_runbook_exists_and_procedure_repairs_duplicates_cleanly(tm
 
 
 def test_context_health_detects_stale_builtin_clipboard_and_silent_ok_obsidian(tmp_path: Path) -> None:
+    """Verify 3d high-freq staleness, 7d silent-OK stall on continuous narrative channels, and P1-1 idle KB freshness."""
     hub_dir = tmp_path / "hub_health_stale"
     store = HubStore(hub_dir)
     try:
@@ -341,16 +342,25 @@ def test_context_health_detects_stale_builtin_clipboard_and_silent_ok_obsidian(t
             t_start=now - 3_600_000,
             created_at_override=now - 3_600_000,
         )
-        # 3. Narrative plugin `notes.obsidian` frozen 11 days even though last_run says ok=True 5 min ago -> MUST report stale (>7d)
+        # 3. Continuous narrative plugin `im.demo` frozen 11 days even though last_run says ok=True 5 min ago -> MUST report stale (>7d)
+        _ingest(
+            store,
+            source="im.demo",
+            source_id="im-1",
+            text="Old IM message from 11 days ago",
+            t_start=now - 11 * DAY_MS,
+            created_at_override=now - 11 * DAY_MS,
+        )
+        # 4. Low-cadence personal knowledge base `notes.obsidian` untouched 11 days with healthy sync 5 min ago -> fresh under P1-1
         _ingest(
             store,
             source="notes.obsidian",
             source_id="obs-1",
-            text="Old Obsidian note from 11 days ago",
+            text="Idle Obsidian note from 11 days ago",
             t_start=now - 11 * DAY_MS,
             created_at_override=now - 11 * DAY_MS,
         )
-        # 4. Hybrid tracker `dev.github` with 16d-old event but successful sync 5 min ago -> NOT stale (live_state/hybrid contract)
+        # 5. Hybrid tracker `dev.github` with 16d-old event but successful sync 5 min ago -> NOT stale (live_state/hybrid contract)
         _ingest(
             store,
             source="dev.github",
@@ -361,6 +371,14 @@ def test_context_health_detects_stale_builtin_clipboard_and_silent_ok_obsidian(t
         )
 
         plugins = [
+            {
+                "id": "rawmemory-connector-demo-im",
+                "name": "社区聊天",
+                "source_namespace": "im.demo",
+                "consumption_mode": "narrative",
+                "enabled": True,
+                "last_run": {"at_ms": now - 300_000, "ok": True},
+            },
             {
                 "id": "rawmemory-connector-obsidian",
                 "name": "Obsidian 笔记",
@@ -382,15 +400,18 @@ def test_context_health_detects_stale_builtin_clipboard_and_silent_ok_obsidian(t
         health = store.get_context_health(plugins=plugins, now_ms=now)
         stale = health["dimensions"]["freshness"]["metrics"]["stale_sources"]
         assert "clipboard" in stale
-        assert "notes.obsidian" in stale
+        assert "im.demo" in stale
+        assert "notes.obsidian" not in stale
         assert "ai_chat" not in stale
         assert "dev.github" not in stale
         assert health["by_source"]["clipboard"]["stale"] is True
-        assert health["by_source"]["notes.obsidian"]["stale"] is True
+        assert health["by_source"]["im.demo"]["stale"] is True
+        assert health["by_source"]["notes.obsidian"]["stale"] is False
         assert health["by_source"]["ai_chat"]["stale"] is False
         assert health["dimensions"]["freshness"]["score"] == 70  # 100 - 2 * 15
         assert any(a["id"] == "stale:clipboard" for a in health["alerts"])
-        assert any(a["id"] == "stale:notes.obsidian" for a in health["alerts"])
+        assert any(a["id"] == "stale:im.demo" for a in health["alerts"])
+        assert not any(a["id"] == "stale:notes.obsidian" for a in health["alerts"])
 
         # Zero banned jargon in any summary or alert
         texts = [d["summary"] for d in health["dimensions"].values()] + [

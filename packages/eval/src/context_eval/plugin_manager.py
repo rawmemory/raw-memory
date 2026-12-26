@@ -849,20 +849,66 @@ class PluginManager:
             return desired_map[manifest.id]
         return bool(manifest.daemon.auto_start)
 
-    def _record_last_run(self, plugin_id: str, record: dict[str, Any]) -> None:
+    @staticmethod
+    def _nonneg_int(value: Any) -> int:
+        if isinstance(value, bool):
+            return 0
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    def _record_last_run(self, plugin_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        clean_record = dict(record)
         with self._state_lock:
             state = self._load_state()
             if state.get("_corrupt"):
-                return
-            state.setdefault("last_runs", {})[plugin_id] = record
-            if record.get("action") in DELIVERY_ACTION_IDS:
+                return clean_record
+            if clean_record.get("action") in DELIVERY_ACTION_IDS:
                 previous = state["last_syncs"].get(plugin_id)
                 previous = previous if isinstance(previous, dict) else {}
-                last_success = previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")
-                state["last_syncs"][plugin_id] = {
-                    **record, "last_success_at_ms": record.get("at_ms") if record.get("ok") else last_success,
+                rec_ok = bool(clean_record.get("ok"))
+                rec_status = str(
+                    clean_record.get("status") or ("ok" if rec_ok else "error")
+                ).strip().lower()
+                if "consecutive_failures" in previous:
+                    prev_failures = self._nonneg_int(previous.get("consecutive_failures"))
+                elif previous and not bool(previous.get("ok", True)):
+                    prev_failures = 1
+                else:
+                    prev_failures = 0
+                if "consecutive_degraded" in previous:
+                    prev_degraded = self._nonneg_int(previous.get("consecutive_degraded"))
+                elif (
+                    previous
+                    and not bool(previous.get("ok", True))
+                    and str(previous.get("status") or "").strip().lower() == "degraded"
+                ):
+                    prev_degraded = 1
+                else:
+                    prev_degraded = 0
+                if rec_ok:
+                    consecutive_failures = 0
+                    consecutive_degraded = 0
+                else:
+                    consecutive_failures = prev_failures + 1
+                    consecutive_degraded = (prev_degraded + 1) if rec_status == "degraded" else 0
+                last_success = (
+                    previous.get("at_ms") if previous.get("ok") else previous.get("last_success_at_ms")
+                )
+                enriched = {
+                    **clean_record,
+                    "last_success_at_ms": clean_record.get("at_ms") if rec_ok else last_success,
+                    "consecutive_failures": consecutive_failures,
+                    "consecutive_degraded": consecutive_degraded,
                 }
+                state.setdefault("last_runs", {})[plugin_id] = enriched
+                state["last_syncs"][plugin_id] = enriched
+                self._save_state(state)
+                return enriched
+            state.setdefault("last_runs", {})[plugin_id] = clean_record
             self._save_state(state)
+            return clean_record
 
     def _append_plugin_log(self, plugin_id: str, message: str) -> None:
         with contextlib.suppress(OSError):
@@ -1323,7 +1369,7 @@ class PluginManager:
                     "duration_ms": dur_ms,
                     "trigger": trigger,
                 }
-                self._record_last_run(plugin_id, last_run)
+                last_run = self._record_last_run(plugin_id, last_run)
                 self._append_plugin_log(
                     plugin_id,
                     f"action={action_id} trigger={trigger} status=timeout rc=124 dur={dur_ms}ms note={notes[0]}",
@@ -1358,7 +1404,7 @@ class PluginManager:
                     "duration_ms": dur_ms,
                     "trigger": trigger,
                 }
-                self._record_last_run(plugin_id, last_run)
+                last_run = self._record_last_run(plugin_id, last_run)
                 self._append_plugin_log(
                     plugin_id,
                     f"action={action_id} trigger={trigger} status=exec_error rc=127 dur={dur_ms}ms err={exc}",
@@ -1426,7 +1472,7 @@ class PluginManager:
                 "duration_ms": dur_ms,
                 "trigger": trigger,
             }
-            self._record_last_run(plugin_id, last_run)
+            last_run = self._record_last_run(plugin_id, last_run)
 
             log_parts = [
                 f"action={action_id}",
