@@ -1,7 +1,7 @@
 # Raw Memory — Unified Engineering & Release Makefile (inspired by yetone/magpie)
 # Run from repo root: `make check-all`, `make test-ui`, `make app`, `make deploy-local`
 
-.PHONY: lint shell-check test test-ui guard check-all wheel app app-install deploy-local ext-test edge-test clean-dist
+.PHONY: lint shell-check import-gate test test-ui guard check-all wheel app app-install deploy-local ext-test edge-test clean-dist
 
 WORKBENCH_JS := $(wildcard packages/eval/src/context_eval/workbench_assets/*.js)
 SIGN_IDENTITY ?= -
@@ -12,6 +12,9 @@ lint:
 
 shell-check:
 	bash -n scripts/*.sh native/RawMemoryApp/scripts/build_app.sh
+
+import-gate:
+	uv run python scripts/check_wheel_runtime_imports.py
 
 test:
 	uv run pytest -q
@@ -29,7 +32,7 @@ ext-test:
 edge-test:
 	cd packages/remote-mcp-edge && npm run check && npm test
 
-check-all: lint shell-check test-ui edge-test test
+check-all: lint shell-check import-gate test-ui edge-test test
 
 wheel:
 	rm -f dist/deliverables/python/*.whl dist/deliverables/python/*.whl.sha256
@@ -70,6 +73,14 @@ app-install:
 	    i=0; while [ "$$i" -lt 5 ] && pgrep -x RawMemoryApp >/dev/null 2>&1; do sleep 0.2; i=$$((i + 1)); done; \
 	  fi; \
 	fi; \
+	UID_NUM="$$(id -u)"; \
+	for label in app.rawmemory.workbench app.rawmemory.collectors; do \
+	  if launchctl print "gui/$$UID_NUM/$$label" >/dev/null 2>&1; then \
+	    echo "[app-install] Unloading LaunchAgent $$label before orphan check..."; \
+	    launchctl bootout "gui/$$UID_NUM/$$label" 2>/dev/null || true; \
+	    i=0; while [ "$$i" -lt 15 ] && launchctl print "gui/$$UID_NUM/$$label" >/dev/null 2>&1; do sleep 0.2; i=$$((i + 1)); done; \
+	  fi; \
+	done; \
 	DATA_DIR="$${CONTEXT_HUB_DATA_DIR:-$$HOME/.local/share/context-hub-v2}"; \
 	case "$$DATA_DIR" in "~/"*) DATA_DIR="$$HOME/$${DATA_DIR#~/}" ;; esac; \
 	DATA_DIR="$${DATA_DIR%/}"; \

@@ -14,6 +14,18 @@ BUILD_NUM="${RAW_MEMORY_BUILD_NUM:-5009}"
 OUT_DIR="${RAW_MEMORY_APP_OUT_DIR:-${REPO_ROOT}/dist/deliverables/macos-app}"
 MAKE_DMG=0
 STANDALONE=0
+ICONSET_PARENT=""
+STAGE_DIR=""
+
+cleanup_tmp_dirs() {
+  if [[ -n "${ICONSET_PARENT}" && -d "${ICONSET_PARENT}" ]]; then
+    rm -rf "${ICONSET_PARENT}"
+  fi
+  if [[ -n "${STAGE_DIR}" && -d "${STAGE_DIR}" ]]; then
+    rm -rf "${STAGE_DIR}"
+  fi
+}
+trap cleanup_tmp_dirs EXIT INT TERM
 
 for arg in "$@"; do
   case "$arg" in
@@ -56,7 +68,8 @@ chmod 755 "${MACOS_DIR}/${EXECUTABLE_NAME}"
 BRAND_DIR="${REPO_ROOT}/assets/brand"
 ICON_SRC="${BRAND_DIR}/raw-memory-macos-1024.png"
 if [[ -f "${ICON_SRC}" ]]; then
-  ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
+  ICONSET_PARENT="$(mktemp -d)"
+  ICONSET_TMP="${ICONSET_PARENT}/AppIcon.iconset"
   mkdir -p "${ICONSET_TMP}"
   for sz in 16 32 128 256 512; do
     sips -z "${sz}" "${sz}" "${ICON_SRC}" --out "${ICONSET_TMP}/icon_${sz}x${sz}.png" >/dev/null
@@ -64,7 +77,8 @@ if [[ -f "${ICON_SRC}" ]]; then
     sips -z "${sz2}" "${sz2}" "${ICON_SRC}" --out "${ICONSET_TMP}/icon_${sz}x${sz}@2x.png" >/dev/null
   done
   iconutil -c icns "${ICONSET_TMP}" -o "${RES_DIR}/AppIcon.icns"
-  rm -rf "$(dirname "${ICONSET_TMP}")"
+  rm -rf "${ICONSET_PARENT}"
+  ICONSET_PARENT=""
 fi
 
 # Copy menu bar template icons
@@ -185,6 +199,7 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
   rm -f "${DMG_PATH}"
   hdiutil create -volname "${APP_NAME}" -srcfolder "${STAGE_DIR}" -ov -format UDZO "${DMG_PATH}" >/dev/null
   rm -rf "${STAGE_DIR}"
+  STAGE_DIR=""
   shasum -a 256 "${DMG_PATH}" | awk '{print $1 "  '"${DMG_NAME}"'"}' > "${DMG_PATH}.sha256"
   echo "[RawMemoryApp] Packaged DMG: ${DMG_PATH}"
 fi

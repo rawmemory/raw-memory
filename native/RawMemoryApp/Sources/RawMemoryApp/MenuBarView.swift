@@ -142,7 +142,7 @@ struct MenuBarView: View {
         if (state.pulse.loaded && !state.pulse.agents.binaryReady)
             || state.pulse.resources.level == "elevated"
             || stoppedDaemonsCount > 0
-            || (state.isAppOwnedEngine && !state.collectorProcessRunning)
+            || (state.isAppOwnedEngine && state.collectionEnabled && !state.collectorProcessRunning)
             || (state.pulse.vault.initialized && !state.isVaultApprovalWatcherActive)
         {
             return palette.amber
@@ -171,6 +171,9 @@ struct MenuBarView: View {
         if state.isSyncing {
             return "正在同步基础来源…"
         }
+        if state.isStandaloneCollectionPaused {
+            return "运行健康 · 仅按需使用"
+        }
         if state.pulse.loaded {
             return state.pulse.todayTotal > 0
                 ? "运行健康 · 今日 +\(state.pulse.todayTotal.formatted()) 条"
@@ -182,6 +185,7 @@ struct MenuBarView: View {
     private var channelSummaryBadge: (text: String, color: Color) {
         if !state.engineOnline { return ("离线", palette.danger) }
         if state.isPrivacyPaused { return ("已暂停", palette.amber) }
+        if state.isStandaloneCollectionPaused { return ("仅按需使用", palette.inkSecondary) }
         if stoppedDaemonsCount > 0 { return ("\(stoppedDaemonsCount) 守护已停", palette.amber) }
         if state.isAppOwnedEngine && !state.collectorProcessRunning { return ("采集器恢复中", palette.amber) }
         return ("全部正常", palette.emerald)
@@ -200,6 +204,12 @@ struct MenuBarView: View {
     private func channelHealthMeta(for ch: PulseChannelItem) -> (tag: String, dot: Color) {
         if !state.engineOnline { return ("离线", palette.danger) }
         if state.isPrivacyPaused { return ("已暂停", palette.amber) }
+        if state.isStandaloneCollectionPaused {
+            if ch.source == "browser", state.pulse.mv3Connected {
+                return ("MV3 已连", palette.emerald)
+            }
+            return ("仅按需使用", palette.inkMuted)
+        }
         switch ch.source {
         case "window":
             return ("原生守护", palette.emerald)
@@ -1018,7 +1028,7 @@ struct MenuBarView: View {
                 ) {
                     state.restartEngineNow()
                 }
-            } else if missingPermissionCount > 0 {
+            } else if !state.isStandaloneCollectionPaused && missingPermissionCount > 0 {
                 NoticeBannerRow(
                     dotColor: palette.amber,
                     message: "有 \(missingPermissionCount) 项可选系统权限待开启",
@@ -1053,11 +1063,13 @@ struct MenuBarView: View {
 
             HStack(spacing: 8) {
                 Menu {
-                    Toggle("登录时自动启动", isOn: Binding(
-                        get: { state.launchAtLogin },
-                        set: { state.toggleLaunchAtLogin($0) }
-                    ))
-                    Divider()
+                    if !EngineManager.isStandalone {
+                        Toggle("登录时自动启动", isOn: Binding(
+                            get: { state.launchAtLogin },
+                            set: { state.toggleLaunchAtLogin($0) }
+                        ))
+                        Divider()
+                    }
                     Button("接入 Agent (MCP)") { openWorkbench(route: "agents") }
                     Button("加密资料库 (Vault)") { openWorkbench(route: "vault") }
                     Button("连接器市场") { openWorkbench(route: "plugins") }
