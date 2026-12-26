@@ -19,9 +19,21 @@ PRINT_STDOUT=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
-    --out) OUT_PATH="$2"; shift 2 ;;
+    --data-dir)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; exit 1; }
+      DATA_DIR="$2"
+      shift 2
+      ;;
+    --port)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; exit 1; }
+      PORT="$2"
+      shift 2
+      ;;
+    --out)
+      [ $# -ge 2 ] || { echo "[error] Option $1 requires a value" >&2; exit 1; }
+      OUT_PATH="$2"
+      shift 2
+      ;;
     --no-copy) NO_COPY=1; shift ;;
     --stdout) PRINT_STDOUT=1; shift ;;
     -h|--help)
@@ -62,6 +74,7 @@ if [ -z "$OUT_PATH" ]; then
 fi
 
 "$PY_BIN" - "$DATA_DIR" "$PORT" "$OUT_PATH" <<'PYEOF'
+import errno
 import importlib.metadata
 import json
 import os
@@ -69,6 +82,7 @@ import platform
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -82,12 +96,17 @@ out_path = Path(sys.argv[3])
 home_str = str(Path.home())
 user_name = Path.home().name
 
+MAX_LOG_READ_BYTES = 64 * 1024
+
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 _-]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 _-]{0,40}PRIVATE KEY(?: BLOCK)?-----")
+
 REDACT_PATTERNS = [
     (re.compile(re.escape(home_str)), "/Users/<USER>"),
     (re.compile(r"/Users/[^/\s\"':]+"), "/Users/<USER>"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<REDACTED_EMAIL>"),
     (re.compile(r"\b(?:(?:sk|pk|rk|ak)[-_][A-Za-z0-9_\-]{12,}|(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|xoxr|AIza|lin_api)[A-Za-z0-9_\-]{10,})\b"), "<REDACTED_TOKEN>"),
-    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"']+"), r"\1<REDACTED_TOKEN>"),
+    (re.compile(r"(?i)((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token|apikey)\s+)[^\s\"',;]+"), r"\1<REDACTED_TOKEN>"),
     (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|cookie|session[_-]?id)\s*[:=]\s*)[^\s&\"',;]+"), r"\1<REDACTED_SECRET>"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "<REDACTED_PHONE>"),
     (re.compile(r"(?<!\d)(?!127\.0\.0\.1\b)(?!0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}(?!\d)"), "<REDACTED_IP>"),
@@ -97,8 +116,34 @@ if user_name and len(user_name) >= 3:
     REDACT_PATTERNS.append((re.compile(r"(?<![A-Za-z0-9])" + re.escape(user_name) + r"(?![A-Za-z0-9])", re.IGNORECASE), "<USER>"))
 
 
+def scrub_private_key_blocks(text: str) -> str:
+    """Linear O(N) single-pass redaction of PEM/PGP private key blocks (including truncated heads/tails)."""
+    if "PRIVATE KEY" not in text:
+        return text
+    out = []
+    pos = 0
+    first_begin = _PEM_BEGIN_RE.search(text)
+    first_end = _PEM_END_RE.search(text)
+    # Fail closed if a tail-seek cut mid-key so an END marker appears before any BEGIN marker.
+    if first_end is not None and (first_begin is None or first_end.start() < first_begin.start()):
+        out.append("<REDACTED_PRIVATE_KEY>")
+        pos = first_end.end()
+    while True:
+        m_begin = _PEM_BEGIN_RE.search(text, pos)
+        if m_begin is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m_begin.start()])
+        m_end = _PEM_END_RE.search(text, m_begin.end())
+        out.append("<REDACTED_PRIVATE_KEY>")
+        if m_end is None:
+            break
+        pos = m_end.end()
+    return "".join(out)
+
+
 def scrub(text: str) -> str:
-    s = str(text)
+    s = scrub_private_key_blocks(str(text))
     for pat, repl in REDACT_PATTERNS:
         s = pat.sub(repl, s)
     return s
@@ -160,13 +205,57 @@ def inspect_app(app_name: str):
     return results
 
 
-def tail_scrubbed(path: Path, max_lines: int = 35):
-    if not path.is_file():
-        return ["(log file not present)"]
+def _read_tail_bounded(path: Path, max_bytes: int = MAX_LOG_READ_BYTES):
+    """Read at most the trailing `max_bytes` of a regular non-symlink log file using O_RDONLY | O_NOFOLLOW."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
-        out = []
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None, "(log file not present)"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "(refused symlink log file)"
+        return None, f"(unreadable: {scrub(str(exc))})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "(refused non-regular log file)"
+        truncated = False
+        if st.st_size > max_bytes:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            truncated = True
+        chunks = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(8192, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except Exception as exc:
+        return None, f"(unreadable: {scrub(str(exc))})"
+    finally:
+        os.close(fd)
+    text = raw.decode("utf-8", errors="replace")
+    if truncated:
+        nl = text.find("\n")
+        if nl != -1:
+            text = text[nl + 1 :]
+    return text, None
+
+
+def tail_scrubbed(path: Path, max_lines: int = 35):
+    text, err = _read_tail_bounded(path, max_bytes=MAX_LOG_READ_BYTES)
+    if err is not None:
+        return [err]
+    try:
         is_jsonl = path.name.endswith(".jsonl")
+        if not is_jsonl:
+            # Redact multi-line PEM/PGP private key blocks BEFORE splitting into lines.
+            text = scrub_private_key_blocks(text)
+        lines = text.splitlines()[-max_lines:]
+        out = []
         for line in lines:
             s = line.strip()
             if not s:
@@ -180,7 +269,8 @@ def tail_scrubbed(path: Path, max_lines: int = 35):
                         s = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
                 except Exception:
                     pass
-            out.append(scrub(s[:800] if is_jsonl else s[:400]))
+            scrubbed = scrub(s)
+            out.append(scrubbed[:800] if is_jsonl else scrubbed[:400])
         return out or ["(empty)"]
     except Exception as exc:
         return [f"(unreadable: {scrub(str(exc))})"]

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import zipfile
 from pathlib import Path
@@ -265,10 +266,11 @@ def test_parallel_install_fails_before_moving_current_runtime(tmp_path):
     root = _fixture(tmp_path)
     lock = root / "data/.rawmemory-install.lock"
     lock.mkdir()
-    (lock / "pid").write_text("123")
+    live_pid = str(os.getpid())
+    (lock / "pid").write_text(live_pid)
     result = _run(root)
     assert result.returncode
-    assert (lock / "pid").read_text() == "123"
+    assert (lock / "pid").read_text() == live_pid
     assert not (root / "calls").exists()
     _assert_unchanged(root)
 

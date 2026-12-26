@@ -63,9 +63,17 @@ def test_owner_only_and_fixed_scope(personal, monkeypatch):
         {"X-Raw-Memory-Workbench": "unknown"},
         {"Authorization": "Bearer fixture"},
         {"sec-fetch-site": "cross-site"},
-        {"Content-Type": "text/plain"},
+        {"Content-Type": "application/xml"},
     ):
         assert client.post(ENDPOINT, headers=header, json=body).status_code == 403
+    assert (
+        client.post(
+            ENDPOINT,
+            headers={"Content-Type": "text/plain"},
+            json=body,
+        ).status_code
+        == 415
+    )
     assert client.get(ENDPOINT).status_code == 405
     for invalid in (
         {},

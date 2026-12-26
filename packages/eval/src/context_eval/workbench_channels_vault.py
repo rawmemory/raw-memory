@@ -372,7 +372,7 @@ class AppUpdateDismissIn(BaseModel):
 
 class PluginUploadIn(BaseModel):
     filename: str = Field(..., min_length=1, max_length=200)
-    content_b64: str = Field(..., min_length=1)
+    content_b64: str = Field(..., min_length=1, max_length=67_108_864)
     expected_sha256: str | None = Field(default=None, max_length=128)
 
 
