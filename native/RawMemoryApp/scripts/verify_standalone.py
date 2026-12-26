@@ -180,6 +180,27 @@ with tempfile.TemporaryDirectory(dir=".") as folder:
     assert len(events) == 1 and events[0].content["text"] == "Unit example"
 """)
     print("Bundled Codex archive decoder passed without shell tools")
+    # A previously installed CLI may still be present in a real Hub. Verify
+    # new opt-in bindings, including a real stdio handshake, inside a disposable
+    # library. The old executable must never be selected or overwritten.
+    invoke(bin_dir / "python3.12", "-IB", "-c", r"""
+import shlex, sys, tempfile
+from pathlib import Path
+from context_eval import agent_connect
+with tempfile.TemporaryDirectory(dir=".") as folder:
+    root = Path(folder).absolute()
+    app_cli = Path(sys.prefix) / "bin/raw-memory"
+    stale = root / "runtime/bin/raw-memory"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("#!/bin/sh\nexit 75\n")
+    stale.chmod(0o700)
+    assert agent_connect.build_mcp_server_entry(root)["command"] == str(app_cli)
+    hook = shlex.split(agent_connect.build_hook_command(root, "claude"))
+    assert hook[:4] == [str(app_cli), "--data-dir", str(root), "hook-context"]
+    assert agent_connect.test_mcp_stdio_handshake(root, timeout_s=15)["ok"]
+    assert stale.read_text() == "#!/bin/sh\nexit 75\n"
+""")
+    print("Bundled MCP handshake and hook selected the app over a previous installation")
     invoke(*setup, "sample")
     check(not any(home.iterdir()), "Sample modified the user's home")
     invoke(*setup, "connect-codex")

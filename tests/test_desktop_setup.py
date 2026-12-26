@@ -122,6 +122,35 @@ def test_standalone_codex_skill_rewrites_bundled_runtime_commands(tmp_path, monk
     assert shlex.split(line) == [str(cli), "recall", "<query>", "--budget", "600"]
 
 
+def test_standalone_mcp_and_hook_use_the_same_app_even_with_an_older_hub(tmp_path, monkeypatch):
+    from context_eval import agent_connect as ac
+
+    runtime = tmp_path / "New user's App.app" / "Contents/Resources/runtime"
+    data = tmp_path / "prior library"
+    old = data / "runtime/bin/raw-memory"
+    new = runtime / "bin/raw-memory"
+    for cli in (old, new):
+        cli.parent.mkdir(parents=True)
+        cli.write_text("#!/bin/sh\nexit 71\n")
+        cli.chmod(0o700)
+    (runtime / ".raw-memory-bundled").write_text("1\n")
+    monkeypatch.setenv("PATH", str(old.parent))
+    assert ac.resolve_mcp_command(data)[0] == str(old)
+    monkeypatch.setattr(setup.sys, "prefix", str(runtime))
+    assert ac.resolve_mcp_command(data)[0] == str(new)
+    assert ac.build_mcp_server_entry(data)["command"] == str(new)
+    assert ac.build_opencode_mcp_entry(data)["command"][0] == str(new)
+    args = shlex.split(ac.build_hook_command(data, "claude"))
+    assert args[:4] == [str(new), "--data-dir", str(data), "hook-context"]
+    assert old.read_text() == "#!/bin/sh\nexit 71\n"
+    new.unlink()
+    with pytest.raises(ValueError):
+        ac.resolve_mcp_command(data)
+    new.symlink_to(old)
+    with pytest.raises(ValueError):
+        ac.resolve_mcp_command(data)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_manual_workbench_has_no_automatic_schedulers(tmp_path, monkeypatch, enabled):
     import uvicorn

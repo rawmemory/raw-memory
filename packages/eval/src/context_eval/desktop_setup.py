@@ -27,7 +27,8 @@ def _app_runtime_bin() -> Path | None:
     ):
         return None
     cli = root / "bin" / "raw-memory"
-    if not cli.is_file() or not os.access(cli, os.X_OK):
+    if (root.is_symlink() or (root / ".raw-memory-bundled").is_symlink() or cli.parent.is_symlink()
+            or cli.is_symlink() or not cli.is_file() or not os.access(cli, os.X_OK)):
         raise ValueError("应用内的 Raw Memory 命令不可用，请重新安装完整的应用。")
     return cli.parent
 

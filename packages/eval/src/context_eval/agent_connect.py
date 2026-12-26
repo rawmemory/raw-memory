@@ -409,6 +409,14 @@ Use this skill when the user asks to report a Raw Memory bug/UX issue/feature re
 
 def _resolve_cli_base(data_dir: Path) -> tuple[str, list[str], bool]:
     """Return `(executable, base_args, ready)` preferring the TCC-safe isolated runtime binary."""
+    from .desktop_setup import _app_runtime_bin
+
+    # Standalone installs can share a data directory with an older, external
+    # runtime. Use the same marked interpreter and wrapper as the CLI Skill.
+    # Looking up a command never writes or upgrades any existing binding.
+    bundled = _app_runtime_bin()
+    if bundled is not None:
+        return str(bundled / "raw-memory"), [], True
     root = Path(data_dir).expanduser()
     candidates = [
         root / "runtime" / "bin" / "raw-memory",
