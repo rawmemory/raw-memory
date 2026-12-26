@@ -149,6 +149,27 @@ def test_replaying_a_legacy_note_does_not_create_a_deletion_receipt(tmp_path, fa
     assert client.post("/api/v2/events/revoke", json=body).json()["deleted"]
 
 
+@pytest.mark.parametrize("factory", [create_app, create_workbench_app])
+def test_timed_out_clip_cancel_only_suppresses_the_same_pending_delivery(tmp_path, factory):
+    client = TestClient(factory(tmp_path))
+    auth = {**_ORIGIN, "X-RawMemory-Revoke-Token": "34" * 32}
+    other = {**_ORIGIN, "X-RawMemory-Revoke-Token": "75" * 32}
+    batch, revoke = "/api/v2/events/batch", "/api/v2/events/revoke"
+    first, second = _note(), _note(n=2)
+    for note in (first, second):
+        body = {"source": "browser", "connector": "browser-mv3", "source_id": note["provenance"]["source_id"]}
+        # A cancellation before arrival isn't a deletion confirmation.
+        assert client.post(revoke, json=body, headers=auth).status_code == 403
+    response = client.post(batch, json={"events": [first]}, headers=auth).json()
+    assert response["deleted_skipped"] == 1 and response["created"] == 0
+    hub = HubStore(tmp_path)
+    assert not hub.list_raw(agent=False) and not list(hub.raw_log.iter_events())
+    # An unrelated record or a different installation must not be censored.
+    assert client.post(batch, json={"events": [second]}, headers=other).json()["created"] == 1
+    assert client.post(batch, json={"events": [_note(n=3)]}, headers=auth).json()["created"] == 1
+    assert len(hub.list_raw(agent=False)) == 2
+
+
 def test_note_domain_policy_and_batch_preflight(tmp_path):
     with closing(HubStore(tmp_path)) as store, TestClient(create_app(tmp_path)) as client:
         cfg = tmp_path / "browser_config.json"

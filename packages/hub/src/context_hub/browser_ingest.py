@@ -152,6 +152,19 @@ def undo_binding(origin: str, token: str | None) -> str | None:
     return hashlib.sha256(f"browser-undo-v1\0{origin}\0{token}".encode("ascii")).hexdigest()
 
 
+REVERSIBLE_KINDS = ("excerpt", "page_pin", "content_note")
+
+
+def pending_undo_key(binding: str, source_id: str) -> str | None:
+    """Identify one in-flight, versioned action without retaining URLs or a reusable credential."""
+    visit, sep, suffix = source_id.partition("#")
+    if not sep or not visit.startswith("mv3:") or not _TOKEN.fullmatch(visit[4:]):
+        return None
+    if not any(re.fullmatch(_SUFFIX[kind], "#" + suffix, re.ASCII) for kind in REVERSIBLE_KINDS):
+        return None
+    return hashlib.sha256(f"{binding}\0{source_id}".encode("ascii")).hexdigest()
+
+
 def _observation_access(ev: RawEventIn) -> Privacy:
     # The new companion records the grant at capture, before any offline
     # queueing. Preserve explicit restrictions and pre-upgrade observations.

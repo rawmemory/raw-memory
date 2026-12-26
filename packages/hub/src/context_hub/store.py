@@ -282,6 +282,11 @@ CREATE TABLE IF NOT EXISTS browser_undo_receipts (
     raw_id TEXT PRIMARY KEY REFERENCES raw_events(id) ON DELETE CASCADE,
     binding TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS browser_undo_pending (
+    action_key TEXT PRIMARY KEY,
+    requested_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_browser_undo_age ON browser_undo_pending(requested_at);
 -- Preserve transport identities of replaced audio even after soft deletion.
 CREATE TABLE IF NOT EXISTS voice_private_windows (
     source_id TEXT COLLATE NOCASE NOT NULL,
@@ -2654,6 +2659,12 @@ class HubStore:
                     raise HubStoreError("Source record was deleted", 410)
             if existing is None and replay_guards.deleted(conn, event):
                 raise HubStoreError("Source record was deleted", 410)
+            if write_l0 and mv3 and _browser_undo and existing is None:
+                key = browser_ingest.pending_undo_key(_browser_undo, prov["source_id"])
+                if key and conn.execute(
+                    "SELECT 1 FROM browser_undo_pending WHERE action_key=?", (key,)
+                ).fetchone():
+                    raise HubStoreError("Browser capture was cancelled before arrival", 410)
             if self._index_repair and existing is not None:
                 raise HubStoreError("Index repair cannot replace existing evidence", 409)
             if model.id is not None and (existing is None or existing["id"] != event["id"]):
@@ -3226,7 +3237,7 @@ class HubStore:
                 ),
             )
             if (write_l0 and _browser_undo and event["source"] == "browser" and prov["connector"] == "browser-mv3"
-                    and event["kind"] in {"excerpt", "page_pin", "content_note"}):
+                    and event["kind"] in browser_ingest.REVERSIBLE_KINDS):
                 conn.execute(
                     "INSERT INTO browser_undo_receipts(raw_id,binding) VALUES (?,?)",
                     (event["id"], _browser_undo),
@@ -4702,12 +4713,25 @@ class HubStore:
         key = masked_identity(sanitize_browser_source_id(source_id))
         with self._tx(True) as conn:
             row = conn.execute(
-                """SELECT r.id,r.deleted,u.binding FROM raw_events r JOIN browser_undo_receipts u ON u.raw_id=r.id
+                """SELECT r.id,r.deleted,u.binding FROM raw_events r LEFT JOIN browser_undo_receipts u ON u.raw_id=r.id
                    WHERE r.source='browser' AND r.connector='browser-mv3' AND r.source_id=?
                    AND r.kind IN ('excerpt','page_pin','content_note')""",
                 (key,),
             ).fetchone()
-            if not row or not hmac.compare_digest(row["binding"], binding):
+            if not row:
+                # A timed-out POST may still be in transit. Remember only
+                # the matching install/action pair, never an owner tombstone.
+                # This is not a deletion receipt. No other sender is affected.
+                pending = browser_ingest.pending_undo_key(binding, key)
+                if pending:
+                    now = now_ms()
+                    conn.execute("DELETE FROM browser_undo_pending WHERE requested_at<?", (now - 7 * 86_400_000,))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO browser_undo_pending(action_key, requested_at) VALUES (?,?)",
+                        (pending, now),
+                    )
+                return None
+            if not row["binding"] or not hmac.compare_digest(row["binding"], binding):
                 return None
             if not row["deleted"]:
                 self._soft_delete_raw_ids_in_tx(conn, [row["id"]], now=now_ms())
