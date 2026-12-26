@@ -41,6 +41,7 @@ from .anchors import (
 )
 from .atomic_io import atomic_write_json, read_json_dict_safe
 from .audio_narrative import classify_ambient_media_signal
+from .bilingual import bilingual_concept_ids
 from .blob_store import (
     FTS_CHUNK_SIZE,
     INLINE_BODY_LIMIT,
@@ -162,7 +163,7 @@ from .tool_signal import (
     mechanical_ai_tool_sql,
     query_targets_tool_trace,
 )
-from .voice_calendar import date_conflicts
+from .voice_calendar import MemoryDateClaim, date_conflicts
 from .voice_quality import RECORDING_TRANSPORTS, capture_score, coverage_by_windows, covered
 
 _current_now_ms = now_ms
@@ -7792,6 +7793,8 @@ class HubStore:
         if agent or for_index:
             where.append("privacy_tier != 'local_only'")
             where.append(evidence_sql("decision", for_index=for_index))
+            where.append("valid_at <= ?")
+            params.append(now_ms())
         if project:
             where.append("project = ?")
             params.append(project)
@@ -8163,7 +8166,7 @@ class HubStore:
                 if any(t.strip().casefold() == "tentative" for t in item.tags)
                 for ref in item.evidence_ids
             }
-            held.update(date_conflicts(conn, ((m.evidence_ids, m.title, m.body) for m in model.memories)))
+            held.update(date_conflicts(conn, map(MemoryDateClaim.from_memory, model.memories)))
             if notes:
                 for memory in model.memories:
                     held.update(unconfirmed_words(notes, memory.evidence_ids, memory.body))
@@ -8847,7 +8850,7 @@ class HubStore:
                     raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
                 if unconfirmed_words(spoken_notes(conn, refs), model.evidence_ids, model.body):
                     raise HubStoreError("Voice memory must match the reviewed utterance", 409)
-                if date_conflicts(conn, [(model.evidence_ids, model.title, model.body)]):
+                if date_conflicts(conn, [MemoryDateClaim.from_memory(model)]):
                     raise HubStoreError("Memory date is not supported by the recording", 409)
             mem_id = self._save_memory_tx(
                 conn,
@@ -16429,6 +16432,8 @@ class HubStore:
                 )
             )
 
+        # Give decisions and durable memories the same bounded citation space.
+        citation_cap = 4
         for d in stable_decisions_src:
             item = {
                 "id": d["id"],
@@ -16437,7 +16442,7 @@ class HubStore:
                 "statement": d["statement"],
                 "authority": d["authority"],
                 "valid_at": d["valid_at"],
-                "evidence_ids": d.get("evidence_ids", [])[:4],
+                "evidence_ids": d.get("evidence_ids", [])[:citation_cap],
                 "workbench_url": f"{base}/#/projects/{d['project']}",
             }
             line = (
@@ -16457,7 +16462,7 @@ class HubStore:
                 "procedural": bool(m.get("procedural")),
                 "title": m["title"],
                 "body": m["body"][:360],
-                "evidence_ids": m.get("evidence_ids", [])[:3],
+                "evidence_ids": m.get("evidence_ids", [])[:citation_cap],
             }
             scope = item["project"] or "global"
             label = "procedural:" if item["procedural"] else ""
@@ -17161,59 +17166,6 @@ class HubStore:
         )
         return result
 
-    # Zero-dependency bilingual (EN <-> ZH) concept bridge for small active L3 sets
-    # (`memories` + `decisions`). Breaks zero-literal-overlap preference/decision recall
-    # ceilings in <1ms without requiring heavy ONNX downloads. Strictly platform-neutral.
-    _BILINGUAL_CONCEPT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("auth_grant", ("authorize", "authorization", "auth", "approval", "approve", "grant", "permission", "consent", "allow", "授权", "审批", "许可", "放行", "同意")),
-        ("credential_secret", ("password", "passwords", "credential", "credentials", "secret", "secrets", "passphrase", "apikey", "api key", "token", "vault", "密码", "口令", "凭据", "凭证", "密钥", "资料库", "保险库")),
-        ("popup_interrupt", ("popup", "popups", "modal", "dialog", "prompt", "interrupt", "interruption", "confirm", "confirmation", "弹窗", "弹框", "确认框", "打断", "中断", "静默", "无感")),
-        ("biometric", ("biometric", "fingerprint", "touchid", "touch id", "faceid", "unlock", "指纹", "生物", "解锁", "触控")),
-        ("natural_language", ("natural", "conversation", "conversational", "speak", "intent", "declare", "自然语言", "对话", "直接说", "说话", "声明", "意图", "口述")),
-        ("share_card", ("share", "sharing", "card", "cards", "poster", "export", "分享", "卡片", "海报", "导出")),
-        ("aspect_ratio", ("ratio", "aspect", "proportion", "dimension", "size", "layout", "vertical", "portrait", "9:16", "比例", "长宽比", "尺寸", "排版", "布局", "竖版")),
-        ("mobile_device", ("mobile", "phone", "iphone", "ios", "android", "watch", "wearable", "手机", "移动端", "手表", "穿戴")),
-        ("screenshot_shortcut", ("screenshot", "capture", "screen", "shortcut", "shortcuts", "hotkey", "button", "截图", "截屏", "快捷指令", "快捷键", "侧边", "双击")),
-        ("schedule_periodic", ("schedule", "scheduled", "cron", "daily", "nightly", "periodic", "sleep", "timer", "auto", "automatic", "定时", "每日", "每天", "周期", "夜间", "睡眠", "自动")),
-        ("memory_curation", ("memory", "memories", "curate", "curation", "consolidate", "dream", "autodream", "distill", "summarize", "记忆", "整理", "沉淀", "汇总", "归纳", "蒸馏")),
-        ("audio_transcript", ("audio", "voice", "record", "recording", "transcript", "transcribe", "asr", "speech", "语音", "录音", "转写", "逐字稿", "音频")),
-        ("speaker_id", ("speaker", "diarization", "voiceprint", "multi-factor", "说话人", "声纹", "识别", "区分")),
-        ("test_verify", ("test", "testing", "verify", "verification", "benchmark", "eval", "evaluation", "e2e", "regression", "ci", "测试", "验证", "验收", "评测", "基准", "回归")),
-        ("multi_machine", ("remote", "ssh", "machine", "parallel", "worktree", "clean", "environment", "多机", "远端", "远程", "真机", "洁净", "并行", "环境")),
-        ("deploy_release", ("deploy", "release", "publish", "ship", "upgrade", "install", "build", "package", "sign", "部署", "发布", "发版", "上线", "升级", "安装", "打包", "签名")),
-        ("privacy_boundary", ("privacy", "private", "local", "redact", "redacted", "encrypt", "encrypted", "sandbox", "boundary", "隐私", "私密", "本机", "本地", "脱敏", "加密", "边界", "隔离")),
-        ("style_pref", ("preference", "prefer", "style", "concise", "habit", "tone", "ux", "ui", "clean", "minimal", "偏好", "习惯", "风格", "简洁", "极简", "体验", "界面")),
-        ("sync_cloud", ("sync", "cloud", "icloud", "backup", "drive", "transfer", "同步", "云盘", "云端", "备份", "传输")),
-        ("search_recall", ("search", "recall", "retrieve", "retrieval", "query", "index", "fts", "semantic", "rerank", "检索", "搜索", "召回", "查询", "索引", "语义", "重排")),
-        ("lifecycle_decay", ("ttl", "expire", "expired", "decay", "forget", "conflict", "contradiction", "duplicate", "promote", "procedural", "过期", "失效", "衰减", "遗忘", "冲突", "矛盾", "重复", "晋升", "规则")),
-        ("database_storage", ("sqlite", "database", "wal", "storage", "cache", "latency", "slow", "fast", "performance", "数据库", "存储", "缓存", "延迟", "耗时", "慢查询", "性能", "提速")),
-        ("browser_web", ("browser", "history", "extension", "web", "page", "url", "bookmark", "浏览器", "历史", "扩展", "插件", "网页", "书签")),
-        ("communication_collab", ("communicate", "communication", "perspective", "feedback", "review", "issue", "ticket", "plan", "沟通", "视角", "反馈", "评审", "工单", "规划", "推进")),
-    )
-
-    @classmethod
-    def _bilingual_concept_ids(cls, text: str) -> set[str]:
-        low = (text or "").lower()
-        if not low:
-            return set()
-        # Extract ASCII word set for exact English word boundary matching (avoids "ui" matching "build")
-        ascii_words = set(re.findall(r"[a-z0-9]+(?:[-_:][a-z0-9]+)*", low))
-        concepts: set[str] = set()
-        for cid, terms in cls._BILINGUAL_CONCEPT_GROUPS:
-            for t in terms:
-                if t.isascii():
-                    if " " in t:
-                        if t in low:
-                            concepts.add(cid)
-                            break
-                    elif t in ascii_words:
-                        concepts.add(cid)
-                        break
-                elif t in low:
-                    concepts.add(cid)
-                    break
-        return concepts
-
     def _search_context_impl(
         self,
         query: str,
@@ -17271,6 +17223,8 @@ class HubStore:
                 if agent:
                     d_where.append("d.privacy_tier != 'local_only'")
                     d_where.append(evidence_sql("decision", "d"))
+                    d_where.append("d.valid_at <= ?")
+                    d_params.append(now_ts)
                 if project:
                     d_where.append("d.project = ?")
                     d_params.append(project)
@@ -17350,7 +17304,8 @@ class HubStore:
 
             # 3a. Zero-dependency Bilingual EN<->ZH Concept Bridge for active L3 Memories & Decisions
             # Only fires when query triggers >=2 concept groups and lexical recall is sparse (< limit).
-            q_concepts = self._bilingual_concept_ids(query) if query.strip() else set()
+            has_ref = cc_relations._QUERY_TRACKER_RE.search(query) or cc_relations._QUERY_PR_RE.search(query)
+            q_concepts = bilingual_concept_ids(query) if query.strip() and not has_ref else set()
             if len(q_concepts) >= 2:
                 if len(memories_out) < limit:
                     seen_m_ids = {m["id"] for m in memories_out}
@@ -17376,7 +17331,7 @@ class HubStore:
                     for mr in cand_m_rows:
                         if str(mr["id"]) in seen_m_ids:
                             continue
-                        mc = self._bilingual_concept_ids(f"{mr['title'] or ''} {mr['body'] or ''}")
+                        mc = bilingual_concept_ids(f"{mr['title'] or ''} {mr['body'] or ''}")
                         shared_c = q_concepts & mc
                         if len(shared_c) >= 2:
                             scored_m.append(
@@ -17393,6 +17348,8 @@ class HubStore:
                     if agent:
                         bd_where.append("privacy_tier != 'local_only'")
                         bd_where.append(evidence_sql("decision"))
+                        bd_where.append("valid_at <= ?")
+                        bd_params.append(now_ts)
                     if project:
                         bd_where.append("project = ?")
                         bd_params.append(project)
@@ -17410,7 +17367,7 @@ class HubStore:
                     for dr in cand_d_rows:
                         if str(dr["id"]) in seen_d_ids:
                             continue
-                        dc = self._bilingual_concept_ids(f"{dr['topic'] or ''} {dr['statement'] or ''}")
+                        dc = bilingual_concept_ids(f"{dr['topic'] or ''} {dr['statement'] or ''}")
                         shared_c = q_concepts & dc
                         if len(shared_c) >= 2:
                             scored_d.append(

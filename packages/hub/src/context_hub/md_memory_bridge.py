@@ -71,7 +71,7 @@ from .privacy import detect_outbound_sensitive, redact_agent_payload, redact_sen
 from .project_resolver import normalize_project_slug
 from .speaker_review import spoken_notes, unconfirmed_words
 from .tokenizer import _WORD_RUN, _en_stem, extract_salient_query_units, normalize_text
-from .voice_calendar import date_conflicts
+from .voice_calendar import MemoryDateClaim, date_conflicts
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +170,27 @@ def _truncate_hook_markdown(
     return "\n".join(kept).rstrip() + "\n"
 
 
+def _generated_index_stale(ms: MarkdownMemoryStore, text: str) -> bool:
+    """Check only the cached index and its linked files. Never open SQLite or rewrite the index."""
+    if not ms.toc_path.is_file() or f'as_of: "{_today_iso()}"' not in text[:200]:
+        return True
+    stamp = ms.toc_path.stat().st_mtime_ns
+    if ms.manifest_path.is_file() and ms.manifest_path.stat().st_mtime_ns > stamp:
+        return True
+    entries = ms.load_manifest()["entries"]
+    for rel in re.findall(r"^- \[[^\]]*\]\((.+?\.md)\) — ", text, flags=re.M):
+        _, path = ms._resolve_safe_rel(rel)
+        if not path.is_file() or path.stat().st_mtime_ns > stamp:
+            return True
+        info = entries.get(rel)
+        if not isinstance(info, dict) or info.get("privacy_tier", "shareable") not in ("shareable", "redacted"):
+            return True
+        expires = info.get("sqlite_expires_at_ms")
+        if expires is not None and (type(expires) is not int or expires <= now_ms()):
+            return True
+    return False
+
+
 def render_markdown_hook_context(
     data_dir: Path | str,
     *,
@@ -200,6 +221,15 @@ def render_markdown_hook_context(
     if eff_project is None and (cwd is not None or auto_project):
         target_cwd = Path(cwd) if cwd is not None else Path.cwd()
         eff_project = _infer_md_project_from_cwd(ms, target_cwd)
+
+    # A generated global index can contain other project names and summaries.
+    # Respect a newer access manifest even before the next on-disk reindex.
+    if "type: memory_index" in toc_text[:200]:
+        try:
+            if eff_project or _generated_index_stale(ms, toc_text):
+                toc_text = ms.render_memory_toc(project=eff_project, max_lines=max_lines)
+        except (ValueError, OSError):
+            return ""
 
     proj_block_lines: list[str] = []
     if eff_project:
@@ -662,6 +692,7 @@ def load_active_markdown_cards(
             project=project,
             kind=kind if isinstance(kind, str) else None,
             include_archived=False,
+            allow_local_only=allow_local_only,
         )
     except (ValueError, OSError):
         return []
@@ -711,8 +742,10 @@ def recall_markdown_memory(
     per_card_cap = max(80, min(600, char_budget // max(2, min(cap, 6))))
 
     user_prof_card = ms.get_card("user/profile.md")
+    if user_prof_card is not None:
+        user_prof_card = user_prof_card.for_project(p_str)
     if user_prof_card is not None and (
-        user_prof_card.status != "active" or _is_expired_date(user_prof_card.expires_at)
+        user_prof_card.status != "active" or not user_prof_card.available()
     ):
         user_prof_card = None
 
@@ -724,12 +757,17 @@ def recall_markdown_memory(
     raw_cards: list[tuple[MarkdownCard, float | None, float | None, bool | None]] = []
     if q_str:
         md_q_profile = _prepare_md_query_profile(q_str, p_str)
-        hits = ms.search(q_str, project=p_str, limit=fetch_cap, include_archived=False)
+        # An explicit issue/PR reference must match by its own identifier.
+        translate = not md_q_profile["cues"]
+        hits = ms.search(q_str, project=p_str, limit=fetch_cap, cross_language=translate)
         cand_hits = list(hits)
         if p_str and len(cand_hits) < fetch_cap:
             seen_ids = {h.card.id for h in cand_hits}
-            for h in ms.search(q_str, project=None, limit=fetch_cap, include_archived=False):
-                if h.card.project is None and h.card.id not in seen_ids:
+            for h in ms.search(q_str, project=None, limit=fetch_cap, cross_language=translate):
+                if (
+                    h.card.project is None and h.card.scope == "global"
+                    and h.card.kind != "user_profile" and h.card.id not in seen_ids
+                ):
                     cand_hits.append(h)
                     seen_ids.add(h.card.id)
                     if len(cand_hits) >= fetch_cap:
@@ -742,6 +780,9 @@ def recall_markdown_memory(
             )
             if admitted:
                 raw_cards.append((h.card, h.score, rel_sc, is_strong))
+            elif h.cross_language_match:
+                # Secondary candidates never reserve space ahead of lexical matches.
+                raw_cards.append((h.card, h.score, 0.0, False))
         raw_cards.sort(
             key=lambda row: (
                 -(1 if row[3] else 0),
@@ -755,7 +796,7 @@ def recall_markdown_memory(
     else:
         raw_cards = [(c, None, None, None) for c in ms.list_cards()[:fetch_cap]]
 
-    all_project_cards = ms.list_cards(kind="project")
+    all_project_cards = ms.list_cards(kind="project", project=p_str)
 
     # Single batched read-only L0 visibility/valid_until verification across all candidate cards.
     check_pool: list[MarkdownCard] = [c for c, _, _, _ in raw_cards]
@@ -929,6 +970,8 @@ def remember_to_markdown(
             raise HubStoreError(f"Invalid replace_memory_id: {exc}", 400) from exc
         if prev_card is None:
             raise HubStoreError(f"Target memory card not found for replace_memory_id={replace_id!r}", 404)
+        if not prev_card.available():
+            raise HubStoreError("Cannot replace a restricted or out-of-date memory card", 403)
         if prev_card.rel_path.startswith(f"{ARCHIVE_DIR}/") or prev_card.status != "active":
             raise HubStoreError(
                 f"Cannot replace inactive or unreviewed card ({prev_card.status}): {replace_id}",
@@ -975,7 +1018,7 @@ def remember_to_markdown(
                 )
             if notes and unconfirmed_words(notes, ev_ids, clean_body):
                 raise HubStoreError("Voice memory must match the reviewed utterance", 409)
-            if date_conflicts(conn, [(ev_ids, clean_title, clean_body)]):
+            if date_conflicts(conn, [MemoryDateClaim(ev_ids, clean_title, clean_body, kind, norm_proj)]):
                 raise HubStoreError("Memory date is not supported by the recording", 409)
 
     # Pre-write similarity search across active Markdown cards
@@ -1132,9 +1175,9 @@ def expand_markdown_card(
         return None
 
     # Block unreviewed or expired cards in agent expand mode.
-    if card.status == "needs_review" or _is_expired_date(card.expires_at):
+    if card.status == "needs_review" or not card.available():
         raise HubStoreError(
-            "Markdown card is pending review or expired and cannot be expanded in agent mode",
+            "Markdown card is pending review, restricted or outside its validity dates",
             403,
         )
 
@@ -1809,6 +1852,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 privacy_tier=str(mem.get("privacy_tier") or "shareable"),
                 preload_in_toc=mid not in lookup_only,
                 sqlite_rev=int(mem.get("revision") or 1),
+                extra_meta={"sqlite_expires_at_ms": mem.get("expires_at")},
             )
 
         for dec in active_decisions:
@@ -1817,7 +1861,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
             clean_t = _sanitize_migrated_text(str(dec.get("topic") or ""))
             clean_s = _sanitize_migrated_text(str(dec.get("statement") or ""))
             evs = list(dict.fromkeys(str(e).strip() for e in (dec.get("evidence_ids") or []) if str(e).strip()))
-            if _is_folded_project_decision(dec, pslug, clean_t, clean_s, evs):
+            if dec["valid_at"] <= now and _is_folded_project_decision(dec, pslug, clean_t, clean_s, evs):
                 continue
             _write_mirrored_card(
                 card_id=did,
@@ -1833,6 +1877,7 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 privacy_tier=str(dec.get("privacy_tier") or "shareable"),
                 preload_in_toc=did not in lookup_only,
                 sqlite_rev=int(dec.get("revision") or 1),
+                extra_meta={"sqlite_valid_at_ms": dec["valid_at"]},
             )
 
         # Persist newly discovered legacy folded project item IDs onto their project manifest entries.

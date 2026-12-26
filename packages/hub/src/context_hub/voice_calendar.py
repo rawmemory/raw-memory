@@ -12,13 +12,22 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from .audio_highlights import reviewed_words
 from .curation_safety import citations
-from .evidence_visibility import blob_store_for_conn, has_raw_blob_col, resolve_row_body
+from .evidence_visibility import (
+    blob_store_for_conn,
+    has_raw_blob_col,
+    raw_scope_sql,
+    resolve_row_body,
+)
+from .live_state import invitation_state
+from .models import MemoryCurationIn, now_ms
 from .recording_calendar import recording_zone
 from .temporal import _resolve_relative_match
+from .tokenizer import extract_salient_query_units
 
 _WEEKDAY = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
 _MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
@@ -282,16 +291,100 @@ def closing_dates_match(text: str, events: Iterable[dict[str, Any]]) -> bool:
     return not claims
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryDateClaim:
+    ids: list[str]
+    title: str
+    body: str
+    kind: str = ""
+    project: str | None = None
+    scope: str | None = None
+
+    @classmethod
+    def from_memory(cls, m: MemoryCurationIn) -> MemoryDateClaim:
+        return cls(m.evidence_ids, m.title, m.body, m.kind, m.project, m.scope)
+
+
+_SCHEDULED_AT = re.compile(
+    r"(?<!\d)\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?: UTC| GMT|Z|[+-]\d\d:\d\d)(?![a-z0-9]|\s*[+-]\d)",
+    re.I,
+)
+_DAY_PARTS = {"morning", "afternoon", "evening", "上午", "下午", "早上", "晚上", "傍晚"}
+_UNCERTAIN_EVENT = re.compile(
+    r"\b(?:tentative|cancelled|canceled|postponed|unconfirmed|declined|rescheduled|TBD)\b|"
+    r"待定|暂定|取消|延期|改期|待确认", re.I,
+)
+
+
+def _schedule(text: str, project: str) -> tuple[str, set[str]] | None:
+    """One unambiguous absolute time and its subject, not a bag of date/time tokens."""
+    text = unicodedata.normalize("NFKC", text)
+    matches = list(_SCHEDULED_AT.finditer(text))
+    if len(matches) != 1 or _tokens(text) != _tokens(matches[0][0]):
+        return None
+    match = matches[0]
+    stamp = re.sub(r" UTC| GMT|Z", "+00:00", match[0].upper()).replace(" ", "T")
+    try:
+        datetime.datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    # The project label and incidental words such as "meeting" cannot tie a
+    # personal appointment to a different task in the same project.
+    prefix = re.split(r"[\n。！？!?;；]", text[:match.start()])[-1]
+    prefix = prefix.casefold().replace(project.casefold(), " ")
+    topics: set[str] = set()
+    for kind, word, parts in extract_salient_query_units(prefix, project=project):
+        if kind == "en" and word.isalpha() and len(word) >= 4:
+            topics.add(word)
+        elif kind == "zh":
+            topics.update(parts)
+    topics -= {"calendar", "event", "meeting", "window", "schedule", "deadline", "time", "会议", "日程", "时间", "安排"}
+    return stamp, topics
+
+
+def _workflow_schedules(
+    conn: sqlite3.Connection, refs: set[str],
+) -> tuple[dict[str, str], dict[str, tuple[str, set[str]] | None]]:
+    """Only read currently visible citations. Missing or ineligible rows fail closed."""
+    projects: dict[str, str] = {}
+    calendars: dict[str, tuple[str, set[str]] | None] = {}
+    at = now_ms()
+    blobs = blob_store_for_conn(conn)
+    blob_col = ",r.body_blob_sha256" if has_raw_blob_col(conn) else ""
+    for row in conn.execute(
+        f"""SELECT r.id,r.project,r.source,r.kind,r.body_text,r.event_json{blob_col}
+            FROM json_each(?) x CROSS JOIN raw_events r ON r.id=x.value
+            WHERE r.deleted=0 AND r.t_observed<=? AND {raw_scope_sql("r", at_ms=at)}""",
+        (json.dumps(sorted(refs)), at),
+    ):
+        key = row["id"]
+        projects[key] = row["project"]
+        if row["source"].partition(".")[0] != "calendar" or row["kind"] != "calendar_event":
+            continue
+        calendars[key] = None
+        try:
+            ctx = json.loads(row["event_json"]).get("context", {})
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if not isinstance(ctx, dict) or invitation_state(ctx) or ctx.get("all_day") or ctx.get("is_all_day"):
+            continue
+        body = resolve_row_body(row, blobs, strict=True)
+        if body and row["project"] and not _UNCERTAIN_EVENT.search(body):
+            calendars[key] = _schedule(body, row["project"])
+    return projects, calendars
+
+
 def date_conflicts(
-    conn: sqlite3.Connection, claims: Iterable[tuple[list[str], str, str]]
+    conn: sqlite3.Connection, claims: Iterable[tuple[list[str], str, str] | MemoryDateClaim]
 ) -> set[str]:
     """Return cited voice IDs to hold back. Never scan unrelated recordings."""
     checks = []
     refs = set()
-    for ids, title, body in claims:
-        if ids and (tokens := _tokens(f"{title}\n{body}")):
-            checks.append((ids, tokens))
-            refs.update(ids)
+    for item in claims:
+        claim = item if isinstance(item, MemoryDateClaim) else MemoryDateClaim(*item)
+        if claim.ids and (tokens := _tokens(f"{claim.title}\n{claim.body}")):
+            checks.append((claim, tokens))
+            refs.update(claim.ids)
     if not checks:
         return set()
     eff_blobs = blob_store_for_conn(conn)
@@ -311,12 +404,37 @@ def date_conflicts(
             }
         )
     held = set()
-    for ids, tokens in checks:
-        linked = sources.keys() & set(ids)
+    pending = []
+    for claim, tokens in checks:
+        linked = sources.keys() & set(claim.ids)
         # A date in one recording and a time in another cannot be fused to
         # create a deadline that neither recording contains.
-        if linked and not any(tokens <= sources[key] for key in linked):
+        if not linked or any(tokens <= sources[key] for key in linked):
+            continue
+        # A project workflow may combine undated voice instructions with a
+        # separate, explicitly cited schedule. Do not extend this exception
+        # to decisions, promises, relative dates or conflicting recordings.
+        project = (claim.project or "").strip()
+        if (
+            claim.kind == "workflow" and claim.scope in (None, "project")
+            and project and project.casefold() not in {"global", "unassigned", "none", "null", "vault"}
+            and len(set(claim.ids)) > len(linked)
+            and not any(sources[key] - _DAY_PARTS for key in linked)
+            and (schedule := _schedule(f"{claim.title}\n{claim.body}", project))
+        ):
+            pending.append((claim.ids, linked, project, schedule))
+        else:
             held.update(linked)
+    if pending:
+        projects, calendars = _workflow_schedules(conn, {key for ids, *_ in pending for key in ids})
+        for ids, linked, project, (stamp, topics) in pending:
+            cited = calendars.keys() & set(ids)
+            event = calendars[next(iter(cited))] if len(cited) == 1 else None
+            if not (
+                event and event[0] == stamp and event[1] & topics
+                and all(projects.get(key) == project for key in ids)
+            ):
+                held.update(linked)
     return held
 
 
@@ -327,7 +445,10 @@ def draft_date_conflicts(
     memories = date_conflicts(
         conn,
         (
-            (citations(m, allowed), str(m.get("title") or ""), str(m.get("body") or ""))
+            MemoryDateClaim(
+                citations(m, allowed), str(m.get("title") or ""), str(m.get("body") or ""),
+                str(m.get("kind") or ""), str(m.get("project") or ""), m.get("scope"),
+            )
             for m in draft.get("memories") or []
             if isinstance(m, dict)
         ),
