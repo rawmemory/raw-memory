@@ -954,6 +954,7 @@ def _register_read_functions(
     conn: sqlite3.Connection, *, blobs: BlobStore | None = None
 ) -> None:
     register_evidence_policy(conn, blobs=blobs)
+    conn.create_function("rm_calendar_label", 3, _is_calendar_name_project, deterministic=True)
     conn.create_function("rm_browser_signal", 1, browser_discovery.page_signal, deterministic=True)
     conn.create_function("rm_delivery_label", 2, live_state.delivery_label, deterministic=True)
 
@@ -21553,20 +21554,103 @@ class HubStore:
     # ------------------------------------------------------------------
     # Dashboard Stats, Projects, Collectors & L0 Replay Rebuild
     # ------------------------------------------------------------------
-    def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
-        priv_clause = "AND privacy_tier != 'local_only'" if agent else ""
-        raw_scope = decision_scope = memory_scope = priv_clause
+    def _project_card_counts(
+        self, conn: sqlite3.Connection, *, agent: bool, at_ms: int,
+    ) -> tuple[dict[str, int], set[str]]:
+        """Use the current library, even when the previous SQL rows are still on disk."""
+        if self.markdown_authority:
+            decisions: dict[str, int] = {}
+            projects: set[str] = set()
+            for card in self._markdown_cards(conn):
+                if not card.project:
+                    continue
+                projects.add(card.project)
+                if card.kind == "decision":
+                    decisions[card.project] = decisions.get(card.project, 0) + 1
+            return decisions, projects
+
+        decision_scope = ""
+        memory_scope = ""
         if agent:
-            now = now_ms()
-            raw_scope += f" AND source!='vault' AND source NOT LIKE 'vault.%' AND (valid_until IS NULL OR valid_until>{now})"
-            decision_scope += " AND " + evidence_sql("decision", at_ms=now)
+            decision_scope = (
+                " AND privacy_tier IN ('shareable', 'redacted') AND status='active'"
+                f" AND authority='user_confirmed' AND valid_at<={at_ms}"
+                f" AND {evidence_sql('decision', at_ms=at_ms)}"
+            )
+            memory_scope = " AND " + self._active_memory_sql(conn, at_ms=at_ms)
+        decisions = {
+            str(row[0]): int(row[1] or 0)
+            for row in conn.execute(
+                f"""SELECT project, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END)
+                    FROM decisions WHERE project IS NOT NULL {decision_scope} GROUP BY project"""
+            )
+        }
+        projects = set(decisions)
+        projects.update(
+            str(row[0]) for row in conn.execute(
+                f"""SELECT DISTINCT project FROM memories
+                    WHERE deleted=0 AND project IS NOT NULL {memory_scope}"""
+            )
+        )
+        profiles = conn.execute("SELECT * FROM project_profiles WHERE project IS NOT NULL").fetchall()
+        projects.update(str(row["project"]) for row in (visible_profiles(conn, profiles) if agent else profiles))
+        return decisions, projects
+
+    def list_project_headings(self) -> list[dict[str, Any]]:
+        """Current names and decision counts for brief and mobile readers.
+
+        Candidate keys are internal only. A key needs a current decision or at
+        least one visible record to leave this method. Seek the latest usable
+        row per project instead of expanding every event and episode to count
+        them when the consumer only needs project names.
+        """
+        now = now_ms()
         with self._tx(False) as conn:
+            decisions, curated = self._project_card_counts(conn, agent=True, at_ms=now)
+            latest: dict[str, int] = {}
+            for name, stamp in conn.execute(
+                f"""SELECT p.project, (
+                        SELECT r.t_start FROM raw_events r
+                        WHERE r.deleted=0 AND r.project=p.project
+                          AND {raw_scope_sql("r", at_ms=now)}
+                          AND {self._voice_child_filter_sql(conn, "r")}
+                          AND CASE WHEN r.source='calendar.local' THEN
+                            NOT rm_calendar_label(r.project,
+                              json_extract(r.event_json,'$.context.calendar'),
+                              json_extract(r.event_json,'$.context.list'))
+                            ELSE 1 END
+                        ORDER BY r.t_start DESC LIMIT 1
+                    )
+                    FROM (SELECT DISTINCT project FROM raw_events
+                          WHERE deleted=0 AND project IS NOT NULL) p"""
+            ):
+                if stamp is not None:
+                    latest[str(name)] = int(stamp)
+            names = set(latest) | set(decisions)
+            return [
+                {"project": name, "active_decisions": decisions.get(name, 0)}
+                for name in sorted(names, key=lambda n: (-latest.get(n, 0), n))
+                if name in curated or not is_noise_project_slug(name)
+            ]
+
+    def list_projects(self, *, agent: bool = False) -> list[dict[str, Any]]:
+        now = now_ms()
+        with self._tx(False) as conn:
+            raw_scope = episode_scope = ""
+            index_hint = ""
             if agent:
-                memory_scope = " AND " + self._active_memory_sql(conn, at_ms=now)
+                raw_scope = f" AND {raw_scope_sql(at_ms=now)} AND {self._voice_child_filter_sql(conn, '')}"
+                episode_scope = " AND " + episode_scope_sql(at_ms=now)
+                # Only voice rows need the payload. Keep the other sources on
+                # the metadata index. An external reader uses a scoped view.
+                if not delivery.is_external() and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_raw_project_active_agent_stats'"
+                ).fetchone():
+                    index_hint = " INDEXED BY idx_raw_project_active_agent_stats"
             raw_stats: dict[str, tuple[int, int]] = {}
             for r in conn.execute(
                 f"""SELECT project, COUNT(*), COALESCE(MAX(t_start), 0)
-                    FROM raw_events
+                    FROM raw_events{index_hint}
                     WHERE deleted = 0 AND project IS NOT NULL {raw_scope}
                     GROUP BY project"""
             ).fetchall():
@@ -21616,40 +21700,13 @@ class HubStore:
                 f"""SELECT project, COUNT(*),
                            SUM(CASE WHEN status='pending_curation' THEN 1 ELSE 0 END)
                     FROM episodes
-                    WHERE project IS NOT NULL {priv_clause}
+                    WHERE project IS NOT NULL {episode_scope}
                     GROUP BY project"""
             ).fetchall():
                 ep_stats[str(r[0])] = (int(r[1] or 0), int(r[2] or 0))
 
-            dec_stats: dict[str, int] = {}
-            dec_projects: set[str] = set()
-            for r in conn.execute(
-                f"""SELECT project,
-                           SUM(CASE WHEN status='active' THEN 1 ELSE 0 END)
-                    FROM decisions
-                    WHERE project IS NOT NULL {decision_scope}
-                    GROUP BY project"""
-            ).fetchall():
-                pname = str(r[0])
-                dec_projects.add(pname)
-                dec_stats[pname] = int(r[1] or 0)
-
-            mem_projects: set[str] = set()
-            for r in conn.execute(
-                f"""SELECT DISTINCT project
-                    FROM memories
-                    WHERE deleted = 0 AND project IS NOT NULL {memory_scope}"""
-            ).fetchall():
-                mem_projects.add(str(r[0]))
-
-            profiled_projects: set[str] = set()
-            for r in conn.execute(
-                "SELECT DISTINCT project FROM project_profiles WHERE project IS NOT NULL"
-            ).fetchall():
-                profiled_projects.add(str(r[0]))
-
-            curated_projects = dec_projects | mem_projects | profiled_projects
-            names = set(raw_stats.keys()) | dec_projects
+            dec_stats, curated_projects = self._project_card_counts(conn, agent=agent, at_ms=now)
+            names = set(raw_stats) | set(dec_stats)
             out: list[dict[str, Any]] = []
             for name in sorted(names):
                 if name not in curated_projects and is_noise_project_slug(name):

@@ -901,7 +901,7 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         check_profiles = not md_active
         shareable_projects = [
             p
-            for p in store.list_projects(agent=True)
+            for p in store.list_project_headings()
             if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
         ]
         shareable_proj_names = {str(p["project"]) for p in shareable_projects}

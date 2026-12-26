@@ -3306,7 +3306,7 @@ def build_portable_context_brief(
 
             projects = [
                 p
-                for p in hub.list_projects(agent=True)
+                for p in hub.list_project_headings()
                 if not norm_project or p.get("project") == norm_project
             ]
             profiles_by_proj = {
