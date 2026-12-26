@@ -2996,15 +2996,48 @@ function _computeTodaySourceHealthSummary(topoModel) {
     : {};
   const failingSourceSet = new Set();
   const permMissingSourceSet = new Set();
-  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "timeout", "degraded"]);
+  const badRunStatuses = new Set(["failed", "error", "auth_required", "cli_missing", "timeout", "degraded", "exec_error"]);
+  const nonOkActionStatuses = new Set([...badRunStatuses, "permission_denied"]);
   const badDaemonStatuses = new Set(["failed", "error", "degraded"]);
+  const diagnosticProbeActions = new Set(["check_permissions", "request_permissions"]);
+  const syncActionIds = new Set(["sync", "sync_now", "sync_once"]);
+  const isLocalPaused = Boolean(topoModel && topoModel.localPaused);
   let latestSyncMs = 0;
   let activeChCount = 0;
 
-  const classifyRunAndDaemon = (sourceKey, lastRun, daemonStatus) => {
+  const isDaemonOnlyPlugin = (daemonStatus, meta) => {
+    if (!daemonStatus || typeof daemonStatus !== "object" || daemonStatus.configured !== true) {
+      return false;
+    }
+    const syncIv = meta ? meta.syncIntervalSeconds : null;
+    const hasSync = Boolean(meta && meta.hasSyncAction);
+    return (syncIv === null || syncIv === undefined) && !hasSync;
+  };
+
+  const isSupersededPluginLastRun = (lastRun, daemonStatus, meta) => {
+    if (!lastRun || typeof lastRun !== "object") return false;
+    const installedAtMs = Number((meta && meta.installedAtMs) || 0) || 0;
+    const runAtMs = Number(lastRun.at_ms || 0) || 0;
+    if (installedAtMs > 0 && runAtMs > 0 && runAtMs < installedAtMs) {
+      return true;
+    }
+    if (isDaemonOnlyPlugin(daemonStatus, meta) && daemonStatus.running === true) {
+      const action = String(lastRun.action || "").trim().toLowerCase();
+      const trigger = String(lastRun.trigger || "").trim().toLowerCase();
+      const status = String(lastRun.status || "").trim().toLowerCase();
+      const isNonOk = lastRun.ok === false || nonOkActionStatuses.has(status);
+      if (isNonOk && diagnosticProbeActions.has(action) && trigger !== "scheduled") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const classifyRunAndDaemon = (sourceKey, lastRun, daemonStatus, meta) => {
     if (!sourceKey) return;
-    const runStatus = String((lastRun && lastRun.status) || "").trim().toLowerCase();
-    const runNotes = (lastRun && lastRun.notes) || "";
+    const effRun = isSupersededPluginLastRun(lastRun, daemonStatus, meta) ? null : lastRun;
+    const runStatus = String((effRun && effRun.status) || "").trim().toLowerCase();
+    const runNotes = (effRun && effRun.notes) || "";
     const isPureIcloudWait = sourceKey === "voice"
       && typeof _isPureICloudWaitHint === "function"
       && _isPureICloudWaitHint(runNotes);
@@ -3013,12 +3046,20 @@ function _computeTodaySourceHealthSummary(topoModel) {
       return;
     }
     const runBad = Boolean(
-      lastRun
+      effRun
       && !isPureIcloudWait
-      && (lastRun.ok === false || badRunStatuses.has(runStatus)),
+      && (effRun.ok === false || badRunStatuses.has(runStatus)),
+    );
+    const daemonStopped = Boolean(
+      isDaemonOnlyPlugin(daemonStatus, meta)
+      && daemonStatus.running === false
+      && !isLocalPaused,
     );
     const daemonBad = Boolean(
-      daemonStatus && badDaemonStatuses.has(String(daemonStatus.status || "").trim().toLowerCase()),
+      daemonStatus && (
+        badDaemonStatuses.has(String(daemonStatus.status || "").trim().toLowerCase())
+        || daemonStopped
+      ),
     );
     if (runBad || daemonBad) {
       failingSourceSet.add(sourceKey);
@@ -3031,7 +3072,14 @@ function _computeTodaySourceHealthSummary(topoModel) {
     const lastT = Number((ch.counts && ch.counts.last_t_start) || (ch.last_run && ch.last_run.finished_at) || 0);
     if (cnt > 0) activeChCount += 1;
     if (lastT > latestSyncMs) latestSyncMs = lastT;
-    classifyRunAndDaemon(srcKey, ch.last_run, ch.daemon_status);
+    if (ch.enabled !== false) {
+      const chActions = Array.isArray(ch.actions) ? ch.actions : [];
+      classifyRunAndDaemon(srcKey, ch.last_run, ch.daemon_status, {
+        installedAtMs: Number(ch.installed_at_ms || 0) || 0,
+        syncIntervalSeconds: ch.sync_interval_seconds ?? null,
+        hasSyncAction: chActions.some((a) => a && syncActionIds.has(String(a.id || ""))),
+      });
+    }
     if (srcKey === "clipboard") {
       const cDoc = doctors.clipcontext || {};
       const hasArchive = Boolean(
@@ -3058,7 +3106,12 @@ function _computeTodaySourceHealthSummary(topoModel) {
     for (const pl of list) {
       if (!pl || pl.enabled === false) continue;
       const srcKey = String(pl.source_namespace || pl.source || pl.id || "").trim();
-      classifyRunAndDaemon(srcKey, pl.last_run, pl.daemon_status);
+      const plActions = Array.isArray(pl.actions) ? pl.actions : [];
+      classifyRunAndDaemon(srcKey, pl.last_run, pl.daemon_status, {
+        installedAtMs: Number(pl.installed_at_ms || 0) || 0,
+        syncIntervalSeconds: pl.sync_interval_seconds ?? null,
+        hasSyncAction: plActions.some((a) => a && syncActionIds.has(String(a.id || ""))),
+      });
     }
   }
 

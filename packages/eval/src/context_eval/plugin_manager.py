@@ -88,6 +88,13 @@ SYNC_ACTION_IDS: tuple[str, ...] = ("sync", "sync_now", "sync_once")
 # Inbox imports are manual only. Include their receipts in health without
 # turning the action into a background capture source.
 DELIVERY_ACTION_IDS = (*SYNC_ACTION_IDS, "sync_inbox")
+# Manual diagnostic / permission-check probes never drive scheduled sync cycles.
+DIAGNOSTIC_PROBE_ACTION_IDS: frozenset[str] = frozenset(
+    {
+        "check_permissions",
+        "request_permissions",
+    }
+)
 NON_OK_ACTION_STATUSES = frozenset(
     {
         "error",
@@ -100,6 +107,93 @@ NON_OK_ACTION_STATUSES = frozenset(
         "exec_error",
     }
 )
+
+
+def _coerce_ts_ms(value: Any) -> int:
+    """Coerce a positive millisecond epoch timestamp safely (rejecting booleans/non-positives)."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        ts = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return ts if ts > 0 else 0
+
+
+def is_daemon_only_plugin(
+    *,
+    daemon_configured: bool,
+    sync_interval_seconds: Any,
+    has_sync_action: bool,
+) -> bool:
+    """Return True iff a connector plugin runs via a background daemon without a scheduled sync loop."""
+    return bool(daemon_configured) and sync_interval_seconds is None and not bool(has_sync_action)
+
+
+def is_last_run_superseded(
+    last_run: dict[str, Any] | None,
+    *,
+    installed_at_ms: int = 0,
+    sync_interval_seconds: Any = None,
+    has_sync_action: bool = False,
+    daemon_status: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff `last_run` is stale/superseded and must not override effective plugin health.
+
+    Platform-neutral rules:
+    1. Pre-install staleness (all plugins): any `last_run` with `0 < at_ms < installed_at_ms`
+       predates the current install/upgrade/reinstall and is superseded.
+    2. Running daemon-only plugin (`daemon_status.configured == True`, `daemon_status.running == True`,
+       `sync_interval_seconds is None`, and no scheduled sync action): a non-OK manual diagnostic
+       permission probe (`check_permissions` / `request_permissions`, `trigger != "scheduled"`)
+       must not override an actively running healthy daemon into degraded/warn. Genuine post-install
+       delivery/sync failures and stopped daemons (`running == False`) are never suppressed.
+    """
+    if not isinstance(last_run, dict):
+        return False
+    inst_ms = _coerce_ts_ms(installed_at_ms)
+    run_ms = _coerce_ts_ms(last_run.get("at_ms"))
+    if inst_ms > 0 and run_ms > 0 and run_ms < inst_ms:
+        return True
+
+    dstat = daemon_status if isinstance(daemon_status, dict) else {}
+    if (
+        is_daemon_only_plugin(
+            daemon_configured=bool(dstat.get("configured")),
+            sync_interval_seconds=sync_interval_seconds,
+            has_sync_action=has_sync_action,
+        )
+        and bool(dstat.get("running"))
+    ):
+        action = str(last_run.get("action") or "").strip().lower()
+        trigger = str(last_run.get("trigger") or "").strip().lower()
+        status = str(last_run.get("status") or "").strip().lower()
+        is_non_ok = last_run.get("ok") is False or status in NON_OK_ACTION_STATUSES
+        if is_non_ok and action in DIAGNOSTIC_PROBE_ACTION_IDS and trigger != "scheduled":
+            return True
+    return False
+
+
+def resolve_effective_last_run(
+    last_run: dict[str, Any] | None,
+    *,
+    installed_at_ms: int = 0,
+    sync_interval_seconds: Any = None,
+    has_sync_action: bool = False,
+    daemon_status: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return `last_run` if still effective, or `None` when stale/superseded."""
+    if not isinstance(last_run, dict):
+        return None
+    if is_last_run_superseded(
+        last_run,
+        installed_at_ms=installed_at_ms,
+        sync_interval_seconds=sync_interval_seconds,
+        has_sync_action=has_sync_action,
+        daemon_status=daemon_status,
+    ):
+        return None
+    return last_run
 _GRACEFUL_SIGTERM_RETURN_CODES = frozenset({-15, 143})
 _SAFE_PLUGIN_ENV_KEYS: tuple[str, ...] = (
     "PATH",
@@ -1172,23 +1266,51 @@ class PluginManager:
     def _pid_file(self, plugin_id: str) -> Path:
         return self._plugin_dir(plugin_id) / ".daemon.pid"
 
-    def _read_pid_record(self, plugin_id: str) -> tuple[int | None, list[str] | None]:
+    def _read_pid_record_full(self, plugin_id: str) -> tuple[int | None, list[str] | None, int | None]:
         pid_path = self._pid_file(plugin_id)
         if not pid_path.is_file():
-            return None, None
+            return None, None, None
         try:
             raw = pid_path.read_text(encoding="utf-8").strip()
             if not raw:
-                return None, None
+                return None, None, None
             if raw.startswith("{"):
                 rec = json.loads(raw)
                 pid = int(rec.get("pid") or 0)
                 cmd = rec.get("cmd")
-                return (pid if pid > 0 else None), (list(cmd) if isinstance(cmd, list) else None)
+                started_at_ms = _coerce_ts_ms(rec.get("started_at_ms"))
+                return (
+                    (pid if pid > 0 else None),
+                    (list(cmd) if isinstance(cmd, list) else None),
+                    (started_at_ms if started_at_ms > 0 else None),
+                )
             pid = int(raw)
-            return (pid if pid > 0 else None), None
+            return (pid if pid > 0 else None), None, None
         except (OSError, ValueError, TypeError):
-            return None, None
+            return None, None, None
+
+    def _read_pid_record(self, plugin_id: str) -> tuple[int | None, list[str] | None]:
+        pid, cmd, _ = self._read_pid_record_full(plugin_id)
+        return pid, cmd
+
+    def _read_daemon_health_doc(self, plugin_id: str) -> dict[str, Any] | None:
+        """Side-effect-free, symlink-safe read of `plugin_state/<plugin_id>/daemon_health.json`."""
+        if not PLUGIN_ID_RE.match(plugin_id):
+            return None
+        state_root = self.plugin_state_root
+        pdir = state_root / plugin_id
+        hpath = pdir / "daemon_health.json"
+        if state_root.is_symlink() or pdir.is_symlink() or hpath.is_symlink():
+            return None
+        if not hpath.is_file():
+            return None
+        try:
+            if hpath.stat().st_size > 65_536:
+                return None
+            parsed = json.loads(hpath.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     def _log_file(self, plugin_id: str) -> Path:
         return self.logs_dir / f"plugin_{plugin_id}.log"
@@ -1209,7 +1331,7 @@ class PluginManager:
         if manifest.daemon is None:
             return {"configured": False, "running": False, "pid": None}
         pid_path = self._pid_file(plugin_id)
-        pid, recorded_cmd = self._read_pid_record(plugin_id)
+        pid, recorded_cmd, started_at_ms = self._read_pid_record_full(plugin_id)
         running = False
         if pid is not None:
             expected_cmd = recorded_cmd or [*manifest.daemon.command, *manifest.daemon.args]
@@ -1228,10 +1350,12 @@ class PluginManager:
                     if cur_pid == pid:
                         pid_path.unlink(missing_ok=True)
                 pid = None
+                started_at_ms = None
         return {
             "configured": True,
             "running": running,
             "pid": pid,
+            "started_at_ms": started_at_ms if running else None,
             "log_path": str(self._log_file(plugin_id)),
             "permissions_hint": manifest.daemon.permissions_hint,
         }
@@ -2071,8 +2195,17 @@ class PluginManager:
     ) -> dict[str, Any]:
         enabled = self._is_enabled(manifest.id, state)
         meta = state["meta"].get(manifest.id) or {}
-        last_run = (state.get("last_runs") or {}).get(manifest.id)
+        installed_at_ms = _coerce_ts_ms(meta.get("installed_at_ms"))
+        raw_last_run = (state.get("last_runs") or {}).get(manifest.id)
         dstat = self.daemon_status(manifest.id, cleanup_stale=False)
+        has_sync_action = self.find_sync_action(manifest) is not None
+        last_run = resolve_effective_last_run(
+            raw_last_run if isinstance(raw_last_run, dict) else None,
+            installed_at_ms=installed_at_ms,
+            sync_interval_seconds=manifest.sync_interval_seconds,
+            has_sync_action=has_sync_action,
+            daemon_status=dstat,
+        )
         lpath = self._log_file(manifest.id)
         log_tail = self._read_log_tail(lpath, max_lines=25) if lpath.is_file() else ""
         privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
@@ -2090,11 +2223,11 @@ class PluginManager:
             "state_dir": str(self.resolve_state_dir(manifest.id, create=False)),
             "config": self.get_config(manifest.id),
             "daemon_status": dstat,
-            "last_run": last_run if isinstance(last_run, dict) else None,
+            "last_run": last_run,
             "log_tail": log_tail,
             "counts": counts_map.get(manifest.source_namespace, {"total": 0, "shareable": 0, "local_only": 0}),
             "platform_supported": _platform_key() in manifest.platforms,
-            "installed_at_ms": int(meta.get("installed_at_ms") or 0),
+            "installed_at_ms": installed_at_ms,
             "origin": str(meta.get("origin") or "local"),
             "sha256": str(meta.get("sha256") or ""),
             "sha256_verified": bool(meta.get("sha256_verified", False)),
@@ -2140,11 +2273,15 @@ class PluginManager:
         return list(self.list_plugins_detailed(counts_map=counts_map)["plugins"])
 
     def list_plugins_health_summary(self) -> list[dict[str, Any]]:
-        """Lightweight plugin metadata for Context Health (zero SQLite scans, PID probes, or log reads)."""
+        """Lightweight plugin metadata for Context Health (zero SQLite scans, subprocess forks, or log reads)."""
         if not self.plugins_dir.is_dir():
             return []
         state = self._load_state()
         last_runs = state.get("last_syncs") or {}
+        meta_map = state.get("meta") or {}
+        privacy_paused = is_plugin_privacy_paused(self.root)
+        degraded_dh_statuses = {"degraded", "error", "failed", "permission_required", "unhealthy"}
+        ok_dh_statuses = {"ok", "healthy", "running"}
         plugins: list[dict[str, Any]] = []
         for entry in sorted(self.plugins_dir.iterdir()):
             if not entry.is_dir() or entry.name.startswith("."):
@@ -2156,21 +2293,80 @@ class PluginManager:
                 manifest = self._load_manifest(entry)
             except Exception:
                 continue
+            enabled = self._is_enabled(manifest.id, state)
             privacy_override = self.get_plugin_privacy_override(manifest.id, state=state)
-            last_run = last_runs.get(manifest.id)
-            plugins.append(
-                {
-                    "id": manifest.id,
-                    "name": manifest.name,
-                    "source_namespace": manifest.source_namespace,
-                    "schema_version": manifest.schema_version,
-                    "consumption_mode": manifest.consumption_mode,
-                    "default_privacy": manifest.default_privacy,
-                    "effective_privacy": privacy_override or manifest.default_privacy,
-                    "enabled": self._is_enabled(manifest.id, state),
-                    "last_run": last_run if isinstance(last_run, dict) else None,
-                }
+            meta = meta_map.get(manifest.id) or {}
+            installed_at_ms = _coerce_ts_ms(meta.get("installed_at_ms"))
+            has_sync_action = self.find_sync_action(manifest) is not None
+            daemon_configured = manifest.daemon is not None
+            is_daemon_only = is_daemon_only_plugin(
+                daemon_configured=daemon_configured,
+                sync_interval_seconds=manifest.sync_interval_seconds,
+                has_sync_action=has_sync_action,
             )
+            daemon_running = False
+            daemon_started_at_ms: int | None = None
+            if daemon_configured:
+                _, daemon_running = self.read_daemon_pid_fast(manifest.id)
+                if daemon_running:
+                    _, _, daemon_started_at_ms = self._read_pid_record_full(manifest.id)
+            dstat_fast: dict[str, Any] = (
+                {
+                    "configured": True,
+                    "running": daemon_running,
+                    "started_at_ms": daemon_started_at_ms if daemon_running else None,
+                }
+                if daemon_configured
+                else {"configured": False, "running": False}
+            )
+            raw_last_run = last_runs.get(manifest.id)
+            last_run = resolve_effective_last_run(
+                raw_last_run if isinstance(raw_last_run, dict) else None,
+                installed_at_ms=installed_at_ms,
+                sync_interval_seconds=manifest.sync_interval_seconds,
+                has_sync_action=has_sync_action,
+                daemon_status=dstat_fast,
+            )
+            item: dict[str, Any] = {
+                "id": manifest.id,
+                "name": manifest.name,
+                "source_namespace": manifest.source_namespace,
+                "schema_version": manifest.schema_version,
+                "consumption_mode": manifest.consumption_mode,
+                "default_privacy": manifest.default_privacy,
+                "effective_privacy": privacy_override or manifest.default_privacy,
+                "enabled": enabled,
+                "installed_at_ms": installed_at_ms,
+                "sync_interval_seconds": manifest.sync_interval_seconds,
+                "daemon_status": dstat_fast,
+                "last_run": last_run,
+            }
+            if enabled and is_daemon_only and not daemon_running and not privacy_paused:
+                existing_dh = self._read_daemon_health_doc(manifest.id)
+                existing_status = (
+                    str(existing_dh.get("status") or "").strip().lower()
+                    if isinstance(existing_dh, dict)
+                    else ""
+                )
+                existing_err = (
+                    str(existing_dh.get("last_error_code") or "").strip()
+                    if isinstance(existing_dh, dict)
+                    else ""
+                )
+                existing_paused = bool(
+                    isinstance(existing_dh, dict)
+                    and (bool(existing_dh.get("paused", False)) or existing_status == "paused")
+                )
+                already_degraded = bool(
+                    existing_status in degraded_dh_statuses
+                    or (existing_err and existing_status not in ok_dh_statuses)
+                )
+                if not existing_paused and not already_degraded:
+                    item["daemon_health"] = {
+                        "status": "degraded",
+                        "last_error_code": "daemon_not_running",
+                    }
+            plugins.append(item)
         return plugins
 
     def get_plugin(self, plugin_id: str) -> dict[str, Any]:
@@ -2466,6 +2662,10 @@ class PluginManager:
                 state.setdefault("daemon_desired", {}).pop(legacy.id, None)
             state["privacy_overrides"] = overrides
             state["enabled"][manifest.id] = True
+            # Clear stale pre-install / pre-upgrade run & sync telemetry (including streak counters)
+            # so failures from a prior version or install never haunt a freshly installed plugin.
+            state.setdefault("last_runs", {}).pop(manifest.id, None)
+            state.setdefault("last_syncs", {}).pop(manifest.id, None)
             meta_entry: dict[str, Any] = {
                 "installed_at_ms": now_ms(),
                 "origin": origin,
