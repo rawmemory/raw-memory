@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import re
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -124,10 +126,10 @@ def _checksum(path):
     path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n")
 
 
-def _run(root, failure="", online=False, extra_args=()):
+def _run(root, failure="", online=False, extra_args=(), *, script=SCRIPT):
     args = [
         "bash",
-        str(SCRIPT),
+        str(script),
         "--tag",
         "v1.2.3-beta.4",
         "--no-launch",
@@ -149,7 +151,9 @@ def _run(root, failure="", online=False, extra_args=()):
         FIXTURE=str(root),
         LC_ALL="C",
     )
-    result = subprocess.run([*args, *extra_args], env=env, text=True, capture_output=True, timeout=45)
+    result = subprocess.run(
+        [*args, *extra_args], env=env, text=True, capture_output=True, timeout=45
+    )
     assert not (root / "system-side-effect").exists()
     assert (root / "data/raw/sample").read_text() == "untouched"
     return result
@@ -205,6 +209,8 @@ def test_faster_mirror_retries_default_without_replacing_extra_packages(tmp_path
     assert len(calls) == 2
     assert "--default-index https://mirrors.aliyun.com/pypi/simple" in calls[0]
     assert "--default-index" not in calls[1]
+    for call in calls:
+        assert "--only-binary :all: --require-hashes -r " in call
     assert (root / "data/runtime/local-extra").read_text() == "keep"
     assert not list(root.rglob(".rawmemory-stage.*"))
 
@@ -288,7 +294,6 @@ def test_upgrade_keeps_edits_to_local_audio_skill(tmp_path):
     assert "retained" in result.stderr.lower()
 
 
-
 def test_local_wheelhouse_never_consults_cached_index_or_installs_uv(tmp_path):
     root = _fixture(tmp_path)
     wheels = root / "offline packages"
@@ -309,3 +314,131 @@ def test_non_filename_tag_rejected_before_fetch(tmp_path, tag):
     assert _run(root, online=True, extra_args=("--tag", tag)).returncode
     assert not (root / "calls").exists()
     _assert_unchanged(root)
+
+
+def _without_local_uv(root, arch="arm64"):
+    """Substitute synthetic artifacts and hide the developer machine's Homebrew."""
+    tools = root / "tools"
+    script = root / "test-installer"
+    code = SCRIPT.read_text()
+    version = re.search(r'UV_BOOTSTRAP_VERSION="([^"]+)"', code)[1]
+    _make_tool(tools / "uname", f'if [ "$1" = "-s" ]; then echo Darwin; else echo {arch}; fi')
+    binary = (
+        (tools / "uv")
+        .read_bytes()
+        .replace(b"case", b'echo "$*" >> "$FIXTURE/executed"\ncase', 1)
+        .replace(b"0.10.0", version.encode())
+    )
+    (tools / "uv").unlink()
+    package = root / "fixture.whl"
+    with zipfile.ZipFile(package, "w") as z:
+        z.writestr(f"uv-{version}.data/scripts/uv", binary)
+    (tools / "curl").rename(tools / "fake-network")
+    _make_tool(
+        tools / "curl",
+        r"""
+if [[ "$*" = *"files.pythonhosted.org"* ]]; then
+    echo "$*" >> "$FIXTURE/requests"
+    if [ "$FAULT" = network ]; then exit 22; fi
+    while [ "$1" != "-o" ]; do shift; done
+    cp "$FIXTURE/fixture.whl" "$2"
+else
+    exec "$FIXTURE/tools/fake-network" "$@"
+fi""",
+    )
+    _make_tool(
+        tools / "unzip",
+        """if [ "$1" = "-p" ]; then touch "$FIXTURE/extracted"; fi
+exec /usr/bin/unzip "$@"
+""",
+    )
+    # Remove only the two absolute machine-specific lookup paths, retaining PATH
+    # and the test HOME. The actual installer has no environment override for pins.
+    code = code.replace('"/opt/homebrew/bin/uv" "/usr/local/bin/uv"', "")
+    sha = hashlib.sha256(package.read_bytes()).hexdigest()
+    binary_sha = hashlib.sha256(binary).hexdigest()
+    code = re.sub(r'wheel_sha="[0-9a-f]{64}"', f'wheel_sha="{sha}"', code)
+    code = re.sub(r'UV_EXEC_SHA="[0-9a-f]{64}"', f'UV_EXEC_SHA="{binary_sha}"', code)
+    script.write_text(code)
+    return script, root / "data/runtime" / f".rawmemory-uv-{version}" / "uv"
+
+
+@pytest.mark.parametrize("arch", ["arm64", "x86_64"])
+def test_private_uv_bootstrap_first_install_and_verified_offline_reuse(tmp_path, arch):
+    root = _fixture(tmp_path, old=False)
+    script, managed = _without_local_uv(root, arch)
+    result = _run(root, script=script)
+    assert result.returncode == 0, result.stderr
+    invocation = (root / "requests").read_text().splitlines()
+    assert len(invocation) == 1
+    assert invocation[0].endswith(f"_{arch}.whl")
+    assert "-q --proto =https --proto-redir =https" in invocation[0]
+    assert (root / "executed").read_text().startswith("--version\nvenv ")
+    assert not (root / "bin/uv").exists() and not (root / "home/.local/bin/uv").exists()
+    assert managed.is_file() and not managed.is_symlink()
+    package = managed.read_bytes()
+    assert (root / "bin/raw-memory").is_file()
+    assert (root / "apps/Raw Memory.app").exists() == (arch == "arm64")
+    wheelhouse = root / "trusted wheels"
+    wheelhouse.mkdir()
+    result = _run(
+        root, failure="network", script=script, extra_args=("--wheelhouse", str(wheelhouse))
+    )
+    assert result.returncode == 0, result.stderr
+    assert (root / "requests").read_text().splitlines() == invocation
+    assert managed.read_bytes() == package
+
+
+@pytest.mark.parametrize(
+    "fault", ["network", "corrupt", "member", "cached", "symlink", "offline", "unsupported"]
+)
+def test_private_uv_invalid_inputs_never_execute_or_replace(tmp_path, fault):
+    root = _fixture(tmp_path)
+    script, managed = _without_local_uv(root, "ppc64" if fault == "unsupported" else "arm64")
+    args = ()
+    if fault == "corrupt":
+        with (root / "fixture.whl").open("ab") as stream:
+            stream.write(b"unexpected trailing data")
+    if fault == "member":
+        script.write_text(
+            re.sub(
+                r'UV_EXEC_SHA="[0-9a-f]{64}"', 'UV_EXEC_SHA="' + "a" * 64 + '"', script.read_text()
+            )
+        )
+    if fault in ("cached", "symlink"):
+        managed.parent.mkdir()
+        _make_tool(managed, 'touch "$FIXTURE/executed"')
+        if fault == "symlink":
+            moved = managed.rename(root / "elsewhere")
+            managed.symlink_to(moved)
+    if fault == "offline":
+        wheelhouse = root / "wheels"
+        wheelhouse.mkdir()
+        args = ("--wheelhouse", str(wheelhouse))
+    result = _run(root, failure=fault, script=script, extra_args=args)
+    assert result.returncode != 0
+    assert not (root / "executed").exists()
+    assert not (root / "calls").exists()
+    assert not (root / "data/.rawmemory-install.lock").exists()
+    assert (root / "extracted").exists() == (fault == "member")
+    assert (root / "requests").exists() == (fault in ("network", "corrupt", "member"))
+    _assert_unchanged(root)
+
+
+def test_broken_local_uv_preserves_the_previous_runtime_and_does_not_download(tmp_path):
+    root = _fixture(tmp_path)
+    _make_tool(root / "tools/uv", 'echo "uv 1.0.0"; exit 8')
+    _make_tool(root / "tools/curl", 'touch "$FIXTURE/system-side-effect"; exit 1')
+    assert _run(root).returncode
+    _assert_unchanged(root)
+
+
+def test_installer_embedded_runtime_allowlist_is_generated_from_current_lock():
+    subprocess.run(
+        [sys.executable, str(SCRIPT.with_name("sync_installer_requirements.py"))],
+        check=True,
+        timeout=20,
+    )
+    code = SCRIPT.read_text()
+    assert "uv-installer.sh" not in code and "brew install uv" not in code
+    assert not re.search(r"curl[^\n]*\|\s*(ba)?sh\b", code)
