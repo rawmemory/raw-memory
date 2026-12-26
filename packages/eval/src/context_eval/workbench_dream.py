@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from context_hub import aggregate_changes
 from context_hub.curation_rules import (
     load_curator_skill,
     reset_curator_skill,
@@ -998,6 +999,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         "rhythm_reconciled_at": 0.0,
         "rhythm_meta": None,
         "links_inode": None,
+        "links_revision": None,
+        "links_generation": 0,
         "links_count": None,
         "links_max_rowid": 0,
         "links_reconciled_at": 0.0,
@@ -1016,6 +1019,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         pulse_ro["rhythm_reconciled_at"] = 0.0
         pulse_ro["rhythm_meta"] = None
         pulse_ro["links_inode"] = None
+        pulse_ro["links_revision"] = None
+        pulse_ro["links_generation"] += 1
         pulse_ro["links_count"] = None
         pulse_ro["links_max_rowid"] = 0
         pulse_ro["links_reconciled_at"] = 0.0
@@ -1027,6 +1032,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         db_path: Path, expected_inode: tuple[int, int], done_ev: threading.Event | None = None
     ) -> None:
         """Compute exact `SELECT COUNT(*) FROM links` on a dedicated RO connection without holding `pulse_ro["lock"]`."""
+        generation = pulse_ro["links_generation"]
+
         def _worker() -> None:
             try:
                 st_now = db_path.stat()
@@ -1045,6 +1052,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     bg_conn.execute("PRAGMA cache_size = -16000")
                     bg_conn.execute("BEGIN")
                     try:
+                        snap_revision = aggregate_changes.revision(bg_conn, "links")
                         has_tbl = bg_conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'"
                         ).fetchone()
@@ -1063,12 +1071,16 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         bg_conn.close()
 
                 with pulse_ro["lock"]:
-                    if pulse_ro["inode"] is None or pulse_ro["inode"] == expected_inode:
+                    if (
+                        pulse_ro["links_generation"] == generation
+                        and pulse_ro["inode"] in (None, expected_inode)
+                    ):
                         changed = (
                             pulse_ro["links_count"] != exact_cnt
                             or int(pulse_ro["links_max_rowid"] or 0) != snap_max_rid
                         )
                         pulse_ro["links_inode"] = expected_inode
+                        pulse_ro["links_revision"] = snap_revision
                         pulse_ro["links_count"] = exact_cnt
                         pulse_ro["links_max_rowid"] = snap_max_rid
                         pulse_ro["links_reconciled_at"] = time.monotonic()
@@ -1079,8 +1091,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
                 pass
             finally:
                 with pulse_ro["lock"]:
-                    pulse_ro["links_refreshing"] = False
                     if pulse_ro.get("links_refresh_ev") is done_ev:
+                        pulse_ro["links_refreshing"] = False
                         pulse_ro["links_refresh_ev"] = None
                 if done_ev is not None:
                     done_ev.set()
@@ -1106,29 +1118,23 @@ def build_dream_router(store: HubStore) -> APIRouter:
             return 0
         mr = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM links").fetchone()
         cur_max_rid = int(mr[0] or 0) if mr is not None else 0
-        if cur_max_rid == 0:
-            pulse_ro["links_inode"] = inode
-            pulse_ro["links_count"] = 0
-            pulse_ro["links_max_rowid"] = 0
-            pulse_ro["links_reconciled_at"] = now_mono
-            return 0
-
-        # Small/medium tables (including all unit tests): exact inline COUNT(*) takes < 2ms.
-        if cur_max_rid <= _LINKS_EXACT_INLINE_THRESHOLD:
-            cr = conn.execute("SELECT COUNT(*) FROM links").fetchone()
-            cnt = int(cr[0] or 0) if cr is not None else 0
-            pulse_ro["links_inode"] = inode
-            pulse_ro["links_count"] = cnt
-            pulse_ro["links_max_rowid"] = cur_max_rid
-            pulse_ro["links_reconciled_at"] = now_mono
-            return cnt
-
+        revision = aggregate_changes.revision(conn, "links")
+        # An older warmup or TTL worker cannot publish over this newer read.
+        pulse_ro["links_generation"] += 1
         prev_cnt = pulse_ro["links_count"]
         prev_max_rid = int(pulse_ro["links_max_rowid"] or 0)
         prev_inode = pulse_ro["links_inode"]
         prev_rec_at = float(pulse_ro["links_reconciled_at"] or 0.0)
 
-        if prev_inode == inode and prev_cnt is not None and cur_max_rid >= prev_max_rid:
+        if (
+            not force_refresh
+            and cur_max_rid > _LINKS_EXACT_INLINE_THRESHOLD
+            and revision is not None
+            and revision == pulse_ro["links_revision"]
+            and prev_inode == inode
+            and prev_cnt is not None
+            and cur_max_rid >= prev_max_rid
+        ):
             delta_span = cur_max_rid - prev_max_rid
             if delta_span <= _LINKS_MAX_DELTA_ROWS:
                 if delta_span > 0:
@@ -1141,17 +1147,18 @@ def build_dream_router(store: HubStore) -> APIRouter:
                     new_cnt = int(prev_cnt)
                 pulse_ro["links_count"] = new_cnt
                 pulse_ro["links_max_rowid"] = cur_max_rid
-                if (force_refresh or (now_mono - prev_rec_at) >= _LINKS_RECONCILE_TTL_SEC) and not pulse_ro["links_refreshing"]:
+                if (now_mono - prev_rec_at) >= _LINKS_RECONCILE_TTL_SEC and not pulse_ro["links_refreshing"]:
                     ev = threading.Event()
                     pulse_ro["links_refreshing"] = True
                     pulse_ro["links_refresh_ev"] = ev
                     _spawn_links_reconcile_bg(db_path, inode, ev)
                 return new_cnt
 
-        # Cold start on huge DB or tail-delete/massive-backfill: exact recount once, then incremental forever after.
+        # Manual refresh, delete, backfill, cold start or legacy read-only archive.
         cr = conn.execute("SELECT COUNT(*) FROM links").fetchone()
         cnt = int(cr[0] or 0) if cr is not None else 0
         pulse_ro["links_inode"] = inode
+        pulse_ro["links_revision"] = revision
         pulse_ro["links_count"] = cnt
         pulse_ro["links_max_rowid"] = cur_max_rid
         pulse_ro["links_reconciled_at"] = now_mono
@@ -1163,6 +1170,8 @@ def build_dream_router(store: HubStore) -> APIRouter:
         now_local: datetime.datetime,
         now_mono: float,
         *,
+        raw_revision: tuple[int, int] | None,
+        meta_out: dict[str, Any],
         force_refresh: bool = False,
     ) -> tuple[dict[str, Any] | None, int]:
         """Try O(delta) append-only rhythm update for today's raw_events; returns (rhythm_override, cur_max_raw_rowid)."""
@@ -1184,10 +1193,12 @@ def build_dream_router(store: HubStore) -> APIRouter:
             force_refresh
             or pulse_ro["rhythm_inode"] != inode
             or not isinstance(meta, dict)
+            or raw_revision is None
+            or raw_revision != meta.get("raw_revision")
             or meta.get("day_key") != day_key
             or meta.get("tz_offset_sec") != tz_off_sec
             or prev_max_rid <= 0
-            or cur_max_rid <= prev_max_rid
+            or cur_max_rid < prev_max_rid
             or (cur_max_rid - prev_max_rid) > _RHYTHM_MAX_DELTA_ROWS
             or (now_mono - prev_rec_at) >= _RHYTHM_RECONCILE_TTL_SEC
         ):
@@ -1233,9 +1244,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
         streak_ending_yesterday = int(meta["streak_ending_yesterday"])
         streak_days = streak_ending_yesterday + (1 if today_count > 0 else 0)
 
-        meta["today_count"] = today_count
-        meta["active_sources_set"] = sources_set
-        pulse_ro["rhythm_max_rowid"] = cur_max_rid
+        meta_out.update(meta, today_count=today_count, active_sources_set=sources_set)
         return (
             {
                 "raw_counts": [*past6, today_count],
@@ -1293,7 +1302,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
         db_path = store.data_dir / "hub.sqlite3"
         audit_path = audit_file_path(store.data_dir)
         now_local = datetime.datetime.now().astimezone()
-        md_sig = md_memory_dir_signature(store.data_dir)
+        md_sig = (now_local.date(), md_memory_dir_signature(store.data_dir))
         # If startup warmup is currently scanning `links` on a cold DB, coalesce onto its
         # completion outside `pulse_ro["lock"]` so we never run two simultaneous 1.88M-row scans.
         wait_boot_ev: threading.Event | None = None
@@ -1324,6 +1333,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         saved_links = (
                             (
                                 pulse_ro["links_inode"],
+                                pulse_ro["links_revision"],
                                 pulse_ro["links_count"],
                                 pulse_ro["links_max_rowid"],
                                 pulse_ro["links_reconciled_at"],
@@ -1347,6 +1357,7 @@ def build_dream_router(store: HubStore) -> APIRouter:
                         if saved_links is not None:
                             (
                                 pulse_ro["links_inode"],
+                                pulse_ro["links_revision"],
                                 pulse_ro["links_count"],
                                 pulse_ro["links_max_rowid"],
                                 pulse_ro["links_reconciled_at"],
@@ -1395,14 +1406,17 @@ def build_dream_router(store: HubStore) -> APIRouter:
                             now_mono,
                             force_refresh=refresh,
                         )
+                        raw_revision = aggregate_changes.revision(conn, "raw_events")
+                        rhythm_meta_out: dict[str, Any] = {}
                         rhythm_override, cur_max_raw_rid = _try_incremental_rhythm_locked(
                             conn,
                             inode,
                             now_local,
                             now_mono,
+                            raw_revision=raw_revision,
+                            meta_out=rhythm_meta_out,
                             force_refresh=refresh,
                         )
-                        rhythm_meta_out: dict[str, Any] = {}
                         data = compute_today_pulse(
                             conn,
                             now_dt=now_local,
@@ -1412,10 +1426,12 @@ def build_dream_router(store: HubStore) -> APIRouter:
                             rhythm_override=rhythm_override,
                             _rhythm_meta_out=rhythm_meta_out if rhythm_override is None else None,
                         )
-                        if rhythm_override is None and rhythm_meta_out:
+                        if rhythm_meta_out:
+                            rhythm_meta_out["raw_revision"] = raw_revision
                             pulse_ro["rhythm_inode"] = inode
                             pulse_ro["rhythm_max_rowid"] = cur_max_raw_rid
-                            pulse_ro["rhythm_reconciled_at"] = now_mono
+                            if rhythm_override is None:
+                                pulse_ro["rhythm_reconciled_at"] = now_mono
                             pulse_ro["rhythm_meta"] = rhythm_meta_out
                     finally:
                         if in_tx:

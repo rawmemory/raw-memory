@@ -564,7 +564,7 @@ def test_today_pulse_incremental_links_rhythm_md_cache_and_swr_reconcile(
 ) -> None:
     """Verify `/api/v1/today/pulse` on a simulated huge-DB links threshold:
     1) Tracks `links_total` incrementally via `rowid > prev_max_rowid` on inserts without full `COUNT(*)`,
-    2) Reconciles tail deletes immediately and middle-row deletes via SWR background reconcile on TTL expiry,
+    2) Reconciles both tail and middle-row deletes immediately, even before TTL expiry,
     3) Updates today's rhythm & active_sources incrementally on append-only writes without re-parsing
        unchanged Markdown memory cards,
     4) Immediately reflects backfills, soft-deletes breaking streak, and Markdown card edits.
@@ -688,19 +688,9 @@ def test_today_pulse_incremental_links_rhythm_md_cache_and_swr_reconcile(
         with store._tx(True) as conn:
             conn.execute("DELETE FROM links WHERE id IN ('lnk_2', 'lnk_3')")
             expected_after_mid_del2 = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
-        # Populate `cache_data` at the new `dv` (still stale by +2 before reconcile)
-        stale_before_ref = client.get("/api/v1/today/pulse").json()["rhythm"]["links_total"]
-        assert stale_before_ref == expected_after_mid_del2 + 2
-        # Explicit refresh spawns background reconcile without bumping DB `data_version`
-        assert client.get("/api/v1/today/pulse", params={"refresh": "true"}).status_code == 200
-        deadline2 = real_monotonic() + 2.0
-        observed2 = stale_before_ref
-        while real_monotonic() < deadline2 and observed2 != expected_after_mid_del2:
-            time.sleep(0.02)
-            observed2 = client.get("/api/v1/today/pulse").json()["rhythm"]["links_total"]
-        assert observed2 == expected_after_mid_del2, (
-            f"Normal GET stayed trapped behind stale cache_data after refresh bg reconcile (expected {expected_after_mid_del2}, got {observed2})"
-        )
+        for params in ({}, {"refresh": "true"}, {}):
+            pulse = client.get("/api/v1/today/pulse", params=params).raise_for_status().json()
+            assert pulse["rhythm"]["links_total"] == expected_after_mid_del2
 
         # 5. Tail link delete (`cur_max_rid < prev_max_rid`) immediately recounts downward
         with store._tx(True) as conn:

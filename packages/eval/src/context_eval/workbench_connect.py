@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import os
 import sqlite3
 import threading
 import time
@@ -26,6 +27,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool
 
+from context_hub import aggregate_changes
 from context_hub.agent_memory_import import (
     discover_agent_memories,
     import_agent_memories,
@@ -237,10 +239,13 @@ def _wiki_dir_sig(vroot: Path) -> tuple[Any, ...]:
     if top_sig is None:
         return (_stat_sig(vroot),)
     sub_sigs: list[tuple[str, tuple[int, int] | None]] = []
-    with contextlib.suppress(OSError):
-        for entry in sorted(wiki_dir.iterdir())[:24]:
-            if entry.is_dir() and not entry.name.startswith("."):
-                sub_sigs.append((entry.name, _stat_sig(entry)))
+    with contextlib.suppress(OSError), os.scandir(wiki_dir) as entries:
+        folders = sorted(
+            entry.name for entry in entries
+            if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+        )
+        for name in folders[:24]:
+            sub_sigs.append((name, _stat_sig(wiki_dir / name)))
     return (top_sig, tuple(sub_sigs))
 
 
@@ -262,7 +267,7 @@ def _resolve_workbench_url(request: Request) -> str:
     return "http://127.0.0.1:8765"
 
 
-def _count_vault_t1_fields_readonly(data_dir: Path) -> int:
+def _count_vault_t1_fields_readonly(data_dir: Path) -> int | None:
     """Count T1 `agent_readable` projected fields without unlocking or writing audit rows."""
     try:
         vstore = VaultStore(default_vault_dir(data_dir))
@@ -277,7 +282,7 @@ def _count_vault_t1_fields_readonly(data_dir: Path) -> int:
             ).fetchone()
             return int(row[0] or 0) if row else 0
     except Exception:
-        return 0
+        return None
 
 
 def _build_sources_summary(
@@ -363,7 +368,7 @@ def _build_sources_summary(
     )
 
     # Vault T1 (agent_readable) summary — strictly non-secret count
-    eff_t1_count = _count_vault_t1_fields_readonly(data_dir) if t1_count is None else int(t1_count)
+    eff_t1_count = (_count_vault_t1_fields_readonly(data_dir) or 0) if t1_count is None else int(t1_count)
     items.append(
         {
             "id": "vault_t1",
@@ -477,6 +482,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         "count": 0,
         "ts": 0.0,
         "refreshing": False,
+        "generation": 0,
     }
 
     def _close_sources_ro_locked() -> None:
@@ -503,6 +509,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         with t1_cache["lock"]:
             t1_cache["sig"] = None
         with kv_cache["lock"]:
+            kv_cache["generation"] += 1
             kv_cache["ts"] = 0.0
             kv_cache["cfg_sig"] = None
             kv_cache["wiki_sig"] = None
@@ -556,6 +563,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                         tbl = conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='raw_events'"
                         ).fetchone()
+                        raw_revision = aggregate_changes.revision(conn, "raw_events")
                         if tbl is None:
                             by_source: dict[str, int] = {}
                             cur_max_rowid = 0
@@ -568,9 +576,11 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                             prev_full_at = float(sources_ro["full_reconciled_at"] or 0.0)
                             can_incremental = (
                                 not force_refresh
+                                and raw_revision is not None
+                                and raw_revision == sources_ro.get("raw_revision")
                                 and isinstance(prev_by_source, dict)
                                 and prev_max_rowid > 0
-                                and cur_max_rowid > prev_max_rowid
+                                and cur_max_rowid >= prev_max_rowid
                                 and (cur_max_rowid - prev_max_rowid) <= _SOURCES_MAX_DELTA_ROWS
                                 and (now_mono - prev_full_at) < _SOURCES_FULL_RECONCILE_TTL_SEC
                             )
@@ -604,6 +614,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
 
                     sources_ro["cache_key"] = (inode, snap_dv)
                     sources_ro["by_source"] = dict(by_source)
+                    sources_ro["raw_revision"] = raw_revision
                     sources_ro["max_rowid"] = cur_max_rowid
                     sources_ro["full_reconciled_at"] = full_reconciled_at
                     return by_source
@@ -628,10 +639,11 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         with plugin_labels_cache["lock"]:
             if not force_refresh and plugin_labels_cache["sig"] == sig:
                 return dict(plugin_labels_cache["labels"])
-        labels: dict[str, str] = {}
-        with contextlib.suppress(Exception):
-            labels = PluginManager(root).source_label_map()
-        with plugin_labels_cache["lock"]:
+            try:
+                labels = PluginManager(root).source_label_map()
+            except Exception:
+                plugin_labels_cache["sig"] = None
+                return {}
             plugin_labels_cache["sig"] = sig
             plugin_labels_cache["labels"] = dict(labels)
         return labels
@@ -641,8 +653,10 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         with t1_cache["lock"]:
             if not force_refresh and t1_cache["sig"] == sig:
                 return int(t1_cache["count"])
-        cnt = _count_vault_t1_fields_readonly(root)
-        with t1_cache["lock"]:
+            cnt = _count_vault_t1_fields_readonly(root)
+            if cnt is None:
+                t1_cache["sig"] = None
+                return 0
             t1_cache["sig"] = sig
             t1_cache["count"] = cnt
         return cnt
@@ -658,10 +672,12 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
             cached_wiki_sig = kv_cache["wiki_sig"]
             cached_cnt = int(kv_cache["count"])
             cached_ts = float(kv_cache["ts"])
+            cached_generation = kv_cache["generation"]
 
-        if not force_refresh and cached_cfg_sig == cfg_sig and cached_ts > 0.0:
-            if not cached_vroot_str:
-                return 0
+        cached = not force_refresh and cached_cfg_sig == cfg_sig and cached_ts > 0.0
+        if cached and not cached_vroot_str and (now_t - cached_ts) < _KV_COUNT_TTL_SEC:
+            return 0
+        if cached and cached_vroot_str:
             vroot_cached = Path(cached_vroot_str)
             cur_wiki_sig = _wiki_dir_sig(vroot_cached)
             if cur_wiki_sig == cached_wiki_sig:
@@ -670,7 +686,7 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                 # Stale-while-revalidate when only TTL elapsed and wiki dir mtimes match
                 should_spawn = False
                 with kv_cache["lock"]:
-                    if not kv_cache["refreshing"]:
+                    if not kv_cache["refreshing"] and kv_cache["generation"] == cached_generation:
                         kv_cache["refreshing"] = True
                         should_spawn = True
                 if should_spawn:
@@ -678,12 +694,20 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                         try:
                             fresh = _count_knowledge_vault_pages_fast(root, vr)
                             with kv_cache["lock"]:
-                                if kv_cache["cfg_sig"] == csig and kv_cache["vroot_str"] == str(vr):
+                                if (
+                                    kv_cache["generation"] == cached_generation
+                                    and kv_cache["cfg_sig"] == csig
+                                    and kv_cache["vroot_str"] == str(vr)
+                                ):
                                     kv_cache["count"] = fresh
                                     kv_cache["wiki_sig"] = wsig
                                     kv_cache["ts"] = time.monotonic()
                         except Exception:
-                            pass
+                            # Keep the previous valid count and back off for
+                            # one TTL. Never overwrite a newer foreground read.
+                            with kv_cache["lock"]:
+                                if kv_cache["generation"] == cached_generation:
+                                    kv_cache["ts"] = time.monotonic()
                         finally:
                             with kv_cache["lock"]:
                                 kv_cache["refreshing"] = False
@@ -699,7 +723,11 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         kv_count = 0
         vroot_str = ""
         wiki_sig: Any = None
-        with contextlib.suppress(Exception):
+        with kv_cache["lock"]:
+            kv_cache["generation"] += 1
+            generation = kv_cache["generation"]
+            kv_cache["ts"] = 0.0
+        try:
             kv_mgr = KnowledgeVaultManager(root)
             cfg = kv_mgr.get_config()
             vroot = _resolve_vault_root(cfg.get("vault_path") or "")
@@ -707,7 +735,11 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
                 vroot_str = str(vroot)
                 wiki_sig = _wiki_dir_sig(vroot)
                 kv_count = _count_knowledge_vault_pages_fast(root, vroot)
+        except Exception:
+            return 0
         with kv_cache["lock"]:
+            if kv_cache["generation"] != generation:
+                return kv_count
             kv_cache["cfg_sig"] = cfg_sig
             kv_cache["vroot_str"] = vroot_str
             kv_cache["wiki_sig"] = wiki_sig

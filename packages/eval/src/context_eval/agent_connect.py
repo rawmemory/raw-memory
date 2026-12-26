@@ -35,6 +35,7 @@ from typing import Any
 
 import yaml
 
+from context_hub import aggregate_changes
 from context_hub.agent_pause import read_pause_snapshot
 from context_hub.atomic_io import atomic_write_json, backup_corrupt_file
 from context_hub.cli import PAUSE_SNAPSHOT_FILENAME, _render_hook_context_output
@@ -1373,6 +1374,7 @@ _ORIG_SHUTIL_WHICH = shutil.which
 
 _CLIENT_SCAN_CACHE_MAX = 16
 _CLIENT_SCAN_CACHE_LOCK = threading.Lock()
+_CLIENT_SCAN_GENERATION = 0
 _CLIENT_SCAN_CACHE: OrderedDict[
     tuple[Any, ...], tuple[tuple[Any, ...], tuple[Any, ...] | None, list[dict[str, Any]]]
 ] = OrderedDict()
@@ -1386,15 +1388,21 @@ _VISIBILITY_RO_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 def invalidate_agents_connect_cache() -> None:
     """Drop cached local client scans, host binary probes, and visibility snapshots."""
+    global _CLIENT_SCAN_GENERATION
     with _HOST_PROBE_CACHE_LOCK:
         _HOST_PROBE_CACHE["ts"] = 0.0
         _HOST_PROBE_CACHE["bins"] = {}
         _HOST_PROBE_CACHE["apps"] = {}
     with _CLIENT_SCAN_CACHE_LOCK:
+        _CLIENT_SCAN_GENERATION += 1
         _CLIENT_SCAN_CACHE.clear()
     with _VISIBILITY_RO_CACHE_LOCK:
-        for slot in _VISIBILITY_RO_CACHE.values():
+        slots = tuple(_VISIBILITY_RO_CACHE.values())
+    # Never wait for a database query while holding the global LRU lock.
+    for slot in slots:
+        with slot["lock"]:
             slot["cache_key"] = None
+            slot["snap"] = None
             slot["raw_by_src_priv"] = None
             slot["max_rowid"] = 0
             slot["full_reconciled_at"] = 0.0
@@ -1435,19 +1443,23 @@ def _probe_host_installed_cached(spec: AgentClientSpec) -> bool:
         apps_cache: dict[str, bool] = _HOST_PROBE_CACHE["apps"]
 
     for bin_name in spec.detect_bins:
-        hit = bins_cache.get(bin_name)
+        with _HOST_PROBE_CACHE_LOCK:
+            hit = bins_cache.get(bin_name)
         if hit is None:
             hit = bool(shutil.which(bin_name))
             with _HOST_PROBE_CACHE_LOCK:
-                _HOST_PROBE_CACHE["bins"][bin_name] = hit
+                if bins_cache is _HOST_PROBE_CACHE["bins"]:
+                    bins_cache[bin_name] = hit
         if hit:
             return True
     for app_path in spec.detect_app_paths:
-        hit = apps_cache.get(app_path)
+        with _HOST_PROBE_CACHE_LOCK:
+            hit = apps_cache.get(app_path)
         if hit is None:
             hit = Path(app_path).exists()
             with _HOST_PROBE_CACHE_LOCK:
-                _HOST_PROBE_CACHE["apps"][app_path] = hit
+                if apps_cache is _HOST_PROBE_CACHE["apps"]:
+                    apps_cache[app_path] = hit
         if hit:
             return True
     return False
@@ -2832,7 +2844,6 @@ def get_client_injection_preview(
     spec = _find_client_spec(client_id)
     home = Path(home_dir).expanduser() if home_dir else Path.home()
     allow_host_probe = home_dir is None
-    invalidate_agents_connect_cache()
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
     client = _inspect_client_config(
         spec,
@@ -3160,6 +3171,7 @@ def _close_visibility_slot_locked(slot: dict[str, Any]) -> None:
     slot["conn"] = None
     slot["inode"] = None
     slot["cache_key"] = None
+    slot["snap"] = None
     slot["raw_by_src_priv"] = None
     slot["max_rowid"] = 0
     slot["full_reconciled_at"] = 0.0
@@ -3169,6 +3181,7 @@ def _close_visibility_slot_locked(slot: dict[str, Any]) -> None:
 
 
 def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
+    retired = []
     with _VISIBILITY_RO_CACHE_LOCK:
         slot = _VISIBILITY_RO_CACHE.get(db_key)
         if slot is not None:
@@ -3176,8 +3189,7 @@ def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
             return slot
         while len(_VISIBILITY_RO_CACHE) >= _VISIBILITY_RO_CACHE_MAX:
             _, evicted = _VISIBILITY_RO_CACHE.popitem(last=False)
-            with evicted["lock"]:
-                _close_visibility_slot_locked(evicted)
+            retired.append(evicted)
         slot = {
             "lock": threading.Lock(),
             "conn": None,
@@ -3189,7 +3201,24 @@ def _get_or_create_visibility_slot(db_key: str) -> dict[str, Any]:
             "full_reconciled_at": 0.0,
         }
         _VISIBILITY_RO_CACHE[db_key] = slot
-        return slot
+    for evicted in retired:
+        with evicted["lock"]:
+            _close_visibility_slot_locked(evicted)
+    return slot
+
+
+@contextlib.contextmanager
+def _locked_visibility_slot(db_key: str):
+    # An entry may have been evicted between lookup and acquiring its lock.
+    # Never reopen the connection of a retired entry.
+    while True:
+        slot = _get_or_create_visibility_slot(db_key)
+        with slot["lock"]:
+            with _VISIBILITY_RO_CACHE_LOCK:
+                if _VISIBILITY_RO_CACHE.get(db_key) is not slot:
+                    continue
+            yield slot
+            return
 
 
 def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
@@ -3218,12 +3247,11 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
 
     inode = (int(st.st_dev), int(st.st_ino))
     db_key = str(db_path.resolve())
-    slot = _get_or_create_visibility_slot(db_key)
     core_sources = frozenset(
         {"browser", "clipboard", "window", "ai_chat", "voice", "audio", "vault", "notes.manual"}
     )
 
-    with slot["lock"]:
+    with _locked_visibility_slot(db_key) as slot:
         for attempt in range(2):
             try:
                 if slot["conn"] is None or slot["inode"] != inode:
@@ -3283,13 +3311,16 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
 
                     max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM raw_events").fetchone()
                     cur_max_rowid = int(max_row[0] or 0) if max_row is not None else 0
+                    raw_revision = aggregate_changes.revision(conn, "raw_events")
                     prev_map = slot["raw_by_src_priv"]
                     prev_max_rowid = int(slot["max_rowid"] or 0)
                     prev_full_at = float(slot["full_reconciled_at"] or 0.0)
                     can_incremental = (
                         isinstance(prev_map, dict)
+                        and raw_revision is not None
+                        and raw_revision == slot.get("raw_revision")
                         and prev_max_rowid > 0
-                        and cur_max_rowid > prev_max_rowid
+                        and cur_max_rowid >= prev_max_rowid
                         and (cur_max_rowid - prev_max_rowid) <= _VISIBILITY_MAX_DELTA_ROWS
                         and (now_mono - prev_full_at) < _VISIBILITY_FULL_RECONCILE_TTL_SEC
                     )
@@ -3334,6 +3365,7 @@ def build_agent_visibility_snapshot(data_dir: Path) -> dict[str, Any]:
 
                 slot["cache_key"] = (inode, snap_dv)
                 slot["snap"] = dict(snap)
+                slot["raw_revision"] = raw_revision
                 slot["raw_by_src_priv"] = by_src_priv
                 slot["max_rowid"] = cur_max_rowid
                 slot["full_reconciled_at"] = full_reconciled_at
@@ -3375,6 +3407,8 @@ def get_agents_connect_status(
     scan_cache_key: tuple[Any, ...] | None = None
     scan_fp: tuple[Any, ...] | None = None
     if can_use_scan_cache:
+        with _CLIENT_SCAN_CACHE_LOCK:
+            scan_generation = _CLIENT_SCAN_GENERATION
         scan_cache_key = (
             str(root),
             str(home),
@@ -3434,9 +3468,10 @@ def get_agents_connect_status(
                     _stat_sig(root / "hub.sqlite3-wal"),
                 )
             with _CLIENT_SCAN_CACHE_LOCK:
-                while len(_CLIENT_SCAN_CACHE) >= _CLIENT_SCAN_CACHE_MAX and scan_cache_key not in _CLIENT_SCAN_CACHE:
-                    _CLIENT_SCAN_CACHE.popitem(last=False)
-                _CLIENT_SCAN_CACHE[scan_cache_key] = (scan_fp, stored_hook_sig, copy.deepcopy(clients))
+                if scan_generation == _CLIENT_SCAN_GENERATION:
+                    while len(_CLIENT_SCAN_CACHE) >= _CLIENT_SCAN_CACHE_MAX and scan_cache_key not in _CLIENT_SCAN_CACHE:
+                        _CLIENT_SCAN_CACHE.popitem(last=False)
+                    _CLIENT_SCAN_CACHE[scan_cache_key] = (scan_fp, stored_hook_sig, copy.deepcopy(clients))
 
     connected_count = sum(1 for c in clients if c["connected"])
     installed_count = sum(1 for c in clients if c["detected"])

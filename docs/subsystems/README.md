@@ -195,6 +195,22 @@ No extra collection, model call or automated handoff is involved.
 
 Verify with `uv run pytest tests/test_todo_board.py tests/test_context_stream.py tests/test_hub_v2_api_mcp.py tests/test_context_reviews.py tests/test_todo_reply_intent.py`.
 
+### Workbench summary caches
+
+`aggregate_changes.py` installs two integer revisions in the normal Hub
+schema migration. The existing startup probe checks the table, row and
+triggers. Subsequent opens of a current database require no write lock.
+Only edits or deletes affecting cached counts or row ordering advance a
+revision. Routine appends add no counter writes. No raw content is copied.
+
+Agent visibility, source counts, onboarding and Today read these revisions
+in the same read-only snapshot as their rowid deltas. A missing trigger,
+older archive or revision change requires an exact query. Manual refresh
+recounts links immediately. A slower background result cannot replace a
+newer read. Active Markdown card caches also expire at local midnight.
+Unavailable onboarding evidence returns 503 and cannot establish first use.
+Verify with `uv run pytest tests/test_wave3r*.py tests/test_today_pulse_api.py`.
+
 ### Workbench review and continuation (REC-315, REC-316, REC-317)
 
 `workbench_todos.py` owns the loopback, same-origin routes under
