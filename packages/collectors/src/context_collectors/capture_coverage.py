@@ -174,7 +174,9 @@ def _check_selection(root: Path, source: str) -> None:
         raise audit._Blocked
 
 
-def _has_tracking(db: sqlite3.Connection, channel: str, provider: str | None) -> bool:
+def _has_tracking(
+    db: sqlite3.Connection, channel: str, provider: str | None, *, bookmark_snapshot: bool = False,
+) -> bool:
     """No initial discovery for a channel the owner has never collected."""
     collector, prefix = {
         "browser": ("browser", "browser"),
@@ -182,6 +184,11 @@ def _has_tracking(db: sqlite3.Connection, channel: str, provider: str | None) ->
         "clipboard": ("clipcontext", "manifest"),
         "voice": ("audio", "inbox"),
     }[channel]
+    if channel == "browser" and bookmark_snapshot and db.execute(
+        "SELECT 1 FROM collector_checkpoints WHERE collector='browser' "
+        "AND source_key GLOB 'browser_bookmarks:*' LIMIT 1"
+    ).fetchone():
+        return True
     return db.execute(
         "SELECT 1 FROM collector_checkpoints WHERE collector=? AND source_key GLOB ? LIMIT 1",
         (collector, f"{prefix}:*"),
@@ -280,7 +287,7 @@ def report(root: Path, channels: Iterable[str], *, providers: Iterable[str] = ()
                 opted_in = compare and channel in _COMPARABLE
                 with audit._read_index(root) as db:
                     snapshot = _inventory(db, channel, source, provider, since_ms, through_ms, daily)
-                    tracked = opted_in and _has_tracking(db, channel, provider)
+                    tracked = opted_in and _has_tracking(db, channel, provider, bookmark_snapshot=bookmark_snapshot)
                 if tracked or (channel == "im" and im_archive is not None):
                     if channel == "im":
                         raw = capture_messages.compare(root, im_archive, since_ms, through_ms)

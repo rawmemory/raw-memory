@@ -513,19 +513,11 @@ def _browser(
     index = _indexed_visits(db, start, end)
     for src in sources:
         cp = _position(db, collector.name, src.source_key)
-        if cp is None:
-            stats["untracked"] += 1
-            continue
         _check(root, collector.name)
         if collector._load_policy() != policy:
             raise _Blocked
-        if not _available_database(src.db_path):
-            stats["read_errors"] += 1
-            stats["unsafe_or_unavailable_database"] += 1
-            continue
         pending = _BrowserCounts()
         try:
-            cursor = json.loads(cp["cursor_json"] or "{}")
             label = f"{src.browser}:{src.profile}" if src.engine != "safari" else "safari"
             owner = _position(db, collector.name, f"browser_profile_owner:{label}")
             ref = json.loads(owner["cursor_json"] or "{}").get("profile_ref") if owner else None
@@ -538,6 +530,16 @@ def _browser(
                     _check(root, collector.name)
                 elif src.bookmarks_path:
                     bookmark_counts["unavailable_profiles"] += 1
+            # Current bookmark receipts are bound to their own checkpoint and
+            # profile. A missing or damaged visit cursor is a separate gap.
+            if cp is None:
+                stats["untracked"] += 1
+                continue
+            if not _available_database(src.db_path):
+                stats["read_errors"] += 1
+                stats["unsafe_or_unavailable_database"] += 1
+                continue
+            cursor = json.loads(cp["cursor_json"] or "{}")
             namespace = scope + (cursor.get("generation") or "")
             failure = _compare_profile(root, src, collector, policy, namespace, index, start, end, pending)
         except _Blocked:

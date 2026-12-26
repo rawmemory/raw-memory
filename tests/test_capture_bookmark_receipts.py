@@ -64,6 +64,32 @@ def test_opt_in_distinguishes_current_checkpoint_backlog_and_withdrawal(ledger, 
     assert output["matched"] == 2 and output["withdrawn"] == 1 and output["missing"] == 0
 
 
+@pytest.mark.parametrize("history", ["unavailable", "untracked", "malformed"])
+def test_current_bookmark_proofs_do_not_depend_on_a_readable_visit_cursor(ledger, monkeypatch, history):
+    from context_collectors import capture_audit
+
+    _, store, tick, check = ledger
+    tick()
+    tick()
+    if history == "unavailable":
+        available = capture_audit._available_database
+        monkeypatch.setattr(capture_audit, "_available_database", lambda path: path.name != "History" and available(path))
+    else:
+        mutation = ("DELETE FROM collector_checkpoints" if history == "untracked" else
+                    "UPDATE collector_checkpoints SET cursor_json='not-json'")
+        with closing(sqlite3.connect(store.data_dir / "hub.sqlite3")) as db, db:
+            assert db.execute(mutation + " WHERE source_key GLOB 'browser:*'").rowcount == 1
+        if history == "untracked":
+            assert "bookmark_snapshot" not in check()["channels"][0]
+
+    monkeypatch.setattr(browser, "_parse_chromium_bookmarks", lambda *a, **kw: pytest.fail("opened bookmark body"))
+    snapshot = check(bookmark_snapshot=True)["channels"][0]
+    assert snapshot["status"] != "observed_match"
+    assert snapshot["sources"].get("compared", 0) == 0
+    assert snapshot["bookmark_snapshot"]["matched"] == 3
+    assert snapshot["bookmark_snapshot"]["compared_profiles"] == 1
+
+
 @pytest.mark.parametrize("what", ["stale", "missing", "wrong_device", "title", "scope", "paused"])
 def test_stale_policy_and_foreign_editions_never_prove_a_bookmark(ledger, what):
     path, store, tick, check = ledger
