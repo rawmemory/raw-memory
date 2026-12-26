@@ -21,9 +21,10 @@ from typing import Any
 
 from .temporal import TemporalWindow, relative_date_phrases, turn_time_proximity
 
-DEFAULT_EMBED_MODEL = os.environ.get("RAW_MEMORY_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
-DEFAULT_RERANK_MODEL = os.environ.get("RAW_MEMORY_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-12-v2")
 MULTILINGUAL_EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_EMBED_MODEL = os.environ.get("RAW_MEMORY_EMBED_MODEL", MULTILINGUAL_EMBED_MODEL)
+DEFAULT_SEMANTIC_MIN_SCORE = 0.45
+DEFAULT_RERANK_MODEL = os.environ.get("RAW_MEMORY_RERANK_MODEL", "Xenova/ms-marco-MiniLM-L-12-v2")
 MULTILINGUAL_RERANK_MODEL = os.environ.get(
     "RAW_MEMORY_MULTILINGUAL_RERANK_MODEL", "BAAI/bge-reranker-v2-m3-int8"
 )
