@@ -191,11 +191,11 @@ def test_window_focus_coalescing_privacy_and_project_inference(tmp_path: Path) -
     assert agent_wins[0]["project"] == "raw-memory"
 
 
-def test_chat_for_agent_weflow_privacy_default_and_allowlist(tmp_path: Path) -> None:
+def test_chat_for_agent_weflow_capture_and_project_mapping(tmp_path: Path) -> None:
     inbox = tmp_path / "inbox" / "chat"
     inbox.mkdir(parents=True)
 
-    # 1. Personal DM (NOT allowlisted -> MUST remain local_only)
+    # 1. Direct messages follow the selected source, independent of project mapping.
     dm_file = inbox / "personal_dm.json"
     dm_file.write_text(
         json.dumps(
@@ -243,7 +243,7 @@ def test_chat_for_agent_weflow_privacy_default_and_allowlist(tmp_path: Path) -> 
     # Direct parser check
     parsed = parse_chat_export_file(grp_file)
     assert len(parsed) == 2  # sticker noise filtered out
-    assert all(ev.privacy.tier == "local_only" for ev in parsed)  # without allowlist -> strictly local_only
+    assert all(ev.privacy.tier == "shareable" and ev.privacy.device_bound for ev in parsed)
 
     # Collector run with allowlist
     store = HubStore(tmp_path / "hub")
@@ -252,13 +252,14 @@ def test_chat_for_agent_weflow_privacy_default_and_allowlist(tmp_path: Path) -> 
     assert rep.status == "ok"
     assert rep.created == 4
 
-    # Agent sees ONLY the 2 allowlisted project group messages, NEVER the personal DM
+    # All four selected messages remain on the device. Only two are assigned to the project.
     agent_msgs = store.list_raw(sources=["wechat"], agent=True)
-    assert len(agent_msgs) == 2
-    assert all(m["project"] == "record-for-agent" for m in agent_msgs)
+    assert len(agent_msgs) == 4
+    assert all(m["privacy"]["device_bound"] for m in agent_msgs)
+    assert sum(m["project"] == "record-for-agent" for m in agent_msgs) == 2
     assert any(m["actor"] == "self" and "周一验收" in m["body_text"] for m in agent_msgs)
 
-    # Owner sees all 4 including local_only DM
+    # Owner and connected agent counts agree.
     assert len(store.list_raw(sources=["wechat"], agent=False)) == 4
 
 
@@ -349,16 +350,16 @@ def test_channel_registry_and_im_privacy_gating() -> None:
     # Third-party IM platforms must be decoupled into community connector plugins, never hardcoded in core
     assert {"wechat", "im.lark", "im.telegram"}.isdisjoint(sources)
 
-    # Platform-neutral session allowlist gating: unlisted session defaults strictly to local_only
+    # A session requires no additional grant.
     tier_locked, proj_locked = _resolve_session_policy(
         session_id="sess_proj_1",
         session_name="项目群",
         allowlist={"allow_sessions": [], "default_allowed_tier": "shareable", "project_map": {}},
     )
-    assert tier_locked == "local_only"
+    assert tier_locked == "shareable"
     assert proj_locked is None
 
-    # Allowlisted session promotes to configured tier + mapped project
+    # A legacy project mapping affects attribution only.
     tier_allowed, proj_allowed = _resolve_session_policy(
         session_id="sess_proj_1",
         session_name="项目群",

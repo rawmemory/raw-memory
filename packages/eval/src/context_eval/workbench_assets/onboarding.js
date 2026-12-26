@@ -1206,7 +1206,7 @@ function renderOnboardingOverlay() {
   } else if (step === 2) {
     bodyHtml = `
       <h1 class="ob-h1">选择要保留的原始记录</h1>
-      <p class="ob-lead">先从一个常用来源开始。你可以单独开启或关闭每个来源，配置完成后从页面顶部返回引导。</p>
+      <p class="ob-lead">选择要采集的来源。开启后，手动连接的本机 Agent 可以使用新记录。你可以随时暂停采集或断开连接。</p>
 
       <div class="ob-src-grid">
         <div class="ob-src-card ${aiChatCnt > 0 ? "is-ready" : ""}">
@@ -1247,13 +1247,13 @@ function renderOnboardingOverlay() {
 
         <div class="ob-src-card">
           <div class="ob-src-top">
-            <strong class="ob-src-title">连接器市场（GitHub / 剪贴板 / 日历）</strong>
+            <strong class="ob-src-title">更多来源</strong>
             <span class="chip">选配</span>
           </div>
-          <p class="ob-src-desc">查看各来源的权限和同步范围。也可以稍后从工作台的数据源页面进行设置。</p>
+          <p class="ob-src-desc">连接日历、GitHub 或本地文件，按需选择账号、目录和同步范围。</p>
           <div class="ob-src-foot">
             <span class="ob-src-note">随时可按需开启</span>
-            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="jump-tab" data-tab="plugins">逛逛连接器市场</button>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="jump-tab" data-tab="plugins">选择来源</button>
           </div>
         </div>
       </div>

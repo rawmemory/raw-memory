@@ -60,3 +60,27 @@ def test_live_desktop_bridges_are_independent_in_legacy_catalog(tmp_path):
     items = manager.fetch_registry_catalog(str(catalog))["plugins"]
     assert [item.get("separate_extension", False) for item in items] == [True, False, True]
     assert json.loads(catalog.read_text()) == original
+
+
+def test_independent_install_requires_activation_and_upgrade_preserves_pause(tmp_path):
+    source = tmp_path / "bridge"
+    plugin_id = "sample-bridge"
+    PluginManager.scaffold_plugin(
+        source, plugin_id=plugin_id, name="Bridge", source_namespace="im.bridge",
+    )
+    path = source / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["ui_views"] = ["im_threads", "social_feed"]
+    path.write_text(json.dumps(manifest))
+    manager = PluginManager(tmp_path / "hub")
+    manager.install_from_local_dir(source)
+    plugin = manager.get_plugin(plugin_id)
+    assert plugin["separate_extension"] and not plugin["enabled"]
+    with pytest.raises(PermissionError):
+        manager.run_action(plugin_id, "sync_once")
+    assert manager.set_enabled(plugin_id, True)["enabled"]
+    assert not manager.set_enabled(plugin_id, False)["enabled"]
+    manifest["version"] = "0.1.1"
+    path.write_text(json.dumps(manifest))
+    manager.install_from_local_dir(source)
+    assert not manager.get_plugin(plugin_id)["enabled"]

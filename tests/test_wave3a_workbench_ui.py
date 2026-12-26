@@ -773,7 +773,7 @@ const dom = new JSDOM(payload.html, {
     whHasLegacyReleasedRatio: whText.includes('已放行'),
     whHasSessionCount: whText.includes('250 个会话'),
     whModalHasLegacyAllowlistCopy: whModalText.includes('AI 放行名单') || whModalText.includes('已放行'),
-    whModalHasCaptureCopy: whModalText.includes('参与采集的会话'),
+    whModalHasCaptureCopy: whModalText.includes('后续采集的会话') && whModalText.includes('已有记录不变'),
     knHasPrivateChk,
     knHasPrivateLabel: knSettingsText.includes('私密/社交会话按白名单纳入'),
     knowledgeConfigPosts,

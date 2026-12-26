@@ -75,7 +75,7 @@ function _maStateInit() {
   if (STATE.maAboutProfileOpen !== null && typeof STATE.maAboutProfileOpen !== "boolean") {
     STATE.maAboutProfileOpen = null;
   }
-  if (!STATE.maPrivacy) STATE.maPrivacy = "all";
+  if (!["all", "agent"].includes(STATE.maPrivacy)) STATE.maPrivacy = "all";
   if (typeof STATE.maRedactPreview !== "boolean") STATE.maRedactPreview = false;
   if (typeof STATE.maIncludeInactive !== "boolean") STATE.maIncludeInactive = false;
   if (!STATE.maKind) STATE.maKind = "all";
@@ -687,7 +687,7 @@ function _maScopeLabel(item, projectProfiles) {
 }
 
 function _maPrivacyMeta(tier) {
-  if (tier === "local_only") return { label: "仅本机", dotCls: "amber", chipCls: "amber" };
+  if (tier === "local_only") return { label: "旧版受限记录", dotCls: "amber", chipCls: "amber" };
   if (tier === "redacted") return { label: "脱敏可见", dotCls: "accent", chipCls: "accent" };
   return { label: "Agent 可用", dotCls: "ok", chipCls: "ok" };
 }
@@ -786,7 +786,6 @@ function _maApplyPrivacyAndQuery(allItems, opts) {
   return allItems.filter((it) => {
     if (STATE.maKind && STATE.maKind !== "all" && it.kind !== STATE.maKind) return false;
     if (agentOnly && (it.privacy_tier === "local_only" || it.needs_review)) return false;
-    if (!agentOnly && STATE.maPrivacy === "local_only" && it.privacy_tier !== "local_only") return false;
     if (q) {
       const hay = `${it.title} ${it.raw_title} ${it.body} ${it.project} ${it.tags.join(" ")} ${it.evidence_sources.join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -1318,8 +1317,6 @@ function _maApplySelectedTargetFromAtlas(target) {
     _maClearSidebarProjectFilter();
   }
   if (STATE.maPrivacy === "agent" && found.privacy_tier === "local_only") {
-    STATE.maPrivacy = "all";
-  } else if (STATE.maPrivacy === "local_only" && found.privacy_tier !== "local_only") {
     STATE.maPrivacy = "all";
   }
 
@@ -2114,7 +2111,7 @@ function _maRenderRailRow(it, isSelected, opts) {
         <span class="mv2-rail-foot-l">
           <span class="mv2-rail-kind${it.kind === "procedure" ? " is-proc" : ""}">${esc(kindLbl)}</span>
           ${showProcMarker ? `<span class="mv2-rail-proc">常驻原则</span>` : ""}
-          ${isPrivate ? `<span class="ma-ev-priv-amber">仅本机</span>` : ""}
+          ${isPrivate ? `<span class="ma-ev-priv-amber">旧版受限记录</span>` : ""}
           ${needsRev ? `<span class="mv2-rail-review">待核对</span>` : ""}
         </span>
         ${rightMeta ? `<span class="mv2-rail-meta${showHeatMeta ? " is-heat" : ""}${isHeatZero ? " is-zero" : ""} tnum">${esc(rightMeta)}</span>` : ""}
@@ -2365,7 +2362,6 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
     body: "",
     scope: defaultScope,
     project: defaultProj,
-    privacy_tier: "shareable",
     tags: "",
   };
   const projDisabled = dr.scope !== "project";
@@ -2404,8 +2400,7 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
         </div>
         <div class="edit-field"><label for="ma_new_scope">生效范围</label><select id="ma_new_scope" data-ma-draft="scope"><option value="global" ${dr.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${dr.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${dr.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
         <div class="edit-field" id="ma_new_proj_field" style="${projDisabled ? "opacity:0.55;" : ""}"><label for="ma_new_proj">归属项目</label><input id="ma_new_proj" type="text" data-ma-draft="project" value="${esc(projDisabled ? "" : dr.project)}" placeholder="${projDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${projDisabled ? "disabled" : ""} /></div>
-        <div class="edit-field"><label for="ma_new_priv">可见性</label><select id="ma_new_priv" data-ma-draft="privacy_tier"><option value="shareable" ${dr.privacy_tier !== "local_only" ? "selected" : ""}>Agent 可用</option><option value="local_only" ${dr.privacy_tier === "local_only" ? "selected" : ""}>仅本机</option></select></div>
-        <div class="edit-field"><label for="ma_new_tags">标签</label><input id="ma_new_tags" type="text" data-ma-draft="tags" value="${esc(dr.tags)}" placeholder="空格或逗号分隔" /></div>
+        <div class="edit-field full"><label for="ma_new_tags">标签</label><input id="ma_new_tags" type="text" data-ma-draft="tags" value="${esc(dr.tags)}" placeholder="空格或逗号分隔" /></div>
       </div>
       <div class="ma-row-end ma-form-actions">
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ma-action="close-compose">取消</button>
@@ -2447,7 +2442,7 @@ function _maRenderProfileCard(profItem) {
       <div class="mv2-sheet-meta">${esc(metaLine)}</div>
       ${showBody ? `<div class="ma-sheet-body mv2-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(profItem.body, { enableWikiLinks: true }) : `<p>${esc(profItem.body)}</p>`}</div>` : ""}
       <div class="mv2-evidence-sec">
-        <div class="mv2-ev-static">${isFocus ? "近期焦点由日常对话自动汇总，到期后自动衰减，无需手动维护。" : "来自你的长期个人画像，AI 协作时会自动参考。"}</div>
+        <div class="mv2-ev-static">${isFocus ? "近期焦点由日常对话自动汇总，到期后自动衰减，无需手动维护。" : "来自你的长期个人画像，手动连接的助手可以在协作时参考。"}</div>
       </div>
     </section>
   `;
@@ -2558,7 +2553,7 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                             <div class="ma-ev-meta">
                               ${evMeta ? `<span class="ma-ev-time">${esc(evMeta)}</span>` : ""}
                               ${_maVoiceVerificationChip(ev)}
-                              ${ev.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">仅本机</span>` : (ev.privacy_tier === "redacted" ? `<span class="ma-ev-time">脱敏可见</span>` : "")}
+                              ${ev.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">旧版受限记录</span>` : (ev.privacy_tier === "redacted" ? `<span class="ma-ev-time">脱敏可见</span>` : "")}
                             </div>
                             <div class="ma-ev-acts">
                               ${canFetchFull ? `
@@ -2728,8 +2723,6 @@ function _maExternalAgentChipHtml(cur, isVerified) {
 }
 
 function _maRenderArtifactDrawer(cur, projectProfiles) {
-  const priv = _maPrivacyMeta(cur.privacy_tier);
-  const isAllow = cur.privacy_tier !== "local_only";
   const isEditing = STATE.maEditingId === cur.id;
   const proposal = cur.needs_review && (cur.tags || []).some((tag) => tag.toLowerCase() === "tentative");
   const isVerified = !cur.needs_review && (cur.trust_level === "user_direct" || (cur.feedback && cur.feedback.verdict === "accurate"));
@@ -2764,20 +2757,7 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
             ${_maRenderCenterActionBtn(cur.artifact_type, cur.id, cur.title)}
             <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="copy-markdown" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" title="复制 Markdown 原文">复制 Markdown</button>
             <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">编辑</button>
-            <label class="md-switch-wrap mv2-priv-toggle">
-              <span class="mv2-priv-lbl">${esc(priv.label)}</span>
-              <button
-                type="button"
-                class="md-switch ${isAllow ? "on" : ""}"
-                role="switch"
-                aria-checked="${isAllow ? "true" : "false"}"
-                aria-label="切换 Agent 可用性"
-                data-ma-action="toggle-privacy"
-                data-kind="${esc(cur.artifact_type)}"
-                data-id="${esc(cur.id)}"
-                data-tier="${esc(cur.privacy_tier)}"
-              ></button>
-            </label>
+            ${cur.privacy_tier === "local_only" ? `<span class="chip amber">旧版受限记录</span>` : ""}
           `}
           <div class="pop-wrap">
             <button
@@ -2815,11 +2795,9 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           kind: cur.kind,
           scope: cur.scope,
           project: cur.project || "",
-          privacy_tier: isAllow ? "shareable" : "local_only",
           tags: (cur.tags || []).join(", "),
         };
         const edProjDisabled = draft.scope !== "project";
-        const edAllow = draft.privacy_tier !== "local_only";
         const editMode = STATE.maEditPreviewMode === "preview" ? "preview" : "edit";
         return `
         <div class="ma-edit-panel ma-form-sheet">
@@ -2841,14 +2819,12 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
             </div>
             ${cur.artifact_type === "memory" ? `
               <div class="edit-field"><label for="ma_ed_kind">记忆类型</label><select id="ma_ed_kind" data-ma-ed-draft="kind">${ATLAS_KIND_CATALOG.filter((t) => t.key !== "decision").map((t) => `<option value="${esc(t.key)}" ${draft.kind === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select></div>
-              <div class="edit-field"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv" data-ma-ed-draft="privacy_tier"><option value="shareable" ${edAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!edAllow ? "selected" : ""}>仅本机</option></select></div>
               <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope" data-ma-ed-draft="scope"><option value="global" ${draft.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${draft.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${draft.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
               <div class="edit-field" id="ma_ed_proj_field" style="${edProjDisabled ? "opacity:0.55;" : ""}"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" data-ma-ed-draft="project" value="${esc(edProjDisabled ? "" : draft.project)}" placeholder="${edProjDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${edProjDisabled ? "disabled" : ""} /></div>
               <div class="edit-field full"><label for="ma_ed_tags">标签</label><input id="ma_ed_tags" type="text" data-ma-ed-draft="tags" value="${esc(draft.tags)}" placeholder="空格或逗号分隔" /></div>
             ` : `
               <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope" data-ma-ed-draft="scope"><option value="global" ${draft.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${draft.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${draft.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
               <div class="edit-field" id="ma_ed_proj_field" style="${edProjDisabled ? "opacity:0.55;" : ""}"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" data-ma-ed-draft="project" value="${esc(edProjDisabled ? "" : draft.project)}" placeholder="${edProjDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${edProjDisabled ? "disabled" : ""} /></div>
-              <div class="edit-field full"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv" data-ma-ed-draft="privacy_tier"><option value="shareable" ${edAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!edAllow ? "selected" : ""}>仅本机</option></select></div>
             `}
           </div>
           <div class="ma-row-end ma-form-actions">
@@ -3201,7 +3177,7 @@ function _maRenderGraphLegendHtml() {
       <span class="mg-leg-item"><span class="mg-leg-line is-supersedes supersedes"></span>决策取代</span>
       ${STATE.maGraphEntities ? `<span class="mg-leg-item"><span class="mg-leg-line is-entity entity"></span>共享实体</span>` : ""}
       ${STATE.maGraphL1Links ? `<span class="mg-leg-item"><span class="mg-leg-line is-l1 l1"></span>原文锚点</span>` : ""}
-      <span class="mg-leg-item"><span class="mg-leg-dot amber"></span>仅本机</span>
+      <span class="mg-leg-item"><span class="mg-leg-dot amber"></span>旧版受限记录</span>
     </div>
   `;
 }
@@ -3431,10 +3407,9 @@ function _maRenderHistoryView(atlas, part, projectProfiles) {
           </div>
 
           <div class="mv2-history-right-ctrls">
-            <div class="md-seg mv2-mini-seg" aria-label="隐私边界">
+            <div class="md-seg mv2-mini-seg" aria-label="筛选记录">
               <button type="button" class="md-seg-btn ${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部</button>
               <button type="button" class="md-seg-btn ${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可用</button>
-              <button type="button" class="md-seg-btn ${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机</button>
             </div>
             <label class="md-switch-wrap mv2-redact-toggle">
               <span class="mv2-priv-lbl">Agent 脱敏视角</span>
@@ -3480,7 +3455,7 @@ function _maRenderHistoryView(atlas, part, projectProfiles) {
                   >
                     <span class="mv2-history-title">${esc(it.title)}</span>
                     <span class="mv2-history-proj">${esc(projLabel)}</span>
-                    ${it.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">仅本机</span>` : ""}
+                    ${it.privacy_tier === "local_only" ? `<span class="ma-ev-priv-amber">旧版受限记录</span>` : ""}
                   </button>
                   <div class="mv2-history-row-r">
                     <span class="mv2-history-age tnum">${esc(statusText)}</span>
@@ -3693,10 +3668,9 @@ function renderMemory() {
                 <div class="pop-menu ma-filter-pop" role="dialog" aria-label="隐私与视角筛选">
                   <div class="ma-pop-sec">
                     <div class="ma-pop-lbl">可见范围</div>
-                    <div class="md-seg ma-pop-seg" aria-label="隐私边界">
+                    <div class="md-seg ma-pop-seg" aria-label="筛选记录">
                       <button type="button" class="md-seg-btn ${STATE.maPrivacy === "all" ? "on" : ""}" data-ma-action="set-privacy" data-value="all">全部</button>
                       <button type="button" class="md-seg-btn ${STATE.maPrivacy === "agent" ? "on" : ""}" data-ma-action="set-privacy" data-value="agent">Agent 可用</button>
-                      <button type="button" class="md-seg-btn ${STATE.maPrivacy === "local_only" ? "on" : ""}" data-ma-action="set-privacy" data-value="local_only">仅本机</button>
                     </div>
                   </div>
                   <div class="ma-pop-sec">
@@ -3867,7 +3841,6 @@ function _maCaptureComposeDraft() {
     body: document.getElementById("ma_new_body")?.value || "",
     scope: document.getElementById("ma_new_scope")?.value || "global",
     project: document.getElementById("ma_new_proj")?.value ?? (STATE.maActiveProject || STATE.project || ""),
-    privacy_tier: document.getElementById("ma_new_priv")?.value || "shareable",
     tags: document.getElementById("ma_new_tags")?.value || "",
   };
 }
@@ -3883,7 +3856,6 @@ function _maCaptureEditDraft() {
     kind: document.getElementById("ma_ed_kind")?.value || prev.kind || "fact",
     scope: document.getElementById("ma_ed_scope")?.value || prev.scope || "global",
     project: document.getElementById("ma_ed_proj")?.value ?? prev.project ?? "",
-    privacy_tier: document.getElementById("ma_ed_priv")?.value || prev.privacy_tier || "shareable",
     tags: document.getElementById("ma_ed_tags")?.value ?? prev.tags ?? "",
   };
 }
@@ -3945,7 +3917,6 @@ async function _maSaveStudioEdit(id, artifactType) {
   const body = (document.getElementById("ma_ed_body")?.value || "").trim();
   const scope = document.getElementById("ma_ed_scope")?.value || "global";
   const project = (document.getElementById("ma_ed_proj")?.value || "").trim();
-  const privacyTier = document.getElementById("ma_ed_priv")?.value || "shareable";
   const kind = document.getElementById("ma_ed_kind")?.value;
   const tagsRaw = document.getElementById("ma_ed_tags")?.value || "";
   if (!title || !body) {
@@ -3964,7 +3935,7 @@ async function _maSaveStudioEdit(id, artifactType) {
     target_id: id,
     title,
     body,
-    privacy_tier: privacyTier,
+
     expected_sha256: orig?.sha256 || undefined,
     trust_level: "user_direct",
     needs_review: false,
@@ -4015,7 +3986,6 @@ async function _maCreateStudioItem() {
   const body = (document.getElementById("ma_new_body")?.value || "").trim();
   const scope = document.getElementById("ma_new_scope")?.value || "global";
   const project = (document.getElementById("ma_new_proj")?.value || "").trim();
-  const privacyTier = document.getElementById("ma_new_priv")?.value || "shareable";
   const tagsRaw = document.getElementById("ma_new_tags")?.value || "";
   if (!title || !body) {
     showToast("请填写标题和详细内容");
@@ -4034,7 +4004,7 @@ async function _maCreateStudioItem() {
         body,
         scope,
         project: scope !== "project" ? null : (project || null),
-        privacy_tier: privacyTier,
+
         tags: tagsRaw.split(/[,，\s]+/).map((s) => s.replace(/^#/, "").trim()).filter(Boolean),
       }),
     });
@@ -4088,24 +4058,6 @@ async function _maCreateStudioItem() {
 
 function _maExpectedVersion(id) {
   return _maAllItemsFromAtlas(STATE.memAtlas).find((item) => item.id === id)?.sha256 || undefined;
-}
-
-async function _maTogglePrivacy(id, artifactType, currentTier) {
-  const nextTier = currentTier === "shareable" ? "local_only" : "shareable";
-  const res = await fetch("/api/timeline/memory/annotate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ artifact_type: artifactType, target_id: id, expected_sha256: _maExpectedVersion(id), privacy_tier: nextTier }),
-  });
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    showToast(_maFormatApiError(errData.detail || errData.error, "切换可见性失败"));
-    return;
-  }
-  STATE.maProvenanceCache = {};
-  showToast(nextTier === "shareable" ? "已开启：AI 对话时将自动参考" : "已设为仅本机可见");
-  await loadMemoryLibrary({ silent: true });
-  _maSyncTodayAfterMutation();
 }
 
 async function _maSubmitFeedback(id, artifactType, verdict, note) {
@@ -4937,7 +4889,7 @@ function _maBindEvents(host) {
     } else if (act === "load-more-atlas") {
       loadMoreMemoryAtlas();
     } else if (act === "set-privacy") {
-      STATE.maPrivacy = btn.dataset.value || "all";
+      STATE.maPrivacy = btn.dataset.value === "agent" ? "agent" : "all";
       STATE.maExplicitSelection = false;
       STATE.maSelectedEpisodeNode = null;
       STATE.maProvenanceCache = {};
@@ -4954,9 +4906,6 @@ function _maBindEvents(host) {
       loadMemoryLibrary({ silent: true });
     } else if (act === "toggle-redact") {
       STATE.maRedactPreview = !STATE.maRedactPreview;
-      if (STATE.maRedactPreview && STATE.maPrivacy === "local_only") {
-        STATE.maPrivacy = "agent";
-      }
       STATE.maExplicitSelection = false;
       STATE.maSelectedEpisodeNode = null;
       STATE.maProvenanceCache = {};
@@ -5093,9 +5042,6 @@ function _maBindEvents(host) {
       if (noteEl) STATE.maFbNoteDraft = noteEl.value || "";
       STATE.maFbPreviewOpen = !STATE.maFbPreviewOpen;
       renderMemory();
-    } else if (act === "toggle-privacy") {
-      STATE.maMoreMenuOpen = false;
-      _maTogglePrivacy(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.tier || "local_only");
     } else if (act === "verify-accurate") {
       ev.stopPropagation();
       const id = btn.dataset.id || "";
@@ -6238,7 +6184,7 @@ function _maRenderMarkdownView(opts) {
         <div class="mdm-sheet-hd">
           <div>
             <h2 class="mdm-doc-title">记一条</h2>
-            <p class="mdm-caption">保存在本机的 Markdown 文件中。生效后，已连接的 Agent 可按权限读取。</p>
+            <p class="mdm-caption">保存为 Markdown 文件。生效后，手动连接的本机 Agent 可以引用它。</p>
           </div>
           <div class="mdm-sheet-acts">
             <div class="md-seg mdm-view-seg" role="tablist" aria-label="新建编辑与预览">

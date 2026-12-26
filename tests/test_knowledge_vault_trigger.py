@@ -1185,6 +1185,6 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["hasCopyPromptBtn"] is True
     assert out["copiedPromptHasVaultPath"] is True
     # P1 #5
-    assert out["sessionStageBody"] == {"session_id": "sess_ai_99", "allow_local_only": True, "trigger_ingest": False}
+    assert out["sessionStageBody"] == {"session_id": "sess_ai_99", "trigger_ingest": False}
     assert out["legacyGenerateCalled"] is False
     assert out["inboxOpenedAfterSession"] is True

@@ -750,7 +750,6 @@ async function stageRawCandidateToVault(opts) {
   else if (options.rawId) payload.raw_id = options.rawId;
   else if (options.episodeId) payload.episode_id = options.episodeId;
   else return;
-  if (options.allowLocalOnly) payload.allow_local_only = true;
 
   const rk = String(options.sourceKey || options.voiceClusterId || options.rawId || options.episodeId || "");
   KN_STATE.vaultLastResult = null;
@@ -860,7 +859,6 @@ async function organizeSelectedInboxItems() {
       else if (rc.raw_id) payload.raw_id = rc.raw_id;
       else if (rc.episode_id) payload.episode_id = rc.episode_id;
       else continue;
-      if (rc.allow_local_only_override) payload.allow_local_only = true;
 
       const sRes = await fetch("/api/v1/knowledge/vault/stage", {
         method: "POST",
@@ -1333,7 +1331,6 @@ async function openKnowledgeForSession(sessionId) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           session_id: sessionId,
-          allow_local_only: true,
           trigger_ingest: false,
         }),
       });
@@ -1357,7 +1354,7 @@ async function openKnowledgeForSession(sessionId) {
     const res = await fetch("/api/v1/knowledge/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: true, allow_local_only: true }),
+      body: JSON.stringify({ session_id: sessionId, trigger_reason: "manual", use_runner: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.card) throw new Error(data.detail || "该会话暂无可提炼内容");
@@ -1383,7 +1380,6 @@ async function openKnowledgeForCandidate(opts) {
   else if (options.episodeId) payload.episode_id = options.episodeId;
   else if (options.sessionId) payload.session_id = options.sessionId;
   else return;
-  if (options.allowLocalOnly) payload.allow_local_only = true;
 
   KN_STATE.busyAction = "generate";
   if (STATE.tab === "knowledge") renderKnowledge();
@@ -2904,7 +2900,7 @@ function renderKnowledgeVaultView(el) {
                           <div class="kn-stage-item-sub">${rc.project ? `${esc(rc.project)} · ` : ""}${fmtNum(rc.event_count)} 条记录</div>
                           <div class="kn-stage-item-acts">
                             <span></span>
-                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-allow-local-only="${rc.allow_local_only_override ? "1" : ""}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅保存原文素材</button>
+                            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-stage-raw" data-source-key="${esc(rk)}" data-episode-id="${esc(rc.episode_id || "")}" data-voice-cluster-id="${esc(rc.voice_cluster_id || "")}" data-raw-id="${esc(rc.raw_id || "")}" data-trigger-ingest="0" ${isOrg || KN_STATE.busyAction ? "disabled" : ""}>仅保存原文素材</button>
                           </div>
                         </div>
                       `;
@@ -3581,7 +3577,6 @@ function renderKnowledge() {
                 data-episode-id="${esc(c.episode_id || "")}"
                 data-voice-cluster-id="${esc(c.voice_cluster_id || "")}"
                 data-raw-id="${esc(c.raw_id || "")}"
-                data-allow-local-only="${c.allow_local_only_override ? "1" : ""}"
                 ${KN_STATE.busyAction ? "disabled" : ""}
               >生成重点图</button>
             </div>
@@ -4080,7 +4075,6 @@ function _knBindEvents(host) {
         episodeId: actEl.dataset.episodeId || "",
         voiceClusterId: actEl.dataset.voiceClusterId || "",
         rawId: actEl.dataset.rawId || "",
-        allowLocalOnly: actEl.dataset.allowLocalOnly === "1",
         triggerIngest: actEl.dataset.triggerIngest === "1",
       });
     } else if (act === "vault-trigger") {
@@ -4105,7 +4099,6 @@ function _knBindEvents(host) {
         episodeId: actEl.dataset.episodeId || "",
         voiceClusterId: actEl.dataset.voiceClusterId || "",
         rawId: actEl.dataset.rawId || "",
-        allowLocalOnly: actEl.dataset.allowLocalOnly === "1",
       });
     } else if (act === "gen-episode") {
       openKnowledgeForEpisode(actEl.dataset.episodeId || "");

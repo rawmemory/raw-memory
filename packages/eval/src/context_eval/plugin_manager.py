@@ -2710,7 +2710,13 @@ class PluginManager:
                 overrides.pop(legacy.id, None)
                 state.setdefault("daemon_desired", {}).pop(legacy.id, None)
             state["privacy_overrides"] = overrides
-            state["enabled"][manifest.id] = True
+            # An update cannot undo a pause. Desktop feed bridges also need a
+            # separate activation after installation, regardless of transport.
+            was_enabled = state["enabled"].get(manifest.id)
+            state["enabled"][manifest.id] = (
+                bool(was_enabled) if was_enabled is not None
+                else not _separate_extension(manifest.model_dump())
+            )
             # Clear stale pre-install / pre-upgrade run & sync telemetry (including streak counters)
             # so failures from a prior version or install never haunt a freshly installed plugin.
             state.setdefault("last_runs", {}).pop(manifest.id, None)
