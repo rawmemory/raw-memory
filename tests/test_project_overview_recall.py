@@ -357,6 +357,21 @@ def test_project_request_does_not_reuse_a_similar_heading_for_background():
     assert not overview.matches_background("calendar.local", "Coppertype Foundry Review", "")
 
 
+@pytest.mark.parametrize("query", ["VioletPier", "VioletPier 最新进展如何？"])
+def test_task_identifier_does_not_hide_a_named_project_in_the_title(query):
+    rows = [
+        dict(id="spec", title="VioletPier · materials", source="notes.obsidian"),
+        dict(id="issue", title="DES-12: VioletPier signoff", source="dev.linear"),
+        dict(id="other", title="PearlBay / review", source="notes.obsidian", snippet="VioletPier"),
+        dict(id="east", title="DES-9: VioletPier East · samples", source="dev.linear"),
+    ]
+    overview = parse_overview(query, [r["title"] for r in rows])
+    assert overview
+    hits = HubStore._filter_raw_evidence_for_pack(rows, query=query)
+    assert {r["id"] for r in hits} == {"spec", "issue"}
+    assert overview.matches_background("dev.linear", rows[1]["title"], "Approved.")
+
+
 @pytest.mark.parametrize(
     "subject,titles",
     [

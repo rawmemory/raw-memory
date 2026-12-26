@@ -132,14 +132,14 @@ class Overview:
             return False
         if heading.startswith(self.name):
             return not self.mentions(heading) or not _ACTIVITY.search(heading[len(self.name) :])
-        # A labelled record from another project should not win solely
-        # because its body cross-references the requested one.
+        # A task ID may precede the subject (e.g. "DES-12: Atlas signoff").
+        # Reject a different project label only for a body-only reference.
         marker = _FIELD.match(title)
         return bool(
             marker
             and _valid(heading)
             and _CODE.search(marker[1])
-            and not self.mentions(heading)
+            and not self.mentions(title)
             and not _ACTIVITY.search(heading)
         )
 
