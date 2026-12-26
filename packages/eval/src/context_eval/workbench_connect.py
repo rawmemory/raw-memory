@@ -45,6 +45,7 @@ from .agent_connect import (
     _UNSET,
     DEFAULT_CHANNEL_MODE,
     DEFAULT_MCP_PROFILE,
+    _require_editable,
     get_agents_connect_status,
     get_client_injection_preview,
     install_agent_mcp,
@@ -390,6 +391,7 @@ def _fallback_install_all_detected(
     profile: str | None = None,
 ) -> dict[str, Any]:
     """Install all detected local Agent clients cleanly even before `install_all_detected_agents` lands."""
+    _require_editable(data_dir)
     status = _call_compat(
         get_agents_connect_status,
         data_dir,
@@ -434,7 +436,7 @@ def _fallback_install_all_detected(
             errors.append({"client_id": cid, "error": str(exc)})
 
     return {
-        "ok": True,
+        "ok": len(errors) == 0,
         "installed_count": len(installed_ids),
         "installed_ids": installed_ids,
         "skipped_ids": skipped_ids,
@@ -808,28 +810,34 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
         wb_url = _resolve_workbench_url(request)
         mode = (body.mode if body is not None else DEFAULT_CHANNEL_MODE) or DEFAULT_CHANNEL_MODE
         prof = body.profile if body is not None else None
-        install_all_fn = getattr(_agent_connect_mod, "install_all_detected_agents", None)
-        if callable(install_all_fn):
-            res = _call_compat(
-                install_all_fn,
-                data_dir=root,
+        try:
+            _require_editable(root)
+            install_all_fn = getattr(_agent_connect_mod, "install_all_detected_agents", None)
+            if callable(install_all_fn):
+                res = _call_compat(
+                    install_all_fn,
+                    data_dir=root,
+                    home_dir=home_dir,
+                    mode=mode,
+                    profile=prof,
+                    workbench_url=wb_url,
+                )
+                invalidate_agents_connect_cache()
+                if isinstance(res, dict):
+                    return {"ok": True, **res}
+            out = _fallback_install_all_detected(
+                root,
+                workbench_url=wb_url,
                 home_dir=home_dir,
                 mode=mode,
                 profile=prof,
-                workbench_url=wb_url,
             )
             invalidate_agents_connect_cache()
-            if isinstance(res, dict):
-                return {"ok": True, **res}
-        out = _fallback_install_all_detected(
-            root,
-            workbench_url=wb_url,
-            home_dir=home_dir,
-            mode=mode,
-            profile=prof,
-        )
-        invalidate_agents_connect_cache()
-        return out
+            return out
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/api/v1/connect/local/pause")
     def connect_local_pause(request: Request) -> dict[str, Any]:

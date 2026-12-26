@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .atomic_io import atomic_write_text
+
+# Safety cap for reading SKILL.md files (write limit is 64,000 chars; 256 KiB cleanly accommodates
+# full-size multi-byte UTF-8 skills while blocking huge external files from hanging or OOMing APIs).
+_MAX_SKILL_READ_BYTES = 256 * 1024
 
 _FALLBACK_RULES = """# Raw Memory · 个人上下文整理与 AutoDream 巩固规范（v2.2）
 
@@ -79,9 +85,61 @@ def _resolve_default_builtin_skill_path(skill_id: str) -> Path | None:
     return bundled if bundled.is_file() else None
 
 
+def _read_skill_text_safe(
+    path: Path | None,
+    *,
+    max_bytes: int = _MAX_SKILL_READ_BYTES,
+    follow_symlinks: bool = False,
+) -> str | None:
+    """Safely read a regular UTF-8 SKILL.md without blocking on FIFOs, following symlinks, or OOMing."""
+    if path is None:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            return None
+        return b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeError):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _is_safe_regular_skill_file(path: Path | None, *, max_bytes: int = _MAX_SKILL_READ_BYTES) -> bool:
+    if path is None:
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size <= max_bytes
+
+
 def _find_builtin_skill_path(skill_id: str, data_dir: Path | None) -> Path | None:
     path = _user_skill_path(data_dir, skill_id)
-    return path if path is not None and path.is_file() else _resolve_default_builtin_skill_path(skill_id)
+    if _is_safe_regular_skill_file(path):
+        return path
+    return _resolve_default_builtin_skill_path(skill_id)
 
 
 def find_cli_skill_path(data_dir: Path | None = None) -> Path | None:
@@ -210,10 +268,9 @@ def _is_effective_user_override(skill_id: str, user_raw_md: str) -> bool:
     if skill_id not in _BUILTIN_SPEC_BY_ID:
         return False
     default_src = _resolve_default_builtin_skill_path(skill_id)
-    if default_src is not None and default_src.is_file():
-        try:
-            default_md = default_src.read_text(encoding="utf-8")
-        except OSError:
+    if default_src is not None:
+        default_md = _read_skill_text_safe(default_src, follow_symlinks=True)
+        if default_md is None:
             return True
         return _normalize_skill_text(user_raw_md) != _normalize_skill_text(default_md)
     if skill_id == "context-curator":
@@ -302,18 +359,29 @@ def _sanitize_skill_model_policy(raw_policy: Any) -> dict[str, Any]:
 def _skill_sources(data_dir: Path | None, slug: str, *, materialize: bool) -> tuple[Path | None, Path | None]:
     default = _resolve_default_builtin_skill_path(slug)
     override = _user_skill_path(data_dir, slug)
-    if materialize and override is not None and not override.exists() and default is not None:
-        override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic_write_text(override, default.read_text(encoding="utf-8"), mode=0o600)
-    active = override if override is not None and override.is_file() else default
+    if materialize and override is not None and not override.exists() and not override.is_symlink() and default is not None:
+        default_md = _read_skill_text_safe(default, follow_symlinks=True)
+        if default_md is not None:
+            override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            atomic_write_text(override, default_md, mode=0o600)
+    active = override if _is_safe_regular_skill_file(override) else default
     return active, override
 
 
 def load_curator_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, Any]:
     """Load the authoritative `context-curator` SKILL.md including its YAML `model_policy` & `default_goal`."""
     active_path, user_override = _skill_sources(data_dir, "context-curator", materialize=materialize_user_copy)
-    if active_path is not None and active_path.is_file():
-        raw_md = active_path.read_text(encoding="utf-8")
+    raw_md: str | None = None
+    if active_path is not None:
+        is_user = user_override is not None and active_path == user_override
+        raw_md = _read_skill_text_safe(active_path, follow_symlinks=not is_user)
+        if raw_md is None and is_user:
+            default_src = _resolve_default_builtin_skill_path("context-curator")
+            if default_src is not None:
+                raw_md = _read_skill_text_safe(default_src, follow_symlinks=True)
+                if raw_md is not None:
+                    active_path = default_src
+    if active_path is not None and raw_md is not None:
         meta, body_md = parse_skill_frontmatter(raw_md)
         is_override = (
             user_override is not None
@@ -488,25 +556,28 @@ def get_skill_entry(skill_id: str, data_dir: Path | None = None) -> dict[str, An
     sid = validate_skill_slug(skill_id)
     user_path = _user_skill_path(data_dir, sid)
     is_builtin = sid in _BUILTIN_SPEC_BY_ID
-    if user_path is not None and user_path.is_file():
-        raw_md = user_path.read_text(encoding="utf-8")
-        return _build_skill_record(
-            sid,
-            raw_md=raw_md,
-            source_path=str(user_path),
-            is_builtin=is_builtin,
-            is_user_override=_is_effective_user_override(sid, raw_md) if is_builtin else False,
-        )
-    if is_builtin:
-        default_src = _resolve_default_builtin_skill_path(sid)
-        if default_src is not None and default_src.is_file():
+    if user_path is not None:
+        raw_md = _read_skill_text_safe(user_path, follow_symlinks=False)
+        if raw_md is not None:
             return _build_skill_record(
                 sid,
-                raw_md=default_src.read_text(encoding="utf-8"),
-                source_path=str(default_src),
-                is_builtin=True,
-                is_user_override=False,
+                raw_md=raw_md,
+                source_path=str(user_path),
+                is_builtin=is_builtin,
+                is_user_override=_is_effective_user_override(sid, raw_md) if is_builtin else False,
             )
+    if is_builtin:
+        default_src = _resolve_default_builtin_skill_path(sid)
+        if default_src is not None:
+            default_md = _read_skill_text_safe(default_src, follow_symlinks=True)
+            if default_md is not None:
+                return _build_skill_record(
+                    sid,
+                    raw_md=default_md,
+                    source_path=str(default_src),
+                    is_builtin=True,
+                    is_user_override=False,
+                )
         if sid == "context-curator":
             return _build_skill_record(
                 sid,
@@ -538,11 +609,8 @@ def list_all_skills(data_dir: Path | None = None) -> list[dict[str, Any]]:
                 if slug in seen or not _SKILL_SLUG_RE.fullmatch(slug):
                     continue
                 sk_file = child / "SKILL.md"
-                if sk_file.is_symlink() or not sk_file.is_file():
-                    continue
-                try:
-                    raw_md = sk_file.read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
+                raw_md = _read_skill_text_safe(sk_file, follow_symlinks=False)
+                if raw_md is None:
                     continue
                 items.append(
                     _build_skill_record(
@@ -619,8 +687,17 @@ def delete_custom_skill(data_dir: Path, skill_id: str) -> bool:
 def load_knowledge_skill(data_dir: Path | None = None, *, materialize_user_copy: bool = False) -> dict[str, str]:
     """Load the authoritative `raw-memory-knowledge` SKILL.md (auto-seeding editable user copy when requested)."""
     active_path, user_override = _skill_sources(data_dir, "raw-memory-knowledge", materialize=materialize_user_copy)
-    if active_path is not None and active_path.is_file():
-        raw_md = active_path.read_text(encoding="utf-8")
+    raw_md: str | None = None
+    if active_path is not None:
+        is_user = user_override is not None and active_path == user_override
+        raw_md = _read_skill_text_safe(active_path, follow_symlinks=not is_user)
+        if raw_md is None and is_user:
+            default_src = _resolve_default_builtin_skill_path("raw-memory-knowledge")
+            if default_src is not None:
+                raw_md = _read_skill_text_safe(default_src, follow_symlinks=True)
+                if raw_md is not None:
+                    active_path = default_src
+    if active_path is not None and raw_md is not None:
         is_override = (
             user_override is not None
             and active_path == user_override

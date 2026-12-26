@@ -51,7 +51,9 @@ from context_hub.store import HubStore
 
 from .agent_connect import (
     DEFAULT_AGENT_CLIENTS,
+    _check_skill_targets,
     _install_skills,
+    get_agent_pause_state,
     get_agents_connect_status,
     invalidate_agents_connect_cache,
 )
@@ -370,6 +372,17 @@ def build_skills_and_onboarding_router(
     @router.post("/api/v1/skills/sync-agents")
     def sync_skills_to_agents(body: SkillSyncAgentsIn | None = None) -> dict[str, Any]:
         """Re-write up-to-date Raw Memory SKILL.md files to every currently connected local AI client."""
+        pause_state = get_agent_pause_state(root)
+        if pause_state.get("recovery_required"):
+            raise HTTPException(
+                status_code=409,
+                detail="Agent pause snapshot invalid. Restore a verified backup before changing client settings.",
+            )
+        if pause_state.get("paused"):
+            raise HTTPException(
+                status_code=423,
+                detail="Agent access is paused. Resume before changing injection settings.",
+            )
         requested_slug = str(body.slug or "").strip().lower() if (body and body.slug) else ""
         home = Path.home()
         st = _call_compat(
@@ -384,7 +397,7 @@ def build_skills_and_onboarding_router(
         )
         clients = st.get("clients") if isinstance(st.get("clients"), list) else []
         spec_by_id = {s.id: s for s in DEFAULT_AGENT_CLIENTS}
-        synced: list[dict[str, Any]] = []
+        targets: list[tuple[str, Any, str]] = []
         for c in clients:
             if not isinstance(c, dict) or not c.get("connected"):
                 continue
@@ -399,8 +412,17 @@ def build_skills_and_onboarding_router(
                 continue
             # Preserve single CLI skill for "single"/"mixed"; sync 4-skill bundle only for "all"/"partial"
             eff_mode = "all" if raw_mode in {"all", "partial"} else "single"
-            written = _install_skills(spec, home_dir=home, skills_mode=eff_mode, data_dir=root)
-            synced.append({"id": cid, "name": spec.name, "mode": eff_mode, "skills": written})
+            targets.append((cid, spec, eff_mode))
+
+        try:
+            for _cid, spec, _eff_mode in targets:
+                _check_skill_targets(spec, home, root, installing=True)
+            synced: list[dict[str, Any]] = []
+            for cid, spec, eff_mode in targets:
+                written = _install_skills(spec, home_dir=home, skills_mode=eff_mode, data_dir=root)
+                synced.append({"id": cid, "name": spec.name, "mode": eff_mode, "skills": written})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
 
         if synced:
             invalidate_agents_connect_cache()

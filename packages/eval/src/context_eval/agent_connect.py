@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -70,6 +72,9 @@ SKILL_NAMES = ("raw-memory-recall", "raw-memory-curator", "raw-memory-knowledge"
 ALL_MANAGED_SKILL_NAMES = (SINGLE_CLI_SKILL_NAME, *SKILL_NAMES)
 
 _UNSET: Any = object()
+_MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB hard safety cap for client config/rule/hook/skill reads & backups
+_MAX_HANDSHAKE_STDERR_BYTES = 64 * 1024  # 64 KiB cap for MCP handshake stderr capture
+_MAX_HANDSHAKE_STDOUT_BYTES = 4 * 1024 * 1024  # 4 MiB cap for MCP handshake stdout capture
 
 
 @dataclass(frozen=True)
@@ -329,18 +334,26 @@ MCP_TOOL_CATALOG_COMPACT: list[dict[str, str]] = [
 ]
 
 MCP_TOOL_CATALOG_FULL: list[dict[str, str]] = [
+    {"name": "raw_context", "group": "read", "label": "原始上下文查询", "desc": "按动作读取放行快照、覆盖率与审阅候选上下文"},
+    {"name": "propose_todos", "group": "read", "label": "提议待办事项", "desc": "基于近期放行上下文整理待确认行动项建议"},
     {"name": "get_context_pack", "group": "read", "label": "获取上下文记忆包", "desc": "按 Token 预算返回放行的活跃决策、偏好记忆、近期情景与可点击深链接"},
     {"name": "what_was_i_doing", "group": "read", "label": "我刚才在做什么", "desc": "快速汇总最近数小时的跨通道活动与活跃项目"},
     {"name": "search_context", "group": "read", "label": "中英文混合检索", "desc": "跨决策、记忆、情景与放行原始事件进行混合 FTS5 检索"},
     {"name": "get_project_state", "group": "read", "label": "查询项目档案与状态", "desc": "获取项目元数据、代码仓、状态指针与有效决策"},
+    {"name": "list_project_profiles", "group": "read", "label": "列出项目档案", "desc": "查看已登记的全部项目档案与关键状态入口"},
     {"name": "get_user_profile", "group": "read", "label": "获取用户画像与近期焦点", "desc": "读取长期静态偏好与带 TTL 的当前关注焦点"},
-    {"name": "expand", "group": "read", "label": "逐层下钻原文证据", "desc": "按 summary → overview → raw 三级下钻原文摘录"},
-    {"name": "related", "group": "read", "label": "跨通道图谱关联", "desc": "通过 URL、锚点或引用关系找跨通道与社区连接器线索"},
+    {"name": "upsert_user_profile", "group": "curate", "label": "更新用户画像", "desc": "维护长期静态偏好或带 TTL 的近期关注焦点"},
+    {"name": "upsert_project_profile", "group": "curate", "label": "更新项目档案", "desc": "登记或更新项目仓库、域名、状态指针与工程注记"},
     {"name": "get_evidence_context", "group": "read", "label": "查看证据前后文", "desc": "按 raw_id 展开对话或浏览记录的相邻上下文窗口"},
+    {"name": "related", "group": "read", "label": "跨通道图谱关联", "desc": "通过 URL、锚点或引用关系找跨通道与社区连接器线索"},
+    {"name": "expand", "group": "read", "label": "逐层下钻原文证据", "desc": "按 summary → overview → raw 三级下钻原文摘录"},
+    {"name": "get_curation_rules", "group": "read", "label": "读取整理规范", "desc": "获取当前生效的上下文整理与 AutoDream 巩固规则"},
     {"name": "get_curation_queue", "group": "curate", "label": "获取待沉淀情景队列", "desc": "拉取待整理的近期情景片段（严格遵循隐私边界）"},
     {"name": "commit_curation_batch", "group": "curate", "label": "批量提交沉淀记忆", "desc": "经由证据 ID 强校验后提交结构化决策、记忆与关联"},
     {"name": "record_memory", "group": "curate", "label": "写入指定记忆", "desc": "在对话中将用户明确要求记住的偏好/事实带证据（或 source_quote）入库"},
     {"name": "correct_decision", "group": "curate", "label": "修订已有决策", "desc": "创建新版决策并自动保留历史取代链"},
+    {"name": "vault_read", "group": "vault", "label": "本地 Vault T1 直读与目录", "desc": "免密码直读 Agent 可见的基础资料，并返回 T2/T3 字段的非敏感目录"},
+    {"name": "vault_request", "group": "vault", "label": "Vault T2 审批放行 / T3 盲用", "desc": "向本机发起审批放行 T2 字段，或申请绑定域名/命令的 T3 零明文盲用"},
 ]
 
 # Backward-compatible export name
@@ -539,42 +552,352 @@ def build_codex_toml_block(
     return "\n".join(lines) + "\n"
 
 
-def _strip_codex_raw_memory_sections(text: str) -> str:
-    """Remove any managed marker block or `[mcp_servers.raw-memory*]` TOML tables cleanly."""
-    cleaned = re.sub(
-        re.escape(TOML_START_MARK) + r"[\s\S]*?" + re.escape(TOML_END_MARK) + r"\n?",
-        "",
-        text,
-    )
-    out_lines: list[str] = []
-    skipping = False
-    sec_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-    target_re = re.compile(r'^mcp_servers\.(?:"raw-memory"|raw-memory)(?:\.|$)')
-    for line in cleaned.splitlines(keepends=True):
-        m = sec_re.match(line)
-        if m:
-            sec_name = m.group(1).strip()
-            skipping = bool(target_re.match(sec_name))
-            if skipping:
+def _has_symlink_component(root_dir: Path, target: Path) -> bool:
+    """Return True if `target` or any ancestor strictly below `root_dir` is a symlink."""
+    try:
+        rel = target.relative_to(root_dir)
+    except ValueError:
+        return target.is_symlink()
+    cur = root_dir
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _read_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_CONFIG_FILE_BYTES,
+    allow_symlinks: bool = False,
+    home_dir: Path | None = None,
+) -> bytes:
+    """Read a regular file safely with O_NOFOLLOW/O_NONBLOCK and a strict byte cap."""
+    if not allow_symlinks:
+        if home_dir is not None and _has_symlink_component(home_dir, path):
+            raise ValueError(f"Refusing to read symlinked path: {path}")
+        if path.is_symlink():
+            raise ValueError(f"Refusing to read symlinked file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not allow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to read symlinked file: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to read non-regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} byte safety limit: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} byte safety limit: {path}")
+        return b"".join(chunks)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _read_text_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_CONFIG_FILE_BYTES,
+    allow_symlinks: bool = False,
+    home_dir: Path | None = None,
+) -> str:
+    return _read_bytes_bounded(
+        path,
+        max_bytes=max_bytes,
+        allow_symlinks=allow_symlinks,
+        home_dir=home_dir,
+    ).decode("utf-8")
+
+
+def _advance_toml_state(
+    line: str,
+    multiline_delim: str | None,
+    array_depth: int,
+    brace_depth: int,
+) -> tuple[str | None, int, int]:
+    """Track TOML 1.0 multiline strings (`\"\"\"`/`'''`), escapes, comments, and bracket depth."""
+    i = 0
+    n = len(line)
+    while i < n:
+        if multiline_delim == '"""':
+            if line[i] == "\\":
+                i += 2 if i + 1 < n else 1
                 continue
-        if not skipping:
-            out_lines.append(line)
+            if line[i : i + 3] == '"""':
+                j = i
+                while j < n and line[j] == '"':
+                    j += 1
+                run = j - i
+                multiline_delim = None
+                i = j if run <= 5 else i + 3
+                continue
+            i += 1
+            continue
+        if multiline_delim == "'''":
+            if line[i : i + 3] == "'''":
+                j = i
+                while j < n and line[j] == "'":
+                    j += 1
+                run = j - i
+                multiline_delim = None
+                i = j if run <= 5 else i + 3
+                continue
+            i += 1
+            continue
+
+        ch = line[i]
+        if ch == "#":
+            break
+        if line[i : i + 3] == '"""':
+            multiline_delim = '"""'
+            i += 3
+            continue
+        if line[i : i + 3] == "'''":
+            multiline_delim = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2 if i + 1 < n else 1
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if line[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "[":
+            array_depth += 1
+        elif ch == "]":
+            array_depth = max(0, array_depth - 1)
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        i += 1
+    return multiline_delim, array_depth, brace_depth
+
+
+def _parse_toml_header_path(line: str) -> tuple[str, ...] | None:
+    """Parse a top-level TOML `[table]` or `[[array_of_tables]]` header line into its key path."""
+    stripped = line.lstrip(" \t")
+    if not stripped.startswith("["):
+        return None
+    try:
+        obj = tomllib.loads(stripped)
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    cur: Any = obj
+    while isinstance(cur, dict) and len(cur) == 1:
+        key, val = next(iter(cur.items()))
+        path.append(key)
+        if isinstance(val, list) and len(val) == 1 and isinstance(val[0], dict):
+            cur = val[0]
+        elif isinstance(val, dict):
+            cur = val
+        else:
+            return None
+    return tuple(path) if path else None
+
+
+def _toml_without_raw_memory(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of parsed TOML with `mcp_servers.raw-memory` (and empty `mcp_servers`) removed."""
+    out = copy.deepcopy(parsed)
+    servers = out.get("mcp_servers")
+    if isinstance(servers, dict):
+        servers.pop(MCP_SERVER_NAME, None)
+        if not servers:
+            out.pop("mcp_servers", None)
+    return out
+
+
+def _strip_codex_raw_memory_sections(text: str) -> str:
+    """Remove any managed marker block or `[mcp_servers.raw-memory*]` TOML tables cleanly.
+
+    Preserves all unrelated `[table]` and `[[array_of_tables]]` sections as well as bracket-like
+    lines inside multiline strings (`\"\"\"...\"\"\"` / `'''...'''`). Fails closed on invalid TOML.
+    """
+    if not text.strip():
+        return ""
+    orig_parsed = tomllib.loads(text)
+
+    out_lines: list[str] = []
+    multiline_delim: str | None = None
+    array_depth = 0
+    brace_depth = 0
+    skipping_section = False
+    in_managed_block = False
+    removed_any = False
+
+    for line in re.findall(r"[^\n]*\n|[^\n]+", text):
+        at_top_level = multiline_delim is None and array_depth == 0 and brace_depth == 0
+        stripped = line.strip()
+        if at_top_level:
+            if stripped == TOML_START_MARK:
+                in_managed_block = True
+                removed_any = True
+                continue
+            if stripped == TOML_END_MARK and (in_managed_block or skipping_section):
+                in_managed_block = False
+                skipping_section = False
+                removed_any = True
+                continue
+            header_path = _parse_toml_header_path(line)
+            if header_path is not None:
+                is_raw_memory = (
+                    len(header_path) >= 2
+                    and header_path[0] == "mcp_servers"
+                    and header_path[1] == MCP_SERVER_NAME
+                )
+                multiline_delim, array_depth, brace_depth = _advance_toml_state(
+                    line, multiline_delim, array_depth, brace_depth
+                )
+                if is_raw_memory:
+                    skipping_section = True
+                    removed_any = True
+                    continue
+                skipping_section = False
+                in_managed_block = False
+                out_lines.append(line)
+                continue
+
+        multiline_delim, array_depth, brace_depth = _advance_toml_state(
+            line, multiline_delim, array_depth, brace_depth
+        )
+        if skipping_section:
+            removed_any = True
+            continue
+        if in_managed_block and (not stripped or stripped.startswith("#")):
+            removed_any = True
+            continue
+        out_lines.append(line)
+
+    if not removed_any:
+        return text
+
     result = "".join(out_lines).rstrip()
-    return (result + "\n") if result else ""
+    formatted = (result + "\n") if result else ""
+    new_parsed = tomllib.loads(formatted) if formatted.strip() else {}
+    if _toml_without_raw_memory(new_parsed) != _toml_without_raw_memory(orig_parsed):
+        raise ValueError("Refusing to modify Codex TOML: unrelated settings would be altered")
+    return formatted
 
 
-def _atomic_write_text(path: Path, content: str, *, backup: bool = True) -> None:
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    backup: bool = True,
+    home_dir: Path | None = None,
+) -> None:
+    if home_dir is not None and _has_symlink_component(home_dir, path):
+        raise ValueError(f"Refusing to modify symlinked path: {path}")
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked file: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    if backup and path.is_file():
+    if home_dir is not None and _has_symlink_component(home_dir, path):
+        raise ValueError(f"Refusing to modify symlinked path: {path}")
+
+    existing_stat: os.stat_result | None = None
+    try:
+        existing_stat = path.lstat()
+    except FileNotFoundError:
+        existing_stat = None
+    if existing_stat is not None:
+        if stat.S_ISLNK(existing_stat.st_mode):
+            raise ValueError(f"Refusing to overwrite symlinked file: {path}")
+        if not stat.S_ISREG(existing_stat.st_mode):
+            raise ValueError(f"Refusing to overwrite non-regular file: {path}")
+
+    if backup and existing_stat is not None:
         bak = path.with_name(path.name + ".rawmemory.bak")
         if not bak.exists() and not bak.is_symlink():
-            shutil.copy2(path, bak)
+            src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                src_fd = os.open(path, src_flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Refusing to back up symlinked file: {path}") from exc
+                raise
+            try:
+                src_st = os.fstat(src_fd)
+                if not stat.S_ISREG(src_st.st_mode) or not os.path.samestat(existing_stat, src_st):
+                    raise ValueError(f"Refusing to back up changed or non-regular file: {path}")
+                if src_st.st_size > _MAX_CONFIG_FILE_BYTES:
+                    raise ValueError(f"Refusing to back up oversized file: {path}")
+                dst_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    dst_fd = os.open(bak, dst_flags, 0o600)
+                except FileExistsError:
+                    dst_fd = -1
+                if dst_fd >= 0:
+                    try:
+                        with os.fdopen(dst_fd, "wb") as dst_fh:
+                            os.fchmod(dst_fh.fileno(), 0o600)
+                            remaining = _MAX_CONFIG_FILE_BYTES
+                            while remaining > 0:
+                                chunk = os.read(src_fd, min(65536, remaining))
+                                if not chunk:
+                                    break
+                                dst_fh.write(chunk)
+                                remaining -= len(chunk)
+                            dst_fh.flush()
+                            os.fsync(dst_fh.fileno())
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            bak.unlink()
+                        raise
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(src_fd)
+        elif not bak.is_symlink():
+            # Ensure pre-existing regular backup files are never left world-readable.
+            with contextlib.suppress(OSError):
+                bak_fd = os.open(
+                    bak,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                )
+                try:
+                    bak_st = os.fstat(bak_fd)
+                    if stat.S_ISREG(bak_st.st_mode) and (bak_st.st_mode & 0o777) != 0o600:
+                        os.fchmod(bak_fd, 0o600)
+                finally:
+                    os.close(bak_fd)
+
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if path.is_symlink() or (home_dir is not None and _has_symlink_component(home_dir, path)):
+            raise ValueError(f"Refusing to overwrite symlinked file: {path}")
         os.replace(tmp_name, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -635,8 +958,8 @@ def _inspect_rule(spec: AgentClientSpec, *, home_dir: Path) -> dict[str, Any]:
             "shared_rule_owners": None,
         }
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+        text = _read_text_bounded(path, home_dir=home_dir)
+    except (OSError, ValueError):
         return {
             "supported": True,
             "installed": False,
@@ -686,7 +1009,9 @@ def _install_rule(
     if not spec.rel_rule_path:
         return False
     path = home_dir / spec.rel_rule_path
-    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if _has_symlink_component(home_dir, path):
+        raise ValueError(f"Refusing to modify symlinked rule file: {path}")
+    existing = _read_text_bounded(path, home_dir=home_dir) if (path.exists() or path.is_symlink()) else ""
     existing_block = _extract_managed_rule_block(existing) if existing else ""
     base = _strip_managed_rule_block(existing)
     peers = _find_shared_rule_peers(spec)
@@ -707,7 +1032,7 @@ def _install_rule(
             owners = {spec.id}
     block = _build_managed_rule_block(owners=owners)
     updated = f"{base}\n{block}" if base else block
-    _atomic_write_text(path, updated)
+    _atomic_write_text(path, updated, home_dir=home_dir)
     return True
 
 
@@ -734,9 +1059,9 @@ def _remove_shared_rule_owner_only(spec: AgentClientSpec, *, home_dir: Path) -> 
     if not spec.rel_rule_path:
         return False
     path = home_dir / spec.rel_rule_path
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return False
-    existing = path.read_text(encoding="utf-8")
+    existing = _read_text_bounded(path, home_dir=home_dir)
     if RULE_START_MARK not in existing:
         return False
     existing_block = _extract_managed_rule_block(existing)
@@ -749,7 +1074,7 @@ def _remove_shared_rule_owner_only(spec: AgentClientSpec, *, home_dir: Path) -> 
     base = _strip_managed_rule_block(existing)
     block = _build_managed_rule_block(owners=remaining)
     updated = f"{base}\n{block}" if base else block
-    _atomic_write_text(path, updated)
+    _atomic_write_text(path, updated, home_dir=home_dir)
     return True
 
 
@@ -762,9 +1087,9 @@ def _uninstall_rule(
     if not spec.rel_rule_path:
         return False
     path = home_dir / spec.rel_rule_path
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return False
-    existing = path.read_text(encoding="utf-8")
+    existing = _read_text_bounded(path, home_dir=home_dir)
     if RULE_START_MARK not in existing:
         return False
     if not force_strip and _find_shared_rule_peers(spec):
@@ -778,10 +1103,10 @@ def _uninstall_rule(
                 base = _strip_managed_rule_block(existing)
                 block = _build_managed_rule_block(owners=remaining)
                 updated = f"{base}\n{block}" if base else block
-                _atomic_write_text(path, updated)
+                _atomic_write_text(path, updated, home_dir=home_dir)
                 return True
     updated = _strip_managed_rule_block(existing)
-    _atomic_write_text(path, updated)
+    _atomic_write_text(path, updated, home_dir=home_dir)
     return True
 
 
@@ -807,52 +1132,47 @@ def _extract_skill_frontmatter(markdown_text: str) -> str:
     return txt[:240]
 
 
+def _read_bundled_or_user_skill(path: Path | None, data_dir: Path | None) -> str | None:
+    if path is None:
+        return None
+    is_user_copy = False
+    if data_dir is not None:
+        user_root = Path(data_dir).expanduser() / "skills"
+        with contextlib.suppress(ValueError):
+            path.relative_to(user_root)
+            is_user_copy = True
+    try:
+        return _read_text_bounded(
+            path,
+            max_bytes=256 * 1024,
+            allow_symlinks=not is_user_copy,
+            home_dir=(Path(data_dir).expanduser() / "skills") if is_user_copy and data_dir is not None else None,
+        )
+    except (OSError, ValueError):
+        return None
+
+
 def _load_bundled_skills(data_dir: Path | None = None) -> dict[str, str]:
-    cli_path = find_cli_skill_path(data_dir)
-    cli_md = (
-        cli_path.read_text(encoding="utf-8")
-        if cli_path is not None and cli_path.is_file()
-        else _FALLBACK_CLI_SKILL
+    cli_md = _read_bundled_or_user_skill(find_cli_skill_path(data_dir), data_dir) or _FALLBACK_CLI_SKILL
+    recall_md = _read_bundled_or_user_skill(find_recall_skill_path(), None) or _FALLBACK_RECALL_SKILL
+    curator_md = _read_bundled_or_user_skill(find_skill_path(data_dir), data_dir) or (
+        "---\n"
+        "name: raw-memory-curator\n"
+        "description: Curate pending personal Raw Memory episodes and run 4-phase AutoDream consolidation.\n"
+        "---\n\n"
+        + load_curation_rules(data_dir)["rules_markdown"]
     )
-    recall_path = find_recall_skill_path()
-    recall_md = (
-        recall_path.read_text(encoding="utf-8")
-        if recall_path is not None and recall_path.is_file()
-        else _FALLBACK_RECALL_SKILL
-    )
-    curator_path = find_skill_path(data_dir)
-    curator_md = (
-        curator_path.read_text(encoding="utf-8")
-        if curator_path is not None and curator_path.is_file()
-        else (
+    knowledge_md = _read_bundled_or_user_skill(find_knowledge_skill_path(data_dir), data_dir) or (
+        load_knowledge_skill(data_dir).get("raw_markdown")
+        or (
             "---\n"
-            "name: raw-memory-curator\n"
-            "description: Curate pending personal Raw Memory episodes and run 4-phase AutoDream consolidation.\n"
+            "name: raw-memory-knowledge\n"
+            "description: Distill concrete, human-toned personal Knowledge Cards from raw multi-channel contexts.\n"
             "---\n\n"
-            + load_curation_rules(data_dir)["rules_markdown"]
+            + load_knowledge_skill(data_dir)["body_markdown"]
         )
     )
-    knowledge_path = find_knowledge_skill_path(data_dir)
-    knowledge_md = (
-        knowledge_path.read_text(encoding="utf-8")
-        if knowledge_path is not None and knowledge_path.is_file()
-        else (
-            load_knowledge_skill(data_dir).get("raw_markdown")
-            or (
-                "---\n"
-                "name: raw-memory-knowledge\n"
-                "description: Distill concrete, human-toned personal Knowledge Cards from raw multi-channel contexts.\n"
-                "---\n\n"
-                + load_knowledge_skill(data_dir)["body_markdown"]
-            )
-        )
-    )
-    feedback_path = find_feedback_skill_path(data_dir)
-    feedback_md = (
-        feedback_path.read_text(encoding="utf-8")
-        if feedback_path is not None and feedback_path.is_file()
-        else _FALLBACK_FEEDBACK_SKILL
-    )
+    feedback_md = _read_bundled_or_user_skill(find_feedback_skill_path(data_dir), data_dir) or _FALLBACK_FEEDBACK_SKILL
     return {
         SINGLE_CLI_SKILL_NAME: _rewrite_skill_name(cli_md, SINGLE_CLI_SKILL_NAME).rstrip() + "\n",
         "raw-memory-recall": _rewrite_skill_name(recall_md, "raw-memory-recall").rstrip() + "\n",
@@ -893,12 +1213,12 @@ def _inspect_skills(
 
     if cli_present:
         try:
-            cur_cli = cli_skill_path.read_text(encoding="utf-8")
+            cur_cli = _read_text_bounded(cli_skill_path, home_dir=home_dir)
             startup_tokens += estimate_text_tokens(_extract_skill_frontmatter(cur_cli))
             exp_cli = expected.get(SINGLE_CLI_SKILL_NAME)
             if exp_cli is not None and cur_cli.strip() != exp_cli.strip():
                 cli_outdated = True
-        except (OSError, UnicodeError):
+        except (OSError, ValueError):
             cli_outdated = True
 
     legacy_present: list[str] = []
@@ -911,9 +1231,9 @@ def _inspect_skills(
             continue
         legacy_present.append(name)
         try:
-            cur_text = skill_path.read_text(encoding="utf-8")
+            cur_text = _read_text_bounded(skill_path, home_dir=home_dir)
             startup_tokens += estimate_text_tokens(_extract_skill_frontmatter(cur_text))
-        except (OSError, UnicodeError):
+        except (OSError, ValueError):
             legacy_outdated.append(name)
             continue
         exp_text = expected.get(name)
@@ -995,18 +1315,24 @@ def _check_skill_targets(
         if _linked_skill(home, folder):
             raise ValueError(error)
         if not skill.exists():
-            if marker.exists() and (
-                not marker.is_file() or marker.stat().st_size > 128
-                or not re.fullmatch(rb"[0-9a-f]{64}\n?", marker.read_bytes())
-            ):
-                raise ValueError(error)
+            if marker.exists():
+                try:
+                    marker_bytes = _read_bytes_bounded(marker, max_bytes=128, home_dir=home)
+                except (OSError, ValueError):
+                    raise ValueError(error) from None
+                if not re.fullmatch(rb"[0-9a-f]{64}\n?", marker_bytes):
+                    raise ValueError(error)
             continue
-        if not skill.is_file() or skill.stat().st_size > 4 * 1024 * 1024:
-            raise ValueError(error)
-        content = skill.read_bytes()
+        try:
+            content = _read_bytes_bounded(skill, max_bytes=_MAX_CONFIG_FILE_BYTES, home_dir=home)
+        except (OSError, ValueError):
+            raise ValueError(error) from None
         if marker.exists():
-            if (not marker.is_file() or marker.stat().st_size > 128
-                    or marker.read_bytes().strip() != hashlib.sha256(content).hexdigest().encode()):
+            try:
+                marker_bytes = _read_bytes_bounded(marker, max_bytes=128, home_dir=home)
+            except (OSError, ValueError):
+                raise ValueError(error) from None
+            if marker_bytes.strip() != hashlib.sha256(content).hexdigest().encode():
                 raise ValueError(error)
         else:
             # Exact pre-receipt installations are the only safe legacy migration.
@@ -1015,15 +1341,23 @@ def _check_skill_targets(
                 raise ValueError(error)
 
 
-def _put_skill(folder: Path, body: str) -> None:
+def _put_skill(folder: Path, body: str, *, home_dir: Path | None = None) -> None:
     target = folder / "SKILL.md"
     marker = folder / ".raw-memory.sha256"
     payload = body.encode("utf-8")
-    if not target.is_file() or target.read_bytes() != payload:
-        _atomic_write_text(target, body, backup=False)
+    try:
+        cur_target = _read_bytes_bounded(target, home_dir=home_dir)
+    except FileNotFoundError:
+        cur_target = None
+    if cur_target != payload:
+        _atomic_write_text(target, body, backup=False, home_dir=home_dir)
     receipt = hashlib.sha256(payload).hexdigest() + "\n"
-    if not marker.is_file() or marker.read_bytes() != receipt.encode():
-        _atomic_write_text(marker, receipt, backup=False)
+    try:
+        cur_marker = _read_bytes_bounded(marker, max_bytes=128, home_dir=home_dir)
+    except FileNotFoundError:
+        cur_marker = None
+    if cur_marker != receipt.encode():
+        _atomic_write_text(marker, receipt, backup=False, home_dir=home_dir)
 
 
 def _remove_skill(folder: Path) -> bool:
@@ -1057,7 +1391,7 @@ def _install_skills(
     names = (SINGLE_CLI_SKILL_NAME,) if mode == "single" else SKILL_NAMES
     bundled = _load_bundled_skills(data_dir)
     for name in names:
-        _put_skill(base / name, bundled[name])
+        _put_skill(base / name, bundled[name], home_dir=home_dir)
     for name in ALL_MANAGED_SKILL_NAMES:
         if name not in names:
             _remove_skill(base / name)
@@ -1109,8 +1443,8 @@ def _inspect_hook(spec: AgentClientSpec, *, home_dir: Path, data_dir: Path) -> d
             "path": str(path),
         }
     try:
-        raw = path.read_text(encoding="utf-8").strip()
-        obj = json.loads(raw) if raw else {}
+        raw = _read_text_bounded(path, home_dir=home_dir).strip()
+        obj = _load_json_config_object(raw, allow_jsonc=True, path=path) if raw else {}
     except Exception:
         return {
             "supported": True,
@@ -1181,25 +1515,31 @@ def _install_hook(spec: AgentClientSpec, *, home_dir: Path, data_dir: Path) -> b
     if not spec.rel_hook_path or not spec.hook_kind:
         return False
     path = home_dir / spec.rel_hook_path
+    if _has_symlink_component(home_dir, path):
+        raise ValueError(f"Refusing to modify symlinked hook config: {path}")
     cmd_str = build_hook_command(data_dir, spec.hook_kind)
 
     obj: dict[str, Any] = {}
-    if path.is_file():
-        raw = path.read_text(encoding="utf-8").strip()
+    if path.exists() or path.is_symlink():
+        raw = _read_text_bounded(path, home_dir=home_dir).strip()
         if raw:
-            loaded = json.loads(raw)
-            if not isinstance(loaded, dict):
-                raise ValueError(f"Hook config {path} root is not a JSON object")
-            obj = loaded
+            obj = _load_json_config_object(raw, allow_jsonc=True, path=path)
 
     if spec.hook_kind == "claude":
-        hooks_map = obj.get("hooks")
-        if not isinstance(hooks_map, dict):
-            hooks_map = {}
+        if "hooks" not in obj:
+            hooks_map: dict[str, Any] = {}
             obj["hooks"] = hooks_map
-        ss = hooks_map.get("SessionStart")
-        if not isinstance(ss, list):
-            ss = []
+        else:
+            hooks_map = obj["hooks"]
+            if not isinstance(hooks_map, dict):
+                raise ValueError(f"Hook config {path} field 'hooks' must be a JSON object")
+        if "SessionStart" not in hooks_map:
+            ss: list[Any] = []
+        else:
+            ss_raw = hooks_map["SessionStart"]
+            if not isinstance(ss_raw, list):
+                raise ValueError(f"Hook config {path} field 'hooks.SessionStart' must be a JSON array")
+            ss = ss_raw
         # Remove previous raw-memory SessionStart group(s) while preserving all other hooks
         ss = [g for g in ss if not _is_claude_raw_memory_hook_group(g)]
         ss.append(
@@ -1215,10 +1555,12 @@ def _install_hook(spec: AgentClientSpec, *, home_dir: Path, data_dir: Path) -> b
             }
         )
         hooks_map["SessionStart"] = ss
-        _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", home_dir=home_dir)
         return True
 
     # Antigravity `hooks.json` (flat SessionStart array under named hook key)
+    if AGY_HOOK_KEY in obj and not isinstance(obj[AGY_HOOK_KEY], dict):
+        raise ValueError(f"Hook config {path} field '{AGY_HOOK_KEY}' must be a JSON object")
     obj[AGY_HOOK_KEY] = {
         "enabled": True,
         "SessionStart": [
@@ -1229,7 +1571,7 @@ def _install_hook(spec: AgentClientSpec, *, home_dir: Path, data_dir: Path) -> b
             }
         ],
     }
-    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", home_dir=home_dir)
     return True
 
 
@@ -1237,14 +1579,12 @@ def _uninstall_hook(spec: AgentClientSpec, *, home_dir: Path) -> bool:
     if not spec.rel_hook_path or not spec.hook_kind:
         return False
     path = home_dir / spec.rel_hook_path
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return False
-    raw = path.read_text(encoding="utf-8").strip()
+    raw = _read_text_bounded(path, home_dir=home_dir).strip()
     if not raw:
         return False
-    obj = json.loads(raw)
-    if not isinstance(obj, dict):
-        return False
+    obj = _load_json_config_object(raw, allow_jsonc=True, path=path)
 
     if spec.hook_kind == "claude":
         hooks_map = obj.get("hooks")
@@ -1260,13 +1600,13 @@ def _uninstall_hook(spec: AgentClientSpec, *, home_dir: Path) -> bool:
             hooks_map.pop("SessionStart", None)
         if not hooks_map:
             obj.pop("hooks", None)
-        _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", home_dir=home_dir)
         return True
 
     if AGY_HOOK_KEY not in obj:
         return False
     obj.pop(AGY_HOOK_KEY, None)
-    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", home_dir=home_dir)
     return True
 
 
@@ -1300,10 +1640,10 @@ def _strip_jsonc(raw: str) -> str:
                 i += 1
             continue
         if ch == "/" and i + 1 < n and raw[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
-                i += 1
-            i = min(n, i + 2)
+            end_idx = raw.find("*/", i + 2)
+            if end_idx < 0:
+                raise ValueError("Unterminated block comment in JSONC config")
+            i = end_idx + 2
             continue
         no_comments.append(ch)
         i += 1
@@ -1621,8 +1961,8 @@ def compute_client_token_bill(
     if rule_info.get("installed") and not paused and spec.rel_rule_path:
         rule_path = home_dir / spec.rel_rule_path
         if rule_path.is_file():
-            with contextlib.suppress(OSError):
-                block = _extract_managed_rule_block(rule_path.read_text(encoding="utf-8"))
+            with contextlib.suppress(OSError, ValueError):
+                block = _extract_managed_rule_block(_read_text_bounded(rule_path, home_dir=home_dir))
                 rule_tokens = estimate_text_tokens(block)
 
     hook_tokens = 0
@@ -1667,7 +2007,7 @@ def _peer_has_own_legacy_layers(
     cfg_path = home_dir / peer.rel_config_path
     if cfg_path.is_file():
         with contextlib.suppress(Exception):
-            raw = cfg_path.read_text(encoding="utf-8")
+            raw = _read_text_bounded(cfg_path, home_dir=home_dir)
             if peer.format == "json" and raw.strip():
                 allow_jsonc = peer.config_schema in {"opencode_mcp", "zed_context_servers"}
                 obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
@@ -1749,7 +2089,7 @@ def _inspect_client_config(
 
     if file_exists and spec.format != "skill":
         try:
-            raw = cfg_path.read_text(encoding="utf-8")
+            raw = _read_text_bounded(cfg_path, home_dir=home_dir)
             if spec.format == "json":
                 allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
                 obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
@@ -2070,48 +2410,74 @@ def _install_mcp_config(
     if spec.format == "skill":
         raise ValueError(f"{spec.name} 请使用轻量 Skill 或在所选配置中手动导入极简 MCP 模板。")
     cfg_path = home_dir / spec.rel_config_path
+    if _has_symlink_component(home_dir, cfg_path):
+        raise ValueError(f"Refusing to modify symlinked config: {cfg_path}")
     prof = profile if profile in VALID_MCP_PROFILES else DEFAULT_MCP_PROFILE
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=prof)
 
     if spec.format == "json":
         allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
         obj: dict[str, Any] = {}
-        if cfg_path.is_file():
-            raw = cfg_path.read_text(encoding="utf-8")
+        if cfg_path.exists() or cfg_path.is_symlink():
+            raw = _read_text_bounded(cfg_path, home_dir=home_dir)
             if raw.strip():
                 obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc, path=cfg_path)
         if spec.config_schema == "opencode_mcp":
-            mcp_map = obj.get("mcp")
-            if not isinstance(mcp_map, dict):
-                mcp_map = {}
+            if "mcp" not in obj:
+                mcp_map: dict[str, Any] = {}
                 obj["mcp"] = mcp_map
+            else:
+                mcp_map = obj["mcp"]
+                if not isinstance(mcp_map, dict):
+                    raise ValueError(f"Config {cfg_path} field 'mcp' must be a JSON object")
             mcp_map[MCP_SERVER_NAME] = build_opencode_mcp_entry(data_dir, workbench_url, profile=prof)
             if isinstance(obj.get("mcpServers"), dict) and MCP_SERVER_NAME in obj["mcpServers"]:
                 obj["mcpServers"].pop(MCP_SERVER_NAME, None)
         elif spec.config_schema == "zed_context_servers":
-            ctx_map = obj.get("context_servers")
-            if not isinstance(ctx_map, dict):
-                ctx_map = {}
+            if "context_servers" not in obj:
+                ctx_map: dict[str, Any] = {}
                 obj["context_servers"] = ctx_map
+            else:
+                ctx_map = obj["context_servers"]
+                if not isinstance(ctx_map, dict):
+                    raise ValueError(f"Config {cfg_path} field 'context_servers' must be a JSON object")
             ctx_map[MCP_SERVER_NAME] = build_zed_context_server_entry(
                 data_dir, workbench_url, profile=prof
             )
         else:
-            servers = obj.get("mcpServers")
-            if not isinstance(servers, dict):
-                servers = {}
+            if "mcpServers" not in obj:
+                servers: dict[str, Any] = {}
                 obj["mcpServers"] = servers
+            else:
+                servers = obj["mcpServers"]
+                if not isinstance(servers, dict):
+                    raise ValueError(f"Config {cfg_path} field 'mcpServers' must be a JSON object")
             servers[MCP_SERVER_NAME] = entry
-        _atomic_write_text(cfg_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write_text(cfg_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", home_dir=home_dir)
     else:
-        existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+        existing = _read_text_bounded(cfg_path, home_dir=home_dir) if (cfg_path.exists() or cfg_path.is_symlink()) else ""
+        if existing.strip():
+            orig_parsed = tomllib.loads(existing)
+            if "mcp_servers" in orig_parsed and not isinstance(orig_parsed["mcp_servers"], dict):
+                raise ValueError(f"Config {cfg_path} field 'mcp_servers' must be a TOML table")
+        else:
+            orig_parsed = {}
         base = _strip_codex_raw_memory_sections(existing)
-        sep = "\n" if base and not base.endswith("\n\n") else ""
+        if not base:
+            sep = ""
+        elif not base.endswith("\n"):
+            sep = "\n\n"
+        elif not base.endswith("\n\n"):
+            sep = "\n"
+        else:
+            sep = ""
         updated = f"{base}{sep}{build_codex_toml_block(data_dir, workbench_url, profile=prof)}"
         parsed = tomllib.loads(updated)
-        if MCP_SERVER_NAME not in (parsed.get("mcp_servers") or {}):
+        if not isinstance(parsed.get("mcp_servers"), dict) or MCP_SERVER_NAME not in parsed["mcp_servers"]:
             raise ValueError("TOML validation failed after inserting raw-memory MCP server")
-        _atomic_write_text(cfg_path, updated)
+        if _toml_without_raw_memory(parsed) != _toml_without_raw_memory(orig_parsed):
+            raise ValueError("TOML validation failed: unrelated Codex settings would be altered")
+        _atomic_write_text(cfg_path, updated, home_dir=home_dir)
 
     return entry
 
@@ -2120,14 +2486,14 @@ def _uninstall_mcp_config(spec: AgentClientSpec, *, home_dir: Path) -> bool:
     if spec.format == "skill":
         return False
     cfg_path = home_dir / spec.rel_config_path
-    if not cfg_path.is_file():
+    if not cfg_path.exists() and not cfg_path.is_symlink():
         return False
     if spec.format == "json":
-        raw = cfg_path.read_text(encoding="utf-8")
+        raw = _read_text_bounded(cfg_path, home_dir=home_dir)
         if not raw.strip():
             return False
         allow_jsonc = spec.config_schema in {"opencode_mcp", "zed_context_servers"}
-        obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc)
+        obj = _load_json_config_object(raw, allow_jsonc=allow_jsonc, path=cfg_path)
         removed_mcp = False
         if spec.config_schema == "opencode_mcp":
             if isinstance(obj.get("mcp"), dict) and MCP_SERVER_NAME in obj["mcp"]:
@@ -2147,17 +2513,23 @@ def _uninstall_mcp_config(spec: AgentClientSpec, *, home_dir: Path) -> bool:
             obj["mcpServers"].pop(MCP_SERVER_NAME, None)
             removed_mcp = True
         if removed_mcp:
-            _atomic_write_text(cfg_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+            _atomic_write_text(cfg_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", home_dir=home_dir)
             return True
         return False
 
-    existing = cfg_path.read_text(encoding="utf-8")
+    existing = _read_text_bounded(cfg_path, home_dir=home_dir)
+    if not existing.strip():
+        return False
+    orig_parsed = tomllib.loads(existing)
     updated = _strip_codex_raw_memory_sections(existing)
     if updated != existing:
         if updated.strip():
             tomllib.loads(updated)
-        _atomic_write_text(cfg_path, updated)
+        _atomic_write_text(cfg_path, updated, home_dir=home_dir)
         return True
+    orig_servers = orig_parsed.get("mcp_servers")
+    if isinstance(orig_servers, dict) and MCP_SERVER_NAME in orig_servers:
+        raise ValueError(f"Cannot safely strip inline '{MCP_SERVER_NAME}' entry from {cfg_path}")
     return False
 
 
@@ -2175,9 +2547,9 @@ def _shared_rule_peers_needing_rule(
     rule_path = home_dir / spec.rel_rule_path if spec.rel_rule_path else None
     explicit_owners: set[str] | None = None
     if rule_path is not None and rule_path.is_file():
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, ValueError):
             explicit_owners = _extract_rule_owners(
-                _extract_managed_rule_block(rule_path.read_text(encoding="utf-8"))
+                _extract_managed_rule_block(_read_text_bounded(rule_path, home_dir=home_dir))
             )
     entry = build_mcp_server_entry(data_dir, workbench_url, profile=DEFAULT_MCP_PROFILE)
     needing: list[str] = []
@@ -2580,6 +2952,7 @@ def slim_down_all_agents(
     workbench_url: str = "http://127.0.0.1:8765",
 ) -> dict[str, Any]:
     """1-click slim-down across every legacy heavy / 4-layer client."""
+    _require_editable(data_dir)
     st_before = get_agents_connect_status(
         data_dir,
         workbench_url=workbench_url,
@@ -2664,7 +3037,15 @@ def pause_all_agent_injections(
     # Snapshot EVERY client BEFORE stripping any file (critical for shared `.gemini/GEMINI.md`!)
     snapshot_clients: dict[str, dict[str, Any]] = {}
     paused_client_objs: list[dict[str, Any]] = []
+    client_obj_by_id: dict[str, dict[str, Any]] = {}
+    client_errors: list[dict[str, str]] = []
     for c in st.get("clients") or []:
+        cid = str(c.get("id") or "")
+        client_obj_by_id[cid] = c
+        if c.get("parse_error"):
+            client_errors.append(
+                {"client_id": cid, "layer": "mcp", "error": str(c.get("parse_error"))}
+            )
         layers = c.get("layers") or {}
         mcp_l = layers.get("mcp") or {}
         rule_l = layers.get("rule") or {}
@@ -2680,7 +3061,7 @@ def pause_all_agent_injections(
             continue
         tok = int((c.get("token_bill") or {}).get("startup_tokens") or 0)
         paused_client_objs.append(c)
-        snapshot_clients[c["id"]] = {
+        snapshot_clients[cid] = {
             "mcp_profile": (
                 str(mcp_l.get("profile") or DEFAULT_MCP_PROFILE)
                 if mcp_l.get("connected")
@@ -2696,10 +3077,11 @@ def pause_all_agent_injections(
     freed_tokens = _sum_deduped_startup_tokens(paused_client_objs)
 
     snap_path = _pause_snapshot_path(data_dir)
+    paused_at_ms = int(time.time() * 1000)
     payload = {
         "version": 1,
         "paused": True,
-        "paused_at_ms": int(time.time() * 1000),
+        "paused_at_ms": paused_at_ms,
         "freed_tokens": freed_tokens,
         "clients": snapshot_clients,
     }
@@ -2707,28 +3089,93 @@ def pause_all_agent_injections(
         raise ValueError("Cannot safely snapshot these Agent settings. No changes made.")
     atomic_write_json(snap_path, payload)
 
-    # Only remove layers we can restore. A disabled entry is still a user setting.
+    # Only remove layers we can restore. Isolate per-client errors so one corrupt/symlinked
+    # config cannot strand other clients or leave an inconsistent pause snapshot.
+    stripped_clients: dict[str, dict[str, Any]] = {}
+    strip_errors: list[dict[str, str]] = []
     for spec in DEFAULT_AGENT_CLIENTS:
         saved = snapshot_clients.get(spec.id)
         if not saved:
             continue
+        stripped_mcp: str | None = None
+        stripped_rule = False
+        stripped_skills: list[str] = []
+        stripped_hook = False
+
         if saved["mcp_profile"]:
-            _uninstall_mcp_config(spec, home_dir=home)
+            try:
+                _uninstall_mcp_config(spec, home_dir=home)
+                stripped_mcp = saved["mcp_profile"]
+            except (ValueError, OSError) as exc:
+                strip_errors.append({"client_id": spec.id, "layer": "mcp", "error": str(exc)})
         if saved["rule"]:
-            _uninstall_rule(spec, home_dir=home, force_strip=True)
+            try:
+                _uninstall_rule(spec, home_dir=home, force_strip=True)
+                stripped_rule = True
+            except (ValueError, OSError) as exc:
+                strip_errors.append({"client_id": spec.id, "layer": "rule", "error": str(exc)})
         if saved["installed_skills"]:
-            _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
+            try:
+                _uninstall_skills(spec, home_dir=home, data_dir=data_dir)
+                stripped_skills = list(saved["installed_skills"])
+            except (ValueError, OSError) as exc:
+                strip_errors.append({"client_id": spec.id, "layer": "skills", "error": str(exc)})
         if saved["hook"]:
-            _uninstall_hook(spec, home_dir=home)
+            try:
+                _uninstall_hook(spec, home_dir=home)
+                stripped_hook = True
+            except (ValueError, OSError) as exc:
+                strip_errors.append({"client_id": spec.id, "layer": "hook", "error": str(exc)})
+
+        if stripped_mcp or stripped_rule or stripped_skills or stripped_hook:
+            sk_set = set(stripped_skills)
+            cli_sk = SINGLE_CLI_SKILL_NAME in sk_set
+            leg_sk = sk_set - {SINGLE_CLI_SKILL_NAME}
+            sk_mode = "single" if cli_sk else "none"
+            if leg_sk:
+                sk_mode = "mixed" if cli_sk else ("all" if len(leg_sk) == len(SKILL_NAMES) else "partial")
+            stripped_clients[spec.id] = {
+                "mcp_profile": stripped_mcp,
+                "rule": stripped_rule,
+                "skills_mode": sk_mode,
+                "installed_skills": stripped_skills,
+                "hook": stripped_hook,
+                "channel_mode": saved["channel_mode"],
+                "startup_tokens": saved["startup_tokens"],
+            }
+
+    all_errors = [*client_errors, *strip_errors]
+    if snapshot_clients and not stripped_clients and strip_errors:
+        # Roll back the pre-written pause snapshot when zero layers were stripped across all targets.
+        with contextlib.suppress(OSError):
+            snap_path.unlink()
+        invalidate_agents_connect_cache()
+        summary = "; ".join(f"{e['client_id']}({e['layer']}): {e['error']}" for e in strip_errors[:4])
+        raise ValueError(f"Failed to pause any client injections; rolled back pause state: {summary}")
+
+    if strip_errors:
+        freed_tokens = _sum_deduped_startup_tokens(
+            [client_obj_by_id[cid] for cid in stripped_clients if cid in client_obj_by_id]
+        )
+        reconciled_payload = {
+            "version": 1,
+            "paused": True,
+            "paused_at_ms": paused_at_ms,
+            "freed_tokens": freed_tokens,
+            "clients": stripped_clients,
+        }
+        if _restorable_snapshot(reconciled_payload):
+            atomic_write_json(snap_path, reconciled_payload)
 
     invalidate_agents_connect_cache()
     return {
-        "ok": True,
+        "ok": len(all_errors) == 0,
         "paused": True,
         "already_paused": False,
-        "paused_clients": sorted(snapshot_clients.keys()),
+        "paused_clients": sorted(stripped_clients.keys()),
         "freed_tokens": freed_tokens,
         "snapshot_path": str(snap_path),
+        "errors": all_errors,
     }
 
 
@@ -2789,7 +3236,7 @@ def resume_all_agent_injections(
                 base_dir = home / spec.rel_skills_dir
                 for sname in saved_skill_list:
                     if sname in bundled:
-                        _put_skill(base_dir / sname, bundled[sname])
+                        _put_skill(base_dir / sname, bundled[sname], home_dir=home)
 
         if saved.get("hook"):
             _install_hook(spec, home_dir=home, data_dir=data_dir)
@@ -2850,7 +3297,10 @@ def get_client_injection_preview(
     if skills_l.get("installed_names") and spec.rel_skills_dir:
         for sname in skills_l["installed_names"]:
             spath = home / spec.rel_skills_dir / sname / "SKILL.md"
-            text = spath.read_text(encoding="utf-8") if spath.is_file() else ""
+            try:
+                text = _read_text_bounded(spath, home_dir=home) if spath.is_file() else ""
+            except (OSError, ValueError):
+                text = ""
             fm = _extract_skill_frontmatter(text)
             files.append(
                 {
@@ -2875,7 +3325,7 @@ def get_client_injection_preview(
         snippet = ""
         if cfg_path.is_file():
             try:
-                raw = cfg_path.read_text(encoding="utf-8")
+                raw = _read_text_bounded(cfg_path, home_dir=home)
                 if spec.format == "toml":
                     m = re.search(
                         re.escape(TOML_START_MARK) + r"[\s\S]*?" + re.escape(TOML_END_MARK),
@@ -2925,8 +3375,8 @@ def get_client_injection_preview(
         rpath = home / spec.rel_rule_path
         block = ""
         if rpath.is_file():
-            with contextlib.suppress(OSError):
-                block = _extract_managed_rule_block(rpath.read_text(encoding="utf-8"))
+            with contextlib.suppress(OSError, ValueError):
+                block = _extract_managed_rule_block(_read_text_bounded(rpath, home_dir=home))
         files.append(
             {
                 "layer": "rule",
@@ -2983,7 +3433,7 @@ def audit_all_agents(
     home_dir: Path | None = None,
     workbench_url: str = "http://127.0.0.1:8765",
 ) -> dict[str, Any]:
-    """Full transparent audit report across all 9 local AI clients."""
+    """Full transparent audit report across all configured local AI clients."""
     st = get_agents_connect_status(
         data_dir,
         workbench_url=workbench_url,
@@ -3043,6 +3493,7 @@ def install_all_detected_agents(
     install_hook: bool | None = None,
 ) -> dict[str, Any]:
     """Install or upgrade Raw Memory across every locally detected AI Agent client (lightweight by default)."""
+    _require_editable(data_dir)
     status = get_agents_connect_status(
         data_dir,
         workbench_url=workbench_url,
@@ -3564,7 +4015,8 @@ def test_mcp_stdio_handshake(
 
     t0 = time.monotonic()
     responses: dict[int, dict[str, Any]] = {}
-    stderr_out = ""
+    stderr_buf = bytearray()
+    proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
             [cmd, *args],
@@ -3575,13 +4027,18 @@ def test_mcp_stdio_handshake(
             env=env,
         )
         assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(requests_payload.encode("utf-8"))
-        proc.stdin.flush()
+        with contextlib.suppress(BrokenPipeError, OSError):
+            proc.stdin.write(requests_payload.encode("utf-8"))
+            proc.stdin.flush()
         deadline = time.monotonic() + timeout_s
         import select
 
         stdout_fd = proc.stdout.fileno()
+        stderr_fd = proc.stderr.fileno() if proc.stderr is not None else -1
+        stdout_open = True
+        stderr_open = stderr_fd >= 0
         stdout_buf = bytearray()
+        stdout_total = 0
 
         def _consume_line(raw_line: bytes) -> None:
             text_line = raw_line.decode("utf-8", errors="replace").strip()
@@ -3603,23 +4060,47 @@ def test_mcp_stdio_handshake(
                 del stdout_buf[: nl_idx + 1]
                 _consume_line(raw_line)
 
-        while time.monotonic() < deadline and len(responses) < 3:
+        def _append_stderr(chunk: bytes) -> None:
+            if not chunk:
+                return
+            room = _MAX_HANDSHAKE_STDERR_BYTES - len(stderr_buf)
+            if room > 0:
+                stderr_buf.extend(chunk[:room])
+
+        while time.monotonic() < deadline and len(responses) < 3 and stdout_open:
             _drain_complete_lines()
             if len(responses) >= 3:
                 break
+            watch_fds = [stdout_fd] + ([stderr_fd] if stderr_open else [])
             remaining = max(0.05, deadline - time.monotonic())
-            ready_r, _, _ = select.select([stdout_fd], [], [], min(0.25, remaining))
+            ready_r, _, _ = select.select(watch_fds, [], [], min(0.25, remaining))
             if not ready_r:
                 if proc.poll() is not None:
                     break
                 continue
-            try:
-                chunk = os.read(stdout_fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            stdout_buf.extend(chunk)
+            if stderr_open and stderr_fd in ready_r:
+                try:
+                    err_chunk = os.read(stderr_fd, 65536)
+                except OSError:
+                    err_chunk = b""
+                if not err_chunk:
+                    stderr_open = False
+                else:
+                    _append_stderr(err_chunk)
+            if stdout_fd in ready_r:
+                try:
+                    chunk = os.read(stdout_fd, 65536)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    stdout_open = False
+                    break
+                if stdout_total < _MAX_HANDSHAKE_STDOUT_BYTES:
+                    keep = min(len(chunk), _MAX_HANDSHAKE_STDOUT_BYTES - stdout_total)
+                    stdout_buf.extend(chunk[:keep])
+                    stdout_total += keep
+                else:
+                    break
         _drain_complete_lines()
         if stdout_buf and len(responses) < 3:
             _consume_line(bytes(stdout_buf))
@@ -3634,15 +4115,38 @@ def test_mcp_stdio_handshake(
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if proc.stderr is not None:
-            stderr_out = (proc.stderr.read() or b"").decode("utf-8", errors="replace").strip()
-        with contextlib.suppress(OSError):
-            proc.stdout.close()
-        if proc.stderr is not None:
-            with contextlib.suppress(OSError):
-                proc.stderr.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+        # Bounded non-blocking drain of any remaining stderr bytes (never hangs if grandchild inherits fd).
+        if stderr_open and stderr_fd >= 0:
+            err_deadline = time.monotonic() + 0.5
+            while time.monotonic() < err_deadline and len(stderr_buf) < _MAX_HANDSHAKE_STDERR_BYTES:
+                rem = max(0.0, err_deadline - time.monotonic())
+                ready_err, _, _ = select.select([stderr_fd], [], [], min(0.05, rem))
+                if not ready_err:
+                    break
+                try:
+                    err_chunk = os.read(stderr_fd, min(65536, _MAX_HANDSHAKE_STDERR_BYTES - len(stderr_buf)))
+                except OSError:
+                    break
+                if not err_chunk:
+                    break
+                _append_stderr(err_chunk)
     except OSError as exc:
         return {"ok": False, "error": str(exc), "command": cmd}
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2.0)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+
+    stderr_out = stderr_buf.decode("utf-8", errors="replace").strip()
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
     init_res = (responses.get(1) or {}).get("result") or {}
