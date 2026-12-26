@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -39,6 +40,104 @@ from .parsers import (
 _CODEX_SESSION_UUID_RE = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zstd?)?$")
 _CAPTURE_ERRORS = (OSError, ValueError, TypeError, AttributeError, HTTPException, sqlite3.Error)
 
+DEFAULT_MAX_CYCLE_SECONDS: float = 20.0
+DEFAULT_MAX_BYTES_PER_CYCLE: int = 64 * 1024 * 1024  # 64 MiB
+DEFAULT_MAX_FILES_PER_CYCLE: int | None = None
+_UNSET: Any = object()
+
+
+def _parse_env_float(name: str, default: float | None) -> float | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "unlimited", "off"}:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < 0:
+        return default
+    return val
+
+
+def _parse_env_int(name: str, default: int | None) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in {"", "none", "unlimited", "off"}:
+        return None
+    try:
+        val = int(cleaned)
+    except ValueError:
+        return default
+    if val < 0:
+        return default
+    return val
+
+
+def _validate_cycle_budget(
+    max_cycle_seconds: float | None,
+    max_bytes_per_cycle: int | None,
+    max_files_per_cycle: int | None,
+) -> tuple[float | None, int | None, int | None]:
+    if max_cycle_seconds is not None:
+        if (
+            isinstance(max_cycle_seconds, bool)
+            or not math.isfinite(float(max_cycle_seconds))
+            or float(max_cycle_seconds) < 0
+        ):
+            raise ValueError("max_cycle_seconds must be >= 0 or None")
+        max_cycle_seconds = float(max_cycle_seconds)
+    if max_bytes_per_cycle is not None:
+        if isinstance(max_bytes_per_cycle, bool) or int(max_bytes_per_cycle) < 0:
+            raise ValueError("max_bytes_per_cycle must be >= 0 or None")
+        max_bytes_per_cycle = int(max_bytes_per_cycle)
+    if max_files_per_cycle is not None:
+        if isinstance(max_files_per_cycle, bool) or int(max_files_per_cycle) < 0:
+            raise ValueError("max_files_per_cycle must be >= 0 or None")
+        max_files_per_cycle = int(max_files_per_cycle)
+    return max_cycle_seconds, max_bytes_per_cycle, max_files_per_cycle
+
+
+@dataclass
+class _CycleBudget:
+    """Bounded per-cycle work budget that always guarantees >=1 unit of forward progress."""
+
+    max_seconds: float | None
+    max_bytes: int | None
+    max_files: int | None
+    started_mono: float = field(default_factory=lambda: time.monotonic())
+    work_units: int = 0
+    bytes_processed: int = 0
+    deferred: int = 0
+
+    def exhausted(self) -> bool:
+        """Return True once any configured cap is reached after >=1 unit of progress."""
+        if self.work_units <= 0:
+            return False
+        if self.max_files is not None and self.work_units >= self.max_files:
+            return True
+        return self.mid_file_exhausted()
+
+    def mid_file_exhausted(self) -> bool:
+        """Check time/byte caps between batches of a single giant JSONL file."""
+        if self.max_bytes is not None and self.bytes_processed >= self.max_bytes:
+            return True
+        return bool(
+            self.max_seconds is not None
+            and (time.monotonic() - self.started_mono) >= self.max_seconds
+        )
+
+    def record_bytes(self, bytes_read: int) -> None:
+        if bytes_read > 0:
+            self.bytes_processed += bytes_read
+
+    def record_file_done(self) -> None:
+        self.work_units += 1
+
 
 @dataclass
 class AIChatSyncReport(SyncReport):
@@ -46,6 +145,9 @@ class AIChatSyncReport(SyncReport):
 
     provider_counts: dict[str, int] = field(default_factory=dict)
     gaps: dict[str, dict[str, int]] = field(default_factory=dict)
+    budget_deferred: int = 0
+    bytes_processed: int = 0
+    legacy_checkpoints_upgraded: int = 0
 
     def gap(self, provider: str, reason: str, count: int = 1) -> None:
         if count > 0:
@@ -57,6 +159,9 @@ class AIChatSyncReport(SyncReport):
             **super().to_dict(),
             "provider_counts": self.provider_counts,
             "gaps": self.gaps,
+            "budget_deferred": self.budget_deferred,
+            "bytes_processed": self.bytes_processed,
+            "legacy_checkpoints_upgraded": self.legacy_checkpoints_upgraded,
             "has_gaps": bool(self.gaps or self.skipped_errors or self.spooled or self.status != "ok"),
         }
 
@@ -123,7 +228,7 @@ def _resume_jsonl(cp: dict[str, Any] | None, path: Path, inode: int, size: int) 
         return False
     cursor = cp.get("cursor") or {}
     offset = int(cp.get("byte_offset") or 0)
-    if not 0 < offset <= size or cursor.get("malformed"):
+    if not 0 < offset <= size or (cursor.get("malformed") and not cursor.get("budget_paused")):
         return False
     if offset == size and cp.get("mtime_ns") != path.stat().st_mtime_ns:
         return False
@@ -301,11 +406,32 @@ class AIChatCollector:
         *,
         max_files_per_provider: int | None = None,
         since_days: float | None = None,
+        max_cycle_seconds: float | None = _UNSET,
+        max_bytes_per_cycle: int | None = _UNSET,
+        max_files_per_cycle: int | None = _UNSET,
     ):
         if max_files_per_provider is not None and max_files_per_provider < 0:
             raise ValueError("max_files_per_provider must be >= 0 or None")
         if since_days is not None and since_days < 0:
             raise ValueError("since_days must be >= 0 or None")
+        resolved_seconds = (
+            _parse_env_float("CONTEXT_AI_CHAT_MAX_CYCLE_SECONDS", DEFAULT_MAX_CYCLE_SECONDS)
+            if max_cycle_seconds is _UNSET
+            else max_cycle_seconds
+        )
+        resolved_bytes = (
+            _parse_env_int("CONTEXT_AI_CHAT_MAX_BYTES_PER_CYCLE", DEFAULT_MAX_BYTES_PER_CYCLE)
+            if max_bytes_per_cycle is _UNSET
+            else max_bytes_per_cycle
+        )
+        resolved_files = (
+            _parse_env_int("CONTEXT_AI_CHAT_MAX_FILES_PER_CYCLE", DEFAULT_MAX_FILES_PER_CYCLE)
+            if max_files_per_cycle is _UNSET
+            else max_files_per_cycle
+        )
+        self.max_cycle_seconds, self.max_bytes_per_cycle, self.max_files_per_cycle = (
+            _validate_cycle_budget(resolved_seconds, resolved_bytes, resolved_files)
+        )
         self.paths = paths or discover_default_paths()
         self.max_files_per_provider = max_files_per_provider
         self.since_days = since_days
@@ -793,6 +919,11 @@ class AIChatCollector:
                 "since_days": self.since_days,
                 "max_files_per_provider": self.max_files_per_provider,
             },
+            "budget": {
+                "max_cycle_seconds": self.max_cycle_seconds,
+                "max_bytes_per_cycle": self.max_bytes_per_cycle,
+                "max_files_per_cycle": self.max_files_per_cycle,
+            },
             "providers": checks,
         }
 
@@ -801,6 +932,58 @@ class AIChatCollector:
             return
         res = sink.emit_batch(self.name, events)
         report.record_batch(res, len(events))
+
+    def _upgrade_legacy_boundary(
+        self,
+        *,
+        path: Path,
+        source_key: str,
+        cp: dict[str, Any],
+        checkpoints: CheckpointBackend,
+        cp_cache: dict[str, dict[str, Any]] | None,
+        inode: int,
+        file_size: int,
+        mtime_ns: int,
+        is_compressed: bool = False,
+    ) -> dict[str, Any] | None:
+        """Non-destructively attach a live boundary hash to an unchanged pre-96ca15f checkpoint.
+
+        Avoids nuking verified historical checkpoints from byte 0 (which caused mass
+        re-ingestion of historical tool calls and watch-loop starvation) while preserving
+        100% of live rewrite-detection integrity on any subsequent write.
+        """
+        before, boundary = _start_read(path, inode)
+        if (
+            before.st_ino != inode
+            or before.st_size != file_size
+            or before.st_mtime_ns != mtime_ns
+        ):
+            return None
+        after = path.stat(follow_symlinks=False)
+        if (
+            after.st_ino != inode
+            or after.st_size != file_size
+            or after.st_mtime_ns != mtime_ns
+        ):
+            return None
+        raw_cursor = cp.get("cursor")
+        new_cursor: dict[str, Any] = dict(raw_cursor) if isinstance(raw_cursor, dict) else {}
+        new_cursor["boundary"] = boundary
+        saved_offset = file_size if not is_compressed else int(cp.get("byte_offset") or file_size)
+        saved_cp = checkpoints.put(
+            self.name,
+            source_key,
+            device_id=str(cp.get("device_id") or ""),
+            inode=inode,
+            file_size=file_size,
+            mtime_ns=mtime_ns,
+            byte_offset=saved_offset,
+            content_sha256=str(cp.get("content_sha256") or ""),
+            cursor=new_cursor,
+        )
+        if cp_cache is not None:
+            cp_cache[source_key] = saved_cp
+        return saved_cp
 
     def _sync_incremental_jsonl(
         self,
@@ -815,39 +998,73 @@ class AIChatCollector:
         provider_counts: dict[str, int],
         cp_cache: dict[str, dict[str, Any]] | None = None,
         stat_tuple: tuple[int, int, int] | None = None,
+        budget: _CycleBudget | None = None,
     ) -> None:
-        report.sources_scanned += 1
         cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-        # Replay pre-integrity cursors once, including files with unchanged
-        # mtime. Their previous watermarks could have passed missing messages.
         cursor = (cp or {}).get("cursor")
-        if not isinstance(cursor, dict) or "boundary" not in cursor:
-            cp = None
+        has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+        stat_matched = False
         if stat_tuple is not None:
             st_mtime_ns, st_ino, st_size = stat_tuple
-            if self._stat_matches_checkpoint(
+            stat_matched = self._stat_matches_checkpoint(
                 cp,
                 inode=st_ino,
                 file_size=st_size,
                 mtime_ns=st_mtime_ns,
                 require_full_offset=True,
-            ):
+            )
+            if has_boundary and stat_matched:
+                report.sources_scanned += 1
                 report.sources_unchanged += 1
                 _report_jsonl_gaps(report, provider, cp)
                 return
-        if cp and not _can_resume_turns(provider, cursor.get("state")):
-            # Reconstruct once when a pre-filter log changes.
-            cp = None
+        if budget is not None and budget.exhausted():
+            budget.deferred += 1
+            return
+        report.sources_scanned += 1
         try:
-            before, original = _start_read(path, st_ino if stat_tuple is not None else None)
+            if stat_tuple is not None and cp is not None and not has_boundary and stat_matched:
+                st_mtime_ns, st_ino, st_size = stat_tuple
+                upgraded = self._upgrade_legacy_boundary(
+                    path=path,
+                    source_key=source_key,
+                    cp=cp,
+                    checkpoints=checkpoints,
+                    cp_cache=cp_cache,
+                    inode=st_ino,
+                    file_size=st_size,
+                    mtime_ns=st_mtime_ns,
+                    is_compressed=False,
+                )
+                if upgraded is not None:
+                    if budget is not None:
+                        budget.record_bytes(min(8192, st_size))
+                        budget.record_file_done()
+                    report.legacy_checkpoints_upgraded += 1
+                    report.sources_unchanged += 1
+                    _report_jsonl_gaps(report, provider, upgraded)
+                    return
+            if not has_boundary:
+                cp = None
+            elif cp and not _can_resume_turns(provider, cursor.get("state")):
+                # Reconstruct once when a pre-filter log changes.
+                cp = None
+            before, original = _start_read(path, stat_tuple[1] if stat_tuple is not None else None)
             if not _resume_jsonl(cp, path, before.st_ino, before.st_size):
                 cp = None
-            malformed = 0
+            resumed_cursor = (cp or {}).get("cursor") or {}
+            malformed = (
+                int(resumed_cursor.get("malformed") or 0)
+                if isinstance(resumed_cursor, dict) and resumed_cursor.get("budget_paused")
+                else 0
+            )
             while True:
                 prev_offset = int((cp or {}).get("byte_offset") or 0)
                 batch = read_incremental_jsonl(path, cp)
                 malformed += batch.skipped_errors
                 if batch.unchanged:
+                    if budget is not None:
+                        budget.record_file_done()
                     report.sources_unchanged += 1
                     return
                 prev_state = {} if batch.rotated else ((cp or {}).get("cursor") or {}).get("state") or {}
@@ -858,6 +1075,23 @@ class AIChatCollector:
                 provider_counts[provider] = provider_counts.get(provider, 0) + len(events)
                 saved_size = after.st_size if batch.next_offset > batch.file_size else batch.file_size
                 saved_mtime = after.st_mtime_ns if batch.next_offset > batch.file_size else batch.mtime_ns
+                if budget is not None:
+                    start_off = 0 if (batch.rotated or prev_offset > batch.next_offset) else prev_offset
+                    budget.record_bytes(max(0, batch.next_offset - start_off))
+                has_more_batches = (
+                    len(batch.records) >= 5000
+                    and batch.next_offset < saved_size
+                    and batch.next_offset > prev_offset
+                )
+                pause_mid_file = bool(has_more_batches and budget is not None and budget.mid_file_exhausted())
+                next_cursor: dict[str, Any] = {
+                    "line_no": batch.next_line_no,
+                    "state": next_state,
+                    "boundary": boundary,
+                    "malformed": malformed,
+                }
+                if pause_mid_file:
+                    next_cursor["budget_paused"] = True
                 cp = checkpoints.put(
                     self.name,
                     source_key,
@@ -865,53 +1099,338 @@ class AIChatCollector:
                     file_size=saved_size,
                     mtime_ns=saved_mtime,
                     byte_offset=batch.next_offset,
-                    cursor={
-                        "line_no": batch.next_line_no, "state": next_state,
-                        "boundary": boundary, "malformed": malformed,
-                    },
+                    cursor=next_cursor,
                 )
                 if cp_cache is not None:
                     cp_cache[source_key] = cp
+                if pause_mid_file:
+                    if budget is not None:
+                        budget.record_file_done()
+                        budget.deferred += 1
+                    return
                 # Continue draining within this pass if the file exceeded the per-batch line cap
-                if (
-                    len(batch.records) < 5000
-                    or batch.next_offset >= saved_size
-                    or batch.next_offset <= prev_offset
-                ):
+                if not has_more_batches:
+                    if budget is not None:
+                        budget.record_file_done()
                     _report_jsonl_gaps(report, provider, cp)
                     return
                 before, original = _start_read(path, batch.inode)
                 if boundary != _boundary(path, inode=batch.inode, offset=batch.next_offset):
                     raise OSError("transcript changed between batches")
         except _CAPTURE_ERRORS as exc:
+            if budget is not None:
+                budget.record_file_done()
             report.skipped_errors += 1
             report.gap(provider, "read_or_delivery_error")
             report.errors.append(f"{provider}: {type(exc).__name__}")
 
-    def _sync_store(
-        self, provider: str, path: Path, sink: HubSink, checkpoints: CheckpointBackend,
+    def _sync_codex_file(
+        self,
+        *,
+        path: Path,
+        stat_tuple: tuple[int, int, int],
+        sink: HubSink,
+        checkpoints: CheckpointBackend,
         report: AIChatSyncReport,
+        provider_counts: dict[str, int],
+        cp_cache: dict[str, dict[str, Any]] | None = None,
+        budget: _CycleBudget | None = None,
+    ) -> None:
+        mtime_ns, st_ino, st_size = stat_tuple
+        source_key = f"codex:{path}"
+        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+        cursor = (cp or {}).get("cursor")
+        has_boundary = isinstance(cursor, dict) and "boundary" in cursor
+        is_compressed = path.suffix in {".zst", ".zstd"}
+        stat_matched = self._stat_matches_checkpoint(
+            cp,
+            inode=st_ino,
+            file_size=st_size,
+            mtime_ns=mtime_ns,
+            require_full_offset=not is_compressed,
+        )
+        if has_boundary and stat_matched:
+            report.sources_scanned += 1
+            report.sources_unchanged += 1
+            _report_jsonl_gaps(report, "codex", cp)
+            return
+        if budget is not None and budget.exhausted():
+            budget.deferred += 1
+            return
+        report.sources_scanned += 1
+        try:
+            if cp is not None and not has_boundary and stat_matched:
+                upgraded = self._upgrade_legacy_boundary(
+                    path=path,
+                    source_key=source_key,
+                    cp=cp,
+                    checkpoints=checkpoints,
+                    cp_cache=cp_cache,
+                    inode=st_ino,
+                    file_size=st_size,
+                    mtime_ns=mtime_ns,
+                    is_compressed=is_compressed,
+                )
+                if upgraded is not None:
+                    if budget is not None:
+                        budget.record_bytes(min(8192, st_size))
+                        budget.record_file_done()
+                    report.legacy_checkpoints_upgraded += 1
+                    report.sources_unchanged += 1
+                    _report_jsonl_gaps(report, "codex", upgraded)
+                    return
+            if not has_boundary:
+                cp = None
+            prev_cursor = (cp or {}).get("cursor") or {}
+            prev_state = prev_cursor.get("state") if isinstance(prev_cursor, dict) else None
+            cp_offset = int((cp or {}).get("byte_offset") or 0)
+            before, original = _start_read(path, st_ino)
+            can_resume = (
+                not is_compressed
+                and _resume_jsonl(cp, path, before.st_ino, before.st_size)
+                and isinstance(prev_state, dict)
+                and prev_state.get("format_version") == 1
+                and _can_resume_turns("codex", prev_state)
+            )
+            start_offset = cp_offset if can_resume else 0
+            next_state: dict[str, Any] = {}
+            events = parse_codex_file(
+                path,
+                byte_offset=start_offset,
+                state=prev_state if can_resume else None,
+                state_out=next_state,
+            )
+            raw_next_offset = next_state.get("next_offset")
+            saved_offset = (
+                raw_next_offset
+                if isinstance(raw_next_offset, int)
+                and not isinstance(raw_next_offset, bool)
+                and raw_next_offset >= 0
+                else st_size
+            )
+            malformed = next_state.pop("malformed", 0)
+            next_state.pop("next_offset", None)
+            boundary, after = _verified_boundary_stat(path, before, original, offset=saved_offset)
+            self._emit(sink, events, report)
+            provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
+            saved_size = after.st_size if saved_offset > before.st_size else before.st_size
+            saved_mtime = after.st_mtime_ns if saved_offset > before.st_size else before.st_mtime_ns
+            saved_cp = checkpoints.put(
+                self.name,
+                source_key,
+                inode=before.st_ino,
+                file_size=saved_size,
+                mtime_ns=saved_mtime,
+                byte_offset=saved_offset,
+                cursor={"state": next_state, "boundary": boundary, "malformed": malformed},
+            )
+            if budget is not None:
+                bytes_read = st_size if is_compressed else max(0, saved_offset - start_offset)
+                budget.record_bytes(bytes_read)
+                budget.record_file_done()
+            _report_jsonl_gaps(report, "codex", saved_cp)
+            if cp_cache is not None:
+                cp_cache[source_key] = saved_cp
+        except _CAPTURE_ERRORS as exc:
+            if budget is not None:
+                budget.record_file_done()
+            report.skipped_errors += 1
+            report.gap("codex", "read_or_delivery_error")
+            report.errors.append(f"codex: {type(exc).__name__}")
+
+    def _sync_sqlite_db(
+        self,
+        *,
+        provider: str,
+        db_path: Path,
+        sink: HubSink,
+        checkpoints: CheckpointBackend,
+        report: AIChatSyncReport,
+        provider_counts: dict[str, int],
+        cp_cache: dict[str, dict[str, Any]] | None = None,
+        budget: _CycleBudget | None = None,
+    ) -> None:
+        source_key = f"{provider}:{db_path}"
+        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+        scanned = False
+        try:
+            fresh = self._db_freshness(db_path)
+            cursor = (cp or {}).get("cursor") or {}
+            # Older cursors only proved that a message ID had appeared.
+            # Revisit the snapshot once to recover previously frozen replies.
+            if cursor.get("reader_version") != 2:
+                cursor = {}
+            previous = cursor.get("progress") or {}
+            if fresh is not None and "progress" in cursor and self._stat_matches_checkpoint(
+                cp,
+                inode=fresh[0],
+                file_size=fresh[1],
+                mtime_ns=fresh[2],
+                wal_ino=fresh[3],
+                wal_size=fresh[4],
+                wal_mtime_ns=fresh[5],
+            ):
+                report.sources_scanned += 1
+                report.sources_unchanged += 1
+                report.gap(provider, "pending_bodies", previous.get("pending_bodies", 0))
+                return
+            if budget is not None and budget.exhausted():
+                budget.deferred += 1
+                return
+            report.sources_scanned += 1
+            scanned = True
+            if fresh and cp and cp.get("inode") not in (0, fresh[0]):
+                previous, cursor = {}, {}
+            with sqlite_chat_progress(previous) as progress:
+                if provider == "cursor":
+                    events, counts = parse_cursor_db(
+                        db_path,
+                        workspaces_dir=self.paths.cursor_workspaces,
+                        seen_header_counts=cursor.get("composer_counts") or {},
+                    )
+                    logical: dict[str, Any] = {"composer_counts": counts}
+                else:
+                    events, next_ts = parse_opencode_db(
+                        db_path, after_time_created=int(cursor.get("max_time_created") or 0)
+                    )
+                    logical = {"max_time_created": next_ts}
+            report.gap(provider, "pending_bodies", progress.get("pending_bodies", 0))
+            self._emit(sink, events, report)
+            provider_counts[provider] = provider_counts.get(provider, 0) + len(events)
+            inode, size, mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh or (0, 0, 0, -1, -1, -1)
+            saved_cp = checkpoints.put(
+                self.name,
+                source_key,
+                inode=inode,
+                file_size=size,
+                mtime_ns=mtime_ns,
+                cursor={
+                    **logical,
+                    "reader_version": 2,
+                    "progress": progress,
+                    "wal_ino": wal_ino,
+                    "wal_size": wal_size,
+                    "wal_mtime_ns": wal_mtime_ns,
+                },
+            )
+            if cp_cache is not None:
+                cp_cache[source_key] = saved_cp
+            if budget is not None:
+                budget.record_bytes(max(0, size) + max(0, wal_size))
+                budget.record_file_done()
+        except Exception as exc:  # noqa: BLE001
+            if budget is not None:
+                budget.record_file_done()
+            if not scanned:
+                report.sources_scanned += 1
+            report.skipped_errors += 1
+            report.gap(provider, "read_or_delivery_error")
+            report.errors.append(f"{provider}: {type(exc).__name__}")
+
+    def _sync_gemini_cli_file(
+        self,
+        *,
+        path: Path,
+        stat_tuple: tuple[int, int, int],
+        sink: HubSink,
+        checkpoints: CheckpointBackend,
+        report: AIChatSyncReport,
+        provider_counts: dict[str, int],
+        cp_cache: dict[str, dict[str, Any]] | None = None,
+        budget: _CycleBudget | None = None,
+    ) -> None:
+        mtime_ns, st_ino, st_size = stat_tuple
+        source_key = f"gemini_cli:{path}"
+        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
+        revisions = ((cp or {}).get("cursor") or {}).get("revisions")
+        if isinstance(revisions, dict) and self._stat_matches_checkpoint(
+            cp, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
+        ):
+            report.sources_scanned += 1
+            report.sources_unchanged += 1
+            return
+        if budget is not None and budget.exhausted():
+            budget.deferred += 1
+            return
+        report.sources_scanned += 1
+        try:
+            # A JSON snapshot can replace a partial answer in place
+            # without adding a message or changing its native ID.
+            snapshot, _ = parse_gemini_session_file(path)
+            previous = revisions if isinstance(revisions, dict) else {}
+            current: dict[str, str] = {}
+            events = []
+            for ev in snapshot:
+                key, digest = ev.provenance.source_id, ev.content["source_hash"]
+                if key in current:
+                    if current[key] != digest:
+                        raise ValueError("ambiguous transcript revision")
+                    continue
+                current[key] = digest
+                if previous.get(key) != digest:
+                    events.append(ev)
+            self._emit(sink, events, report)
+            provider_counts["gemini_cli"] = provider_counts.get("gemini_cli", 0) + len(events)
+            saved_cp = checkpoints.put(
+                self.name,
+                source_key,
+                inode=st_ino,
+                file_size=st_size,
+                mtime_ns=mtime_ns,
+                byte_offset=st_size,
+                cursor={"revisions": current},
+            )
+            if cp_cache is not None:
+                cp_cache[source_key] = saved_cp
+            if budget is not None:
+                budget.record_bytes(st_size)
+                budget.record_file_done()
+        except _CAPTURE_ERRORS as exc:
+            if budget is not None:
+                budget.record_file_done()
+            report.skipped_errors += 1
+            report.gap("gemini_cli", "read_or_delivery_error")
+            report.errors.append(f"gemini_cli: {type(exc).__name__}")
+
+    def _sync_store(
+        self,
+        provider: str,
+        path: Path,
+        sink: HubSink,
+        checkpoints: CheckpointBackend,
+        report: AIChatSyncReport,
+        *,
+        cp_cache: dict[str, dict[str, Any]] | None = None,
+        budget: _CycleBudget | None = None,
     ) -> None:
         # A replica's filename contains a reversible account identifier.
         source_key = provider + ":" + hashlib.sha256(os.fsencode(path)).hexdigest()
-        report.sources_scanned += 1
-        cp = checkpoints.get(self.name, source_key)
+        cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
         cursor = (cp or {}).get("cursor") or {}
-        if provider == "grok-bot":
-            st = path.stat(follow_symlinks=False)
-            fresh = (st.st_ino, st.st_size, st.st_mtime_ns, 0, 0, 0)
-        else:
-            fresh = self._db_freshness(path)
-            if fresh is None:
-                raise OSError("unknown WAL state")
+        try:
+            if provider == "grok-bot":
+                st = path.stat(follow_symlinks=False)
+                fresh = (st.st_ino, st.st_size, st.st_mtime_ns, 0, 0, 0)
+            else:
+                fresh = self._db_freshness(path)
+                if fresh is None:
+                    raise OSError("unknown WAL state")
+        except (*_CAPTURE_ERRORS, RecursionError):
+            report.sources_scanned += 1
+            raise
         ino, size, mtime, wino, wsize, wmtime = fresh
         reader_version = 2 if provider == "grok-bot" else 1
         if cursor.get("reader_version") == reader_version and self._stat_matches_checkpoint(
             cp, inode=ino, file_size=size, mtime_ns=mtime,
             wal_ino=wino, wal_size=wsize, wal_mtime_ns=wmtime,
         ):
+            report.sources_scanned += 1
             report.sources_unchanged += 1
         else:
+            if budget is not None and budget.exhausted():
+                budget.deferred += 1
+                return
+            report.sources_scanned += 1
             snapshot = TranscriptSnapshot(provider, set(cursor.get("revisions", ())))
             if provider == "grok-bot":
                 read_replica(path, snapshot)
@@ -927,15 +1446,38 @@ class AIChatCollector:
                 "gaps": {k: v for k, v in snapshot.gaps.items() if v},
                 "wal_ino": wino, "wal_size": wsize, "wal_mtime_ns": wmtime,
             }
-            checkpoints.put(
+            saved_cp = checkpoints.put(
                 self.name, source_key, inode=ino, file_size=size, mtime_ns=mtime, cursor=cursor,
             )
+            if cp_cache is not None:
+                cp_cache[source_key] = saved_cp
+            if budget is not None:
+                budget.record_bytes(max(0, size) + max(0, wsize))
+                budget.record_file_done()
         for reason, count in cursor.get("gaps", {}).items():
             report.gap(provider, reason, count)
             if reason == "malformed_records":
                 report.skipped_errors += count
 
-    def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> AIChatSyncReport:
+    def sync(
+        self,
+        sink: HubSink,
+        checkpoints: CheckpointBackend,
+        *,
+        max_cycle_seconds: float | None = _UNSET,
+        max_bytes_per_cycle: int | None = _UNSET,
+        max_files_per_cycle: int | None = _UNSET,
+    ) -> AIChatSyncReport:
+        eff_seconds, eff_bytes, eff_files = _validate_cycle_budget(
+            self.max_cycle_seconds if max_cycle_seconds is _UNSET else max_cycle_seconds,
+            self.max_bytes_per_cycle if max_bytes_per_cycle is _UNSET else max_bytes_per_cycle,
+            self.max_files_per_cycle if max_files_per_cycle is _UNSET else max_files_per_cycle,
+        )
+        budget = _CycleBudget(
+            max_seconds=eff_seconds,
+            max_bytes=eff_bytes,
+            max_files=eff_files,
+        )
         report = AIChatSyncReport(collector=self.name, source=self.source)
         enabled = self.paths.enabled_providers
         provider_counts = report.provider_counts
@@ -944,8 +1486,12 @@ class AIChatCollector:
             dict(get_all(self.name)) if callable(get_all) else None
         )
 
+        # Build a global newest-first work queue across all enabled providers so
+        # recent/active sessions are always captured on tick 1 even during large backfills.
+        work_queue: list[tuple[int, int, str, tuple[Any, ...]]] = []
+
         # 1. Antigravity (true incremental JSONL tailing)
-        for provider in ("antigravity", "antigravity_cli"):
+        for rank, provider in ((0, "antigravity"), (1, "antigravity_cli")):
             if provider not in enabled:
                 continue
             cli = provider == "antigravity_cli"
@@ -956,157 +1502,53 @@ class AIChatCollector:
                 report.gap(provider, "local_store_required", len(ag_entries))
                 continue
             for mtime_ns, st_ino, st_size, conv_id, path in ag_entries:
-                self._sync_incremental_jsonl(
-                    provider=provider,
-                    path=path,
-                    source_key=f"{provider}:{path}",
-                    parse_fn=lambda recs, st, cid=conv_id, p=path, standalone=cli: parse_antigravity_records(
-                        recs, conversation_id=cid, path=p, state=st, cli=standalone,
-                    ),
-                    sink=sink,
-                    checkpoints=checkpoints,
-                    report=report,
-                    provider_counts=provider_counts,
-                    cp_cache=cp_cache,
-                    stat_tuple=(mtime_ns, st_ino, st_size),
+                work_queue.append(
+                    (mtime_ns, rank, str(path), ("antigravity", provider, cli, conv_id, path, (mtime_ns, st_ino, st_size)))
                 )
 
         # 2. Codex (incremental byte-offset tailing for `.jsonl`, full parse for `.zst`/`.zstd`, active + archived)
         if "codex" in enabled:
             codex_entries, _, _ = self._scan_codex_entries()
             for mtime_ns, st_ino, st_size, path in codex_entries:
-                report.sources_scanned += 1
-                source_key = f"codex:{path}"
-                cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-                if cp and "boundary" not in (cp.get("cursor") or {}):
-                    cp = None
-                is_compressed = path.suffix in {".zst", ".zstd"}
-                try:
-                    if self._stat_matches_checkpoint(
-                        cp,
-                        inode=st_ino,
-                        file_size=st_size,
-                        mtime_ns=mtime_ns,
-                        require_full_offset=not is_compressed,
-                    ):
-                        report.sources_unchanged += 1
-                        _report_jsonl_gaps(report, "codex", cp)
-                        continue
-                    prev_cursor = (cp or {}).get("cursor") or {}
-                    prev_state = prev_cursor.get("state") if isinstance(prev_cursor, dict) else None
-                    cp_offset = int((cp or {}).get("byte_offset") or 0)
-                    before, original = _start_read(path, st_ino)
-                    can_resume = (
-                        not is_compressed
-                        and _resume_jsonl(cp, path, before.st_ino, before.st_size)
-                        and isinstance(prev_state, dict)
-                        and prev_state.get("format_version") == 1
-                        and _can_resume_turns("codex", prev_state)
-                    )
-                    next_state: dict[str, Any] = {}
-                    events = parse_codex_file(
-                        path,
-                        byte_offset=cp_offset if can_resume else 0,
-                        state=prev_state if can_resume else None,
-                        state_out=next_state,
-                    )
-                    raw_next_offset = next_state.get("next_offset")
-                    saved_offset = (
-                        raw_next_offset
-                        if isinstance(raw_next_offset, int)
-                        and not isinstance(raw_next_offset, bool)
-                        and raw_next_offset >= 0
-                        else st_size
-                    )
-                    malformed = next_state.pop("malformed", 0)
-                    next_state.pop("next_offset", None)
-                    boundary, after = _verified_boundary_stat(path, before, original, offset=saved_offset)
-                    self._emit(sink, events, report)
-                    provider_counts["codex"] = provider_counts.get("codex", 0) + len(events)
-                    saved_size = after.st_size if saved_offset > before.st_size else before.st_size
-                    saved_mtime = after.st_mtime_ns if saved_offset > before.st_size else before.st_mtime_ns
-                    saved_cp = checkpoints.put(
-                        self.name,
-                        source_key,
-                        inode=before.st_ino,
-                        file_size=saved_size,
-                        mtime_ns=saved_mtime,
-                        byte_offset=saved_offset,
-                        cursor={"state": next_state, "boundary": boundary, "malformed": malformed},
-                    )
-                    _report_jsonl_gaps(report, "codex", saved_cp)
-                    if cp_cache is not None:
-                        cp_cache[source_key] = saved_cp
-                except _CAPTURE_ERRORS as exc:
-                    report.skipped_errors += 1
-                    report.gap("codex", "read_or_delivery_error")
-                    report.errors.append(f"codex: {type(exc).__name__}")
+                work_queue.append(
+                    (mtime_ns, 2, str(path), ("codex", path, (mtime_ns, st_ino, st_size)))
+                )
 
         # 3. Claude Code (true incremental JSONL tailing)
         if "claude" in enabled:
             claude_entries, _ = self._scan_suffix_entries(self.paths.claude_projects, (".jsonl",))
             for mtime_ns, st_ino, st_size, path in claude_entries:
-                self._sync_incremental_jsonl(
-                    provider="claude",
-                    path=path,
-                    source_key=f"claude:{path}",
-                    parse_fn=lambda recs, st, p=path: parse_claude_code_records(
-                        recs, path=p, state=st
-                    ),
-                    sink=sink,
-                    checkpoints=checkpoints,
-                    report=report,
-                    provider_counts=provider_counts,
-                    cp_cache=cp_cache,
-                    stat_tuple=(mtime_ns, st_ino, st_size),
+                work_queue.append(
+                    (mtime_ns, 3, str(path), ("claude", path, (mtime_ns, st_ino, st_size)))
                 )
 
         # 4. WorkBuddy & QClaw (true incremental JSONL tailing)
-        for prov, root in (
-            ("workbuddy", self.paths.workbuddy_dir),
-            ("qclaw", self.paths.qclaw_dir),
+        for rank, prov, root in (
+            (4, "workbuddy", self.paths.workbuddy_dir),
+            (5, "qclaw", self.paths.qclaw_dir),
         ):
             if prov not in enabled:
                 continue
             prov_entries, _ = self._scan_suffix_entries(root, (".jsonl",))
             for mtime_ns, st_ino, st_size, path in prov_entries:
-                self._sync_incremental_jsonl(
-                    provider=prov,
-                    path=path,
-                    source_key=f"{prov}:{path}",
-                    parse_fn=lambda recs, st, pr=prov, p=path: parse_workbuddy_or_qclaw_records(
-                        pr, recs, path=p, state=st
-                    ),
-                    sink=sink,
-                    checkpoints=checkpoints,
-                    report=report,
-                    provider_counts=provider_counts,
-                    cp_cache=cp_cache,
-                    stat_tuple=(mtime_ns, st_ino, st_size),
+                work_queue.append(
+                    (mtime_ns, rank, str(path), ("wb_qclaw", prov, path, (mtime_ns, st_ino, st_size)))
                 )
 
         # 5. DeepSeek Harness (true incremental JSONL tailing)
         if "deepseek" in enabled:
             ds_entries, _ = self._scan_suffix_entries(self.paths.deepseek_dir, (".jsonl",))
             for mtime_ns, st_ino, st_size, path in ds_entries:
-                self._sync_incremental_jsonl(
-                    provider="deepseek",
-                    path=path,
-                    source_key=f"deepseek:{path}",
-                    parse_fn=lambda recs, st, p=path: parse_deepseek_records(
-                        recs, path=p, state=st
-                    ),
-                    sink=sink,
-                    checkpoints=checkpoints,
-                    report=report,
-                    provider_counts=provider_counts,
-                    cp_cache=cp_cache,
-                    stat_tuple=(mtime_ns, st_ino, st_size),
+                work_queue.append(
+                    (mtime_ns, 6, str(path), ("deepseek", path, (mtime_ns, st_ino, st_size)))
                 )
 
         # 6–7. SQLite stores. Save the logical cursor only after delivery and
         # never mark an unreadable WAL as unchanged.
-        for provider, db_path in (("cursor", self.paths.cursor_global_db), ("opencode", self.paths.opencode_db)):
+        for rank, provider, db_path in (
+            (7, "cursor", self.paths.cursor_global_db),
+            (8, "opencode", self.paths.opencode_db),
+        ):
             if provider not in enabled or not db_path:
                 continue
             try:
@@ -1123,116 +1565,27 @@ class AIChatCollector:
                 continue
             if not db_path.is_file() or not self._db_within_since_days(db_path):
                 continue
-            report.sources_scanned += 1
-            source_key = f"{provider}:{db_path}"
-            cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
             try:
                 fresh = self._db_freshness(db_path)
-                cursor = (cp or {}).get("cursor") or {}
-                # Older cursors only proved that a message ID had appeared.
-                # Revisit the snapshot once to recover previously frozen replies.
-                if cursor.get("reader_version") != 2:
-                    cursor = {}
-                previous = cursor.get("progress") or {}
-                if fresh is not None and "progress" in cursor and self._stat_matches_checkpoint(
-                    cp,
-                    inode=fresh[0],
-                    file_size=fresh[1],
-                    mtime_ns=fresh[2],
-                    wal_ino=fresh[3],
-                    wal_size=fresh[4],
-                    wal_mtime_ns=fresh[5],
-                ):
-                    report.sources_unchanged += 1
-                    report.gap(provider, "pending_bodies", previous.get("pending_bodies", 0))
-                    continue
-                if fresh and cp and cp.get("inode") not in (0, fresh[0]):
-                    previous, cursor = {}, {}
-                with sqlite_chat_progress(previous) as progress:
-                    if provider == "cursor":
-                        events, counts = parse_cursor_db(
-                            db_path, workspaces_dir=self.paths.cursor_workspaces,
-                            seen_header_counts=cursor.get("composer_counts") or {},
-                        )
-                        logical: dict[str, Any] = {"composer_counts": counts}
-                    else:
-                        events, next_ts = parse_opencode_db(
-                            db_path, after_time_created=int(cursor.get("max_time_created") or 0)
-                        )
-                        logical = {"max_time_created": next_ts}
-                report.gap(provider, "pending_bodies", progress.get("pending_bodies", 0))
-                self._emit(sink, events, report)
-                provider_counts[provider] = provider_counts.get(provider, 0) + len(events)
-                inode, size, mtime_ns, wal_ino, wal_size, wal_mtime_ns = fresh or (0, 0, 0, -1, -1, -1)
-                checkpoints.put(
-                    self.name,
-                    source_key,
-                    inode=inode,
-                    file_size=size,
-                    mtime_ns=mtime_ns,
-                    cursor={
-                        **logical,
-                        "reader_version": 2,
-                        "progress": progress,
-                        "wal_ino": wal_ino,
-                        "wal_size": wal_size,
-                        "wal_mtime_ns": wal_mtime_ns,
-                    },
-                )
-            except Exception as exc:  # noqa: BLE001
+            except OSError as exc:
+                report.sources_scanned += 1
                 report.skipped_errors += 1
                 report.gap(provider, "read_or_delivery_error")
                 report.errors.append(f"{provider}: {type(exc).__name__}")
+                continue
+            sort_mtime = max(fresh[2], fresh[5]) if fresh is not None else time.time_ns()
+            work_queue.append((sort_mtime, rank, str(db_path), ("sqlite_db", provider, db_path)))
 
         # 8. Gemini CLI local session JSONs (`~/.gemini/tmp/**/chats/session-*.json`)
         if "gemini_cli" in enabled:
             gem_entries, _ = self._scan_gemini_cli_entries()
             for mtime_ns, st_ino, st_size, path in gem_entries:
-                report.sources_scanned += 1
-                source_key = f"gemini_cli:{path}"
-                cp = cp_cache.get(source_key) if cp_cache is not None else checkpoints.get(self.name, source_key)
-                try:
-                    revisions = ((cp or {}).get("cursor") or {}).get("revisions")
-                    if isinstance(revisions, dict) and self._stat_matches_checkpoint(
-                        cp, inode=st_ino, file_size=st_size, mtime_ns=mtime_ns
-                    ):
-                        report.sources_unchanged += 1
-                        continue
-                    # A JSON snapshot can replace a partial answer in place
-                    # without adding a message or changing its native ID.
-                    snapshot, _ = parse_gemini_session_file(path)
-                    previous = revisions if isinstance(revisions, dict) else {}
-                    current: dict[str, str] = {}
-                    events = []
-                    for ev in snapshot:
-                        key, digest = ev.provenance.source_id, ev.content["source_hash"]
-                        if key in current:
-                            if current[key] != digest:
-                                raise ValueError("ambiguous transcript revision")
-                            continue
-                        current[key] = digest
-                        if previous.get(key) != digest:
-                            events.append(ev)
-                    self._emit(sink, events, report)
-                    provider_counts["gemini_cli"] = provider_counts.get("gemini_cli", 0) + len(events)
-                    saved_cp = checkpoints.put(
-                        self.name,
-                        source_key,
-                        inode=st_ino,
-                        file_size=st_size,
-                        mtime_ns=mtime_ns,
-                        byte_offset=st_size,
-                        cursor={"revisions": current},
-                    )
-                    if cp_cache is not None:
-                        cp_cache[source_key] = saved_cp
-                except _CAPTURE_ERRORS as exc:
-                    report.skipped_errors += 1
-                    report.gap("gemini_cli", "read_or_delivery_error")
-                    report.errors.append(f"gemini_cli: {type(exc).__name__}")
+                work_queue.append(
+                    (mtime_ns, 9, str(path), ("gemini_cli", path, (mtime_ns, st_ino, st_size)))
+                )
 
-        # Explicit desktop stores use stable message IDs and revision fingerprints.
-        for provider, root in self._opt_in_stores().items():
+        # 9. Explicit desktop stores use stable message IDs and revision fingerprints.
+        for offset, (provider, root) in enumerate(self._opt_in_stores().items()):
             try:
                 files, total = self._store_files(provider, root)
                 if not total:
@@ -1244,17 +1597,162 @@ class AIChatCollector:
                 continue
             for path in files:
                 try:
-                    self._sync_store(provider, path, sink, checkpoints, report)
+                    if provider == "grok-bot":
+                        sort_mtime = path.stat(follow_symlinks=False).st_mtime_ns
+                    else:
+                        st_fresh = self._db_freshness(path)
+                        sort_mtime = max(st_fresh[2], st_fresh[5]) if st_fresh is not None else time.time_ns()
+                except OSError:
+                    sort_mtime = time.time_ns()
+                work_queue.append((sort_mtime, 10 + offset, str(path), ("opt_in_store", provider, path)))
+
+        # Process globally newest-first (`mtime DESC`) with deterministic tie-breaking.
+        work_queue.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+        for idx, (_mtime_ns, _rank, _key, item) in enumerate(work_queue):
+            if cp_cache is None and budget.exhausted():
+                budget.deferred += len(work_queue) - idx
+                break
+            kind = item[0]
+            if kind == "antigravity":
+                _, provider, cli, conv_id, path, stat_tuple = item
+                self._sync_incremental_jsonl(
+                    provider=provider,
+                    path=path,
+                    source_key=f"{provider}:{path}",
+                    parse_fn=lambda recs, st, cid=conv_id, p=path, standalone=cli: parse_antigravity_records(
+                        recs, conversation_id=cid, path=p, state=st, cli=standalone,
+                    ),
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    stat_tuple=stat_tuple,
+                    budget=budget,
+                )
+            elif kind == "codex":
+                _, path, stat_tuple = item
+                self._sync_codex_file(
+                    path=path,
+                    stat_tuple=stat_tuple,
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    budget=budget,
+                )
+            elif kind == "claude":
+                _, path, stat_tuple = item
+                self._sync_incremental_jsonl(
+                    provider="claude",
+                    path=path,
+                    source_key=f"claude:{path}",
+                    parse_fn=lambda recs, st, p=path: parse_claude_code_records(
+                        recs, path=p, state=st
+                    ),
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    stat_tuple=stat_tuple,
+                    budget=budget,
+                )
+            elif kind == "wb_qclaw":
+                _, prov, path, stat_tuple = item
+                self._sync_incremental_jsonl(
+                    provider=prov,
+                    path=path,
+                    source_key=f"{prov}:{path}",
+                    parse_fn=lambda recs, st, pr=prov, p=path: parse_workbuddy_or_qclaw_records(
+                        pr, recs, path=p, state=st
+                    ),
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    stat_tuple=stat_tuple,
+                    budget=budget,
+                )
+            elif kind == "deepseek":
+                _, path, stat_tuple = item
+                self._sync_incremental_jsonl(
+                    provider="deepseek",
+                    path=path,
+                    source_key=f"deepseek:{path}",
+                    parse_fn=lambda recs, st, p=path: parse_deepseek_records(
+                        recs, path=p, state=st
+                    ),
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    stat_tuple=stat_tuple,
+                    budget=budget,
+                )
+            elif kind == "sqlite_db":
+                _, provider, db_path = item
+                self._sync_sqlite_db(
+                    provider=provider,
+                    db_path=db_path,
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    budget=budget,
+                )
+            elif kind == "gemini_cli":
+                _, path, stat_tuple = item
+                self._sync_gemini_cli_file(
+                    path=path,
+                    stat_tuple=stat_tuple,
+                    sink=sink,
+                    checkpoints=checkpoints,
+                    report=report,
+                    provider_counts=provider_counts,
+                    cp_cache=cp_cache,
+                    budget=budget,
+                )
+            elif kind == "opt_in_store":
+                _, provider, path = item
+                try:
+                    self._sync_store(
+                        provider,
+                        path,
+                        sink,
+                        checkpoints,
+                        report,
+                        cp_cache=cp_cache,
+                        budget=budget,
+                    )
                 except (*_CAPTURE_ERRORS, RecursionError) as exc:
+                    budget.record_file_done()
                     report.skipped_errors += 1
                     report.gap(provider, "read_or_delivery_error")
                     report.errors.append(f"{provider}: {type(exc).__name__}")
 
+        report.budget_deferred = budget.deferred
+        report.bytes_processed = budget.bytes_processed
         if report.skipped_errors:
             report.status = "degraded"
         summary = ", ".join(f"{k}:{v}" for k, v in sorted(provider_counts.items())) or "no new turns"
-        report.watermark = f"scanned={report.sources_scanned},unchanged={report.sources_unchanged}"
+        watermark_parts = [
+            f"scanned={report.sources_scanned}",
+            f"unchanged={report.sources_unchanged}",
+        ]
+        if report.budget_deferred:
+            watermark_parts.append(f"deferred={report.budget_deferred}")
+        if report.legacy_checkpoints_upgraded:
+            watermark_parts.append(f"upgraded={report.legacy_checkpoints_upgraded}")
+        report.watermark = ",".join(watermark_parts)
         report.message = f"AI chat sync ({summary}); skipped_errors={report.skipped_errors}"
+        if report.budget_deferred:
+            report.message += f"; budget_deferred={report.budget_deferred}"
         if report.gaps:
             report.message += "; gaps=" + ",".join(
                 f"{provider}.{reason}:{count}"
