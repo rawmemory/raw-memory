@@ -39,6 +39,7 @@ import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from context_hub.atomic_io import atomic_write_json, backup_corrupt_file, read_json_dict_safe
 from context_hub.cloud_files import is_placeholder
@@ -76,21 +77,21 @@ _DATE_DIVIDER_RE = re.compile(
 _CHAT_HEADER_SENDER_FIRST_RE = re.compile(
     r"^(?P<sender>[^\n:：]{1,64}?)\s+"
     r"(?:(?P<date>(?:20\d{2}[-/])?\d{1,2}[-/]\d{1,2})\s+)?"
-    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]?$"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\s*[:：]?$"
 )
 # Pattern 2: "[2026-11-25 14:30:12] 张三: 内容" or "[2026-11-25 14:30:12] 张三:\n内容" or "2026/11/25 14:30 张三：内容"
 _CHAT_INLINE_TS_FIRST_RE = re.compile(
-    r"^\[?(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\]?\s+"
+    r"^\[?(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\]?\s+"
     r"(?P<sender>[^:：\n]{1,64}?)\s*[:：]\s*(?P<body>.*)$"
 )
 # Pattern 2b (quoted sender header): "2026-11-25 14:30:00 '发送者'"
 _CHAT_QUOTED_SENDER_HDR_RE = re.compile(
-    r"^(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s+'(?P<sender>[^']{1,64})'\s*$"
+    r"^(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\s+'(?P<sender>[^']{1,64})'\s*$"
 )
 # Pattern 3: "张三 2026/11/25 14:30: 内容"
 _CHAT_INLINE_SENDER_FIRST_RE = re.compile(
     r"^(?P<sender>[^:：\n]{1,64}?)\s+(?P<date>20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s+"
-    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s*[:：]\s*(?P<body>.+)$"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)(?P<offset>Z|[+-]\d{2}:?\d{2})?\s*[:：]\s*(?P<body>.+)$"
 )
 # Inline quote divider inside message body
 _CHAT_QUOTE_BLOCK_RE = re.compile(
@@ -864,6 +865,27 @@ def looks_like_chat_thread(text: str) -> bool:
     return False
 
 
+def _source_zone(name: str | None) -> datetime.tzinfo | None:
+    """None uses the OS time zone at the message date, including historical DST."""
+    if name is None or not name.strip():
+        return None
+    name = name.strip()
+    if name in {"UTC", "Z"}:
+        return datetime.UTC
+    offset = re.fullmatch(r"(?:UTC)?([+-])(\d{2}):?(\d{2})", name)
+    if offset:
+        h, m = int(offset[2]), int(offset[3])
+        if m >= 60 or h > 14 or (h == 14 and m):
+            raise ValueError("时区偏移无效。请使用 UTC±HH:MM。")
+        return datetime.timezone(datetime.timedelta(minutes=(h * 60 + m) * (-1 if offset[1] == "-" else 1)))
+    if len(name) <= 96 and re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", name):
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            pass
+    raise ValueError("无法识别原始时区。请使用 Asia/Shanghai 或 UTC±HH:MM。")
+
+
 def parse_pasted_chat_text(
     raw_text: str,
     *,
@@ -874,6 +896,7 @@ def parse_pasted_chat_text(
     project: str | None = None,
     self_names: set[str] | None = None,
     reference_date: datetime.date | None = None,
+    source_timezone: str | None = None,
     connector: str = "chat-for-agent/chat-paste",
     import_filename: str = "pasted_chat.txt",
     detected_platform: str = "wechat",
@@ -886,7 +909,8 @@ def parse_pasted_chat_text(
     lines = _INVISIBLE_AND_PUA_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n").splitlines()
     detected_name = (session_name or "").strip()
     detected_group = is_group
-    cur_date = reference_date or datetime.datetime.now(datetime.UTC).date()
+    default_zone = _source_zone(source_timezone)
+    cur_date = reference_date or datetime.datetime.now(default_zone).date()
 
     parsed_msgs: list[dict[str, Any]] = []
     active: dict[str, Any] | None = None
@@ -908,8 +932,9 @@ def parse_pasted_chat_text(
             parsed_msgs.append(active)
         active = None
 
-    def _resolve_ts(date_str: str | None, time_str: str) -> int:
+    def _resolve_ts(match: re.Match[str]) -> dict[str, Any]:
         nonlocal cur_date
+        date_str, time_str, offset = match["date"], match["time"], match["offset"]
         if date_str:
             parts = [int(p) for p in re.split(r"[-/]", date_str)]
             if len(parts) == 3:
@@ -920,10 +945,23 @@ def parse_pasted_chat_text(
         hh = tparts[0]
         mm = tparts[1]
         ss = tparts[2] if len(tparts) > 2 else 0
-        dt = datetime.datetime(
-            cur_date.year, cur_date.month, cur_date.day, hh, mm, ss, tzinfo=datetime.UTC
-        )
-        return int(dt.timestamp() * 1000)
+        zone = _source_zone(offset) if offset else default_zone
+        wall = datetime.datetime(cur_date.year, cur_date.month, cur_date.day, hh, mm, ss)
+        dt = wall.replace(tzinfo=zone)
+        epoch = dt.timestamp()
+        local = datetime.datetime.fromtimestamp(epoch, zone)
+        if local.replace(tzinfo=None) != wall:
+            raise ValueError("该时间在所选时区不存在。请检查夏令时或填写明确的 UTC 偏移。")
+        if not offset and dt.replace(fold=1).timestamp() != epoch:
+            raise ValueError("该时间在夏令时切换时出现两次。请在时间后标注 UTC 偏移，例如 01:30-04:00。")
+        # Existing naive pastes used UTC wall time in their identity. Preserve
+        # that ID across upgrades while storing the actual instant for new rows.
+        ts = int(epoch * 1000)
+        return {
+            "ts": ts,
+            "fingerprint_ts": ts if offset else int(wall.replace(tzinfo=datetime.UTC).timestamp() * 1000),
+            "source_time": dt.astimezone(zone).isoformat(),
+        }
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -958,10 +996,9 @@ def parse_pasted_chat_text(
         m_wf_txt = _CHAT_QUOTED_SENDER_HDR_RE.match(stripped)
         if m_wf_txt:
             _flush_active()
-            ts_ms = _resolve_ts(m_wf_txt.group("date"), m_wf_txt.group("time"))
             active = {
                 "sender": m_wf_txt.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_wf_txt),
                 "body_lines": [],
             }
             continue
@@ -969,10 +1006,9 @@ def parse_pasted_chat_text(
         m_inline_ts = _CHAT_INLINE_TS_FIRST_RE.match(stripped)
         if m_inline_ts:
             _flush_active()
-            ts_ms = _resolve_ts(m_inline_ts.group("date"), m_inline_ts.group("time"))
             active = {
                 "sender": m_inline_ts.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_inline_ts),
                 "body_lines": [m_inline_ts.group("body").strip()] if m_inline_ts.group("body").strip() else [],
             }
             continue
@@ -980,10 +1016,9 @@ def parse_pasted_chat_text(
         m_inline_sender = _CHAT_INLINE_SENDER_FIRST_RE.match(stripped)
         if m_inline_sender:
             _flush_active()
-            ts_ms = _resolve_ts(m_inline_sender.group("date"), m_inline_sender.group("time"))
             active = {
                 "sender": m_inline_sender.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_inline_sender),
                 "body_lines": [m_inline_sender.group("body").strip()],
             }
             continue
@@ -991,10 +1026,9 @@ def parse_pasted_chat_text(
         m_hdr = _CHAT_HEADER_SENDER_FIRST_RE.match(stripped)
         if m_hdr:
             _flush_active()
-            ts_ms = _resolve_ts(m_hdr.group("date"), m_hdr.group("time"))
             active = {
                 "sender": m_hdr.group("sender").strip(),
-                "ts": ts_ms,
+                **_resolve_ts(m_hdr),
                 "body_lines": [],
             }
             continue
@@ -1027,6 +1061,8 @@ def parse_pasted_chat_text(
                 "local_id": str(idx),
                 "record_index": idx,
                 "ts": msg["ts"],
+                "fingerprint_ts": msg["fingerprint_ts"],
+                "source_time": msg["source_time"],
                 "sender": msg["sender"],
                 "is_self": msg["sender"].casefold() in merged_self,
                 "text": text,
@@ -1172,17 +1208,20 @@ def _records_to_raw_events(
             locator_anchor = platform_id
         else:
             norm_text = " ".join(text.split())
-            occ_key = (sid, t_start, sender.casefold(), norm_text)
+            fingerprint_ts = int(rec.get("fingerprint_ts", t_start))
+            occ_key = (sid, fingerprint_ts, sender.casefold(), norm_text)
             occ = occurrence_counter.get(occ_key, 0) + 1
             occurrence_counter[occ_key] = occ
             fp = hashlib.sha256(
-                f"{detected_platform}|{sid}|{t_start}|{sender.casefold()}|{norm_text}|{occ}".encode()
+                f"{detected_platform}|{sid}|{fingerprint_ts}|{sender.casefold()}|{norm_text}|{occ}".encode()
             ).hexdigest()[:20]
             source_id = f"{detected_platform}:{sid}:fp:{fp}"
             id_kind = "content_fingerprint"
             locator_anchor = f"fp-{fp}"
 
         day_str = datetime.datetime.fromtimestamp(t_start / 1000.0, tz=datetime.UTC).strftime("%Y%m%d")
+        if rec.get("source_time"):
+            day_str = rec["source_time"][:10].replace("-", "")
         ep_hash = hashlib.sha1(f"{detected_platform}:{sid}:{day_str}".encode()).hexdigest()[:14]
 
         content: dict[str, Any] = {
@@ -1212,6 +1251,8 @@ def _records_to_raw_events(
             "import_filename": import_filename,
             "record_index": record_index,
         }
+        if rec.get("source_time"):
+            context["source_time"] = rec["source_time"]
         if recall:
             context.update(recalled=True, recalled_source_id=recall)
             content = {"title": "Message withdrawn", "text": text}
@@ -1741,7 +1782,7 @@ def promote_clipboard_chat_threads(
         if not looks_like_chat_thread(text):
             continue
         ref_dt = datetime.datetime.fromtimestamp(
-            int(clip.get("t_start") or 0) / 1000.0, tz=datetime.UTC
+            int(clip.get("t_start") or 0) / 1000.0
         ).date()
         events = parse_pasted_chat_text(
             text,
