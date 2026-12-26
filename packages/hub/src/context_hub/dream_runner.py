@@ -58,7 +58,6 @@ from .curation_safety import (
     episode_snapshot,
     evidence_revisions,
     failed_ids,
-    review_bound_sources,
     tentative_evidence,
     untrusted_excerpt,
 )
@@ -1419,85 +1418,36 @@ def prepare_daily_dream_brief(
     pending_annotations = eligible_annotations(store, 20)
     dream_status = store.get_dream_status(agent=not allow_local_only)
     lifecycle_snapshot = store.get_memory_lifecycle_summary(agent=True)
+    from .md_curation import protected
     from .md_memory import MarkdownMemoryStore, _extract_markdown_section_bullets
     from .md_memory_bridge import (
-        is_markdown_memory_active,
         load_active_markdown_cards,
         memory_root_dir,
     )
 
-    _MD_OWNER_PROTECTED_AUTHORS = frozenset({"owner", "manual", "external"})
     existing_profiles: list[dict[str, Any]] = []
-    if not store.in_memory and is_markdown_memory_active(store.data_dir):
-        md_manifest_entries: dict[str, Any] = {}
-        with contextlib.suppress(ValueError, OSError):
-            md_manifest_entries = (
-                MarkdownMemoryStore(memory_root_dir(store.data_dir)).load_manifest().get("entries") or {}
-            )
+    profile_shas: dict[str, str] = {}
+    if store.markdown_authority:
+        md_manifest_entries = MarkdownMemoryStore(memory_root_dir(store.data_dir)).load_manifest()["entries"]
         with store._tx(False) as conn:
-            md_cards = load_active_markdown_cards(
-                store.data_dir,
-                allow_local_only=allow_local_only,
-                conn=conn,
-            )
-            mem_card_ids = [
-                c.id
-                for c in md_cards
-                if c.kind not in {"decision", "project", "user_profile"} and c.rel_path != "user/profile.md"
-            ]
-            dec_card_ids = [c.id for c in md_cards if c.kind == "decision"]
-            sql_mem_by_id: dict[str, dict[str, Any]] = {}
-            if mem_card_ids:
-                for row in conn.execute(
-                    """SELECT id, revision, origin, manual_edited FROM memories
-                       WHERE id IN (SELECT value FROM json_each(?)) AND deleted=0""",
-                    (json.dumps(mem_card_ids),),
-                ).fetchall():
-                    rid = str(row["id"])
-                    if allow_local_only or derivative_allowed(conn, "memory", rid):
-                        sql_mem_by_id[rid] = dict(row)
-            sql_dec_by_id: dict[str, dict[str, Any]] = {}
-            if dec_card_ids:
-                for row in conn.execute(
-                    """SELECT id, revision, curated_by FROM decisions
-                       WHERE id IN (SELECT value FROM json_each(?)) AND status='active'""",
-                    (json.dumps(dec_card_ids),),
-                ).fetchall():
-                    rid = str(row["id"])
-                    if allow_local_only or derivative_allowed(conn, "decision", rid):
-                        sql_dec_by_id[rid] = dict(row)
+            md_cards = load_active_markdown_cards(store.data_dir, allow_local_only=False, conn=conn)
         existing_memories = []
         existing_decisions = []
         for card in md_cards:
-            ment = md_manifest_entries.get(card.rel_path)
-            ment_dict = ment if isinstance(ment, dict) else {}
-            recorded_sha = ment_dict.get("sqlite_mirror_sha256") or ment_dict.get("sha256")
-            card_disk_edited = bool(
-                ment_dict.get("manual_edited") is True
-                or (recorded_sha and card.sha256 != recorded_sha)
-            )
+            owner_protected = protected(card, md_manifest_entries.get(card.rel_path, {}))
+            if card.kind in {"project", "user_profile"} or card.rel_path == "user/profile.md":
+                profile_shas[card.id] = card.sha256
             if card.kind == "decision":
-                sql_d = sql_dec_by_id.get(card.id)
-                owner_protected = bool(
-                    card_disk_edited
-                    or not card.has_frontmatter
-                    or str(card.author or "").strip().casefold() in _MD_OWNER_PROTECTED_AUTHORS
-                )
                 existing_decisions.append(
                     {
                         "id": card.id,
                         "project": card.project,
                         "topic": card.title,
                         "statement": card.body or card.summary,
-                        "curated_by": sql_d.get("curated_by") if sql_d else card.author,
-                        "revision": sql_d["revision"] if sql_d else None,
-                        "md_only": sql_d is None,
+                        "curated_by": card.author,
+                        "md_only": True,
                         "md_sha256": card.sha256,
-                        "manual_edited": (
-                            bool(card_disk_edited)
-                            if sql_d is not None
-                            else owner_protected
-                        ),
+                        "manual_edited": owner_protected,
                     }
                 )
             elif card.kind == "user_profile" or card.rel_path == "user/profile.md":
@@ -1529,12 +1479,6 @@ def prepare_daily_dream_brief(
                     }
                 )
             else:
-                sql_m = sql_mem_by_id.get(card.id)
-                owner_protected = bool(
-                    card_disk_edited
-                    or not card.has_frontmatter
-                    or str(card.author or "").strip().casefold() in _MD_OWNER_PROTECTED_AUTHORS
-                )
                 existing_memories.append(
                     {
                         "id": card.id,
@@ -1542,18 +1486,9 @@ def prepare_daily_dream_brief(
                         "project": card.project,
                         "title": card.title,
                         "body": card.body or card.summary,
-                        "origin": (
-                            sql_m.get("origin")
-                            if sql_m
-                            else ("manual" if owner_protected else (str(card.author or "").strip() or "agent"))
-                        ),
-                        "manual_edited": (
-                            bool(sql_m.get("manual_edited")) or card_disk_edited
-                            if sql_m
-                            else owner_protected
-                        ),
-                        "revision": sql_m["revision"] if sql_m else None,
-                        "md_only": sql_m is None,
+                        "origin": "manual" if owner_protected else card.author,
+                        "manual_edited": owner_protected,
+                        "md_only": True,
                         "md_sha256": card.sha256,
                     }
                 )
@@ -1763,6 +1698,8 @@ def prepare_daily_dream_brief(
         "decision_revisions": {
             d["id"]: d["revision"] for d in existing_decisions[:20] if d.get("revision") is not None
         },
+        "md_profile_shas": profile_shas,
+        "markdown_authority": store.markdown_authority,
         "md_memory_shas": {
             m["id"]: str(m["md_sha256"])
             for m in existing_memories[:30]
@@ -3820,9 +3757,12 @@ def _validate_daily_inputs(
         ):
             raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
         md_shas: dict[str, str] = {
+            **(brief.get("md_profile_shas") or {}),
             **(brief.get("md_memory_shas") or {}),
             **(brief.get("md_decision_shas") or {}),
         }
+        if brief.get("markdown_authority", store.markdown_authority) != store.markdown_authority:
+            raise StaleCurationError("The memory store changed. Prepare a fresh run.")
         if md_shas and not store.in_memory:
             from .evidence_visibility import has_private_evidence
             from .md_memory import ARCHIVE_DIR, MarkdownMemoryStore
@@ -3855,6 +3795,9 @@ def _apply_structured_dream_payload(
 ) -> str:
     """Apply one model reply against the exact input revisions it was given."""
     with store.batch_write():
+        if store.markdown_authority:
+            # Freeze the same file generation used for validation until publication.
+            store.markdown_draft()
         deferred = _validate_daily_inputs(store, brief, allow_local_only)
         return _commit_daily_dream(
             store, parsed=parsed, brief=brief, curator_agent=curator_agent,
@@ -3916,7 +3859,7 @@ def _commit_daily_dream(
                 ctx = eligible_voice(row, purpose="moment", blobs=store.blobs)
                 if ctx is not None and ctx.get("speaker_assessment") == "dialogue":
                     dialogue_fact_ev.add(str(row["id"]))
-        review_bound = review_bound_sources(conn, valid_ev)
+        review_bound = store.review_sources(conn, valid_ev)
         notes = spoken_notes(conn, valid_ev)
         calendar_conflicts, blocked_changes = draft_date_conflicts(conn, parsed, valid_ev)
         dialogue_mem_date_bad: set[int] = set()
@@ -4014,7 +3957,6 @@ def _commit_daily_dream(
     decisions_in: list[DecisionCurationIn] = []
     md_memory_shas: dict[str, str] = dict(brief.get("md_memory_shas") or {})
     md_decision_shas: dict[str, str] = dict(brief.get("md_decision_shas") or {})
-    md_superseded_decisions: list[tuple[int, str]] = []
     for dec in parsed.get("decisions") or []:
         if not isinstance(dec, dict):
             continue
@@ -4028,17 +3970,14 @@ def _commit_daily_dream(
             continue
         if sup_id and notes.keys() & set(ev_ids):
             continue
-        sql_sup_id = sup_id
-        if sup_id and sup_id in md_decision_shas:
-            # Markdown-only decision lives solely in memory/; archive it after commit instead of 404ing SQLite.
-            md_superseded_decisions.append((len(decisions_in), sup_id))
-            sql_sup_id = None
+        if sup_id and store.markdown_authority and sup_id not in md_decision_shas:
+            raise StaleCurationError("Missing decision revision. Prepare a fresh run.")
         decisions_in.append(
             DecisionCurationIn(
                 project=str(dec.get("project") or "global").strip()[:160] or "global",
                 topic=str(dec["topic"]).strip()[:140],
                 statement=str(dec["statement"]).strip()[:600],
-                supersedes_decision_id=sql_sup_id,
+                supersedes_decision_id=sup_id,
                 evidence_ids=ev_ids,
             )
         )
@@ -4079,15 +4018,13 @@ def _commit_daily_dream(
             )
         )
 
-    md_sup_idx = {idx for idx, _ in md_superseded_decisions}
     if deferred:
         # Free text, replacements and acknowledgements have no independent
         # source boundary. Only save additions with wholly stable citations.
         summary_text = f"已保存内容稳定的会话。顺延 {len(deferred)} 段仍有新增内容的会话，留待下轮整理。"
         visible_memories.clear()
         visible_decisions.clear()
-        decisions_in = [d for i, d in enumerate(decisions_in) if not d.supersedes_decision_id and i not in md_sup_idx]
-        md_superseded_decisions.clear()
+        decisions_in = [d for d in decisions_in if not d.supersedes_decision_id]
         if not (episodes_in or decisions_in or memories_in):
             raise StaleCurationError("Curation inventory changed during inference. Prepare a fresh run.")
     elif limited or notes:
@@ -4096,13 +4033,12 @@ def _commit_daily_dream(
         summary_text = "已逐条核验语音依据，单独保留可溯源的片段。"
         visible_memories.clear()
         visible_decisions.clear()
-        decisions_in = [d for i, d in enumerate(decisions_in) if not d.supersedes_decision_id and i not in md_sup_idx]
-        md_superseded_decisions.clear()
+        decisions_in = [d for d in decisions_in if not d.supersedes_decision_id]
     elif held:
         # Unscoped deletions and acknowledgements carry no independent citations.
         visible_memories.clear()
         visible_decisions.clear()
-        md_superseded_decisions.clear()
+        decisions_in = [d for d in decisions_in if not d.supersedes_decision_id]
         summary_text = "已将待核验的记忆单独保留，原有规则保持生效。"
     else:
         summary_text = str(parsed.get("summary") or f"Daily AutoDream ({brief['run_key']})")[:400]
@@ -4173,7 +4109,7 @@ def _commit_daily_dream(
         pp_evs = citations(pp)
         if not slug or not pp_evs or (rejected | held).intersection(pp_evs) or notes.keys() & set(pp_evs):
             continue
-        old_profile = store.get_project_profile(slug) or {}
+        old_profile = {} if store.markdown_authority else store.get_project_profile(slug) or {}
         if old_profile and (
             str(old_profile.get("updated_by") or "").casefold() in {"owner", "manual"}
             or store.get_project_profile(slug, agent=True) is None
@@ -4213,7 +4149,7 @@ def _commit_daily_dream(
             for fc in (up_obj.get("dynamic_focus") or [])
             if isinstance(fc, dict) and str(fc.get("text") or "").strip()
         ]
-        prior_user = store.get_user_profile() or {}
+        prior_user = {} if store.markdown_authority else store.get_user_profile() or {}
         if (up_evs and (traits or dyn) and not (rejected | held).intersection(up_evs)
                 and not notes.keys() & set(up_evs)
                 and str(prior_user.get("updated_by") or "").casefold() not in {"owner", "manual"}
@@ -4234,93 +4170,15 @@ def _commit_daily_dream(
     retract_dec_ids = [
         str(x) for x in (parsed.get("retract_decision_ids") or []) if str(x) in visible_decisions
     ]
-    sql_delete_ids = [mid for mid in delete_mem_ids if mid not in md_memory_shas]
-    md_only_delete_ids = [mid for mid in delete_mem_ids if mid in md_memory_shas]
-    sql_retract_ids = [did for did in retract_dec_ids if did not in md_decision_shas]
-    md_only_retract_ids = [did for did in retract_dec_ids if did in md_decision_shas]
-
     pruned = store.prune_and_reindex(
         curator_agent=curator_agent,
         summary=summary_text,
-        delete_memory_ids=sql_delete_ids,
-        retract_decision_ids=sql_retract_ids,
+        delete_memory_ids=delete_mem_ids,
+        retract_decision_ids=retract_dec_ids,
         allow_local_only=allow_local_only,
+        markdown_revisions={**md_memory_shas, **md_decision_shas},
     )
-    for sk in pruned.get("skipped") or []:
-        if not isinstance(sk, dict):
-            continue
-        sk_id = str(sk.get("id") or "").strip()
-        sk_reason = str(sk.get("reason") or "")
-        if sk_id in sql_delete_ids and sk_reason == "not_found" and sk_id not in md_only_delete_ids:
-            md_only_delete_ids.append(sk_id)
-        elif (
-            sk_id in sql_retract_ids
-            and sk_reason == "not_found_or_retracted"
-            and sk_id not in md_only_retract_ids
-        ):
-            md_only_retract_ids.append(sk_id)
-
-    md_archive_ops: list[tuple[str, str, str | None, str, str | None]] = []
-    for mid in dict.fromkeys(md_only_delete_ids):
-        md_archive_ops.append(
-            (mid, "archived", None, summary_text or "AutoDream prune", md_memory_shas.get(mid))
-        )
-    for did in dict.fromkeys(md_only_retract_ids):
-        md_archive_ops.append(
-            (did, "retracted", None, summary_text or "AutoDream retract", md_decision_shas.get(did))
-        )
-    committed_decs = list(committed.get("decisions") or [])
-    if md_superseded_decisions and len(committed_decs) == len(decisions_in):
-        for dec_idx, sup_id in md_superseded_decisions:
-            if sup_id in visible_decisions and 0 <= dec_idx < len(committed_decs):
-                md_archive_ops.append(
-                    (
-                        sup_id,
-                        "superseded",
-                        committed_decs[dec_idx],
-                        summary_text or "Superseded by AutoDream decision",
-                        md_decision_shas.get(sup_id),
-                    )
-                )
-
-    md_archived_ids: list[str] = []
-    if md_archive_ops and not store.in_memory:
-        from .evidence_visibility import has_private_evidence
-        from .md_memory import (
-            ARCHIVE_DIR,
-            MarkdownConflictError,
-            MarkdownMemoryStore,
-            _sanitize_migrated_text,
-        )
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-        if is_markdown_memory_active(store.data_dir):
-            def _archive_md_only_cards() -> None:
-                ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
-                for cid, status_target, sup_by, raw_reason, exp_sha in md_archive_ops:
-                    card = ms.get_card(cid)
-                    if card is None:
-                        continue
-                    if card.rel_path.startswith(f"{ARCHIVE_DIR}/") or card.status != "active":
-                        continue
-                    if not allow_local_only and card.evidence_ids:
-                        with store._tx(False) as conn:
-                            if has_private_evidence(conn, card.evidence_ids):
-                                continue
-                    clean_reason = _sanitize_migrated_text(raw_reason) or f"AutoDream {status_target}"
-                    try:
-                        moved = ms.archive_card(
-                            card.id,
-                            status=status_target,
-                            superseded_by=sup_by,
-                            reason=clean_reason,
-                            expected_sha256=exp_sha or card.sha256,
-                        )
-                        md_archived_ids.append(moved.id)
-                    except (KeyError, MarkdownConflictError, ValueError):
-                        continue
-
-            store._after_commit(_archive_md_only_cards)
+    md_archived_ids = pruned.get("markdown_archived_ids", [])
     if parsed.get("audio_moments"):
         from .audio_curation import save_audio_moments
 
@@ -4350,7 +4208,7 @@ def _commit_daily_dream(
     brief["_committed"] = {
         "episodes_curated": curated,
         "memories_added": len(set(committed.get("memories", ())) - set(committed.get("pending_review", ()))),
-        "decisions_added": len(set(committed.get("decisions", ()))),
+        "decisions_added": len(set(committed.get("decisions", ())) - set(committed.get("pending_review", ()))),
         "diffs_created": len(pruned["dream_diffs"]),
         "episodes_deferred": len(deferred),
         "markdown_archived_ids": md_archived_ids,
@@ -4798,6 +4656,7 @@ def _can_retry_stale_curation(
                     return False
 
         md_shas: dict[str, str] = {
+            **(brief.get("md_profile_shas") or {}),
             **(brief.get("md_memory_shas") or {}),
             **(brief.get("md_decision_shas") or {}),
         }

@@ -66,7 +66,6 @@ from .curation_safety import (
     eligible_annotations,
     evidence_revisions,
     failed_ids,
-    review_bound_sources,
     tentative_evidence,
     untrusted_excerpt,
 )
@@ -3863,7 +3862,7 @@ def run_historical_dream_backfill(
         # Verify & evidence-ground all Stage-3 outputs strictly against non-local_only IDs
         allowed_kinds = {"preference", "fact", "commitment", "workflow", "person"}
         with store._tx(False) as conn:
-            review_bound = review_bound_sources(conn, all_valid_ev_ids)
+            review_bound = store.review_sources(conn, all_valid_ev_ids)
             notes = spoken_notes(conn, all_valid_ev_ids)
             calendar_conflicts, blocked_changes = draft_date_conflicts(conn, final_raw, all_valid_ev_ids)
         held = calendar_conflicts | tentative_evidence(final_raw, all_valid_ev_ids, review_bound=review_bound)
@@ -4039,7 +4038,7 @@ def run_historical_dream_backfill(
         with store.batch_write():
             with store._tx(False) as conn:
                 check_curation_inputs(conn, evidence=revisions, episodes=episode_revisions)
-                if review_bound_sources(conn, all_valid_ev_ids) != review_bound:
+                if store.review_sources(conn, all_valid_ev_ids) != review_bound:
                     raise RuntimeError("Memory review changed during reconciliation. Prepare a fresh run.")
             # Stage 4: Clean Atomic Commit (zero phantom retracted decisions!)
             replaced_memories_n = 0

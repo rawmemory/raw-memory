@@ -146,6 +146,21 @@ class MarkdownCard:
             return False
         return include_expired or not _is_expired_date(self.expires_at, today=ref)
 
+    def current_focus(self) -> MarkdownCard | None:
+        """Strip technical expiry annotations and elapsed items from retrieved profile text."""
+        if self.kind != "user_profile" or " <!-- until-ms=" not in self.body:
+            return self
+        lines = []
+        for line in self.body.splitlines():
+            if expiry := re.search(r" <!-- until-ms=(\d+) -->$", line):
+                if int(expiry[1]) <= now_ms():
+                    continue
+                line = line[:expiry.start()]
+            lines.append(line)
+        summary = next((line[2:] for line in lines if line.startswith("- ")), "")
+        body = "\n".join(lines).rstrip().removesuffix("## Current Focus").rstrip()
+        return replace(self, body=body, summary=_one_line(summary, 100)) if summary else None
+
     def for_project(self, project: str | None) -> MarkdownCard | None:
         """Scope a read without rewriting the owner's file or disclosing another focus."""
         target = _norm_project_key(project)
@@ -539,8 +554,10 @@ def _parse_markdown_document(
         str(source["privacy_tier"]).strip().lower()
         for source in (meta, m_entry) if "privacy_tier" in source
     }
-    start = m_entry.get("sqlite_valid_at_ms")
-    end = m_entry.get("sqlite_expires_at_ms")
+    # New cards are self-contained down to the millisecond. Older imports
+    # retained the exact timestamp in their migration receipt.
+    start = meta.get("valid_at_ms", m_entry.get("sqlite_valid_at_ms"))
+    end = meta.get("expires_at_ms", m_entry.get("sqlite_expires_at_ms"))
     malformed_time = any(value is not None and type(value) is not int for value in (start, end))
     if tiers - {"shareable", "redacted"} or malformed_time:
         privacy_tier = "local_only"
@@ -599,6 +616,10 @@ def _render_card_markdown(card: MarkdownCard) -> str:
         fm["superseded_by"] = card.superseded_by
     if card.expires_at:
         fm["expires_at"] = card.expires_at
+    if card.valid_at_ms is not None:
+        fm["valid_at_ms"] = card.valid_at_ms
+    if card.expires_at_ms is not None:
+        fm["expires_at_ms"] = card.expires_at_ms
     if card.summary:
         fm["summary"] = _one_line(card.summary, 110)
     if card.tags:
@@ -852,6 +873,10 @@ class MarkdownMemoryStore:
                 continue
             if proj_filter is not None and _norm_project_key(card.project) != proj_filter:
                 continue
+            if not include_expired:
+                card = card.current_focus()
+                if card is None:
+                    continue
             out.append(card)
         out.sort(key=lambda c: (c.rel_path, c.id))
         return out
@@ -1153,6 +1178,8 @@ class MarkdownMemoryStore:
         status: str = "active",
         as_of: str | None = None,
         expires_at: str | None = _UNSET_STR,
+        valid_at_ms: int | None = None,
+        expires_at_ms: int | None = None,
         summary: str | None = None,
         tags: list[str] | None = None,
         author: str = "owner",
@@ -1306,6 +1333,13 @@ class MarkdownMemoryStore:
                 supersedes=supersedes or (existing.supersedes if existing else None),
                 superseded_by=superseded_by or (existing.superseded_by if existing else None),
                 expires_at=eff_expires,
+                valid_at_ms=(
+                    existing.valid_at_ms if existing and valid_at_ms is None else valid_at_ms
+                ),
+                expires_at_ms=(
+                    existing.expires_at_ms if existing and expires_at == _UNSET_STR and expires_at_ms is None
+                    else expires_at_ms
+                ),
                 summary=clean_summary,
                 tags=eff_tags,
                 author=(author or "owner").strip(),
@@ -1344,6 +1378,11 @@ class MarkdownMemoryStore:
                 manifest["entries"].pop(existing.rel_path, None)
 
             new_ent = _manifest_entry_for_card(card)
+            if existing is not None:
+                previous = manifest["entries"].get(existing.rel_path, {})
+                new_ent["revision"] = int(previous.get("revision") or previous.get("sqlite_revision") or 1) + 1
+            else:
+                new_ent["revision"] = 1
             if card.author.strip().casefold() in {"owner", "manual", "external"}:
                 new_ent["manual_edited"] = True
             manifest["entries"][target_rel] = new_ent
@@ -1413,6 +1452,7 @@ class MarkdownMemoryStore:
         superseded_by: str | None = None,
         reason: str | None = None,
         expected_sha256: str | None = None,
+        reindex: bool = True,
     ) -> MarkdownCard:
         if reason and reason.strip():
             _assert_no_secrets(reason)
@@ -1432,7 +1472,8 @@ class MarkdownMemoryStore:
                 reason=reason,
             )
             self._save_manifest(manifest)
-            self._reindex_toc_locked(manifest)
+            if reindex:
+                self._reindex_toc_locked(manifest)
             return moved
 
     def retract_card(
@@ -1546,7 +1587,8 @@ class MarkdownMemoryStore:
         lookup_only_count = 0
 
         for card in all_cards:
-            c = card.for_project(project)
+            current = card.current_focus()
+            c = current.for_project(project) if current else None
             if c is None:
                 continue
             if c.rel_path.startswith(f"{ARCHIVE_DIR}/") or c.status in INACTIVE_STATUSES:
@@ -1673,6 +1715,8 @@ class MarkdownMemoryStore:
                 "updated_at": parsed.updated_at or str(prev.get("updated_at") or _now_iso()),
             }
             for mirror_key in (
+                "file_native",
+                "revision",
                 "sqlite_mirror",
                 "sqlite_revision",
                 "sqlite_mirror_sha256",
@@ -1906,6 +1950,7 @@ def _render_user_profile_body(
     user_prof: dict[str, Any],
     *,
     at_ms: int,
+    retain_expiry: bool = False,
 ) -> tuple[str, str]:
     """Render canonical `(body, summary)` for `user/profile.md` preserving static traits & active dynamic focus."""
     traits = [
@@ -1924,6 +1969,8 @@ def _render_user_profile_body(
         if not ftxt:
             continue
         fproj = _migrate_project_slug(str(item.get("project") or "")) if item.get("project") else None
+        if retain_expiry and type(item.get("expires_at")) is int:
+            ftxt = " ".join(ftxt.splitlines()) + f" <!-- until-ms={item['expires_at']} -->"
         active_focus.append(f"({fproj}) {ftxt}" if fproj else ftxt)
 
     body_lines: list[str] = []
@@ -1939,7 +1986,7 @@ def _render_user_profile_body(
             )
     body = "\n".join(body_lines).strip()
     summary_src = traits[0] if traits else (active_focus[0] if active_focus else "Personal profile & working traits")
-    return body, _one_line(summary_src, 100)
+    return body, _one_line(summary_src.split(" <!-- until-ms=", 1)[0], 100)
 
 
 def _render_project_readme_body(
@@ -2418,7 +2465,7 @@ def migrate_sqlite_to_markdown_memory(
         # 1. User profile
         migrated_mirror_rels: dict[str, dict[str, Any]] = {}
         if user_prof:
-            up_body, up_summary = _render_user_profile_body(user_prof, at_ms=at_ms)
+            up_body, up_summary = _render_user_profile_body(user_prof, at_ms=at_ms, retain_expiry=True)
             prof_evs = [str(e) for e in (user_prof.get("evidence_ids") or []) if str(e).strip()]
             if up_body:
                 up_card = ms.upsert_card(
@@ -2429,7 +2476,7 @@ def migrate_sqlite_to_markdown_memory(
                     kind="user_profile",
                     scope="global",
                     summary=up_summary,
-                    author="owner",
+                    author=str(user_prof.get("updated_by") or "owner"),
                     evidence_ids=prof_evs,
                     reindex=False,
                 )

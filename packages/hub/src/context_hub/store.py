@@ -99,6 +99,9 @@ from .markdown_sync import (
 from .markdown_sync import (
     render_hot_memory_index as _render_hot_memory_index,
 )
+from .md_curation import MarkdownDraft, review_bound
+from .md_memory import MarkdownConflictError, MarkdownMemoryStore
+from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 from .meeting_context import (
     VOICE_CONTROL_KINDS,
     build_voice_speaker_context_bundle,
@@ -944,6 +947,7 @@ class _WriteBatch(threading.local):
         self.privacy_rules: list[dict[str, Any]] | None = None
         self.publish: list[Callable[[], None]] = []
         self.manual_quotes: list[dict[str, Any]] = []
+        self.md_draft: MarkdownDraft | None = None
 
 
 class _ReadSnapshot(threading.local):
@@ -1407,6 +1411,49 @@ class HubStore:
         for materialize in publish:
             materialize()
 
+    @property
+    def markdown_authority(self) -> bool:
+        if self.in_memory:
+            return False
+        if memory_root_dir(self.data_dir).is_symlink():
+            raise HubStoreError("Unsafe Markdown directory", 409)
+        return is_markdown_memory_active(self.data_dir)
+
+    def markdown_draft(self) -> MarkdownDraft:
+        if self._batch.conn is None or not self.markdown_authority:
+            raise HubStoreError("Markdown changes require an active file-backed curation batch", 409)
+        if self._batch.md_draft is None:
+            self._batch.md_draft = MarkdownDraft(self.data_dir)
+        return self._batch.md_draft
+
+    def review_sources(self, conn: sqlite3.Connection, refs: set[str]) -> set[str]:
+        if self.markdown_authority:
+            draft = self._batch.md_draft
+            ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+            return review_bound(ms, refs)
+        return review_bound_sources(conn, refs)
+
+    @contextmanager
+    def _curation_write(self):
+        if not self.markdown_authority:
+            with self._tx(True) as conn:
+                yield conn, None
+            return
+        try:
+            with self.batch_write():
+                draft = self.markdown_draft()
+                try:
+                    yield self._batch.conn, draft
+                except BaseException:
+                    draft.failed = True
+                    raise
+        except MarkdownConflictError as exc:
+            raise HubStoreError(str(exc), 409) from exc
+        except ValueError as exc:
+            if isinstance(exc, HubStoreError):
+                raise
+            raise HubStoreError(str(exc), 400) from exc
+
     @contextmanager
     def _memory_change(self):
         """Keep a failed change isolated even inside a caller's larger transaction."""
@@ -1721,7 +1768,11 @@ class HubStore:
                 conn.execute("BEGIN")
             conn.execute("PRAGMA busy_timeout=30000")
             yield conn
-            conn.commit()
+            if batch and self._batch.md_draft is not None:
+                with self._batch.md_draft.publish():
+                    conn.commit()
+            else:
+                conn.commit()
             committed_write = write
         except BaseException:
             if conn.in_transaction:
@@ -1732,6 +1783,9 @@ class HubStore:
                 self._maybe_passive_wal_checkpoint(conn)
         finally:
             conn.close()
+            if batch and self._batch.md_draft is not None:
+                draft, self._batch.md_draft = self._batch.md_draft, None
+                draft.close()
 
     @classmethod
     def _apply_sqlite_connection_pragmas(
@@ -8149,14 +8203,15 @@ class HubStore:
         touched_dates: set[str] = set()
         results: dict[str, list[str]] = {"episodes": [], "decisions": [], "memories": [], "links": []}
 
-        with self._tx(True) as conn:
+        with self._curation_write() as (conn, draft):
             # Apply the same review boundary to the API, MCP and local curators.
             # Snapshot the entire batch before any write so order cannot change it.
             cited = {
                 ref for items in (model.episodes, model.decisions, model.memories)
                 for item in items for ref in item.evidence_ids
             }
-            prior_review = review_bound_sources(conn, cited)
+            prior_review = self.review_sources(conn, cited)
+            start = len(draft.changed) if draft else 0
             notes = spoken_notes(conn, cited)
             for decision in model.decisions:
                 if (unconfirmed_words(notes, decision.evidence_ids, decision.statement)
@@ -8255,7 +8310,7 @@ class HubStore:
             # 2. Bi-Temporal Decisions
             for dec_in in model.decisions:
                 ev_ids, tier = self._verify_evidence_ids(
-                    conn, dec_in.evidence_ids, allow_local_only=allow_local_only
+                    conn, dec_in.evidence_ids, allow_local_only=allow_local_only and draft is None
                 )
                 trust_level, injected = self._evaluate_evidence_trust(
                     conn, ev_ids, dec_in.statement
@@ -8272,6 +8327,23 @@ class HubStore:
                     )
                 dec_id = new_ulid("dec_")
                 valid_at = dec_in.valid_at or now
+
+                if draft:
+                    if has_private_evidence(conn, ev_ids):
+                        raise HubStoreError("Decision evidence is not eligible for Markdown", 403)
+                    if dec_in.supersedes_decision_id:
+                        old_card = draft.target(dec_in.supersedes_decision_id, decision=True)
+                        if old_card.evidence_ids and has_private_evidence(conn, old_card.evidence_ids):
+                            raise HubStoreError("Superseded decision is unavailable", 403)
+                    card = draft.decision(
+                        dec_in, ev_ids, tier, valid=valid_at, author=model.curator_agent,
+                        pending=injected or (trust_level == "untrusted_external" and dec_in.authority == "user_confirmed"),
+                    )
+                    if card:
+                        results["decisions"].append(card.id)
+                        if card.status == "needs_review":
+                            results.setdefault("pending_review", []).append(card.id)
+                    continue
 
                 if dec_in.supersedes_decision_id:
                     old = conn.execute(
@@ -8341,10 +8413,33 @@ class HubStore:
                 if held and held.intersection(mem_in.evidence_ids):
                     if mem_in.id:
                         raise HubStoreError("Reviewed sources cannot replace a memory", 409)
-                    if prior_review.issuperset(mem_in.evidence_ids) or self._already_proposed(conn, mem_in):
+                    if prior_review.issuperset(mem_in.evidence_ids) or (
+                        not draft and self._already_proposed(conn, mem_in)
+                    ):
                         continue
                     tags = [t for t in mem_in.tags if t.strip().casefold() not in {"tentative", "confirmed"}]
                     mem_in = mem_in.model_copy(update={"tags": [*tags, "tentative"]})
+                if draft:
+                    tentative = any(t.strip().casefold() == "tentative" for t in mem_in.tags)
+                    dialogue = tentative and mem_in.kind == "fact"
+                    ids, tier = self._verify_evidence_ids(
+                        conn, mem_in.evidence_ids, allow_local_only=False, allow_dialogue_fact=dialogue,
+                    )
+                    if has_private_evidence(conn, ids, allow_dialogue_fact=dialogue):
+                        raise HubStoreError("Memory evidence is not eligible for Markdown", 403)
+                    if mem_in.id:
+                        old_card = draft.target(mem_in.id, decision=False)
+                        if old_card.evidence_ids and has_private_evidence(conn, old_card.evidence_ids):
+                            raise HubStoreError("Previous memory evidence is unavailable", 403)
+                    _, injected = self._evaluate_evidence_trust(conn, ids, f"{mem_in.title}\n{mem_in.body}")
+                    card = draft.memory(
+                        mem_in, ids, tier, now=now, pending=tentative or injected, author=model.curator_agent,
+                    )
+                    if card:
+                        results["memories"].append(card.id)
+                        if card.status == "needs_review":
+                            results.setdefault("pending_review", []).append(card.id)
+                    continue
                 mem_id = self._save_memory_tx(
                     conn,
                     mem_in,
@@ -8397,13 +8492,13 @@ class HubStore:
                     len(results["decisions"]),
                     len(results["memories"]),
                     len(results["links"]),
-                    model.notes,
+                    "" if draft else model.notes,
                     now,
                 ),
             )
 
         # Sync L2 Markdown artifacts outside the SQLite write lock
-        written_md: list[str] = []
+        written_md: list[str] = draft.changed[start:] if draft else []
 
         def render() -> None:
             for ep_id in touched_episodes:
@@ -8416,7 +8511,8 @@ class HubStore:
             for d_str in touched_dates:
                 if path := self.sync_markdown_for_day(d_str):
                     written_md.append(path)
-            written_md.extend(self.sync_markdown_memory_layer())
+            if not draft:
+                written_md.extend(self.sync_markdown_memory_layer())
 
         if sync_md:
             self._after_commit(render)
@@ -8849,7 +8945,7 @@ class HubStore:
         with self._tx(True) as conn:
             if not allow_local_only:
                 refs = set(model.evidence_ids)
-                if review_bound_sources(conn, refs):
+                if self.review_sources(conn, refs):
                     raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
                 if unconfirmed_words(spoken_notes(conn, refs), model.evidence_ids, model.body):
                     raise HubStoreError("Voice memory must match the reviewed utterance", 409)
@@ -8994,17 +9090,55 @@ class HubStore:
             "updated_at": row["updated_at"],
         }
 
-    @staticmethod
     def _check_agent_profile_update(
-        conn: sqlite3.Connection, old: sqlite3.Row | None, evidence_ids: list[str],
+        self, conn: sqlite3.Connection, old: sqlite3.Row | None, evidence_ids: list[str],
     ) -> None:
         # Recheck both sides under the same write lock. A new list of public
         # citations does not authorize replacing a profile hidden from this agent.
         if (old is not None and not visible_profiles(conn, [old])) or (
-            has_private_evidence(conn, evidence_ids) or review_bound_sources(conn, set(evidence_ids))
+            has_private_evidence(conn, evidence_ids) or self.review_sources(conn, set(evidence_ids))
             or spoken_notes(conn, set(evidence_ids))
         ):
             raise HubStoreError("Profile update requires visible, current source evidence outside automatic voice", 403)
+
+    def _markdown_cards(self, conn: sqlite3.Connection, *, status: str = "active", kind: str | None = None,
+                        include_expired: bool = False) -> list[Any]:
+        from .md_memory_bridge import _filter_l0_visible_cards
+
+        draft = self._batch.md_draft
+        ms = draft.ms if draft else MarkdownMemoryStore(memory_root_dir(self.data_dir))
+        cards = [
+            card for card in ms._scan_all_cards()
+            if (not kind or card.kind == kind) and card.status == status
+            and card.available(include_expired=include_expired)
+        ]
+        return _filter_l0_visible_cards(self.data_dir, cards, conn=conn)
+
+    def _write_md_profile(self, model: ProjectProfileIn | UserProfileIn, *, agent: bool) -> dict[str, Any]:
+        from .md_profiles import write_profile
+
+        automated = agent or model.updated_by.strip().casefold() not in {"owner", "manual"}
+        with self._curation_write() as (conn, draft):
+            if automated:
+                self._check_agent_profile_update(conn, None, model.evidence_ids)
+                _, injected = self._evaluate_evidence_trust(conn, model.evidence_ids, model.model_dump_json())
+                if injected:
+                    raise HubStoreError("Profile requires evidence without prompt injection", 403)
+            elif model.evidence_ids and has_private_evidence(conn, model.evidence_ids):
+                raise HubStoreError("Profile evidence is unavailable", 403)
+            if isinstance(model, ProjectProfileIn) and model.parent_project:
+                hierarchy = {p["project"]: p["parent_project"] for p in self.list_project_profiles(agent=agent)}
+                seen = {model.project}
+                parent = model.parent_project
+                while parent:
+                    if parent in seen:
+                        raise HubStoreError("Project hierarchy cycle detected", 400)
+                    seen.add(parent)
+                    parent = hierarchy.get(parent) or self.project_resolver.parent_of(parent)
+            return write_profile(
+                draft, model, automated=automated,
+                visible=lambda card: not card.evidence_ids or not has_private_evidence(conn, card.evidence_ids),
+            )
 
     def upsert_project_profile(
         self,
@@ -9031,6 +9165,10 @@ class HubStore:
             parent_slug = self.project_resolver.parent_of(slug)
         if parent_slug == slug:
             parent_slug = None
+        if self.markdown_authority:
+            return self._write_md_profile(
+                model.model_copy(update={"project": slug, "parent_project": parent_slug}), agent=agent
+            )
         now = now_ms()
         with self._tx(True) as conn:
             if agent:
@@ -9102,8 +9240,8 @@ class HubStore:
 
     def get_project_profile(self, project: str, *, agent: bool = False) -> dict[str, Any] | None:
         slug = self.project_resolver.resolve({"project": project}) or project.strip()
-        if agent:
-            return next((p for p in self.list_project_profiles(agent=True) if p["project"] == slug), None)
+        if agent or self.markdown_authority:
+            return next((p for p in self.list_project_profiles(agent=agent) if p["project"] == slug), None)
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM project_profiles WHERE project=?", (slug,)
@@ -9123,6 +9261,14 @@ class HubStore:
             return out
 
     def list_project_profiles(self, *, agent: bool = False) -> list[dict[str, Any]]:
+        if self.markdown_authority:
+            from .md_profiles import profile_view
+
+            with self._tx(False) as conn:
+                items = [profile_view(c) for c in self._markdown_cards(conn, kind="project") if c.project]
+            for item in items:
+                item["children"] = sorted(c["project"] for c in items if c["parent_project"] == item["project"])
+            return sorted(items, key=lambda p: (-p["updated_at"], p["project"]))
         with self._tx(False) as conn:
             rows = conn.execute(
                 "SELECT * FROM project_profiles ORDER BY updated_at DESC, project ASC"
@@ -9187,6 +9333,8 @@ class HubStore:
             if isinstance(profile_in, UserProfileIn)
             else UserProfileIn.model_validate(profile_in)
         )
+        if self.markdown_authority:
+            return self._write_md_profile(model, agent=agent)
         now = now_ms()
         focus_items = [
             {
@@ -9237,6 +9385,15 @@ class HubStore:
     def get_user_profile(
         self, profile_key: str = "self", *, include_expired: bool = False, agent: bool = False
     ) -> dict[str, Any] | None:
+        if self.markdown_authority:
+            from .md_profiles import profile_view
+
+            if profile_key.strip() != "self":
+                return None
+            with self._tx(False) as conn:
+                cards = self._markdown_cards(conn, kind="user_profile")
+                card = next((c for c in cards if c.rel_path == "user/profile.md"), None)
+                return profile_view(card, include_expired=include_expired) if card else None
         with self._tx(False) as conn:
             row = conn.execute(
                 "SELECT * FROM user_profiles WHERE profile_key=?", (profile_key.strip(),)
@@ -12001,10 +12158,11 @@ class HubStore:
         from .md_memory_bridge import is_markdown_memory_active
 
         if not allow_legacy_scrub and is_markdown_memory_active(self.data_dir):
-            from .md_memory_bridge import sync_sqlite_to_markdown_memory
-
             try:
-                return sync_sqlite_to_markdown_memory(self)
+                if self._batch.md_draft is not None:
+                    return list(self._batch.md_draft.changed)
+                MarkdownMemoryStore(memory_root_dir(self.data_dir)).reindex_toc()
+                return ["MEMORY.md"]
             except (ValueError, OSError) as exc:
                 import logging
 
@@ -12543,21 +12701,31 @@ class HubStore:
                 )
                 new_pending_episodes = pending_episodes
             historical_pending_episodes = max(0, pending_episodes - new_pending_episodes)
-            m_cols = self._memory_columns(conn)
-            mem_where = ["deleted=0", "needs_review=0"]
-            mem_params: list[Any] = []
-            if agent:
-                mem_where.extend(["privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now)])
-            if "decayed" in m_cols:
-                mem_where.append("COALESCE(decayed, 0) = 0")
-            if "expires_at" in m_cols:
-                mem_where.append("(expires_at IS NULL OR expires_at > ?)")
-                mem_params.append(now)
-            mem_rows = conn.execute(
-                f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200",
-                mem_params,
-            ).fetchall()
-            memories = [self._memory_dict(conn, r) for r in mem_rows]
+            if self.markdown_authority:
+                from .md_memory_bridge import _parse_iso_to_ms
+
+                memories = [
+                    {"id": c.id, "title": c.title, "body": c.body, "project": c.project,
+                     "updated_at": _parse_iso_to_ms(c.updated_at) or 0}
+                    for c in self._markdown_cards(conn)
+                    if c.kind not in {"decision", "user_profile", "project"}
+                ][:200]
+            else:
+                m_cols = self._memory_columns(conn)
+                mem_where = ["deleted=0", "needs_review=0"]
+                mem_params: list[Any] = []
+                if agent:
+                    mem_where.extend(["privacy_tier != 'local_only'", evidence_sql("memory", at_ms=now)])
+                if "decayed" in m_cols:
+                    mem_where.append("COALESCE(decayed, 0) = 0")
+                if "expires_at" in m_cols:
+                    mem_where.append("(expires_at IS NULL OR expires_at > ?)")
+                    mem_params.append(now)
+                mem_rows = conn.execute(
+                    f"SELECT * FROM memories WHERE {' AND '.join(mem_where)} ORDER BY updated_at DESC LIMIT 200",
+                    mem_params,
+                ).fetchall()
+                memories = [self._memory_dict(conn, r) for r in mem_rows]
 
         # 1. Detect unresolved relative-time wording in durable memories
         stale_relative: list[dict[str, Any]] = []
@@ -12612,9 +12780,7 @@ class HubStore:
                         break
 
         # 3. Inspect MEMORY.md line/byte footprint (prefer Markdown-First `memory/MEMORY.md` when active)
-        from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
-
-        if not self.in_memory and is_markdown_memory_active(self.data_dir):
+        if self.markdown_authority:
             cand_toc = memory_root_dir(self.data_dir) / "MEMORY.md"
             mem_md_path = cand_toc if (cand_toc.is_file() and not cand_toc.is_symlink()) else None
         else:
@@ -14303,6 +14469,63 @@ class HubStore:
                 row = conn.execute("SELECT * FROM dream_diffs WHERE id = ?", (did,)).fetchone()
             return self._dream_diff_dict(conn, row) if row is not None else None
 
+    def _prune_markdown(
+        self, agent: str, memories: list[str], decisions: list[str],
+        revisions: dict[str, str] | None, emit_feed: bool,
+    ) -> dict[str, Any]:
+        """Apply file changes under the prompt's revisions. Feed rows hold pointers, never card text."""
+        now = now_ms()
+        with self._curation_write() as (conn, draft):
+            for keys, status in ((memories, "archived"), (decisions, "retracted")):
+                for key in dict.fromkeys(keys):
+                    card = draft.target(key, decision=status == "retracted")
+                    if card.evidence_ids and has_private_evidence(conn, card.evidence_ids):
+                        raise HubStoreError("Cannot archive a restricted Markdown card", 403)
+                    expected = card.sha256 if revisions is None else revisions.get(key)
+                    draft.archive(key, status, None, expected or "")
+
+            entries = draft.ms.load_manifest()["entries"]
+            changed = set(draft.changed)
+            archived = []
+            receipts = []
+            for rel, entry in entries.items():
+                if rel.startswith("archive/") and rel not in draft.before:
+                    archived.append(entry["id"])
+                if not emit_feed or rel not in changed or entry["status"] != "active":
+                    continue
+                if entry["kind"] in {"project", "user_profile"}:
+                    continue
+                target_kind = "decision" if entry["kind"] == "decision" else "memory"
+                receipts.append({
+                    "target_kind": target_kind, "target_id": entry["id"],
+                    "change_type": "updated" if rel in draft.before else "added",
+                    "title": "Markdown", "after_snapshot": entry["sha256"],
+                    "evidence_ids": entry["evidence_ids"],
+                })
+            diffs = []
+            if receipts:
+                content = json.dumps(receipts, sort_keys=True).encode()
+                diffs = self.record_dream_diff_batch(
+                    dream_run_key="md_" + hashlib.sha256(content).hexdigest()[:24],
+                    changes=receipts, created_at_ms=now,
+                )
+            prev = self._load_consolidation_state()
+            state = {
+                "last_consolidated_at_ms": now, "curator_agent": agent, "summary": "",
+                "run_count": int(prev.get("run_count") or 0) + 1,
+                "last_deleted_memories": len(memories), "last_retracted_decisions": len(decisions),
+                "last_decayed_memories": 0, "last_emitted_diffs": len(diffs),
+            }
+            if "MEMORY.md" not in draft.changed:
+                draft.changed.append("MEMORY.md")
+            self._after_commit(lambda: self._save_consolidation_state(state))
+            return {
+                "ok": True, "deleted_memories": memories, "retracted_decisions": decisions,
+                "expired_memories": [], "decayed_memories": [], "dream_diffs": diffs, "skipped": [],
+                "markdown_archived_ids": archived, "markdown_synced": list(draft.changed),
+                "dream_status": self.get_dream_status(agent=True),
+            }
+
     def prune_and_reindex(
         self,
         *,
@@ -14314,8 +14537,14 @@ class HubStore:
         auto_decay_unused: bool = True,
         max_unused_days: int = 30,
         emit_feed_diff: bool = True,
+        markdown_revisions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Execute AutoDream Phase 4 (Prune, Decay, Emit Periodic Diff & Re-index)."""
+        if self.markdown_authority:
+            return self._prune_markdown(
+                curator_agent, delete_memory_ids or [], retract_decision_ids or [],
+                markdown_revisions, emit_feed_diff,
+            )
         deleted_memories: list[str] = []
         retracted_decisions: list[str] = []
         skipped: list[dict[str, str]] = []

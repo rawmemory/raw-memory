@@ -28,7 +28,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .curation_safety import review_bound_sources
 from .evidence_visibility import (
     _visible_evidence_ids,
     citation_reason_sql,
@@ -1008,7 +1007,7 @@ def remember_to_markdown(
                     403,
                 )
             refs = set(ev_ids)
-            if review_bound_sources(conn, refs):
+            if store.review_sources(conn, refs):
                 raise HubStoreError("Use fresh evidence to revise a reviewed source", 409)
             notes = spoken_notes(conn, refs)
             if replace_id and notes:
@@ -1668,6 +1667,8 @@ def sync_sqlite_to_markdown_memory(store: Any) -> list[str]:
                 existing = cards_by_rel.get(explicit_rel_path)
             if existing is not None:
                 entry = (manifest.get("entries") or {}).get(existing.rel_path) or {}
+                if entry.get("file_native"):
+                    return
                 if existing.rel_path.startswith(f"{ARCHIVE_DIR}/") or existing.status in INACTIVE_STATUSES:
                     # Never resurrect cards archived directly by the owner; only restore when
                     # SQLite mirror previously archived it and SQLite explicitly bumped revision.
