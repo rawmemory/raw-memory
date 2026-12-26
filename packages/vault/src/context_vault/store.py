@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -17,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -98,6 +100,40 @@ MAX_EXEC_TIMEOUT_SEC: float = 120.0
 DEFAULT_EXEC_MAX_OUTPUT_BYTES: int = 64 * 1024
 MIN_EXEC_MAX_OUTPUT_BYTES: int = 1024
 MAX_EXEC_MAX_OUTPUT_BYTES: int = 1024 * 1024
+
+_ATTACHMENT_BLOB_CRYPTO_OVERHEAD: int = 64
+MAX_ATTACHMENT_BLOB_BYTES: int = MAX_ATTACHMENT_BYTES + _ATTACHMENT_BLOB_CRYPTO_OVERHEAD
+
+VAULT_AUDIT_MAX_ROWS: int = 5_000
+VAULT_AUDIT_RETENTION_DAYS: int = 90
+VAULT_AUDIT_PRUNE_EVERY_WRITES: int = 64
+VAULT_AUDIT_PRUNE_MIN_INTERVAL_SEC: float = 60.0
+
+VAULT_REQUEST_TERMINAL_RETENTION_DAYS: int = 7
+VAULT_REQUEST_APPROVED_RETENTION_DAYS: int = 30
+VAULT_REQUEST_MAX_TERMINAL_ROWS: int = 2_000
+VAULT_REQUEST_PRUNE_EVERY_WRITES: int = 64
+VAULT_REQUEST_PRUNE_MIN_INTERVAL_SEC: float = 60.0
+
+_SAFE_EXEC_INHERIT_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TMPDIR",
+        "TERM",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "TZ",
+        "COLORTERM",
+        "NO_COLOR",
+    }
+)
+_SAFE_EXEC_INHERIT_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
 
 _EXEC_ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _BLOCKED_EXEC_ENV_NAMES: frozenset[str] = frozenset(
@@ -195,6 +231,43 @@ def validate_exec_env_var_name(name: str) -> str:
             f"Environment variable {raw!r} is blocked from `blind_exec` secret injection (fail-closed)"
         )
     return raw
+
+
+def build_sanitized_exec_env(
+    injected: Mapping[str, str],
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a minimal allowlisted child environment for `blind_exec` (strips host secrets/DYLD/LD/PYTHON)."""
+    src = os.environ if base_env is None else base_env
+    child_env: dict[str, str] = {}
+    for k, v in src.items():
+        if k in _SAFE_EXEC_INHERIT_ENV_NAMES or (
+            any(k.startswith(pfx) for pfx in _SAFE_EXEC_INHERIT_ENV_PREFIXES)
+            and _EXEC_ENV_VAR_RE.match(k)
+        ):
+            child_env[k] = v
+    if "PATH" not in child_env:
+        fallback_path = _trusted_system_bin_path() or os.defpath
+        if fallback_path:
+            child_env["PATH"] = fallback_path
+    child_env.update(injected)
+    return child_env
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[bytes],
+    *,
+    use_process_group: bool,
+) -> None:
+    """Force-kill the entire child process group on POSIX (or child process) and reap it."""
+    if use_process_group and hasattr(os, "killpg"):
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with suppress(Exception):
+        proc.wait(timeout=5.0)
 
 
 def _is_world_writable_or_temp_dir(dir_path: Path) -> bool:
@@ -460,6 +533,7 @@ CREATE TABLE IF NOT EXISTS vault_audit (
     detail TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_vault_audit_created ON vault_audit(created_at DESC, id DESC);
 """
 
 
@@ -486,6 +560,11 @@ class VaultStore:
         self._blind_copy_lock = threading.Lock()
         self._blind_copy_key = os.urandom(32)
         self._recent_blind_copies: dict[str, float] = {}
+        self._retention_lock = threading.Lock()
+        self._audit_writes_since_prune: int = 0
+        self._last_audit_prune_mono: float = 0.0
+        self._req_writes_since_prune: int = 0
+        self._last_req_prune_mono: float = 0.0
         self.db_path = self.vault_dir / "vault.sqlite3"
         conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
         try:
@@ -632,6 +711,9 @@ class VaultStore:
         if "aad_legacy_filename" not in att_cols:
             conn.execute("ALTER TABLE vault_attachments ADD COLUMN aad_legacy_filename TEXT")
         conn.execute("UPDATE vault_attachments SET updated_at = created_at WHERE updated_at IS NULL")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vault_audit_created ON vault_audit(created_at DESC, id DESC)"
+        )
 
     @contextmanager
     def _tx(self, write: bool = False):
@@ -697,8 +779,193 @@ class VaultStore:
         verify_key(key, ver_row["value"])
         return key
 
+    def _should_prune_audit(self) -> bool:
+        now_m = time.monotonic()
+        with self._retention_lock:
+            self._audit_writes_since_prune += 1
+            if (
+                self._last_audit_prune_mono == 0.0
+                or self._audit_writes_since_prune >= VAULT_AUDIT_PRUNE_EVERY_WRITES
+                or (now_m - self._last_audit_prune_mono) >= VAULT_AUDIT_PRUNE_MIN_INTERVAL_SEC
+            ):
+                self._audit_writes_since_prune = 0
+                self._last_audit_prune_mono = now_m
+                return True
+        return False
+
     @staticmethod
+    def _prune_audit_log_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        max_rows: int | None = None,
+        retention_days: int | None = None,
+        now_ts_ms: int | None = None,
+    ) -> int:
+        ts = now_ms() if now_ts_ms is None else int(now_ts_ms)
+        eff_max = max(1, int(VAULT_AUDIT_MAX_ROWS if max_rows is None else max_rows))
+        eff_days = max(1, int(VAULT_AUDIT_RETENTION_DAYS if retention_days is None else retention_days))
+        cutoff_ms = ts - eff_days * 86_400 * 1000
+        deleted = 0
+        cur_age = conn.execute("DELETE FROM vault_audit WHERE created_at < ?", (cutoff_ms,))
+        deleted += max(0, cur_age.rowcount)
+        cur_cap = conn.execute(
+            """DELETE FROM vault_audit
+               WHERE id IN (
+                   SELECT id FROM vault_audit
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT -1 OFFSET ?
+               )""",
+            (eff_max,),
+        )
+        deleted += max(0, cur_cap.rowcount)
+        return deleted
+
+    def prune_audit_log(
+        self,
+        *,
+        max_rows: int | None = None,
+        retention_days: int | None = None,
+        now_ts_ms: int | None = None,
+    ) -> int:
+        """Prune `vault_audit` rows older than `retention_days` and keep at most `max_rows` latest rows."""
+        eff_max = VAULT_AUDIT_MAX_ROWS if max_rows is None else max_rows
+        eff_days = VAULT_AUDIT_RETENTION_DAYS if retention_days is None else retention_days
+        with self._tx(True) as conn:
+            deleted = self._prune_audit_log_in_tx(
+                conn,
+                max_rows=eff_max,
+                retention_days=eff_days,
+                now_ts_ms=now_ts_ms,
+            )
+        with self._retention_lock:
+            self._audit_writes_since_prune = 0
+            self._last_audit_prune_mono = time.monotonic()
+        return deleted
+
+    def _should_prune_access_requests(self, *, write_increment: int = 0) -> bool:
+        now_m = time.monotonic()
+        with self._retention_lock:
+            self._req_writes_since_prune += max(0, int(write_increment))
+            if (
+                self._last_req_prune_mono == 0.0
+                or self._req_writes_since_prune >= VAULT_REQUEST_PRUNE_EVERY_WRITES
+                or (now_m - self._last_req_prune_mono) >= VAULT_REQUEST_PRUNE_MIN_INTERVAL_SEC
+            ):
+                self._req_writes_since_prune = 0
+                self._last_req_prune_mono = now_m
+                return True
+        return False
+
+    @staticmethod
+    def _prune_access_requests_in_tx(
+        conn: sqlite3.Connection,
+        *,
+        terminal_retention_days: int | None = None,
+        approved_retention_days: int | None = None,
+        max_terminal_rows: int | None = None,
+        now_ts_ms: int | None = None,
+    ) -> int:
+        ts = now_ms() if now_ts_ms is None else int(now_ts_ms)
+        eff_term_days = max(
+            1,
+            int(
+                VAULT_REQUEST_TERMINAL_RETENTION_DAYS
+                if terminal_retention_days is None
+                else terminal_retention_days
+            ),
+        )
+        eff_app_days = max(
+            1,
+            int(
+                VAULT_REQUEST_APPROVED_RETENTION_DAYS
+                if approved_retention_days is None
+                else approved_retention_days
+            ),
+        )
+        eff_max = max(
+            1,
+            int(
+                VAULT_REQUEST_MAX_TERMINAL_ROWS
+                if max_terminal_rows is None
+                else max_terminal_rows
+            ),
+        )
+        term_cutoff = ts - eff_term_days * 86_400 * 1000
+        approved_cutoff = ts - eff_app_days * 86_400 * 1000
+        deleted = 0
+        # Prune expired requests whose expiry or decision is older than retention cutoff
+        cur_exp = conn.execute(
+            """DELETE FROM vault_access_requests
+               WHERE status = 'expired'
+                 AND MIN(COALESCE(decided_at, created_at), COALESCE(expires_at, created_at)) < ?""",
+            (term_cutoff,),
+        )
+        deleted += max(0, cur_exp.rowcount)
+        # Prune denied / used terminal requests older than retention cutoff
+        cur_term = conn.execute(
+            """DELETE FROM vault_access_requests
+               WHERE status IN ('denied', 'used')
+                 AND COALESCE(decided_at, created_at) < ?""",
+            (term_cutoff,),
+        )
+        deleted += max(0, cur_term.rowcount)
+        # Prune old approved requests (ephemeral RAM deliveries expire in minutes; permanent log is in vault_audit)
+        cur_app = conn.execute(
+            """DELETE FROM vault_access_requests
+               WHERE status = 'approved'
+                 AND COALESCE(decided_at, created_at) < ?""",
+            (approved_cutoff,),
+        )
+        deleted += max(0, cur_app.rowcount)
+        # Bound total retained terminal rows so request floods cannot grow SQLite unboundedly
+        cur_cap = conn.execute(
+            """DELETE FROM vault_access_requests
+               WHERE id IN (
+                   SELECT id FROM vault_access_requests
+                   WHERE status NOT IN ('pending', 'awaiting_chat_confirmation')
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT -1 OFFSET ?
+               )""",
+            (eff_max,),
+        )
+        deleted += max(0, cur_cap.rowcount)
+        return deleted
+
+    def prune_access_requests(
+        self,
+        *,
+        terminal_retention_days: int | None = None,
+        approved_retention_days: int | None = None,
+        max_terminal_rows: int | None = None,
+        now_ts_ms: int | None = None,
+    ) -> int:
+        """Delete old terminal `vault_access_requests` rows while never touching active pending requests."""
+        eff_term_days = (
+            VAULT_REQUEST_TERMINAL_RETENTION_DAYS
+            if terminal_retention_days is None
+            else terminal_retention_days
+        )
+        eff_app_days = (
+            VAULT_REQUEST_APPROVED_RETENTION_DAYS
+            if approved_retention_days is None
+            else approved_retention_days
+        )
+        eff_max = VAULT_REQUEST_MAX_TERMINAL_ROWS if max_terminal_rows is None else max_terminal_rows
+        with self._tx(True) as conn:
+            deleted = self._prune_access_requests_in_tx(
+                conn,
+                terminal_retention_days=eff_term_days,
+                approved_retention_days=eff_app_days,
+                max_terminal_rows=eff_max,
+                now_ts_ms=now_ts_ms,
+            )
+        with self._retention_lock:
+            self._req_writes_since_prune = 0
+            self._last_req_prune_mono = time.monotonic()
+        return deleted
+
     def _audit(
+        self,
         conn: sqlite3.Connection,
         record_id: str | None,
         action: str,
@@ -711,6 +978,13 @@ class VaultStore:
                VALUES (?, ?, ?, ?, ?, ?)""",
             (new_ulid("va_"), record_id, action, actor, detail[:500], ts),
         )
+        if self._should_prune_audit():
+            self._prune_audit_log_in_tx(
+                conn,
+                max_rows=VAULT_AUDIT_MAX_ROWS,
+                retention_days=VAULT_AUDIT_RETENTION_DAYS,
+                now_ts_ms=ts,
+            )
 
     def record_audit(self, record_id: str | None, action: str, actor: str, detail: str) -> None:
         with self._tx(True) as conn:
@@ -2406,6 +2680,7 @@ class VaultStore:
         self, record_id: str, *, actor: str = "owner", hub_store: HubStore | None = None
     ) -> dict[str, Any]:
         now = now_ms()
+        blobs_to_wipe: list[Path] = []
         with self._tx(True) as conn:
             row = conn.execute(
                 "SELECT id, label FROM vault_records WHERE id=? AND deleted=0", (record_id,)
@@ -2417,8 +2692,11 @@ class VaultStore:
                 (record_id,),
             ).fetchall()
             for a in atts:
-                blob = self.vault_dir / a["blob_relpath"]
-                secure_wipe_file(blob)
+                with suppress(PermissionError, ValueError):
+                    blob_path, _ = self._validate_blob_relpath(
+                        str(a["blob_relpath"]), allow_leaf_symlink=True
+                    )
+                    blobs_to_wipe.append(blob_path)
             conn.execute(
                 "UPDATE vault_attachments SET deleted=1, deleted_at=?, updated_at=? WHERE record_id=? AND deleted=0",
                 (now, now, record_id),
@@ -2431,6 +2709,10 @@ class VaultStore:
                 (now, record_id),
             )
             self._audit(conn, record_id, "delete", actor, f"Deleted {row['label']}", now)
+        # Wipe ciphertext blobs strictly AFTER SQLite COMMIT succeeds so rollback/lock errors
+        # cannot destroy ciphertext while leaving the DB row active.
+        for blob in blobs_to_wipe:
+            secure_wipe_file(blob)
         if hub_store is not None:
             hub_store.revoke_vault_receipts([record_id])
         return {"id": record_id, "deleted": True}
@@ -2438,6 +2720,144 @@ class VaultStore:
     # ------------------------------------------------------------------
     # Encrypted Binary Document Attachments (营业执照 / 身份证 / 护照扫描件)
     # ------------------------------------------------------------------
+    def _validate_blob_relpath(
+        self,
+        blob_relpath: str,
+        *,
+        allow_leaf_symlink: bool = False,
+    ) -> tuple[Path, tuple[str, ...]]:
+        """Validate `blob_relpath` resolves strictly inside `self.blobs_dir` with no traversal or symlinks."""
+        raw = str(blob_relpath or "").strip()
+        if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/") or Path(raw).is_absolute():
+            raise PermissionError(f"Invalid attachment blob_relpath (must be relative under blobs/): {raw!r}")
+        parts = tuple(raw.split("/"))
+        if len(parts) < 2 or parts[0] != "blobs" or any(p in {"", ".", ".."} for p in parts):
+            raise PermissionError(f"Invalid attachment blob_relpath (must stay inside blobs/): {raw!r}")
+        if self.blobs_dir.is_symlink():
+            raise PermissionError("Vault blobs directory must not be a symlink")
+
+        rel_parts = parts[1:]
+        cur = self.blobs_dir
+        for part in rel_parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PermissionError(f"Attachment blob directory component must not be a symlink: {raw!r}")
+        leaf = cur / rel_parts[-1]
+        if not allow_leaf_symlink and leaf.is_symlink():
+            raise PermissionError(f"Attachment blob must not be a symlink: {raw!r}")
+
+        blobs_real = Path(os.path.realpath(str(self.blobs_dir)))
+        parent_real = Path(os.path.realpath(str(leaf.parent)))
+        if parent_real != blobs_real and blobs_real not in parent_real.parents:
+            raise PermissionError(f"Attachment blob parent escapes Vault blobs directory: {raw!r}")
+        if not allow_leaf_symlink:
+            target_real = Path(os.path.realpath(str(leaf)))
+            if target_real == blobs_real or blobs_real not in target_real.parents:
+                raise PermissionError(f"Attachment blob path escapes Vault blobs directory: {raw!r}")
+        return leaf, rel_parts
+
+    def _read_blob_bytes_safe(
+        self,
+        blob_relpath: str,
+        *,
+        attachment_id: str,
+        max_ciphertext_bytes: int = MAX_ATTACHMENT_BLOB_BYTES,
+    ) -> bytearray:
+        """Open and read an encrypted attachment blob with O_NOFOLLOW/O_NONBLOCK, S_ISREG, and strict byte cap."""
+        blob_path, rel_parts = self._validate_blob_relpath(blob_relpath, allow_leaf_symlink=False)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        odir = getattr(os, "O_DIRECTORY", 0)
+        symlink_errnos = {errno.ELOOP}
+        if hasattr(errno, "EMLINK"):
+            symlink_errnos.add(errno.EMLINK)
+
+        fd: int | None = None
+        cur_dfd: int | None = None
+        try:
+            if os.open in os.supports_dir_fd:
+                try:
+                    cur_dfd = os.open(str(self.blobs_dir), os.O_RDONLY | nofollow | odir)
+                except FileNotFoundError:
+                    raise KeyError(f"Vault attachment blob missing: {attachment_id}") from None
+                except OSError as exc:
+                    if exc.errno in symlink_errnos or exc.errno == errno.ENOTDIR:
+                        raise PermissionError("Vault blobs directory must be a real directory") from None
+                    raise
+                for part in rel_parts[:-1]:
+                    try:
+                        next_dfd = os.open(part, os.O_RDONLY | nofollow | odir, dir_fd=cur_dfd)
+                    except FileNotFoundError:
+                        raise KeyError(f"Vault attachment blob missing: {attachment_id}") from None
+                    except OSError as exc:
+                        if exc.errno in symlink_errnos or exc.errno == errno.ENOTDIR:
+                            raise PermissionError(
+                                f"Vault attachment blob parent must not be a symlink: {attachment_id}"
+                            ) from None
+                        raise
+                    os.close(cur_dfd)
+                    cur_dfd = next_dfd
+                try:
+                    fd = os.open(rel_parts[-1], os.O_RDONLY | nofollow | nonblock, dir_fd=cur_dfd)
+                except FileNotFoundError:
+                    raise KeyError(f"Vault attachment blob missing: {attachment_id}") from None
+                except OSError as exc:
+                    if exc.errno in symlink_errnos:
+                        raise PermissionError(
+                            f"Vault attachment blob must not be a symlink: {attachment_id}"
+                        ) from None
+                    if exc.errno == errno.EISDIR:
+                        raise PermissionError(
+                            f"Vault attachment blob must be a regular file: {attachment_id}"
+                        ) from None
+                    raise
+            else:
+                try:
+                    fd = os.open(str(blob_path), os.O_RDONLY | nofollow | nonblock)
+                except FileNotFoundError:
+                    raise KeyError(f"Vault attachment blob missing: {attachment_id}") from None
+                except OSError as exc:
+                    if exc.errno in symlink_errnos:
+                        raise PermissionError(
+                            f"Vault attachment blob must not be a symlink: {attachment_id}"
+                        ) from None
+                    if exc.errno == errno.EISDIR:
+                        raise PermissionError(
+                            f"Vault attachment blob must be a regular file: {attachment_id}"
+                        ) from None
+                    raise
+
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(
+                    f"Vault attachment blob must be a regular file: {attachment_id}"
+                )
+            if st.st_size > max_ciphertext_bytes:
+                raise ValueError(
+                    f"Vault attachment blob exceeds maximum allowed size "
+                    f"({st.st_size} > {max_ciphertext_bytes} bytes)"
+                )
+
+            buf = bytearray()
+            chunk_size = 256 * 1024
+            while True:
+                chunk = os.read(fd, chunk_size)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > max_ciphertext_bytes:
+                    buf.clear()
+                    raise ValueError(
+                        f"Vault attachment blob exceeds maximum allowed size ({max_ciphertext_bytes} bytes)"
+                    )
+                buf.extend(chunk)
+            return buf
+        finally:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+            if cur_dfd is not None:
+                with suppress(OSError):
+                    os.close(cur_dfd)
     def _atomic_write_blob(self, blob_path: Path, ciphertext: bytes) -> None:
         if blob_path.parent.is_symlink():
             raise PermissionError("Vault blobs directory must not be a symlink")
@@ -2678,11 +3098,13 @@ class VaultStore:
         *,
         actor: str = "owner",
     ) -> dict[str, Any]:
-        """Soft-delete one attachment row, physically wipe its `.enc` blob, and record audit."""
+        """Soft-delete one attachment row, physically wipe its `.enc` blob post-commit, and record audit."""
         aid = (attachment_id or "").strip()
         if not aid:
             raise KeyError("attachment_id is required")
         now = now_ms()
+        blob_to_wipe: Path | None = None
+        record_id: str
         with self._tx(True) as conn:
             row = conn.execute(
                 "SELECT id, record_id, filename, blob_relpath FROM vault_attachments WHERE id=? AND deleted=0",
@@ -2690,26 +3112,32 @@ class VaultStore:
             ).fetchone()
             if row is None:
                 raise KeyError(f"Vault attachment not found: {aid}")
-            blob_path = self.vault_dir / str(row["blob_relpath"])
-            secure_wipe_file(blob_path)
+            record_id = str(row["record_id"])
+            with suppress(PermissionError, ValueError):
+                blob_to_wipe, _ = self._validate_blob_relpath(
+                    str(row["blob_relpath"]), allow_leaf_symlink=True
+                )
             conn.execute(
                 "UPDATE vault_attachments SET deleted=1, deleted_at=?, updated_at=? WHERE id=?",
                 (now, now, aid),
             )
             self._audit(
                 conn,
-                str(row["record_id"]),
+                record_id,
                 "delete_att",
                 actor,
                 f"Deleted encrypted attachment {aid} ({row['filename']})",
                 now,
             )
-            return {
-                "id": aid,
-                "attachment_id": aid,
-                "record_id": str(row["record_id"]),
-                "deleted": True,
-            }
+        # Wipe encrypted blob strictly AFTER SQLite COMMIT succeeds.
+        if blob_to_wipe is not None:
+            secure_wipe_file(blob_to_wipe)
+        return {
+            "id": aid,
+            "attachment_id": aid,
+            "record_id": record_id,
+            "deleted": True,
+        }
 
     def get_attachment_bytes(
         self,
@@ -2718,10 +3146,9 @@ class VaultStore:
         *,
         actor: str = "owner",
     ) -> tuple[dict[str, Any], bytes]:
-        """Decrypt and return `(metadata, raw_bytes)` for a vault attachment."""
+        """Decrypt and return `(metadata, raw_bytes)` for a vault attachment without holding a DB write lock."""
         key = self.unlock_key(passphrase)
-        now = now_ms()
-        with self._tx(True) as conn:
+        with self._tx(False) as conn:
             row = conn.execute(
                 """SELECT a.* FROM vault_attachments a
                    JOIN vault_records r ON r.id = a.record_id
@@ -2730,18 +3157,27 @@ class VaultStore:
             ).fetchone()
             if row is None:
                 raise KeyError(f"Vault attachment not found: {attachment_id}")
-            blob_path = self.vault_dir / row["blob_relpath"]
-            if not blob_path.is_file():
-                raise KeyError(f"Vault attachment blob missing: {attachment_id}")
-            ciphertext = blob_path.read_bytes()
-            nonce = base64.b64decode(row["nonce_b64"].encode("ascii"))
+            row_data = dict(row)
+            att_meta = self._att_dict(row)
+
+        # Perform blob containment checks, bounded O_NOFOLLOW read, and AES-GCM decrypt OUTSIDE
+        # any SQLite transaction so vault.sqlite3's exclusive write lock is never held during I/O.
+        ciphertext = self._read_blob_bytes_safe(
+            str(row_data["blob_relpath"]),
+            attachment_id=attachment_id,
+            max_ciphertext_bytes=MAX_ATTACHMENT_BLOB_BYTES,
+        )
+        try:
+            nonce = base64.b64decode(str(row_data["nonce_b64"]).encode("ascii"))
             aad_candidates = [
-                f"{row['id']}:{row['record_id']}".encode(),
-                f"{row['id']}:{row['record_id']}:{row['filename']}".encode(),
+                f"{row_data['id']}:{row_data['record_id']}".encode(),
+                f"{row_data['id']}:{row_data['record_id']}:{row_data['filename']}".encode(),
             ]
-            legacy_fname = dict(row).get("aad_legacy_filename")
-            if legacy_fname and str(legacy_fname) != str(row["filename"]):
-                aad_candidates.append(f"{row['id']}:{row['record_id']}:{legacy_fname}".encode())
+            legacy_fname = row_data.get("aad_legacy_filename")
+            if legacy_fname and str(legacy_fname) != str(row_data["filename"]):
+                aad_candidates.append(
+                    f"{row_data['id']}:{row_data['record_id']}:{legacy_fname}".encode()
+                )
             raw: bytes | None = None
             for aad in aad_candidates:
                 try:
@@ -2749,17 +3185,27 @@ class VaultStore:
                     break
                 except InvalidTag:
                     continue
-            if raw is None:
-                raise VaultAuthError("Attachment authentication failed")
+        finally:
+            ciphertext.clear()
+            del ciphertext
+        if raw is None:
+            raise VaultAuthError("Attachment authentication failed")
+        if len(raw) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"Decrypted attachment exceeds maximum allowed size ({len(raw)} > {MAX_ATTACHMENT_BYTES} bytes)"
+            )
+
+        now = now_ms()
+        with self._tx(True) as conn:
             self._audit(
                 conn,
-                row["record_id"],
+                row_data["record_id"],
                 "download_att",
                 actor,
-                f"Decrypted attachment {row['filename']}",
+                f"Decrypted attachment {row_data['filename']}",
                 now,
             )
-            return self._att_dict(row), raw
+        return att_meta, raw
 
     def copy_attachment_to_clipboard(
         self,
@@ -3017,16 +3463,20 @@ class VaultStore:
                     stream.close()
 
         exec_argv = [resolved_executable or command[0], *command[1:]]
-        child_env = {**os.environ, **injected}
+        child_env = build_sanitized_exec_env(injected)
+        use_pg = os.name == "posix"
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
+        popen_kwargs: dict[str, Any] = {
+            "env": child_env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if use_pg:
+            popen_kwargs["start_new_session"] = True
         try:
-            proc = subprocess.Popen(
-                exec_argv,
-                env=child_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            proc = subprocess.Popen(exec_argv, **popen_kwargs)
         except OSError as exc:
             safe_err = redact_secrets(str(exc), needles)
             raise OSError(f"Vault blind_exec failed to launch `{cmd_bin}`: {safe_err}") from None
@@ -3045,16 +3495,23 @@ class VaultStore:
         deadline = time.monotonic() + eff_timeout
         try:
             proc.wait(timeout=eff_timeout)
+            # Reap/terminate any escaped background grandchildren in the child's process group
+            # so no descendant can stay alive holding decrypted Vault secrets in its env.
+            if use_pg and hasattr(os, "killpg"):
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
         except subprocess.TimeoutExpired:
-            with suppress(Exception):
-                proc.kill()
-            with suppress(Exception):
-                proc.wait(timeout=5.0)
+            _terminate_process_group(proc, use_process_group=use_pg)
             t_out.join(timeout=1.0)
             t_err.join(timeout=1.0)
             raise TimeoutError(
                 f"Vault blind_exec command `{cmd_bin}` timed out after {eff_timeout:.0f}s"
             ) from None
+        except BaseException:
+            _terminate_process_group(proc, use_process_group=use_pg)
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+            raise
         rem_wait = max(0.5, deadline - time.monotonic())
         t_out.join(timeout=rem_wait)
         t_err.join(timeout=rem_wait)

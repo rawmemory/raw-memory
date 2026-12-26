@@ -188,6 +188,15 @@ class VaultApprovalBroker:
 
     def _expire_stale_db_requests(self) -> None:
         now = now_ms()
+        should_prune = self.vault._should_prune_access_requests()
+        if not should_prune:
+            with self.vault._tx(False) as ro_conn:
+                has_expired = ro_conn.execute(
+                    "SELECT 1 FROM vault_access_requests WHERE status IN ('pending', 'awaiting_chat_confirmation') AND expires_at <= ? LIMIT 1",
+                    (now,),
+                ).fetchone()
+            if has_expired is None:
+                return
         with self.vault._tx(True) as conn:
             expired_rows = conn.execute(
                 "SELECT id FROM vault_access_requests WHERE status IN ('pending', 'awaiting_chat_confirmation') AND expires_at <= ?",
@@ -198,6 +207,8 @@ class VaultApprovalBroker:
                     "UPDATE vault_access_requests SET status='expired', decided_at=? WHERE status IN ('pending', 'awaiting_chat_confirmation') AND expires_at <= ?",
                     (now, now),
                 )
+            if should_prune:
+                self.vault._prune_access_requests_in_tx(conn, now_ts_ms=now)
         if expired_rows:
             with self._pending_cond:
                 for row in expired_rows:
@@ -788,6 +799,8 @@ class VaultApprovalBroker:
                 f"Requested {mode} status={initial_status} fields={clean_fields or list(clean_env.keys())} target={clean_origin or '-'} purpose={clean_purpose[:160]}",
                 now,
             )
+            if self.vault._should_prune_access_requests(write_increment=1):
+                self.vault._prune_access_requests_in_tx(conn, now_ts_ms=now)
 
         with self._pending_cond:
             self._waiters[req_id] = threading.Event()
