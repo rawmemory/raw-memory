@@ -1064,10 +1064,17 @@ def build_dream_router(store: HubStore) -> APIRouter:
 
                 with pulse_ro["lock"]:
                     if pulse_ro["inode"] is None or pulse_ro["inode"] == expected_inode:
+                        changed = (
+                            pulse_ro["links_count"] != exact_cnt
+                            or int(pulse_ro["links_max_rowid"] or 0) != snap_max_rid
+                        )
                         pulse_ro["links_inode"] = expected_inode
                         pulse_ro["links_count"] = exact_cnt
                         pulse_ro["links_max_rowid"] = snap_max_rid
                         pulse_ro["links_reconciled_at"] = time.monotonic()
+                        if changed:
+                            pulse_ro["cache_key"] = None
+                            pulse_ro["cache_data"] = None
             except (OSError, sqlite3.Error):
                 pass
             finally:
