@@ -689,6 +689,85 @@ def _validate_activitywatch_base_url(
     return normalized, False
 
 
+class _AllowlistedActivityWatchRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS-only redirects strictly within explicitly allowlisted ActivityWatch hosts."""
+
+    def __init__(self, allowed_hosts: frozenset[str]) -> None:
+        super().__init__()
+        self._allowed_hosts = allowed_hosts
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if any(ch in resolved for ch in "\r\n\x00"):
+            raise urllib.error.HTTPError(
+                resolved, code, "Refusing malformed ActivityWatch redirect", headers, fp
+            )
+        parsed = urllib.parse.urlsplit(resolved)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if (
+            parsed.scheme.lower() != "https"
+            or not host
+            or parsed.username
+            or parsed.password
+            or is_loopback_url(resolved)
+            or host not in self._allowed_hosts
+        ):
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                "Refusing ActivityWatch redirect outside HTTPS allowlist",
+                headers,
+                fp,
+            )
+        try:
+            new_port = parsed.port or 443
+        except ValueError as exc:
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                "Refusing malformed ActivityWatch redirect port",
+                headers,
+                fp,
+            ) from exc
+        orig = urllib.parse.urlsplit(req.full_url)
+        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
+        has_auth = any(k.lower() == "authorization" for k, _ in req.header_items())
+        if has_auth and (
+            (orig.hostname or "").strip().lower().rstrip("."),
+            orig_port,
+        ) != (host, new_port):
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                "Refusing cross-origin Authorization redirect",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_activitywatch_url(
+    req_or_url: str | urllib.request.Request,
+    *,
+    timeout: float,
+    is_loopback: bool,
+    allowed_hosts: Iterable[str] | None = None,
+) -> Any:
+    if is_loopback:
+        return open_loopback_aware(req_or_url, timeout=timeout, loopback_only=True)
+    allowlist = _parse_allowed_activitywatch_hosts(allowed_hosts)
+    opener = urllib.request.build_opener(_AllowlistedActivityWatchRedirectHandler(allowlist))
+    return opener.open(req_or_url, timeout=timeout)
+
+
 def fetch_activitywatch_window_samples(
     *,
     base_url: str = "http://127.0.0.1:5600",
@@ -703,7 +782,9 @@ def fetch_activitywatch_window_samples(
     eff_limit = max(1, int(limit))
     eff_max_bytes = max(1, int(max_response_bytes))
     req = urllib.request.Request(f"{base}/api/0/buckets/", method="GET")
-    with open_loopback_aware(req, timeout=timeout, loopback_only=is_loopback) as resp:
+    with _open_activitywatch_url(
+        req, timeout=timeout, is_loopback=is_loopback, allowed_hosts=allowed_hosts
+    ) as resp:
         buckets = json.loads(
             read_bounded_response(resp, max_bytes=eff_max_bytes).decode("utf-8")
         )
@@ -715,6 +796,7 @@ def fetch_activitywatch_window_samples(
         for bid, meta in buckets.items()
         if isinstance(bid, str)
         and bid.strip()
+        and bid.strip() not in {".", ".."}
         and isinstance(meta, dict)
         and (meta.get("type") == "currentwindow" or bid.startswith("aw-watcher-window"))
     ]
@@ -727,7 +809,9 @@ def fetch_activitywatch_window_samples(
                 since_ms / 1000.0, tz=datetime.UTC
             ).isoformat()
             url += f"&start={urllib.parse.quote(iso, safe='')}"
-        with open_loopback_aware(url, timeout=timeout, loopback_only=is_loopback) as resp:
+        with _open_activitywatch_url(
+            url, timeout=timeout, is_loopback=is_loopback, allowed_hosts=allowed_hosts
+        ) as resp:
             events = json.loads(
                 read_bounded_response(resp, max_bytes=eff_max_bytes).decode("utf-8")
             )
@@ -1010,8 +1094,11 @@ class WindowFocusCollector:
                 self.activitywatch_url,
                 allowed_hosts=self._allowed_activitywatch_hosts,
             )
-            with open_loopback_aware(
-                f"{base}/api/0/info", timeout=1.0, loopback_only=is_loopback
+            with _open_activitywatch_url(
+                f"{base}/api/0/info",
+                timeout=1.0,
+                is_loopback=is_loopback,
+                allowed_hosts=self._allowed_activitywatch_hosts,
             ) as r:
                 return r.status == 200
         except (OSError, urllib.error.URLError, ValueError):

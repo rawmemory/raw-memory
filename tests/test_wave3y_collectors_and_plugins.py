@@ -32,7 +32,9 @@ from typing import Any
 import pytest
 
 from context_collectors import browser as browser_mod
+from context_collectors import clipcontext as clip_mod
 from context_collectors import runtime as runtime_mod
+from context_collectors import window as window_mod
 from context_collectors.ai_chat import collector as ai_collector_mod
 from context_collectors.ai_chat.collector import (
     DEFAULT_CHECKPOINT_GC_BATCH_SIZE,
@@ -916,6 +918,166 @@ def test_clipcontext_manifest_checkpoint_rolling_window_bounds_growth_without_fa
         assert len(store.list_raw(sources=["clipboard"], limit=50)) == 23
 
 
+def test_clipcontext_frozen_prefix_prevents_thrashing_duplicate_proposals_and_missed_withdrawals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifier P1 regression: >max_checkpoint_chunks must NOT thrash, re-emit, re-propose, or miss withdrawals."""
+    raw_dir = tmp_path / "Raw"
+    chunks_dir = raw_dir / "chunks"
+    chunks_dir.mkdir(parents=True)
+    manifest_path = raw_dir / "manifest.json"
+    base_ts = int(time.time() * 1000) - 3_600_000
+
+    def _write_manifest(rev: int, chunk_items_map: dict[str, list[dict[str, Any]]]) -> None:
+        entries: list[dict[str, Any]] = []
+        total = 0
+        for name, items in chunk_items_map.items():
+            raw = b"".join(json.dumps(it).encode("utf-8") + b"\n" for it in items)
+            p = chunks_dir / name
+            if not p.exists() or p.read_bytes() != raw:
+                p.write_bytes(raw)
+            entries.append(
+                {
+                    "file": f"chunks/{name}",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "itemCount": len(items),
+                }
+            )
+            total += len(items)
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "deviceID": "mac-w3y-thrash",
+                    "archiveID": "arch-w3y-thrash",
+                    "revision": rev,
+                    "itemCount": total,
+                    "chunks": entries,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _mk(item_id: str, text: str) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "firstCopiedAt": base_ts,
+            "contents": [{"type": "public.utf8-plain-text", "text": text}],
+        }
+
+    # Treat `sec-0` as an intercepted API-key item (without embedding any static secret literal).
+    monkeypatch.setattr(clip_mod, "_item_contains_api_key", lambda item: item.get("id") == "sec-0")
+    proposed_ids: list[str] = []
+
+    with closing(HubStore(tmp_path / "hub_clip_thrash")) as store:
+        sink = DirectHubSink(store)
+        cps = HubCheckpointStore(store)
+        col = ClipContextCollector(
+            snapshot_path=tmp_path / "missing_snapshot.json",
+            raw_manifest_path=manifest_path,
+            check_producer_health=False,
+            max_checkpoint_chunks=4,
+            api_key_proposer=lambda payload: {"ok": True},
+        )
+
+        def _spy_divert(item: dict[str, Any], *, device_id: str, sink: Any) -> clip_mod.DiversionOutcome:
+            proposed_ids.append(str(item["id"]))
+            return clip_mod.DiversionOutcome(True, [{"ok": True}], proposal_delivered=True)
+
+        monkeypatch.setattr(col, "inspect_and_divert_item", _spy_divert)
+
+        emitted_batches: list[list[str]] = []
+        orig_emit_batch = sink.emit_batch
+
+        def _spy_emit_batch(collector: str, events: list[RawEventIn]) -> dict[str, int]:
+            emitted_batches.append([ev.provenance.source_id for ev in events])
+            return orig_emit_batch(collector, events)
+
+        monkeypatch.setattr(sink, "emit_batch", _spy_emit_batch)
+
+        # Rev 1: 6 chunks c0..c5 (c0 has intercepted secret `sec-0` + normal `clip-0`).
+        chunks = {
+            "c0.jsonl": [_mk("sec-0", "synthetic-intercepted"), _mk("clip-0", "zero")],
+            "c1.jsonl": [_mk("clip-1", "one")],
+            "c2.jsonl": [_mk("clip-2", "two")],
+            "c3.jsonl": [_mk("clip-3", "three")],
+            "c4.jsonl": [_mk("clip-4", "four")],
+            "c5.jsonl": [_mk("clip-5", "five")],
+        }
+        _write_manifest(1, chunks)
+        r1 = run_collector(col, sink, cps)
+        assert r1.status == "ok"
+        assert r1.created == 6
+        assert proposed_ids == ["sec-0"]
+
+        cp1 = cps.get(col.name, f"manifest:{manifest_path}")
+        assert cp1 is not None
+        assert list(cp1["cursor"]["chunk_hashes"].keys()) == ["c2.jsonl", "c3.jsonl", "c4.jsonl", "c5.jsonl"]
+        assert cp1["cursor"]["frozen_prefix_count"] == 2
+        assert cp1["cursor"]["frozen_prefix_item_count"] == 3
+        assert cp1["cursor"]["intercepted_ids"] == ["sec-0"]
+
+        # Rev 2: modify ONLY c5 -> frozen prefix [c0, c1] MUST NOT be re-emitted or re-proposed,
+        # and active tail [c2, c3, c4, c5] MUST NOT be evicted!
+        emitted_batches.clear()
+        chunks = {**chunks, "c5.jsonl": [_mk("clip-5", "five"), _mk("clip-5b", "five-b")]}
+        _write_manifest(2, chunks)
+        r2 = run_collector(col, sink, cps)
+        assert r2.status == "ok"
+        assert r2.created == 1
+        assert len(emitted_batches) == 1  # ONLY c5 emitted, NEVER c0/c1!
+        assert proposed_ids == ["sec-0"]  # ZERO duplicate Vault secret proposals!
+        cp2 = cps.get(col.name, f"manifest:{manifest_path}")
+        assert cp2 is not None
+        assert list(cp2["cursor"]["chunk_hashes"].keys()) == ["c2.jsonl", "c3.jsonl", "c4.jsonl", "c5.jsonl"]
+
+        # Rev 3: delete `clip-2` from recent chunk c2 -> MUST withdraw cleanly (no missed withdrawal!)
+        emitted_batches.clear()
+        chunks = {**chunks, "c2.jsonl": [_mk("clip-2b", "two-replacement")]}
+        _write_manifest(3, chunks)
+        r3 = run_collector(col, sink, cps)
+        assert r3.status == "ok"
+        assert r3.revoked == 1
+        assert r3.created == 1
+        assert len(emitted_batches) == 1  # ONLY c2 emitted
+        assert proposed_ids == ["sec-0"]
+
+        # Rev 4: modify ONLY c5 again -> still 1 batch, 0 duplicate proposals, 0 ping-pong!
+        emitted_batches.clear()
+        chunks = {**chunks, "c5.jsonl": [_mk("clip-5", "five"), _mk("clip-5b", "five-b"), _mk("clip-5c", "five-c")]}
+        _write_manifest(4, chunks)
+        r4 = run_collector(col, sink, cps)
+        assert r4.status == "ok"
+        assert r4.created == 1
+        assert r4.revoked == 0
+        assert len(emitted_batches) == 1
+        assert proposed_ids == ["sec-0"]
+
+        # Rev 5: append c6 so c2 ages smoothly into frozen_prefix_count=3 -> 0 false withdrawals!
+        emitted_batches.clear()
+        chunks = {**chunks, "c6.jsonl": [_mk("clip-6", "six")]}
+        _write_manifest(5, chunks)
+        r5 = run_collector(col, sink, cps)
+        assert r5.status == "ok"
+        assert r5.created == 1
+        assert r5.revoked == 0
+        assert len(emitted_batches) == 1
+        assert proposed_ids == ["sec-0"]
+        cp5 = cps.get(col.name, f"manifest:{manifest_path}")
+        assert cp5 is not None
+        assert cp5["cursor"]["frozen_prefix_count"] == 3
+        assert list(cp5["cursor"]["chunk_hashes"].keys()) == ["c3.jsonl", "c4.jsonl", "c5.jsonl", "c6.jsonl"]
+        assert cp5["cursor"]["intercepted_ids"] == ["sec-0"]
+
+        # Rev 6: even if c0 mutates forcing a frozen-prefix fallback rescan, `sec-0` is STILL not re-proposed!
+        chunks = {**chunks, "c0.jsonl": [_mk("sec-0", "synthetic-intercepted"), _mk("clip-0", "zero"), _mk("clip-0b", "zero-b")]}
+        _write_manifest(6, chunks)
+        r6 = run_collector(col, sink, cps)
+        assert r6.status == "ok"
+        assert r6.created == 1
+        assert proposed_ids == ["sec-0"]
+
+
 # ===========================================================================
 # 4. P1-3: Browser DB Disk/Size Guard & ActivityWatch SSRF/Encoding/Read Caps
 # ===========================================================================
@@ -1033,7 +1195,28 @@ def test_activitywatch_ssrf_guard_bid_percent_encoding_and_bounded_http_read(
             timeout=1.0,
         )
 
-    # 2. Real loopback server verifies bucket ID percent-encoding AND bounded HTTP reads!
+    # Remote allowlisted ActivityWatch redirects MUST stay on HTTPS + allowlisted host only!
+    aw_redir = window_mod._AllowlistedActivityWatchRedirectHandler(
+        frozenset({"aw.trusted.example"})
+    )
+    remote_req = urllib.request.Request("https://aw.trusted.example/api/0/buckets/")
+    for bad_target in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8765/api/v2/health",
+        "https://127.0.0.1:8765/api/v2/health",
+        "http://aw.trusted.example/api/0/buckets/",
+        "https://evil.example.org/steal",
+        "file:///etc/passwd",
+        "https://aw.trusted.example:99999/badport",
+    ):
+        with pytest.raises(urllib.error.HTTPError):
+            aw_redir.redirect_request(remote_req, None, 302, "Found", {}, bad_target)
+    ok_redir = aw_redir.redirect_request(
+        remote_req, None, 302, "Found", {}, "https://aw.trusted.example/api/0/buckets/?v=2"
+    )
+    assert ok_redir is not None and ok_redir.full_url.startswith("https://aw.trusted.example/")
+
+    # 2. Real loopback server verifies bucket ID percent-encoding, dot-segment rejection, AND bounded HTTP reads!
     seen_paths: list[str] = []
     mode = {"oversized_events": False, "oversized_buckets": False}
     tricky_bid = "aw-watcher-window_../../admin?evil=1#frag"
@@ -1049,7 +1232,13 @@ def test_activitywatch_ssrf_guard_bid_percent_encoding_and_bounded_http_read(
                 if mode["oversized_buckets"]:
                     body = b'{"pad":"' + (b"B" * 200_000) + b'"}'
                 else:
-                    body = json.dumps({tricky_bid: {"type": "currentwindow"}}).encode("utf-8")
+                    body = json.dumps(
+                        {
+                            tricky_bid: {"type": "currentwindow"},
+                            "..": {"type": "currentwindow"},
+                            ".": {"type": "currentwindow"},
+                        }
+                    ).encode("utf-8")
             elif self.path.startswith(f"/api/0/buckets/{encoded_bid}/events"):
                 if mode["oversized_events"]:
                     body = b'[{"data":{"app":"X","title":"' + (b"E" * 200_000) + b'"}}]'
@@ -1086,6 +1275,7 @@ def test_activitywatch_ssrf_guard_bid_percent_encoding_and_bounded_http_read(
         assert samples[0].app_name == "Code"
         assert any(p.startswith(f"/api/0/buckets/{encoded_bid}/events?limit=500") for p in seen_paths)
         assert not any("evil=1" in p for p in seen_paths)
+        assert not any("/buckets/../" in p or "/buckets/./" in p for p in seen_paths)
 
         # Oversized /events response aborts cleanly under max_response_bytes
         mode["oversized_events"] = True
