@@ -235,7 +235,7 @@ const dom = new JSDOM(payload.html, {
     assert out["hasActsWrap"] is True
     assert out["createBtnLabel"] == "+ 记一条"
     assert out["pendingLabel"] == "待核对 14"
-    assert "本地 Markdown 记忆热目录" in out["zhProseText"]
+    assert "打开一条记忆，查看原始依据或直接编辑本地文件。" in out["zhProseText"]
     assert "Shared Markdown memory index" not in out["zhProseText"]
     assert "plan-d-shallow" not in out["zhProseText"]
     assert ".raw-memory-manifest.json" not in out["zhProseText"]

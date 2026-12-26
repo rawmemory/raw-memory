@@ -1360,6 +1360,7 @@ function renderOnboardingOverlay() {
     node.dataset.obAction===previousFocus && node.dataset.step===previous.dataset.step &&
     node.dataset.clientId===previous.dataset.clientId && node.dataset.tab===previous.dataset.tab &&
     node.dataset.permKey===previous.dataset.permKey && !node.disabled);
-  host.querySelector(".ob-body").scrollTop=position;
+  const body=host.querySelector(".ob-body");
+  if (body) body.scrollTop=position;
   if (!same || previous) (restored||heading)?.focus({preventScroll:true});
 }

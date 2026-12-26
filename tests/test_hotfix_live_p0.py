@@ -145,9 +145,10 @@ def test_ui_p0_1_mobile_memory_topbar_column_no_wrap() -> None:
         / "workbench_assets"
         / "workbench.css"
     ).read_text(encoding="utf-8")
-    media_m = re.search(r"@media\s*\(max-width:\s*720px\)\s*\{([\s\S]*?)\n\s*\}", css)
-    assert media_m, "Missing @media (max-width: 720px) mobile Memory topbar block"
-    block = media_m.group(1)
+    # Several independent views use this breakpoint. Inspect the memory rules.
+    blocks = re.findall(r"@media\s*\(max-width:\s*720px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", css)
+    block = next((section for section in blocks if ".mv2-header-inner" in section), None)
+    assert block, "Missing @media (max-width: 720px) mobile Memory topbar block"
 
     inner_m = re.search(r"\.mv2-header-inner\s*\{([^}]*)\}", block)
     assert inner_m, "Missing .mv2-header-inner rule inside @media (max-width: 720px)"

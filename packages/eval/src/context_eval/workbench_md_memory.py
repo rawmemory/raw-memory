@@ -19,7 +19,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from context_hub.evidence_visibility import has_private_evidence, ordinary_source
+from context_hub.evidence_visibility import (
+    _visible_evidence_ids,
+    has_private_evidence,
+    ordinary_source,
+)
 from context_hub.md_memory import (
     ARCHIVE_DIR,
     MEMORY_TOC_MAX_LINES,
@@ -44,6 +48,7 @@ class MdCardCreateIn(BaseModel):
     expires_at: str | None = Field(default=None, max_length=20)
     evidence_ids: list[str] = Field(default_factory=list)
     supersedes: str | None = Field(default=None, max_length=120)
+    expected_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class MdCardUpdateIn(BaseModel):
@@ -57,19 +62,19 @@ class MdCardUpdateIn(BaseModel):
     summary: str | None = Field(default=None, max_length=240)
     tags: list[str] | None = None
     expires_at: str | None = Field(default="__unset__", max_length=20)
-    expected_sha256: str | None = Field(default=None, max_length=128)
+    expected_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class MdCardArchiveIn(BaseModel):
     card_id_or_path: str = Field(..., min_length=1, max_length=240)
     status: Literal["archived", "retracted", "superseded"] = "archived"
     reason: str | None = Field(default=None, max_length=400)
-    expected_sha256: str | None = Field(default=None, max_length=128)
+    expected_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class MdCardDeleteIn(BaseModel):
     card_id_or_path: str = Field(..., min_length=1, max_length=240)
-    expected_sha256: str | None = Field(default=None, max_length=128)
+    expected_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class MdRevealIn(BaseModel):
@@ -91,7 +96,7 @@ def md_memory_dir_signature(root: Path) -> tuple[bool, int, int, int, int, int, 
     with contextlib.suppress(OSError):
         st = (mem_dir / ".raw-memory-manifest.json").lstat()
         man_m, man_s = int(st.st_mtime_ns), int(st.st_size)
-    for sub in ("user", "projects", "decisions"):
+    for sub in ("user", "projects", "decisions", ARCHIVE_DIR):
         sub_dir = mem_dir / sub
         if not sub_dir.is_dir() or sub_dir.is_symlink():
             continue
@@ -226,14 +231,17 @@ def _validate_iso_date_opt(value: str | None, *, allow_unset: bool = False) -> s
     return parsed.isoformat()
 
 
-def _resolve_evidence_summaries(store: HubStore, evidence_ids: list[str]) -> list[dict[str, Any]]:
+def _resolve_evidence_summaries(
+    store: HubStore, evidence_ids: list[str], *, expand: str | None = None,
+) -> list[dict[str, Any]]:
     if not evidence_ids:
         return []
     out: list[dict[str, Any]] = []
     with store._tx(False) as conn:
+        allowed = _visible_evidence_ids(conn, set(evidence_ids[:12]))
         for eid in evidence_ids[:12]:
             row = conn.execute(
-                "SELECT id, source, kind, actor, title, body_text, t_start, privacy_tier, project, deleted "
+                "SELECT id, source, kind, actor, title, body_text, body_blob_sha256, t_start, privacy_tier, project, deleted "
                 "FROM raw_events WHERE id = ?",
                 (eid,),
             ).fetchone()
@@ -246,12 +254,21 @@ def _resolve_evidence_summaries(store: HubStore, evidence_ids: list[str]) -> lis
             if is_deleted:
                 out.append({"id": str(row["id"]), "deleted": True})
                 continue
-            if not ordinary_source(src) or tier not in {"shareable", "redacted"}:
+            if eid not in allowed or not ordinary_source(src) or tier not in {"shareable", "redacted"}:
                 out.append({"id": str(row["id"]), "restricted": True})
                 continue
             safe_title, _ = redact_sensitive_text(str(row["title"] or ""))
-            safe_snip_full, _ = redact_sensitive_text(str(row["body_text"] or "")[:1024])
-            safe_snip = safe_snip_full[:280]
+            expanded = expand == eid
+            source = str(row["body_text"] or "")
+            if expanded and row["body_blob_sha256"]:
+                full = store.blobs.verify_blob_text(row["body_blob_sha256"])
+                if full is None:
+                    out.append({"id": eid, "missing": True})
+                    continue
+                source = full
+            limit = 12_000 if expanded else 280
+            safe_snip_full, _ = redact_sensitive_text(source[:limit + 1024])
+            safe_snip = safe_snip_full[:limit]
             out.append(
                 {
                     "id": str(row["id"]),
@@ -260,6 +277,9 @@ def _resolve_evidence_summaries(store: HubStore, evidence_ids: list[str]) -> lis
                     "actor": str(row["actor"] or ""),
                     "title": safe_title,
                     "snippet": safe_snip,
+                    "expanded": expanded,
+                    "truncated": bool((row["body_blob_sha256"] and not expanded)
+                                      or len(source) > limit + 1024 or len(safe_snip_full) > limit),
                     "t_start": row["t_start"],
                     "privacy_tier": tier,
                     "project": row["project"],
@@ -274,15 +294,17 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
     router = APIRouter(tags=["md-memory"])
     root_path = Path(root).expanduser()
 
-    def _store() -> MarkdownMemoryStore:
+    def _store(*, probe: bool = False) -> MarkdownMemoryStore:
         try:
+            if not probe and not is_markdown_memory_active(root_path):
+                raise HTTPException(status_code=409, detail="请先将现有记忆迁移到 Markdown。")
             return MarkdownMemoryStore(memory_root_dir(root_path))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/api/v2/md-memory/status")
     def md_memory_status(check_l0: bool = Query(default=False)) -> dict[str, Any]:
-        ms = _store()
+        ms = _store(probe=True)
         enabled = is_markdown_memory_active(root_path)
         if not enabled:
             return {
@@ -317,7 +339,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
 
     @router.get("/api/v2/md-memory/index")
     def md_memory_index(include_archived: bool = Query(default=True)) -> dict[str, Any]:
-        ms = _store()
+        ms = _store(probe=True)
         enabled = is_markdown_memory_active(root_path)
         if not enabled:
             return {
@@ -348,7 +370,12 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
         archived_cnt = 0
         pending_cnt = 0
         proj_cnt = 0
+        cited = {ref for c in cards for ref in c.evidence_ids}
+        with store._tx(False) as conn:
+            eligible = _visible_evidence_ids(conn, cited) if cited else set()
         for c in cards:
+            restricted = not set(c.evidence_ids).issubset(eligible)
+            active = c.status == "active" and c.available() and not restricted
             item = {
                 "id": c.id,
                 "rel_path": c.rel_path,
@@ -363,6 +390,10 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 "tags": list(c.tags),
                 "author": c.author,
                 "evidence_count": len(c.evidence_ids),
+                "agent_visible": active,
+                "evidence_withheld": restricted,
+                "expired": not c.available(include_scheduled=True) and c.available(include_expired=True, include_scheduled=True),
+                "expires_at": c.expires_at,
                 "sha256": c.sha256,
                 "has_frontmatter": c.has_frontmatter,
             }
@@ -371,7 +402,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 archived_cnt += 1
             elif c.rel_path.startswith("projects/"):
                 groups["projects"].append(item)
-                if c.status == "active":
+                if active:
                     active_cnt += 1
                     if c.kind == "project":
                         proj_cnt += 1
@@ -379,13 +410,13 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                     pending_cnt += 1
             elif c.rel_path.startswith("decisions/"):
                 groups["decisions"].append(item)
-                if c.status == "active":
+                if active:
                     active_cnt += 1
                 elif c.status == "needs_review":
                     pending_cnt += 1
             else:
                 groups["user"].append(item)
-                if c.status == "active":
+                if active:
                     active_cnt += 1
                 elif c.status == "needs_review":
                     pending_cnt += 1
@@ -448,6 +479,8 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
     def md_memory_get_card(
         path: str | None = Query(default=None),
         id: str | None = Query(default=None),
+        expand_evidence: str | None = Query(default=None, max_length=256),
+        expected_sha256: str | None = Query(default=None, pattern=r"^[a-f0-9]{64}$"),
     ) -> dict[str, Any]:
         key = (path or id or "").strip()
         if not key:
@@ -460,22 +493,39 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
         if card is None:
             raise HTTPException(status_code=404, detail=f"Markdown card not found: {key}")
         raw_file = ms.root / card.rel_path
+        if expand_evidence:
+            if expected_sha256 != card.sha256:
+                raise HTTPException(status_code=409, detail="文件已更新，请重新读取。")
+            if expand_evidence not in card.evidence_ids[:12]:
+                raise HTTPException(status_code=404, detail="未找到关联依据。")
+        with store._tx(False) as conn:
+            restricted = bool(card.evidence_ids and has_private_evidence(conn, card.evidence_ids))
         markdown_raw = (
             raw_file.read_text(encoding="utf-8", errors="replace")
             if raw_file.is_file() and not raw_file.is_symlink()
             else ""
         )
         return {
-            "card": card.to_dict(),
+            "card": {
+                **card.to_dict(),
+                "evidence_withheld": restricted,
+                "can_activate": not restricted and card.available(),
+                "agent_visible": not restricted and card.available() and card.status == "active",
+                "expired": not card.available(include_scheduled=True) and card.available(include_expired=True, include_scheduled=True),
+            },
             "markdown_raw": markdown_raw,
             "abs_path": str(raw_file),
-            "evidence": _resolve_evidence_summaries(store, card.evidence_ids),
+            "evidence": _resolve_evidence_summaries(store, card.evidence_ids, expand=expand_evidence),
         }
 
     @router.post("/api/v2/md-memory/cards", status_code=201)
     def md_memory_create_card(body: MdCardCreateIn) -> dict[str, Any]:
         ms = _store()
         valid_exp = _validate_iso_date_opt(body.expires_at, allow_unset=False)
+        if body.kind in {"user_profile", "project"}:
+            raise HTTPException(status_code=400, detail="请通过档案编辑入口修改现有档案。")
+        if body.supersedes and not body.expected_sha256:
+            raise HTTPException(status_code=409, detail="缺少上一版本的文件校验值。")
         clean_evs = [str(e).strip() for e in (body.evidence_ids or []) if str(e).strip()]
         if clean_evs:
             with store._tx(False) as conn:
@@ -498,6 +548,7 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 author="owner",
                 evidence_ids=clean_evs,
                 supersedes=body.supersedes,
+                supersedes_sha256=body.expected_sha256,
                 reindex=True,
             )
         except MarkdownConflictError as exc:
@@ -516,8 +567,26 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
             existing = ms.get_card(body.card_id or body.rel_path or "")
             if existing is None:
                 raise HTTPException(status_code=404, detail="Markdown card not found")
+            if existing.rel_path != (body.rel_path or existing.rel_path):
+                raise HTTPException(status_code=409, detail="文件已移动，请刷新后重试。")
             eff_proj = body.project if body.project is not None else existing.project
             eff_status = body.status or existing.status
+            if eff_status == "active":
+                if existing.privacy_tier not in {"shareable", "redacted"}:
+                    raise HTTPException(status_code=403, detail="受限记忆不能开放给 Agent。")
+                with store._tx(False) as conn:
+                    if existing.evidence_ids and has_private_evidence(conn, existing.evidence_ids):
+                        raise HTTPException(status_code=403, detail="依据已失效或受限，无法设为生效。")
+                if existing.status != "active" and not existing.available():
+                    raise HTTPException(status_code=409, detail="记忆尚未生效或已过期。")
+            tags = body.tags
+            if existing.status == "needs_review" and eff_status == "active":
+                tags = ["owner_reviewed", *[t for t in (tags if tags is not None else existing.tags)
+                                             if t.strip().lower() not in {"tentative", "owner_reviewed"}]]
+                if existing.kind == "decision":
+                    tags = ["user_confirmed", *[t for t in tags if t.strip().lower() not in {
+                        "user_confirmed", "observed", "assistant_suggested",
+                    }]]
             # When restoring an archived card to an active status without an explicit non-archive target path,
             # pass rel_path=None so upsert_card allocates a clean active path outside archive/.
             if (
@@ -540,7 +609,8 @@ def build_md_memory_router(*, store: HubStore, root: Path) -> APIRouter:
                 project=eff_proj,
                 status=eff_status,
                 summary=eff_summary,
-                tags=body.tags,
+                tags=tags,
+                privacy_tier=existing.privacy_tier,
                 expires_at=valid_exp,
                 author="owner",
                 expected_sha256=body.expected_sha256,

@@ -266,6 +266,40 @@ def test_mcp_and_cli_markdown_first_recall_remember_expand_and_l0_withdrawal(tmp
         store.close()
 
 
+def test_long_evidence_requires_matching_file_and_current_access(tmp_path: Path):
+    store = HubStore(tmp_path, initialize_memory=True)
+    try:
+        raw = store.ingest_event(RawEventIn(
+            source="ai_chat", kind="chat_turn", t_start=now_ms(), actor="self",
+            content={"text": ("Plain source. " * 90) + "EvidenceEnd"},
+            provenance={"source_id": "long-note", "connector": "test"},
+            privacy={"tier": "shareable"},
+        ))["event"]["id"]
+        ms = MarkdownMemoryStore(tmp_path / "memory")
+        card = ms.upsert_card(title="Note", body="Review", evidence_ids=[raw], status="needs_review")
+        app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+        endpoint = "/api/v2/md-memory/card"
+        params = {"path": card.rel_path, "expand_evidence": raw, "expected_sha256": card.sha256}
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            row = client.get(endpoint, params={"path": card.rel_path}).json()["evidence"][0]
+            assert row["truncated"] and "EvidenceEnd" not in row["snippet"]
+            assert client.get(endpoint, params={**params, "expected_sha256": "a" * 64}).status_code == 409
+            assert client.get(endpoint, params={**params, "expand_evidence": "other"}).status_code == 404
+            item = client.get(endpoint, params=params).json()["evidence"][0]
+            assert item["expanded"] and "EvidenceEnd" in item["snippet"]
+            update = {"card_id": card.id, "title": card.title, "body": card.body, "status": "active"}
+            assert client.put(endpoint, json=update).status_code == 422
+            assert client.post(endpoint + "/archive", json={"card_id_or_path": card.id}).status_code == 422
+            assert client.request("DELETE", endpoint, json={"card_id_or_path": card.id}).status_code == 422
+            store.update_raw_privacy(raw, "local_only")
+            result = client.get(endpoint, params=params)
+            assert "EvidenceEnd" not in result.text
+            assert result.status_code in {403, 404, 409} or result.json()["evidence"][0]["restricted"]
+            assert client.put(endpoint, json={**update, "expected_sha256": card.sha256}).status_code >= 400
+    finally:
+        store.close()
+
+
 def test_workbench_md_memory_api_crud_conflicts_and_security(tmp_path: Path):
     hub_dir = tmp_path / "wb_hub"
     store = HubStore(hub_dir)
@@ -861,6 +895,11 @@ async function run() {
   await new Promise((r) => setTimeout(r, 120));
   const conflictShown = Boolean(tab.querySelector('.mdm-conflict'));
   const conflictPreservedBody = doc.getElementById('ma_md_ed_body')?.value || '';
+  if (!tab.querySelector('[data-ma-action="md-copy-draft"]')) throw Error('Missing conflict recovery');
+  w.confirm = () => false;
+  tab.querySelector('[data-ma-action="md-cancel-edit"]').click();
+  if (doc.getElementById('ma_md_ed_body')?.value !== conflictPreservedBody) throw Error('Lost draft');
+  w.confirm = () => true;
   tab.querySelector('[data-ma-action="md-cancel-edit"]').click();
 
   // 6. Toggle 待核对 filter chip -> auto-selects pending card & approves LAST pending card -> filter auto-resets, MEMORY.md returns!
@@ -959,7 +998,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
     assert out["fetchedLegacyAtlas"] is False
     assert out["tocProsePresent"] is True and out["tocHasPre"] is False
     assert out["tocHasRawFrontmatter"] is False
-    assert out["tocH2s"] == ["Projects", "User & Rules"]
+    assert out["tocH2s"] == ["项目总览", "偏好与规则"]
     assert out["internalLinks"] == [
         {"text": "Raw Memory", "path": "projects/raw-memory/README.md"},
         {"text": "Review Card", "path": "user/review-card.md"},
