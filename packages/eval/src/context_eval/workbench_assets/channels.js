@@ -796,7 +796,7 @@ function renderPluginSettingsDrawer(pluginCh) {
                   </div>
                 </div>
                 <div style="font-size:12px;color:var(--fg-2);line-height:1.55;">
-                  在 Raw Memory 桌面应用中点击「同步」将直接通过系统日历权限只读采集（授权归属 <strong>Raw Memory</strong>，绝不弹出终端申请框）。默认按「仅本机私密」入库，可在下方配置或逐条开关按需放行。下方 <code>.ics</code> 目录配置仍可继续作为跨平台导入补充。
+                  在 Raw Memory 桌面应用中点击「同步」将直接通过系统日历权限只读采集（授权归属 <strong>Raw Memory</strong>，绝不弹出终端申请框）。数据仅保存在本机，敏感日程可随时按条目排除或撤回。下方 <code>.ics</code> 目录配置仍可继续作为跨平台导入补充。
                 </div>
                 <div style="display:flex;gap:7px;flex-wrap:wrap;">
                   <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="sync-cal-native" data-plugin-id="${esc(pluginCh.plugin_id)}">同步系统日历与提醒</button>
@@ -5234,12 +5234,12 @@ function renderCalendarWorkspace(ch) {
                       <span class="row-ic accent" style="width:32px;height:32px;border-radius:9px;">${channelIconSvg("calendar.local")}</span>
                       <div>
                         <div style="font-size:15.5px;font-weight:660;">连接 Apple 日历与提醒事项（只读本地同步）</div>
-                        <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">日程与待办仅保存在本机数据库，默认仅本机私密，绝不修改原日程</div>
+                        <div style="font-size:11.5px;color:var(--muted);margin-top:1px;">只读同步本机日程与待办，绝不修改原日程；敏感日程可随时排除或撤回</div>
                       </div>
                     </div>
                     <div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">
                       ${isNative
-                        ? "Raw Memory 桌面端支持系统日历直接同步：点击下方按钮即可弹出归属 <strong>Raw Memory</strong> 的系统授权框，只读同步近 30 天至未来 14 天的日程与待办提醒（默认仅本机私密，绝不上传云端）。"
+                        ? "Raw Memory 桌面端支持系统日历直接同步：点击下方按钮即可弹出归属 <strong>Raw Memory</strong> 的系统授权框，只读同步近 30 天至未来 14 天的日程与待办提醒（数据仅存本机，绝不上传云端；敏感日程可随时排除或撤回）。"
                         : "将标准 .ics 日历文件放入收件箱目录，或在 Raw Memory macOS 桌面应用内一键开启系统日历直接同步。"}
                     </div>
                     ${isNative ? `
@@ -7613,11 +7613,11 @@ function _browserPolicyFields(prefix, config) {
       <label>屏蔽域名
         <input type="text" id="${prefix}Blocked" spellcheck="false" autocomplete="off" value="${esc(config?.blocked_domains.join(", ") || "")}">
       </label>
-      <label>仅本机域名
+      <label>不对 Agent 可见域名
         <input type="text" id="${prefix}LocalOnly" spellcheck="false" autocomplete="off" value="${esc(config?.local_only_domains.join(", ") || "")}">
       </label>
     </div>
-    <div class="settings-row-s">逗号分隔，含子域名。屏蔽优先，仅影响后续采集。</div>
+    <div class="settings-row-s">逗号分隔，含子域名。屏蔽域名直接丢弃，不对 Agent 可见域名仅本机存档；屏蔽优先，仅影响后续采集。</div>
     <div class="wh-br-options">
       <label><input type="checkbox" id="${prefix}SyncBm" ${config?.sync_bookmarks ? "checked" : ""}>同步书签</label>
       <label><input type="checkbox" id="${prefix}SyncSearch" ${config?.sync_search_queries ? "checked" : ""}>同步搜索词</label>
