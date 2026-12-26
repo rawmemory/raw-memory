@@ -21,7 +21,12 @@ from context_hub import memory_layout
 from context_hub.atomic_io import read_json_dict_safe
 from context_hub.cloud_files import local_file_stat
 from context_hub.evidence_visibility import _visible_evidence_ids
-from context_hub.md_memory import MarkdownCard, MarkdownMemoryStore, _parse_markdown_document
+from context_hub.md_memory import (
+    MarkdownCard,
+    MarkdownMemoryStore,
+    _parse_markdown_document,
+    _validated_citations,
+)
 from context_hub.md_memory_bridge import _markdown_inventory_items
 from context_hub.md_profiles import profile_view
 from context_hub.models import now_ms
@@ -85,12 +90,8 @@ def _card_owners(entries: dict[str, Any]) -> dict[str, str | None]:
     # duplicate ID has no unique owner. A hand-edited ID cannot claim another path.
     owners: dict[str, str | None] = {}
     for rel, entry in entries.items():
-        if not isinstance(entry, dict):
-            raise HTTPException(409, _UNAVAILABLE)
         # Dropping a malformed source would treat a restricted card as uncited.
-        refs = entry.get("evidence_ids", [])
-        if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
-            raise HTTPException(409, _UNAVAILABLE)
+        _validated_citations(entry)
         mid = entry.get("id")
         if (
             not isinstance(mid, str) or not mid.strip()

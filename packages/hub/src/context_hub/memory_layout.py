@@ -68,6 +68,8 @@ def clear_withdrawal_pending(data_dir: Path) -> None:
 def markdown_memory_unavailable(data_dir: Path | str) -> bool:
     """An established file library must be restored, never repopulated from old rows."""
     root = memory_root_dir(data_dir)
+    if root.is_symlink():
+        return True
     if not _bound(root.parent):
         return False
     if local_file_stat(root.parent / _OWNER) is None:
@@ -177,7 +179,9 @@ def is_markdown_memory_active(data_dir: Path | str) -> bool:
     if _bound(data_dir) or markdown_withdrawal_pending(data_dir):
         return True
     mem_dir = memory_root_dir(data_dir)
-    if mem_dir.is_symlink() or not mem_dir.is_dir():
+    if mem_dir.is_symlink():
+        return True  # An unsafe pre-receipt location must not activate retired SQL either.
+    if not mem_dir.is_dir():
         return False
     toc = mem_dir / "MEMORY.md"
     if toc.is_file() and not toc.is_symlink():

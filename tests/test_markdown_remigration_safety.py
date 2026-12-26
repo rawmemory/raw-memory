@@ -20,7 +20,7 @@ from context_hub.md_memory import (
 from context_hub.md_memory import (
     migrate_sqlite_to_markdown_memory as migrate,
 )
-from context_hub.store import HubStore
+from context_hub.store import HubStore, HubStoreError
 
 TITLE = "RavenGate"
 BODY = "CopperLantern"
@@ -342,6 +342,26 @@ def test_force_does_not_move_unrelated_notes_or_another_hub(legacy):
                 migrate(store, output_dir=target, force=True)
             assert _files(target) == before
     assert not (legacy / "backups").exists()
+
+
+def test_pre_receipt_symlink_does_not_reactivate_the_old_ledger(legacy):
+    from context_hub.md_memory_bridge import render_markdown_hook_context
+
+    _cutover(legacy)
+    (legacy / RECEIPT).unlink()
+    target = legacy.parent / "notes"
+    (legacy / "memory").rename(target)
+    (legacy / "memory").symlink_to(target, target_is_directory=True)
+    before = _files(target)
+    with closing(HubStore(legacy, initialize_memory=True)) as store:
+        assert memory_layout.is_markdown_memory_active(legacy)
+        assert memory_layout.markdown_memory_unavailable(legacy)
+        with pytest.raises(HubStoreError, match="Unsafe Markdown directory"):
+            _ = store.markdown_authority
+        assert not render_markdown_hook_context(legacy)
+        with pytest.raises(REFUSED):
+            migrate(store, output_dir=target, force=True)
+    assert _files(target) == before
 
 
 def test_alias_of_hub_ancestor_cannot_turn_a_protected_path_into_an_export(legacy):

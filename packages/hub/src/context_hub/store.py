@@ -1081,6 +1081,8 @@ class HubStore:
         if markdown_memory_unavailable(self.data_dir):
             with self._tx(True):
                 recover_unpublished_markdown(self.data_dir)
+            if markdown_memory_unavailable(self.data_dir):
+                return  # Keep the Workbench reachable so the owner can restore the folder.
         if self.markdown_authority:
             register_managed_markdown(self.data_dir)
             return
