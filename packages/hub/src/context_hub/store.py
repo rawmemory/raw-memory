@@ -14414,6 +14414,31 @@ class HubStore:
         return selected, promoted_ids
 
     @staticmethod
+    def _trim_short_followup_snippet(
+        fup_text: str,
+        query: str | None,
+        *,
+        max_chars: int,
+        opening_guard_chars: int = 24,
+    ) -> str:
+        """Trim a short (`<= 160`-char) adjacent follow-up reply to `max_chars`.
+
+        Preserves the opening clause whenever query-centering would shift past only the first
+        `opening_guard_chars` (default `24`) characters — preventing direct opening answers or
+        verdicts from being chopped by tiny centering offsets while still allowing deep centering.
+        """
+        if len(fup_text) <= max_chars or not (query and query.strip()):
+            return fup_text[:max_chars].rstrip()
+        fup_snip, fup_off = extract_query_centered_snippet(
+            fup_text,
+            query,
+            max_chars=max_chars,
+        )
+        if 0 < fup_off <= opening_guard_chars:
+            return fup_text[:max_chars].rstrip()
+        return fup_snip
+
+    @staticmethod
     def _snippet_near_dup_shingles(text: str) -> frozenset[str]:
         """Return compact character 4-gram shingles for conservative same-source near-dup detection."""
         norm = " ".join(normalize_text(str(text or "")).split())
@@ -15617,14 +15642,11 @@ class HubStore:
                             fup_text = followup_suffix[3:] if followup_suffix.startswith(" → ") else followup_suffix
                             target_base = min(220, int(chars * 0.78))
                             max_fup_body = min(160, max(48, chars - target_base - 3))
-                            if len(fup_text) > max_fup_body and query and query.strip():
-                                fup_snip, _ = extract_query_centered_snippet(
-                                    fup_text,
-                                    query,
-                                    max_chars=max_fup_body,
-                                )
-                            else:
-                                fup_snip = fup_text[:max_fup_body].rstrip()
+                            fup_snip = self._trim_short_followup_snippet(
+                                fup_text,
+                                query,
+                                max_chars=max_fup_body,
+                            )
                             eff_fup = f" → {fup_snip}" if fup_snip else ""
                             base_chars = max(96, chars - len(eff_fup))
                             base_snip, cur_offset = extract_query_centered_snippet(
@@ -15768,14 +15790,11 @@ class HubStore:
             elif followup_sfx and r.get("content_quality") != "title_only":
                 fup_raw = followup_sfx[3:] if followup_sfx.startswith(" → ") else followup_sfx
                 max_fup_init = 160
-                if len(fup_raw) > max_fup_init and has_q:
-                    fup_init_snip, _ = extract_query_centered_snippet(
-                        fup_raw,
-                        query or "",
-                        max_chars=max_fup_init,
-                    )
-                else:
-                    fup_init_snip = fup_raw[:max_fup_init].rstrip()
+                fup_init_snip = self._trim_short_followup_snippet(
+                    fup_raw,
+                    query if has_q else None,
+                    max_chars=max_fup_init,
+                )
                 eff_init_fup = f" → {fup_init_snip}" if fup_init_snip else ""
                 # Preserve the primary turn's full matched window alongside the concise follow-up;
                 # `_fit_raw_line_to_budget` refits both proportionally when tight.

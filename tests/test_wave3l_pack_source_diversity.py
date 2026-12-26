@@ -25,7 +25,7 @@ from typing import Any
 
 from context_hub.markdown_sync import estimate_text_tokens
 from context_hub.models import CurationBatchIn, EpisodeCurationIn, RawEventIn, now_ms
-from context_hub.store import HubStore
+from context_hub.store import HubStore, extract_query_centered_snippet
 
 
 def _make_ev(
@@ -898,3 +898,42 @@ def test_w3l_unit_near_dup_shingles_precision_and_recall() -> None:
         HubStore._snippet_near_dup_shingles(base_en),
         HubStore._snippet_near_dup_shingles(dist_en),
     ) is False
+
+
+def test_w3l_short_followup_trim_preserves_opening_answer_and_keeps_deep_centering() -> None:
+    """A short (`<= 160`-char) follow-up reply with an opening answer at offset `7` must NOT
+    have chars `0..9` chopped when `extract_query_centered_snippet` picks a small offset (`<= 24`)
+    at `max_fup_body=78`, while deep matches (`offset > 24`) still center normally."""
+    # 1. Opening answer at offset=7 ("VERDICT_OK"), query match shifted into the middle of a
+    #    146-char reply so raw query-centering at max_chars=78 snaps to a small offset (0 < off <= 24)
+    #    and chops off the opening verdict!
+    fup_opening = (
+        "好的，直接确认VERDICT_OK，先把这个结论正式定下来再推进后续事项。"
+        "后面关于青岚星图同步架构的端侧缓存淘汰与冷热分层回滚策略已经验证完毕，"
+        "继续按最小基线观察读写延迟和内存曲线即可，不需要额外改动旧模块。"
+    )
+    assert len(fup_opening) <= 160
+    assert fup_opening.index("VERDICT_OK") == 7
+    q_open = "青岚星图 同步架构 端侧缓存 淘汰 冷热分层 回滚策略"
+    raw_snip, raw_off = extract_query_centered_snippet(fup_opening, q_open, max_chars=78)
+    assert 0 < raw_off <= 24, f"Fixture must trigger small centering shift (0 < off <= 24), got {raw_off}"
+    assert "VERDICT_OK" not in raw_snip, f"Raw centered snippet unexpectedly kept verdict: {raw_snip!r}"
+
+    kept = HubStore._trim_short_followup_snippet(fup_opening, q_open, max_chars=78)
+    assert len(kept) <= 78
+    assert "VERDICT_OK" in kept, f"Opening answer chopped from short follow-up: {kept!r}"
+    assert kept.startswith("好的，直接确认VERDICT_OK")
+
+    # 2. Deep match (> 24 chars into the reply): still centers on the deep matched clause!
+    fup_deep = (
+        "常规开场背景说明，这里先交代一下上周例会纪要和无关键信息的前置铺垫内容与常规工程排期，"
+        "同时回顾了日常测试环境搭建、文档格式调整与无关版本记录，真正的核心决定在最后："
+        "启用 DEEP_QUARTZ_ANCHOR 校验并关闭冗余重试。"
+    )
+    assert len(fup_deep) <= 160
+    q_deep = "DEEP_QUARTZ_ANCHOR 校验 冗余重试"
+    _, deep_off = extract_query_centered_snippet(fup_deep, q_deep, max_chars=78)
+    assert deep_off > 24, f"Expected deep offset > 24, got {deep_off}"
+    centered = HubStore._trim_short_followup_snippet(fup_deep, q_deep, max_chars=78)
+    assert len(centered) <= 78
+    assert "DEEP_QUARTZ_ANCHOR" in centered
