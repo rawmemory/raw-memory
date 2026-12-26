@@ -1,0 +1,193 @@
+"""Isolated, one-off chat import without background connectors, real accounts, or personal data."""
+
+import base64
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from context_collectors.chat import parse_chat_export_file, save_chat_allowlist
+from context_eval import workbench_channels_vault as channels
+from context_hub.store import HubStore
+
+ROOT = Path(__file__).resolve().parents[1]
+UPLOAD = "/api/channels/chat/upload"
+HISTORY = "/api/channels/chat/manual-imports"
+PASTE = "/api/channels/chat/paste"
+
+
+@pytest.fixture
+def wb(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("a manual import started an unrelated collector")
+
+    monkeypatch.setattr(channels, "run_collector", forbidden)
+    monkeypatch.setattr(channels.ChatInboxCollector, "sync", forbidden)
+    root = tmp_path / "synthetic"
+    store = HubStore(root)
+    app = FastAPI()
+    app.include_router(channels.build_channels_and_vault_router(root, store, allow_collector_probes=False))
+    try:
+        with TestClient(app) as client:
+            yield client, store, root
+    finally:
+        store.close()
+
+
+def export(count=1):
+    return json.dumps({
+        "session": {"accountId": "123@chatroom", "name": "示例会话", "isGroup": True},
+        "messages": [{"id": f"test-{idx}", "createTime": 1764202000 + idx,
+                      "senderName": "示例", "content": f"周三开会，第 {idx} 条"}
+                     for idx in range(count)],
+    }, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "gb18030", "utf-16"])
+def test_only_selected_bytes_and_manual_import_tag(wb, tmp_path, encoding):
+    client, store, root = wb
+    inbox = root / "inbox/chat"
+    inbox.mkdir(parents=True, exist_ok=True)
+    other = inbox / "not-selected.txt"
+    other.write_text("Never scan this", encoding="utf-8")
+    data = export().encode(encoding)
+    selected = tmp_path / "selected.json"
+    selected.write_bytes(data)
+    expected = parse_chat_export_file(selected, allowlist={"exclude_sessions": []})[0]
+    payload = {"filename": selected.name, "content_b64": base64.b64encode(data).decode()}
+    res = client.post(UPLOAD, json=payload)
+    assert res.status_code == 200, res.text
+    assert res.json()["report"]["created"] == 1
+    assert "saved_path" not in res.json()
+    assert list(inbox.glob("*.txt")) == [other]
+    assert not list(inbox.glob("selected*"))
+    assert other.read_text() == "Never scan this"
+    first = client.get(HISTORY).json()
+    assert first["next"] is None and len(first["items"]) == 1
+    row = first["items"][0]
+    assert "周三开会" in row["preview"]
+    record = store.get_raw(row["id"], agent=True)
+    assert record["privacy"]["tier"] == "shareable"
+    assert record["privacy"]["device_bound"] is True
+    assert record["source"] == expected.source
+    assert record["provenance"]["source_id"] == expected.provenance.source_id
+    assert record["provenance"]["source_hash"] == expected.provenance.source_hash
+    assert record["context"]["manual_import"] is True
+    assert record["context"]["capture_method"] == "manual_import"
+    assert client.post(UPLOAD, json=payload).json()["report"]["existing"] == 1
+    assert client.delete(f"/api/channels/source/event/{row['id']}").status_code == 200
+    assert client.post(UPLOAD, json=payload).json()["report"]["deleted_skipped"] == 1
+    assert not client.get(HISTORY).json()["items"]
+
+
+def test_manual_import_respects_exclusions_and_preserves_older_restrictions(wb, tmp_path):
+    client, store, root = wb
+    data = export()
+    path = root / "inbox/chat/chat_allowlist.json"
+    save_chat_allowlist(path, {"exclude_sessions": ["示例会话"]})
+    req = {"filename": "sample.json", "content": data}
+    assert client.post(UPLOAD, json=req).status_code == 422
+    assert not store.list_raw(agent=False)
+    save_chat_allowlist(path, {"exclude_sessions": []})
+    source = tmp_path / "original.json"
+    source.write_text(data)
+    legacy = parse_chat_export_file(source, allowlist={"exclude_sessions": []})[0]
+    legacy.privacy.tier = "local_only"
+    legacy.privacy.locked = True
+    ref = store.ingest_event(legacy)["event"]["id"]
+    original = store.get_raw(ref, agent=False)
+    assert client.post(UPLOAD, json=req).json()["report"]["existing"] == 1
+    assert store.get_raw(ref, agent=False) == original
+    assert not store.list_raw(agent=True)
+    assert not client.get(HISTORY).json()["items"]
+
+
+def test_cursor_and_paste_are_reviewable_without_a_plugin(wb):
+    client, store, _ = wb
+    assert client.post(UPLOAD, json={"filename": "export.json", "content": export(41)}).status_code == 200
+    paste = client.post(PASTE, json={"text": "示例 2026/11/27 18:00\n明天同步项目进展", "session_name": "合成"})
+    assert paste.status_code == 200 and paste.json()["created"] == 1
+    page = client.get(HISTORY).json()
+    assert len(page["items"]) == 40
+    assert page["items"][0]["session"] == "合成"
+    next_page = client.get(HISTORY, params={"before": page["next"]}).json()
+    assert len({r["id"] for r in page["items"] + next_page["items"]}) == 42
+    assert next_page["next"] is None
+    assert client.get(HISTORY, params={"before": -1}).status_code == 422
+
+
+def test_malformed_input_never_reaches_storage_or_returns_private_text(wb, monkeypatch):
+    client, store, _ = wb
+    monkeypatch.setattr(channels, "_CHAT_IMPORT_BYTES", 100)
+    for body, expected in [
+        ({"filename": "../sample.txt", "content": "private"}, 400),
+        ({"filename": "sample.sh", "content": "private"}, 400),
+        ({"filename": "sample.txt", "content": "", "content_b64": "private"}, 400),
+        ({"filename": "sample.json", "content": "private" * 30}, 413),
+        ({"filename": "sample.json", "content_b64": "private!"}, 400),
+        ({"filename": "sample.zip", "content": "private"}, 422),
+    ]:
+        response = client.post(UPLOAD, json=body)
+        assert response.status_code == expected
+        assert "private" not in response.text
+    assert not store.list_raw(agent=False)
+
+
+def test_manual_chat_import_ui_offline(tmp_path):
+    assets = ROOT / "packages/eval/src/context_eval/workbench_assets"
+    script = r"""
+const assert = require("node:assert/strict"), fs = require("node:fs"), vm = require("node:vm");
+const {JSDOM} = require("jsdom");
+const dom = new JSDOM("<main></main>",{url:"http://127.0.0.1:8765/"});
+const document = dom.window.document;
+const requests = [];
+const env = {document,window:dom.window, STATE:{}, FileReader:dom.window.FileReader, confirm:()=>true,
+  fmtNum:String,fmtTimeShort:String, esc:s=>String(s).replaceAll("&","&amp;").replaceAll("<","&lt;"),
+  fetch:async(url,opts={})=>{
+    requests.push([url,opts.body && JSON.parse(opts.body),opts.method]);
+    const data = url.endsWith("/manual-imports")
+      ? {items:[{id:"test",actor:"demo",session:"example",t_start:1,preview:"<img src=x onerror=alert(1)>"}]}
+      : opts.method === "DELETE" ? {deleted_id:"test"}
+      : opts.body.includes("content_b64") ? {report:{created:2,existing:1,deleted_skipped:1}} : {created:1};
+    return {ok:true,json:async()=>data};
+  }};
+vm.createContext(env);
+vm.runInContext(fs.readFileSync(process.argv[1],"utf8"),env);
+env.loadWarehouse = async()=>{};
+const turn = async()=>new Promise(resolve=>setTimeout(resolve,25));
+(async()=>{
+  const host=document.querySelector("main");
+  host.innerHTML=env._chatImportPanel();
+  env._bindChatImport(document.querySelector("#whChatImport"));
+  assert.match(host.textContent,/手动连接的本机 Agent/);
+  assert.equal(requests.length,0);
+  const file=new dom.window.File([new Uint8Array([255,254,1,2])],"example.txt");
+  const input=host.querySelector('input[type=file]');
+  Object.defineProperty(input,"files",{value:[file]});
+  input.form.dispatchEvent(new dom.window.Event("submit",{bubbles:true,cancelable:true}));
+  await turn();
+  assert.equal(requests[0][1].content_b64,"//4BAg==");
+  assert.match(host.querySelector('[role="status"]').textContent,/新增 2 条.*重复 1 条.*跳过已撤回 1 条/);
+  host.querySelector('[data-import-view=paste]').click();
+  host.querySelector("textarea").value="hello";
+  host.querySelector('form[data-import-pane=paste]').requestSubmit();
+  await turn();
+  assert.deepEqual(requests[1][1],{text:"hello",session_name:null});
+  host.querySelector('[data-import-view=history]').click();
+  await turn();
+  assert.ok(host.querySelector("article") && !host.querySelector("img"));
+  host.querySelector("[data-import-withdraw]").click();
+  await turn();
+  assert.equal(requests.at(-1)[2],"DELETE");
+  assert.equal(host.querySelector("article"),null);
+  assert.ok(requests.every(([url])=>url.startsWith("/api/channels/")));
+  dom.window.close();
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    subprocess.run(
+        ["node", "-e", script, str(assets / "channels.js")],
+        cwd=ROOT / "extensions/browser", check=True, timeout=30,
+    )

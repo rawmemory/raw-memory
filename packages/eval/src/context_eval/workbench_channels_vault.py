@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import csv
 import ctypes
 import errno
 import hashlib
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -50,6 +52,7 @@ from context_collectors.chat import (
     ChatInboxCollector,
     default_chat_inbox_dir,
     load_chat_allowlist,
+    parse_chat_export_file,
     parse_pasted_chat_text,
     save_chat_allowlist,
 )
@@ -131,6 +134,7 @@ from .workbench_md_memory import md_card_timestamp_ms, md_memory_dir_signature
 from .workbench_memory_atlas import fetch_derived_artifact_counts
 
 _UPLOAD_ALLOWED_SUFFIXES = (".json", ".jsonl", ".csv", ".txt", ".md", ".html", ".htm", ".zip")
+_CHAT_IMPORT_BYTES = 50 * 1024 * 1024
 
 
 class SyncChannelIn(BaseModel):
@@ -7399,69 +7403,110 @@ def build_channels_and_vault_router(
             raise HTTPException(503, "聊天采集设置不可读。已暂停导入，请修复原配置后重试。")
         return config
 
+    def _import_selected_messages(events: list[RawEventIn]) -> dict[str, Any]:
+        """Import only reviewed input. Replays cannot overwrite or resurrect existing records."""
+        if not events:
+            raise HTTPException(422, "未找到可导入的消息。请核对会话排除列表、文件格式和时间行。")
+        existing = withdrawn = 0
+        pending: dict[tuple[str, str, str], RawEventIn] = {}
+        with store.batch_write(), store._tx(True) as conn:
+            for event in events:
+                key = (event.source, event.provenance.connector, event.provenance.source_id)
+                row = conn.execute(
+                    "SELECT deleted FROM raw_events WHERE source=? AND connector=? AND source_id=?", key
+                ).fetchone()
+                if row is not None and row["deleted"]:
+                    withdrawn += 1
+                elif row is not None or key in pending:
+                    existing += 1
+                else:
+                    context = dict(event.context or {})
+                    context["manual_import"] = True
+                    context.setdefault("capture_method", "manual_import")
+                    event.context = context
+                    event.privacy.device_bound = True
+                    pending[key] = event
+            result = store.ingest_batch(list(pending.values()))
+        result["existing"] += existing
+        result["deleted_skipped"] += withdrawn
+        _invalidate_event_caches()
+        return {**result, "status": "ok", "parsed": len(events), "events_emitted": len(events)}
+
     @router.post("/api/channels/chat/upload")
     def chat_upload(body: ChatUploadIn) -> dict[str, Any]:
+        # Never copy a manual selection to a watched folder or trigger unrelated inbox scans.
         _checked_chat_config()
-        safe_name = Path(body.filename).name
-        if not safe_name.lower().endswith(_UPLOAD_ALLOWED_SUFFIXES):
-            raise HTTPException(
-                status_code=400,
-                detail="Supported formats: .json, .jsonl, .csv, .txt, .md, .html, .htm, .zip",
-            )
-        if body.content_b64:
-            try:
-                raw_bytes = base64.b64decode(body.content_b64.encode("ascii"))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from None
-        elif body.content is not None:
-            raw_bytes = body.content.encode("utf-8")
-        else:
-            raise HTTPException(status_code=400, detail="Either content or content_b64 is required")
-
-        inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
-        suffix = Path(safe_name).suffix
-        stem = Path(safe_name).stem[:80] or "chat"
-        dest = inbox_dir / f"{stem}_{digest}{suffix}"
-        tmp_dest = inbox_dir / f".{dest.name}.{os.getpid()}.{now_ms()}.tmp"
+        name = body.filename
+        suffix = Path(name).suffix
+        if (suffix.lower() not in _UPLOAD_ALLOWED_SUFFIXES or "/" in name or "\\" in name
+                or any(ord(ch) < 32 for ch in name)):
+            raise HTTPException(400, "请选择 JSON、JSONL、CSV、TXT、MD、HTML 或 ZIP 格式的导出文件。")
+        if (body.content_b64 is None) == (body.content is None):
+            raise HTTPException(400, "请提供一份导出文件。")
+        if body.content_b64 is not None and len(body.content_b64) > 4 * ((_CHAT_IMPORT_BYTES + 2) // 3):
+            raise HTTPException(413, "请选择不超过 50 MB 的文件。")
         try:
-            tmp_dest.write_bytes(raw_bytes)
-            os.replace(tmp_dest, dest)
-        except Exception:
-            tmp_dest.unlink(missing_ok=True)
-            raise
+            data = (base64.b64decode(body.content_b64, validate=True)
+                    if body.content_b64 is not None else (body.content or "").encode("utf-8"))
+        except (UnicodeError, ValueError, binascii.Error):
+            raise HTTPException(400, "文件内容无效，请重新选择原始导出文件。") from None
+        if not data:
+            raise HTTPException(400, "导出文件是空的。")
+        if len(data) > _CHAT_IMPORT_BYTES:
+            raise HTTPException(413, "请选择不超过 50 MB 的文件。")
 
-        col = ChatInboxCollector(data_dir=root)
-        rep = run_collector(col, DirectHubSink(store), HubCheckpointStore(store))
-        _invalidate_known_sessions_cache(clear_global=False)
-        return {"saved_path": str(dest), "report": rep.to_dict()}
+        # Preserve the previous archive basename, since plain text exports may derive a session ID from it.
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        stem = Path(name).stem[:80].encode("utf-8")[:210].decode("utf-8", "ignore") or "chat"
+        with chat_config_lock:
+            config = _checked_chat_config()
+            try:
+                with tempfile.TemporaryDirectory(prefix="rm-chat-") as temp:
+                    path = Path(temp) / f"{stem}_{digest}{suffix}"
+                    path.write_bytes(data)
+                    events = parse_chat_export_file(path, allowlist=config, require_complete=True)
+            except OSError:
+                raise HTTPException(503, "临时文件不可用，请检查本机存储空间后重试。") from None
+            except (ValueError, KeyError, TypeError, OverflowError, RuntimeError, csv.Error, zipfile.BadZipFile):
+                raise HTTPException(422, "未能完整读取文件。请核对格式、时间和压缩包内容后重试。") from None
+            report = _import_selected_messages(events)
+        return {"report": report}
 
     @router.post("/api/channels/chat/paste")
     def chat_paste(body: ChatPasteIn) -> dict[str, Any]:
         if body.allow_immediately is not None or body.tier is not None:
             _retired_access_control()
-        allowlist = _checked_chat_config()
-        events = parse_pasted_chat_text(
-            body.text,
-            session_name=body.session_name,
-            allowlist=allowlist,
-            project=body.project,
-        )
-        if not events:
-            raise HTTPException(
-                status_code=400,
-                detail="未找到可导入的消息。请核对会话排除列表和导出文本的时间行。",
-            )
-        res = store.ingest_batch(events)
-        sid = str((events[0].context or {}).get("session_id") or "")
-        sname = str((events[0].context or {}).get("session_name") or "")
-        _invalidate_known_sessions_cache(clear_global=True)
+        with chat_config_lock:
+            config = _checked_chat_config()
+            try:
+                events = parse_pasted_chat_text(
+                    body.text, session_name=body.session_name, allowlist=config, project=body.project,
+                )
+            except (TypeError, ValueError, KeyError, OverflowError):
+                raise HTTPException(422, "未能识别聊天记录，请核对文本的时间行。") from None
+            result = _import_selected_messages(events)
+        first = events[0].context or {}
+        return {**result, "session_id": first.get("session_id"), "session_name": first.get("session_name")}
+
+    @router.get("/api/channels/chat/manual-imports")
+    def manual_imports(before: int | None = None) -> dict[str, Any]:
+        # Only the owner's explicit review opens message previews. No summaries include raw text.
+        if before is not None and not 0 < before <= (1 << 63) - 1:
+            raise HTTPException(422, "页码无效，请重新打开导入记录。")
+        with store._tx(False) as conn:
+            rows = conn.execute(
+                """SELECT rowid AS sequence, id, actor, t_start, privacy_tier,
+                          substr(body_text,1,320) AS preview,
+                          json_extract(event_json,'$.context.session_name') AS session
+                   FROM raw_events WHERE rowid < ? AND deleted=0 AND connector LIKE 'chat-for-agent/%'
+                     AND json_valid(event_json) AND json_extract(event_json,'$.context.manual_import')=1
+                   ORDER BY rowid DESC LIMIT 41""",
+                ((1 << 63) - 1 if before is None else before,),
+            ).fetchall()
         return {
-            "session_id": sid,
-            "session_name": sname,
-            "parsed": len(events),
-            "created": res.get("created", 0),
-            "existing": res.get("existing", 0),
+            "items": [{k: row[k] for k in ("id", "session", "actor", "t_start", "preview", "privacy_tier")}
+                      for row in rows[:40]],
+            "next": rows[39]["sequence"] if len(rows) > 40 else None,
         }
 
     @router.post("/api/channels/chat/config")

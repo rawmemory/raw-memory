@@ -2346,6 +2346,55 @@
   }
   .ch-agent-strip .ch-agent-notice { flex: 1 1 290px; }
   .ch-agent-strip .md-btn { flex: none; }
+  .ch-import-panel {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+  }
+  .ch-import-panel [hidden] { display: none; }
+  .ch-import-panel .md-seg { justify-self: start; flex-wrap: wrap; }
+  .ch-import-panel form, .ch-import-panel label {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+    color: var(--fg);
+    font-size: 13px;
+  }
+  .ch-import-panel form { gap: 16px; }
+  .ch-import-panel form > button { justify-self: end; }
+  .ch-import-panel input, .ch-import-panel textarea { width: 100%; min-width: 0; }
+  .ch-import-panel textarea { resize: vertical; min-height: 104px; }
+  .ch-import-file {
+    background: var(--md-sys-color-surface-container);
+    padding: 16px;
+    border-radius: var(--md-sys-shape-corner-md);
+  }
+  .ch-import-file input { height: auto; padding: 6px; }
+  .ch-import-file input::file-selector-button {
+    background: var(--card);
+    color: var(--fg);
+    font: inherit;
+    border: 1px solid var(--line);
+    border-radius: var(--md-sys-shape-corner-sm);
+    padding: 6px 10px;
+    margin-right: 10px;
+    cursor: pointer;
+  }
+  .ch-import-result { min-height: 1.5em; margin: 0; font-size: 12.5px; color: var(--fg-2); }
+  .ch-import-result.is-error { color: var(--md-sys-color-error); }
+  .ch-import-panel article {
+    display: flex;
+    gap: 14px;
+    justify-content: space-between;
+    align-items: start;
+    font-size: 13px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+    overflow-wrap: anywhere;
+  }
+  .ch-import-panel article p { color: var(--fg-2); margin: 6px 0 0; line-height: 1.6; white-space: pre-wrap; }
+  .ch-import-panel article button { flex: none; }
+  .ch-import-panel :focus-visible,
   .ch-agent-strip button:focus-visible,
   .wh-im-exclude :focus-visible,
   .wh-im-rules :focus-visible {

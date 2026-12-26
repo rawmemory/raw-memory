@@ -1923,36 +1923,46 @@ async function triggerChannelSync(collector, btnEl) {
   }
 }
 
-async function uploadChatExport(input) {
-  if (!input || !input.files || !input.files.length) return;
-  const file = input.files[0];
-  showToast(`正在导入 ${file.name}…`);
+async function _chatImport(path, payload) {
+  let response;
   try {
-    let payload = { filename: file.name };
-    if (file.name.toLowerCase().endsWith(".zip")) {
-      const dataUrl = await new Promise((resolve, reject) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(String(fr.result || ""));
-        fr.onerror = () => reject(fr.error || new Error("读取文件失败"));
-        fr.readAsDataURL(file);
-      });
-      payload.content_b64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
-    } else {
-      payload.content = await file.text();
-    }
-    const r = await fetch("/api/channels/chat/upload", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(payload),
+    response = await fetch("/api/channels/chat/" + path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     });
-    const res = await r.json().catch(() => ({}));
-    if (!r.ok) { showToast(`导入失败: ${res.detail || r.status}`); return; }
-    const rep = res.report || {};
-    await loadChannels();
-    showToast(`导入完成 · 新增 ${rep.created || 0} 条`);
-  } finally {
-    input.value = "";
+  } catch (_) { throw new Error("连接中断，请检查本机服务并核对导入记录。"); }
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "导入失败，请检查文件格式与大小。");
+  const report = result.report || result;
+  const count = Number(report.created);
+  if (!Number.isInteger(count) || count < 0 || (report.status && report.status !== "ok")) {
+    throw new Error("未收到完整的导入结果，请查看导入记录。");
   }
+  return [`新增 ${fmtNum(count)} 条`, report.existing ? `重复 ${fmtNum(report.existing)} 条` : "",
+    report.deleted_skipped ? `跳过已撤回 ${fmtNum(report.deleted_skipped)} 条` : ""].filter(Boolean).join(" · ");
+}
+
+async function _chatFilePayload(file) {
+  if (!file?.size) throw new Error("请选择非空的聊天导出文件。");
+  if (file.size > 50 * 1024 * 1024) throw new Error("请选择不超过 50 MB 的文件。");
+  if (!/\.(?:jsonl?|csv|txt|md|html?|zip)$/i.test(file.name)) throw new Error("不支持这个格式，请核对文件后缀。");
+  // Keep archive/legacy text bytes intact. file.text() would irreversibly replace GB18030/UTF-16.
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = reader.onabort = () => reject(new Error("未能读取文件，请重新选择。"));
+    reader.readAsDataURL(file);
+  });
+  return { filename: file.name, content_b64: dataUrl.split(",", 2)[1] || "" };
+}
+
+async function uploadChatExport(input) {
+  if (!input?.files?.length) return;
+  try {
+    showToast(await _chatImport("upload", await _chatFilePayload(input.files[0])));
+    await loadChannels();
+  } catch (error) {
+    showToast(error.message);
+  } finally { input.value = ""; }
 }
 
 async function submitConnectorPaste() {
@@ -1960,16 +1970,127 @@ async function submitConnectorPaste() {
   const session_name = document.getElementById("imPasteName")?.value?.trim() || null;
   const project = document.getElementById("imPasteProj")?.value?.trim() || null;
   if (!text.trim()) { showToast("请先粘贴聊天记录文本"); return; }
-  const r = await fetch("/api/channels/chat/paste", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({ text, session_name, project }),
+  try {
+    showToast(await _chatImport("paste", { text, session_name, project }));
+    STATE.showChatPaste = false;
+    await loadChannels();
+  } catch (error) { showToast(error.message); }
+}
+
+function _chatImportPanel() {
+  return `<section id="whChatImport" class="ch-import-panel" aria-label="手工导入聊天记录">
+    <p class="ch-agent-notice">只导入你选中的文件或粘贴的文字。手动连接的本机 Agent 可使用新记录。不会连接聊天客户端或开启后台采集。</p>
+    <div class="md-seg" role="group" aria-label="导入方式">
+      <button type="button" class="md-seg-btn on" data-import-view="file" aria-pressed="true">导入文件</button>
+      <button type="button" class="md-seg-btn" data-import-view="paste" aria-pressed="false">粘贴文字</button>
+      <button type="button" class="md-seg-btn" data-import-view="history" aria-pressed="false">查看与撤回</button>
+    </div>
+    <form data-import-pane="file">
+      <label class="ch-import-file">选择聊天导出文件
+        <span id="whChatFormats" class="settings-row-s">支持 JSON、JSONL、CSV、TXT、MD、HTML、ZIP，单个文件不超过 50 MB。</span>
+        <input required aria-describedby="whChatFormats" type="file" accept=".json,.jsonl,.csv,.txt,.md,.html,.htm,.zip" />
+      </label>
+      <button type="submit" class="md-btn md-btn--filled md-btn--compact">导入所选文件</button>
+    </form>
+    <form data-import-pane="paste" hidden>
+      <label>会话名称<input type="text" maxlength="160" name="session" placeholder="选填" autocomplete="off" /></label>
+      <label>聊天文字<textarea required rows="7" maxlength="2000000" name="text" placeholder="小林 2026/12/25 14:30&#10;下周二开项目会" spellcheck="false"></textarea></label>
+      <button type="submit" class="md-btn md-btn--filled md-btn--compact">导入粘贴内容</button>
+    </form>
+    <section data-import-pane="history" aria-label="手工导入记录" hidden></section>
+    <p class="ch-import-result" role="status" aria-live="polite"></p>
+  </section>`;
+}
+
+function _bindChatImport(panel) {
+  const status = panel.querySelector('[role="status"]');
+  const history = panel.querySelector('[data-import-pane="history"]');
+  const message = (text, failed = false) => {
+    status.textContent = text;
+    status.classList.toggle("is-error", failed);
+  };
+  const busy = value => {
+    panel.setAttribute("aria-busy", String(value));
+    panel.querySelectorAll("button, input, textarea").forEach(el => { el.disabled = value; });
+  };
+  const addRows = async (before = null) => {
+    message("正在读取导入记录…");
+    const url = "/api/channels/chat/manual-imports" + (before ? "?before=" + encodeURIComponent(before) : "");
+    const result = await _chFetchJson(url);
+    if (!Array.isArray(result.items)) throw new Error();
+    if (!before) history.replaceChildren();
+    history.querySelector("[data-import-more]")?.remove();
+    const start = history.children.length;
+    history.insertAdjacentHTML("beforeend", result.items.map(it => `
+      <article>
+        <div><strong>${esc(it.session || "手工导入")}</strong> ${_restrictedRecordTag(it)}
+          <div class="settings-row-s">${esc(it.actor || "")} · ${esc(fmtTimeShort(it.t_start))}</div>
+          <p>${esc(it.preview || "")}</p>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-import-withdraw="${esc(it.id)}">撤回</button>
+      </article>`).join(""));
+    if (result.next) history.insertAdjacentHTML("beforeend",
+      `<button type="button" class="md-btn md-btn--text" data-import-more="${esc(String(result.next))}">显示更早的记录</button>`);
+    message(history.children.length ? "按导入时间排列。撤回不会修改原始导出文件。" : "还没有手工导入的聊天记录。");
+    return before && history.children[start]?.querySelector("button");
+  };
+  panel.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    if (panel.getAttribute("aria-busy") === "true") return;
+    const form = ev.target;
+    const file = form.dataset.importPane === "file";
+    const submit = form.querySelector("button");
+    busy(true);
+    message("正在导入，请稍候…");
+    try {
+      const payload = file ? await _chatFilePayload(form.querySelector("input").files[0])
+        : { text: form.elements.namedItem("text").value, session_name: form.elements.namedItem("session").value.trim() || null };
+      const result = await _chatImport(file ? "upload" : "paste", payload);
+      form.reset();
+      message(result);
+      await loadWarehouse(true);
+    } catch (error) {
+      message(error.message || "导入失败，请重试。", true);
+    } finally {
+      busy(false);
+      if (submit.isConnected && document.activeElement === document.body) submit.focus();
+    }
   });
-  const res = await r.json().catch(() => ({}));
-  if (!r.ok) { showToast(res.detail || "解析失败"); return; }
-  STATE.showChatPaste = false;
-  await loadChannels();
-  showToast(`已导入「${res.session_name}」· 新增 ${res.created || 0} 条`);
+  panel.addEventListener("click", async ev => {
+    const btn = ev.target.closest("button");
+    if (!btn || btn.type === "submit" || panel.getAttribute("aria-busy") === "true") return;
+    const view = btn.dataset.importView;
+    if (view) {
+      panel.querySelectorAll("[data-import-view]").forEach(node => {
+        node.classList.toggle("on", node === btn);
+        node.setAttribute("aria-pressed", String(node === btn));
+      });
+      panel.querySelectorAll("[data-import-pane]").forEach(pane => { pane.hidden = pane.dataset.importPane !== view; });
+      message("");
+      if (view !== "history") return;
+      history.replaceChildren();
+    }
+    let focus = btn;
+    if (btn.dataset.importWithdraw && !confirm("撤回这条导入记录？关联记忆将停止使用，原始导出文件不变。")) return;
+    busy(true);
+    try {
+      if (btn.dataset.importWithdraw) {
+        const id = btn.dataset.importWithdraw;
+        const removed = await _chFetchJson("/api/channels/source/event/" + encodeURIComponent(id), {method:"DELETE"});
+        if (removed.deleted_id !== id) throw new Error();
+        btn.closest("article")?.remove();
+        focus = history.querySelector("button") || panel.querySelector('[data-import-view="history"]');
+        message(history.children.length ? "已撤回这条记录。" : "已撤回，暂无其他导入记录。");
+        await loadWarehouse(true);
+      } else {
+        focus = await addRows(btn.dataset.importMore) || btn;
+      }
+    } catch (_) { message("未能确认操作结果，请重新查看导入记录。", true); }
+    finally {
+      busy(false);
+      if (focus?.isConnected && document.activeElement === document.body) focus.focus();
+    }
+  });
 }
 
 async function savePluginDynamicConfig(pluginId) {
@@ -6404,6 +6525,8 @@ function _bindWarehouseEvents(host) {
         const w = actEl.dataset.win || "auto";
         STATE.warehouseWindow = (w === "24h" || w === "7d" || w === "30d") ? w : "auto";
         renderWarehouse();
+      } else if (act === "open-chat-import") {
+        openWarehouseConfig("manual-chat");
       } else if (act === "open-local-agents") {
         if (typeof CONNECT_HUB_STATE !== "undefined") CONNECT_HUB_STATE.tab = "local";
         switchTab("agents");
@@ -6878,6 +7001,7 @@ function renderWarehouse() {
           <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-chat-import">导入聊天记录</button>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">管理插件</button>
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>
         </div>
@@ -7500,6 +7624,13 @@ function openWarehouseConfig(source) {
 }
 
 function closeWarehouseConfig() {
+  const panel = document.getElementById("whChatImport");
+  if (panel) {
+    if (panel.getAttribute("aria-busy") === "true") { showToast("操作进行中，请稍候"); return false; }
+    if ((panel.querySelector("textarea")?.value || panel.querySelector('input[type="file"]')?.files?.length)
+        && !confirm("还有未导入的内容。确定放弃吗？")) return false;
+    panel.remove();
+  }
   const browser = document.getElementById("whBrowser");
   if (!_canLeaveBrowserPolicy(browser)) return false;
   const source = STATE.warehouseConfigSource;
@@ -7512,6 +7643,7 @@ function closeWarehouseConfig() {
   const opener = _warehouseConfigOpener;
   _warehouseConfigOpener = null;
   if (opener?.isConnected && opener !== document.body) opener.focus();
+  else if (source === "manual-chat") document.querySelector('[data-wh-action="open-chat-import"]')?.focus();
   else Array.from(document.querySelectorAll('#tab-warehouse [data-sid][role="button"]'))
     .find(row => row.dataset.sid === source)?.focus();
   return true;
@@ -7523,7 +7655,14 @@ function _renderWarehouseConfigModal() {
   const titleEl = document.getElementById("whConfigModalTitle");
   const src = STATE.warehouseConfigSource;
   if (!modal || !body || !src) return;
-
+  if (src === "manual-chat") {
+    titleEl.textContent = "导入聊天记录";
+    if (!body.querySelector("#whChatImport")) {
+      body.innerHTML = _chatImportPanel();
+      _bindChatImport(body.querySelector("#whChatImport"));
+    }
+    return;
+  }
   const whSources = (STATE.warehouse && STATE.warehouse.sources) || [];
   const ws = whSources.find(x => x.source === src);
   const ch = _warehouseResolveChannel(src);

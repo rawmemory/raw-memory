@@ -1758,7 +1758,7 @@ function _renderRemoteAgentsTabHtml(chub) {
             <option value="cloudflared" ${tunnelMode === "cloudflared" ? "selected" : ""}>Cloudflare Tunnel${remote.cloudflared_available === false ? "（未安装）" : ""}</option>
             <option value="tailscale" ${tunnelMode === "tailscale" ? "selected" : ""}>Tailscale Funnel${remote.tailscale_available === false ? "（未安装）" : ""}</option>
             <option value="custom" ${tunnelMode === "custom" ? "selected" : ""}>自定义 HTTPS 域名</option>
-            <option value="none" ${tunnelMode === "none" ? "selected" : ""}>仅本机调试 :${port}</option>
+            <option value="none" ${tunnelMode === "none" ? "selected" : ""}>在这台 Mac 调试 :${port}</option>
           </select>
         </div>
         ${tunnelMode === "custom" ? `
@@ -2040,7 +2040,7 @@ function renderAgents() {
             </div>
           `;
           }).join("")}
-          ${!(pack.active_decisions || []).length && !(pack.memories || []).length ? `<div style="font-size:12px;color:var(--muted);">当前时间窗口内暂无放行的活跃决策或记忆，可在「今天」时间流点击放行或录入。</div>` : ""}
+          ${!(pack.active_decisions || []).length && !(pack.memories || []).length ? `<div style="font-size:12px;color:var(--muted);">这个时段还没有可用的决策或记忆。可以切换时间范围，或到「今天」录入。</div>` : ""}
         </div>
       ` : ""}
       ${hotPreview ? `
