@@ -442,12 +442,13 @@ class _SnapshotGuard:
             if actual_eps != self.exported_episodes:
                 raise HubStoreError(_CONFLICT_MSG, 409)
 
+        check_profiles = not self.markdown_memory_active
         if self.exported_profile_project_slugs and withheld_project_refs(
-            conn, set(self.exported_profile_project_slugs)
+            conn, set(self.exported_profile_project_slugs), check_profiles=check_profiles
         ):
             raise HubStoreError(_CONFLICT_MSG, 409)
         if self.exported_project_slugs_non_withheld and withheld_project_refs(
-            conn, set(self.exported_project_slugs_non_withheld)
+            conn, set(self.exported_project_slugs_non_withheld), check_profiles=check_profiles
         ):
             raise HubStoreError(_CONFLICT_MSG, 409)
 
@@ -833,14 +834,15 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         from .md_memory_bridge import is_markdown_memory_active, memory_root_dir
 
         md_active = is_markdown_memory_active(store.data_dir)
+        check_profiles = not md_active
         shareable_projects = [
             p
             for p in store.list_projects(agent=True)
             if str(p.get("project") or "").strip() not in {"", "unassigned", "vault"}
         ]
         shareable_proj_names = {str(p["project"]) for p in shareable_projects}
-        raw_project_profiles = store.list_project_profiles(agent=True)
-        raw_user_profile = store.get_user_profile(agent=True)
+        raw_project_profiles: list[dict[str, Any]] = []
+        raw_user_profile: dict[str, Any] | None = None
 
         if md_active:
             ms = MarkdownMemoryStore(memory_root_dir(store.data_dir))
@@ -874,16 +876,18 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 if card.rel_path == "user/profile.md" or card.kind == "user_profile":
                     md_profile_card = card
                 elif card.kind == "project" and card.project:
-                    md_project_cards.append(
-                        {
-                            "project": card.project,
-                            "display_name": card.title or card.project,
-                            "summary": card.summary or card.body[:240],
-                            "evidence_ids": ev_ids,
-                            "updated_at": ts_ms,
-                        }
-                    )
-                    shareable_proj_names.add(card.project)
+                    proj_slug = str(card.project).strip()
+                    if proj_slug and proj_slug not in {"vault", "unassigned"}:
+                        md_project_cards.append(
+                            {
+                                "project": proj_slug,
+                                "display_name": card.title or proj_slug,
+                                "summary": card.summary or card.body[:240],
+                                "evidence_ids": ev_ids,
+                                "updated_at": ts_ms,
+                            }
+                        )
+                        shareable_proj_names.add(proj_slug)
                 elif card.kind == "decision":
                     safe_decisions.append(
                         {
@@ -930,6 +934,8 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 raw_user_profile = None
             raw_project_profiles = md_project_cards
         else:
+            raw_project_profiles = store.list_project_profiles(agent=True)
+            raw_user_profile = store.get_user_profile(agent=True)
             m_cols = store._memory_columns(conn)
             mem_where = ["deleted=0", "needs_review=0", "privacy_tier IN ('shareable', 'redacted')"]
             mem_params: list[Any] = []
@@ -984,6 +990,28 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         exported_profile_project_slugs: set[str] = set()
         all_exported_project_slugs: set[str] = set()
 
+        # Pre-filter profile/focus project slugs with the same withheld_project_refs predicate
+        # enforced by _SnapshotGuard.verify() so genuinely private-only / withheld projects are
+        # cleanly excluded in both Markdown and SQLite modes instead of triggering permanent 409s.
+        profile_project_candidates: set[str] = set()
+        if isinstance(raw_user_profile, dict):
+            for focus_item in list(raw_user_profile.get("dynamic_focus") or []):
+                if isinstance(focus_item, dict):
+                    proj = str(focus_item.get("project") or "").strip()
+                    if proj:
+                        profile_project_candidates.add(proj)
+        for pp in raw_project_profiles:
+            pname = str(pp.get("project") or "").strip()
+            if pname:
+                profile_project_candidates.add(pname)
+        withheld_profile_projects = (
+            withheld_project_refs(conn, profile_project_candidates, check_profiles=check_profiles)
+            if profile_project_candidates
+            else set()
+        )
+        if withheld_profile_projects:
+            shareable_proj_names -= withheld_profile_projects
+
         # Filter user_profile & project_profiles under the same fail-closed evidence gate
         profile_traits: list[dict[str, Any]] = []
         exported_user_profile_keys: set[str] = set()
@@ -1002,7 +1030,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
                 if not isinstance(focus_item, dict):
                     continue
                 proj = str(focus_item.get("project") or "").strip() or None
-                if proj and proj not in shareable_proj_names:
+                if proj and (
+                    proj not in shareable_proj_names or proj in withheld_profile_projects
+                ):
                     continue
                 val, _ = redact_sensitive_text(
                     str(
@@ -1023,7 +1053,12 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
         project_profiles: list[dict[str, Any]] = []
         for pp in raw_project_profiles:
             pname = str(pp.get("project") or "").strip()
-            if not pname or pname in {"vault", "unassigned"} or pname not in shareable_proj_names:
+            if (
+                not pname
+                or pname in {"vault", "unassigned"}
+                or pname not in shareable_proj_names
+                or pname in withheld_profile_projects
+            ):
                 continue
             if _has_private_evidence(conn, list(pp.get("evidence_ids") or [])):
                 continue
@@ -1365,7 +1400,9 @@ def _render_snapshot(store: HubStore, out: Path, *, max_days: int) -> dict[str, 
 
         raw_fetched = _fetch_raw_guard_rows(conn, cited_raw_ids) if cited_raw_ids else {}
         initial_withheld_projects = (
-            withheld_project_refs(conn, all_exported_project_slugs)
+            withheld_project_refs(
+                conn, all_exported_project_slugs, check_profiles=check_profiles
+            )
             if all_exported_project_slugs
             else set()
         )

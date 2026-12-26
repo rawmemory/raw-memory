@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -403,6 +404,156 @@ def make_watch_tick_logger(
     return _on_tick
 
 
+_MOBILE_ERROR_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,47}$")
+
+
+def _safe_mobile_error_code(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    token = value.strip()
+    if not token or not _MOBILE_ERROR_CODE_RE.fullmatch(token):
+        return None
+    if scrub_secrets_only(token, max_len=64) != token:
+        return None
+    return token
+
+
+def _safe_mobile_http_status(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+        return value
+    return None
+
+
+def _sanitize_mobile_sync_error(mobile: dict[str, Any]) -> tuple[str, int | None]:
+    """Extract sanitized `(error_code, http_status)` metadata; never emit paths, secrets, or content."""
+    err = _safe_mobile_error_code(mobile.get("error"))
+    status = _safe_mobile_http_status(mobile.get("status"))
+    if err is not None or status is not None:
+        return (err or "unknown", status)
+    tasks = mobile.get("tasks")
+    if isinstance(tasks, dict) and tasks.get("ok") is False:
+        t_err = _safe_mobile_error_code(tasks.get("error"))
+        t_status = _safe_mobile_http_status(tasks.get("status"))
+        return (t_err or "tasks_failed", t_status)
+    feedback = mobile.get("feedback")
+    if isinstance(feedback, dict) and feedback.get("ok") is False:
+        f_err = _safe_mobile_error_code(feedback.get("error"))
+        f_status = _safe_mobile_http_status(feedback.get("status"))
+        return (f_err or "feedback_failed", f_status)
+    return ("unknown", None)
+
+
+def make_mobile_sync_tick_logger(
+    data_dir: Path | None = None,
+    *,
+    stream: Any = None,
+    summary_every: int = 30,
+    diagnostics_cooldown_seconds: float = 900.0,
+) -> Callable[[dict[str, Any] | None], None]:
+    """Create a throttled, sanitized logger for per-tick mobile sync results.
+
+    - Logs the first failure immediately with sanitized `error` / `status` metadata.
+    - Suppresses identical consecutive failures, emitting a periodic summary every
+      `summary_every` ticks (default 30) or immediately when the error code/status changes.
+    - Logs a single recovery line when mobile sync succeeds again after failing, and stays
+      silent on normal healthy ticks.
+    - Never logs file paths, exception messages, private content, or secrets.
+    """
+    period = max(1, int(summary_every))
+    diag = DiagnosticsLogger(data_dir, component="collectors") if data_dir is not None else None
+    state: dict[str, Any] = {
+        "last_sig": None,
+        "consecutive_failures": 0,
+        "suppressed": 0,
+    }
+
+    def _format_meta(err: str, status: int | None) -> str:
+        return f"error={err}, status={status}" if status is not None else f"error={err}"
+
+    def _record(mobile: dict[str, Any] | None) -> None:
+        target = stream if stream is not None else sys.stderr
+        if mobile is None:
+            state["last_sig"] = None
+            state["consecutive_failures"] = 0
+            state["suppressed"] = 0
+            return
+        if not isinstance(mobile, dict):
+            return
+
+        if mobile.get("ok") is True:
+            if mobile.get("skipped"):
+                return
+            if state["consecutive_failures"] > 0:
+                ts_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                prev_err, prev_status = state["last_sig"] or ("unknown", None)
+                total_failed = int(state["consecutive_failures"])
+                suppressed = int(state["suppressed"])
+                prev_meta = (
+                    f"last_error={prev_err}, last_status={prev_status}"
+                    if prev_status is not None
+                    else f"last_error={prev_err}"
+                )
+                sup_note = f", suppressed={suppressed}" if suppressed > 0 else ""
+                print(
+                    f"{ts_iso} [watch] Mobile sync recovered after {total_failed} failed tick(s) "
+                    f"({prev_meta}{sup_note}).",
+                    file=target,
+                    flush=True,
+                )
+                state["last_sig"] = None
+                state["consecutive_failures"] = 0
+                state["suppressed"] = 0
+            return
+
+        err, status = _sanitize_mobile_sync_error(mobile)
+        sig = (err, status)
+        prev_sig = state["last_sig"]
+        state["consecutive_failures"] = int(state["consecutive_failures"]) + 1
+
+        if diag is not None:
+            diag_sig = make_signature("mobile_sync", err, "" if status is None else str(status))
+            diag.emit_deduped(
+                diag_sig,
+                "mobile_sync_error",
+                cooldown_seconds=diagnostics_cooldown_seconds,
+                severity="warn",
+                signature=diag_sig,
+                detail=f"Mobile sync incomplete ({_format_meta(err, status)})",
+                extra={"error": err, "status": status},
+            )
+
+        is_first = prev_sig is None
+        changed = prev_sig is not None and sig != prev_sig
+        suppressed = int(state["suppressed"])
+        periodic_due = not is_first and not changed and (suppressed + 1) >= period
+
+        if not (is_first or changed or periodic_due):
+            state["suppressed"] = suppressed + 1
+            return
+
+        ts_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        consecutive = int(state["consecutive_failures"])
+        state["last_sig"] = sig
+        state["suppressed"] = 0
+
+        extra_parts: list[str] = [_format_meta(err, status)]
+        if changed and suppressed > 0:
+            extra_parts.append(f"prev_suppressed={suppressed}")
+        elif periodic_due:
+            extra_parts.append(f"consecutive={consecutive}")
+            if suppressed > 0:
+                extra_parts.append(f"suppressed={suppressed}")
+        meta = ", ".join(extra_parts)
+        print(
+            f"{ts_iso} [watch] Mobile sync incomplete ({meta}). "
+            "Check mobile settings and file availability.",
+            file=target,
+            flush=True,
+        )
+
+    return _record
+
+
 def main(argv: list[str] | None = None) -> int:
     ensure_valid_tempdir()
     parser = argparse.ArgumentParser(
@@ -741,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
             workbench_url=args.workbench_url,
         )
         log_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
+        log_mobile_sync = make_mobile_sync_tick_logger(resolved_data_dir, stream=sys.stderr)
         curation_dispatcher = (
             _BackgroundCurationDispatcher(sink.store)
             if isinstance(sink, DirectHubSink) and args.max_ticks is None
@@ -752,9 +904,7 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(sink, DirectHubSink):
                 from context_hub.mobile_sync import sync_if_enabled
 
-                mobile = sync_if_enabled(sink.store)
-                if mobile and not mobile["ok"]:
-                    print("Mobile sync incomplete. Check mobile settings and file availability.", file=sys.stderr)
+                log_mobile_sync(sync_if_enabled(sink.store))
                 if curation_dispatcher is not None:
                     curation_dispatcher.maybe_dispatch()
 
