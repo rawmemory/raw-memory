@@ -5047,8 +5047,8 @@ class HubStore:
             supp_limit = sub_cap if unfiltered else fetch_cap
             need_supp = non_tool_cnt < fetch_cap or (
                 unfiltered
-                and non_tool_cnt < supp_limit
-                and tool_cnt >= max(16, len(rows) // 4)
+                and non_tool_cnt < min(supp_limit, fetch_cap + 64)
+                and tool_cnt >= max(16, len(rows) // 2)
             )
             if not need_supp:
                 return rows
@@ -5067,7 +5067,7 @@ class HubStore:
                 if chunks
                 else ""
             )
-            supp_pool_cap = min(4096, max(1600, supp_limit * 6))
+            supp_pool_cap = min(2048, max(800, supp_limit * 3))
             extra = conn.execute(
                 f"""WITH ranked AS (
                        SELECT rowid AS _rid, bm25({tbl}) AS {col}

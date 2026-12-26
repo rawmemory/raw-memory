@@ -353,6 +353,73 @@ def test_w3j_fix1_non_tool_supplement_rescues_rare_channels_past_340_tool_and_20
         ]
 
 
+def test_w3j_fix1_skips_redundant_supplement_when_non_tool_coverage_already_abundant(
+    tmp_path: Path,
+) -> None:
+    """Guard against #321 live-scale latency regression: when the unfiltered prefix already
+    contains abundant non-tool rows (`>= fetch_cap + 64` = 128) alongside `<50%` mechanical
+    tool rows, `_supplement_non_tool_rows()` MUST NOT fire a second FTS+table scan."""
+    base = now_ms() - 600_000
+    with closing(HubStore(tmp_path / "hub_w3j_fix1_bailout")) as store:
+        with store.batch_write():
+            # 180 non-tool prose rows + 60 mechanical tool rows (25% tool, 180 >= 128 non-tool!)
+            for i in range(180):
+                store.ingest_event(
+                    _make_ev(
+                        f"abundant_prose_{i:03d}",
+                        source="ai_chat",
+                        kind="chat_turn",
+                        actor="self",
+                        title=f"Abundant note {i}",
+                        text=f"quartzline topic note {i} with regular prose.",
+                        t_start=base + i * 500,
+                        episode_id=f"ep_ab_p_{i:03d}",
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+            for i in range(60):
+                store.ingest_event(
+                    _make_ev(
+                        f"abundant_tool_{i:03d}",
+                        source="ai_chat",
+                        kind="chat_turn",
+                        actor="codex",
+                        title=f"[codex] cmd {i}",
+                        text=f"[tool_call: exec] echo quartzline_{i}",
+                        t_start=base + 200_000 + i * 500,
+                        episode_id="ep_ab_tool",
+                        context={"role": "assistant", "origin": "tool"},
+                    ),
+                    write_l0=False,
+                    sync_md=False,
+                )
+
+        executed_sql: list[str] = []
+        with store._tx(False) as conn:
+            conn.set_trace_callback(executed_sql.append)
+            try:
+                hits, _, _ = store._query_raw_fts_with_chunks(
+                    conn,
+                    q="quartzline missing_second_term",
+                    agent=True,
+                    limit=10,
+                    filter_voice=True,
+                )
+            finally:
+                conn.set_trace_callback(None)
+        assert len(hits) == 10
+        assert not any(h["id"].startswith("abundant_tool_") for h in hits)
+        supp_queries = [
+            sql
+            for sql in executed_sql
+            if "WITH ranked AS" in sql and "NOT (" in sql
+        ]
+        assert supp_queries == [], (
+            f"Unexpected redundant supplement CTE executed when 180 non-tool rows already present: {supp_queries}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Fix 2: 2-Pass Round-Robin Per-Source Stratification in OR-Backfill
 # ---------------------------------------------------------------------------
