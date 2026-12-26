@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 from .atomic_io import backup_corrupt_file, read_json_dict_safe
+from .cloud_files import local_file_stat, safe_directory
 from .models import RawEventIn
 from .privacy import sanitize_http_url, sanitize_raw_event_urls
 
@@ -44,21 +45,23 @@ def observation_only(source: str, kind: str) -> bool:
     return source == "browser" and (kind in _OBSERVATIONS or kind in ("bookmark_change", "bookmark_reconcile"))
 
 
-def load_domain_policy(path: Path | None) -> dict[str, Any]:
-    """Missing means default policy. Damaged or unreadable never means unblocked."""
+def load_domain_policy(path: Path | None, *, read_only: bool = False) -> dict[str, Any]:
+    """Missing means default policy. Read-only checks never back up or open cloud stubs."""
     if path is None:
         return {}
     error = {"config_error": True}
     try:
         path = path.expanduser()
         path.lstat()
+        if read_only and (not safe_directory(path.parent) or local_file_stat(path) is None):
+            return error
         if not path.is_file():
             return error
     except FileNotFoundError:
         return {}
     except OSError:
         return error
-    raw, corrupt = read_json_dict_safe(path)
+    raw, corrupt = read_json_dict_safe(path, backup_invalid=not read_only)
     if corrupt or raw is None:
         return error
     try:
@@ -80,7 +83,8 @@ def load_domain_policy(path: Path | None) -> dict[str, Any]:
                 if key in ("min_dwell_ms", "max_enrich_per_sync"):
                     int(value)
     except (TypeError, ValueError, OverflowError):
-        backup_corrupt_file(path)
+        if not read_only:
+            backup_corrupt_file(path)
         return error
     return raw
 
