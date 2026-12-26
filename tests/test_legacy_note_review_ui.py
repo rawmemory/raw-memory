@@ -77,6 +77,16 @@ const dialog=()=>doc.getElementById("maLegacyNotes");
   assert.ok(dialog().textContent.includes("Markdown"));
   one("[data-close]").click(); await wait(30);
   assert.ok(!dialog() && calls.length===5);
+  // Repeated Escape can cause a native close even after preventDefault().
+  open(); await wait(10);
+  one("input[value=save]").click(); submit().click();
+  dialog().close();
+  dialog().dispatchEvent(new dom.window.Event("close"));
+  await wait(60);
+  assert.ok(!dialog() && calls.length===7);
+  open(); await wait(10);
+  assert.ok(submit().disabled && !one("input:checked"));
+  one("[data-close]").click();
   assert.deepEqual(errors,[]);
   dom.window.close();
 })().catch(e=>{console.error(e);dom.window.close();process.exitCode=1;});

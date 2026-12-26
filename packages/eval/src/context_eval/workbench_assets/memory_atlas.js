@@ -4507,13 +4507,17 @@ function _maReviewLegacyNotes(trigger) {
   const confirmLabel = submit.textContent;
   let offset = 0, items = [], at = 0, more = false, busy = false, changed = false, done = false;
   const previousPages = [];
-  const finish = () => {
-    if (busy && !STATE.maMdOffline) return;
+  const detach = () => {
+    if (!dialog.isConnected) return;
     items = [];
-    dialog.close();
     dialog.remove();
     if (trigger?.isConnected) trigger.focus({preventScroll:true});
-    if (changed) _maLoadMdIndex();
+    if (changed && !busy) _maLoadMdIndex();
+  };
+  const finish = () => {
+    if (busy && !STATE.maMdOffline) return;
+    dialog.close();
+    detach();
   };
   const post = async (path, payload = {}) => {
     const response = await _maMdRequest("/api/v2/md-memory/legacy-notes/" + path, {
@@ -4580,6 +4584,8 @@ function _maReviewLegacyNotes(trigger) {
     }
   };
   dialog.addEventListener("cancel", ev => { ev.preventDefault(); finish(); });
+  // The browser can force a native close on a repeated Escape during a write.
+  dialog.addEventListener("close", detach);
   close.addEventListener("click", finish);
   prev.addEventListener("click", () => {
     if (at > 0) { at--; show(); } else load(previousPages.pop() || 0, true);
@@ -4623,6 +4629,7 @@ function _maReviewLegacyNotes(trigger) {
       message(lang("未能确认结果。原文、权限或目录可能已变化，请重新核对。", "Could not confirm the result. Check the note, access and folder again."), lang("重新核对", "Review again"));
     } finally {
       busy = close.disabled = false;
+      if (!dialog.isConnected) _maLoadMdIndex();
     }
   });
   document.body.appendChild(dialog);
@@ -4675,14 +4682,18 @@ function _maOpenMigration(trigger) {
   const revoke = data => {
     if (data?.preview_id) post("cancel", {preview_id:data.preview_id}).catch(() => {});
   };
-  const close = () => {
-    if (phase === "saving") return;
+  const detach = () => {
+    if (!dialog.isConnected) return;
     revoke(preview);
     preview = null;
-    dialog.close();
     dialog.remove();
     if (trigger?.isConnected) trigger.focus({preventScroll:true});
     else document.querySelector("#tab-memory [data-ma-action=md-open-create]")?.focus({preventScroll:true});
+  };
+  const close = () => {
+    if (phase === "saving") return;
+    dialog.close();
+    detach();
   };
   const fail = (code, confirming) => {
     if (!dialog.isConnected) return;
@@ -4758,6 +4769,7 @@ function _maOpenMigration(trigger) {
   }
   check.addEventListener("change", () => { submit.disabled = !check.checked; });
   dialog.addEventListener("cancel", ev => { ev.preventDefault(); close(); });
+  dialog.addEventListener("close", detach);
   cancel.addEventListener("click", close);
   one("form").addEventListener("submit", async ev => {
     ev.preventDefault();
@@ -4780,6 +4792,7 @@ function _maOpenMigration(trigger) {
       const data = await post("confirm", {preview_id:accepted.preview_id, confirm:true, allow_empty:!accepted.counts.cards});
       if (data.enabled !== true || data.counts?.cards !== accepted.counts.cards) throw new Error("unknown");
     } catch (err) {
+      if (!dialog.isConnected) return loadMemoryLibrary({reprobeMd:true});
       fail(err.message, true);
       return;
     }
