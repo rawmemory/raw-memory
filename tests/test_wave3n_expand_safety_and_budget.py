@@ -291,8 +291,15 @@ def test_get_episode_and_expand_handle_20000_event_episode_without_sqlite_var_cr
             toks = _wire_tokens(res)
             assert toks <= 4000, f"20k episode level={lvl} blew 4000 budget: {toks}"
             assert res["total_events"] == 20_000
-            assert res["has_more"] is True
-            if lvl != "summary":
+            if lvl == "summary":
+                assert res["returned_events"] == 0
+                assert res["has_more"] is False
+                assert res["next_offset"] is None
+                assert res["events_omitted"] is True
+                assert res["next_level"] == "overview"
+                assert "links" not in res["record"]
+            else:
+                assert res["has_more"] is True
                 assert res["returned_events"] >= 1
                 assert res["next_offset"] == res["returned_events"]
                 # Page 2 advances cleanly without overlap
@@ -304,6 +311,127 @@ def test_get_episode_and_expand_handle_20000_event_episode_without_sqlite_var_cr
                 ids1 = {e["id"] for e in res["record"]["events"]}
                 ids2 = {e["id"] for e in p2["record"]["events"]}
                 assert ids1.isdisjoint(ids2)
+
+
+def test_expand_episode_summary_fast_path_skips_links_and_prevents_paginator_loop(tmp_path: Path) -> None:
+    """Wave 3P-1: `level="summary"` skips `FROM links` chunk scans and never traps naive `while has_more` callers."""
+    from contextlib import contextmanager
+
+    with closing(HubStore(tmp_path / "hub_summary_fast")) as store:
+        ev_ids = _bulk_seed_episode(store, "ep_summary_1250", count=1250, title="千条摘要快路径验证")
+        _bulk_seed_episode(store, "ep_summary_empty", count=0, title="空情景摘要验证")
+        now = now_ms()
+        with store._tx(True) as conn:
+            conn.executemany(
+                "INSERT INTO links (id, src_id, dst_id, relation, confidence, evidence, method, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    (f"lnk_sum_{i:03d}", ev_ids[i], ev_ids[i + 1], "follow_up", 0.9 - i * 0.001, "ev", "test", now)
+                    for i in range(60)
+                ],
+            )
+
+        traced_link_sql: list[str] = []
+        orig_tx = store._tx
+
+        @contextmanager
+        def _traced_tx(write: bool = False):
+            with orig_tx(write) as conn:
+                conn.set_trace_callback(
+                    lambda sql: traced_link_sql.append(sql) if "FROM links" in sql else None
+                )
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+
+        store._tx = _traced_tx  # type: ignore[method-assign]
+        try:
+            # 1. `expand(level="summary")` via both `execute_expand` and `store.expand` runs ZERO `FROM links` queries
+            traced_link_sql.clear()
+            summ_mcp = mcp_server.execute_expand(
+                store, item_id="ep_summary_1250", kind="episode", level="summary", offset=0, limit=4000
+            )
+            assert traced_link_sql == [], f"level='summary' must skip link fetches, ran {len(traced_link_sql)} queries"
+            assert _wire_tokens(summ_mcp) <= 4000
+            assert summ_mcp["total_events"] == 1250
+            assert summ_mcp["returned_events"] == 0
+            assert summ_mcp["has_more"] is False
+            assert summ_mcp["next_offset"] is None
+            assert summ_mcp["events_omitted"] is True
+            assert summ_mcp["next_level"] == "overview"
+            assert "events" not in summ_mcp["record"]
+            assert "overview" not in summ_mcp["record"]
+            assert "links" not in summ_mcp["record"]
+
+            traced_link_sql.clear()
+            summ_owner = store.expand("ep_summary_1250", kind="episode", level="summary", agent=False)
+            assert traced_link_sql == []
+            assert summ_owner["has_more"] is False
+            assert summ_owner["next_offset"] is None
+            assert summ_owner["events_omitted"] is True
+            assert summ_owner["next_level"] == "overview"
+            assert "links" not in summ_owner["record"]
+
+            # 2. Direct `get_episode(..., include_links=False)` skips links; default `include_links=True` is preserved!
+            traced_link_sql.clear()
+            ep_no_links = store.get_episode(
+                "ep_summary_1250", agent=True, include_events=False, include_links=False
+            )
+            assert traced_link_sql == []
+            assert ep_no_links["links"] == []
+            assert ep_no_links["events"] == []
+
+            traced_link_sql.clear()
+            ep_compat = store.get_episode("ep_summary_1250", agent=True, include_events=False)
+            assert len(traced_link_sql) == 4
+            assert len(ep_compat["links"]) == 50
+        finally:
+            store._tx = orig_tx  # type: ignore[method-assign]
+
+        # 3. Naive `while res.get("has_more"): offset = res["next_offset"]` loop MUST terminate in 1 step!
+        for start_offset in (0, 50):
+            iterations = 0
+            offset = start_offset
+            while True:
+                page = mcp_server.execute_expand(
+                    store, item_id="ep_summary_1250", level="summary", offset=offset, limit=4000
+                )
+                iterations += 1
+                assert iterations <= 2, "Naive paginator infinite-looped on level='summary'!"
+                if not page.get("has_more"):
+                    assert page["next_offset"] is None
+                    break
+                offset = page["next_offset"]
+            assert iterations == 1
+
+        # Following the `next_level` hint smoothly enters gap-free paginated `overview`
+        first_ov = mcp_server.execute_expand(
+            store, item_id="ep_summary_1250", level=summ_mcp["next_level"], offset=0, limit=4000
+        )
+        assert first_ov["has_more"] is True
+        assert isinstance(first_ov["next_offset"], int) and first_ov["next_offset"] > 0
+        assert first_ov["returned_events"] == first_ov["next_offset"] >= 1
+
+        # 4. Empty episode (0 events): owner expand sets events_omitted=False & next_level=None;
+        #    agent mode remains blocked by episode_scope_sql (0 visible members).
+        empty_summ = store.expand("ep_summary_empty", kind="episode", level="summary", agent=False)
+        assert empty_summ["total_events"] == 0
+        assert empty_summ["returned_events"] == 0
+        assert empty_summ["has_more"] is False
+        assert empty_summ["next_offset"] is None
+        assert empty_summ["events_omitted"] is False
+        assert empty_summ["next_level"] is None
+        assert "links" not in empty_summ["record"]
+        with pytest.raises(HubStoreError):
+            mcp_server.execute_expand(store, item_id="ep_summary_empty", level="summary", offset=0, limit=4000)
+
+        # 5. Privacy guard still blocks mixed local_only episode on level="summary"
+        _bulk_seed_episode(store, "ep_summary_priv", count=5)
+        _ingest(store, "ev_summary_local", source="im.chat", kind="message", title="私密", text="SUMM_SECRET", tier="local_only")
+        with store._tx(True) as conn:
+            conn.execute("INSERT INTO episode_events (episode_id, raw_id) VALUES (?, ?)", ("ep_summary_priv", "ev_summary_local"))
+        with pytest.raises(HubStoreError):
+            mcp_server.execute_expand(store, item_id="ep_summary_priv", level="summary", offset=0, limit=4000)
 
 
 # ---------------------------------------------------------------------------
@@ -440,10 +568,14 @@ def test_expand_episode_clamps_max_limit_and_handles_single_giant_event_without_
         assert tight["has_more"] is True
         assert tight["next_offset"] == 1
 
-        # 3. `level="summary"` stays <= 500 even on large episode
+        # 3. `level="summary"` stays <= 500 even on large episode & never traps naive paginators
         summ = mcp_server.execute_expand(store, item_id=ep_id, level="summary", offset=0, limit=500)
         assert _wire_tokens(summ) <= 500
         assert summ["record"]["event_count"] == 20
+        assert summ["has_more"] is False
+        assert summ["next_offset"] is None
+        assert summ["events_omitted"] is True
+        assert summ["next_level"] == "overview"
 
 
 # ---------------------------------------------------------------------------
