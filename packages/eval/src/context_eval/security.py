@@ -32,6 +32,7 @@ _EXTENSION_ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/api/v2/health"),
         ("POST", "/api/v2/events/batch"),
+        ("POST", "/api/v2/ai-chat/capture"),
         ("POST", "/api/v2/events/revoke"),
         ("POST", "/api/v2/browser/active-tab"),
         ("GET", "/api/v2/related"),
